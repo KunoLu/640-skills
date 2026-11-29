@@ -503,7 +503,12 @@ def _resolved(path: Path) -> Path:
 
 
 def _safe_path(path: Path) -> Path:
-    _canonical(path)
+    try:
+        _canonical(path)
+    except contracts.ContractError as error:
+        if error.code != "unsafe-path":
+            raise
+        _fail("invalid-path", "cleanup requires a canonical path without links")
     if path != _resolved(path):
         _fail("invalid-path", "cleanup paths must be absolute canonical paths")
     return path

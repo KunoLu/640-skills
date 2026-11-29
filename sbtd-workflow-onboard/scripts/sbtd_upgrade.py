@@ -2909,7 +2909,8 @@ def _verify_resource(
         if os.name == "posix" and _POSIX_OWNER not in permissions:
             reason, result = "posix-ownership-unrecorded", "blocked"
         elif not _retirement_permissions_match(target, measured, permissions, after=True):
-            reason = _retirement_permission_drift({"mode_after": _posix_mode(target)}, permissions)
+            reason = ("windows-permissions-drift" if _WINDOWS_ACL in permissions
+                      else _retirement_permission_drift({"mode_after": _posix_mode(target)}, permissions))
             result = "drift"
     if (
         receipt_row is not None
