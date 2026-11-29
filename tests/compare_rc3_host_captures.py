@@ -10,6 +10,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -17,12 +18,25 @@ from pathlib import Path
 
 
 def record(directory: Path, version: str, cli: Path, project: Path, skills: Path) -> None:
+    fixture = directory.resolve(strict=True).parent
+    home = (fixture / "home").resolve(strict=True)
+    temporary = (fixture / "tmp").resolve(strict=True)
+    if not all(path.resolve(strict=True).is_relative_to(fixture) for path in (home, temporary, cli, project, skills)):
+        raise ValueError("all selected capture paths must be inside the same private fixture")
+    environment = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "COMSPEC") if key in os.environ}
+    search = str(Path(os.environ["SYSTEMROOT"]) / "System32") if os.name == "nt" else "/usr/bin:/bin"
+    environment.update(
+        HOME=str(home), USERPROFILE=str(home), PATH=search, TEMP=str(temporary), TMPDIR=str(temporary),
+        TMP=str(temporary), CODEX_HOME=str(home / ".codex"), XDG_CONFIG_HOME=str(home / ".config"),
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, DO_NOT_TRACK="1", DNT="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
     for host in ("codex", "omp"):
         for action in ("check", "plan"):
             argv = [sys.executable, "-B", "-X", "utf8", str(cli.resolve()), action, "--platform", host,
                     "--projects-root", str(project.resolve()), "--global-skills-dir",
                     str(skills.resolve()), "--json"]
-            completed = subprocess.run(argv, stdout=subprocess.PIPE, check=True)
+            completed = subprocess.run(argv, cwd=fixture, env=environment, stdout=subprocess.PIPE, check=True)
             stem = directory / f"{version}-{host}-{action}"
             with stem.with_suffix(".json").open("xb") as stream:
                 stream.write(completed.stdout)

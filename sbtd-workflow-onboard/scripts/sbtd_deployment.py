@@ -340,6 +340,13 @@ def _declare_approved_agents(
         )
 
 
+def _project_agents_present(target: Path) -> bool:
+    info = _lstat(_canonical(target))
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        _fail("target-conflict", "the project AGENTS target is not a regular file")
+    return info is not None
+
+
 def _declare_project_agents(
     payload: Mapping[str, Any],
     private: dict[str, list[dict[str, Any]]],
@@ -347,19 +354,19 @@ def _declare_project_agents(
     check_live: bool,
 ) -> None:
     _declare_approved_agents(payload, private, check_live=check_live)
-    if payload["deployment"]["mode"] != "init-projects":
-        return
     from sbtd_migration_plan import _operation, _project_template_reference, _state_requirement
 
     inherited = {
         result["resource_id"] for result in (payload.get("successor") or {}).get("apply_results", ())
     }
     source = None
+    followup = payload.get("followup") is not None
     for project in payload["projects"]:
         root = project["root"]
-        if private[root] or project.get("agents_no_touch") is not None:
-            continue
         target = Path(root) / "AGENTS.md"
+        present = _project_agents_present(target)
+        if followup or private[root] or project.get("agents_no_touch") is not None:
+            continue
         operations = [op for op in project["private_operations"] if op["target"] == str(target)]
         if (
             contracts.resource_id("markdown", str(target)) in inherited
@@ -368,10 +375,7 @@ def _declare_project_agents(
             continue
         # An existing declaration seals absence; later phases may see its
         # installed output. A missing declaration needs a live absence check.
-        if (
-            (check_live or not operations)
-            and _lstat(_canonical(target.parent) / target.name) is not None
-        ):
+        if (check_live or not operations) and present:
             continue
         if source is None:
             source = _project_template_reference(None)
@@ -596,10 +600,13 @@ def attach_deployment(
         "inputs": list(discovery["inputs"]) if discovery is not None else [],
     }
     _declare_project_agents(payload, private, check_live=True)
+    full_original = (
+        not project_only and payload.get("successor") is None and payload.get("followup") is None
+    )
     for project in payload["projects"]:
         operations = project["private_operations"]
         operations.extend(private[project["root"]])
-        if _requires_local_protection(operations) and not any(
+        if (full_original or _requires_local_protection(operations)) and not any(
             operation["owner_kind"] == "gitignore" for operation in operations
         ):
             protection = _ignore_operation(Path(project["root"]))
@@ -1307,10 +1314,10 @@ def _deployment_protected_paths(
         from onboard import user_home
         from sbtd_omp_sources import active_omp_paths
 
-        # Reserve the active pathname without reading the host configuration.
+        # Reserve both active registration paths without reading host configuration.
         target = active_omp_paths(home=user_home(), environ=os.environ)["target"]
         assert isinstance(target, Path)
-        protected.add(target)
+        protected.update((target, target.with_name(".mcp.json")))
     routing = payload["routing_approvals"]
     if routing is not None:
         protected.add(Path(routing["path"]))
@@ -1896,43 +1903,58 @@ def _require_followup_launcher_dependencies_clear(
     payload: Mapping[str, Any],
     operations: Sequence[Mapping[str, Any]],
     prior: Mapping[str, Mapping[str, Any]],
+    expected_before: Mapping[str, Mapping[str, Any]],
 ) -> None:
-    relative = Path("scripts") / "sbtd_graft_entry.py"
-    launchers = [
-        str(Path(operation["target"]) / relative)
+    replacement_roots = tuple(
+        Path(operation["target"])
         for operation in operations
         if operation["change"]["kind"] == "copy-directory"
         and Path(operation["target"]).name == "sbtd-workflow-onboard"
         and prior.get(operation["resource_id"], {}).get("status") != "succeeded"
-        and _lstat(_canonical(Path(operation["target"]) / relative)) is not None
-        and _lstat(_canonical(Path(operation["change"]["source_ref"]["path"]) / relative)) is None
-    ]
-    if not launchers:
+        and expected_before[operation["resource_id"]]["type"] == "directory"
+        and expected_before[operation["resource_id"]] != operation["change"]["source_ref"]["state"]
+    )
+    if not replacement_roots:
         return
     from onboard import user_home
     from sbtd_omp_sources import active_omp_paths
-    from sbtd_retirement import _points_at_retiring, _retiring_paths, _watch
+    from sbtd_retirement import _points_at_retiring, inspect_retirement
+    from sbtd_upgrade_hosts import _registration_observations
 
-    # Only the prior batch's sealed Codex registrations and selected OMP
-    # registrations are in scope. Migration never gets retirement authority.
+    # Only the prior batch's sealed Codex registrations and the selected OMP
+    # domain and projects are in scope. Observation grants no retirement authority.
     reference = payload["followup"]["manifest_ref"]
     predecessor = contracts.load_document(read_file(Path(reference["path"]), reference["state"]), "manifest")
     roles = {"graft-mcp": "codex-mcp", "graft-hooks": "codex-hooks"}
-    configs = {
-        Path(operation["target"]): roles[operation["selector"]]
+    roots = [project["root"] for project in payload["projects"]]
+    configs = [
+        {
+            "path": operation["target"],
+            "role": roles[operation["selector"]],
+            **({"codex_cwds": roots} if operation["selector"] == "graft-hooks" else {}),
+        }
         for operation in predecessor["payload"]["shared_operations"]
         if operation["phase"] == "deploy" and operation["selector"] in roles
-    }
-    target = active_omp_paths(home=user_home(), environ=os.environ)["target"]
+    ]
+    home = user_home()
+    target = active_omp_paths(home=home, environ=os.environ)["target"]
     assert isinstance(target, Path)
-    configs[target] = configs[target.with_name(".mcp.json")] = "omp-mcp"
-    retiring = _retiring_paths(launchers)
-    for path, role in configs.items():
-        if _lstat(_canonical(path)) is None:
-            continue
-        recognized, pointed = _watch(read_file(path), role, retiring)
-        if any(_points_at_retiring(launcher, retiring) for _, launcher in (*recognized, *pointed)):
-            _fail(*_LAUNCHER_DEPENDENCY)
+    observed, _paths = _registration_observations(
+        "omp", target, [Path(root) for root in roots], home=home, environ=os.environ,
+    )
+    report = inspect_retirement(selections={
+        "configs": [*configs, {"path": str(target), "role": "omp-mcp", "omp_cwds": roots}, *observed],
+        "omp_environ": {"HOME": str(home), "USERPROFILE": str(home)},
+        "replacement_roots": list(map(str, replacement_roots)),
+    })
+    exact: set[str] = set()
+    if report["status"] == "blocked" or any(
+        item["at_risk"] if item["launcher"] is None else _points_at_retiring(
+            item["launcher"]["path"], exact, replacement_roots=replacement_roots,
+        )
+        for item in report["items"]
+    ):
+        _fail(*_LAUNCHER_DEPENDENCY)
 
 
 def execute_migration_deployment(
@@ -2019,7 +2041,11 @@ def execute_migration_deployment(
 
         require_project_smoke_runtime(Path(projects[0]["root"]), context.manifest_path.parent)
     if manifest["payload"].get("followup") is not None:
-        _require_followup_launcher_dependencies_clear(manifest["payload"], operations, prior)
+        _require_followup_launcher_dependencies_clear(
+            manifest["payload"], operations, prior, context.expected_before,
+        )
+    for project in projects:
+        _project_agents_present(Path(project["root"]) / "AGENTS.md")
     vault = Path(manifest["payload"]["backup_root"])
     stopped = False
     for operation in operations:

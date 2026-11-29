@@ -112,33 +112,45 @@ def _child_environment(home: Path, git: Path) -> dict[str, str]:
 
 
 def require_project_smoke_runtime(root: Path, private: Path) -> None:
-    """Check required imports in the isolated interpreter without creating scratch."""
+    """Prove the isolated check-projects interpreter matches the selected runtime."""
     from onboard import native_git_argv
+    from sbtd_migration import _PACKAGE
+
+    expected = _installed_runtime_versions()
 
     try:
         git = Path(native_git_argv(root)[0])
         result = subprocess.run(
             [
                 sys.executable, *_ONBOARD_CLI_PYTHON_FLAGS, "-c",
+                "import json,sys;sys.path.insert(0,sys.argv[1]);"
                 "import yaml, jsonschema, markdown_it, tomlkit;"
-                "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey",
+                "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey;"
+                "from sbtd_deployment_smoke import _installed_runtime_versions;"
+                "print(json.dumps(_installed_runtime_versions()))",
+                str((_PACKAGE / "scripts").resolve()),
             ],
             cwd=private,
             env=_child_environment(private, git),
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=30,
             check=False,
         )
-        if result.returncode == 0:
-            return
+        observed = json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        pass
-    _fail(
-        "isolated-dependencies-unavailable",
-        "prepare the declared Python dependencies in the isolated check-projects interpreter",
-    )
+        observed = None
+    if observed is None:
+        _fail(
+            "isolated-dependencies-unavailable",
+            "prepare the declared Python dependencies in the isolated check-projects interpreter",
+        )
+    if observed != expected:
+        _fail(
+            "version-conflict",
+            "the isolated check-projects runtime differs from the selected runtime",
+        )
 
 
 def _installed_runtime_versions() -> dict[str, str]:

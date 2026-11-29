@@ -104,6 +104,22 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), original)
         self.assertFalse((project / ".sbtd/developer").exists())
 
+    def test_reset_refuses_vault_inside_case_alias_of_replaced_skill(self):
+        actual = self.skills / "DIAGNOSING-BUGS"
+        actual.mkdir()
+        if not (self.skills / "diagnosing-bugs").is_dir():
+            self.skipTest("requires a case-insensitive directory")
+        vault = require_private_directory(actual / "backups", create=True)
+        keep = vault / "existing-receipt"
+        keep.write_bytes(b"must remain\n")
+        for command in (("plan", "--action", "reset"), ("reset", "--yes")):
+            with self.subTest(command=command[0]):
+                code, report = self.cli(*command, "--platform", "codex", "--retirement-backup-root", str(vault))
+                self.assertEqual(code, 2, report)
+                self.assertTrue(report["graftRetirement"]["blocked"])
+                self.assertEqual(keep.read_bytes(), b"must remain\n")
+                self.assertFalse((self.codex / "AGENTS.md").exists())
+
     def test_reset_confirmation_binds_an_external_skill_appearing_after_preview(self):
         installed = self.set_server()
         args = self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp"))
@@ -253,9 +269,11 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(report["items"], [])
                 self.assertEqual(report["directoryOverlaps"], [
                     {"installationTarget": str(target), "retirementPath": str(config)},
+                    {"installationTarget": str(target), "retirementPath": str(domain / "hooks.json")},
                 ])
                 self.assertIsNone(report["confirmationId"])
                 self.assertEqual(config.read_bytes(), raw)
+                self.assertFalse((domain / "hooks.json").exists())
                 self.assertFalse((domain / "AGENTS.md").exists())
                 self.assertEqual(self.launcher.read_bytes(), b"synthetic old launcher; must not execute\n")
 
@@ -324,6 +342,22 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertFalse(rows[0]["write_authority"])
                 for path in (default, named, override):
                     self.assertEqual(path.read_bytes(), original)
+
+    def test_read_only_check_and_init_plan_allow_config_home_inside_project(self):
+        project = self.root / "selected"
+        domain = project / "config"
+        domain.mkdir(parents=True)
+        config = domain / "config.toml"
+        original = b'# private project domain\nmodel = "fixture"\n'
+        config.write_bytes(original)
+        self.env["CODEX_HOME"] = str(domain)
+        for command in (("check",), ("plan", "--action", "init")):
+            with self.subTest(command=command[0]):
+                code, result = self.cli(*command, "--platform", "codex", "--projects-root", str(project))
+                self.assertEqual(code, 0, result)
+                self.assertFalse(result["graftRetirement"]["blocked"])
+                self.assertEqual(config.read_bytes(), original)
+                self.assertFalse((project / ".gitignore").exists())
 
     def test_omp_reset_checks_the_alternate_config_only_in_the_selected_agent(self):
         default = self.home / ".omp/agent/.mcp.json"
@@ -441,6 +475,30 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertTrue(result["graftRetirement"]["blocked"])
                 self.assertEqual(rules.read_bytes(), original)
                 self.assertFalse((project / ".gitignore").exists())
+
+    def test_rootless_host_install_preserves_existing_configs_and_never_creates_missing_ones(self):
+        omp = self.home / ".omp/agent/mcp.json"
+        omp.parent.mkdir(parents=True)
+        hooks = self.codex / "hooks.json"
+        originals = {
+            self.config: b'# operator settings\r\nmodel = "fixture"\r\n',
+            hooks: b'{ "hooks": {} }\n',
+            omp: b'{ "mcpServers": {} }\r\n',
+        }
+        for target, raw in originals.items():
+            target.write_bytes(raw)
+        for host in ("codex", "omp"):
+            code, report = self.cli("init", "--platform", host, "--yes")
+            self.assertEqual(code, 0, report)
+            self.assertEqual({target: target.read_bytes() for target in originals}, originals)
+        for target in originals:
+            target.unlink()
+        for host in ("codex", "omp"):
+            code, report = self.cli("reset", "--platform", host, "--yes")
+            self.assertEqual(code, 0, report)
+            self.assertTrue(all(not target.exists() for target in originals))
+        self.assertFalse((self.root / "AGENTS.md").exists())
+        self.assertFalse((self.root / ".gitignore").exists())
 
     def test_rootless_reset_does_not_guess_which_domain_to_retire(self):
         code, document = self.cli("plan", "--action", "reset")

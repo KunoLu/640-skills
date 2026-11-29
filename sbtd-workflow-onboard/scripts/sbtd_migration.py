@@ -187,6 +187,15 @@ def _runtime_versions_at(
     selected_template = PROJECT_AGENTS_TEMPLATE.relative_to(_PACKAGE).as_posix()
     if selected_template not in names:
         names.append(selected_template)
+    if not historical:
+        from onboard import PROJECT_GITIGNORE_TEMPLATE, SKILL_DIR
+
+        # These observers also existed in rc.2, but were not part of its
+        # fingerprint. Bind their current bytes without changing layout detection.
+        names.extend(("scripts/sbtd_language_tooling.py", "scripts/sbtd_upgrade_hosts.py"))
+        ignore_template = PROJECT_GITIGNORE_TEMPLATE.relative_to(SKILL_DIR).as_posix()
+        if ignore_template not in names:
+            names.append(ignore_template)
     hashes: list[list[Any]] = [[name, snapshot(package / name)] for name in names]
     if any(state["type"] != "file" for _, state in hashes):
         _fail("runtime-unavailable", "the installed migration runtime is incomplete")
@@ -772,6 +781,7 @@ def _require_runtime_lineage(
     deployment: Mapping[str, Any] | None = None,
     cleanup: Mapping[str, Any] | None = None,
     previous_package: Path | None = None,
+    for_recovery: bool = False,
 ) -> None:
     """Consume one signed predecessor only for its paired successor.
 
@@ -813,12 +823,22 @@ def _require_runtime_lineage(
         predecessor = successor = consumer["onboard"]
     else:
         predecessor, successor = _verified_runtime_pair(previous_package)
-    # The Graft pin belongs to the consumer of the sealed plan. A native
-    # upgrade can prove that consumer without restoring Graft in this runtime.
+    sealed_graft = sealed.get("graft") if isinstance(sealed, Mapping) else None
+    recovering_apply_only_archive = False
+    if (
+        for_recovery and previous_package is None
+        and sealed_graft == contracts.ARCHIVED_GRAFT_PIN and consumer.get("graft") is None
+        and onboard != consumer.get("onboard")
+        and manifest["payload"]["deployment"] is None
+        and deployment is None and cleanup is None
+    ):
+        from sbtd_deployment import legacy_graft_operations
+
+        recovering_apply_only_archive = not legacy_graft_operations(manifest["payload"])
     if (
         previous is None
         or not isinstance(sealed, Mapping)
-        or sealed.get("graft") != consumer.get("graft")
+        or (sealed_graft != consumer.get("graft") and not recovering_apply_only_archive)
         or onboard != predecessor
         or consumer.get("onboard") != successor
     ):
@@ -1038,6 +1058,7 @@ def _validate_context(
     previous_package: Path | None = None,
     readonly_legacy: bool = False,
     followup_issues: dict[str, str] | None = None,
+    for_recovery: bool = False,
 ) -> tuple[Mapping[str, Any], ...]:
     """Validate stage context and return live no-touch references for refresh."""
     if previous_package is not None and not cleanup_only:
@@ -1077,6 +1098,7 @@ def _validate_context(
             deployment=deployment,
             cleanup=cleanup,
             previous_package=previous_package,
+            for_recovery=for_recovery,
         )
     _check_evidence_apply_boundary(manifest_path, manifest)
     require_private_directory(Path(manifest["payload"]["backup_root"]))

@@ -1018,6 +1018,23 @@ PY
 )
 }
 
+installer_mcp_preflight() {
+  local target="$1"
+  read_common_args
+  "$PYTHON_BIN" -B - "$SOURCE_ROOT/scripts/onboard.py" "$target" \
+    ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION" <<'PY'
+import os
+import sys
+
+if not getattr(sys.flags, "safe_path", False):
+    sys.path[0] = os.path.dirname(os.path.realpath(sys.argv[1]))
+from runpy import run_path
+
+module = run_path(sys.argv[1], run_name="_sbtd_installer_menu_preflight")
+raise SystemExit(module["installer_mcp_preflight"](sys.argv[2], sys.argv[3:]))
+PY
+}
+
 configure_stdio_mcp() {
   local name="$1"
   local command="$2"
@@ -1047,6 +1064,10 @@ PY
       done
       cmd+=(-- "$command")
       cmd+=(${args[@]+"${args[@]}"})
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        installer_mcp_preflight - ||
+          die "Codex MCP configuration was not changed. Resolve the selected Onboard preflight above."
+      fi
       run_cmd "${cmd[@]}"
       ;;
     claude)
@@ -1088,6 +1109,10 @@ configure_omp_stdio() {
     printf '+ write Oh My Pi MCP server %s to %s\n' "$name" "$target"
     return 0
   fi
+  if [[ "$ACTION" == "reset" ]]; then
+    installer_mcp_preflight "$target" ||
+      die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
+  fi
 
   "$PYTHON_BIN" - "$target" "$name" "$command" "$args_json" "$env_json" <<'PY'
 import json
@@ -1101,7 +1126,7 @@ args = json.loads(sys.argv[4])
 env = json.loads(sys.argv[5])
 
 if target.exists():
-    data = json.loads(target.read_text(encoding="utf-8"))
+    data = json.loads(target.read_text(encoding="utf-8-sig"))
 else:
     data = {}
 servers = data.setdefault("mcpServers", {})
@@ -1139,10 +1164,6 @@ select_and_configure_mcp() {
   split_csv_numbers "$raw" 4 || die "Invalid MCP selection: $raw"
   selections=(${CSV_SELECTIONS[@]+"${CSV_SELECTIONS[@]}"})
   (( ${#selections[@]} == 0 )) && return 0
-  if [[ "$PLATFORM" == "codex" && "$DRY_RUN" -eq 0 ]]; then
-    printf '%s\n' 'import tomlkit' | "$PYTHON_BIN" -B - ||
-      die "Codex MCP configuration was not changed. Prepare the selected Onboard Python dependencies first."
-  fi
 
   local selected
   for selected in ${selections[@]+"${selections[@]}"}; do

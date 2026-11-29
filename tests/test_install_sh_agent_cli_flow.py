@@ -67,6 +67,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             fi
             if { [ "$1" = "-B" ] || [ "$1" = "-IB" ]; } && [ "$2" = "-" ]; then
               printf '%s\n' "$*" >> "$FAKE_ONBOARD_CAPABILITY_LOG"
+              if [ "$1" = "-B" ] && [ "${FAKE_MCP_NO_SITE:-}" = "1" ]; then
+                exec "$REAL_PYTHON" -S "$@"
+              fi
               exec "$REAL_PYTHON" "$@"
             fi
 
@@ -1099,6 +1102,72 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         )
         self.assert_reset_overlap_blocked(completed, config)
 
+    def menu_overlap_fixture(self, environment: dict[str, str]) -> tuple[Path, Path]:
+        skills = self.root / "menu-skills"
+        home = skills / "diagnosing-bugs" / "fixture-home"
+        home.mkdir(parents=True)
+        active = self.root / "selected-omp" / "agent"
+        active.mkdir(parents=True)
+        for name in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_FILES"):
+            environment.pop(name, None)
+        environment.update(
+            HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(self.root / "codex"),
+            PI_CONFIG_DIR=str(active.parent), PI_CODING_AGENT_DIR=str(active),
+            FAKE_RESET_REAL_PLAN="1",
+        )
+        for state in ("npm", "agent"):
+            (self.state_dir / state).touch()
+        return skills, home / ".omp/agent/mcp.json"
+
+    def test_bash_reset_rejects_absent_menu_destination_before_write(self) -> None:
+        skills, config = self.menu_overlap_fixture(self.env)
+        completed = self.run_installer(
+            action="reset", platform="oh-my-pi", global_skills_dir=skills,
+            no_mcp=False, user_input="1\n",
+        )
+        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+        self.assertIn(repr(str(config)), completed.stdout)
+        self.assertFalse(config.parent.exists())
+        self.assertNotIn("reset", self.modes())
+
+        completed = self.run_installer(action="reset", platform="oh-my-pi", global_skills_dir=skills)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertFalse(config.parent.exists())
+
+    def test_powershell_reset_rejects_absent_menu_destination_and_writes_bom_free_json(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        skills, config = self.menu_overlap_fixture(environment)
+        environment.update(
+            FIXTURE_INSTALL_PS1=str(INSTALL_PS1), FIXTURE_SOURCE_ROOT=str(SOURCE_ROOT),
+            FIXTURE_PROJECT=str(self.project_root),
+        )
+        for skill_root in (skills, self.root / "safe-skills"):
+            with self.subTest(skill_root=skill_root):
+                environment["FIXTURE_SKILLS"] = str(skill_root)
+                # Windows PowerShell may initialize $HOME from a native profile lookup.
+                completed = subprocess.run(
+                    [runtime, "-NoProfile", "-Command", """
+$ErrorActionPreference = 'Stop'
+Set-Variable -Name HOME -Value $env:HOME -Force
+& $env:FIXTURE_INSTALL_PS1 -SourceRoot $env:FIXTURE_SOURCE_ROOT -Platform 'oh-my-pi' `
+  -ProjectsRoot $env:FIXTURE_PROJECT -GlobalSkillsDir $env:FIXTURE_SKILLS `
+  -Action reset -SkipProjectAgents -Yes -NoColor
+exit $LASTEXITCODE
+"""],
+                    input="1\n", env=environment, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=60, check=False,
+                )
+                if skill_root == skills:
+                    self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                    self.assertIn(repr(str(config)), completed.stdout)
+                    self.assertFalse(config.parent.exists())
+                    self.assertNotIn("reset", self.modes())
+                else:
+                    self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                    content = config.read_bytes()
+                    self.assertFalse(content.startswith(b"\xef\xbb\xbf"))
+                    self.assertEqual(json.loads(content)["mcpServers"]["chrome-devtools"]["command"], "npx")
+
     def test_root_installers_delegate_external_source_selection_to_onboard(
         self,
     ) -> None:
@@ -1174,21 +1243,40 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 self.assertFalse(self.log_path.exists())
                 self.assertFalse(self.args_log_path.exists())
 
-    def test_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
-        (self.state_dir / "npm").touch()
-        (self.state_dir / "agent").touch()
-        shim = self.fake_onboard_python_body().replace(
-            '#!/bin/sh', '#!/bin/sh\n'
-            'if [ "$1" = "-B" ] && [ "$2" = "-" ]; then exec "$REAL_PYTHON" -S "$@"; fi',
-            1,
-        )
-        self.write_executable(self.bin_dir / "python3", shim)
+    def missing_toml_parser_fixture(self, environment: dict[str, str]) -> Path:
+        for state in ("npm", "agent"):
+            (self.state_dir / state).touch()
+        environment["FAKE_MCP_NO_SITE"] = "1"
+        (self.project_root / "tomlkit.py").write_text("# not in Onboard's import path\n", encoding="utf-8")
         marker = self.root / "host-command"
-        self.env["FAKE_CODEX_LOG"] = str(marker)
-        self.write_executable(self.bin_dir / "codex", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_CODEX_LOG"\n')
-        result = self.run_installer(no_mcp=False, user_input="1\n")
+        environment["FAKE_CODEX_LOG"] = str(marker)
+        self.write_executable(
+            self.bin_dir / "codex",
+            '#!/bin/sh\nif [ "$1 $2" = "mcp add" ]; then printf "%s\\n" "$*" >> "$FAKE_CODEX_LOG"; fi\n',
+        )
+        return marker
+
+    def test_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
+        marker = self.missing_toml_parser_fixture(self.env)
+        result = self.run_installer(no_mcp=False, user_input="1\n", cwd=self.project_root)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Codex MCP configuration was not changed", result.stderr)
+        self.assertIn("tomlkit is unavailable", result.stderr)
+        self.assertFalse(marker.exists())
+
+        result = self.run_installer(cwd=self.project_root)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse(marker.exists())
+
+    def test_powershell_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        marker = self.missing_toml_parser_fixture(environment)
+        result = self.run_powershell_installer(
+            runtime, environment, no_mcp=False, user_input="1\n", cwd=self.project_root,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Codex MCP configuration was not changed", result.stderr)
+        self.assertIn("tomlkit is unavailable", result.stderr)
         self.assertFalse(marker.exists())
 
     def test_no_mcp_skips_menu_and_is_not_forwarded(self) -> None:
@@ -1425,6 +1513,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         projects_only: bool = False,
         cwd: Path | None = None,
         global_skills_dir: Path | None = None,
+        no_mcp: bool = True,
+        user_input: str = "",
     ) -> subprocess.CompletedProcess[str]:
         scope = (
             ["-InitProjects", str(self.project_root)]
@@ -1437,7 +1527,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             [
                 runtime,
                 "-NoProfile",
-                "-NonInteractive",
+                *(["-NonInteractive"] if no_mcp else []),
                 "-File",
                 str(INSTALL_PS1),
                 "-SourceRoot",
@@ -1446,12 +1536,13 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 "codex",
                 *scope,
                 "-SkipProjectAgents",
-                "-NoMcp",
+                *(["-NoMcp"] if no_mcp else []),
                 "-NoColor",
                 "-Yes",
                 *(["-DryRun"] if dry_run else []),
             ],
             cwd=cwd,
+            input=user_input,
             env=environment,
             capture_output=True,
             text=True,

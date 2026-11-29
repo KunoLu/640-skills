@@ -261,7 +261,9 @@ def _canonical_host_scope(scope):
     return scope
 
 
-def plan_retirement(scope, *, vault=None, evidence=None, retiring_launchers=(), required_targets=()):
+def plan_retirement(
+    scope, *, vault=None, evidence=None, retiring_launchers=(), replacement_roots=(), completed_originals=None,
+):
     return {
         "config_paths": [],
         "disclosure": {
@@ -348,6 +350,7 @@ def verify_hosts(scope, *, package_root=None, probe=False, link_authorizations=N
 ENGINE_COPY = (
     "sbtd_upgrade.py",
     "sbtd_external_notices.py",
+    "sbtd_retirement_paths.py",
     "sbtd_upgrade_paths.py",
     "onboard_contracts.py",
     "sbtd_migration_files.py",

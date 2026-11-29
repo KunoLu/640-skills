@@ -206,6 +206,7 @@ def plan_recovery(
             previous=documents.get("apply_receipt"),
             deployment=documents.get("deployment_evidence"),
             cleanup=documents.get("cleanup_receipt"),
+            for_recovery=True,
         )
     except contracts.ContractError as error:
         if error.code != "state-conflict":
@@ -597,6 +598,7 @@ def apply_recovery(
         deployment=stage_documents.get("deployment_evidence"),
         cleanup=stage_documents.get("cleanup_receipt"),
         recovery=previous,
+        for_recovery=True,
     )
     stage_results = {
         "apply": _result_index(stage_documents.get("apply_receipt")),

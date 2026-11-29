@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -1083,6 +1084,109 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 self.assertEqual(
                     recovery.read_text(encoding="utf-8"), "previous payload"
                 )
+
+    def test_confirmed_reset_rejects_skill_drift_during_external_staging(self) -> None:
+        from onboard_contracts import canonical_json_bytes, operation_id, resource_id
+        from sbtd_migration_files import require_private_directory, snapshot
+        import sbtd_migration_files
+
+        onboard = self.load_onboard_module()
+        for changed in ("writing-for-agents", "diagnose"):
+            with self.subTest(changed=changed):
+                root = self.root / changed
+                skills = root / "skills"
+                launcher = skills / "sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+                launcher.parent.mkdir(parents=True)
+                launcher.write_text("old launcher\n", encoding="utf-8")
+                for name in ("diagnosing-bugs", "writing-for-agents"):
+                    self.write_valid_skill(skills / name, name, "before")
+                domain = root / "codex"
+                domain.mkdir()
+                config = domain / "config.toml"
+                config.write_text(
+                    '[mcp_servers.sbtd-graft]\ncommand = ' + json.dumps(sys.executable)
+                    + "\nargs = " + json.dumps([
+                        "-E", "-s", str(launcher), "mcp", "--node", str(root / "node"),
+                        "--entry", str(root / "cli.js"),
+                    ]) + '\nenv = { DO_NOT_TRACK = "1", DNT = "1" }\n',
+                    encoding="utf-8",
+                )
+                original_config = config.read_bytes()
+                vault = require_private_directory(root / "vault", create=True)
+                history = vault / "historical-result.json"
+                resource = resource_id("toml", str(config))
+                history.write_bytes(canonical_json_bytes({"graftWiring": {"operationResults": [{
+                    "phase": "deploy", "resource_id": resource,
+                    "operation_ids": [operation_id("deploy", resource, "graft-mcp")],
+                    "dependent_projects": [], "status": "succeeded", "error": None,
+                    "before": {"type": "absent", "checksum": None}, "backup_ref": None,
+                    "after": snapshot(config),
+                }]}}))
+                descriptor = vault / "descriptor.json"
+                binding = {"schema": "sbtd-retirement-evidence/1",
+                           "items": [{"kind": "operation-results", "path": str(history)}]}
+                descriptor.write_bytes(canonical_json_bytes({
+                    "schema_version": 1, "payload": binding,
+                    "descriptor_id": hashlib.sha256(canonical_json_bytes(binding)).hexdigest(),
+                }))
+                flags = [
+                    "--platform", "codex", "--global-skills-dir", str(skills), "--json",
+                    "--retirement-backup-root", str(vault), "--retirement-evidence", str(descriptor),
+                ]
+                stage = onboard.stage_external_skills
+
+                def change_during_staging(*args):
+                    staged = stage(*args)
+                    self.write_valid_skill(skills / changed, changed, "concurrent change")
+                    return staged
+
+                parser = onboard.build_parser()
+                environment = {
+                    key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP")
+                    if key in os.environ
+                }
+                environment.update(
+                    HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(domain),
+                    PATH=str(self.bin_dir), DO_NOT_TRACK="1",
+                )
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    stdout = io.StringIO()
+                    with contextlib.redirect_stdout(stdout):
+                        code = onboard.run("plan", parser.parse_args(["plan", "--action", "reset", *flags]))
+                    self.assertEqual(code, 0, stdout.getvalue())
+                    confirmation = json.loads(stdout.getvalue())["graftRetirement"]["confirmationId"]
+                    self.assertIsNotNone(confirmation)
+                    before = (skills / "diagnosing-bugs/SKILL.md").read_bytes()
+                    stdout = io.StringIO()
+                    with (
+                        mock.patch.object(onboard, "stage_external_skills", side_effect=change_during_staging),
+                        mock.patch.object(
+                            sbtd_migration_files, "rename_directory_exclusive",
+                            wraps=sbtd_migration_files.rename_directory_exclusive,
+                        ) as move,
+                        contextlib.redirect_stdout(stdout),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        code = onboard.run("reset", parser.parse_args([
+                            "reset", "--yes", "--confirm-retirement", confirmation, *flags,
+                        ]))
+
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(code, 4, payload)
+                self.assertEqual(
+                    payload["requiredExternalInstall"]["transaction"]["status"], "aborted-before-commit",
+                )
+                move.assert_not_called()
+                self.assertEqual((skills / "diagnosing-bugs/SKILL.md").read_bytes(), before)
+                self.assertIn(b"concurrent change", (skills / changed / "SKILL.md").read_bytes())
+                self.assertTrue(launcher.is_file())
+                self.assertFalse(config.exists())
+                retirement = payload["retirementResult"]
+                self.assertEqual(retirement["status"], "cleaned")
+                self.assertTrue(Path(retirement["receipt_path"]).is_file())
+                self.assertTrue(any(
+                    path.read_bytes() == original_config for path in vault.rglob("*") if path.is_file()
+                ))
 
     def test_stable_manifest_paths_cannot_escape_the_declared_root(self) -> None:
         onboard = self.load_onboard_module()

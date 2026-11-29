@@ -46,7 +46,6 @@ _DACL_CONTROL = 0x950F  # self-relative, defaulted, present, inheritance, protec
 _SACL_CONTROL = 0x2A30
 _FILE_INFORMATION_BASIC = 0
 _FILE_INFORMATION_RENAME = 3
-_FILE_INFORMATION_DISPOSITION = 4
 _FILE_STREAM_INFO = 7
 _NT_FILE_EA_INFORMATION = 7  # FILE_INFORMATION_CLASS, not FILE_INFO_BY_HANDLE_CLASS
 _FILE_ID_INFO = 18
@@ -417,8 +416,10 @@ def _rename_handle(handle: int, target: Path) -> None:
 
 
 def _delete_handle(handle: int, *, read_only: bool) -> None:
-    kind = _FILE_INFORMATION_DISPOSITION_EX if read_only else _FILE_INFORMATION_DISPOSITION
-    # DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE, or a plain BOOLEAN.
-    flags = ctypes.c_ulong(0x13) if read_only else ctypes.c_ubyte(1)
-    if not _win32().SetFileInformation(handle, kind, ctypes.byref(flags), ctypes.sizeof(flags)):
+    # Require POSIX disposition even for writable files. Legacy disposition
+    # can keep a delete-pending name visible while metadata handles survive.
+    flags = ctypes.c_uint32(0x03 | (0x10 if read_only else 0))
+    if not _win32().SetFileInformation(
+        handle, _FILE_INFORMATION_DISPOSITION_EX, ctypes.byref(flags), ctypes.sizeof(flags),
+    ):
         raise OSError("Windows file handle deletion failed")

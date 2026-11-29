@@ -29,6 +29,7 @@ import shlex
 import stat
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
+from codecs import BOM_UTF8
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -325,7 +326,9 @@ def _snapshot(path: Path) -> dict[str, Any]:
 def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         _fail("invalid-argument", "selections must be a mapping")
-    unknown = set(value) - {"host", "configs", "projects", "vault", "retiring_launchers", "omp_environ"}
+    unknown = set(value) - {
+        "host", "configs", "projects", "vault", "retiring_launchers", "replacement_roots", "omp_environ",
+    }
     if unknown:
         _fail("invalid-argument", "selections contain an unknown field")
     host = value.get("host")
@@ -341,7 +344,9 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
     configs = value.get("configs", [])
     projects = value.get("projects", [])
     launchers = value.get("retiring_launchers", [])
-    if any(isinstance(item, (str, bytes)) or not isinstance(item, Sequence) for item in (configs, projects, launchers)):
+    replacement_roots = value.get("replacement_roots", [])
+    if any(isinstance(item, (str, bytes)) or not isinstance(item, Sequence)
+           for item in (configs, projects, launchers, replacement_roots)):
         _fail("invalid-argument", "retirement selections are not the closed domain")
     parsed_configs = []
     seen: list[Path] = []
@@ -349,7 +354,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         if (
             not isinstance(item, Mapping)
             or not {"role", "path"} <= set(item)
-            or set(item) - {"role", "path", "aliases", "project_local", "omp_cwds", "omp_ignore_cwd"}
+            or set(item) - {"role", "path", "aliases", "project_local", "omp_cwds", "omp_ignore_cwd", "codex_cwds"}
         ):
             _fail("invalid-argument", "a selected config must name its role and path")
         role = item.get("role")
@@ -359,6 +364,12 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         project_local = item.get("project_local", False)
         if type(project_local) is not bool:
             _fail("invalid-argument", "project_local must be a boolean")
+        codex_cwds = item.get("codex_cwds", projects) if role == "codex-hooks" else ()
+        if (
+            ("codex_cwds" in item and role != "codex-hooks")
+            or isinstance(codex_cwds, (str, bytes)) or not isinstance(codex_cwds, Sequence)
+        ):
+            _fail("invalid-argument", "Codex hook observation needs absolute session directories")
         observation = None
         if omp_environ is not None and (role == "omp-mcp" or role == "codex-mcp" and "omp_cwds" in item):
             cwds = item.get("omp_cwds", ())
@@ -390,14 +401,18 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         parsed_configs.append({
             "role": role, "path": path, "aliases": parsed_aliases,
             "project_local": project_local, "omp_observation": observation,
+            "codex_cwds": tuple(str(_as_path(cwd, "Codex session cwd")) for cwd in codex_cwds),
         })
         seen.append(path)
     parsed_projects = []
     for item in projects:
         path = _as_path(item, "project root")
         target = path / "AGENTS.md"
-        if any(target.is_relative_to(other) or other.is_relative_to(target) for other in seen):
-            _fail("scope-conflict", "selected retirement targets must be distinct and non-nested")
+        if seen:
+            from sbtd_upgrade_paths import paths_overlap
+
+            if any(paths_overlap(target, other) for other in seen):
+                _fail("scope-conflict", "selected retirement targets must be distinct and non-nested")
         seen.append(target)
         parsed_projects.append(path)
     vault = value.get("vault")
@@ -407,6 +422,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         "projects": parsed_projects,
         "vault": None if vault is None else _as_path(vault, "vault"),
         "retiring_launchers": [str(_as_path(item, "retiring launcher")) for item in launchers],
+        "replacement_roots": sorted({str(_as_path(item, "replacement root")) for item in replacement_roots}),
     }
 
 
@@ -1247,7 +1263,9 @@ def _toml_document(raw: bytes) -> dict[str, Any]:
     return document.unwrap() if hasattr(document, "unwrap") else dict(document)
 
 
-def _json_document(raw: bytes) -> dict[str, Any]:
+def _json_document(raw: bytes, *, omp: bool = False) -> dict[str, Any]:
+    if omp:
+        raw = raw.removeprefix(BOM_UTF8)
     if not raw.strip():
         return {}
     document = _strict_json(raw)
@@ -1303,7 +1321,7 @@ def _foreign_same(before: Mapping[str, Any], after: Mapping[str, Any], table: st
 
 
 def _attribute_mcp(before: bytes | None, after: bytes, *, omp: bool, toml: bool) -> tuple[list[tuple[str, str]], bool] | None:
-    after_document = _toml_document(after) if toml else _json_document(after)
+    after_document = _toml_document(after) if toml else _json_document(after, omp=omp)
     table = _table_key(after_document, omp=omp)
     after_servers = _servers(after_document, omp=omp)
     if before is None:
@@ -1318,7 +1336,7 @@ def _attribute_mcp(before: bytes | None, after: bytes, *, omp: bool, toml: bool)
                 return None
             managed.append((key, launcher))
         return (managed, True) if managed else None
-    before_document = _toml_document(before) if toml else _json_document(before)
+    before_document = _toml_document(before) if toml else _json_document(before, omp=omp)
     if not _foreign_same(before_document, after_document, table):
         return None
     if table in before_document and table not in after_document and after_document.get(table) not in (None, {}):
@@ -1353,29 +1371,53 @@ def _group_hooks(group: Any) -> list[dict[str, Any]] | None:
     ):
         return None
     hooks = group.get("hooks", [])
-    if not isinstance(hooks, list) or any(
-        not isinstance(hook, dict) or not isinstance(hook.get("command"), str) for hook in hooks
-    ):
+    if not isinstance(hooks, list):
         return None
+    for hook in hooks:
+        if not isinstance(hook, dict):
+            return None
+        if hook.get("type") == "mcp_tool":
+            continue
+        variants = (hook.get("command"), hook.get("commandWindows"))
+        if not any(isinstance(value, str) for value in variants) or any(
+            value is not None and not isinstance(value, str) for value in variants
+        ):
+            return None
     return hooks
 
 
-def _hook_commands(document: Mapping[str, Any]) -> dict[str, list[str]]:
+def _hook_groups(document: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     hooks = document.get("hooks", {})
     if not isinstance(hooks, dict):
         _fail("invalid-config", "a selected Codex hooks table is malformed")
-    found: dict[str, list[str]] = {}
-    for event, groups in hooks.items():
+    for groups in hooks.values():
         if not isinstance(groups, list):
             _fail("invalid-config", "a selected Codex hook event is malformed")
-        commands = []
-        for group in groups:
-            entries = _group_hooks(group)
-            if entries is None:
-                _fail("invalid-config", "a selected Codex hook group is malformed")
-            commands.extend(item["command"] for item in entries)
-        found[event] = commands
-    return found
+        if any(_group_hooks(group) is None for group in groups):
+            _fail("invalid-config", "a selected Codex hook group is malformed")
+    return hooks
+
+
+def _effective_hook_command(hook: Mapping[str, Any]) -> str | None:
+    if hook.get("type") == "mcp_tool":
+        return None
+    windows = hook.get("commandWindows")
+    return windows if os.name == "nt" and windows is not None else hook.get("command")
+
+
+def _owned_hook_command(hook: Mapping[str, Any]) -> str | None:
+    # Windows overrides and foreign handler metadata were never written by rc.2.
+    if hook.get("type", "command") != "command" or hook.keys() - {"command", "timeout", "type"}:
+        return None
+    return hook.get("command")
+
+
+def _hook_commands(document: Mapping[str, Any]) -> dict[str, list[str]]:
+    return {
+        event: [command for group in groups for hook in group.get("hooks", [])
+                if (command := _effective_hook_command(hook)) is not None]
+        for event, groups in _hook_groups(document).items()
+    }
 
 
 def _strict_groups(groups: Any) -> list[str] | None:
@@ -1386,18 +1428,18 @@ def _strict_groups(groups: Any) -> list[str] | None:
         hooks = _group_hooks(group)
         if hooks is None:
             return None
-        commands.extend(hook["command"] for hook in hooks)
+        commands.extend(command for hook in hooks if (command := _owned_hook_command(hook)) is not None)
     return commands
 
 
-def _retained_hook_groups(groups: list, commands: set[str]) -> list[dict[str, Any]]:
+def _retained_hook_groups(groups: list, commands: set[str], *, keep_slots: bool = False) -> list[dict[str, Any]]:
     retained = []
     for group in groups:
         original = group.get("hooks", [])
-        hooks = [hook for hook in original if hook["command"] in commands]
+        hooks = [hook for hook in original if (command := _owned_hook_command(hook)) is None or command in commands]
         if not original:
             retained.append(group)
-        elif hooks:
+        elif hooks or keep_slots:
             retained.append({**group, "hooks": hooks})
     return retained
 
@@ -1413,7 +1455,11 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
         owned = []
         for event, groups in hooks.items():
             commands = _strict_groups(groups)
-            if not commands or len(commands) != len(set(commands)) or any(not group.get("hooks") for group in groups):
+            if (
+                not commands or len(commands) != len(set(commands))
+                or any(not group.get("hooks") for group in groups)
+                or len(commands) != sum(len(group["hooks"]) for group in groups)
+            ):
                 return None
             for command in commands:
                 identity = _hook_identity(command)
@@ -1438,7 +1484,7 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
             continue
         previous_commands = _strict_groups(previous)
         current_commands = _strict_groups(current)
-        if previous_commands is None or current_commands is None or previous_commands == current_commands:
+        if previous_commands is None or current_commands is None:
             return None
         previous_counts, current_counts = Counter(previous_commands), Counter(current_commands)
         shared = previous_counts.keys() & current_counts.keys()
@@ -1448,10 +1494,22 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
                    for command, count in counts.items() if command not in shared)
         ):
             return None
-        if not _same_value(_retained_hook_groups(previous, shared), _retained_hook_groups(current, shared)):
+        # rc.2 can rewrite a matcher's value in place for one exact owned handler.
+        rewrites = set()
+        for old_group, new_group in zip(previous, current):
+            handlers = new_group.get("hooks", [])
+            if len(handlers) != 1 or not _same_value(old_group.get("hooks", []), handlers):
+                continue
+            if _same_value(old_group, new_group):
+                continue
+            command = _owned_hook_command(handlers[0])
+            if command is not None and previous_counts[command] == current_counts[command] == 1:
+                rewrites.add(command)
+        unchanged = shared - rewrites
+        if not _same_value(_retained_hook_groups(previous, unchanged), _retained_hook_groups(current, unchanged)):
             return None
         for command in current_commands:
-            if command in shared:
+            if command in unchanged:
                 continue
             identity = _hook_identity(command)
             if identity is None or identity[0] != event:
@@ -1776,24 +1834,44 @@ def _matching_launcher_path(paths: set[str], retiring: set[str]) -> bool:
     return False
 
 
-def _launcher_token(values: Sequence[Any], retiring: set[str], *, cwd: Any = None) -> str | None:
+def _in_replacement(launcher: str, paths: set[str], roots: Sequence[Path]) -> bool:
+    if not roots or not paths:
+        return False
+    # Check both a removed alias and any physical launcher reached through it.
+    spellings = paths | {os.path.normpath(launcher)}
+    if not any(Path(path).name.casefold() == _LAUNCHER_NAME.casefold() for path in spellings):
+        return False
+    from sbtd_upgrade_paths import path_contains
+
+    return any(path_contains(Path(path), root) for path in spellings for root in roots)
+
+
+def _launcher_token(
+    values: Sequence[Any], retiring: set[str], *,
+    cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
+) -> str | None:
+    missing = None
     for value in values:
         if not isinstance(value, str) or not value or "\x00" in value:
             continue
-        if not _abs(value):
-            if not _abs(cwd):
-                continue
-            value = os.path.join(cwd, value)
-        paths = _launcher_paths(value)
-        if _matching_launcher_path(paths, retiring):
-            return value
-        if any(Path(Path(path).name) == Path(_LAUNCHER_NAME) for path in paths) and _presence(value) == "absent":
-            return value
-    return None
+        candidates = (value,) if _abs(value) else (os.path.join(cwd, value) for cwd in cwds)
+        for path in candidates:
+            paths = _launcher_paths(path)
+            if _matching_launcher_path(paths, retiring) or _in_replacement(path, paths, replacement_roots):
+                return path
+            if missing is None and any(Path(Path(p).name) == Path(_LAUNCHER_NAME) for p in paths):
+                if _presence(path) == "absent":
+                    missing = path
+    return missing
 
 
-def _points_at_retiring(launcher: str, retiring: set[str]) -> bool:
-    return bool(retiring) and _matching_launcher_path(_launcher_paths(launcher), retiring)
+def _points_at_retiring(
+    launcher: str, retiring: set[str], *, replacement_roots: Sequence[Path] = (),
+) -> bool:
+    if not retiring and not replacement_roots:
+        return False
+    paths = _launcher_paths(launcher)
+    return _matching_launcher_path(paths, retiring) or _in_replacement(launcher, paths, replacement_roots)
 
 
 def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
@@ -1813,7 +1891,8 @@ def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
 
 
 def _omp_dependency(
-    entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *, inherited_codex: bool,
+    entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *,
+    inherited_codex: bool, replacement_roots: Sequence[Path],
 ) -> tuple[str | None, bool]:
     """Resolve only launch tokens, using no ambient environment or shell."""
     if entry.get("type") in ("http", "sse") or (inherited_codex and entry.get("url")):
@@ -1838,18 +1917,15 @@ def _omp_dependency(
             cwd = _omp_path(cwd, observation.environ)
             unresolved |= cwd is None and any(isinstance(value, str) and not _abs(value) for value in values)
 
-    launcher = _launcher_token(values, retiring, cwd=cwd)
-    if launcher is None and not _abs(cwd):
-        for root in observation.cwds:
-            base = os.path.normpath(root / (cwd if isinstance(cwd, str) else ""))
-            launcher = _launcher_token(values, retiring, cwd=base)
-            if launcher is not None:
-                break
-    return launcher, unresolved
+    cwds = (cwd,) if _abs(cwd) else tuple(
+        os.path.normpath(root / (cwd if isinstance(cwd, str) else "")) for root in observation.cwds
+    )
+    return _launcher_token(values, retiring, cwds=cwds, replacement_roots=replacement_roots), unresolved
 
 
 def _watch(
     raw: bytes, role: str, retiring: set[str], *, observation: _OmpObservation | None = None,
+    codex_cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     """Split producer-shaped launchers from token hits. A name is not ownership."""
     recognized: list[tuple[str, str]] = []
@@ -1857,19 +1933,27 @@ def _watch(
     if role == "agents-fence":
         return recognized, pointed
     if role == "codex-hooks":
-        commands = _hook_commands(_json_document(raw))
-        for event, values in commands.items():
-            for command in values:
-                identity = _hook_identity(command)
-                if identity and identity[0] == event:
-                    recognized.append((_hook_entry(event, command), identity[1]))
-                else:
-                    launcher = _launcher_token(_hook_dependency_tokens(command) or [], retiring)
+        for event, groups in _hook_groups(_json_document(raw)).items():
+            for group in groups:
+                for hook in group.get("hooks", []):
+                    command = _effective_hook_command(hook)
+                    if command is None:
+                        continue
+                    owned_command = _owned_hook_command(hook)
+                    identity = _hook_identity(owned_command) if owned_command is not None else None
+                    if identity and identity[0] == event:
+                        recognized.append((_hook_entry(event, command), identity[1]))
+                        continue
+                    launcher = _launcher_token(
+                        _hook_dependency_tokens(command) or [], retiring,
+                        cwds=codex_cwds, replacement_roots=replacement_roots,
+                    )
                     if launcher:
-                        pointed.append((_hook_entry(event, command), launcher))
+                        entry = _hook_entry(event, command) if owned_command is not None else f"{event}:{_digest(hook)}"
+                        pointed.append((entry, launcher))
         return recognized, pointed
     omp = role == "omp-mcp"
-    document = _toml_document(raw) if role == "codex-mcp" else _json_document(raw)
+    document = _toml_document(raw) if role == "codex-mcp" else _json_document(raw, omp=omp)
     for key, entry in _servers(document, omp=omp).items():
         if not isinstance(entry, Mapping):
             continue
@@ -1879,7 +1963,9 @@ def _watch(
             recognized.append((key, launcher))
             continue
         if observation is not None:
-            launcher, unresolved = _omp_dependency(plain, retiring, observation, inherited_codex=not omp)
+            launcher, unresolved = _omp_dependency(
+                plain, retiring, observation, inherited_codex=not omp, replacement_roots=replacement_roots,
+            )
             if launcher is not None or unresolved:
                 pointed.append((key, launcher))
             if launcher is not None or unresolved or not observation.native_codex:
@@ -1888,7 +1974,10 @@ def _watch(
         args = plain.get("args")
         if isinstance(args, list):
             values.extend(args)
-        launcher = _launcher_token(values, retiring, cwd=plain.get("cwd"))
+        cwd = plain.get("cwd")
+        launcher = _launcher_token(
+            values, retiring, cwds=(cwd,) if _abs(cwd) else (), replacement_roots=replacement_roots,
+        )
         if launcher:
             pointed.append((key, launcher))
     return recognized, pointed
@@ -1906,7 +1995,7 @@ def _host_role(candidate: Mapping[str, Any]) -> str:
 
 
 def _json_drop(raw: bytes, table: str, keys: Sequence[str]) -> bytes | None:
-    document = _json_document(raw)
+    document = _json_document(raw, omp=True)
     if not isinstance(document.get(table), dict):
         return None
     edited = {key: value for key, value in document.items() if key != table}
@@ -1917,8 +2006,10 @@ def _json_drop(raw: bytes, table: str, keys: Sequence[str]) -> bytes | None:
 
 
 def _json_like(raw: bytes, document: Mapping[str, Any], edited: Mapping[str, Any]) -> bytes | None:
+    prefix = BOM_UTF8 if raw.startswith(BOM_UTF8) else b""
+    raw = raw.removeprefix(prefix)
     if canonical_json_bytes(document) == raw:
-        return canonical_json_bytes(edited)
+        return prefix + canonical_json_bytes(edited)
     text = json.dumps(document, indent=2, ensure_ascii=False)
     if raw.endswith(b"\n"):
         text += "\n"
@@ -1927,7 +2018,7 @@ def _json_like(raw: bytes, document: Mapping[str, Any], edited: Mapping[str, Any
     rendered = json.dumps(edited, indent=2, ensure_ascii=False)
     if raw.endswith(b"\n"):
         rendered += "\n"
-    return rendered.encode()
+    return prefix + rendered.encode()
 
 
 def _toml_drop(raw: bytes, table: str, keys: Sequence[str]) -> bytes | None:
@@ -1959,7 +2050,7 @@ def _toml_drop(raw: bytes, table: str, keys: Sequence[str]) -> bytes | None:
 
 def _drop_hooks(raw: bytes, keys: Sequence[str]) -> bytes | None:
     document = _json_document(raw)
-    hooks = document["hooks"]
+    hooks = _hook_groups(document)
     removed = set(keys)
     edited = dict(document)
     edited["hooks"] = {}
@@ -1968,10 +2059,21 @@ def _drop_hooks(raw: bytes, keys: Sequence[str]) -> bytes | None:
         if commands is None:
             return None
         kept = {command for command in commands if _hook_entry(event, command) not in removed}
-        remaining = _retained_hook_groups(groups, kept)
-        if remaining or not groups:
-            edited["hooks"][event] = remaining
+        # Empty groups retain the positions of later foreign groups.
+        edited["hooks"][event] = _retained_hook_groups(groups, kept, keep_slots=True)
     return _json_like(raw, document, edited)
+
+
+def _foreign_hook_slots(raw: bytes, keys: set[str]) -> dict[tuple[str, int, int], list[Any]]:
+    result = {}
+    for event, groups in _hook_groups(_json_document(raw)).items():
+        for group_index, group in enumerate(groups):
+            matcher = {key: value for key, value in group.items() if key != "hooks"}
+            for hook_index, hook in enumerate(group.get("hooks", [])):
+                command = _owned_hook_command(hook)
+                if command is None or _hook_entry(event, command) not in keys:
+                    result[event, group_index, hook_index] = [matcher, hook]
+    return result
 
 
 def _selective_remove(live: bytes, role: str, keys: Sequence[str]) -> bytes | None:
@@ -1984,23 +2086,28 @@ def _selective_remove(live: bytes, role: str, keys: Sequence[str]) -> bytes | No
 
 def _safe_retired(
     original: bytes, live: bytes, role: str, keys: Sequence[str], retiring: set[str],
-    *, replacement: Any = None,
+    *, replacement: Any = None, replacement_roots: Sequence[Path] = (), codex_cwds: Sequence[str] = (),
 ) -> bytes | None:
-    recognized_live, _ = _watch(live, role, retiring)
+    watch_context = {"replacement_roots": replacement_roots, "codex_cwds": codex_cwds}
+    recognized_live, _ = _watch(live, role, retiring, **watch_context)
     live_entries = set(recognized_live)
+    hook_keys = set(keys)
+    foreign_hooks = _foreign_hook_slots(live, hook_keys) if role == "codex-hooks" else None
 
     def safe(rendered: bytes) -> bool:
-        recognized, pointed = _watch(rendered, role, retiring)
+        if foreign_hooks is not None and not _same_value(foreign_hooks, _foreign_hook_slots(rendered, hook_keys)):
+            return False
+        recognized, pointed = _watch(rendered, role, retiring, **watch_context)
         return not (pointed or set(recognized) - live_entries or any(
-            entry in keys or _points_at_retiring(launcher, retiring) or _presence(launcher) == "absent"
+            entry in keys or _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
+            or _presence(launcher) == "absent"
             for entry, launcher in recognized
         ))
 
     replace_key = False
     if role in {"omp-mcp", "codex-mcp"}:
         omp = role == "omp-mcp"
-        parse = _json_document if omp else _toml_document
-        previous_document = parse(original)
+        previous_document = _json_document(original, omp=True) if omp else _toml_document(original)
         previous = _servers(previous_document, omp=omp)
         replace_key = bool(previous.keys() & set(keys))
         if replace_key:
@@ -2012,7 +2119,8 @@ def _safe_retired(
             ):
                 return None
             old = previous[_GLOBAL_KEY]
-            new = _servers(parse(live), omp=omp)[_GLOBAL_KEY]
+            live_document = _json_document(live, omp=True) if omp else _toml_document(live)
+            new = _servers(live_document, omp=omp)[_GLOBAL_KEY]
             launcher = _mcp_launcher(_GLOBAL_KEY, new, omp=omp)
             if not isinstance(old, dict) or not launcher or replacement != [launcher, _digest(old), _digest(new)]:
                 return None
@@ -2062,8 +2170,14 @@ def _retired_from_candidate(original: bytes, live: bytes, candidate: Mapping[str
         _fail("binding-violation", "retirement candidate entries differ from the proved changes")
     retiring = _retiring_paths(candidate.get("retiring_launchers", []))
     replacement = candidate.get("mcp_replacement") if candidate.get("evidence_kind") == "upgrade-plan-apply" else None
-    rendered = _safe_retired(original, live, role, keys, retiring, replacement=replacement)
+    rendered = _safe_retired(
+        original, live, role, keys, retiring, replacement=replacement,
+        replacement_roots=tuple(_as_path(root, "replacement root") for root in candidate.get("replacement_roots", [])),
+        codex_cwds=candidate.get("codex_cwds", ()),
+    )
     if rendered is None:
+        if role == "codex-hooks":
+            _fail("unsupported-operation", "retirement cannot preserve foreign hook trust or would leave a launcher dependency")
         _fail("unsupported-operation", "retirement would leave or restore obsolete Graft instructions or a launcher dependency")
     return rendered
 
@@ -2078,6 +2192,8 @@ def _classify_file(
     *,
     project_local: bool = False,
     observation: _OmpObservation | None = None,
+    codex_cwds: Sequence[str] = (),
+    replacement_roots: Sequence[Path] = (),
 ) -> list[dict[str, Any]]:
     mode = _mode(path)
     live = {"type": "file", "checksum": _sha(raw)}
@@ -2139,12 +2255,14 @@ def _classify_file(
     if proven and original is not None and not created_only and role != "agents-fence":
         file_safe = _safe_retired(
             original, raw, role, [entry for entry, _launcher in entries], retiring,
-            replacement=proof.get("mcp_replacement"),
+            replacement=proof.get("mcp_replacement"), replacement_roots=replacement_roots, codex_cwds=codex_cwds,
         )
         if file_safe is None:
             replay_blocked = True
             proven = False
-    recognized_live, pointed = _watch(raw, role, retiring, observation=observation)
+    recognized_live, pointed = _watch(
+        raw, role, retiring, observation=observation, codex_cwds=codex_cwds, replacement_roots=replacement_roots,
+    )
     shown = {entry: launcher for entry, launcher in recognized_live}
     shown.update({entry: launcher for entry, launcher in pointed})
     recognized_names = {entry for entry, _launcher in entries}
@@ -2161,9 +2279,10 @@ def _classify_file(
         if proven and (not upgrade_launcher or not launcher or upgrade_launcher == launcher)
     }
     unresolved = {entry for entry, launcher in pointed if launcher is None}
-    risks = (unresolved if retiring else set()) | {
+    risks = (unresolved if retiring or replacement_roots else set()) | {
         entry for entry, launcher in shown.items()
-        if launcher and (_points_at_retiring(launcher, retiring) or _presence(launcher) == "absent")
+        if launcher and (_points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
+                         or _presence(launcher) == "absent")
     }
     # One atomic edit may preserve safe unowned siblings, never a live unsafe dependency.
     whole_file_writable = not (risks - writable)
@@ -2191,6 +2310,8 @@ def _classify_file(
         elif replay_blocked:
             status = "unproven"
             reason = "retirement would leave or restore an older launcher dependency"
+            if role == "codex-hooks":
+                reason = "retirement cannot preserve foreign hook trust or would leave a launcher dependency"
         elif entry in unresolved:
             status, reason = "unproven", "an OMP launch path could not be resolved safely"
         else:
@@ -2203,7 +2324,7 @@ def _classify_file(
         desired = {"type": "absent", "checksum": None} if action == "remove-file" else (
             {"type": "file", "checksum": _sha(file_safe)} if action == "edit" and file_safe is not None else None
         )
-        items.append(_item(
+        item = _item(
             role="fixed-root-mcp" if entry in recognized_names and entry.startswith(f"{_GLOBAL_KEY}-") else role,
             path=str(path), entry=entry, status=status, reason=reason, write=this_write and whole_file_writable,
             global_effect=role != "agents-fence" and not project_local,
@@ -2215,7 +2336,10 @@ def _classify_file(
             body="remove" if action == "remove-file" else "preserve",
             points=entry in risks,
             backup_ref=None if not this_write or not proof or proof.get("conflict") else proof.get("backup_ref"),
-        ))
+        )
+        if item["write_authority"] and codex_cwds:
+            item["codex_cwds"] = list(codex_cwds)
+        items.append(item)
     return items
 
 
@@ -2272,7 +2396,7 @@ def inspect_retirement(
 ) -> dict[str, Any]:
     """Read-only report. A missing file is absent; a link is not."""
     parsed = _selections(selections)
-    if not parsed["configs"] and not parsed["projects"] and not evidence and not parsed["retiring_launchers"]:
+    if not any(parsed[key] for key in ("configs", "projects", "retiring_launchers", "replacement_roots")) and not evidence:
         return _blank()
     vault = parsed["vault"]
     if vault is not None or evidence:
@@ -2282,6 +2406,7 @@ def inspect_retirement(
         _overlap(vault, parsed)
     proofs, descriptor = _load_evidence(evidence, parsed, vault)
     retiring = _retiring_paths(parsed["retiring_launchers"])
+    replacement_roots = tuple(map(Path, parsed["replacement_roots"]))
     items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     for config in parsed["configs"]:
@@ -2293,6 +2418,7 @@ def inspect_retirement(
                 config["path"], config["role"], raw,
                 None if config["project_local"] else _proof_for(proofs, str(config["path"])),
                 retiring, errors, project_local=config["project_local"], observation=config["omp_observation"],
+                codex_cwds=config["codex_cwds"], replacement_roots=replacement_roots,
             ))
         except ContractError as error:
             if error.code != "invalid-config":
@@ -2314,14 +2440,17 @@ def inspect_retirement(
         manual=_manual(parsed["projects"]),
         evidence_descriptor=descriptor,
         retiring_launchers=list(parsed["retiring_launchers"]),
+        **({"replacement_roots": parsed["replacement_roots"]} if replacement_roots else {}),
     )
     return report
 
 
-def _candidate(group: Sequence[Mapping[str, Any]], launchers: Sequence[str]) -> dict[str, Any] | None:
+def _candidate(
+    group: Sequence[Mapping[str, Any]], launchers: Sequence[str], replacement_roots: Sequence[str],
+) -> dict[str, Any] | None:
     first = group[0]
     if any(any(item.get(key) != first.get(key) for key in (
-        "action", "before", "desired", "mode", "backup_ref", "backup_copy",
+        "action", "before", "desired", "mode", "backup_ref", "backup_copy", "codex_cwds",
     )) for item in group[1:]):
         return None
     path = Path(str(first["path"]))
@@ -2368,6 +2497,8 @@ def _candidate(group: Sequence[Mapping[str, Any]], launchers: Sequence[str]) -> 
         **({"windows_acl_digest": acl_digest} if os.name == "nt" else {}),
         **({"posix_owner": [observed.st_uid, observed.st_gid]} if os.name == "posix" else {}),
         **({"retiring_launchers": list(launchers)} if launchers else {}),
+        **({"replacement_roots": list(replacement_roots)} if replacement_roots else {}),
+        **({"codex_cwds": first["codex_cwds"]} if "codex_cwds" in first else {}),
         "before": first.get("before"),
         "desired": first.get("desired"),
         "recorded_after": first.get("recorded_after"),
@@ -2405,7 +2536,7 @@ def render_candidates(report: Mapping[str, Any], *, purpose: str) -> dict[str, A
             preserved.extend(group)
             continue
         preserved.extend(unchanged)
-        candidate = _candidate(writable, report.get("retiring_launchers") or [])
+        candidate = _candidate(writable, report.get("retiring_launchers") or [], report.get("replacement_roots") or [])
         if candidate is None:
             drifted = True
             preserved.extend(writable)
@@ -3115,7 +3246,7 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             prior = seen.get(item["id"])
             if prior is not None and any(not _same_value(prior.get(key), item.get(key)) for key in (
                 "status", "write_authority", "path", "entry", "windows_acl_digest",
-                "mode", "before", "recorded_after", "desired", "action",
+                "mode", "before", "recorded_after", "desired", "action", "codex_cwds",
             )):
                 _fail("state-conflict", "retirement reports disagree on one entry")
             if prior is not None and prior.get("backup_copy") != item.get("backup_copy"):
@@ -3128,6 +3259,8 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 seen[item["id"]] = {**prior, "at_risk": True}
         merged["errors"].extend(report.get("errors") or [])
         merged["retiring_launchers"].extend(report.get("retiring_launchers") or [])
+        if report.get("replacement_roots"):
+            merged.setdefault("replacement_roots", []).extend(report["replacement_roots"])
         for entry in report.get("manual") or []:
             manual.setdefault(canonical_json_bytes(entry), entry)
         if report.get("evidence_descriptor"):
@@ -3135,6 +3268,8 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     merged["items"] = sorted(seen.values(), key=lambda item: (item["path"], item["role"], item["entry"]))
     merged["manual"] = [manual[key] for key in sorted(manual)]
     merged["retiring_launchers"] = sorted(set(merged["retiring_launchers"]))
+    if "replacement_roots" in merged:
+        merged["replacement_roots"] = sorted(set(merged["replacement_roots"]))
     merged["evidence_descriptor"] = descriptors[0] if len(descriptors) == 1 else None
     if len(descriptors) > 1:
         merged["evidence_descriptors"] = descriptors

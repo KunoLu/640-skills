@@ -25,9 +25,12 @@ MACOS_MODULES = UPGRADE_MODULES + (
 )
 MACOS_CASES = (
     "test_sbtd_migration_files.MigrationFileTests.test_posix_restore_refuses_unrecorded_or_unreplayable_owner",
+    "test_global_mcp_installation.GlobalRetirementTests.test_reset_refuses_vault_inside_case_alias_of_replaced_skill",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_omp_directory_alias_edits_once_and_rolls_back",
 )
+
 WINDOWS_CASES = (
+    "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_upgrade_protects_distinct_case_selected_configuration_paths",
     "test_sbtd_omp_agents_target.BuildOperationsTargetTests.test_profile_targets_profile_agent_dir",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_junction_is_rejected_before_snapshot_or_copy_reads_target",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_private_directory_acl_gateway",

@@ -25,9 +25,9 @@ def _private_path(value: str | None) -> Path | None:
     return path
 
 
-def _reset_retirement_view(selections, evidence, *, environ, home=None):
+def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpose="reset"):
     from sbtd_cleanup_legacy import _home, _inspect_graft, _retirement
-    from sbtd_upgrade_hosts import _registration_observations
+    from sbtd_upgrade_hosts import _registration_observations, _same_file_entry
 
     home = _home(environ) if home is None else home
     context = {"HOME": str(home), "USERPROFILE": str(home)}
@@ -36,20 +36,27 @@ def _reset_retirement_view(selections, evidence, *, environ, home=None):
         selected = {**selections, "omp_environ": context, "configs": [
             {**row, "omp_cwds": list(selections["projects"])} for row in selections["configs"]
         ]}
-    report = _inspect_graft(selected, evidence)
+    elif selections["host"] == "codex":
+        selected = {**selections, "configs": [
+            {**row, "codex_cwds": list(selections["projects"])} if row["role"] == "codex-hooks" else row
+            for row in selections["configs"]
+        ]}
+    report = _inspect_graft(selected, evidence, allow_observer_overlap=purpose != "reset")
     module = _retirement()
     if not isinstance(report, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
     host = selections["host"]
-    paths: set[Path] = set()
+    paths: set[str] = set()
     if host in {"codex", "omp"}:
         primary = next((Path(row["path"]) for row in selections["configs"]
                         if row["role"] == "omp-mcp"), None)
         configs, paths = _registration_observations(
             host, primary, [Path(root) for root in selections["projects"]], home=home, environ=environ,
         )
-        explicit_configs = {Path(row["path"]) for row in selections["configs"]}
-        configs = [row for row in configs if Path(row["path"]) not in explicit_configs]
+        explicit_configs = [Path(row["path"]) for row in selections["configs"]]
+        configs = [row for row in configs if not any(
+            _same_file_entry(Path(row["path"]), primary_path) for primary_path in explicit_configs
+        )]
         if configs:
             observation = module.inspect_retirement(
                 selections={**selected, "host": None, "configs": configs, "projects": []},
@@ -57,7 +64,7 @@ def _reset_retirement_view(selections, evidence, *, environ, home=None):
             )
             if observation.get("items") or observation.get("errors"):
                 report = module.merge_reports([report, observation])
-    view = module.render_candidates(report, purpose="reset")
+    view = module.render_candidates(report, purpose=purpose)
     if not isinstance(view, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
     return report, view, paths
@@ -65,11 +72,11 @@ def _reset_retirement_view(selections, evidence, *, environ, home=None):
 
 def preview(
     args, *, action, operations, skills_root: Path, home: Path, environ, plan_entries,
-    directory_effects=None, baseline=None, developer_plan=None,
+    directory_effects=None, baseline=None, developer_plan=None, menu_target: Path | None = None,
 ):
     """Return disclosure, execution data, and suppressed operation indexes. No writes."""
     try:
-        from sbtd_cleanup_legacy import _domain_paths, _retirement_view, _safe_path
+        from sbtd_cleanup_legacy import _domain_paths, _safe_path
 
         roots = []
         # A non-reset preflight does not inspect excluded project rules.
@@ -91,14 +98,13 @@ def preview(
             index: op.target.resolve()
             for index, op in enumerate(operations) if not op.same_location
         }
-        directories = {
-            path for index, path in write_targets.items() if operations[index].kind == "dir"
-        }
         directory_effects = directory_effects or {}
-        directories.update(path.resolve() for path in directory_effects)
+        directory_names = {str(path) for index, path in write_targets.items() if operations[index].kind == "dir"}
+        directory_names.update(str(path.resolve()) for path in directory_effects)
+        directories = tuple(Path(name) for name in sorted(directory_names))
         if vault is not None and any(
-            vault.is_relative_to(target) or target.is_relative_to(vault)
-            for target in directories.union(write_targets.values())
+            path_contains(vault, target) or path_contains(target, vault)
+            for target in (*directories, *write_targets.values())
         ):
             raise ValueError("retirement backup root overlaps an installation target")
         configs = _domain_paths(host, home, environ)
@@ -112,32 +118,34 @@ def preview(
         )
         selections = {"host": host, "configs": configs, "projects": [str(p) for p in roots],
                       "vault": str(vault) if vault else None, "retiring_launchers": replaced}
-        evidence = [{"kind": "descriptor", "path": str(descriptor)}] if descriptor else []
-        observed_paths: set[Path] = set()
         if action == "reset":
-            report, render, observed_paths = _reset_retirement_view(selections, evidence, environ=environ, home=home)
-        else:
-            report, render = _retirement_view(
-                selections, evidence, purpose="check" if action == "check" else "plan",
-            )
+            selections["replacement_roots"] = sorted(map(str, directories))
+        evidence = [{"kind": "descriptor", "path": str(descriptor)}] if descriptor else []
+        purpose = action if action in {"reset", "check"} else "plan"
+        report, render, observed_paths = _onboard_retirement_view(
+            selections, evidence, environ=environ, home=home, purpose=purpose,
+        )
         candidates = render["candidates"] if action == "reset" else []
         # A proven project fence is a selective write. Installing a whole
         # template afterwards would destroy both the user's rules and rollback.
-        project_rules = {root / "AGENTS.md" for root in roots}
-        config_paths = {Path(item["path"]) for item in configs if os.path.lexists(item["path"])}
+        project_rules = [root / "AGENTS.md" for root in roots]
+        watched = set(observed_paths) | {str(item["path"]) for item in (*configs, *report["items"])}
         if host == "omp":
-            config_paths.update(
-                path for config in configs
-                if os.path.lexists(path := Path(config["path"]).with_name(".mcp.json"))
-            )
-        watched = config_paths | observed_paths | {Path(item["path"]) for item in report["items"]}
-        watched_targets = {path.resolve() for path in watched}
-        watched_files = watched | {path for path in project_rules if os.path.lexists(path)}
+            watched.update(str(Path(config["path"]).with_name(".mcp.json")) for config in configs)
+        if menu_target is not None:
+            watched.add(str(menu_target))
+        watched_targets = [Path(name).resolve() for name in watched]
+        if menu_target is not None:
+            watched_targets.append(menu_target)
+        watched_files = watched | {str(path) for path in project_rules if os.path.lexists(path)}
         directory_overlaps = [
-            {"installationTarget": str(target), "retirementPath": str(path)}
-            for target in sorted(directories)
-            for path in sorted(watched_files)
-            if action == "reset" and path_contains(path.resolve(), target)
+            {"installationTarget": str(target), "retirementPath": name}
+            for target in directories
+            for name in sorted(watched_files)
+            if action == "reset" and (
+                path_contains(Path(name).resolve(), target)
+                or name == str(menu_target) and path_contains(Path(name), target)
+            )
         ]
         fences = {
             Path(candidate["path"]).resolve() for candidate in candidates

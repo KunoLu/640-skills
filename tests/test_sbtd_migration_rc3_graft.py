@@ -117,6 +117,69 @@ class LineageHopTests(unittest.TestCase):
         self.assertNotIn("assets/graft-build-policy.json", _CURRENT_RUNTIME_FILES)
         self.assertIn("scripts/sbtd_graft_deployment.py", _HISTORICAL_RUNTIME_FILES)
 
+    def test_completed_apply_only_history_needs_exact_signed_recovery_hop(self):
+        from sbtd_migration_plan import plan_migration
+        from sbtd_recovery import apply_recovery, plan_recovery
+        from tests.test_sbtd_codex_deployment import _isolated_home
+        from tests.test_sbtd_migration_apply import legacy_project
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = legacy_project(base, "project")
+            home, vault, evidence = (base / name for name in ("home", "vault", "evidence"))
+            for path in (home, vault, evidence):
+                path.mkdir(mode=0o700)
+            predecessor = {"onboard": RC2_ONBOARD, "graft": ARCHIVED_GRAFT_PIN}
+            current = runtime_versions()
+            key, public, pair = _install_lineage(base / "trust", RC2_ONBOARD, current["onboard"])
+            original_ignore = (root / ".gitignore").read_bytes()
+            manifest_path = evidence / "manifest.json"
+            with mock.patch.dict(os.environ, _isolated_home(home, home / ".codex", home / ".agent/skills")):
+                with mock.patch("sbtd_migration.runtime_versions", return_value=predecessor):
+                    draft = plan_migration([root], vault, "fixture", None, tool_versions={"onboard": RC2_ONBOARD})
+                    # A retained rc.2 envelope contains the historical pin; the
+                    # current plan command intentionally cannot mint this shape.
+                    manifest = seal_document("manifest", {**draft["payload"], "tool_versions": predecessor})
+                    manifest_path.write_bytes(canonical_json_bytes(manifest))
+                    applied, code = apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
+                self.assertEqual((code, applied["status"]), (0, "applied"), applied)
+                self.assertFalse(legacy_graft_operations(manifest["payload"]))
+                apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+                apply_path = evidence / f"apply-{apply_id}.json"
+                with (
+                    mock.patch("sbtd_migration._LINEAGE_PUBLIC_KEY", public),
+                    mock.patch("sbtd_migration._LINEAGE_DOCUMENT", pair),
+                ):
+                    authorized = pair.read_bytes()
+                    wrong_successor = "runtime-sha256:" + "f" * 64
+                    signed_bytes = _lineage_signed_bytes(RC2_ONBOARD, wrong_successor)
+                    wrong = json.loads(signed_bytes)
+                    wrong["signature"] = base64.b64encode(key.sign(signed_bytes)).decode("ascii")
+                    pair.write_bytes(canonical_json_bytes(wrong))
+                    with self.assertRaises(ContractError) as wrong_hop:
+                        plan_recovery(manifest_path, apply_receipt_path=apply_path)
+                    self.assertEqual(wrong_hop.exception.code, "version-conflict")
+                    pair.write_bytes(authorized)
+                    before = snapshot(base)
+                    with self.assertRaises(ContractError) as retry:
+                        apply_migration(
+                            manifest_path, previous_receipt_path=apply_path,
+                            confirmed=True, no_routing_approvals=True,
+                        )
+                    self.assertEqual(retry.exception.code, "version-conflict")
+                    planned, code = plan_recovery(manifest_path, apply_receipt_path=apply_path)
+                    self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                    self.assertEqual(snapshot(base), before)
+                    plan = planned["recovery"]["plan"]
+                    self.assertEqual({step["phase"] for step in plan["payload"]["steps"]}, {"apply"})
+                    plan_path = evidence / "recovery-plan.json"
+                    plan_path.write_bytes(canonical_json_bytes(plan))
+                    restored, code = apply_recovery(plan_path, confirm_recovery=plan["plan_id"])
+                    self.assertEqual((code, restored["status"]), (0, "restored"), restored)
+            self.assertEqual((root / ".gitignore").read_bytes(), original_ignore)
+            self.assertFalse((root / ".sbtd/developer").exists())
+            self.assertEqual(manifest_path.read_bytes(), canonical_json_bytes(manifest))
+
 
 class NewPlanTests(unittest.TestCase):
     def test_new_plan_declares_no_graft_operations(self):
@@ -706,10 +769,19 @@ class ArchivedDeclarationTests(unittest.TestCase):
             # The rc.2 catalog resolved AGENTS.md before sealing the copy;
             # a resolved mirror need not be an immediate agent sibling.
             nested_rules = configure(
-                omp_home / "resolved" / "rules" / "AGENTS.md", "markdown", "global-rules",
+                omp_home / "resolved" / "rules" / "approved-omp-rules.md", "markdown", "global-rules",
             )
             nested_rules["change"] = rules["change"]
             nested_rules["ownership"] = rules["ownership"]
+            wrong_template = {
+                **nested_rules["change"]["source_ref"],
+                "state": {"type": "file", "checksum": "f" * 64},
+            }
+            unpinned_rules = {
+                **nested_rules,
+                "change": {"kind": "copy-file", "source_ref": wrong_template},
+                "ownership": {"kind": "template-source", "reference": wrong_template},
+            }
             skills = []
             for name in SKILL_SOURCES:
                 skill = configure(skills_root / name, "directory", "whole-resource")
@@ -798,6 +870,11 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         "scope-conflict", "selected MCP siblings",
                     ),
                     (sealed("codex", (mcp, custom_rules)), "ownership-conflict", "unrecognized customized content"),
+                    (
+                        sealed("omp", (omp_mcp, {**rules, "change": unpinned_rules["change"],
+                                                 "ownership": unpinned_rules["ownership"]}, unpinned_rules)),
+                        "ownership-conflict", "archived template",
+                    ),
                     (sealed("codex", (mcp, rules), copies=[]), "semantic-violation", "installation"),
                     (sealed("codex", (mcp, rules), copies=skills[:-1]), "semantic-violation", "installation"),
                     (sealed("codex", (mcp,)), "semantic-violation", "global rules set"),
@@ -819,7 +896,8 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 alias = Path(skipped["target"])
                 source = Path(skipped["change"]["source_ref"]["path"])
                 skills_root.mkdir()
-                alias.symlink_to(os.path.relpath(source, skills_root), target_is_directory=True)
+                relative = os.path.relpath(source, skills_root)
+                alias.symlink_to(Path("..", skills_root.name, relative), target_is_directory=True)
                 narrow = sealed("codex", (mcp, rules), copies=skills[:-1])
                 validate_deployment_declarations(narrow, readonly_legacy=True)
                 alias.unlink()
@@ -1153,6 +1231,34 @@ class PublicVerifyTests(unittest.TestCase):
                 target.chmod(initial_mode)
             self.assertEqual(target.read_bytes(), before)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX unreadable directory")
+    def test_stable_type_drift_does_not_need_replacement_bytes(self):
+        if os.geteuid() == 0:
+            self.skipTest("mode 0000 does not deny directory reads by root")
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_completed_historical(Path(directory).resolve(), drift=False)
+            alpha, beta = built["roots"]
+            target = alpha / "AGENTS.md"
+            target.unlink()
+            target.mkdir()
+            target.chmod(0o000)
+            try:
+                with self.assertRaises(PermissionError):
+                    list(target.iterdir())
+                envelope, code = _verify({**built, "attestation": None})
+                self.assertEqual((code, envelope["status"]), (3, "failed"), envelope)
+                payload = envelope["migration"]["verification"]["payload"]
+                rows = {row["target"]: row for row in payload["legacy_resources"]}
+                row = rows[str(target)]
+                self.assertEqual((row["bytes"], row["mode"], row["status"]), ("differ", "absent", "drifted"))
+                self.assertIn("type", row["reason"])
+                self.assertEqual(rows[str(beta / "AGENTS.md")]["bytes"], "match")
+                project = next(p for p in payload["projects"] if p["root"] == str(alpha))
+                self.assertNotIn(str(target), {asset["path"] for asset in project["retained_assets"]})
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o000)
+            finally:
+                target.chmod(0o700)
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX permission bits")
     def test_graph_root_mode_match_does_not_prove_nested_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1204,6 +1310,29 @@ class PublicVerifyTests(unittest.TestCase):
                 ))
             self.assertEqual(rows[str(alpha / "graft")]["bytes"], "match")
             self.assertEqual(rows[str(beta / "graft")]["status"], "drifted")
+
+    def test_symlinked_historical_target_leaves_managed_referent_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_completed_historical(Path(directory).resolve(), drift=True)
+            alpha, beta = built["roots"]
+            target, referent = alpha / "AGENTS.md", alpha / "graft"
+            target.unlink()
+            try:
+                target.symlink_to(referent, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symlinks are unavailable: {error}")
+            link_text = target.readlink()
+            envelope, code = _verify(built)
+            self.assertEqual((code, envelope["status"]), (3, "failed"), envelope)
+            payload = envelope["migration"]["verification"]["payload"]
+            rows = {row["target"]: row for row in payload["legacy_resources"]}
+            self.assertEqual(len(rows), 4)
+            self.assertEqual((rows[str(target)]["bytes"], rows[str(target)]["status"]),
+                             ("unreadable", "not-verified"))
+            self.assertIn("unsafe or ambiguous", rows[str(target)]["reason"])
+            self.assertEqual(rows[str(referent)]["bytes"], "match")
+            self.assertEqual(rows[str(beta / "graft")]["status"], "drifted")
+            self.assertEqual(target.readlink(), link_text)
 
     def test_historical_signed_body_is_checked_even_when_the_receipt_agrees(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1486,10 +1615,10 @@ class PublicVerifyTests(unittest.TestCase):
                     self.assertEqual(rows[str(target)]["bytes"], "unreadable")
                     self.assertEqual(rows[str(target)]["status"], "not-verified")
 
-            def unreadable(path: Path, *, mode: bool = False, mode_only_for: str | None = None):
+            def unreadable(path: Path, *, mode: bool = False, **kwargs):
                 if path in {route, agents}:
                     raise ContractError("read-failed", "fixture unreadable routing")
-                return snapshot_with_mode(path, mode_only_for=mode_only_for) if mode else snapshot(path)
+                return snapshot_with_mode(path, **kwargs) if mode else snapshot(path)
 
             with (
                 mock.patch("sbtd_migration_verify.snapshot", side_effect=unreadable),
@@ -1520,14 +1649,12 @@ class PublicVerifyTests(unittest.TestCase):
                 self.assertTrue(route.is_symlink())
                 self.assertTrue(stat.S_ISFIFO(agents.lstat().st_mode))
 
-                # A preexisting escape is not a safely bound observation.
+                # A preexisting link outside the project is also unsafe, but
+                # cannot change the ownership declared by the sealed path.
                 route.unlink()
                 route.symlink_to(base / "outside-project.md")
-                with self.assertRaisesRegex(
-                    ContractError, "private target must belong to its project"
-                ) as raised:
-                    _verify(built)
-                self.assertEqual(raised.exception.code, "semantic-violation")
+                check_unavailable()
+                self.assertEqual(route.readlink(), base / "outside-project.md")
 
 
 if __name__ == "__main__":

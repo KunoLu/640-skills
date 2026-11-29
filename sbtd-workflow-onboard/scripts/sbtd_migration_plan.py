@@ -1340,13 +1340,14 @@ def _check_followup_predecessor_outcomes(
     per target is the live expectation unless the followup batch
     legitimately rewrites that target, in which case the followup's own
     concrete before-requirement and receipts carry the proof. A normal
-    followup does not claim new project AGENTS bytes outside retired
-    markers. Historical verification proves an overwritten managed fence
+    followup does not claim new unsigned project AGENTS bytes outside retired
+    markers. Signed project bodies still require an exact outcome.
+    Historical verification proves an overwritten managed fence
     in the followup original. A historical read-only verify can collect
     live observation failures by dependent project without weakening the
     structural evidence gates or any writer's freshness check.
     """
-    from sbtd_deployment import _is_approved_agents, graft_operation
+    from sbtd_deployment import graft_operation
     from sbtd_migration import _require_archived_runtime_hop
 
     def report(operation: Mapping[str, Any], status: str) -> None:
@@ -1436,15 +1437,15 @@ def _check_followup_predecessor_outcomes(
             and ownership.get("kind") == "managed-marker"
             and ownership.get("marker") == _TRELLIS_MARKER
         )
-        approved_project_body = (
-            _is_approved_agents(operation)
-            and operation["change"]["kind"] == "ensure-file-block"
-            and ownership.get("kind") == "approved-candidate"
-            and ownership.get("role") == "demo-project"
+        ordinary_project_rules = (
+            operation["phase"] == "deploy"
+            and operation["selector"] == "project-rules"
+            and operation["change"]["kind"] == "copy-file"
+            and ownership.get("kind") == "template-source"
         )
         if (
             target in project_agents and live["type"] == result["after"]["type"] == "file"
-            and (retired_marker or approved_project_body)
+            and (retired_marker or ordinary_project_rules)
         ):
             from sbtd_cleanup_targets import _marker_events
 
@@ -1786,6 +1787,7 @@ def validate_legacy_inputs(
     roots = [Path(project["root"]) for project in payload["projects"]]
     assigned = _assign_items(roots, items)
     private_strings = _private_strings(Path(payload["backup_root"]))
+    full_init = archived_package is None and (payload["deployment"] or {}).get("mode") == "init"
     for project in payload["projects"]:
         root = Path(project["root"])
         closures, documents, optional = _classify_project_items(root, assigned[root])
@@ -1834,6 +1836,7 @@ def validate_legacy_inputs(
             metadata_reference,
             version,
             archived_package=archived_package,
+            full_init=full_init,
         )
         _inventory_coverage(
             entries,
@@ -2165,6 +2168,7 @@ def _validate_project_operations(
     version: str,
     *,
     archived_package: Path | None = None,
+    full_init: bool = False,
 ) -> None:
     sources = project["sources"]
     if (
@@ -2207,7 +2211,7 @@ def _validate_project_operations(
     if identities:
         remaining.remove(identities[0])
         _check_identity_operation(root, identities[0], read_original)
-    needs_protection = _requires_local_protection(project["private_operations"])
+    needs_protection = full_init or _requires_local_protection(project["private_operations"])
     protection = [
         operation for operation in remaining if operation["owner_kind"] == "gitignore"
     ]

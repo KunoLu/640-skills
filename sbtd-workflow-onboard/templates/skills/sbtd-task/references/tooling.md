@@ -28,6 +28,8 @@ Read only an authorized single repository root. Nested repositories and submodul
 
 Keep raw structural-search output, embedded source, diffs and author data out of PR artifacts, public viewers and knowledge systems. This does not prohibit a separately authorized PR containing the intended code changes. Do not enable LLM or cloud enrichment.
 
+Enable DNT for managed tools that offer telemetry controls. If a tool cannot keep this inspection local, use local source and contract evidence instead.
+
 An empty result or exit 0 is not proof of no impact. Record the actual diff basis, including untracked, deleted, renamed, mode-only, and unindexed files. A text search is not a complete audit of every language or format.
 
 ## Web / Mobile / API evidence

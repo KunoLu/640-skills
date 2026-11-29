@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from codecs import BOM_UTF8
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1093,8 +1094,10 @@ class RetirementProofTests(unittest.TestCase):
                 old_entry["enabled"] = "true"
                 other = {"other": {"command": "keep"}}
                 expected = {"theme": "dark", "mcpServers": other}
-                old = self._write(previous, {"theme": "dark", "mcpServers": {**other, "sbtd-graft": old_entry}})
-                raw = self._write(config, {"theme": "dark", "mcpServers": {**other, "sbtd-graft": new_entry}})
+                old = BOM_UTF8 + self._write(previous, {"theme": "dark", "mcpServers": {**other, "sbtd-graft": old_entry}})
+                raw = BOM_UTF8 + self._write(config, {"theme": "dark", "mcpServers": {**other, "sbtd-graft": new_entry}})
+                previous.write_bytes(old)
+                config.write_bytes(raw)
             else:
                 del old_entry["type"], new_entry["type"]
                 expected = b'# Keep comment\nmodel = "keep"\n[mcp_servers.other]\ncommand = "keep"\n'
@@ -1134,6 +1137,7 @@ class RetirementProofTests(unittest.TestCase):
                         (candidate,) = view["candidates"]
                         rendered = render_candidate_bytes(raw, candidate)
                         if host == "omp":
+                            self.assertTrue(rendered.startswith(BOM_UTF8))
                             self.assertEqual(json.loads(rendered), expected)
                         else:
                             self.assertIn(expected, rendered)
@@ -1198,6 +1202,42 @@ class RetirementProofTests(unittest.TestCase):
                 self.assertEqual(blocked["launcher"]["path"], str(self.launcher))
                 self.assertFalse(blocked["recognized"])
                 self.assertFalse(blocked["write_authority"])
+                self.assertEqual(config.read_bytes(), raw)
+
+    def test_effective_codex_hook_variant_uses_selected_session_cwd_without_ownership(self):
+        config = self.home / "hooks.json"
+        outside = self.home / "other-project"
+        project = self.home / "project"
+        outside.mkdir()
+        launcher = project / "tools with spaces" / self.launcher.name
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"launcher")
+        join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+        relative = join([sys.executable, str(launcher.relative_to(project))])
+        for handler, expected in (
+            ({"command": relative}, True),
+            ({"command": "unrelated", "commandWindows": relative}, os.name == "nt"),
+            ({"command": relative, "commandWindows": "unrelated"}, os.name != "nt"),
+        ):
+            with self.subTest(handler=handler):
+                raw = self._write(config, {"hooks": {"SessionStart": [{"hooks": [{"type": "command", **handler}]}]}})
+                evidence = self._evidence(_result(
+                    str(config), "json", "graft-hooks", {"type": "absent", "checksum": None}, snapshot(config),
+                ))
+                report = inspect_retirement(selections={
+                    **self._select(config, host="codex"),
+                    "configs": [{"role": "codex-hooks", "path": str(config), "codex_cwds": [str(outside), str(project)]}],
+                    "retiring_launchers": [str(launcher)],
+                }, evidence=evidence)
+                view = render_candidates(report, purpose="reset")
+                self.assertEqual(view["errors"], [])
+                self.assertEqual(view["stop"], expected)
+                self.assertEqual(view["candidates"], [])
+                if expected:
+                    (item,) = view["blocked"]
+                    self.assertEqual(item["launcher"]["path"], str(launcher))
+                    self.assertFalse(item["recognized"])
+                    self.assertFalse(item["write_authority"])
                 self.assertEqual(config.read_bytes(), raw)
 
     def test_changed_fixed_root_restores_original_and_keeps_third_party(self):
@@ -1288,6 +1328,90 @@ class RetirementProofTests(unittest.TestCase):
         self.assertTrue(view["stop"])
         self.assertEqual(view["candidates"], [])
         self.assertEqual(config.read_bytes(), self.home.joinpath("mcp.json").read_bytes())
+
+    def test_nested_launcher_under_replacement_footprint_blocks_without_ownership(self):
+        config = self.home / "mcp.json"
+        replacement = self.home / "skills" / "other-skill"
+        launcher = replacement / "cache" / "old-onboard" / LEGACY_LAUNCHER_RELATIVE
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"launcher")
+        args = self._global()
+        args[2] = str(launcher)
+        for key, recognized in (("sbtd-graft", True), ("foreign", False)):
+            with self.subTest(key=key):
+                raw = self._write(config, {"mcpServers": {key: self._server(args)}})
+                report = inspect_retirement(selections={
+                    **self._select(config), "replacement_roots": [str(replacement)],
+                })
+                view = render_candidates(report, purpose="upgrade")
+                (item,) = view["blocked"]
+                self.assertTrue(view["stop"])
+                self.assertEqual(item["launcher"]["path"], str(launcher))
+                self.assertIs(item["recognized"], recognized)
+                self.assertFalse(item["write_authority"])
+                self.assertEqual(view["candidates"], [])
+                self.assertEqual(config.read_bytes(), raw)
+                self.assertEqual(launcher.read_bytes(), b"launcher")
+
+    def test_retirement_replay_refuses_a_new_alias_into_the_replacement_footprint(self):
+        config = self.home / "mcp.json"
+        backup = self.vault / "original-mcp.json"
+        replacement = self.home / "skills" / "other-skill"
+        launcher = replacement / "old-onboard" / LEGACY_LAUNCHER_RELATIVE
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"launcher")
+        alias = self.home / "selected-alias"
+        try:
+            alias.symlink_to(self.node)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                self.skipTest("the Windows test user cannot create symbolic links")
+            raise
+        original = {"mcpServers": {"foreign": {"command": str(alias)}}}
+        old = self._write(backup, original)
+        raw = self._write(config, {"mcpServers": {**original["mcpServers"], "sbtd-graft": self._server(self._global())}})
+        state = snapshot(backup)
+        evidence = self._evidence(_result(
+            str(config), "json", "graft-omp-mcp", state, snapshot(config),
+            {"path": str(backup), "state": state},
+        ))
+        report = inspect_retirement(selections={
+            **self._select(config), "retiring_launchers": [], "replacement_roots": [str(replacement)],
+        }, evidence=evidence)
+        (candidate,) = render_candidates(merge_reports([report]), purpose="upgrade")["candidates"]
+        self.assertEqual(render_candidate_bytes(raw, candidate), old)
+        alias.unlink()
+        alias.symlink_to(launcher)
+        with self.assertRaises(ContractError) as caught:
+            render_candidate_bytes(raw, candidate)
+        self.assertEqual(caught.exception.code, "unsupported-operation")
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertEqual(backup.read_bytes(), old)
+
+    def test_omp_bom_is_parsed_without_normalizing_retirement_evidence(self):
+        config = self.home / "mcp.json"
+        backup = self.vault / "original-mcp.json"
+        foreign = {"foreign": {"command": "keep"}}
+        old = BOM_UTF8 + self._write(backup, {"mcpServers": foreign})
+        raw = BOM_UTF8 + self._write(config, {"mcpServers": {**foreign, "sbtd-graft": self._server(self._global())}})
+        config.write_bytes(raw)
+        backup.write_bytes(old)
+        selections = self._select(config)
+        report = inspect_retirement(selections=selections)
+        self.assertEqual(report["errors"], [])
+        (item,) = render_candidates(report, purpose="reset")["blocked"]
+        self.assertEqual(item["before"]["checksum"], _sha(raw))
+        self.assertFalse(item["write_authority"])
+        state = snapshot(backup)
+        evidence = self._evidence(_result(
+            str(config), "json", "graft-omp-mcp", state, snapshot(config),
+            {"path": str(backup), "state": state},
+        ))
+        report = inspect_retirement(selections=selections, evidence=evidence)
+        (candidate,) = render_candidates(report, purpose="reset")["candidates"]
+        self.assertEqual(render_candidate_bytes(raw, candidate), old)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertEqual(backup.read_bytes(), old)
 
     def test_drift_after_inspect_does_not_become_authority(self):
         config = self.home / "mcp.json"
@@ -2154,7 +2278,9 @@ class RetirementProofTests(unittest.TestCase):
         self.assertFalse(view["stop"])
         (candidate,) = view["candidates"]
         self.assertEqual(len(candidate["entries"]), 1)
-        self.assertEqual(render_candidate_bytes(raw, candidate), backup.read_bytes())
+        self.assertEqual(json.loads(render_candidate_bytes(raw, candidate))["hooks"]["SessionStart"], [
+            {"hooks": []}, *json.loads(backup.read_bytes())["hooks"]["SessionStart"],
+        ])
         self.assertEqual(len(view["preserved"]), 2)
         self.assertTrue(all(not item["write_authority"] for item in view["preserved"]))
 
@@ -2225,6 +2351,64 @@ class RetirementProofTests(unittest.TestCase):
         self.assertTrue(view["stop"])
         self.assertEqual(view["candidates"], [])
         self.assertEqual(config.read_bytes(), raw)
+
+    def test_receipt_attributes_matcher_only_rewrite_and_keeps_foreign_mcp_hook_position(self):
+        config = self.home / "hooks.json"
+        backup = self.vault / "hooks-original.json"
+        join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+        handler = {"type": "command", "command": join([
+            sys.executable, "-E", "-s", str(self.launcher), "hook", "--root", str(self.home),
+            "--node", str(self.node), "--entry", str(self.cli), "--event", "session-start",
+        ]), "timeout": 10}
+        foreign = {"matcher": "startup", "hooks": [{"type": "mcp_tool", "server": "fixture", "tool": "record"}]}
+        original = {"hooks": {"SessionStart": [{"matcher": "resume", "hooks": [handler]}, foreign]}}
+        edited = {"hooks": {"SessionStart": [{"matcher": "startup|resume", "hooks": [handler]}, foreign]}}
+        old = self._write(backup, original)
+        raw = self._write(config, edited)
+        state = snapshot(backup)
+        evidence = self._evidence(_result(
+            str(config), "json", "graft-hooks", state, snapshot(config), {"path": str(backup), "state": state},
+        ))
+        selections = {
+            **self._select(config, host="codex"), "configs": [{"role": "codex-hooks", "path": str(config)}],
+        }
+        report = inspect_retirement(selections=selections, evidence=evidence)
+        view = render_candidates(report, purpose="reset")
+        self.assertFalse(view["stop"])
+        (candidate,) = view["candidates"]
+        self.assertEqual(json.loads(render_candidate_bytes(raw, candidate)), {
+            "hooks": {"SessionStart": [{"matcher": "startup|resume", "hooks": []}, foreign]},
+        })
+        self.assertEqual(len(candidate["entries"]), 1)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertEqual(backup.read_bytes(), old)
+
+    def test_retirement_blocks_removal_that_would_shift_a_foreign_hook_trust_slot(self):
+        config = self.home / "hooks.json"
+        backup = self.vault / "hooks-original.json"
+        foreign = {"type": "mcp_tool", "server": "fixture", "tool": "record"}
+        join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+        command = join([sys.executable, "-E", "-s", str(self.launcher), "hook", "--root", str(self.home),
+                        "--node", str(self.node), "--entry", str(self.cli), "--event", "session-start"])
+        old = self._write(backup, {"hooks": {"SessionStart": [{"hooks": [foreign]}]}})
+        raw = self._write(config, {"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": command}, foreign,
+        ]}]}})
+        state = snapshot(backup)
+        evidence = self._evidence(_result(
+            str(config), "json", "graft-hooks", state, snapshot(config), {"path": str(backup), "state": state},
+        ))
+        report = inspect_retirement(selections={
+            **self._select(config, host="codex"), "configs": [{"role": "codex-hooks", "path": str(config)}],
+        }, evidence=evidence)
+        view = render_candidates(report, purpose="reset")
+        self.assertEqual(view["errors"], [])
+        self.assertTrue(view["stop"])
+        self.assertEqual(view["candidates"], [])
+        (blocked,) = view["blocked"]
+        self.assertIn("foreign hook trust", blocked["reason"])
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertEqual(backup.read_bytes(), old)
 
 
 if __name__ == "__main__":

@@ -395,18 +395,43 @@ def snapshot(path: Path) -> dict[str, Any]:
     _fail("unsafe-path", "path is a link or special file, not absent")
 
 
+def _observation_read_failed(error: OSError | ContractError) -> bool:
+    if isinstance(error, ContractError):
+        return error.code == "read-failed"
+    return error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+
 def snapshot_with_mode(
-    path: Path, *, mode_only_for: str | None = None,
+    path: Path, *, mode_only_for: str | None = None, expected_type: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Observe contract bytes and POSIX mode of the same no-follow object.
 
     If requested, an unreadable object of the specified type may return
     only its rechecked mode, with no claim about its content.
+    A stable, different type whose content could not be read returns
+    ``(None, None)`` only when the caller supplies ``expected_type``.
     """
     target = _canonical(path)
     if os.name != "posix":
         before = _lstat(target)
-        state = snapshot(target)
+        try:
+            state = snapshot(target)
+        except (OSError, ContractError) as error:
+            if (
+                expected_type is None or before is None or _is_reparse(before)
+                or not _observation_read_failed(error)
+            ):
+                raise
+            if stat.S_ISDIR(before.st_mode):
+                kind = "directory"
+            elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
+                kind = "file"
+            else:
+                raise
+            if kind == expected_type:
+                raise
+            _require_same_observation(before, _lstat(_canonical(target)))
+            return None, None
         _require_same_observation(before, _lstat(_canonical(target)))
         return state, None  # Windows st_mode does not prove a DACL.
     with contextlib.ExitStack() as stack:
@@ -435,14 +460,12 @@ def snapshot_with_mode(
                     with os.fdopen(fd, "rb", closefd=False) as handle:
                         checksum = _hash_stream(handle)
         except (OSError, ContractError) as error:
-            if kind != mode_only_for:
-                raise
-            if isinstance(error, ContractError):
-                if error.code != "read-failed":
-                    raise
-            elif error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            type_drift = expected_type is not None and kind != expected_type
+            if not (type_drift or kind == mode_only_for) or not _observation_read_failed(error):
                 raise
             _require_same_observation(info, _entry_at(parent, target.name))
+            if type_drift:
+                return None, None
             return None, f"{stat.S_IMODE(info.st_mode):04o}"
         return {"type": kind, "checksum": checksum}, f"{stat.S_IMODE(info.st_mode):04o}"
 
@@ -950,6 +973,22 @@ def _tree_entries(root: Path) -> list[tuple[str, str, Path]]:
     return entries
 
 
+def _posix_metadata(info: os.stat_result) -> list[int]:
+    return [info.st_uid, info.st_gid, info.st_mode]
+
+
+def _posix_tree_permissions(root: Path) -> dict[str, list[int]]:
+    root = _canonical(root)
+    observed = {}
+    for relative, kind, path in [(".", "directory", root), *_tree_entries(root)]:
+        info = _lstat(path)
+        matches_kind = stat.S_ISDIR if kind == "directory" else stat.S_ISREG
+        if info is None or not matches_kind(info.st_mode) or _is_reparse(info):
+            _fail("state-conflict", "a directory member changed during permission observation")
+        observed[relative] = _posix_metadata(info)
+    return observed
+
+
 def _copy_tree_fresh(source: Path, target: Path, created: list[CreatedEntry]) -> None:
     """Entry-by-entry tree copy into a fresh target; not atomic and never so claimed."""
     try:
@@ -1248,7 +1287,9 @@ def _release_removal_holder(holder: Path, identity: os.stat_result) -> None:
         raise RetainedObjectError(holder) from None
 
 
-def _remove_directory_files(target: Path, entries: list[dict[str, Any]]) -> None:
+def _remove_directory_files(
+    target: Path, entries: list[dict[str, Any]], posix_tree: Mapping[str, list[int]] | None,
+) -> None:
     # Reuse only a same-parent, same-operation holder. ACLs are checked afresh
     # before every capture; no privacy result survives across files or calls.
     holder: Path | None = None
@@ -1283,7 +1324,12 @@ def _remove_directory_files(target: Path, entries: list[dict[str, Any]]) -> None
                     "foreign-content-conflict",
                     "a captured entry changed during owned removal",
                 )
-            _capture_and_remove_file(member, state, holder=holder)
+            info = None
+            if posix_tree is not None:
+                info = member.lstat()
+                if _posix_metadata(info) != posix_tree[entry["path"]]:
+                    _fail("state-conflict", "a directory member changed permissions before removal")
+            _capture_and_remove_file(member, state, holder=holder, expected_posix_identity=info)
     except RetainedObjectError:
         # Preserve the primary retained path (possibly holder/original) and
         # its evidence instead of replacing it with a failed rmdir diagnostic.
@@ -1337,6 +1383,7 @@ def remove_reference(
     expected_windows_mode: int | None = None,
     expected_windows_identity: str | None = None,
     expected_posix_identity: os.stat_result | None = None,
+    expected_posix_tree_permissions: Mapping[str, list[int]] | None = None,
 ) -> None:
     """Remove only the captured entries; concurrent additions are retained.
 
@@ -1346,6 +1393,8 @@ def remove_reference(
     target = _target_in_scope(path, scope)
     before = _expect_state(expected)
     _check_posix_identity(expected_posix_identity, before, single_link=True)
+    if expected_posix_tree_permissions is not None and (os.name != "posix" or before["type"] != "directory"):
+        _fail("invalid-argument", "POSIX tree permissions require an existing directory")
     if expected_windows_digest is not None or expected_windows_mode is not None or expected_windows_identity is not None:
         if (
             os.name != "nt" or before["type"] != "file"
@@ -1365,11 +1414,16 @@ def remove_reference(
         _fail("state-conflict", "owned removal target changed before execution")
     if before["type"] == "absent":
         return
+    if (
+        expected_posix_tree_permissions is not None
+        and _posix_tree_permissions(target) != expected_posix_tree_permissions
+    ):
+        _fail("state-conflict", "directory permissions changed before removal")
     try:
         if before["type"] == "file":
             _capture_and_remove_file(target, before, expected_posix_identity=expected_posix_identity)
             return
-        _remove_directory_files(target, entries)
+        _remove_directory_files(target, entries, expected_posix_tree_permissions)
         directories = sorted(
             (entry for entry in entries if entry["type"] == "directory"),
             key=lambda entry: len(Path(entry["path"]).parts),
@@ -1383,7 +1437,17 @@ def remove_reference(
                     "foreign-content-conflict",
                     "a captured directory changed during owned removal",
                 )
+            if (
+                expected_posix_tree_permissions is not None
+                and _posix_metadata(info) != expected_posix_tree_permissions[entry["path"]]
+            ):
+                _fail("state-conflict", "a directory member changed permissions before removal")
             member.rmdir()
+        if (
+            expected_posix_tree_permissions is not None
+            and _posix_metadata(target.lstat()) != expected_posix_tree_permissions["."]
+        ):
+            _fail("state-conflict", "directory permissions changed before removal")
         target.rmdir()
     except OSError:
         _fail(
@@ -1517,6 +1581,29 @@ def _verify_posix_permissions(
         _fail("preservation-failed", "file owner, group or mode does not match the approved permissions", exit_code=3)
 
 
+def _replay_posix_owner(fd: int, uid: int, gid: int) -> None:
+    info = os.fstat(fd)
+    if uid != os.geteuid() or info.st_uid != uid:
+        _fail("posix-ownership-unproven", "the original owner cannot be replayed without elevation")
+    if info.st_gid != gid:
+        if gid != os.getegid() and gid not in os.getgroups():
+            _fail("posix-ownership-unproven", "the original group cannot be replayed without elevation")
+        try:
+            os.fchown(fd, -1, gid)
+        except OSError:
+            _fail("posix-ownership-unproven", "the original group cannot be replayed")
+
+
+def _replay_posix_metadata(fd: int, expected: list[int]) -> None:
+    uid, gid, mode = expected
+    if stat.S_IFMT(os.fstat(fd).st_mode) != stat.S_IFMT(mode):
+        _fail("state-conflict", "a staged directory member has the wrong type")
+    _replay_posix_owner(fd, uid, gid)
+    os.fchmod(fd, stat.S_IMODE(mode))
+    if _posix_metadata(os.fstat(fd)) != expected:
+        _fail("posix-ownership-unproven", "staged directory permissions differ from the approved permissions")
+
+
 def _stage(
     parent: Path, content: bytes, *, mode: int | None = None, posix_owner: tuple[int, int] | None = None,
 ) -> str:
@@ -1528,17 +1615,7 @@ def _stage(
         with os.fdopen(descriptor, "wb") as handle:
             fd = handle.fileno()
             if posix_owner is not None:
-                uid, gid = posix_owner
-                info = os.fstat(fd)
-                if uid != os.geteuid() or info.st_uid != uid:
-                    _fail("posix-ownership-unproven", "the original file owner cannot be replayed without elevation")
-                if info.st_gid != gid:
-                    if gid != os.getegid() and gid not in os.getgroups():
-                        _fail("posix-ownership-unproven", "the original file group cannot be replayed without elevation")
-                    try:
-                        os.fchown(fd, -1, gid)
-                    except OSError:
-                        _fail("posix-ownership-unproven", "the original file group cannot be replayed")
+                _replay_posix_owner(fd, *posix_owner)
             handle.write(content)
             handle.flush()
             if mode is not None:
@@ -1713,6 +1790,7 @@ def _windows_replay_stage(
                                 or permissions._read_handle(reopened) != raw
                             ):
                                 _fail("preservation-failed", "published Windows file readback differs", exit_code=3)
+                            permissions._require_preservable_file(reopened)
                         if original is not None:
                             live, live_fd = original
                             # Share modes do not block metadata-only access.
@@ -1759,6 +1837,85 @@ def preflight_posix_permissions(target: Path, owner: tuple[int, int], mode: int)
         Path(_stage(holder, b"", mode=mode, posix_owner=owner)).unlink()
     finally:
         _release_removal_holder(holder, identity)
+
+
+def _preflight_posix_tree_permissions(target: Path, expected: Mapping[str, list[int]]) -> None:
+    """Exercise each distinct permission set on the target filesystem."""
+    holder = _private_sibling(_canonical(target).parent, ".sbtd-retirement-proof-")
+    identity = holder.lstat()
+    probe = holder / "entry"
+    try:
+        for uid, gid, mode in {tuple(value) for value in expected.values()}:
+            directory = stat.S_ISDIR(mode)
+            if directory:
+                probe.mkdir(mode=0o700)
+            try:
+                flags = os.O_DIRECTORY | os.O_RDONLY if directory else os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                fd = os.open(probe, flags | os.O_NOFOLLOW, 0o600)
+                try:
+                    _replay_posix_metadata(fd, [uid, gid, mode])
+                finally:
+                    os.close(fd)
+            finally:
+                if directory:
+                    probe.rmdir()
+                else:
+                    probe.unlink(missing_ok=True)
+        probe.mkdir(mode=0o700)
+        moved = holder / "moved"
+        try:
+            rename_directory_exclusive(probe, moved)
+        finally:
+            (moved if _lstat(moved) is not None else probe).rmdir()
+    except ContractError as error:
+        if error.code != "posix-ownership-unproven":
+            raise
+        _fail("posix-tree-permissions-unproven", "directory ownership could not be replayed on the target filesystem")
+    except OSError:
+        _fail("posix-tree-permissions-unproven", "directory permissions or exclusive publication could not be proved")
+    finally:
+        _release_removal_holder(holder, identity)
+
+
+def _restore_posix_directory(
+    backup_ref: Mapping[str, Any], target: Path, expected: Mapping[str, list[int]],
+) -> None:
+    """Publish an absent cleanup directory only after private replay and readback."""
+    source_path, state = _reference(backup_ref)
+    source, target = _canonical(source_path), _canonical(target)
+    require_private_directory(source.parent)
+    if os.name != "posix" or state["type"] != "directory" or _lstat(target) is not None:
+        _fail("state-conflict", "directory permission replay requires an absent POSIX target")
+    holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
+    identity = holder.lstat()
+    retained = False
+    try:
+        staged, created = _stage_tree(source, state, holder)
+        try:
+            entries = [(".", "directory", staged), *_tree_entries(staged)]
+            if {relative for relative, _, _ in entries} != expected.keys():
+                _fail("state-conflict", "directory permission evidence differs from the staged footprint")
+            # Keep the complete stage private until its root and descendants match.
+            _apply_metadata(source, staged)
+            for relative, kind, member in reversed(entries):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                if kind == "directory":
+                    flags |= os.O_DIRECTORY
+                fd = os.open(member, flags)
+                try:
+                    _replay_posix_metadata(fd, expected[relative])
+                finally:
+                    os.close(fd)
+            rename_directory_exclusive(staged, target)
+        except BaseException:
+            _remove_staging(staged, created)
+            raise
+    except RetainedObjectError:
+        retained = True
+        raise
+    finally:
+        if not retained:
+            _release_removal_holder(holder, identity)
 
 
 def _remove_windows_file(

@@ -792,6 +792,52 @@ class MigrationVerifyPathTests(unittest.TestCase):
                         self.assertEqual((code, result["status"]), expected, result)
                         self.assertEqual(snapshot(base), before)
 
+    def test_malformed_bound_smoke_paths_fail_only_their_project(self):
+        from sbtd_deployment import execute_migration_deployment, load_deployment_context
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            sibling = legacy_project(base, "other-project")
+            roots = [batch.root, sibling]
+            output = batch.evidence / "deployment.json"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = plan_migration(
+                    roots, batch.vault, "fixture", None,
+                    tool_versions=runtime_versions(), deployment_mode="init-projects",
+                )
+                manifest_path, apply_path = batch.apply(manifest, "manifest")
+                context = load_deployment_context(
+                    manifest_path, apply_path, output, previous_path=None,
+                    mode="init-projects", roots=roots, hooks_authorized=False,
+                )
+                deployed, code = execute_migration_deployment(context)
+                self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                verified, code = verify_migration(manifest_path, apply_path, output)
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+
+                payload = json.loads(output.read_bytes())["payload"]
+                project = next(item for item in payload["projects"] if item["root"] == str(batch.root))
+                reference = next(ref for ref in project["report_refs"] if ref["path"].endswith(".json"))
+                report_path = Path(reference["path"])
+                report = json.loads(report_path.read_bytes())
+                for malformed in (12, None, "relative.json", "\x00", str(base / "sub/../forged.json")):
+                    with self.subTest(path=malformed):
+                        argv = list(report["command"])
+                        argv[-3] = malformed
+                        report_path.write_bytes(canonical_json_bytes({**report, "command": argv}))
+                        reference["state"] = snapshot(report_path)
+                        output.write_bytes(canonical_json_bytes(seal_document("deployment_evidence", payload)))
+                        before = snapshot(base)
+                        verified, code = verify_migration(manifest_path, apply_path, output)
+                        self.assertEqual((code, verified["status"]), (3, "failed"), verified)
+                        self.assertEqual(
+                            {row["root"]: row["status"] for row in verified["projects"]},
+                            {str(batch.root): "failed", str(sibling): "verified"},
+                        )
+                        self.assertEqual(snapshot(base), before)
+
     def test_bound_smoke_without_deployment_declaration_cannot_verify(self):
         from tests.test_sbtd_migration_cleanup import VerifiedMigration
 

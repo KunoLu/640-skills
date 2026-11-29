@@ -228,6 +228,7 @@ def reconcile_deployment(
     a sanitized ContractError before any accepted evidence exists.
     """
     from sbtd_migration import (
+        _LEGACY_TREE,
         _check_reference,
         _check_source_backups,
         _check_stage_backups,
@@ -479,5 +480,9 @@ def reconcile_deployment(
             "state-conflict",
             "the reconciliation evidence target appeared before publication",
         )
+    for project in payload["projects"]:
+        retained = _ABSENT if payload.get("followup") is not None else project["sources"][0]["state"]
+        if snapshot(Path(project["root"]) / _LEGACY_TREE) != retained:
+            _fail("state-conflict", "the retained tree changed before evidence publication")
     save_document(output_path, evidence, private_root=manifest_path.parent)
     return result

@@ -290,6 +290,7 @@ def _observe_legacy_resource(
         state, live = snapshot_with_mode(
             target,
             mode_only_for=after["type"] if after is not None and proof is not None else None,
+            expected_type=after["type"] if after is not None else None,
         )
     except contracts.ContractError as error:
         if error.code == "state-conflict":
@@ -301,6 +302,13 @@ def _observe_legacy_resource(
         return None, record
     if after is None:
         return state, record
+    if state is None and live is None:
+        record.update(
+            bytes="differ",
+            status="drifted",
+            reason="the live resource type differs from the recorded type; its bytes could not be read",
+        )
+        return None, record
     signed_body_drift = False
     if approved_body is not None and state == after and after["type"] == "file":
         from sbtd_retirement import _retire_fence
@@ -809,7 +817,7 @@ def _matches_onboard_cli_command(
         return False
     if (
         not isinstance(command, list) or not command
-        or not isinstance(command[0], str) or "\x00" in command[0]
+        or any(not isinstance(arg, str) or "\x00" in arg for arg in command)
         or not Path(command[0]).is_absolute()
         or os.path.normpath(command[0]) != command[0]
         or not historical and command[0] != sys.executable
@@ -829,7 +837,10 @@ def _matches_onboard_cli_command(
             sealed_digests = input_digests
         if sealed_digests == context_digests and len(command) >= 4:
             recorded_paths = (command[-3], command[-1])
-            if not all(contracts._is_normalized_absolute_path(path) for path in recorded_paths):
+            try:
+                for path in recorded_paths:
+                    contracts._is_normalized_absolute_path(path)
+            except ValueError:
                 return False
             context_paths = (Path(recorded_paths[0]), Path(recorded_paths[1]))
             if context_paths[0] == context_paths[1]:

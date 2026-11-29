@@ -93,6 +93,24 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "state-conflict")
             self.assertEqual(target.read_bytes(), b"recorded\nedited\n")
 
+    def test_edited_signed_project_body_is_not_an_ordinary_project_rule_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory).resolve() / "AGENTS.md"
+            target.write_bytes(b"Signed body.\n")
+            recorded = snapshot(target)
+            operation = _copy_operation(target)
+            operation.update(
+                selector=f"approved-agents:{recorded['checksum']}",
+                change={"kind": "ensure-file-block"},
+                ownership={"kind": "approved-candidate", "role": "demo-project"},
+            )
+            edited = b"Unsigned edit of the signed body.\n"
+            target.write_bytes(edited)
+            with self.assertRaises(ContractError) as drift:
+                _check_followup_predecessor_outcomes(_chain(operation, recorded), overwritten=())
+            self.assertEqual(drift.exception.code, "state-conflict")
+            self.assertEqual(target.read_bytes(), edited)
+
     def test_retired_marker_not_unrelated_edits_is_the_predecessor_boundary(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory).resolve() / "AGENTS.md"

@@ -105,6 +105,8 @@ rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`�
 
 在同一次 reset 中退役时，还须审阅 `graftRetirement.extraDirectoryEffects`：它列出安装、替换和移除的目标及执行前状态。预览后出现或改变的外部 Skill 不受旧确认授权。
 
+退役先于 Skill 安装执行。即使后续安装失败，也要保留 `retirementResult` 及其指向的私有计划、回执和备份。
+
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。
 
 Windows 文件带有命名数据流时不作为退役候选：普通字节备份无法恢复该数据流。安装源版本过旧、不支持显式退役确认时，安装器在初始化之前拒绝执行。

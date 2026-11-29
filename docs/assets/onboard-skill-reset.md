@@ -52,7 +52,11 @@ flowchart TD
   provider -->|是| providerBlock["阻断: provider=conflict, 人工禁用或移除 plugin 后重跑"]
   provider -->|否或无法检测| identity{legacy Skill 身份冲突?}
   identity -->|是| failClosed[fail-closed: 原目录不动]
-  identity -->|否| installExt[从 stable 强制覆盖全部 19 个 required external Skills]
+  identity -->|否| retirementWrite{本批有明确确认的退役写入？}
+  retirementWrite -->|否| installExt
+  retirementWrite -->|是| retireFirst[先执行退役并保存 retirementResult；受管围栏只做选择性编辑]
+  retireFirst -->|失败或后态未知| stopWithReceipt[停止；保留私有计划、回执与备份]
+  retireFirst -->|已成功| installExt[安装 required external Skills；若失败仍保留之前的退役回执]
   installExt --> migrate[只迁身份匹配的 legacy 目录]
 
   migrate --> writes[同一套 operations 回写]
@@ -73,7 +77,7 @@ flowchart TD
   skipGi --> pAgents{本轮是否重写项目 AGENTS.md?}
   pAgents -->|否| done
   pAgents -->|是且不存在| copyProj[复制模板]
-  pAgents -->|已存在，且计划确认仅退役围栏| fenceOnly[仅移除已证明归属的围栏，保留其余正文]
+  pAgents -->|本批已退役此围栏| fenceOnly[跳过整文件模板覆盖；保留其余正文]
   pAgents -->|已存在，允许整文件安装| bakProj[备份后覆盖]
   copyProj --> done[只读复查 SBTD, 汇总覆盖项 / 跳过项 / 备份]
   bakProj --> done

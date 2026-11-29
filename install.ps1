@@ -813,6 +813,26 @@ function Convert-EnvObjectToHash {
   return $envHash
 }
 
+function Assert-InstallerMcpPreflight {
+  param([string]$Target = "-")
+  $probe = @'
+import os
+import sys
+
+if not getattr(sys.flags, "safe_path", False):
+    sys.path[0] = os.path.dirname(os.path.realpath(sys.argv[1]))
+from runpy import run_path
+
+module = run_path(sys.argv[1], run_name="_sbtd_installer_menu_preflight")
+raise SystemExit(module["installer_mcp_preflight"](sys.argv[2], sys.argv[3:]))
+'@
+  $probeArgs = $PythonPrefix + @("-B", "-", (Get-OnboardPy), $Target) + (Get-CommonArgs) + @("--action", $Action)
+  $probe | & $PythonExe @probeArgs
+  if ($LASTEXITCODE -ne 0) {
+    Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
+  }
+}
+
 function Configure-StdioMcp {
   param(
     [string]$Name,
@@ -832,6 +852,9 @@ function Configure-StdioMcp {
         $cmdArgs += @("--env", "$key=$($ServerEnv[$key])")
       }
       $cmdArgs += @("--", $Command) + $Args
+      if (-not $DryRun) {
+        Assert-InstallerMcpPreflight
+      }
       Invoke-External "codex" $cmdArgs
     }
     "claude" {
@@ -877,9 +900,12 @@ function Configure-OmpStdio {
     Write-Host "+ write Oh My Pi MCP server $Name to $target"
     return
   }
+  if ($Action -eq "reset") {
+    Assert-InstallerMcpPreflight $target
+  }
 
   if (Test-Path -LiteralPath $target) {
-    $config = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+    $config = Get-Content -LiteralPath $target -Raw -Encoding UTF8 | ConvertFrom-Json
   }
   else {
     $config = [pscustomobject]@{}
@@ -895,7 +921,8 @@ function Configure-OmpStdio {
   }
   $config.mcpServers | Add-Member -MemberType NoteProperty -Name $Name -Value $server -Force
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-  $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $target -Encoding UTF8
+  $json = ($config | ConvertTo-Json -Depth 20) + [Environment]::NewLine
+  [System.IO.File]::WriteAllText($target, $json, [System.Text.UTF8Encoding]::new($false))
   Write-Host "wrote $Name MCP server to $target"
 }
 
@@ -918,13 +945,6 @@ function Select-AndConfigureMcp {
   Write-Host "  4) Custom stdio MCP server"
   $raw = Read-Host "Select comma-separated options, or blank for none"
   if (-not $raw) { return }
-  if ($Platform -eq "codex" -and -not $DryRun) {
-    $probeArgs = $PythonPrefix + @("-B", "-")
-    "import tomlkit" | & $PythonExe @probeArgs
-    if ($LASTEXITCODE -ne 0) {
-      Stop-WithMessage "Codex MCP configuration was not changed. Prepare the selected Onboard Python dependencies first."
-    }
-  }
   $items = $raw -replace "\s", "" -split ","
   foreach ($item in $items) {
     switch ($item) {

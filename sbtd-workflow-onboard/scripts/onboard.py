@@ -1336,13 +1336,13 @@ def project_dependencies(package_data: dict[str, object] | None) -> dict[str, ob
     return dependencies
 
 
-def is_react_project(project_root: Path | None) -> bool:
-    dependencies = project_dependencies(project_package_json(project_root))
+def is_react_project(project_root: Path | None, *, contained: bool = False) -> bool:
+    dependencies = project_dependencies(project_package_json(project_root, contained=contained))
     return any(marker in dependencies for marker in REACT_PROJECT_DEPENDENCY_MARKERS)
 
 
-def _project_metadata_path(project_root: Path | None, relative: str) -> Path | None:
-    """Treat absent or out-of-project optional markers as unavailable."""
+def _project_metadata_path(project_root: Path | None, relative: str, *, contained: bool) -> Path | None:
+    """Ordinary callers may use workspace links; bound smoke stays inside its selected root."""
     if project_root is None:
         return None
     try:
@@ -1350,19 +1350,19 @@ def _project_metadata_path(project_root: Path | None, relative: str) -> Path | N
         marker = (root / relative).resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    return marker if marker.is_relative_to(root) else None
+    return marker if not contained or marker.is_relative_to(root) else None
 
 
-def has_shadcn_components_config(project_root: Path | None) -> bool:
-    marker = _project_metadata_path(project_root, "components.json")
+def has_shadcn_components_config(project_root: Path | None, *, contained: bool = False) -> bool:
+    marker = _project_metadata_path(project_root, "components.json", contained=contained)
     return marker is not None and marker.is_file()
 
 
-def should_check_react_bits_tier(project_root: Path | None) -> bool:
+def should_check_react_bits_tier(project_root: Path | None, *, contained: bool = False) -> bool:
     return bool(
         project_root
-        and is_react_project(project_root)
-        and has_shadcn_components_config(project_root)
+        and is_react_project(project_root, contained=contained)
+        and has_shadcn_components_config(project_root, contained=contained)
     )
 
 
@@ -1496,8 +1496,8 @@ def check_maestro_cli(java_check: dict[str, object]) -> dict[str, object]:
     return result
 
 
-def project_package_json(project_root: Path | None) -> dict[str, object] | None:
-    package_json = _project_metadata_path(project_root, "package.json")
+def project_package_json(project_root: Path | None, *, contained: bool = False) -> dict[str, object] | None:
+    package_json = _project_metadata_path(project_root, "package.json", contained=contained)
     if package_json is None:
         return None
     try:
@@ -1508,8 +1508,8 @@ def project_package_json(project_root: Path | None) -> dict[str, object] | None:
         return None
 
 
-def check_playwright_project(project_root: Path | None) -> dict[str, object]:
-    package_data = project_package_json(project_root)
+def check_playwright_project(project_root: Path | None, *, contained: bool = False) -> dict[str, object]:
+    package_data = project_package_json(project_root, contained=contained)
     config_paths: list[str] = []
     e2e_paths: list[str] = []
     if project_root:
@@ -1519,11 +1519,11 @@ def check_playwright_project(project_root: Path | None) -> dict[str, object]:
             "playwright.config.mts",
             "playwright.config.cts",
         ):
-            marker = _project_metadata_path(project_root, name)
+            marker = _project_metadata_path(project_root, name, contained=contained)
             if marker is not None and marker.is_file():
                 config_paths.append(str(project_root / name))
         for name in ("tests/e2e", "e2e", "playwright-report", "test-results"):
-            if _project_metadata_path(project_root, name) is not None:
+            if _project_metadata_path(project_root, name, contained=contained) is not None:
                 e2e_paths.append(str(project_root / name))
 
     dependencies: dict[str, object] = {}
@@ -1572,8 +1572,8 @@ def check_playwright_project(project_root: Path | None) -> dict[str, object]:
     }
 
 
-def check_react_bits_project(project_root: Path) -> dict[str, object]:
-    applicable = should_check_react_bits_tier(project_root)
+def check_react_bits_project(project_root: Path, *, contained: bool = False) -> dict[str, object]:
+    applicable = should_check_react_bits_tier(project_root, contained=contained)
     result: dict[str, object] = {
         "applicable": applicable,
         "projectRoot": str(project_root),
@@ -1594,11 +1594,12 @@ def build_project_check(
     project_root: Path, skip_agents: bool = False, *, migration_context: tuple[Path, Path] | None = None
 ) -> dict[str, object]:
     from sbtd_language_tooling import detect_project_languages
+    contained = migration_context is not None or os.environ.get("SBTD_PROJECT_SMOKE") == "1"
 
     return {
         "projectRoot": str(project_root),
-        "playwright": check_playwright_project(project_root),
-        "reactBits": check_react_bits_project(project_root),
+        "playwright": check_playwright_project(project_root, contained=contained),
+        "reactBits": check_react_bits_project(project_root, contained=contained),
         "sbtd": inspect_project_setup(project_root, skip_agents, migration_context=migration_context),
         "languages": detect_project_languages(project_root),
     }
@@ -2762,7 +2763,7 @@ def ensure_file_contains(source: Path, target: Path) -> str:
     return "updated"
 
 
-def copy_operation(operation: Operation) -> str:
+def copy_operation(operation: Operation, *, sealed_states: _SealedSkillStates | None = None) -> str:
     if operation.same_location:
         return "skipped-same-location"
     if (
@@ -2779,7 +2780,11 @@ def copy_operation(operation: Operation) -> str:
     if operation.kind == "file":
         shutil.copy2(operation.source, operation.target)
         return "copied"
-    if operation.target.exists():
+    exists = (
+        _require_reset_skill_state(operation.target, sealed_states)["type"] != "absent"
+        if sealed_states is not None else operation.target.exists()
+    )
+    if exists:
         remove_existing_target(operation.target)
         action = "overwritten-without-backup"
     else:
@@ -2894,9 +2899,39 @@ def gitignore_verdicts(
     ignored -- inverting the verdict for the exact case this check exists to
     catch.
     """
+    config_args: tuple[str, ...] = ()
+    if smoke:
+        # This is evidence about the selected checkout. Do not follow arbitrary
+        # includes or let a user file outside the checkout establish protection.
+        config = run_project_command(
+            ("git", "config", "--no-includes", "--null", "--get-regexp",
+             r"^(include\.path|includeif\..*\.path|core\.excludesfile)$"),
+            project_root, timeout=60, env=env, smoke=True,
+        )
+        if config is None or config.returncode not in (0, 1):
+            return GITIGNORE_PROBE_ERROR
+        excludes = os.devnull
+        for record in config.stdout.split("\0"):
+            if not record:
+                continue
+            key, separator, value = record.partition("\n")
+            if key.lower() != "core.excludesfile" or not separator or not value or value.startswith(("~", "%(")):
+                return GITIGNORE_PROBE_ERROR
+            candidate = project_root / value
+            if ".." in candidate.parts or not candidate.is_relative_to(project_root):
+                return GITIGNORE_PROBE_ERROR
+            try:
+                physical = candidate.resolve()
+            except (OSError, RuntimeError):
+                return GITIGNORE_PROBE_ERROR
+            if not physical.is_relative_to(project_root):
+                return GITIGNORE_PROBE_ERROR
+            excludes = str(physical)
+        config_args = ("-c", f"core.excludesFile={excludes}")
     result = run_project_command(
         (
             "git",
+            *config_args,
             "check-ignore",
             "--no-index",
             "-v",
@@ -3898,11 +3933,33 @@ def _record_external_cleanup(
     )
 
 
+_SealedSkillStates = dict[str, dict[str, object]]
+
+
+class _ResetSkillStateChanged(RuntimeError):
+    pass
+
+
+def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import snapshot
+
+    expected = sealed_states.get(str(target))
+    try:
+        if expected is not None and snapshot(target) == expected:
+            return expected
+    except (ContractError, OSError, RuntimeError):
+        pass
+    raise _ResetSkillStateChanged(f"confirmed reset Skill state changed or cannot be checked: {target}")
+
+
 def commit_external_skill_transaction(
     selected: list[str],
     resolved: dict[str, dict[str, object]],
     target_dir: Path,
     staging: Path,
+    *,
+    sealed_states: _SealedSkillStates | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     from sbtd_migration_files import directory_snapshot
 
@@ -3937,7 +3994,9 @@ def commit_external_skill_transaction(
             raise ExternalCleanupError(exc, retained[0], *retained[1:]) from exc
         raise
     try:
-        results, transaction = _commit_external_skills(selected, resolved, target_dir, staging, rollback, published)
+        results, transaction = _commit_external_skills(
+            selected, resolved, target_dir, staging, rollback, published, sealed_states,
+        )
     except Exception as exc:  # noqa: BLE001 - do not claim an unknown transaction was unwritten.
         retained = [str(path) for path in (staging, rollback) if filesystem_entry_exists(path)]
         return [{"name": name, "phase": "transaction", "status": "failed", "error": str(exc)} for name in selected], {
@@ -3963,10 +4022,13 @@ def commit_external_skill_transaction(
 def _commit_external_skills(
     selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, staging: Path,
     rollback: Path, published: set[str],
+    sealed_states: _SealedSkillStates | None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
-    from sbtd_migration_files import rename_directory_exclusive, snapshot
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _lstat, _require_same_observation, rename_directory_exclusive, snapshot
 
     legacy_names = external_transaction_aliases(selected)
+    targets = [target_dir / name for name in (*selected, *legacy_names)]
     identity_conflicts = [
         {
             "name": legacy_name,
@@ -4000,14 +4062,31 @@ def _commit_external_skills(
     results: list[dict[str, object]] = []
     rollback_errors: list[str] = []
     try:
-        check_skill_replacement_targets([target_dir / name for name in (*selected, *legacy_names)])
-        for name in (*selected, *legacy_names):
-            target = target_dir / name
-            if not filesystem_entry_exists(target):
+        check_skill_replacement_targets(targets)
+        if sealed_states is not None:
+            # Staging can take time. Reject drift anywhere in the sealed batch
+            # before withdrawing any live directory; recheck each withdrawal.
+            for name in dict.fromkeys((*sealed_states, *map(str, targets))):
+                _require_reset_skill_state(Path(name), sealed_states)
+        for target in targets:
+            identity = _lstat(target)
+            if sealed_states is None and identity is None:
                 continue
-            identity = target.lstat()
-            before = snapshot(target)
-            backup = rollback / name
+            before = (
+                _require_reset_skill_state(target, sealed_states)
+                if sealed_states is not None else snapshot(target)
+            )
+            absent = before["type"] == "absent"
+            if sealed_states is not None:
+                if (identity is None) != absent:
+                    raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
+                try:
+                    _require_same_observation(identity, _lstat(target))
+                except ContractError as exc:
+                    raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}") from exc
+            if identity is None or absent:
+                continue
+            backup = rollback / target.name
             if _readonly_posix_directory(target):
                 backup = _set_aside_sibling(target)
             else:
@@ -4118,10 +4197,12 @@ def _commit_external_skills(
             for name in selected
         ]
         retain_rollback = bool(rollback_errors)
+        aborted = isinstance(exc, _ResetSkillStateChanged) and not (moved or committed)
         return results, {
-            "status": ("rollback-failed" if retain_rollback else
+            "status": ("aborted-before-commit" if aborted else
+                       "rollback-failed" if retain_rollback else
                        "rolled-back-cleanup-incomplete" if retained_paths else "rolled-back"),
-            "rolledBack": True,
+            "rolledBack": not aborted,
             "rollbackErrors": rollback_errors,
             "rollbackPath": str(rollback) if retain_rollback else None,
             **({"retainedPaths": retained_paths} if retained_paths else {}),
@@ -4132,6 +4213,8 @@ def remove_legacy_external_targets(
     target_dir: Path,
     selected: list[str],
     extra_legacy_names: list[str] | None = None,
+    *,
+    sealed_states: _SealedSkillStates | None = None,
 ) -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     legacy_names: list[str] = []
@@ -4145,7 +4228,7 @@ def remove_legacy_external_targets(
 
     for legacy_name in legacy_names:
         target = target_dir / legacy_name
-        if not filesystem_entry_exists(target):
+        if sealed_states is None and not filesystem_entry_exists(target):
             continue
         identity_error = legacy_external_skill_identity_error(target, legacy_name)
         if identity_error is not None:
@@ -4161,6 +4244,8 @@ def remove_legacy_external_targets(
             )
             continue
         try:
+            if sealed_states is not None:
+                _require_reset_skill_state(target, sealed_states)
             remove_existing_target(target)
             results.append(
                 {
@@ -4171,7 +4256,7 @@ def remove_legacy_external_targets(
                     "phase": "remove-legacy",
                 }
             )
-        except Exception as exc:  # noqa: BLE001 - keep cleanup report per target.
+        except (OSError, _ResetSkillStateChanged) as exc:
             results.append(
                 {
                     "name": legacy_name,
@@ -4261,7 +4346,9 @@ def backup_skill_target(target: Path, backup_dir: Path) -> str | None:
     return str(destination)
 
 
-def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
+def run_external_migration(
+    plan: dict[str, object], *, sealed_states: _SealedSkillStates | None = None,
+) -> list[dict[str, object]]:
     if plan["status"] != "planned":
         return [
             {
@@ -4274,11 +4361,17 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
     remove_legacy = plan.get("removeLegacy")
     if not isinstance(remove_legacy, list):
         raise RuntimeError("external migration removeLegacy must be a list")
-    legacy = [
-        str(name)
-        for name in remove_legacy
-        if filesystem_entry_exists(target_dir / str(name))
-    ]
+    try:
+        legacy = [
+            str(name)
+            for name in remove_legacy
+            if (
+                _require_reset_skill_state(target_dir / str(name), sealed_states)["type"] != "absent"
+                if sealed_states is not None else filesystem_entry_exists(target_dir / str(name))
+            )
+        ]
+    except _ResetSkillStateChanged as exc:
+        return [{"status": "failed", "phase": "preflight", "error": str(exc)}]
     if not legacy:
         return [
             {
@@ -4327,6 +4420,8 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
 
     for name in legacy:
         try:
+            if sealed_states is not None:
+                _require_reset_skill_state(target_dir / name, sealed_states)
             backup = backup_skill_target(target_dir / name, backup_dir)
             results.append({"name": name, "status": "backed-up", "backup": backup})
         except Exception as exc:  # noqa: BLE001 - keep migration report per target.
@@ -4337,7 +4432,7 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
     if any(item["status"] == "failed" for item in results):
         return results
 
-    legacy_removals = remove_legacy_external_targets(target_dir, [], legacy)
+    legacy_removals = remove_legacy_external_targets(target_dir, [], legacy, sealed_states=sealed_states)
     results.extend(legacy_removals)
     return results
 
@@ -4364,7 +4459,8 @@ def check_skill_replacement_targets(targets: list[Path]) -> None:
 
 
 def execute_external_skill_install(
-    args: argparse.Namespace, selected: list[str], target_dir: Path
+    args: argparse.Namespace, selected: list[str], target_dir: Path,
+    *, sealed_states: _SealedSkillStates | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     workspace: tempfile.TemporaryDirectory[str] | None = None
     transaction: dict[str, object]
@@ -4376,7 +4472,9 @@ def execute_external_skill_install(
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
         staging = stage_external_skills(selected, resolved, target_dir)
-        results, transaction = commit_external_skill_transaction(selected, resolved, target_dir, staging)
+        results, transaction = commit_external_skill_transaction(
+            selected, resolved, target_dir, staging, sealed_states=sealed_states,
+        )
     except Exception as exc:  # noqa: BLE001 - commit handles its own mutation failures.
         results = [
             {"name": name, "repo": EXTERNAL_SKILL_SOURCES[name]["repo"],
@@ -4525,9 +4623,11 @@ def perform_external_skill_install(
     selected: list[str],
     target_dir: Path,
     plan: dict[str, object],
+    *,
+    sealed_states: _SealedSkillStates | None = None,
 ) -> dict[str, object]:
     """Install one transaction and return its report without printing."""
-    results, transaction = execute_external_skill_install(args, selected, target_dir)
+    results, transaction = execute_external_skill_install(args, selected, target_dir, sealed_states=sealed_states)
     post_check = build_check_results(args)
     return {
         "mode": "install-external-skills",
@@ -4930,7 +5030,8 @@ def missing_required_external_skills(args: argparse.Namespace) -> list[str]:
 
 
 def install_required_external_skills(
-    args: argparse.Namespace, *, overwrite: bool = False
+    args: argparse.Namespace, *, overwrite: bool = False,
+    target_dir: Path | None = None, sealed_states: _SealedSkillStates | None = None,
 ) -> dict[str, object] | None:
     if overwrite:
         selected = list(EXTERNAL_SKILL_SOURCES)
@@ -4953,18 +5054,19 @@ def install_required_external_skills(
         skills=None if overwrite else ",".join(selected),
         scope="global",
         source="auto",
-        global_skills_dir=getattr(args, "global_skills_dir", None),
+        global_skills_dir=str(target_dir) if target_dir is not None else getattr(args, "global_skills_dir", None),
         replace=False,
         yes=True,
         json=args.json,
         expand_dependencies=overwrite,
     )
     selected = parse_skill_names(install_args)
-    target_dir = resolve_install_skills_dir(install_args)
+    if target_dir is None:
+        target_dir = resolve_install_skills_dir(install_args)
     plan = external_install_plan(install_args, selected, target_dir)
     if not args.json:
         print_external_install_plan(plan, False)
-    payload = perform_external_skill_install(install_args, selected, target_dir, plan)
+    payload = perform_external_skill_install(install_args, selected, target_dir, plan, sealed_states=sealed_states)
     if not args.json:
         print_external_skill_install_result(payload, False)
     return payload
@@ -5551,7 +5653,19 @@ def caveman_family_nested_symlink_reason(global_skills_dir: Path) -> str | None:
 
 
 
-def install_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
+def _require_reset_caveman_states(
+    skills_dir: Path, current: list[Path], sealed_states: _SealedSkillStates,
+) -> None:
+    paths = {str(path) for path in current}
+    paths.update(str(skills_dir / name) for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
+    paths.update(path for path in sealed_states if is_caveman_family_name(Path(path).name))
+    for path in sorted(paths):
+        _require_reset_skill_state(Path(path), sealed_states)
+
+
+def install_caveman_payload(
+    global_skills_dir: Path, *, sealed_states: _SealedSkillStates | None = None,
+) -> dict[str, object]:
     result = caveman_maintenance_plan(global_skills_dir)
     result["status"] = "pending"
     result["sourceRepo"] = CAVEMAN_SOURCE_REPO
@@ -5578,9 +5692,12 @@ def install_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
 
 
     try:
-        check_skill_replacement_targets(caveman_family_dirs(global_skills_dir))
-        return _install_caveman_payload_staged(global_skills_dir, result)
-    except (OSError, shutil.Error) as exc:
+        target_family = caveman_family_dirs(global_skills_dir)
+        if sealed_states is not None:
+            _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
+        check_skill_replacement_targets(target_family)
+        return _install_caveman_payload_staged(global_skills_dir, result, sealed_states)
+    except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
         # Staging-directory creation/cleanup, staged reads and the source scan
         # sit outside the transactional backup/replace block; keep the
         # structured JSON contract instead of surfacing a traceback.
@@ -5590,7 +5707,7 @@ def install_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
 
 
 def _install_caveman_payload_staged(
-    global_skills_dir: Path, result: dict[str, object]
+    global_skills_dir: Path, result: dict[str, object], sealed_states: _SealedSkillStates | None,
 ) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="sbtd-caveman-stage-") as temp_dir:
         stage_root = Path(temp_dir)
@@ -5641,6 +5758,8 @@ def _install_caveman_payload_staged(
             return result
 
         target_family = caveman_family_dirs(global_skills_dir)
+        if sealed_states is not None:
+            _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
         check_skill_replacement_targets(target_family)
         symlink_error = caveman_payload_symlink_error(global_skills_dir)
         if symlink_error is not None or any(
@@ -5696,17 +5815,27 @@ def _install_caveman_payload_staged(
 
         mutation_started = False
         try:
-            mutation_started = True
+            if sealed_states is not None:
+                target_family = caveman_family_dirs(global_skills_dir)
+                _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
             for target in target_family:
+                if sealed_states is not None:
+                    _require_reset_skill_state(target, sealed_states)
+                mutation_started = True
                 remove_caveman_entry(target)
             for source in source_family:
-                copy_caveman_entry(source, global_skills_dir / source.name)
-        except (OSError, shutil.Error) as exc:
-            restore_error = (
-                restore_caveman_family(global_skills_dir, backup_dir)
-                if mutation_started
-                else None
-            )
+                target = global_skills_dir / source.name
+                if sealed_states is not None and filesystem_entry_exists(target):
+                    raise _ResetSkillStateChanged(f"confirmed reset Skill target reappeared: {target}")
+                mutation_started = True
+                copy_caveman_entry(source, target)
+        except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
+            restore_error = None
+            if mutation_started:
+                restore_error = (
+                    restore_caveman_family(global_skills_dir, backup_dir) if sealed_states is None
+                    else "Automatic restore could overwrite concurrent changes; preserve the backup."
+                )
             result["status"] = "failed"
             result["error"] = f"Unable to sync caveman workflow skill payload: {exc}"
             if restore_error:
@@ -5718,9 +5847,8 @@ def _install_caveman_payload_staged(
         after_state = classify_caveman_state(global_skills_dir)
         if after_state != "current":
             restore_error = (
-                restore_caveman_family(global_skills_dir, backup_dir)
-                if mutation_started
-                else None
+                restore_caveman_family(global_skills_dir, backup_dir) if sealed_states is None
+                else "Automatic restore could overwrite concurrent changes; preserve the backup."
             )
             result["status"] = "failed"
             result["error"] = "Caveman workflow skill payload did not verify after sync"
@@ -5739,7 +5867,9 @@ def _install_caveman_payload_staged(
         return result
 
 
-def maintain_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
+def maintain_caveman_payload(
+    global_skills_dir: Path, *, sealed_states: _SealedSkillStates | None = None,
+) -> dict[str, object]:
     plan = caveman_maintenance_plan(global_skills_dir)
     if plan["state"] == "unknown-drift":
         return {
@@ -5757,7 +5887,7 @@ def maintain_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
         }
     if plan["plannedAction"] == "none":
         return {**plan, "status": "skipped"}
-    return install_caveman_payload(global_skills_dir)
+    return install_caveman_payload(global_skills_dir, sealed_states=sealed_states)
 
 
 def print_caveman_maintenance_details(maintenance: dict[str, object]) -> None:
@@ -6892,7 +7022,9 @@ def build_bundled_skill_migration_plan(
     }
 
 
-def run_bundled_skill_migration(plan: dict[str, object]) -> list[dict[str, object]]:
+def run_bundled_skill_migration(
+    plan: dict[str, object], *, sealed_states: _SealedSkillStates | None = None,
+) -> list[dict[str, object]]:
     if plan.get("status") == "skipped":
         return []
 
@@ -6916,8 +7048,10 @@ def run_bundled_skill_migration(plan: dict[str, object]) -> list[dict[str, objec
 
         for legacy_target in legacy_targets:
             try:
+                if sealed_states is not None:
+                    _require_reset_skill_state(legacy_target, sealed_states)
                 remove_existing_target(legacy_target)
-            except OSError as exc:
+            except (OSError, _ResetSkillStateChanged) as exc:
                 results.append(
                     {
                         "name": legacy_target.name,
@@ -7186,6 +7320,61 @@ def ensure_confirmed(args: argparse.Namespace, mode: str) -> None:
         )
 
 
+def _reset_directory_effects(
+    skills_root: Path,
+    operations: list[Operation],
+    bundled_plan: dict[str, object],
+    migration_plan: dict[str, object],
+    caveman_plan: dict[str, object],
+) -> dict[Path, str]:
+    effects = {op.target: "install" for op in operations if op.kind == "dir" and not op.same_location}
+    required = external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
+    effects.update((skills_root / name, "remove") for name in (
+        *external_transaction_aliases(required), *cast(list[str], migration_plan["removeLegacy"]),
+    ))
+    effects.update((skills_root / name, "install") for name in required)
+    for item in cast(list[dict[str, list[str]]], bundled_plan["migrations"]):
+        effects.update((Path(path), "remove") for path in item["legacyTargets"])
+    if caveman_plan["plannedAction"] in {"repair", "upgrade"}:
+        effects.update((path, "remove") for path in caveman_family_dirs(skills_root))
+        effects.update((skills_root / name, "install") for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
+    return effects
+
+
+def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
+    """Check only the generic installer menu action, in Onboard's import context."""
+    args = build_parser().parse_args(["plan", *argv])
+    if args.platform == "codex":
+        try:
+            import tomlkit  # noqa: F401 - the retirement preview needs this parser after configuration.
+        except ImportError:
+            print("Prepare the selected Onboard Python dependencies first: tomlkit is unavailable.", file=sys.stderr)
+            return 2
+        target = default_codex_home() / "config.toml"
+    else:
+        target = Path(menu_target).absolute()
+    if args.action != "reset":
+        return 0
+
+    from sbtd_onboard_retirement import preview, print_report
+
+    skills_root = scoped_skills_root(args)
+    operations = build_operations("reset", args)
+    directory_effects = _reset_directory_effects(
+        skills_root, operations, build_bundled_skill_migration_plan("reset", args),
+        build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
+    )
+    view, _, _ = preview(
+        args, action="reset", operations=operations, skills_root=skills_root,
+        home=user_home(), environ=os.environ, plan_entries=(), directory_effects=directory_effects,
+        menu_target=target,
+    )
+    if view["blocked"]:
+        print_report({"graftRetirement": view})
+        return 2
+    return 0
+
+
 def run(mode: str, args: argparse.Namespace) -> int:
     # One process may run several modes; a note left by an earlier run would
     # make a later one report checks it never skipped.
@@ -7344,23 +7533,17 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if mode == "plan":
         plan_payload["plannedAction"] = planned_action
     retirement = execution = None
+    sealed_states: _SealedSkillStates | None = None
     developer_plan = build_developer_plan(args)
     if mode in {"plan", "reset"}:
         from sbtd_onboard_retirement import preview
 
-        directory_effects: dict[Path, str] = {}
-        if planned_action == "reset":
-            required = external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
-            directory_effects.update((global_skills_dir / name, "remove") for name in (
-                *external_transaction_aliases(required), *external_migration_plan["removeLegacy"],
-            ))
-            directory_effects.update((global_skills_dir / name, "install") for name in required)
-            for item in bundled_migration_plan.get("migrations", ()):
-                directory_effects.update((Path(path), "remove") for path in item["legacyTargets"])
-            if plan_payload["cavemanMaintenance"]["plannedAction"] in {"repair", "upgrade"}:
-                directory_effects.update((path, "remove") for path in caveman_family_dirs(global_skills_dir))
-                directory_effects.update((global_skills_dir / name, "install")
-                                         for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
+        directory_effects = (
+            _reset_directory_effects(
+                global_skills_dir, operations, bundled_migration_plan, external_migration_plan,
+                cast(dict[str, object], plan_payload["cavemanMaintenance"]),
+            ) if planned_action == "reset" else None
+        )
         retirement, execution, suppressed = preview(
             args, action=planned_action, operations=operations, skills_root=global_skills_dir,
             home=user_home(), environ=os.environ, plan_entries=plan_payload["operations"],
@@ -7477,8 +7660,13 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 if code:
                     emit_plan_json()
                     return code
+                sealed_states = {
+                    str(row["target"]): cast(dict[str, object], row["before"])
+                    for row in cast(list[dict[str, object]], retirement["extraDirectoryEffects"])
+                }
         external_install = install_required_external_skills(
-            args, overwrite=mode == "reset"
+            args, overwrite=mode == "reset",
+            target_dir=global_skills_dir if sealed_states is not None else None, sealed_states=sealed_states,
         )
         plan_payload["requiredExternalInstall"] = external_install
 
@@ -7492,6 +7680,11 @@ def run(mode: str, args: argparse.Namespace) -> int:
             )
             emit_plan_json()
             return 4
+        if sealed_states is not None:
+            # A committed external install already handled all its aliases.
+            # The legacy pass may not remove a new occupant at one of those names.
+            for name in external_transaction_aliases(list(EXTERNAL_SKILL_SOURCES)):
+                sealed_states[str(global_skills_dir / name)] = {"type": "absent", "checksum": None}
 
     active_operations = [op for op in operations if not op.same_location]
     conflicts = [
@@ -7506,12 +7699,22 @@ def run(mode: str, args: argparse.Namespace) -> int:
     for op in conflicts:
         if op.kind != "file":
             continue
-        target = op.target.resolve()
-        if target in backed_up or not op.target.exists():
-            continue
-        backup = backup_path(op.target)
-        op.target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(op.target), str(backup))
+        try:
+            target = op.target.resolve()
+            if target in backed_up or not op.target.exists():
+                continue
+            backup = backup_path(op.target)
+            op.target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(op.target), str(backup))
+        except (OSError, RuntimeError) as exc:
+            if sealed_states is None:
+                raise
+            print(f"Reset could not back up {op.target}: {exc}", file=sys.stderr)
+            plan_payload["backups"] = [
+                {"target": str(original), "backup": str(held)} for original, held in backups
+            ]
+            emit_plan_json()
+            return 3
         backups.append((op.target, backup))
         backup_by_target[op.target] = backup
         backup_by_target[target] = backup
@@ -7520,7 +7723,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     operation_results: list[dict[str, object]] = []
     for op in active_operations:
         try:
-            action = copy_operation(op)
+            action = copy_operation(op, sealed_states=sealed_states)
             failures = verify_operation(op)
             if failures:
                 operation_results.append(
@@ -7606,7 +7809,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             emit_plan_json()
             return developer_exit
 
-    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan)
+    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, sealed_states=sealed_states)
     failed_bundled_migrations = [
         item for item in bundled_migration_results if item["status"] == "failed"
     ]
@@ -7622,7 +7825,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
         emit_plan_json()
         return 4
 
-    migration_results = run_external_migration(external_migration_plan)
+    migration_results = run_external_migration(external_migration_plan, sealed_states=sealed_states)
     failed_migrations = [
         item for item in migration_results if item["status"] == "failed"
     ]
@@ -7642,7 +7845,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     }
     if mode in {"init", "reset"}:
         try:
-            caveman_maintenance = maintain_caveman_payload(global_skills_dir)
+            caveman_maintenance = maintain_caveman_payload(global_skills_dir, sealed_states=sealed_states)
         except Exception as exc:  # noqa: BLE001 - optional payload maintenance must not abort init/reset.
             caveman_maintenance = {
                 "state": "abnormal",

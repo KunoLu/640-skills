@@ -29,10 +29,9 @@ import json
 import math
 import os
 import re
-import stat
 import sys
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from itertools import chain
 from pathlib import Path
@@ -149,10 +148,9 @@ def _archived_same_location(target: Path, source: Path) -> bool:
             elif text.startswith("\\\\?\\"):
                 link = Path(text[4:])
         return link == source
-    try:
-        return link == Path(os.path.relpath(source, target.parent))
-    except ValueError:  # Windows volumes can differ.
-        return False
+    # The archived source may no longer exist. Compare its sealed spelling
+    # without following or reading the referent named by the directory entry.
+    return Path(os.path.normpath(target.parent / link)) == source
 
 
 def archived_installation_references(
@@ -160,6 +158,14 @@ def archived_installation_references(
 ) -> Iterator[Mapping[str, Any]]:
     """Bind the complete historical Skill set and each archived copy source."""
     skill_targets: set[Path] = set()
+    codex_rules = {
+        str(Path(scope["path"]) / "AGENTS.md")
+        for scope in payload["shared_roots"]
+        if scope["kind"] == "codex-home"
+    }
+    omp_homes = {
+        scope["path"] for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
+    }
     for operation in payload["shared_operations"]:
         kind = operation["change"]["kind"]
         if operation["phase"] != "deploy" or kind == "configure-graft":
@@ -169,7 +175,13 @@ def archived_installation_references(
             kind == "copy-file"
             and operation["selector"] == "global-rules"
             and operation["owner_kind"] == "markdown"
-            and target.name == "AGENTS.md"
+            and (
+                operation["target"] in codex_rules
+                or any(
+                    operation["target"] != root and _sealed_path_contains(root, operation["target"])
+                    for root in omp_homes
+                )
+            )
         ):
             expected = archived_file_reference(package, "templates/agents/AGENTS.global.md")
         elif (
@@ -617,7 +629,24 @@ def _fail(code: str, message: str, *, exit_code: int = 2) -> NoReturn:
     raise ContractError(code, message, exit_code=exit_code)
 
 
-def _path_contains(parent: str, child: str, *, distinct_hardlinks: bool = False) -> bool:
+def _sealed_path_contains(parent: str, child: str) -> bool:
+    """Compare recorded names without consulting the live filesystem."""
+    parts = Path(parent).parts
+    return Path(child).parts[:len(parts)] == parts
+
+
+def _manifest_containment(payload: Mapping[str, Any]) -> Callable[[str, str], bool]:
+    # A manifest with retired operations can only supply historical evidence.
+    # Metadata alone does not exempt any write-capable manifest from alias checks.
+    if payload["tool_versions"].get("graft") == ARCHIVED_GRAFT_PIN and any(
+        operation["change"]["kind"] in {"build-graft", "configure-graft"}
+        for operation in _manifest_operations(payload)
+    ):
+        return _sealed_path_contains
+    return _path_contains
+
+
+def _path_contains(parent: str, child: str) -> bool:
     """Return whether child is inside parent, resolving only provable live aliases."""
     parent_path = Path(parent)
     child_path = Path(child)
@@ -645,8 +674,6 @@ def _path_contains(parent: str, child: str, *, distinct_hardlinks: bool = False)
         for parent_ancestor, parent_identity in parent_ancestors:
             if not os.path.samestat(parent_identity, child_identity):
                 continue
-            if distinct_hardlinks and stat.S_ISREG(parent_identity.st_mode) and parent_identity.st_nlink > 1:
-                continue
             parent_tail = parent_path.relative_to(parent_ancestor).parts
             if child_tail[: len(parent_tail)] == parent_tail:
                 return True
@@ -667,27 +694,31 @@ def _publication_paths_overlap(left: str, right: str) -> bool:
     return left_parts[:length] == right_parts[:length]
 
 
-def _paths_overlap(paths: Iterable[str], *, distinct_hardlinks: bool = False) -> bool:
+def _paths_overlap(
+    paths: Iterable[str], *, contains: Callable[[str, str], bool] = _path_contains,
+) -> bool:
     values = list(paths)
     return any(
-        _path_contains(path, other, distinct_hardlinks=distinct_hardlinks)
-        or _path_contains(other, path, distinct_hardlinks=distinct_hardlinks)
+        contains(path, other) or contains(other, path)
         for index, path in enumerate(values)
         for other in values[index + 1 :]
     )
 
 
-def _paths_identify_same(paths: Iterable[str], *, distinct_hardlinks: bool = False) -> bool:
+def _paths_identify_same(
+    paths: Iterable[str], *, contains: Callable[[str, str], bool] = _path_contains,
+) -> bool:
     values = list(paths)
     return any(
-        _path_contains(path, other, distinct_hardlinks=distinct_hardlinks)
-        and _path_contains(other, path, distinct_hardlinks=distinct_hardlinks)
+        contains(path, other) and contains(other, path)
         for index, path in enumerate(values)
         for other in values[index + 1 :]
     )
 
 
-def _check_publication_items(items: list[dict[str, Any]]) -> None:
+def _check_publication_items(
+    items: list[dict[str, Any]], *, contains: Callable[[str, str], bool] = _path_contains,
+) -> None:
     seen_ids: set[str] = set()
     path_states: dict[str, Any] = {}
     targets: list[str] = []
@@ -736,7 +767,7 @@ def _check_publication_items(items: list[dict[str, Any]]) -> None:
                 )
         elif item["target_path"] is not None:
             targets.append(item["target_path"])
-    if _paths_overlap(targets):
+    if _paths_overlap(targets, contains=contains):
         _fail(
             "semantic-violation",
             "publication target paths overlap lexically (parent/child)",
@@ -1050,9 +1081,11 @@ def _check_operation_group(operations: list[Mapping[str, Any]]) -> None:
 
 
 def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
+    contains = _manifest_containment(payload)
+    _check_publication_items(payload["publication_decisions"]["items"], contains=contains)
     projects = payload["projects"]
     roots = [project["root"] for project in projects]
-    if _paths_identify_same(roots):
+    if _paths_identify_same(roots, contains=contains):
         _fail("semantic-violation", "duplicate project root in manifest")
     root_set = set(roots)
     _check_reference_states(_manifest_initial_snapshots(payload))
@@ -1130,7 +1163,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
             embedded_results[result["resource_id"]] = result
     backup_root = payload["backup_root"]
     for root in roots:
-        if _path_contains(root, backup_root) or _path_contains(backup_root, root):
+        if contains(root, backup_root) or contains(backup_root, root):
             _fail(
                 "semantic-violation",
                 "backup_root must be outside the selected projects",
@@ -1138,7 +1171,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
     for item in payload["publication_decisions"]["items"]:
         target = item["target_path"]
         if target is not None and not any(
-            _path_contains(root, target) and not _path_contains(target, root)
+            contains(root, target) and not contains(target, root)
             for root in roots
         ):
             _fail(
@@ -1147,7 +1180,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
             )
         candidate = item["candidate_ref"]
         if candidate is not None and any(
-            _path_contains(root, candidate["path"]) for root in roots
+            contains(root, candidate["path"]) for root in roots
         ):
             _fail(
                 "semantic-violation",
@@ -1172,7 +1205,6 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
     requirements: dict[tuple[str, str], Mapping[str, Any]] = {}
     operation_groups: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     scope_roots = root_set | {root["path"] for root in payload["shared_roots"]}
-    historical = payload["tool_versions"].get("graft") == ARCHIVED_GRAFT_PIN
 
     def register(operation: Mapping[str, Any], owner: tuple[str, str | None]) -> None:
         _check_operation(operation)
@@ -1217,7 +1249,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
             elif selector == "graft-omp-mcp":
                 if owner[0] != "shared" or not any(
                     root["kind"] == "omp-home"
-                    and _path_contains(root["path"], target)
+                    and contains(root["path"], target)
                     and Path(target).name == "mcp.json"
                     for root in payload["shared_roots"]
                 ):
@@ -1236,15 +1268,15 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
                         "semantic-violation",
                         "Graft host configuration requires its declared Codex HOME",
                     )
-        if any(_path_contains(target, root) for root in scope_roots):
+        if any(contains(target, root) for root in scope_roots):
             _fail("semantic-violation", "managed target contains a declared scope root")
-        if _path_contains(target, backup_root) or _path_contains(backup_root, target):
+        if contains(target, backup_root) or contains(backup_root, target):
             _fail("semantic-violation", "backup_root overlaps a managed target")
         protected_paths = candidate_paths
         if operation["phase"] != "apply":
             protected_paths = non_apply_protected_paths
         if any(
-            _path_contains(target, protected) or _path_contains(protected, target)
+            contains(target, protected) or contains(protected, target)
             for protected in protected_paths
         ):
             _fail(
@@ -1253,8 +1285,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
             )
         identity = (operation["resource_id"], owner)
         if any(
-            _path_contains(target, owned_target, distinct_hardlinks=historical)
-            and _path_contains(owned_target, target, distinct_hardlinks=historical)
+            contains(target, owned_target) and contains(owned_target, target)
             and existing != identity
             for owned_target, existing in target_owners.items()
         ):
@@ -1286,21 +1317,21 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
         exclusive_roots = [
             root
             for root in roots
-            if root != project["root"] and _path_contains(project["root"], root)
+            if root != project["root"] and contains(project["root"], root)
         ]
         exclusive_roots.extend(
             root["path"]
             for root in payload["shared_roots"]
-            if _path_contains(project["root"], root["path"])
+            if contains(project["root"], root["path"])
         )
         for operation in project["private_operations"]:
             if not (
-                _path_contains(project["root"], operation["target"])
-                and not _path_contains(operation["target"], project["root"])
+                contains(project["root"], operation["target"])
+                and not contains(operation["target"], project["root"])
             ):
                 _fail("semantic-violation", "private target must belong to its project")
             if any(
-                _path_contains(root, operation["target"]) for root in exclusive_roots
+                contains(root, operation["target"]) for root in exclusive_roots
             ):
                 _fail(
                     "semantic-violation",
@@ -1314,7 +1345,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
             register(operation, ("private", project["root"]))
     for operation in payload["shared_operations"]:
         register(operation, ("shared", None))
-    if _paths_overlap(target_owners, distinct_hardlinks=historical):
+    if _paths_overlap(target_owners, contains=contains):
         _fail("semantic-violation", "managed resource targets overlap")
     for operations in operation_groups.values():
         _check_operation_group(operations)
@@ -1380,9 +1411,9 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
                 )
             logical_skills_roots.append(shared_root["path"])
         elif logical_root is not None:
-            if not _path_contains(
-                shared_root["path"], logical_root
-            ) or _path_contains(logical_root, shared_root["path"]):
+            if not contains(shared_root["path"], logical_root) or contains(
+                logical_root, shared_root["path"]
+            ):
                 _fail(
                     "semantic-violation",
                     "shared_root skills_root must stay strictly below its declared root",
@@ -1394,8 +1425,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
     for index, candidate in enumerate(logical_skills_roots):
         for other in logical_skills_roots[:index]:
             if not (
-                _path_contains(candidate, other)
-                and _path_contains(other, candidate)
+                contains(candidate, other) and contains(other, candidate)
             ):
                 _fail(
                     "semantic-violation",
@@ -1405,7 +1435,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
         matching_roots = [
             root
             for root in payload["shared_roots"]
-            if _path_contains(root["path"], operation["target"])
+            if contains(root["path"], operation["target"])
         ]
         if len(matching_roots) != 1 or not set(operation["dependent_projects"]) <= set(
             matching_roots[0]["dependent_projects"]
@@ -1417,8 +1447,8 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
         shared_root = matching_roots[0]["path"]
         if any(
             root != shared_root
-            and _path_contains(shared_root, root)
-            and _path_contains(root, operation["target"])
+            and contains(shared_root, root)
+            and contains(root, operation["target"])
             for root in roots
         ):
             _fail(
@@ -1713,7 +1743,7 @@ def _check_verification_payload(payload: Mapping[str, Any]) -> None:
             "historical Graft verification does not authorize cleanup",
         )
     if len({row["resource_id"] for row in legacy_rows}) != len(legacy_rows) or (
-        _paths_identify_same([row["target"] for row in legacy_rows], distinct_hardlinks=True)
+        len({row["target"] for row in legacy_rows}) != len(legacy_rows)
     ):
         _fail("semantic-violation", "duplicate historical Graft resource")
     for row in legacy_rows:
@@ -2253,7 +2283,6 @@ def validate_document(value: Any, kind: str) -> Any:
     if kind == "publication_decisions":
         _check_publication_items(value["items"])
     elif kind == "manifest":
-        _check_publication_items(value["payload"]["publication_decisions"]["items"])
         _check_manifest_payload(value["payload"])
     elif kind in _STAGE_RECEIPT_PHASES:
         _check_stage_payload(kind, value["payload"])
@@ -2444,6 +2473,7 @@ def _bind_input_evidence(
 def _bind_stage_report_scope(
     manifest_payload: Mapping[str, Any], supplied: Mapping[str, Any]
 ) -> None:
+    contains = _manifest_containment(manifest_payload)
     protected = {
         reference["path"] for reference in _manifest_input_references(manifest_payload)
     }
@@ -2457,8 +2487,8 @@ def _bind_stage_report_scope(
         for project in document["payload"]["projects"]:
             for reference in project.get("report_refs", ()):
                 if any(
-                    _path_contains(reference["path"], protected_path)
-                    or _path_contains(protected_path, reference["path"])
+                    contains(reference["path"], protected_path)
+                    or contains(protected_path, reference["path"])
                     for protected_path in protected
                 ):
                     _fail(
@@ -2536,6 +2566,7 @@ def _bind_resource_states_and_backups(
     stage_results: Mapping[str, Mapping[str, Any]],
     source_documents: Mapping[str, Any],
 ) -> None:
+    contains = _manifest_containment(manifest_payload)
     operations = {
         (operation["phase"], operation["resource_id"]): operation
         for operation in _manifest_operations(manifest_payload)
@@ -2557,7 +2588,7 @@ def _bind_resource_states_and_backups(
             if backup is not None:
                 path = backup["path"]
                 if any(
-                    _path_contains(path, source) or _path_contains(source, path)
+                    contains(path, source) or contains(source, path)
                     for source in source_paths
                 ):
                     _fail(
@@ -2830,6 +2861,10 @@ def _bind_legacy_verification(
             if observed is None:
                 if row["mode"] != "absent":
                     _fail("binding-violation", "an absent historical resource has a mode verdict")
+                # Type drift may be proven despite unreadable replacement
+                # bytes. The read-only row then has no retained digest.
+                if row["bytes"] == "differ":
+                    continue
                 observed = {"type": "absent", "checksum": None}
             if deploy_results is not None:
                 matches = observed == deploy_results[rid]["after"]

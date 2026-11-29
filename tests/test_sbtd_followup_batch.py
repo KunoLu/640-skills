@@ -493,6 +493,11 @@ class FollowupNoTouchAgentsTests(unittest.TestCase):
             )
             self.assertEqual((fixture.root / "AGENTS.md").read_bytes(), template)
 
+            (fixture.root / "AGENTS.md").write_bytes(template + b"\nEdited no-touch evidence.\n")
+            with self.assertRaises(ContractError) as drift:
+                fixture.plan_followup()
+            self.assertEqual(drift.exception.code, "state-conflict")
+
 
 class FollowupBatchTests(unittest.TestCase):
     def test_followup_full_chain_preserves_predecessor_proof(self):
@@ -864,6 +869,23 @@ class FollowupPredecessorGateTests(unittest.TestCase):
     def setUp(self):
         # Gate/binding invariants never depend on the full skill catalog.
         _focused_installation_templates(self)
+
+    def test_followup_preserves_edits_to_installed_unsigned_project_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            agents = fixture.root / "AGENTS.md"
+            agents.unlink()
+            fixture.build()
+            project = fixture.manifest["payload"]["projects"][0]
+            self.assertIsNone(project.get("agents_no_touch"))
+            self.assertIn("project-rules", {op["selector"] for op in project["private_operations"]})
+            edited = agents.read_bytes() + b"\nUser rules added after the Codex deployment.\n"
+            agents.write_bytes(edited)
+            chain = fixture.complete_followup()
+            self.assertNotIn(str(agents), {
+                op["target"] for op in chain["manifest"]["payload"]["projects"][0]["private_operations"]
+            })
+            self.assertEqual(agents.read_bytes(), edited)
 
     def test_followup_rechecks_preexisting_ignore_protection_before_writes(self):
         with tempfile.TemporaryDirectory() as directory:

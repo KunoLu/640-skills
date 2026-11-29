@@ -485,6 +485,11 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertFalse(project["reactBits"]["applicable"])
             self.assertNotIn("playwright test --fixture-only", completed.stdout)
 
+            ordinary = _run_cli(root, home, ())
+            unbound = json.loads(ordinary.stdout)["projects"][0]
+            self.assertTrue(unbound["playwright"]["installed"])
+            self.assertTrue(unbound["reactBits"]["applicable"])
+
             package.unlink()
             (root / "local-package.json").write_text(data, encoding="utf-8")
             package.symlink_to("local-package.json")
@@ -495,6 +500,23 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertEqual(project["playwright"]["configPaths"], [])
             self.assertEqual(project["playwright"]["e2ePaths"], [])
             self.assertTrue(project["reactBits"]["applicable"])
+
+    def test_bound_smoke_does_not_accept_an_external_repository_excludes_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, _, manifest, applied = _applied_retained_project(base, git_repository=True)
+            home = _private(base / "cli-home")
+            rules = root / ".gitignore"
+            lines = rules.read_text(encoding="utf-8").splitlines()
+            rules.write_text("\n".join(line for line in lines if line != "/graft") + "\n", encoding="utf-8")
+            (root / "graft").mkdir()
+            outside = base / "external-ignore"
+            outside.write_text("/graft\n", encoding="utf-8")
+            subprocess.run(native_git_argv(root, "config", "core.excludesFile", str(outside)), check=True)
+            checked = _run_cli(root, home, _migration_arguments(manifest, applied))
+            self.assertEqual(checked.returncode, 2, checked)
+            self.assertNotEqual(json.loads(checked.stdout)["projects"][0]["sbtd"]["status"], "success")
+            self.assertEqual(outside.read_bytes(), b"/graft\n")
 
     def test_bound_smoke_reads_split_index_without_refreshing_live_metadata(self):
         with tempfile.TemporaryDirectory() as directory:

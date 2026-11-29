@@ -106,6 +106,7 @@ from sbtd_migration_files import (
     withdraw_directory_reference,
     write_file,
 )
+from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
 from sbtd_upgrade_paths import path_contains, paths_overlap
 
 __all__ = [
@@ -690,14 +691,29 @@ def _payload_state(path: Path) -> dict[str, Any]:
     return result
 
 
-def _retiring_launchers(resources: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Launcher paths this upgrade will overwrite. Absence is not a required asset."""
-    paths: list[str] = []
+def _retirement_footprint(resources: Sequence[Mapping[str, Any]]) -> tuple[list[str], list[str]]:
+    """Use the writable trees and the catalog's already-observed launcher files."""
+    roots: list[str] = []
+    launchers: set[str] = set()
+    legacy_name = Path(LEGACY_LAUNCHER_RELATIVE).name.casefold()
     for resource in resources:
-        if resource["kind"] != "skill" or resource["decision"] not in ("install", "replace"):
+        if resource["kind"] != "skill" or resource["decision"] not in _WRITABLE:
             continue
-        paths.append(str(Path(resource["target"]) / "scripts" / "sbtd_graft_entry.py"))
-    return paths
+        root = Path(resource["target"])
+        roots.append(str(root))
+        launchers.add(str(root / LEGACY_LAUNCHER_RELATIVE))
+        for category in ("extra", "changed"):
+            rows = resource["details"].get(category)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                path = row.get("path") if isinstance(row, Mapping) else None
+                if not isinstance(path, str) or "\0" in path:
+                    continue
+                relative = Path(path)
+                if not relative.anchor and ".." not in relative.parts and relative.name.casefold() == legacy_name:
+                    launchers.add(str(root / relative))
+    return roots, sorted(launchers)
 
 
 def _evidence_inside_vault(evidence: Sequence[Mapping[str, Any]], vault: Path) -> None:
@@ -751,11 +767,12 @@ def _derive_resources(
     *,
     host_package_root: Path | None = None,
     vault: Path | None = None,
-    required_retirement_targets: Sequence[str] = (),
+    completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     observe_retirement: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any], list[str]]:
+    completed_targets = sorted(completed_originals or ())
     inventory = _inventory_module().build_inventory(
-        scope, package_root=package_root, completed_targets=required_retirement_targets,
+        scope, package_root=package_root, completed_targets=completed_targets,
     )
     result = _expect_mapping(inventory, "inventory result")
     baseline = _validate_baseline(result.get("baseline"))
@@ -768,7 +785,7 @@ def _derive_resources(
     host_root = host_package_root if host_package_root is not None else package_root
     host_resources = (
         _hosts_module().build_host_resources(
-            scope, package_root=host_root, completed_targets=required_retirement_targets,
+            scope, package_root=host_root, completed_targets=completed_targets,
         )
         if scope.get("hosts") or scope.get("shell_profiles") else []
     )
@@ -785,14 +802,14 @@ def _derive_resources(
         for index, resource in enumerate(host_resources)
     ]
     retirement, disclosure, config_paths = _derive_retirement(
-        scope, resources, vault, required_retirement_targets, observe=observe_retirement,
+        scope, resources, vault, completed_originals, observe=observe_retirement,
     )
     return baseline, resources + retirement, domains, disclosure, config_paths
 
 
 def _derive_retirement(
     scope: Mapping[str, Any], resources: Sequence[Mapping[str, Any]], vault: Path | None,
-    required_targets: Sequence[str] = (),
+    completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     *, observe: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     evidence = scope.get("retirement_evidence", [])
@@ -802,13 +819,15 @@ def _derive_retirement(
         if vault is None:
             _fail("scope-conflict", "retirement evidence requires the private backup root")
         _evidence_inside_vault(evidence, vault)
+    # Read-only verification observes dependencies without a hypothetical write.
+    roots, launchers = ([], []) if observe else _retirement_footprint(resources)
     retirement = _retirement_planner()(
         scope,
         vault=None if vault is None else str(vault),
         evidence=evidence,
-        # Verification observes current dependencies, not a hypothetical write.
-        retiring_launchers=() if observe else _retiring_launchers(resources),
-        required_targets=required_targets,
+        replacement_roots=roots,
+        retiring_launchers=launchers,
+        completed_originals=completed_originals,
     )
     if not isinstance(retirement, Mapping):
         _fail("invalid-inventory", "retirement planning must return an object")
@@ -867,6 +886,12 @@ def _preflight_read_only_targets(
     resources: Sequence[Mapping[str, Any]], scope: Mapping[str, Any], config_paths: Sequence[str],
     *disclosures: Mapping[str, Any],
 ) -> None:
+    targets = [
+        Path(row["target"]) for row in resources
+        if row["kind"] in ("skill", "agents") and row["decision"] in _WRITABLE
+    ]
+    if not targets:
+        return
     protected = set(config_paths)
     protected.update(host["config"] for host in scope.get("hosts", []))
     protected.update(profile["path"] for profile in scope.get("shell_profiles", []))
@@ -875,13 +900,14 @@ def _preflight_read_only_targets(
         row["path"] for report in disclosures for row in report.get("preserved", [])
         if row.get("role") == "agents-fence" and isinstance(row.get("path"), str)
     )
+    projects = {root for host in scope.get("hosts", []) for root in host.get("project_roots", [])}
+    history = [Path(root) / name for root in projects for name in HISTORY_DIRS]
     paths = [_canonical(Path(path)) for path in sorted(protected)]
-    for resource in resources:
-        # Exact retirement edits have a separate ownership and preserve gate.
-        if resource["kind"] in ("skill", "agents") and resource["decision"] in _WRITABLE:
-            target = Path(resource["target"])
-            if any(paths_overlap(target, path) for path in paths):
-                _fail("resource-overlap", "an upgrade write overlaps a selected read-only path")
+    paths.extend(_canonical(path) for path in history if _lstat(path) is not None)
+    # Exact retirement edits have a separate ownership and preserve gate.
+    for target in targets:
+        if any(paths_overlap(target, path) for path in paths):
+            _fail("resource-overlap", "an upgrade write overlaps a selected read-only path")
 
 
 def _source_identity(resource: Mapping[str, Any], package_path: str) -> dict[str, Any]:
@@ -1000,7 +1026,7 @@ def _rederive_upgrade(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     baseline, fresh, _domains, disclosure, config_paths = _derive_resources(
         payload["scope"], package, host_package_root=package, vault=vault,
-        required_retirement_targets=sorted(row["target"] for row in completed.values()),
+        completed_originals={row["target"]: row["backup_ref"] for row in completed.values()},
     )
     remaining = _unfinished_resources(payload, fresh, disclosure, completed)
     _check_plan_fresh(remaining, fresh, payload["baseline"], baseline)
@@ -2709,7 +2735,8 @@ def verify_upgrade(
     completed_targets = sorted(row["target"] for row in completed.values())
     if saved:
         fresh, disclosure, _config_paths = _derive_retirement(
-            payload["scope"], payload["resources"], vault, completed_targets, observe=not probe,
+            payload["scope"], payload["resources"], vault,
+            {row["target"]: row["backup_ref"] for row in completed.values()}, observe=not probe,
         )
         if probe:
             remaining = [
@@ -3027,7 +3054,13 @@ def _authorize_recovery_evidence(
     }
     baseline, fresh, _domains, disclosure, _config_paths = _derive_resources(
         payload["scope"], trusted, host_package_root=trusted, vault=vault,
-        required_retirement_targets=sorted(sealed[identifier]["target"] for identifier in completed_retirements),
+        completed_originals={
+            sealed[identifier]["target"]: {
+                "path": str(_upgrade_original_path(vault, plan["plan_id"], identifier)),
+                "state": sealed[identifier]["before"],
+            }
+            for identifier in completed_retirements
+        },
     )
     expected = {row["id"]: row for row in fresh}
     missing = set(sealed) - set(expected)

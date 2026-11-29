@@ -510,7 +510,10 @@ class IsolatedProbeProtocolTests(_LinksCase):
         host = scope["hosts"][0]
         config = Path(host["config"])
         config.parent.mkdir(parents=True)
-        harmless = b'# sbtd-graft used to be registered here\nmodel = "mention sbtd_graft_entry.py"\n'
+        harmless = (
+            b'# sbtd-graft used to be registered here\nmodel = "mention sbtd_graft_entry.py"\n'
+            b'[mcp_servers.sbtd-graft-docs]\nurl = "https://example.invalid/mcp"\n'
+        )
         config.write_bytes(harmless)
         unselected = self.base / "unselected" / ".codex" / "config.toml"
         unselected.parent.mkdir(parents=True)
@@ -560,7 +563,9 @@ class IsolatedProbeProtocolTests(_LinksCase):
         _write_skill(root, "alpha")
         project = self.base / "project"
         project.mkdir()
-        document = {"mcpServers": {"sbtd-graft": {"command": "fixture-only"}}}
+        document = {"mcpServers": {"renamed": {
+            "command": "python", "args": [str(self.base / "sbtd_graft_entry.py")],
+        }}}
         host = _omp_host(self.base, _runtime(self.base), root, project)
         second = self.base / "second-project"
         second.mkdir()
@@ -588,7 +593,7 @@ class IsolatedProbeProtocolTests(_LinksCase):
         selected = Path(host["config_home"]) / "profiles" / "selected" / "agent" / ".mcp.json"
         host["config"] = str(selected.with_name("mcp.json"))
         scope = {"hosts": [host], "skills_roots": [str(root)]}
-        document = b'{"mcpServers":{"sbtd-graft":{"command":"fixture-only"}}}'
+        document = b'{"mcpServers":{"renamed":{"command":"graft"}}}'
         unselected.parent.mkdir(parents=True)
         unselected.write_bytes(document)
         rig = _Rig(self, ["alpha"]).install()
@@ -618,8 +623,8 @@ class IsolatedProbeProtocolTests(_LinksCase):
         settings.write_text("enabledProviders: [claude]\n", encoding="utf-8")
         home = Path(host["config_home"]).parent
         primary = home / ".claude.json"
-        safe = b'{"mcpServers":{"other":{"command":"fixture-only"}}}'
-        obsolete = b'{"mcpServers":{"sbtd-graft":{"command":"fixture-only"}}}'
+        safe = b'{"mcpServers":{"sbtd-graft-docs":{"type":"http","url":"https://example.invalid/mcp"}}}'
+        obsolete = b'{"mcpServers":{"renamed":{"command":"graft"}}}'
         primary.write_bytes(safe)
         user_fallback = home / ".claude" / "mcp.json"
         user_fallback.parent.mkdir()

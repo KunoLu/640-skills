@@ -520,6 +520,91 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(agents.read_bytes(), original)
                 self.assertEqual(list(vault.iterdir()), [])
 
+    def test_upgrade_protects_selected_historical_data_during_plan_and_apply(self) -> None:
+        from tests.test_sbtd_upgrade_inventory import build_package, skill_md
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            package = build_package(base)
+            skills = base / "skills"
+            onboard = skills / "sbtd-workflow-onboard"
+            project = onboard / "project"
+            project.mkdir(parents=True)
+            (onboard / "SKILL.md").write_text(skill_md(onboard.name, "old"), encoding="utf-8")
+            config = base / ".codex" / "config.toml"
+            host = {**_host(base, config), "project_roots": [str(project)]}
+            vault = require_private_directory(base / "vault", create=True)
+            scope = {"schema_version": 1, "skills_roots": [str(skills)], "hosts": [host],
+                     "decisions": {str(onboard): "replace"}}
+            plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+            for name in ("graft", ".graft"):
+                with self.subTest(name=name):
+                    graph = project / name
+                    graph.mkdir()
+                    marker = graph / "data.json"
+                    marker.write_bytes(b'{"project": "preserve"}\n')
+                    with self.assertRaises(ContractError) as denied:
+                        sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+                    self.assertEqual(denied.exception.code, "resource-overlap")
+                    with (
+                        mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package),
+                        self.assertRaises(ContractError) as denied,
+                    ):
+                        sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                    self.assertEqual(denied.exception.code, "resource-overlap")
+                    self.assertEqual(marker.read_bytes(), b'{"project": "preserve"}\n')
+                    self.assertEqual(list(vault.iterdir()), [])
+                    marker.unlink()
+                    graph.rmdir()
+
+    def test_upgrade_protects_distinct_case_selected_configuration_paths(self) -> None:
+        from tests.test_sbtd_upgrade_inventory import build_package, skill_md
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            skills = base / "skills"
+            skills.mkdir()
+            if os.name == "nt":
+                enabled = subprocess.run(
+                    ["fsutil", "file", "setCaseSensitiveInfo", str(skills), "enable"],
+                    capture_output=True, timeout=30, check=False,
+                )
+                self.assertEqual(enabled.returncode, 0, enabled.stdout + enabled.stderr)
+            onboard = skills / "sbtd-workflow-onboard"
+            other = skills / onboard.name.upper() / "project"
+            retained = other / ".omp" / ".mcp.json"
+            retained.parent.mkdir(parents=True)
+            if onboard.exists():
+                self.skipTest("requires case-distinct directory entries")
+            retained.write_bytes(b'{"mcpServers": {}}\n')
+            inside = onboard / "project"
+            to_protect = inside / ".omp" / ".mcp.json"
+            to_protect.parent.mkdir(parents=True)
+            (onboard / "SKILL.md").write_text(skill_md(onboard.name, "old"), encoding="utf-8")
+            config = retained.with_name("mcp.json")
+            host = {**_host(base, config), "platform": "omp", "project_roots": [str(inside)]}
+            vault = require_private_directory(base / "vault", create=True)
+            scope = {"schema_version": 1, "skills_roots": [str(skills)], "hosts": [host],
+                     "decisions": {str(onboard): "replace"}}
+            package = build_package(base)
+            plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+            to_protect.write_bytes(b"{}\n")
+            self.assertEqual(hosts.plan_retirement(scope)["config_paths"], sorted([
+                str(retained), str(to_protect),
+            ]))
+            with self.assertRaises(ContractError) as denied:
+                sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+            self.assertEqual(denied.exception.code, "resource-overlap")
+            with (
+                mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package),
+                self.assertRaises(ContractError) as denied,
+            ):
+                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(denied.exception.code, "resource-overlap")
+            self.assertEqual(retained.read_bytes(), b'{"mcpServers": {}}\n')
+            self.assertEqual(to_protect.read_bytes(), b"{}\n")
+            self.assertEqual(list(vault.iterdir()), [])
+
     def test_skills_only_upgrade_requires_a_selected_host_for_a_live_launcher(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -532,14 +617,34 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             vault = require_private_directory(base / "vault", create=True)
             scope = {"schema_version": 1, "skills_roots": [str(skills)],
                      "decisions": {str(onboard): "replace"}}
-            unrelated = _host(base, base / "unselected" / ".codex" / "config.toml")
-            for selected in ([], [{**unrelated, "platform": "claude"}],
-                             [{**unrelated, "onboard_root": str(base / "other-onboard")}]):
+            unselected = base / "unselected" / ".codex" / "config.toml"
+            unselected.parent.mkdir(parents=True)
+            original = (
+                "[mcp_servers.renamed]\ncommand = \"python\"\n"
+                f"args = [{json.dumps(str(launcher))}]\n"
+            ).encode()
+            unselected.write_bytes(original)
+            other_launcher = base / "other-onboard" / "scripts" / launcher.name
+            other_launcher.parent.mkdir(parents=True)
+            other_launcher.write_bytes(b"# launcher for the unrelated domain\n")
+            unrelated = _host(base, base / "unrelated" / ".codex" / "config.toml")
+            unrelated_config = Path(unrelated["config"])
+            unrelated_config.parent.mkdir(parents=True)
+            unrelated_config.write_bytes(original.replace(
+                json.dumps(str(launcher)).encode(), json.dumps(str(other_launcher)).encode(),
+            ))
+            for selected in ([], [unrelated], [{**unrelated, "platform": "claude"}],
+                             [{**unrelated, "onboard_root": str(base / "other-onboard")}],
+                             [{**unrelated, "onboard_root": str(skills)}]):
                 with self.subTest(hosts=selected), self.assertRaises(ContractError) as caught:
                     sbtd_upgrade.plan_upgrade({**scope, "hosts": selected}, vault)
                 self.assertEqual(caught.exception.code, "scope-conflict")
             self.assertEqual(launcher.read_bytes(), b"# inert legacy launcher\n")
+            self.assertEqual(unselected.read_bytes(), original)
             self.assertEqual(list(vault.iterdir()), [])
+            affected = {**unrelated, "onboard_root": str(onboard)}
+            bound = sbtd_upgrade.plan_upgrade({**scope, "hosts": [affected]}, vault)
+            self.assertEqual(bound["payload"]["status"], "planned")
 
             preserved = sbtd_upgrade.plan_upgrade(
                 {**scope, "decisions": {str(onboard): "preserve"}}, vault,
@@ -621,7 +726,10 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             caller.mkdir()
             (caller / ".claude.json").write_bytes(b"unselected caller bytes")
             host = scope["hosts"][0]
-            host.update(platform="omp", config_home=str(omp), config=str(settings.with_name("mcp.json")))
+            host.update(
+                platform="omp", config_home=str(omp), config=str(settings.with_name("mcp.json")),
+                onboard_root=str(onboard),
+            )
             scope.update(skills_roots=[str(skills)], decisions={str(onboard): "replace"})
             with mock.patch.dict(os.environ, {
                 "HOME": str(caller), "USERPROFILE": str(caller),
@@ -681,6 +789,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 "relative": {"command": "fixture-only", "args": [os.path.relpath(launcher, project)]},
             }}), encoding="utf-8")
             host = {**_host(base, active), "platform": "omp", "config_home": str(home / ".omp"),
+                    "onboard_root": str(launcher.parent.parent),
                     "project_roots": [str(disabled), str(project)]}
             scope = {"hosts": [host]}
 
@@ -725,12 +834,12 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertTrue(result["disclosure"]["stop"])
             self.assertEqual(result["config_paths"], [str(selected)])
 
-    def test_selected_project_mcp_blocks_launcher_replacement_without_write_authority(self) -> None:
+    def test_selected_project_mcp_blocks_nested_launcher_replacement_without_write_authority(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             skills = base / "skills"
             onboard = skills / "sbtd-workflow-onboard"
-            launcher = onboard / "scripts" / "sbtd_graft_entry.py"
+            launcher = onboard / "archive" / "old-onboard" / "scripts" / "sbtd_graft_entry.py"
             launcher.parent.mkdir(parents=True)
             launcher.write_bytes(b"# retained fixture launcher\n")
             (onboard / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
@@ -768,6 +877,8 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 "decisions": {str(onboard): "replace"},
                 "retirement_evidence": [{"kind": "operation-results", "path": str(proof_path)}],
             }
+            observed = hosts.plan_retirement(scope, vault, replacement_roots=[str(onboard)])
+            self.assertTrue(observed["disclosure"]["stop"])
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             self.assertEqual(plan["payload"]["status"], "blocked")
             report = plan["payload"]["graftRetirement"]
@@ -783,6 +894,42 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertTrue(launcher.is_file())
             self.assertEqual(list(vault.iterdir()), [proof_path])
 
+    def test_upgrade_apply_rechecks_new_reference_to_a_nested_launcher(self) -> None:
+        from tests.test_sbtd_upgrade_inventory import build_package, skill_md
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            package = build_package(base)
+            skills = base / "skills"
+            onboard = skills / "sbtd-workflow-onboard"
+            older = onboard / "versions" / "old-onboard"
+            launcher = older / "scripts" / "sbtd_graft_entry.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# inert launcher\n")
+            (onboard / "SKILL.md").write_text(skill_md(onboard.name, "old"), encoding="utf-8")
+            config = base / ".codex" / "config.toml"
+            config.parent.mkdir()
+            vault = require_private_directory(base / "vault", create=True)
+            host = {**_host(base, config), "onboard_root": str(older)}
+            scope = {"schema_version": 1, "skills_roots": [str(skills)], "hosts": [host],
+                     "decisions": {str(onboard): "replace"}}
+            plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+            self.assertEqual(plan["payload"]["status"], "planned")
+            original = (
+                "[mcp_servers.renamed]\ncommand = \"python\"\n"
+                f"args = [{json.dumps(str(launcher))}]\n"
+            ).encode()
+            config.write_bytes(original)
+            with (
+                mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package),
+                self.assertRaises(ContractError) as denied,
+            ):
+                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(denied.exception.code, "plan-stale")
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(launcher.read_bytes(), b"# inert launcher\n")
+            self.assertEqual(list(vault.iterdir()), [])
+
     def test_supported_host_only_plan_reaches_probe_and_reports_explicit_preserve(self) -> None:
         import jsonschema
 
@@ -793,7 +940,13 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 home = base / "host-home"
                 config = home / ("config.toml" if platform == "codex" else "agent/mcp.json")
                 config.parent.mkdir(parents=True)
-                config.write_bytes(b'model = "custom"\n' if platform == "codex" else b'{}\n')
+                url = "https://example.invalid/mcp"
+                config.write_bytes(
+                    f'[mcp_servers.sbtd-graft-docs]\nurl = "{url}"\n'.encode()
+                    if platform == "codex" else json.dumps({
+                        "mcpServers": {"sbtd-graft-docs": {"type": "http", "url": url}},
+                    }).encode()
+                )
                 original = config.read_bytes()
                 host = {**_host(base, config), "platform": platform, "config_home": str(home)}
                 project = base / "project"

@@ -1456,6 +1456,19 @@ def _approved_windows_file(path: Path, raw: bytes) -> dict:
     }
 
 
+def _set_test_windows_ea(handle):
+    import ctypes
+    from ctypes import wintypes
+
+    name, value = b"SBTD.TEST", b"retained"
+    entry = struct.pack("<IBBH", 0, 0, len(name), len(value)) + name + b"\0" + value
+    set_ea = ctypes.WinDLL("ntdll").NtSetEaFile
+    set_ea.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
+    set_ea.restype = wintypes.LONG
+    status = (ctypes.c_size_t * 2)()
+    return set_ea(handle, status, entry, len(entry))
+
+
 @unittest.skipUnless(os.name == "nt", "requires native Windows file security")
 class WindowsRetirementPermissionTests(unittest.TestCase):
     def test_retirement_refuses_named_stream_without_modifying_either_stream(self):
@@ -1478,9 +1491,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             self.assertEqual(alternate.read_bytes(), b"retain this metadata")
 
     def test_retirement_refuses_ntfs_extended_attributes(self):
-        import ctypes
         import msvcrt
-        from ctypes import wintypes
 
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory).resolve() / "selected.txt"
@@ -1488,14 +1499,8 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             descriptor = capture_windows_permissions(target)
             before = snapshot(target)
             approved = _approved_windows_file(target, descriptor)
-            name, value = b"SBTD.TEST", b"retained"
-            entry = struct.pack("<IBBH", 0, 0, len(name), len(value)) + name + b"\0" + value
-            set_ea = ctypes.WinDLL("ntdll").NtSetEaFile
-            set_ea.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
-            set_ea.restype = wintypes.LONG
             with target.open("r+b") as stream:
-                status = (ctypes.c_size_t * 2)()
-                self.assertEqual(set_ea(msvcrt.get_osfhandle(stream.fileno()), status, entry, len(entry)), 0)
+                self.assertEqual(_set_test_windows_ea(msvcrt.get_osfhandle(stream.fileno())), 0)
             with self.assertRaises(ContractError) as refused:
                 remove_reference(target, before, scope=target.parent, **approved)
             self.assertEqual(refused.exception.code, "permissions-unproven")
@@ -1615,7 +1620,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
         for affected, drift in (
             ("held", "DACL"), ("held", "read-only"),
             ("published", "DACL"), ("published", "read-only"), ("published", "bytes"),
-            ("published", "identity"), ("published", "unreadable"),
+            ("published", "identity"), ("published", "unreadable"), ("published", "extended attributes"),
         ):
             with self.subTest(affected=affected, drift=drift), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
@@ -1667,6 +1672,8 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                     elif drift == "bytes":
                         os.lseek(candidate_fd, 0, os.SEEK_SET)
                         self.assertEqual(os.write(candidate_fd, b"bad"), 3)
+                    elif drift == "extended attributes":
+                        self.assertEqual(_set_test_windows_ea(edited), 0)
 
                 try:
                     self.assertEqual(api.GetSecurityInfo(
@@ -1698,6 +1705,9 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                 elif drift == "read-only":
                     self.assertFalse(edited.lstat().st_mode & stat.S_IWUSR)
                     edited.chmod(stat.S_IWRITE)
+                elif drift == "extended attributes":
+                    with self.assertRaisesRegex(ContractError, "extended attributes"):
+                        capture_windows_permissions(edited)
                 if affected == "published":
                     self.assertEqual(capture_windows_permissions(held), descriptor)
                     self.assertEqual(stat.S_IMODE(held.stat().st_mode), approved["expected_windows_mode"])
@@ -1810,6 +1820,22 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             self.assertEqual(_retirement_acl_oracle(target), before)
             self.assertEqual(_retirement_acl_oracle(sibling), inherited)
             assert_private_file(backup)
+
+            import sbtd_retirement_permissions as permissions
+
+            target.chmod(stat.S_IWRITE)
+            approved = _approved_windows_file(target, raw)
+            api = permissions._win32()
+            observer = api.CreateFile(
+                permissions._native_path(target), permissions._READ_ATTRIBUTES,
+                7, None, 3, permissions._OPEN_REPARSE_POINT, None,
+            )
+            self.assertNotIn(observer, (None, permissions._INVALID_HANDLE))
+            try:
+                remove_reference(target, file_state(b"before"), scope=root, **approved)
+                self.assertEqual(snapshot(target), ABSENT)
+            finally:
+                api.CloseHandle(observer)
 
     def test_unprotected_inherited_dacl_survives_a_write(self):
         with tempfile.TemporaryDirectory() as directory:
