@@ -759,6 +759,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(plan["payload"]["scope"]["decisions"], {str(config): "replace"})
             (resource,) = plan["payload"]["resources"]
             self.assertEqual(resource["target"], str(config))
+            self.assertEqual(plan["payload"]["status"], "planned", plan["payload"]["graftRetirement"])
             receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
             self.assertEqual(receipt["status"], "complete")
             self.assertFalse(alias.exists())

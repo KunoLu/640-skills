@@ -2283,10 +2283,19 @@ def _optional_document(path: Path, vault: Path) -> dict[str, Any] | None:
 
 
 def _file_stat(path: Path, *, canonical: bool = True) -> os.stat_result | None:
-    if _walk(path) != "file" or (canonical and _alias(path)):
+    if _walk(path) != "file":
         return None
     try:
         info = path.lstat()
+        if canonical:
+            physical = os.path.realpath(path)
+            spelling = os.path.normpath(os.fspath(path))
+            if physical != spelling and not (
+                os.name == "nt"
+                and os.path.normcase(physical) == os.path.normcase(spelling)
+                and os.path.samestat(info, os.lstat(physical))
+            ):
+                return None
     except OSError:
         return None
     if not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1 or not info.st_ino:
