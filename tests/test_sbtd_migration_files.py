@@ -1331,6 +1331,61 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"original")
             self.assertEqual(alternate.read_bytes(), b"retain this metadata")
 
+    def test_retirement_refuses_ntfs_extended_attributes(self):
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory).resolve() / "selected.txt"
+            target.write_bytes(b"before")
+            descriptor = capture_windows_permissions(target)
+            before = snapshot(target)
+            name, value = b"SBTD.TEST", b"retained"
+            entry = struct.pack("<IBBH", 0, 0, len(name), len(value)) + name + b"\0" + value
+            set_ea = ctypes.WinDLL("ntdll").NtSetEaFile
+            set_ea.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
+            set_ea.restype = wintypes.LONG
+            with target.open("r+b") as stream:
+                status = (ctypes.c_size_t * 2)()
+                self.assertEqual(set_ea(msvcrt.get_osfhandle(stream.fileno()), status, entry, len(entry)), 0)
+            with self.assertRaises(ContractError) as refused:
+                remove_reference(target, before, scope=target.parent,
+                                 expected_windows_digest=windows_permissions_digest(descriptor))
+            self.assertEqual(refused.exception.code, "permissions-unproven")
+            self.assertEqual(target.read_bytes(), b"before")
+
+    def test_retirement_refuses_encryption_reported_by_held_handle(self):
+        import ctypes
+        import sbtd_retirement_permissions as permissions
+
+        # Inject only the native attribute. EncryptFileW can provision a user
+        # certificate; a test must not create or modify the runner's key store.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory).resolve() / "selected.txt"
+            target.write_bytes(b"before")
+            before = snapshot(target)
+            descriptor = capture_windows_permissions(target)
+            api = permissions._win32()
+            query = api.GetFileInformation
+
+            def encrypted(handle, kind, buffer, length):
+                result = query(handle, kind, buffer, length)
+                if result and kind == permissions._FILE_INFORMATION_BASIC:
+                    ctypes.cast(buffer, ctypes.POINTER(api.BasicInformation)).contents.Attributes |= stat.FILE_ATTRIBUTE_ENCRYPTED
+                return result
+
+            with mock.patch.object(api, "GetFileInformation", side_effect=encrypted):
+                for operation in (
+                    lambda: capture_windows_permissions(target),
+                    lambda: remove_reference(target, before, scope=target.parent,
+                                             expected_windows_digest=windows_permissions_digest(descriptor)),
+                ):
+                    with self.assertRaises(ContractError) as refused:
+                        operation()
+                    self.assertEqual(refused.exception.code, "permissions-unproven")
+            self.assertEqual(target.read_bytes(), b"before")
+
     def test_publication_preserves_a_recreated_target_and_held_original(self):
         import sbtd_retirement_permissions as permissions
 

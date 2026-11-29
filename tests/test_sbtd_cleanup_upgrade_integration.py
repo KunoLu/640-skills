@@ -94,17 +94,18 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         )).decode(),
                     }
                     pair.write_bytes(canonical_json_bytes(proof))
-                    deployment = json.loads(fixture.deployment_path.read_bytes())
-                    deployment["payload"]["reconciliation"] = {
-                        "kind": "current-state", "historical_execution": "unknown",
-                        "manifest_ref": {"path": str(fixture.manifest_path), "state": snapshot(fixture.manifest_path)},
-                        "apply_receipt_ref": {"path": str(fixture.apply_path), "state": snapshot(fixture.apply_path)},
-                        "missing_deployment_evidence": {"path": str(fixture.evidence / "missing-deployment.json"), "state": {"type": "absent", "checksum": None}},
-                        "runtime_versions": observer_versions,
-                        "observer_lineage": proof,
-                    }
-                    deployment = seal_document("deployment_evidence", deployment["payload"])
-                    fixture.deployment_path.write_bytes(canonical_json_bytes(deployment))
+                    fixture.deployment_path = fixture.evidence / "reconciled.json"
+                    fixture.save_synthetic_deployment(
+                        json.loads(fixture.apply_path.read_bytes())["apply_id"],
+                        reconciliation={
+                            "kind": "current-state", "historical_execution": "unknown",
+                            "manifest_ref": {"path": str(fixture.manifest_path), "state": snapshot(fixture.manifest_path)},
+                            "apply_receipt_ref": {"path": str(fixture.apply_path), "state": snapshot(fixture.apply_path)},
+                            "missing_deployment_evidence": {"path": str(fixture.evidence / "missing-deployment.json"), "state": {"type": "absent", "checksum": None}},
+                            "runtime_versions": observer_versions,
+                            "observer_lineage": proof,
+                        },
+                    )
                     verified, code = verify_migration(
                         fixture.manifest_path, fixture.apply_path, fixture.deployment_path
                     )

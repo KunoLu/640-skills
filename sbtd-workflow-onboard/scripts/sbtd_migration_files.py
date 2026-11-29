@@ -1145,9 +1145,12 @@ def _stage_tree(
 
 
 def _capture_and_remove_file(
-    target: Path, before: Mapping[str, Any], *, holder: Path | None = None
+    target: Path, before: Mapping[str, Any], *, holder: Path | None = None,
+    expected_posix_identity: os.stat_result | None = None,
 ) -> None:
     """Capture the name before verification so a public-name swap is retained."""
+    if expected_posix_identity is not None:
+        _require_same_observation(expected_posix_identity, _lstat(target))
     own_holder = holder is None
     if holder is None:
         holder = _private_sibling(target.parent, ".sbtd-migration-held-")
@@ -1161,7 +1164,21 @@ def _capture_and_remove_file(
             holder.rmdir()
         _fail("write-failed", "the owned file could not be captured for removal")
     try:
-        unchanged = snapshot(held) == before
+        if expected_posix_identity is None:
+            unchanged = snapshot(held) == before
+        else:
+            held_info = _lstat(held)
+            # Rename can change ctime. Check identity and mode first, then bind
+            # the bytes to an unchanged observation of the held file.
+            _require_same_observation(expected_posix_identity, held_info, identity_only=True)
+            assert held_info is not None
+            unchanged = (
+                held_info.st_mode, held_info.st_nlink, held_info.st_size, held_info.st_mtime_ns
+            ) == (
+                expected_posix_identity.st_mode, expected_posix_identity.st_nlink,
+                expected_posix_identity.st_size, expected_posix_identity.st_mtime_ns,
+            ) and _hash_file(held) == before["checksum"]
+            _require_same_observation(held_info, _lstat(held))
     except ContractError:
         unchanged = False
     if not unchanged or _lstat(target) is not None:
@@ -1276,6 +1293,7 @@ def remove_reference(
     path: Path, expected: Mapping[str, Any], *, scope: Path,
     expected_windows_digest: str | None = None,
     expected_windows_mode: int | None = None,
+    expected_posix_identity: os.stat_result | None = None,
 ) -> None:
     """Remove only the captured entries; concurrent additions are retained.
 
@@ -1284,6 +1302,13 @@ def remove_reference(
     """
     target = _target_in_scope(path, scope)
     before = _expect_state(expected)
+    if expected_posix_identity is not None and (
+        os.name != "posix" or before["type"] != "file"
+        or not stat.S_ISREG(expected_posix_identity.st_mode)
+        or expected_posix_identity.st_nlink != 1
+        or not expected_posix_identity.st_ino
+    ):
+        _fail("invalid-argument", "POSIX identity proof requires a single-link regular file")
     if expected_windows_digest is not None or expected_windows_mode is not None:
         if os.name != "nt" or before["type"] != "file" or expected_windows_digest is None:
             _fail("invalid-argument", "Windows permission proof requires an existing Windows file")
@@ -1300,7 +1325,7 @@ def remove_reference(
         return
     try:
         if before["type"] == "file":
-            _capture_and_remove_file(target, before)
+            _capture_and_remove_file(target, before, expected_posix_identity=expected_posix_identity)
             return
         _remove_directory_files(target, entries)
         directories = sorted(
@@ -1507,7 +1532,7 @@ def _hold_windows_original(
     """Hold the verified object until its successor has claimed the vacant name."""
     permissions = _retirement_permissions
     with permissions._file(target, permissions._DELETE | permissions._READ_DATA, share=0) as (live, fd):
-        permissions._require_primary_stream_only(live)
+        permissions._require_preservable_file(live)
         info = os.fstat(fd)
         if (stat.S_IMODE(info.st_mode) != mode or _windows_handle_checksum(fd) != checksum
                 or permissions._read_handle(live) != raw):
@@ -1525,7 +1550,7 @@ def _hold_windows_original(
             raise
         else:
             try:
-                permissions._require_primary_stream_only(live)
+                permissions._require_preservable_file(live)
                 permissions._delete_handle(live, read_only=not info.st_mode & stat.S_IWUSR)
             except (ContractError, OSError):
                 raise RetainedObjectError(held) from None
@@ -1640,7 +1665,7 @@ def _remove_windows_file(target: Path, checksum: str, expected_digest: str, expe
                 or permissions._read_handle(handle) != raw
             ):
                 _fail("state-conflict", "retirement file changed before Windows removal")
-            permissions._require_primary_stream_only(handle)
+            permissions._require_preservable_file(handle)
             permissions._delete_handle(handle, read_only=read_only)
         except OSError:
             _fail("write-failed", "the verified Windows file could not be removed")

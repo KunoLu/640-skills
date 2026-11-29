@@ -99,6 +99,8 @@ rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`�
 
 `check`、`plan` 和 `reset` 对选定配置域报告 `graftRetirement`。`status: dangling` 表示识别到的条目所引用的启动器已缺失，**不代表 Onboard 拥有条目**。只有绑定的写入回执与当前字节匹配，才是 `verification: proven`。归属未证实或已漂移的条目保留；若指向缺失或即将被替换的启动器，reset 和 upgrade 停止。退役已证明归属的条目仍须确认和私有备份。全局宿主变更影响使用该配置域的所有项目。
 
+若 rc.2 原备份存于项目内，可用 [`backup_copies`](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment) 绑定保管人选定的私有副本。副本必须匹配原回执。Windows 退役拒绝加密文件，以及普通备份无法恢复的附加数据流或扩展属性。
+
 **同意 `reset` 不等于同意清理。** 用相同平台、项目根和选项执行 `plan --action reset`。退役还须提供已显示的 `--confirm-retirement` 摘要、`--yes` 及位于全部安装目标之外的既有私有 `--retirement-backup-root`。`--retirement-evidence` 描述符须在该 vault 内。替换既有启动器前，先选择受影响的 Codex 或 OMP 配置域。项目规则围栏归属已证实时，reset 只退役围栏，跳过模板覆盖。另一项写入会覆盖归属未证实的内容时，reset 停止；排除该目标后重新预览。
 
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。

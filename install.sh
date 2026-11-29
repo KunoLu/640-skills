@@ -902,7 +902,11 @@ install_missing_runtime_and_skills() {
 
   if [[ "$(json_python skill-installed caveman)" != "true" ]]; then
     if prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
-      run_onboard install-caveman --yes
+      local args=(--yes)
+      if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
+        args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
+      fi
+      run_onboard install-caveman "${args[@]}"
       refresh_check_json
     fi
   fi
@@ -911,11 +915,11 @@ install_missing_runtime_and_skills() {
   missing_external="$(json_python missing-external-skills)"
   if [[ -n "$missing_external" ]]; then
     printf '\nRequired global external skills are missing: %s\n' "$missing_external"
-    local args=(--skills "$missing_external" --scope global --source auto --yes)
+    local external_args=(--skills "$missing_external" --scope global --source auto --yes)
     if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
-      args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
+      external_args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
     fi
-    run_onboard install-external-skills ${args[@]+"${args[@]}"}
+    run_onboard install-external-skills "${external_args[@]}"
     refresh_check_json
   fi
 }
@@ -1262,6 +1266,11 @@ main() {
   resolve_interactive_inputs
   refresh_projects_json
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
+    if [[ "$ACTION" == "reset" ]]; then
+      printf '\nReset preflight:\n'
+      read_common_args
+      run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action reset
+    fi
     ensure_target_agent_cli
     install_missing_runtime_and_skills
     select_and_configure_mcp

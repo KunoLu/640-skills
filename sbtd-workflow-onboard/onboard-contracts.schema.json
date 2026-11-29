@@ -1184,8 +1184,7 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/resource_result"
-          },
-          "minItems": 1
+          }
         }
       }
     },

@@ -32,9 +32,14 @@ from sbtd_migration_files import (
     snapshot,
 )
 from sbtd_migration_plan import plan_migration
-from sbtd_migration_verify import verify_migration
+from sbtd_migration_verify import (
+    ONBOARD_CLI_SMOKE_BOUND_SCHEMA,
+    onboard_cli_smoke_command,
+    onboard_cli_smoke_producer,
+    verify_migration,
+)
 from test_sbtd_migration_apply import legacy_project
-from test_sbtd_migration_verify import _file_ref, _tree_bytes
+from test_sbtd_migration_verify import _tree_bytes
 
 
 def _fake_prepare_trellis_uninstall(root: Path) -> dict[str, Any]:
@@ -150,109 +155,9 @@ class VerifiedMigration:
             )
             if apply_code != 0:
                 raise AssertionError(f"apply failed: {applied}")
-            apply_receipt = applied["migration"]["apply_receipt"]
-            self.apply_path = next(
-                path
-                for path in self.evidence.glob("*.json")
-                if json.loads(path.read_text()).get("apply_id")
-                == apply_receipt["apply_id"]
-            )
-
-            moment = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            report_refs = {}
-            for index, root in enumerate(self.roots):
-                report_path = self.evidence / f"smoke-{index}.json"
-                summary = self.evidence / f"smoke-{index}.md"
-                summary.write_text("合成 cleanup 夹具；不证明真实 host 部署。\n", encoding="utf-8")
-                raw = {
-                    "repositoryKey": "fixture/project",
-                    "projectRoot": str(root),
-                    "sourceRef": "non-git",
-                    "sourceCommit": None,
-                    "worktreeState": "unknown",
-                    "sourceRevision": "unknown",
-                    "evidenceSource": "developer-local",
-                    "trigger": "manual",
-                    "environmentAlignment": "verified",
-                    "evidencePublication": "local-only",
-                    "e2eMode": "smoke-only",
-                    "mockStrategy": "none",
-                    "startedAt": moment,
-                    "finishedAt": moment,
-                    "command": ["fixture"],
-                    "stdout": "synthetic contract data",
-                    "stderr": "",
-                    "exitCode": 0,
-                    "timedOut": False,
-                }
-                report_path.write_text(json.dumps(raw))
-                report = {
-                    "testType": "api",
-                    "path": str(report_path),
-                    "summaryMd": str(summary),
-                    "sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
-                    "status": "passed",
-                    "mode": "smoke-only",
-                }
-                envelope = {
-                    "schemaVersion": 1,
-                    "runId": f"fixture-smoke-{index}",
-                    "createdAt": moment,
-                    "evidenceSource": "developer-local",
-                    "trigger": "manual",
-                    "repository": {
-                        "repositoryKey": "fixture/project",
-                        "sourceRef": "non-git",
-                        "sourceCommit": None,
-                        "worktreeState": "unknown",
-                    },
-                    "sourceRevision": "unknown",
-                    "environmentAlignment": "verified",
-                    "e2eMode": "smoke-only",
-                    "mockStrategy": "none",
-                    "featureSources": [],
-                    "reports": [report],
-                    "evidencePublication": "local-only",
-                    "secretsRedacted": True,
-                }
-                evidence_path = self.evidence / f"smoke-{index}.evidence.json"
-                evidence_path.write_text(json.dumps(envelope))
-                report_refs[root] = [
-                    _file_ref(evidence_path),
-                    _file_ref(report_path),
-                    _file_ref(summary),
-                ]
-            deployment = seal_document(
-                "deployment_evidence",
-                {
-                    "manifest_id": self.manifest["manifest_id"],
-                    "apply_id": apply_receipt["apply_id"],
-                    "previous_deployment_id": None,
-                    "status": "succeeded",
-                    "projects": [
-                        {
-                            "root": str(root),
-                            "source_ref": None,
-                            "head": None,
-                            "status": "succeeded",
-                            "reason": "",
-                            "nextStep": "",
-                            "private_results": [],
-                            "shared_operation_ids": [],
-                            "report_refs": report_refs[root],
-                        }
-                        for root in self.roots
-                    ],
-                    "shared_results": [],
-                    "started_at": moment,
-                    "finished_at": moment,
-                },
-            )
-            save_document(
-                self.deployment_path,
-                deployment,
-                private_root=self.evidence,
-            )
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            self.apply_path = self.evidence / f"apply-{apply_id}.json"
+            self.save_synthetic_deployment(apply_id)
             verified, verify_code = verify_migration(
                 self.manifest_path,
                 self.apply_path,
@@ -266,6 +171,73 @@ class VerifiedMigration:
                 self.verification,
                 private_root=self.evidence,
             )
+
+    def save_synthetic_deployment(self, apply_id: str, *, reconciliation=None) -> None:
+        """Consumer-only fixture for cleanup and recovery, not executed smoke."""
+        moment = datetime.now(timezone.utc).isoformat()
+        manifest_id = self.manifest["manifest_id"]
+        versions = self.manifest["payload"]["tool_versions"]
+        if reconciliation is not None:
+            versions = reconciliation["runtime_versions"]
+        version = versions["onboard"]
+        context_paths = (self.manifest_path, self.apply_path)
+        projects = []
+        for index, root in enumerate(self.roots):
+            stem = self.evidence / f"{self.deployment_path.stem}-check-projects-{index}"
+            report_path = stem.with_suffix(".json")
+            summary = stem.with_suffix(".md")
+            projection = {
+                "mode": "check-projects",
+                "projects": [{"projectRoot": str(root), "sbtd": {"status": "success"}}],
+            }
+            command = onboard_cli_smoke_command(root, context_paths=context_paths)
+            document = {
+                "schema": ONBOARD_CLI_SMOKE_BOUND_SCHEMA,
+                "projectRoot": str(root),
+                "sourceRef": "non-git",
+                "sourceCommit": None,
+                "startedAt": moment,
+                "finishedAt": moment,
+                "command": command,
+                "exitCode": 0,
+                "status": "passed",
+                "mockStrategy": "none",
+                "onboardVersion": version,
+                "projection": projection,
+                "projectionSha256": hashlib.sha256(canonical_json_bytes(projection)).hexdigest(),
+                "manifestId": manifest_id,
+                "applyId": apply_id,
+                "producer": onboard_cli_smoke_producer(command, version, manifest_id, apply_id),
+            }
+            report = save_document(report_path, document, private_root=self.evidence)
+            summary.write_text("合成 cleanup 夹具；不证明真实部署。\n", encoding="utf-8")
+            projects.append({
+                "root": str(root),
+                "source_ref": None,
+                "head": None,
+                "status": "succeeded",
+                "reason": "",
+                "nextStep": "",
+                "private_results": [],
+                "shared_operation_ids": [],
+                "report_refs": [report, {"path": str(summary), "state": snapshot(summary)}],
+            })
+        payload = {
+            "manifest_id": manifest_id,
+            "apply_id": apply_id,
+            "previous_deployment_id": None,
+            "status": "succeeded",
+            "projects": projects,
+            "shared_results": [],
+            "started_at": moment,
+            "finished_at": moment,
+        }
+        if reconciliation is not None:
+            payload["reconciliation"] = reconciliation
+        save_document(
+            self.deployment_path, seal_document("deployment_evidence", payload),
+            private_root=self.evidence,
+        )
 
     def cleanup(
         self,

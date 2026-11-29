@@ -43,7 +43,7 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn, cast
@@ -1610,6 +1610,8 @@ def validate_legacy_inputs(
                     "ownership-conflict",
                     "a followup before-state differs from its proven predecessor outcome",
                 )
+        if not readonly_legacy:
+            _require_followup_ignore_protection(Path(root) for root in followup_roots)
         _validate_shared_operations(
             payload, followup_roots, resolve_original, archived_package=archived_package
         )
@@ -3499,11 +3501,6 @@ def _plan_successor(
         for project in prev_receipt["payload"]["projects"]
         for result in project["private_results"]
     ] + copy.deepcopy(list(prev_receipt["payload"]["shared_results"]))
-    if not embedded:
-        _fail(
-            "successor-conflict",
-            "the completed receipt records no apply resources",
-        )
     payload = {
         "projects": projects,
         "shared_roots": copy.deepcopy(list(prev_payload["shared_roots"])),
@@ -3753,6 +3750,7 @@ def _plan_followup(
             },
         },
     }
+    _require_followup_ignore_protection(roots)
     from sbtd_deployment import attach_deployment
 
     attach_deployment(
@@ -3762,16 +3760,6 @@ def _plan_followup(
         platform="omp",
         followup_deployed=followup_deployed,
     )
-    for project in payload["projects"]:
-        if any(
-            operation["phase"] == "apply"
-            for operation in project["private_operations"]
-        ):
-            _fail(
-                "followup-conflict",
-                "the completed batch left required ignore protection unapplied; "
-                "reconcile it before planning a followup batch",
-            )
     _check_physical_aliases(
         [
             operation
@@ -4653,6 +4641,15 @@ def _ignore_operation(
         _state_requirement(before),
         [str(root)],
     )
+
+
+def _require_followup_ignore_protection(roots: Iterable[Path]) -> None:
+    if any(_ignore_operation(root) is not None for root in roots):
+        _fail(
+            "followup-conflict",
+            "the completed batch left required ignore protection unapplied; "
+            "reconcile it before planning or deploying a followup batch",
+        )
 
 
 def _publication_operation(root: Path, item: Mapping[str, Any]) -> dict[str, Any]:

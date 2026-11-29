@@ -29,6 +29,8 @@ from sbtd_cleanup_targets import (
     strict_json_object,
 )
 from sbtd_migration_files import (
+    _is_reparse,
+    _tree_entries,
     assert_private_file,
     backup_reference,
     install_reference,
@@ -102,11 +104,22 @@ def _mode_text(path: Path) -> str | None:
         info = path.lstat()
     except OSError:
         return None
-    if stat.S_ISLNK(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
         return None
     if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
         return None
     return f"{stat.S_IMODE(info.st_mode):04o}"
+
+
+def _descendant_modes_digest(root: Path) -> str:
+    modes = {}
+    for relative, _, member in _tree_entries(_safe_path(root)):
+        mode = _mode_text(member)
+        if mode is None:
+            _fail("state-conflict", "a directory member changed during mode collection")
+        modes[relative] = mode
+    return _digest(modes)
+
 
 def _contract_object(value: Any) -> dict[str, Any] | None:
     """Canonical JSON object, or None when the value is not contract JSON.
@@ -147,11 +160,14 @@ def _evidence_bindings(
         if not isinstance(item, Mapping):
             _fail("invalid-argument", "retirement evidence must be a binding")
         kind = item.get("kind")
-        allowed = _EVIDENCE_KEYS.get(kind)
-        if allowed is None or set(item) != allowed:
+        documents = _EVIDENCE_KEYS.get(kind)
+        allowed = documents
+        if documents is not None and kind != "descriptor" and "backup_copies" in item:
+            allowed = documents | {"backup_copies"}
+        if documents is None or allowed is None or set(item) != allowed:
             _fail("invalid-argument", "retirement evidence binding is not a known kind")
         copied = {key: item[key] for key in sorted(allowed)}
-        for key in allowed - {"kind"}:
+        for key in documents - {"kind"}:
             path = _safe_path(Path(copied[key]))
             if not path.is_relative_to(vault):
                 _fail(
@@ -313,20 +329,26 @@ def _actionable_graft(view: Mapping[str, Any]) -> list[dict[str, Any]]:
 def _attach_graft(
     groups: Sequence[list[dict[str, Any]]], graft_candidates: Sequence[Mapping[str, Any]]
 ) -> list[dict[str, Any]]:
-    by_path = {item["path"]: item for group in groups for item in group}
+    by_entry = {
+        _entry_identity(Path(item["path"])): item for group in groups for item in group
+    }
     standalone = []
     for graft in graft_candidates:
         path = str(graft["path"])
-        existing = by_path.get(path)
+        existing = by_entry.get(_entry_identity(Path(path)))
         if existing is None:
             standalone.append(dict(graft, kind="graft-retire", path=path))
             continue
+        if "graft" in existing:
+            _fail("scope-conflict", "retirement returned two candidates for one cleanup entry")
         if graft.get("action") == "remove-file":
             _fail(
                 "unsupported-operation",
                 "a created retirement file cannot share another cleanup edit",
             )
-        existing["graft"] = dict(graft, path=path)
+        # Keep the retirement proof's exact path and ID, even when the write
+        # target uses another spelling of the same directory entry.
+        existing["graft"] = dict(graft)
     return standalone
 
 
@@ -423,6 +445,18 @@ def _safe_path(path: Path) -> Path:
     if any(part.is_symlink() for part in (path, *path.parents)):
         _fail("invalid-path", "cleanup paths must not follow symlinks")
     return path
+
+
+def _entry_identity(path: Path) -> str | tuple[int, int, str]:
+    # Detectors supply fixed leaf names. Compare their directory namespaces,
+    # never the file inode: replacing a hardlink changes only its own entry.
+    try:
+        parent = path.parent.lstat()
+    except OSError:
+        return str(path)
+    if stat.S_ISDIR(parent.st_mode) and parent.st_ino and not _is_reparse(parent):
+        return parent.st_dev, parent.st_ino, path.name
+    return str(path)
 
 
 def _roots(roots: Sequence[Path], vault: Path, home: Path) -> list[Path]:
@@ -531,14 +565,20 @@ def _cleanup_retirement_block(plan: Mapping[str, Any], view: Mapping[str, Any]) 
         for target in footprint:
             spelling = Path(str(target).casefold())
             for unsafe, blocked_spelling in blocked_spellings.items():
-                if not (spelling.is_relative_to(blocked_spelling) or blocked_spelling.is_relative_to(spelling)):
+                same_entry = (
+                    item["kind"] == "mcp-server-remove"
+                    and _entry_identity(unsafe) == _entry_identity(target)
+                )
+                if not same_entry and not (
+                    spelling.is_relative_to(blocked_spelling) or blocked_spelling.is_relative_to(spelling)
+                ):
                     continue
                 # A regular hardlink cannot establish Graft ownership. The
                 # existing legacy parser can still authorize an exact named
                 # GitNexus key edit; atomic replacement preserves other keys
                 # and does not change bytes at other linked names.
                 if (
-                    unsafe == path == target and item["kind"] == "mcp-server-remove"
+                    same_entry
                     and item["keys"] and set(item["keys"]) <= {"gitnexus", "gitnexus-mcp"}
                 ):
                     info = path.lstat()
@@ -550,14 +590,17 @@ def _cleanup_retirement_block(plan: Mapping[str, Any], view: Mapping[str, Any]) 
 
 def _check_candidate_paths(plan: Mapping[str, Any], vault: Path) -> None:
     seen: list[Path] = []
+    entries = set()
     for candidate in _all_candidates(plan):
         path = _safe_path(Path(candidate["path"]))
         if path.is_relative_to(vault) or vault.is_relative_to(path):
             _fail("scope-conflict", "backup directory overlaps a cleanup target")
-        if any(
+        entry = _entry_identity(path)
+        if entry in entries or any(
             path.is_relative_to(other) or other.is_relative_to(path) for other in seen
         ):
             _fail("scope-conflict", "cleanup targets must be distinct and non-nested")
+        entries.add(entry)
         seen.append(path)
 
 
@@ -877,9 +920,13 @@ def _graft_index(plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     for item in _all_candidates(plan):
         graft = _graft_candidate(item)
         if graft is not None:
-            if graft.get("path") != item["path"] or graft.get("before") != item["before"]:
-                _fail("binding-violation", "a composed retirement target differs from its cleanup path or state")
-            index[item["path"]] = _graft_identity(graft)
+            path = graft.get("path")
+            if not isinstance(path, str) or graft.get("before") != item["before"] or (
+                path != item["path"] and
+                _entry_identity(_safe_path(Path(path))) != _entry_identity(_safe_path(Path(item["path"])))
+            ):
+                _fail("binding-violation", "a composed retirement target differs from its cleanup entry or state")
+            index[path] = _graft_identity(graft)
     return index
 
 
@@ -1064,6 +1111,10 @@ def _recheck_graft(
         elif sealed_view.get("stop") and not done:
             _fail("scope-conflict", "the blocked retirement scope changed after confirmation")
     skip = done.keys() | (progressed or {}).keys()
+    skip |= {
+        graft["path"] for item in _all_candidates(plan)
+        if item["path"] in skip and (graft := _graft_candidate(item)) is not None
+    }
     fresh = {
         str(candidate["path"]): _graft_identity(candidate)
         for candidate in candidates
@@ -1160,6 +1211,7 @@ def _vendor_backup_path(vault: Path, candidate: Mapping[str, Any], index: int) -
 def _preflight_vendor(
     candidate: Mapping[str, Any], vault: Path, *, legacy_retry: bool = False,
     require_backups: bool = False,
+    descendant_modes: Mapping[str, str] | None = None,
 ) -> None:
     resources = _vendor_resources(candidate)
     mode_bound = not (legacy_retry and "vendor_modes_before" not in candidate)
@@ -1168,11 +1220,18 @@ def _preflight_vendor(
         target = Path(path)
         if snapshot(target) != resource["before"] or (mode_bound and _mode_text(target) != modes[path]):
             _fail("state-conflict", "a vendor target changed after its pre-state was recorded")
+        subtree = {}
+        if descendant_modes is not None and path in descendant_modes:
+            digest = descendant_modes[path]
+            if _descendant_modes_digest(target) != digest:
+                _fail("state-conflict", "a vendor target's descendant modes changed before execution")
+            subtree["descendant_modes_digest_before"] = digest
         backup = _vendor_backup_path(vault, candidate, index)
         if require_backups or os.path.lexists(backup):
             _preflight_backup({
                 "before": resource["before"], "mode_before": modes.get(path),
                 "backup_ref": {"path": str(backup), "state": resource["before"]},
+                **subtree,
             }, vault, target, check_mode=mode_bound)
 
 
@@ -1209,6 +1268,14 @@ def _vendor_transitions(
     modes_after = (
         _vendor_modes(row.get("vendor_modes_after"), resources, state="expected_after") if mode_bound else {}
     )
+    descendant_modes = row.get("vendor_descendant_modes_before", {})
+    if not isinstance(descendant_modes, Mapping) or (
+        "vendor_descendant_modes_before" in row
+        and descendant_modes.keys() != {
+            path for path, resource in resources.items() if resource["before"]["type"] == "directory"
+        }
+    ) or descendant_modes.get(candidate["path"]) != row.get("descendant_modes_digest_before"):
+        _fail("binding-violation", "vendor descendant mode evidence does not match the prepared footprint")
     backup_paths = {
         path: _vendor_backup_path(vault, candidate, index)
         for index, path in enumerate(resources)
@@ -1254,6 +1321,8 @@ def _vendor_transitions(
         }
         if mode_bound:
             transition.update(mode_before=modes_before[path], mode_after=modes_after[path])
+        if path in descendant_modes:
+            transition["descendant_modes_digest_before"] = descendant_modes[path]
         _preflight_backup(transition, vault, Path(path), check_mode=mode_bound)
         transitions[path] = transition
     if len(transitions) != len(resources):
@@ -1381,6 +1450,11 @@ def _previous_receipt(
             advance = progressed.get(row["path"])
             if advance is not None and "mode_before" in advance and row.get("mode_before") != advance["mode_before"]:
                 _fail("binding-violation", "cleanup result does not bind the pre-vendor mode")
+            if (
+                advance is not None and "descendant_modes_digest_before" in advance
+                and row.get("descendant_modes_digest_before") != advance["descendant_modes_digest_before"]
+            ):
+                _fail("binding-violation", "cleanup result does not bind the pre-vendor descendant modes")
             done[row["path"]] = row
             progressed.pop(row["path"], None)
             if candidate["kind"] == "trellis-uninstall":
@@ -1492,6 +1566,8 @@ def apply_cleanup_legacy(
     status = "cleaned"
     backups: dict[str, dict[str, Any]] = {}
     modes_before = {}
+    descendant_modes_before: dict[str, str] = {}
+    vendor_descendant_modes: dict[str, dict[str, str]] = {}
     # Preserve every original before the vendor can edit another candidate (AGENTS).
     try:
         for index, item in enumerate(candidates):
@@ -1504,6 +1580,8 @@ def apply_cleanup_legacy(
                 # target still match its sealed before-state.
                 backups[item["path"]] = advance["backup_ref"]
                 modes_before[item["path"]] = advance.get("mode_before")
+                if "descendant_modes_digest_before" in advance:
+                    descendant_modes_before[item["path"]] = advance["descendant_modes_digest_before"]
                 continue
             destination = vault / plan["plan_id"] / "cleanup" / f"{index:03d}"
             _prepare_backup_parent(destination, vault)
@@ -1511,6 +1589,17 @@ def apply_cleanup_legacy(
             mode = _mode_text(Path(item["path"]))
             if mode is None or (graft is not None and mode != graft.get("mode")):
                 _fail("state-conflict", "cleanup could not bind the original mode before backing up")
+            if item["before"]["type"] == "directory" and item["path"] not in descendant_modes_before:
+                descendant_modes_before[item["path"]] = _descendant_modes_digest(Path(item["path"]))
+            if item["kind"] == "trellis-uninstall":
+                digests = {}
+                for path, resource in _vendor_resources(item).items():
+                    if resource["before"]["type"] != "directory":
+                        continue
+                    if path not in descendant_modes_before:
+                        descendant_modes_before[path] = _descendant_modes_digest(Path(path))
+                    digests[path] = descendant_modes_before[path]
+                vendor_descendant_modes[item["path"]] = digests
             if os.name == "nt" and graft is not None:
                 from sbtd_retirement import backup_candidate, retained_windows_permissions
 
@@ -1527,6 +1616,8 @@ def apply_cleanup_legacy(
             modes_before[item["path"]] = mode
             _preflight_backup({
                 "before": item["before"], "mode_before": mode, "backup_ref": backup,
+                **({"descendant_modes_digest_before": descendant_modes_before[item["path"]]}
+                   if item["path"] in descendant_modes_before else {}),
             }, vault, Path(item["path"]))
     except (contracts.ContractError, TaskDataError, OSError):
         envelope, code = _rejection(
@@ -1565,6 +1656,8 @@ def apply_cleanup_legacy(
             "mode_after": None,
             "backup_ref": backups[str(path)],
         }
+        if str(path) in descendant_modes_before:
+            row["descendant_modes_digest_before"] = descendant_modes_before[str(path)]
         if native:
             row["windows_acl_digest"] = graft["windows_acl_digest"]
         standalone = item["kind"] == "graft-retire"
@@ -1575,6 +1668,12 @@ def apply_cleanup_legacy(
                 str(path) in current_modes and _mode_text(path) != current_modes[str(path)]
             ):
                 _fail("state-conflict", "target bytes or mode changed during cleanup")
+            if (
+                current_states[str(path)]["type"] == "directory"
+                and str(path) in descendant_modes_before
+                and _descendant_modes_digest(path) != descendant_modes_before[str(path)]
+            ):
+                _fail("state-conflict", "target descendant modes changed during cleanup")
             if standalone:
                 # The intent and receipt use the same verified per-plan backup on both systems.
                 options = _retirement_options(item, plan["plan_id"], index, vault)
@@ -1586,10 +1685,13 @@ def apply_cleanup_legacy(
             if item["kind"] == "trellis-uninstall":
                 from sbtd_trellis_uninstall import execute_trellis_uninstall
 
+                row["vendor_descendant_modes_before"] = vendor_descendant_modes[str(path)]
+
                 outcome = execute_trellis_uninstall(
                     Path(item["root"]), item["trellis"], vault, environ=environ,
                     before_execute=lambda: _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
+                        descendant_modes=row["vendor_descendant_modes_before"],
                     ),
                 )
                 row["vendor"] = outcome
@@ -1871,6 +1973,11 @@ def _preflight_backup(row: Mapping[str, Any], vault: Path, live: Path, *, check_
         _fail("scope-conflict", "restore backup is outside the private vault")
     if snapshot(backup_path) != row["before"] or backup.get("state") != row["before"]:
         _fail("backup-conflict", "restore backup does not match the recorded original")
+    if "descendant_modes_digest_before" in row and (
+        row["before"]["type"] != "directory"
+        or _descendant_modes_digest(backup_path) != row["descendant_modes_digest_before"]
+    ):
+        _fail("state-conflict", "restore backup descendant modes do not match the recorded modes")
     if not check_mode or row["before"]["type"] == "absent":
         return
     mode = row.get("mode_before")
@@ -1960,7 +2067,7 @@ def _preflight_restore_row(
     elif kind not in _CLEANUP_RESTORE_KINDS:
         _fail("scope-conflict", "rollback refused an unknown cleanup kind")
     if native:
-        if str(path) not in allowed:
+        if graft["path"] not in allowed:
             _fail("scope-conflict", "the Windows retirement target is outside the active domain")
         digest = graft.get("windows_acl_digest")
         if (
@@ -2010,6 +2117,7 @@ def _restore_retired(row: Mapping[str, Any], vault: Path, target: Path, *, nativ
         )
         return
     elif row["before"]["type"] == "directory":
+        _preflight_backup(row, vault, path)
         install_reference(
             {"path": row["backup_ref"]["path"], "state": row["backup_ref"]["state"]},
             path,
@@ -2054,6 +2162,10 @@ def _restore_retired(row: Mapping[str, Any], vault: Path, target: Path, *, nativ
 def _restored_matches(row: Mapping[str, Any], path: Path) -> None:
     if snapshot(path) != row["before"] or _mode_text(path) != row.get("mode_before"):
         _fail("post-state-conflict", "rollback did not restore the recorded bytes and mode")
+    if row["before"]["type"] == "directory" and (
+        _descendant_modes_digest(path) != row["descendant_modes_digest_before"]
+    ):
+        _fail("post-state-conflict", "rollback did not restore the recorded descendant modes")
 
 
 def rollback_cleanup_legacy(
@@ -2099,10 +2211,15 @@ def rollback_cleanup_legacy(
                         rows.append((transition, Path(path), False))
             else:
                 rows.append((row, sealed_target, native))
-        directories = {
-            target: Path(row["backup_ref"]["path"]) for row, target, _native in rows
-            if row["before"]["type"] == "directory"
-        }
+        directories = {}
+        for row, target, _native in rows:
+            if row["before"]["type"] != "directory":
+                continue
+            if "descendant_modes_digest_before" not in row:
+                return _rejection(
+                    "rollback", "Directory rollback lacks bound descendant modes; preserve the private backups.",
+                )
+            directories[target] = Path(row["backup_ref"]["path"])
         restore = []
         covered = {}
         for row, target, native in reversed(rows):

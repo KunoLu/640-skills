@@ -29,6 +29,7 @@ _DELETE = 0x00010000
 _READ_DATA = 0x0001
 _GENERIC_WRITE = 0x40000000
 _READ_ATTRIBUTES = 0x0080
+_READ_EA = 0x0008
 _SHARE_ALL = 7
 _OPEN_EXISTING = 3
 _OPEN_REPARSE_POINT = 0x00200000
@@ -47,6 +48,7 @@ _FILE_INFORMATION_BASIC = 0
 _FILE_INFORMATION_RENAME = 3
 _FILE_INFORMATION_DISPOSITION = 4
 _FILE_STREAM_INFO = 7
+_NT_FILE_EA_INFORMATION = 7  # FILE_INFORMATION_CLASS, not FILE_INFO_BY_HANDLE_CLASS
 _FILE_INFORMATION_DISPOSITION_EX = 21
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _EFFECTIVE_TOKEN = ctypes.c_void_p(-6)  # GetCurrentThreadEffectiveToken(), a query-only pseudo-handle
@@ -140,6 +142,7 @@ def _win32() -> Any:
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     security = ctypes.WinDLL("advapi32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
     pointer = ctypes.c_void_p
     out = ctypes.POINTER(pointer)
 
@@ -169,6 +172,8 @@ def _win32() -> Any:
         FinalName=bind(kernel, "GetFinalPathNameByHandleW", w.DWORD, w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD),
         GetFileInformation=bind(kernel, "GetFileInformationByHandleEx", w.BOOL, w.HANDLE,
                                 ctypes.c_int, pointer, w.DWORD),
+        QueryInformation=bind(ntdll, "NtQueryInformationFile", w.LONG, w.HANDLE,
+                              pointer, pointer, w.ULONG, ctypes.c_int),
         LocalFree=bind(kernel, "LocalFree", pointer, pointer),
         GetTokenInformation=bind(security, "GetTokenInformation", w.BOOL, w.HANDLE,
                                  ctypes.c_int, pointer, w.DWORD, ctypes.POINTER(w.DWORD)),
@@ -226,7 +231,7 @@ def _file(path: Path, access: int = 0, *, share: int = _SHARE_ALL) -> Iterator[t
     except (OSError, TaskDataError):
         _unproved("Windows file permissions cannot be inspected without following links")
     api = _win32()
-    handle = api.CreateFile(native, _READ_CONTROL | _READ_ATTRIBUTES | access, share,
+    handle = api.CreateFile(native, _READ_CONTROL | _READ_ATTRIBUTES | _READ_EA | access, share,
                             None, _OPEN_EXISTING, _OPEN_REPARSE_POINT, None)
     if handle in (None, _INVALID_HANDLE):
         _unproved("Windows file access could not be opened for permission proof")
@@ -280,8 +285,22 @@ def _read_handle(handle: int) -> bytes:
     return _pack(*_read_handle_parts(handle))
 
 
-def _require_primary_stream_only(handle: int) -> None:
-    """The backup copies only the unnamed data stream. Never discard another."""
+def _require_preservable_file(handle: int) -> None:
+    """Reject metadata that an ordinary private backup cannot reproduce."""
+    api = _win32()
+    info = api.BasicInformation()
+    if not api.GetFileInformation(handle, _FILE_INFORMATION_BASIC, ctypes.byref(info), ctypes.sizeof(info)):
+        _unproved("Windows encryption attributes could not be verified")
+    if info.Attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
+        _unproved("retirement cannot preserve Windows file encryption")
+    # FILE_EA_INFORMATION reports total extended-attribute bytes. The status
+    # block consists of a pointer-sized status union and ULONG_PTR Information.
+    io_status = (ctypes.c_size_t * 2)()
+    size = ctypes.c_uint32()
+    status = api.QueryInformation(handle, io_status, ctypes.byref(size), ctypes.sizeof(size),
+                                  _NT_FILE_EA_INFORMATION)
+    if status != 0 or io_status[1] != ctypes.sizeof(size) or size.value:
+        _unproved("Windows extended attributes are unverified or cannot be preserved")
     # FILE_STREAM_INFO: next offset, name byte length, two LARGE_INTEGERs,
     # then a UTF-16 name. A short buffer or missing enumeration is not proof.
     buffer = ctypes.create_string_buffer(512)
@@ -296,7 +315,7 @@ def _require_primary_stream_only(handle: int) -> None:
 def capture(path: Path) -> bytes:
     """Capture a replay candidate from an opened, no-follow Windows file."""
     with _file(path) as (handle, _):
-        _require_primary_stream_only(handle)
+        _require_preservable_file(handle)
         return _read_handle(handle)
 
 

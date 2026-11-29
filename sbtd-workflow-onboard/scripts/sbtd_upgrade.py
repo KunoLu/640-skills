@@ -401,9 +401,9 @@ def _validate_scope(value: Any) -> dict[str, Any]:
 def _canonical_scope(scope: Mapping[str, Any]) -> dict[str, Any]:
     """Canonical provider-normalized scope sealed by every plan.
 
-    The inventory provider owns checked scope paths and normalized platform
-    names. The host provider seals the effective Codex config spelling while
-    a present alias can still be proven.
+    The inventory provider checks scope paths and normalizes platform names.
+    The host provider binds decisions to the effective config without losing
+    the selected spelling used by historical receipts.
     """
     normalize = getattr(_inventory_module(), "normalize_scope", None)
     if normalize is None:
@@ -664,7 +664,7 @@ def _retiring_launchers(resources: Sequence[Mapping[str, Any]]) -> list[str]:
 def _evidence_inside_vault(evidence: Sequence[Mapping[str, Any]], vault: Path) -> None:
     for item in evidence:
         for key, value in item.items():
-            if key == "kind":
+            if key in {"kind", "backup_copies"}:
                 continue
             if not isinstance(value, str) or not path_contains(Path(value), vault):
                 _fail(
@@ -692,16 +692,18 @@ def _same_retirement(
             and not completed_paths
         )
     report = sealed["graftRetirement"]
-    if completed_paths:
-        candidates = report.get("candidates", [])
-        if not completed_paths.issubset(row.get("path") for row in candidates):
-            return False
-        report = {
-            **report,
-            "candidates": [row for row in candidates if row["path"] not in completed_paths],
-            "global_effects": [path for path in report.get("global_effects", []) if path not in completed_paths],
-        }
-    return canonical_json_bytes(report) == canonical_json_bytes(fresh)
+    completed = completed_paths or set()
+    candidates = report.get("candidates", [])
+    if not completed.issubset(row["path"] for row in candidates):
+        return False
+    # Manual instructions and preserved registrations are advisory. Bind
+    # retirement candidates and stops; resource freshness binds bytes and permissions.
+    return (
+        report["stop"] == fresh["stop"]
+        and canonical_json_bytes(report.get("blocked", [])) == canonical_json_bytes(fresh.get("blocked", []))
+        and canonical_json_bytes([row for row in candidates if row["path"] not in completed])
+        == canonical_json_bytes(fresh.get("candidates", []))
+    )
 
 
 def _derive_resources(
@@ -723,7 +725,9 @@ def _derive_resources(
         _fail("invalid-inventory", "inventory domains must be a list")
     host_root = host_package_root if host_package_root is not None else package_root
     host_resources = (
-        _hosts_module().build_host_resources(scope, package_root=host_root)
+        _hosts_module().build_host_resources(
+            scope, package_root=host_root, completed_targets=required_retirement_targets,
+        )
         if scope.get("hosts") or scope.get("shell_profiles") else []
     )
     if not isinstance(host_resources, list):
@@ -746,7 +750,7 @@ def _derive_retirement(
     scope: Mapping[str, Any], resources: Sequence[Mapping[str, Any]], vault: Path | None,
     required_targets: Sequence[str] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    evidence = scope.get("retirement_evidence") or []
+    evidence = scope.get("retirement_evidence", [])
     if not isinstance(evidence, list):
         _fail("invalid-scope", "retirement evidence must be a list")
     if evidence:
@@ -1660,6 +1664,8 @@ def _apply_upgrade_local(
         )
         if action["verb"] == "write":
             target = Path(resource["target"])
+            if os.name == "posix" and resource["kind"] == "retirement" and resource["details"]["action"] == "remove-file":
+                action["posix_identity"] = _lstat(_canonical(target))
             action["mechanical_before"] = (
                 _retirement_file_state(target) if resource["kind"] == "retirement" else snapshot(target)
             )
@@ -2033,10 +2039,15 @@ def _upgrade_continuation(
     previous = _latest_receipt(
         vault, "upgrade-receipt-", "plan_id", plan_id, None, _validate_upgrade_receipt,
     )
-    if previous is not None and previous != receipt:
-        _bound_upgrade_receipt(plan, previous, vault)
+    if previous is not None:
+        if receipt is None:
+            _fail("receipt-required", "upgrade retry requires the latest persisted --receipt")
+        if previous != receipt:
+            _fail("receipt-stale", "upgrade retry must use the latest persisted --receipt")
     rows = {row["id"]: row for row in previous["payload"]["resources"]} if previous is not None else {}
     intents = _scan_intents(vault, f"intent-{plan_id[:16]}-", "resource_id")
+    if intents and previous is None:
+        _fail("receipt-required", "upgrade retry intent lacks a persisted --receipt")
     completed: dict[str, dict[str, Any]] = {}
     for resource in plan["payload"]["resources"]:
         row = rows.get(resource["id"])
@@ -2410,6 +2421,11 @@ def _write_resource(
                 "windows_mode": int(mode_before, 8),
             }
         if sealed["details"].get("action") == "remove-file":
+            identity = mutation.get("posix_identity")
+            if os.name == "posix" and (
+                identity is None or format(stat.S_IMODE(identity.st_mode), "04o") != mode_before
+            ):
+                _fail("state-conflict", "the captured retirement file or mode changed before removal")
             mutation["mutation_started"] = True
             if _WINDOWS_ACL in permissions:
                 remove_reference(
@@ -2417,7 +2433,7 @@ def _write_resource(
                     expected_windows_mode=int(mode_before, 8),
                 )
             else:
-                remove_reference(target, expected, scope=scope)
+                remove_reference(target, expected, scope=scope, expected_posix_identity=identity)
             return
         content = _hosts_module().render_resource(fresh, package_root=package_root)
         if not isinstance(content, (bytes, bytearray)):
@@ -2560,11 +2576,11 @@ def verify_upgrade(
         for row in receipt_payload["resources"]:
             if isinstance(row, Mapping) and isinstance(row.get("id"), str):
                 receipt_rows[row["id"]] = dict(row)
+    completed_targets: list[str] = []
     if saved:
         completed = _verify_completed_retirements(plan, vault, receipt, receipt_rows)
-        fresh, disclosure = _derive_retirement(
-            payload["scope"], payload["resources"], vault, sorted(row["target"] for row in completed.values()),
-        )
+        completed_targets = sorted(row["target"] for row in completed.values())
+        fresh, disclosure = _derive_retirement(payload["scope"], payload["resources"], vault, completed_targets)
         remaining = [
             row for row in _unfinished_resources(payload, fresh, disclosure, completed)
             if row["kind"] == "retirement"
@@ -2578,7 +2594,8 @@ def verify_upgrade(
         link_authorizations, plan_id=plan_id, payload=payload, probe=probe
     )
     hosts_report = _hosts_module().verify_hosts(
-        payload["scope"], package_root=None, probe=probe, link_authorizations=sealed_links
+        payload["scope"], package_root=None, probe=probe, link_authorizations=sealed_links,
+        completed_targets=completed_targets,
     )
     if not isinstance(hosts_report, Mapping):
         _fail("invalid-inventory", "host verification must return an object")

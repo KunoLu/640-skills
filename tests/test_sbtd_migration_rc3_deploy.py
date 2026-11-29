@@ -28,12 +28,12 @@ from sbtd_deployment import (
     execute_migration_deployment,
     execute_resource,
     load_deployment_context,
-    reject_legacy_execution,
 )
 from sbtd_migration import _result_index, apply_migration, cleanup_migration, runtime_versions
 from sbtd_migration_files import save_document, snapshot
 from sbtd_migration_plan import _check_followup_predecessor_outcomes, plan_migration
 from sbtd_migration_verify import verify_migration
+from sbtd_reconciliation import reconcile_deployment
 
 from tests.test_sbtd_codex_deployment import _isolated_home
 from tests.test_sbtd_migration_apply import legacy_project
@@ -139,29 +139,33 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertIsNone(result["deploymentEvidence"])
             self.assertEqual(snapshot(base), before)
 
-    def test_reject_legacy_execution_does_not_touch_the_target(self):
+    def test_resource_writer_refuses_selector_only_graft_operation(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "config.toml"
-            target.write_bytes(b"before\n")
-            before = target.read_bytes()
+            root = Path(directory).resolve()
+            target, source, vault = root / "config.toml", root / "source.toml", root / "vault"
+            target.write_bytes(b"before = true\n")
+            source.write_bytes(b"after = true\n")
+            vault.mkdir(mode=0o700)
+            before = snapshot(root)
             with self.assertRaises(ContractError) as raised:
-                reject_legacy_execution(
+                execute_resource(
                     {
-                        "projects": [
-                            {
-                                "private_operations": [
-                                    {
-                                        "selector": "graft-mcp",
-                                        "change": {"kind": "copy-file"},
-                                    }
-                                ]
-                            }
-                        ],
-                        "shared_operations": [],
-                    }
+                        "phase": "deploy",
+                        "resource_id": "rid",
+                        "operation_id": "oid",
+                        "dependent_projects": [str(root)],
+                        "target": str(target),
+                        "selector": "graft-mcp",
+                        "change": {
+                            "kind": "copy-file",
+                            "source_ref": {"path": str(source), "state": snapshot(source)},
+                        },
+                    },
+                    expected=snapshot(target), root=root, private_root=vault,
+                    backup_path=vault / "original",
                 )
             self.assertEqual(raised.exception.code, "unsupported-in-rc.3")
-            self.assertEqual(target.read_bytes(), before)
+            self.assertEqual(snapshot(root), before)
 
     def test_approved_agents_write_strips_pause_after_preflight(self):
         pause = (
@@ -277,6 +281,56 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(failure.exception.code, "private-scope")
                 self.assertEqual(snapshot(base), before)
 
+    def _assert_reserved_by_deploy_and_reconcile(self, batch, manifest_path, apply_path, path, *, mode):
+        before = snapshot(batch.home.parent)
+        with self.assertRaises(ContractError) as deploy:
+            execute_migration_deployment(batch.load(manifest_path, apply_path, path, mode=mode))
+        self.assertEqual(deploy.exception.code, "private-scope")
+        missing, output = batch.evidence / "interrupted.json", batch.evidence / "reconciled.json"
+        for missing_path, output_path in ((missing, path), (path, output)):
+            with self.subTest(missing=missing_path.name, output=output_path.name):
+                with self.assertRaises(ContractError) as reconcile:
+                    reconcile_deployment(
+                        manifest_path, apply_path, missing_path, output_path, confirmed=True
+                    )
+                self.assertEqual(reconcile.exception.code, "private-scope")
+        self.assertEqual(snapshot(batch.home.parent), before)
+
+    def test_deploy_and_reconcile_reserve_the_absent_active_omp_mcp_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            batch.environment["OMP_PROFILE"] = "selected"
+            batch.evidence = batch.home / ".omp/profiles/selected/agent"
+            batch.evidence.mkdir(parents=True, mode=0o700)
+            with mock.patch.dict(os.environ, batch.environment, clear=False):
+                manifest_path, apply_path = batch.apply(
+                    batch.plan(deployment_mode="init", deployment_platform="omp"), "plan",
+                )
+                path = batch.evidence / "mcp.json"
+                self.assertFalse(path.exists())
+                self._assert_reserved_by_deploy_and_reconcile(
+                    batch, manifest_path, apply_path, path, mode="init",
+                )
+
+    def test_deploy_and_reconcile_reserve_predecessor_source_backup_subtree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            batch.evidence = batch.vault
+            (batch.root / ".trellis").chmod(0o700)
+            with mock.patch.dict(os.environ, batch.environment):
+                original = batch.plan()
+                original_path, original_apply = batch.apply(original, "original")
+                successor = batch.plan(
+                    deployment_mode="init-projects", successor_manifest=original_path,
+                    successor_apply_receipt=original_apply,
+                )
+                manifest_path, apply_path = batch.apply(successor, "successor")
+                (source_backup,) = (batch.vault / original["manifest_id"] / "originals").iterdir()
+                self._assert_reserved_by_deploy_and_reconcile(
+                    batch, manifest_path, apply_path, source_backup / "receipt.json",
+                    mode="init-projects",
+                )
+
     def test_pretty_bound_inputs_are_refused_before_deployment_writes(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -295,6 +349,63 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                         self.assertEqual(snapshot(base), before)
                         self.assertFalse((batch.evidence / "deployment-smoke").exists())
                         path.write_bytes(original)
+
+    def test_initial_project_only_zero_write_deployment_smokes_and_verifies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode="init-projects")
+                self.assertEqual(manifest["payload"]["deployment"], {
+                    "mode": "init-projects", "platform": "codex", "inputs": [],
+                })
+                manifest_path, apply_path = batch.apply(manifest, "original")
+                before = {path: snapshot(path) for path in (batch.root, batch.home, batch.vault)}
+                output = batch.evidence / "deployment.json"
+                argv = [
+                    str(SCRIPTS / "onboard.py"), "init-projects", "--yes", "--json",
+                    "--projects-root", str(batch.root),
+                    "--migration-manifest", str(manifest_path),
+                    "--migration-apply-receipt", str(apply_path),
+                    "--deployment-evidence-out", str(output),
+                ]
+                with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    code = onboard_main()
+                deployed = json.loads(stdout.getvalue())
+                self.assertEqual(code, 0, deployed)
+                self.assertEqual(deployed["operationResults"], [])
+                verified, code = verify_migration(manifest_path, apply_path, output)
+                self.assertEqual(code, 0, verified)
+                self.assertEqual({path: snapshot(path) for path in before}, before)
+
+    def test_zero_apply_predecessor_can_plan_and_deploy_project_successor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            (batch.root / ".trellis/.developer").unlink()
+            host = batch.root / ".codex"
+            (host / "agents/trellis-implement.toml").unlink()
+            (host / "agents").rmdir()
+            host.rmdir()
+            (batch.root / ".trellis/.template-hashes.json").write_bytes(b'{"__version":2,"hashes":{}}')
+            with mock.patch.dict(os.environ, batch.environment):
+                original = batch.plan()
+                original_path, original_apply = batch.apply(original, "original")
+                self.assertEqual(
+                    _result_index(load_document(original_apply.read_bytes(), "apply_receipt")), {},
+                )
+                successor = batch.plan(
+                    deployment_mode="init-projects", successor_manifest=original_path,
+                    successor_apply_receipt=original_apply,
+                )
+                self.assertEqual(successor["payload"]["successor"]["apply_results"], [])
+                manifest_path, apply_path = batch.apply(successor, "successor")
+                output = batch.evidence / "deployment.json"
+                deployed, code = execute_migration_deployment(
+                    batch.load(manifest_path, apply_path, output, mode="init-projects")
+                )
+                self.assertEqual(code, 0, deployed)
+                self.assertEqual(deployed["operationResults"], [])
+                verified, code = verify_migration(manifest_path, apply_path, output)
+                self.assertEqual(code, 0, verified)
 
     def test_unsigned_zero_write_successor_smokes_verifies_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as directory:

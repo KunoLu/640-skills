@@ -630,7 +630,9 @@ function Install-MissingRuntimeAndSkills {
 
   if (-not (Skill-Installed "caveman")) {
     if (Prompt-YesNo "caveman skill is missing. Install it as a user-level global skill?" "n") {
-      Invoke-Onboard "install-caveman" @("--yes")
+      $args = @("--yes")
+      if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
+      Invoke-Onboard "install-caveman" $args
       Update-Check
     }
   }
@@ -1043,6 +1045,10 @@ Show-Logo
 Resolve-InteractiveInputs
 Update-ProjectsCheck
 if (-not $script:ProjectsOnly) {
+  if ($Action -eq "reset") {
+    Write-Host "`nReset preflight:"
+    Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", "reset"))
+  }
   Ensure-TargetAgentCli
   Install-MissingRuntimeAndSkills
   Select-AndConfigureMcp

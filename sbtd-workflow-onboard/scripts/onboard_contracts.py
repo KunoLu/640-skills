@@ -858,12 +858,11 @@ def _manifest_operations(payload: Mapping[str, Any]) -> Iterator[Mapping[str, An
     yield from payload["shared_operations"]
 
 
-def _is_zero_write_project_successor(payload: Mapping[str, Any]) -> bool:
-    """Structural eligibility only; runtime rederives the inherited scope."""
+def _is_zero_write_project_deployment(payload: Mapping[str, Any]) -> bool:
+    """Structural eligibility only; runtime still rederives the closed write set."""
     deployment = payload["deployment"]
     return (
         deployment is not None
-        and payload.get("successor") is not None
         and deployment["mode"] == "init-projects"
         and not deployment["inputs"]
         and not payload["shared_operations"]
@@ -1009,7 +1008,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
                 "deployment operations require an explicit deployment declaration",
             )
     else:
-        if not deploy_operations and not _is_zero_write_project_successor(payload):
+        if not deploy_operations and not _is_zero_write_project_deployment(payload):
             _fail(
                 "semantic-violation",
                 "a deployment declaration requires declared deployment operations",

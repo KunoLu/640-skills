@@ -17,6 +17,10 @@
   "$defs": {
     "hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "optionalAclDigest": { "anyOf": [{ "$ref": "#/$defs/hex" }, { "type": "null" }] },
+    "backupCopies": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
     "state": {
       "type": "object",
       "required": ["type", "checksum"],
@@ -131,9 +135,9 @@
           "maxItems": 32,
           "items": {
             "oneOf": [
-              { "type": "object", "additionalProperties": false, "required": ["kind", "path"], "properties": { "kind": { "const": "operation-results" }, "path": { "type": "string" } } },
-              { "type": "object", "additionalProperties": false, "required": ["kind", "manifest", "deployment"], "properties": { "kind": { "const": "manifest-deployment" }, "manifest": { "type": "string" }, "deployment": { "type": "string" } } },
-              { "type": "object", "additionalProperties": false, "required": ["kind", "plan", "receipt"], "properties": { "kind": { "const": "upgrade-plan-apply" }, "plan": { "type": "string" }, "receipt": { "type": "string" } } }
+              { "type": "object", "additionalProperties": false, "required": ["kind", "path"], "properties": { "kind": { "const": "operation-results" }, "path": { "type": "string" }, "backup_copies": { "$ref": "#/$defs/backupCopies" } } },
+              { "type": "object", "additionalProperties": false, "required": ["kind", "manifest", "deployment"], "properties": { "kind": { "const": "manifest-deployment" }, "manifest": { "type": "string" }, "deployment": { "type": "string" }, "backup_copies": { "$ref": "#/$defs/backupCopies" } } },
+              { "type": "object", "additionalProperties": false, "required": ["kind", "plan", "receipt"], "properties": { "kind": { "const": "upgrade-plan-apply" }, "plan": { "type": "string" }, "receipt": { "type": "string" }, "backup_copies": { "$ref": "#/$defs/backupCopies" } } }
             ]
           }
         },

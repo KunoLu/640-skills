@@ -21,6 +21,7 @@ import sbtd_upgrade_hosts as hosts
 from onboard_contracts import ContractError, operation_id, resource_id
 from sbtd_migration_files import (
     backup_reference,
+    remove_reference,
     require_private_directory,
     snapshot,
 )
@@ -124,6 +125,30 @@ class RetirementBindingTests(unittest.TestCase):
             )
             self.assertNotIn(str(sibling), json.dumps(self.module.selections))
 
+    def test_omp_alternate_receives_no_ownership_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / ".omp"
+            active = home / "profiles" / "work" / "agent" / "mcp.json"
+            alternate = active.with_name(".mcp.json")
+            unselected = home / "agent" / ".mcp.json"
+            for config in (alternate, unselected):
+                config.parent.mkdir(parents=True)
+                config.write_bytes(b"{}\n")
+            host = {**_host(base, active), "platform": "omp", "config_home": str(home)}
+            vault = require_private_directory(base / "vault", create=True)
+            evidence = [{"kind": "operation-results", "path": str(vault / "historical.json")}]
+            with mock.patch.object(self.module, "inspect_retirement", wraps=self.module.inspect_retirement) as inspect:
+                outcome = hosts.plan_retirement({"hosts": [host]}, vault, evidence=evidence)
+            self.assertEqual(outcome["resources"], [])
+            self.assertEqual(
+                [(call.kwargs["selections"]["configs"], call.kwargs["evidence"]) for call in inspect.call_args_list],
+                [
+                    ([{"role": "omp-mcp", "path": str(active)}], evidence),
+                    ([{"role": "omp-mcp", "path": str(alternate)}], []),
+                ],
+            )
+
     def test_old_upgrade_receipt_without_mode_fields_still_validates(self) -> None:
         payload = {
             "receipt_schema": "upgrade-receipt",
@@ -225,11 +250,9 @@ class RetirementBindingTests(unittest.TestCase):
             self.assertIn("host account", json.dumps(plan["payload"]["graftRetirement"]))
             self.assertIn("global effect", plan["payload"]["graftRetirement"]["disclosure"])
             with self.assertRaises(ContractError) as caught:
-                sbtd_upgrade._check_decisions(plan["payload"])
+                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
             self.assertEqual(caught.exception.code, "blocked-resource")
             self.assertEqual(config.read_bytes(), original)
-            self.assertEqual((onboard / "SKILL.md").read_bytes(), b"---\nname: sbtd-workflow-onboard\n---\nold\n")
-
             self.assertEqual((onboard / "SKILL.md").read_bytes(), b"---\nname: sbtd-workflow-onboard\n---\nold\n")
 
     def test_mode_drift_refuses_retirement_write(self) -> None:
@@ -254,12 +277,43 @@ class RetirementBindingTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"owned\n")
             self.assertNotIn("mutation_started", mutation)
 
-    def test_history_directories_are_not_deletion_targets(self) -> None:
+    def test_only_actual_project_graph_paths_are_protected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            self.assertTrue(hosts._protected_history(str(base / "project" / "graft")))
-            self.assertTrue(hosts._protected_history(str(base / ".graft")))
-            self.assertFalse(hosts._protected_history(str(base / ".codex" / "config.toml")))
+            unrelated = base / "graft" / "sbtd-graft-removal"
+            project = unrelated / "project"
+            project.mkdir(parents=True)
+            host = _host(base, unrelated / ".codex" / "config.toml")
+            host["project_roots"] = [str(project)]
+            scope = {"hosts": [host]}
+            launcher = unrelated / "skills" / "scripts" / "sbtd_graft_entry.py"
+            self.assertEqual(hosts.plan_retirement(scope, retiring_launchers=[str(launcher)])["resources"], [])
+            for name in ("graft", ".graft"):
+                with self.subTest(name=name), self.assertRaises(ContractError) as caught:
+                    hosts.plan_retirement(scope, retiring_launchers=[str(project / name / launcher.name)])
+                self.assertEqual(caught.exception.code, "unsafe-path")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file identity")
+    def test_guarded_file_removal_requires_observed_identity_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            target, other = base / "target", base / "other"
+            for path in (target, other):
+                path.write_bytes(b"same bytes\n")
+                path.chmod(0o600)
+            state, earlier = snapshot(target), target.stat()
+            with self.assertRaises(ContractError) as caught:
+                remove_reference(target, state, scope=base, expected_posix_identity=other.stat())
+            self.assertEqual(caught.exception.code, "state-conflict")
+            target.chmod(0o640)
+            with self.assertRaises(ContractError) as caught:
+                remove_reference(target, state, scope=base, expected_posix_identity=earlier)
+            self.assertEqual(caught.exception.code, "state-conflict")
+            self.assertEqual(snapshot(target), state)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+            remove_reference(target, state, scope=base, expected_posix_identity=target.stat())
+            self.assertFalse(target.exists())
+            self.assertEqual(snapshot(other), state)
 
 
 class EvidenceScopeTests(unittest.TestCase):
@@ -287,11 +341,11 @@ class EvidenceScopeTests(unittest.TestCase):
 
 def _codex_retirement_fixture(
     base: Path, *, remove_file: bool = False, vault: Path | None = None, host_id: str = "codex",
-    onboard: Path | None = None,
+    onboard: Path | None = None, config_name: str = "config.toml",
 ):
     home = base / ".codex"
     home.mkdir(parents=True)
-    config = home / "config.toml"
+    config = home / config_name
     if vault is None:
         vault = require_private_directory(base / "vault", create=True)
     original = (
@@ -344,6 +398,8 @@ def _codex_retirement_fixture(
 
 
 def _project_fence_fixture(scope: dict, vault: Path, base: Path) -> tuple[Path, bytes, bytes]:
+    from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
+
     project = base / "project"
     project.mkdir()
     scope["hosts"][0]["project_roots"] = [str(project)]
@@ -355,7 +411,7 @@ def _project_fence_fixture(scope: dict, vault: Path, base: Path) -> tuple[Path, 
         {"path": str(agents), "state": snapshot(agents)}, originals / "project-AGENTS.md",
         private_root=vault,
     )
-    installed = original + b"\n<!-- graft:start -->\nretired fence\n<!-- graft:end -->\n"
+    installed = original + b"\n" + RC2_GRAFT_FENCE
     agents.write_bytes(installed)
     identity = resource_id("markdown", str(agents))
     path = Path(scope["retirement_evidence"][0]["path"])
@@ -436,6 +492,76 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "decision-conflict")
             self.assertEqual(config.read_bytes(), installed)
             self.assertEqual(sorted(vault.iterdir()), saved)
+
+    def test_selected_omp_alternate_reports_dependency_without_write_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / ".omp"
+            active = home / "profiles" / "work" / "agent" / "mcp.json"
+            alternate = active.with_name(".mcp.json")
+            alternate.parent.mkdir(parents=True)
+            launcher = base / "retired" / "scripts" / "sbtd_graft_entry.py"
+            original = json.dumps({
+                "mcpServers": {"legacy": {"command": "fixture-only", "args": [str(launcher)]}},
+            }).encode()
+            alternate.write_bytes(original)
+            host = {**_host(base, active), "platform": "omp", "config_home": str(home)}
+            vault = require_private_directory(base / "vault", create=True)
+            plan = sbtd_upgrade.plan_upgrade({"schema_version": 1, "hosts": [host]}, vault)
+            report = plan["payload"]["graftRetirement"]
+            self.assertTrue(report["stop"])
+            self.assertEqual(report["candidates"], [])
+            (blocked,) = report["blocked"]
+            self.assertEqual(blocked["path"], str(alternate))
+            self.assertFalse(blocked["write_authority"])
+            with self.assertRaises(ContractError) as denied:
+                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(denied.exception.code, "blocked-resource")
+            self.assertEqual(alternate.read_bytes(), original)
+            self.assertFalse(active.exists())
+            self.assertEqual(list(vault.iterdir()), [])
+
+    def test_case_alias_receipt_binds_the_canonical_config_cutover(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, alias, _, installed = _codex_retirement_fixture(
+                Path(directory).resolve(), remove_file=True, config_name="CONFIG.TOML",
+            )
+            config = alias.with_name("config.toml")
+            if not config.is_file():
+                self.skipTest("requires a case-insensitive directory")
+            self.assertTrue(config.samefile(alias))
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            self.assertEqual(plan["payload"]["scope"]["hosts"][0]["config"], str(alias))
+            (resource,) = plan["payload"]["resources"]
+            self.assertEqual(resource["target"], str(config))
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertFalse(alias.exists())
+            self.assertEqual(sbtd_upgrade.verify_upgrade(plan, receipt=receipt)["status"], "aligned")
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            self.assertEqual(config.read_bytes(), installed)
+
+    def test_graph_disclosure_change_does_not_stale_a_retirement_write(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            scope, vault, config, _, installed = _codex_retirement_fixture(base, remove_file=True)
+            project = base / "project"
+            project.mkdir()
+            scope["hosts"][0]["project_roots"] = [str(project)]
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            self.assertEqual(config.read_bytes(), installed)
+            graph = project / "graft"
+            graph.mkdir()
+            marker = graph / "historical-data"
+            marker.write_bytes(b"retained\n")
+            refreshed = sbtd_upgrade.plan_upgrade(scope, vault)
+            self.assertNotEqual(plan["payload"]["graftRetirement"]["manual"], refreshed["payload"]["graftRetirement"]["manual"])
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertFalse(config.exists())
+            self.assertEqual(marker.read_bytes(), b"retained\n")
 
     def test_file_removal_does_not_block_sibling_edit_or_scoped_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -552,6 +678,14 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 document for document in checkpoints
                 if all(row["result"] == "pending" for row in document["payload"]["resources"])
             )
+            before_retry = snapshot(vault)
+            for supplied, code in ((None, "receipt-required"), (pending, "receipt-stale")):
+                with self.subTest(code=code), self.assertRaises(ContractError) as refused:
+                    sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=supplied)
+                self.assertEqual(refused.exception.code, code)
+                self.assertFalse(config.exists())
+                self.assertEqual(agents.read_bytes(), original_agents)
+                self.assertEqual(snapshot(vault), before_retry)
             verify = sbtd_upgrade.verify_upgrade(plan, receipt=pending)
             self.assertEqual(verify["payload"]["receipt_id"], partial["receipt_id"])
             self.assertEqual(verify["status"], "drift")

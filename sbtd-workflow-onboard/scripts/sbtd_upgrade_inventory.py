@@ -893,15 +893,16 @@ def _validate_hosts(
         home_info = _lstat(config_home)
         if home_info is not None and not stat.S_ISDIR(home_info.st_mode):
             _fail("invalid-config", f"host {host_id} config_home is not a directory")
-        config = _canonical_target(
-            _resolved(item["config"], f"host {host_id} config"), root_identities
-        )
+        config = _resolved(item["config"], f"host {host_id} config")
         if _norm(config) == _norm(config_home) or not path_contains(config, config_home):
             _fail("unsafe-path", f"host {host_id} config must stay inside its config_home")
-        if home_info is not None and home_info.st_ino:
-            config = _canonical_target(
-                config, {(home_info.st_dev, home_info.st_ino): config_home},
-            )
+        # Present supported configs can carry an exact historical receipt spelling.
+        if platform not in {"codex", "omp"} or _lstat(config) is None:
+            config = _canonical_target(config, root_identities)
+            if home_info is not None and home_info.st_ino:
+                config = _canonical_target(
+                    config, {(home_info.st_dev, home_info.st_ino): config_home},
+                )
         runtime = item["runtime"]
         if not isinstance(runtime, dict) or set(runtime) != _RUNTIME_KEYS:
             _fail("invalid-config", f"host {host_id} runtime must declare python, node and cli")
@@ -1019,36 +1020,37 @@ _EVIDENCE_KEYS = {
 _EVIDENCE_LIMIT = 32
 
 
-def _validate_evidence(value: object) -> list[dict[str, str]]:
+def _validate_evidence(value: object) -> list[dict[str, Any]]:
     """Finite explicit receipt bindings. No directory scan and no extra fields."""
-    if value is None:
-        return []
-    if (
-        isinstance(value, (str, bytes))
-        or not isinstance(value, list)
-        or len(value) > _EVIDENCE_LIMIT
-    ):
+    if not isinstance(value, list) or len(value) > _EVIDENCE_LIMIT:
         _fail("invalid-config", "retirement evidence must be a finite explicit list")
-    seen: set[str] = set()
-    result: list[dict[str, str]] = []
+    seen: set[bytes] = set()
+    result: list[dict[str, Any]] = []
     for item in value:
         if not isinstance(item, dict) or not isinstance(item.get("kind"), str):
             _fail("invalid-config", "a retirement evidence binding is malformed")
         fields = _EVIDENCE_KEYS.get(item["kind"])
-        if fields is None or set(item) != {"kind", *fields}:
+        if fields is None or set(item) - {"kind", *fields, "backup_copies"} or not set(fields) <= item.keys():
             _fail("invalid-config", "a retirement evidence binding has an unknown shape")
-        sealed = {"kind": item["kind"]}
+        sealed: dict[str, Any] = {"kind": item["kind"]}
         for key in fields:
             path = _resolved(item[key], f"retirement evidence {key}")
             info = _lstat(path)
             if info is None or not stat.S_ISREG(info.st_mode):
                 _fail("invalid-config", "retirement evidence must name an existing regular file")
-            text = str(path)
-            if text in seen:
-                _fail("invalid-config", "retirement evidence paths must be unique")
-            seen.add(text)
-            sealed[key] = text
-        result.append(sealed)
+            sealed[key] = str(path)
+        if "backup_copies" in item:
+            copies = item["backup_copies"]
+            if not isinstance(copies, dict) or any(
+                not isinstance(path, str) or "\0" in path or not Path(path).is_absolute() or ".." in Path(path).parts
+                for pair in copies.items() for path in pair
+            ):
+                _fail("invalid-config", "retirement backup copies must map exact absolute paths to absolute paths")
+            sealed["backup_copies"] = dict(copies)
+        binding = canonical_json_bytes(sealed)
+        if binding not in seen:
+            seen.add(binding)
+            result.append(sealed)
     return result
 
 
@@ -1148,7 +1150,7 @@ def _validate_scope(scope: object) -> dict[str, Any]:
         "hosts": hosts,
         "shell_profiles": shell_profiles,
         "decisions": decisions,
-        "retirement_evidence": _validate_evidence(scope.get("retirement_evidence")),
+        "retirement_evidence": _validate_evidence(scope.get("retirement_evidence", [])),
     }
 
 

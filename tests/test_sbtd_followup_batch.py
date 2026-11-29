@@ -865,6 +865,44 @@ class FollowupPredecessorGateTests(unittest.TestCase):
         # Gate/binding invariants never depend on the full skill catalog.
         _focused_installation_templates(self)
 
+    def test_followup_rechecks_preexisting_ignore_protection_before_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve())
+            ignore = fixture.root / ".gitignore"
+            protected = ignore.read_bytes() + b"/docs/handoffs\n/graft\n/.graft\n/.sbtd\n"
+            unprotected = protected.removesuffix(b"/.sbtd\n")
+            ignore.write_bytes(protected)
+            fixture.build()
+            # The predecessor did not rewrite an already-protected ignore file.
+            ignore.write_bytes(unprotected)
+            before = snapshot(fixture.base)
+            with self.assertRaises(ContractError) as planning:
+                fixture.plan_followup()
+            self.assertEqual(planning.exception.code, "followup-conflict")
+            self.assertEqual(snapshot(fixture.base), before)
+
+            ignore.write_bytes(protected)
+            followup = fixture.plan_followup()
+            output = fixture.followup_evidence / "deployment.json"
+            applied, code, manifest_path = fixture.apply_followup(followup)
+            self.assertEqual(code, 0, applied)
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
+            with mock.patch.dict(os.environ, fixture.environment):
+                context = load_deployment_context(
+                    manifest_path, apply_path, output, previous_path=None,
+                    mode="init", roots=fixture.roots, hooks_authorized=False,
+                )
+                ignore.write_bytes(unprotected)
+                before = snapshot(fixture.base)
+                with self.assertRaises(ContractError) as loading:
+                    fixture.execute_deployment(manifest_path, apply_path, output)
+                self.assertEqual(loading.exception.code, "followup-conflict")
+                with self.assertRaises(ContractError) as executing:
+                    execute_migration_deployment(context)
+                self.assertEqual(executing.exception.code, "followup-conflict")
+            self.assertEqual(snapshot(fixture.base), before)
+
     def test_followup_rejects_a_missing_predecessor_document(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())

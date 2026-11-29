@@ -16,6 +16,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard" / "scrip
 sys.path.insert(0, str(SCRIPTS))
 from onboard_contracts import canonical_json_bytes, operation_id, resource_id
 from sbtd_migration_files import require_private_directory, snapshot
+from test_sbtd_retirement import RC2_GRAFT_FENCE
 
 
 class GlobalRetirementTests(unittest.TestCase):
@@ -132,6 +133,43 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(self.config.stat().st_mode & 0o777, mode)
         self.assertFalse(self.launcher.exists())  # Restores configuration, not deleted software.
 
+    @unittest.skipUnless(os.name == "posix", "symlink fixture")
+    def test_reset_suppresses_global_template_alias_to_retiring_project_rules(self):
+        project = self.root / "project"
+        project.mkdir()
+        agents = project / "AGENTS.md"
+        agents.write_bytes(RC2_GRAFT_FENCE)
+        alias = self.codex / "AGENTS.md"
+        alias.symlink_to(agents)
+        args = (
+            "--projects-root", str(project),
+            *self.retirement_args(self.historical_result(agents, "markdown", "graft-agents")),
+        )
+
+        code, plan = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, plan["graftRetirement"])
+        view = plan["graftRetirement"]
+        self.assertEqual(view["skipTemplateWrites"], [str(agents)])
+        self.assertNotIn(str(alias), [row["target"] for row in plan["operations"]])
+        self.assertNotIn(str(agents), [row["target"] for row in plan["operations"]])
+        code, explicit = self.cli("plan", "--action", "reset", "--global-agents-path", str(alias), *args)
+        self.assertEqual(code, 0, explicit["graftRetirement"])
+        self.assertEqual(explicit["graftRetirement"]["confirmationId"], view["confirmationId"])
+
+        code, reset = self.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *args)
+        self.assertEqual(code, 0, reset)
+        self.assertTrue(alias.is_symlink())
+        self.assertFalse(agents.exists())
+        self.assertTrue((project / ".gitignore").is_file())
+        receipt = reset["retirementResult"]
+        code, rollback = self.cli(
+            "cleanup-legacy", "--phase", "rollback", "--plan", receipt["plan_path"],
+            "--cleanup-receipt", receipt["receipt_path"],
+            "--confirm-cleanup", receipt["retirement_plan_id"],
+        )
+        self.assertEqual((code, rollback["status"]), (0, "rolled-back"), rollback)
+        self.assertEqual(agents.read_bytes(), RC2_GRAFT_FENCE)
+
     def test_human_reset_plan_discloses_every_entry_and_action(self):
         raw = self.set_server()
         vault = require_private_directory(self.root / "vault", create=True)
@@ -140,7 +178,7 @@ class GlobalRetirementTests(unittest.TestCase):
         project = self.root / "project"
         project.mkdir()
         agents = project / "AGENTS.md"
-        owned = original.read_bytes() + b"<!-- graft:start -->\nlegacy rules\n<!-- graft:end -->\n"
+        owned = original.read_bytes() + RC2_GRAFT_FENCE
         agents.write_bytes(owned)
         args = self.retirement_args(
             self.historical_result(self.config, "toml", "graft-mcp"),
@@ -154,6 +192,16 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertLess(stdout.index(f"{str(agents)!r}: 'graft-fence': edit"), confirmation)
         self.assertEqual(self.config.read_bytes(), raw)
         self.assertEqual(agents.read_bytes(), owned)
+
+    def test_human_retirement_report_explains_invalid_config_without_echoing_bytes(self):
+        self.config.write_bytes(b"fixture_private_value = [")
+        for args in (("check",), ("plan", "--action", "reset")):
+            with self.subTest(args=args):
+                code, stdout = self.cli(*args, "--platform", "codex", human=True)
+                self.assertEqual(code, 2, stdout)
+                self.assertIn("Legacy retirement: blocked", stdout)
+                self.assertIn(f"{ascii(str(self.config))}: invalid-config", stdout)
+                self.assertNotIn("fixture_private_value", stdout)
 
     def test_reset_refuses_nested_preserved_config_before_any_installation(self):
         for skill in ("sbtd-workflow-onboard", "writing-for-agents"):

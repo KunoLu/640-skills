@@ -176,7 +176,7 @@ def _rendered(entry, content):
     return {"type": "file", "checksum": hashlib.sha256(content).hexdigest()}
 
 
-def build_host_resources(scope, *, package_root=None):
+def build_host_resources(scope, *, package_root=None, completed_targets=()):
     root = _root(package_root)
     spec = _spec(root)
     decisions = scope.get("decisions", {})
@@ -308,7 +308,7 @@ def _disk(root, entry, target, decisions):
     return {"status": status, "decision": decisions.get(str(target))}
 
 
-def verify_hosts(scope, *, package_root=None, probe=False, link_authorizations=None):
+def verify_hosts(scope, *, package_root=None, probe=False, link_authorizations=None, completed_targets=()):
     root = _root(package_root)
     spec = _spec(root)
     decisions = scope.get("decisions", {})
@@ -935,7 +935,7 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(recovery["payload"]["steps"][0]["expected_current"], snapshot(target))
         self.assertTrue(list((vault / "intents").glob("intent-*.json")))
         mtime = (target / "SKILL.md").stat().st_mtime_ns
-        retry = self._apply_local(plan)
+        retry = self._apply_local(plan, receipt=initial)
         self.assertEqual(retry["payload"]["status"], "complete")
         row = self._receipt_rows(retry)[f"skill@{target}"]
         self.assertEqual(row["result"], "reconciled")
@@ -1953,8 +1953,8 @@ class UpgradeEngineTests(unittest.TestCase):
                 provider = sys.modules["sbtd_upgrade_hosts"]
                 real_build = provider.build_host_resources
 
-                def with_dependency(scope, *, package_root=None, real_build=real_build, package=package, onboard=onboard):
-                    rows = real_build(scope, package_root=package_root)
+                def with_dependency(scope, *, package_root=None, completed_targets=(), real_build=real_build, package=package, onboard=onboard):
+                    rows = real_build(scope, package_root=package_root, completed_targets=completed_targets)
                     for row in rows:
                         source = package / "payload/onboard"
                         row["host"]["onboard_root"] = str(onboard)

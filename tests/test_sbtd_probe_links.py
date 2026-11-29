@@ -528,21 +528,42 @@ class IsolatedProbeProtocolTests(_LinksCase):
         self.assertEqual(len(rig.host_spawns()), 1)
         self.assertEqual(config.read_bytes(), retired)
 
+    def test_probe_accepts_harmless_graft_named_parent_directories(self) -> None:
+        scope = self._scope()
+        host = scope["hosts"][0]
+        parent = self.base / "sbtd-graft-removal" / "graft"
+        host["executable"] = str(parent / "codex")
+        config = Path(host["config"])
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            "[mcp_servers.unrelated]\n"
+            f"command = {json.dumps(str(parent / 'unrelated'))}\n",
+            encoding="utf-8",
+        )
+        rig = _Rig(self, ["alpha"]).install()
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "pass", entry)
+        self.assertEqual(len(rig.host_spawns()), 1)
 
-    def test_omp_probe_refuses_a_selected_project_alternate_registration(self) -> None:
+
+    def test_omp_probe_refuses_selected_native_and_claude_project_registrations(self) -> None:
         root = self.base / "skills"
         _write_skill(root, "alpha")
         project = self.base / "project"
-        config = project / ".omp" / ".mcp.json"
-        config.parent.mkdir(parents=True)
-        document = {"mcpServers": {"sbtd-graft": {"command": "graft"}}}
-        config.write_text(json.dumps(document), encoding="utf-8")
+        project.mkdir()
+        document = {"mcpServers": {"sbtd-graft": {"command": "fixture-only"}}}
         host = _omp_host(self.base, _runtime(self.base), root, project)
         rig = _Rig(self, ["alpha"]).install()
-        (entry,) = hosts.verify_hosts({"hosts": [host], "skills_roots": [str(root)]}, probe=True)["hosts"]
-        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
-        self.assertEqual(rig.host_spawns(), [])
-        self.assertEqual(json.loads(config.read_text(encoding="utf-8")), document)
+        for relative in (".omp/.mcp.json", ".claude/.mcp.json", ".claude/mcp.json"):
+            with self.subTest(source=relative):
+                config = project / relative
+                config.parent.mkdir(exist_ok=True)
+                config.write_text(json.dumps(document), encoding="utf-8")
+                (entry,) = hosts.verify_hosts({"hosts": [host], "skills_roots": [str(root)]}, probe=True)["hosts"]
+                self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                self.assertEqual(rig.host_spawns(), [])
+                self.assertEqual(json.loads(config.read_text(encoding="utf-8")), document)
+                config.unlink()
 
     def test_omp_probe_checks_alternate_registration_only_in_selected_agent(self) -> None:
         root = self.base / "skills"

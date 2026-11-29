@@ -96,7 +96,20 @@ class ScopeValidationTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "scope-conflict")
                 self.assertIn("config_home/config.toml", caught.exception.message)
 
-    def test_existing_codex_case_alias_seals_the_effective_config(self) -> None:
+    def test_omp_requires_the_selected_agents_primary_mcp_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _omp_host(base, _runtime(base), profile="work")
+            active = Path(host["config"])
+            for name in ("settings.json", ".mcp.json"):
+                host["config"] = str(active.with_name(name))
+                for consumer in (hosts.build_host_resources, hosts.plan_retirement, hosts.verify_hosts):
+                    with self.subTest(name=name, consumer=consumer.__name__), self.assertRaises(ContractError) as caught:
+                        consumer({"hosts": [host]})
+                    self.assertEqual(caught.exception.code, "scope-conflict")
+                    self.assertIn("selected agent's mcp.json", caught.exception.message)
+
+    def test_existing_codex_case_alias_keeps_evidence_spelling_and_canonicalizes_decision(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             host = _codex_host(base, _runtime(base))
@@ -110,11 +123,11 @@ class ScopeValidationTests(unittest.TestCase):
             host["config"] = str(alias)
             scope = {"hosts": [host], "decisions": {str(alias): "preserve"}}
             effective = hosts._canonical_host_scope(scope)
-            self.assertEqual(effective["hosts"][0]["config"], str(canonical))
+            self.assertEqual(effective["hosts"][0]["config"], str(alias))
             self.assertEqual(effective["decisions"], {str(canonical): "preserve"})
             self.assertEqual(hosts.build_host_resources(effective), [])
             canonical.unlink()
-            self.assertEqual(hosts.build_host_resources(effective), [])
+            self.assertEqual(hosts.build_host_resources(effective, completed_targets=[str(canonical)]), [])
             with self.assertRaises(ContractError) as caught:
                 hosts.build_host_resources(scope)
             self.assertEqual(caught.exception.code, "scope-conflict")

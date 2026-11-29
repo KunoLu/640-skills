@@ -1238,21 +1238,18 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         external.write_bytes(b"preserve external instructions\n")
         agents = self.project_one / "AGENTS.md"
         agents.symlink_to(external)
-        rejected = self.run_onboard(
-            "check-projects", "--projects-root", str(self.project_one), "--json"
-        )
-        self.assertEqual(rejected.returncode, 2, rejected.stderr)
-        allowed = self.run_onboard(
-            "check-projects",
-            "--projects-root",
-            str(self.project_one),
-            "--skip-project-agents",
-            "--json",
-        )
-        self.assertEqual(allowed.returncode, 0, allowed.stderr)
-        self.assertEqual(
-            json.loads(allowed.stdout)["projects"][0]["sbtd"]["status"], "success"
-        )
+        for cmd in (("check-projects",), ("check",), ("plan", "--action", "init")):
+            with self.subTest(cmd=cmd):
+                common = ("--projects-root", str(self.project_one), "--json")
+                rejected = self.run_onboard(*cmd, *common)
+                self.assertEqual(rejected.returncode, 2, rejected.stdout)
+                allowed = self.run_onboard(*cmd, *common, "--skip-project-agents")
+                self.assertEqual(allowed.returncode, 0, allowed.stdout)
+                report = json.loads(allowed.stdout)
+                if cmd[0] == "check-projects":
+                    self.assertEqual(report["projects"][0]["sbtd"]["status"], "success")
+                else:
+                    self.assertFalse(report["graftRetirement"]["blocked"], report)
         self.assertTrue(agents.is_symlink())
         self.assertEqual(external.read_bytes(), b"preserve external instructions\n")
         self.assertFalse((self.project_one / ".gitignore").exists())

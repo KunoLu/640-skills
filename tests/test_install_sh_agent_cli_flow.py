@@ -74,9 +74,11 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             printf '%s\n' "$*" >> "$FAKE_ONBOARD_ARGS_LOG"
             npm_installed=false
             agent_installed=false
+            caveman_installed=true
             external_installed=true
             [ -f "$FAKE_STATE_DIR/npm" ] && npm_installed=true
             [ -f "$FAKE_STATE_DIR/agent" ] && agent_installed=true
+            [ -f "$FAKE_STATE_DIR/caveman-missing" ] && caveman_installed=false
             [ -f "$FAKE_STATE_DIR/external-missing" ] && external_installed=false
 
             case "$mode" in
@@ -105,10 +107,14 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     printf '{"runtime":{"npm":{"installed":true}},"tools":[],"skills":[],"manualChecks":[],"ponytailProvider":{"provider":"conflict"}}\\n'
                     exit 4
                   fi
-                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":true},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"caveman","installed":true},{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$external_installed"
+                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":true},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"caveman","installed":%s},{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$caveman_installed" "$external_installed"
                 else
                   printf 'preflight check\n'
                 fi
+                ;;
+              install-caveman)
+                rm -f "$FAKE_STATE_DIR/caveman-missing"
+                printf 'caveman installed\n'
                 ;;
               install-external-skills)
                 rm -f "$FAKE_STATE_DIR/external-missing"
@@ -127,6 +133,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 fi
                 ;;
               plan)
+                if [ "${FAKE_RESET_REAL_PLAN:-}" = "1" ]; then
+                  exec "$REAL_PYTHON" -B "$@"
+                fi
                 printf 'plan\n'
                 ;;
               init|reset|init-projects)
@@ -198,6 +207,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         dry_run: bool = False,
         source_root: Path = SOURCE_ROOT,
         cwd: Path | None = None,
+        global_skills_dir: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         project_args = (
             ("--init-projects", str(self.project_root))
@@ -216,6 +226,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             optional_args.append("--no-mcp")
         if dry_run:
             optional_args.append("--dry-run")
+        if global_skills_dir is not None:
+            optional_args.extend(("--global-skills-dir", str(global_skills_dir)))
         return subprocess.run(
             (
                 "/bin/bash",
@@ -435,15 +447,20 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertNotIn("install-agent-cli", modes)
 
     def test_reset_uses_the_same_early_target_agent_gate(self) -> None:
-        (self.state_dir / "npm").touch()
-        (self.state_dir / "agent").touch()
+        for state in ("npm", "agent", "caveman-missing", "external-missing"):
+            (self.state_dir / state).touch()
 
-        completed = self.run_installer(action="reset")
+        skills = self.root / "selected-skills"
+        completed = self.run_installer(action="reset", global_skills_dir=skills)
 
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         modes = self.modes()
         self.assertEqual(modes[0], "check-agent-cli")
         self.assertLess(modes.index("check-agent-cli"), modes.index("check"))
+        for mode in ("install-caveman", "install-external-skills"):
+            self.assertLess(modes.index("plan"), modes.index(mode))
+            args = next(line for line in self.invocation_args() if line.split()[1:2] == [mode])
+            self.assertIn(f"--global-skills-dir {skills}", args)
         self.assertIn("reset", modes)
 
     def test_final_plan_forwards_selected_action_before_separate_execution(self) -> None:
@@ -458,7 +475,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     completed.returncode, 0, completed.stderr or completed.stdout
                 )
                 invocations = [line.split() for line in self.invocation_args()]
-                plan = next(args for args in invocations if args[1:2] == ["plan"])
+                plan = next(args for args in reversed(invocations) if args[1:2] == ["plan"])
                 self.assertEqual(plan.count("--action"), 1)
                 self.assertEqual(plan[plan.index("--action") + 1], action)
                 self.assertNotIn("--no-mcp", plan)
@@ -476,7 +493,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     self.assertNotIn("--action", execution)
                     self.assertEqual(execution[-1], "--yes")
                     self.assertNotIn("--no-mcp", execution)
-                    self.assertLess(modes.index("plan"), modes.index(action))
+                    self.assertEqual(invocations[modes.index(action) - 1], plan)
 
     def test_bash_plan_action_capability_rejects_legacy_source_before_actions(self) -> None:
         source = self.make_legacy_plan_action_source()
@@ -1042,6 +1059,45 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     (self.root / "preserved-ignore").read_text(), "preserve\n"
                 )
 
+    def reset_overlap_fixture(self, environment: dict[str, str]) -> tuple[Path, Path]:
+        home = self.root.resolve() / "reset-home"
+        home.mkdir()
+        skills = self.root.resolve() / "selected-skills"
+        config = skills / "diagnosing-bugs" / "private-domain" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b'keep = "fixture"\n')
+        for name in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR"):
+            environment.pop(name, None)
+        environment.update(
+            HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(config.parent),
+            AGENT_SKILLS_DIR=str(home / "unselected-skills"), FAKE_RESET_REAL_PLAN="1",
+        )
+        for state in ("caveman-missing", "external-missing", "playwright-applicable"):
+            (self.state_dir / state).touch()
+        return skills, config
+
+    def assert_reset_overlap_blocked(
+        self, completed: subprocess.CompletedProcess[str], config: Path,
+    ) -> None:
+        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+        self.assertIn("overlaps installation directory", completed.stdout)
+        self.assertEqual(self.modes(), ["check-agent-cli", "check-projects", "plan"])
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        self.assertFalse((self.project_root / ".gitignore").exists())
+
+    def test_bash_reset_checks_overlap_before_repairs(self) -> None:
+        skills, config = self.reset_overlap_fixture(self.env)
+        completed = self.run_installer(action="reset", global_skills_dir=skills)
+        self.assert_reset_overlap_blocked(completed, config)
+
+    def test_powershell_reset_checks_overlap_before_repairs(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        skills, config = self.reset_overlap_fixture(environment)
+        completed = self.run_powershell_installer(
+            runtime, environment, action="reset", global_skills_dir=skills,
+        )
+        self.assert_reset_overlap_blocked(completed, config)
+
     def test_root_installers_delegate_external_source_selection_to_onboard(
         self,
     ) -> None:
@@ -1350,12 +1406,15 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         source_root: Path = SOURCE_ROOT,
         projects_only: bool = False,
         cwd: Path | None = None,
+        global_skills_dir: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         scope = (
             ["-InitProjects", str(self.project_root)]
             if projects_only
             else ["-ProjectsRoot", str(self.project_root), "-Action", action]
         )
+        if global_skills_dir is not None:
+            scope.extend(("-GlobalSkillsDir", str(global_skills_dir)))
         return subprocess.run(
             [
                 runtime,
@@ -1405,7 +1464,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     completed.returncode, 0, completed.stderr or completed.stdout
                 )
                 invocations = [line.split() for line in self.invocation_args()]
-                plan = next(args for args in invocations if args[1:2] == ["plan"])
+                plan = next(args for args in reversed(invocations) if args[1:2] == ["plan"])
                 self.assertEqual(plan.count("--action"), 1)
                 self.assertEqual(plan[plan.index("--action") + 1], action)
                 self.assertNotIn("--no-mcp", plan)
@@ -1413,6 +1472,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     "MCP configuration skipped by -NoMcp.", completed.stdout
                 )
                 modes = self.modes()
+                if action == "reset":
+                    self.assertLess(modes.index("plan"), modes.index("check"))
                 if dry_run:
                     self.assertNotIn(action, modes)
                     self.assertIn("Dry run: skipped onboard reset writes.", completed.stdout)
@@ -1423,7 +1484,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     self.assertNotIn("--action", execution)
                     self.assertEqual(execution[-1], "--yes")
                     self.assertNotIn("--no-mcp", execution)
-                    self.assertLess(modes.index("plan"), modes.index(action))
+                    self.assertEqual(invocations[modes.index(action) - 1], plan)
 
     def test_powershell_plan_action_capability_rejects_legacy_source_before_actions(
         self,

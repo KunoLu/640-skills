@@ -304,6 +304,29 @@ class SuccessorBatchTests(unittest.TestCase):
                 )
             self.assertEqual(error.exception.code, "binding-violation")
 
+    def test_successful_empty_receipt_cannot_omit_declared_apply_resources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _completed_batch(Path(directory).resolve())
+            payload = json.loads(batch["receipt_path"].read_bytes())["payload"]
+            payload["shared_results"] = []
+            for project in payload["projects"]:
+                project["private_results"] = []
+                project["shared_operation_ids"] = []
+            empty_receipt = contracts.seal_document("apply_receipt", payload)
+            receipt_path = batch["evidence"] / "empty-apply.json"
+            receipt_path.write_bytes(canonical_json_bytes(empty_receipt))
+            with (
+                mock.patch.dict(os.environ, batch["environment"]),
+                self.assertRaises(ContractError) as error,
+            ):
+                plan_migration(
+                    [batch["project"]], batch["vault"], "fixture", None,
+                    tool_versions=dict(_TOOL_VERSIONS), deployment_mode="init",
+                    successor_manifest=batch["manifest_path"],
+                    successor_apply_receipt=receipt_path,
+                )
+            self.assertEqual(error.exception.code, "binding-violation")
+
     def test_successor_rejects_a_batch_that_already_declares_deployment(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -376,8 +399,9 @@ class SuccessorBatchTests(unittest.TestCase):
 
             document = json.loads(canonical_json_bytes(successor))
             document["payload"]["successor"]["apply_results"] = []
-            with self.assertRaises(ContractError):
-                contracts.validate_document(document, "manifest")
+            with self.assertRaises(ContractError) as missing_phase_after:
+                contracts.seal_document("manifest", document["payload"])
+            self.assertEqual(missing_phase_after.exception.code, "semantic-violation")
 
 
 class SuccessorPredecessorVerificationTests(unittest.TestCase):

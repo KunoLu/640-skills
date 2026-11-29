@@ -7091,7 +7091,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
         results = build_check_results(args)
         from sbtd_onboard_retirement import preview
 
-        retirement, _ = preview(
+        retirement, _, _ = preview(
             args, action="check", operations=(), skills_root=scoped_skills_root(args),
             home=user_home(), environ=os.environ, plan_entries=(),
         )
@@ -7208,17 +7208,16 @@ def run(mode: str, args: argparse.Namespace) -> int:
             if plan_payload["cavemanMaintenance"]["plannedAction"] in {"repair", "upgrade"}:
                 other_directory_targets.update(caveman_family_dirs(global_skills_dir))
                 other_directory_targets.update(global_skills_dir / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
-        retirement, execution = preview(
+        retirement, execution, suppressed = preview(
             args, action=planned_action, operations=operations, skills_root=global_skills_dir,
             home=user_home(), environ=os.environ, plan_entries=plan_payload["operations"],
             other_directory_targets=other_directory_targets,
         )
         plan_payload["graftRetirement"] = retirement
-        retained = set(retirement.get("skipTemplateWrites", ()))
-        if retained:
-            operations = [op for op in operations if str(op.target) not in retained]
+        if suppressed:
+            operations = [op for index, op in enumerate(operations) if index not in suppressed]
             plan_payload["operations"] = [
-                row for row in plan_payload["operations"] if row["target"] not in retained
+                row for index, row in enumerate(plan_payload["operations"]) if index not in suppressed
             ]
     developer_plan = build_developer_plan(args)
     if developer_plan is not None:

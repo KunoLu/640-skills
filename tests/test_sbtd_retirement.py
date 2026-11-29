@@ -33,6 +33,46 @@ from sbtd_retirement import (
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
 
 
+# Exact fence from v2.2.0-rc.2:sbtd-workflow-onboard/assets/graft-instructions.txt.
+RC2_GRAFT_FENCE = (
+    b"<!-- graft:start -->\n"
+    b"## Graft structural evidence (managed)\n\n"
+    b"This project is wired to the pinned local Graft CLI (@nanonets/graft@0.29.0) by the "
+    b"SBTD onboard CLI, the only writer of this fence, host MCP entries, and Codex hook "
+    b"entries. The managed launcher proves the selected graph before forwarding each MCP "
+    b"request; native post-launch refresh remains disabled.\n\n"
+    b"- Use the enabled global managed launcher (`sbtd_graft_entry.py`) in the active host "
+    b"configuration. Its normal name is `sbtd-graft`; it has no fixed cwd/root argument "
+    b"and selects the nearest initialized Git repository/worktree from the MCP process's "
+    b"actual startup cwd. Confirm this connection's project before relying on its results. "
+    b"Project-only setup prepares the graph, not host registration; if the global connection "
+    b"is unavailable, use source/LSP evidence. Never spawn upstream `graft`/`npx` servers "
+    b"or hook shims directly. The launcher revalidates graph data before every request.\n"
+    b"- Each connection locks one repository root for its entire lifetime. Shell cwd changes "
+    b"do not retarget it; start a new host connection for another project. HOME, missing "
+    b"project context, missing/old graph state and uninitialized nested repositories fail "
+    b"closed, never borrowing a demo, parent or sibling graph. A real external Git executable "
+    b"must be available on an absolute PATH entry; project-local and relative PATH entries "
+    b"cannot provide the root proof.\n"
+    b"- If the managed launcher fails its guard (fixed stderr message, exit 2), stop using "
+    b"Graft here and ask the user for an explicit wiring re-init through the onboard CLI. "
+    b"Never repair, bypass or replace the guard, never run upstream "
+    b"`graft init`/`mcp`/hook shims, and never hand-edit MCP/hook configuration as a workaround.\n"
+    b"- Always prohibited: telemetry, `--deep`, `blast --name` or any other LLM symbol naming, "
+    b"brain/trail connect, signup, pull or other cloud activation, automatic LLM enrichment, "
+    b"and publishing graphs, blasts, code or query output to PRs, public viewers or knowledge "
+    b"services. Do not set, print or persist `GRAFT_API_KEY` or other provider keys; managed "
+    b"children start with Python startup environment isolation (`-E -s`), run with "
+    b"`DO_NOT_TRACK=1`, and use a scrubbed LLM/cloud environment.\n"
+    b"- Graft output is downgradable structural evidence, never proof: an empty result or "
+    b"exit 0 does not prove no impact, and conclusions still need source/LSP confirmation. "
+    b"If the graph is missing, stale or blocked, continue with source reading and report "
+    b"Graft as skipped/blocked. Hooks are a separate persisted opt-in; absent hooks are not "
+    b"a failure and must not be fabricated.\n"
+    b"<!-- graft:end -->\n"
+)
+
+
 def _sha(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
@@ -253,6 +293,42 @@ class RetirementProofTests(unittest.TestCase):
                 expected={"type": "absent", "checksum": None, "mode": None}, target=config,
             )
         self.assertFalse(config.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX captured file semantics")
+    def test_remove_preserves_same_byte_replacement_or_mode_drift_at_capture(self):
+        for change in ("identity", "mode"):
+            with self.subTest(change=change):
+                config = self.home / f"{change}.json"
+                raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+                evidence = self._evidence(_result(
+                    str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+                ))
+                report = inspect_retirement(selections=self._select(config), evidence=evidence)
+                (candidate,) = render_candidates(report, purpose="reset")["candidates"]
+                execution = self._execution(candidate, change)
+                backup_candidate(candidate, destination=execution["backup_path"], vault=self.vault)
+                replacement = config.with_suffix(".incoming")
+                replacement.write_bytes(raw)
+                replacement.chmod(0o640)
+                wanted = replacement.lstat() if change == "identity" else config.lstat()
+                rename = os.rename
+
+                def drift_at_capture(source, destination, *args, **kwargs):
+                    if Path(source) == config:
+                        if change == "identity":
+                            replacement.replace(config)
+                        else:
+                            config.chmod(0o600)
+                    return rename(source, destination, *args, **kwargs)
+
+                with patch("sbtd_migration_files.os.rename", side_effect=drift_at_capture):
+                    with self.assertRaises(ContractError):
+                        apply_candidate(candidate, **execution)
+                self.assertEqual(config.read_bytes(), raw)
+                self.assertTrue(os.path.samestat(wanted, config.lstat()))
+                self.assertEqual(_mode(config), "0640" if change == "identity" else "0600")
+                self.assertFalse(execution["receipt_path"].exists())
+                self.assertEqual(execution["backup_path"].read_bytes(), raw)
 
     def test_later_plan_with_same_candidate_id_keeps_separate_backups(self):
         config = self.home / "mcp.json"
@@ -619,6 +695,19 @@ class RetirementProofTests(unittest.TestCase):
         self.assertEqual(view["candidates"], [])
         self.assertEqual(config.read_bytes(), raw)
 
+        self.launcher.unlink()
+        selections = {**self._select(config), "retiring_launchers": []}
+        dormant = inspect_retirement(selections=selections)
+        for purpose in ("reset", "upgrade"):
+            with self.subTest(purpose=purpose):
+                view = render_candidates(dormant, purpose=purpose)
+                (item,) = view["blocked"]
+                self.assertEqual((item["status"], item["launcher"]["path"]), ("dangling", str(alias)))
+                self.assertFalse(item["write_authority"])
+                self.assertTrue(view["stop"])
+                self.assertEqual(view["candidates"], [])
+        self.assertEqual(config.read_bytes(), raw)
+
     def test_replacement_cannot_restore_an_older_launcher_under_the_same_entry(self):
         config = self.home / "mcp.json"
         original_args = self._global()
@@ -848,7 +937,7 @@ class RetirementProofTests(unittest.TestCase):
         project.mkdir()
         agents = project / "AGENTS.md"
         body = b"user rules\n"
-        produced = body + b"\n<!-- graft:start -->\nmanaged\n<!-- graft:end -->\n"
+        produced = body + b"\n" + RC2_GRAFT_FENCE
         agents.write_bytes(produced)
         before = self.vault / "agents-before"
         before.write_bytes(body)
@@ -873,6 +962,181 @@ class RetirementProofTests(unittest.TestCase):
         )
         self.assertEqual(rendered, body)
         self.assertIn(HISTORY_DIRS[0], ("graft", ".graft"))
+
+    def test_fence_refuses_unpinned_body_and_does_not_replay_earlier_fence(self):
+        project = self.home / "project"
+        project.mkdir()
+        agents = project / "AGENTS.md"
+        backup = self.vault / "agents-before"
+        body = b"user rules\n\n"
+        older = b"<!-- graft:start -->\nprior rules\n<!-- graft:end -->\n"
+        selections = {"projects": [str(project)], "vault": str(self.vault)}
+        for before, installed in ((body, body + older), (body + older, body + RC2_GRAFT_FENCE)):
+            with self.subTest(installed_size=len(installed)):
+                backup.write_bytes(before)
+                agents.write_bytes(installed)
+                state = snapshot(backup)
+                evidence = self._evidence(_result(
+                    str(agents), "markdown", "graft-agents",
+                    state, snapshot(agents), {"path": str(backup), "state": state},
+                ))
+                report = inspect_retirement(selections=selections, evidence=evidence)
+                view = render_candidates(report, purpose="cleanup")
+                self.assertEqual(view["candidates"], [])
+                (preserved,) = view["preserved"]
+                self.assertFalse(preserved["write_authority"])
+                self.assertEqual(agents.read_bytes(), installed)
+
+    def test_rc2_project_original_copy_preserves_live_mode_and_rollback(self):
+        project = self.home / "project"
+        agents = project / "AGENTS.md"
+        identity = resource_id("markdown", str(agents))
+        original = project / ".sbtd" / "installation-originals" / "20260101-020304-000000" / identity
+        original.parent.mkdir(parents=True)
+        body = b"# User rules\n"
+        original.write_bytes(body)
+        original.chmod(0o644)
+        before = snapshot(original)
+        installed = body + b"\n" + RC2_GRAFT_FENCE
+        agents.write_bytes(installed)
+        agents.chmod(0o640)
+        live_mode = _mode(agents)
+        result = _result(
+            str(agents), "markdown", "graft-agents",
+            before, snapshot(agents), {"path": str(original), "state": before},
+        )
+        receipt = self.vault / "rc2-output.json"
+        receipt.write_bytes(canonical_json_bytes({"graftWiring": {"status": "success", "operationResults": [result]}}))
+        binding = {"kind": "operation-results", "path": str(receipt)}
+        selections = {"projects": [str(project)], "vault": str(self.vault)}
+        with self.assertRaises(ContractError) as outside:
+            inspect_retirement(selections=selections, evidence=[binding])
+        self.assertEqual(outside.exception.code, "scope-conflict")
+        copy = self.vault / "custodian-copy"
+        copy.write_bytes(original.read_bytes())
+        copy.chmod(0o600)
+        original.unlink()
+        payload = {
+            "schema": "sbtd-retirement-evidence/1",
+            "items": [{**binding, "backup_copies": {str(original): str(copy)}}],
+        }
+        descriptor = self.vault / "descriptor.json"
+        descriptor.write_bytes(canonical_json_bytes(_seal(payload, "descriptor_id")))
+        lstat = Path.lstat
+
+        def do_not_probe_originals(path):
+            self.assertFalse(path.is_relative_to(original.parents[1]), "inspected a project original")
+            return lstat(path)
+
+        with patch.object(Path, "lstat", do_not_probe_originals):
+            report = inspect_retirement(selections=selections, evidence=[{"kind": "descriptor", "path": str(descriptor)}])
+        (candidate,) = render_candidates(report, purpose="cleanup")["candidates"]
+        self.assertEqual(candidate["backup_ref"], {"path": str(copy), "state": before})
+        self.assertEqual(candidate["historical_mode"], "unknown")
+        self.assertEqual(candidate["mode"], live_mode)
+        if os.name == "posix":
+            copy.chmod(0o644)
+            with self.assertRaises(ContractError) as privacy:
+                render_candidate_bytes(installed, candidate, vault=self.vault)
+            self.assertEqual(privacy.exception.code, "privacy-unproven")
+            copy.chmod(0o600)
+        elif os.name == "nt":
+            exposed = self.vault / "exposed-copy"
+            exposed.write_bytes(body)
+            native_file_acl(exposed, world_rights="ReadAttributes")
+            with self.assertRaises(ContractError) as privacy:
+                inspect_retirement(selections=selections, evidence=[
+                    {**binding, "backup_copies": {str(original): str(exposed)}},
+                ])
+            self.assertEqual(privacy.exception.code, "privacy-unproven")
+        execution = self._execution(candidate, "fence-retirement")
+        backup_candidate(candidate, destination=execution["backup_path"], vault=self.vault)
+        outcome = apply_candidate(candidate, **execution)
+        self.assertEqual(outcome["writes"], 1)
+        self.assertEqual(agents.read_bytes(), body)
+        self.assertEqual(_mode(agents), live_mode)
+        restore_candidate(
+            execution["receipt_path"], target=agents, scope=project, vault=self.vault,
+            expected={**outcome["after"], "mode": live_mode,
+                      "windows_acl_digest": outcome.get("windows_acl_digest_after")},
+            plan_id=execution["plan_id"], backup_path=execution["backup_path"],
+        )
+        self.assertEqual(agents.read_bytes(), installed)
+        self.assertEqual(_mode(agents), live_mode)
+        self.assertEqual(copy.read_bytes(), body)
+        self.assertFalse(original.exists())
+
+    def test_copy_bindings_require_exact_unambiguous_receipt_sources_and_bytes(self):
+        config = self.home / "mcp.json"
+        raw = self._write(config, {"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        copy = self.vault / "copy.json"
+        before = self._write(copy, {"theme": "dark"}, mode=0o600)
+        original = str(self.home / "historical-original")
+        state = {"type": "file", "checksum": _sha(before)}
+        result = _result(
+            str(config), "json", "graft-omp-mcp",
+            state, snapshot(config), {"path": original, "state": state},
+        )
+        (binding,) = self._evidence(result)
+        receipt = Path(binding["path"])
+        other_state = {"type": "file", "checksum": _sha(b"unselected bytes")}
+        unrelated = _result(
+            str(self.home / "unselected.json"), "json", "graft-omp-mcp",
+            other_state, snapshot(config), {"path": original, "state": other_state},
+        )
+        selections = self._select(config)
+        missing = str(self.vault / "unselected-copy")
+        unknown = str(self.home / "unknown-original")
+        for rows, copies, code in (
+            ([result], {unknown: str(copy)}, "binding-violation"),
+            ([result], {original: str(copy), unknown: missing}, "binding-violation"),
+            ([result, unrelated], {original: str(copy)}, "binding-violation"),
+            ([result], {original: str(config)}, "scope-conflict"),
+        ):
+            with self.subTest(rows=len(rows), copies=copies):
+                receipt.write_bytes(canonical_json_bytes({"operationResults": rows}))
+                with self.assertRaises(ContractError) as refused:
+                    inspect_retirement(selections=selections, evidence=[{**binding, "backup_copies": copies}])
+                self.assertEqual(refused.exception.code, code)
+        conflicting = self._evidence(unrelated, name="conflicting-receipt.json")
+        receipt.write_bytes(canonical_json_bytes({"operationResults": [result]}))
+        mapped = {**binding, "backup_copies": {original: str(copy)}}
+        for evidence in ([mapped, *conflicting], [*conflicting, mapped]):
+            with self.assertRaises(ContractError) as refused:
+                inspect_retirement(selections=selections, evidence=evidence)
+            self.assertEqual(refused.exception.code, "binding-violation")
+        unrelated["backup_ref"]["path"] = unknown
+        receipt.write_bytes(canonical_json_bytes({"operationResults": [result, unrelated]}))
+        evidence = [{**binding, "backup_copies": {original: str(copy), unknown: missing}}]
+        report = inspect_retirement(selections=selections, evidence=evidence)
+        self.assertTrue(report["items"][0]["write_authority"])
+        alternate_source = str(self.home / "alternate-original")
+        alternate = {**result, "backup_ref": {"path": alternate_source, "state": state}}
+        (alternate_binding,) = self._evidence(alternate, name="alternate-receipt.json")
+        conflict = inspect_retirement(selections=selections, evidence=[
+            mapped, {**alternate_binding, "backup_copies": {alternate_source: str(copy)}},
+        ])
+        self.assertEqual(conflict["items"][0]["verification"], "not-verified")
+        self.assertEqual(render_candidates(conflict, purpose="reset")["candidates"], [])
+        manifest = _seal({"shared_operations": [{
+            "resource_id": result["resource_id"], "operation_id": result["operation_ids"][0],
+            "selector": "graft-omp-mcp", "target": str(config), "change": {"kind": "configure-graft"},
+        }]}, "manifest_id")
+        deployment = _seal({"manifest_id": manifest["manifest_id"], "shared_results": [result]}, "deployment_id")
+        manifest_path, deployment_path = self.vault / "manifest.json", self.vault / "deployment.json"
+        manifest_path.write_bytes(canonical_json_bytes(manifest))
+        deployment_path.write_bytes(canonical_json_bytes(deployment))
+        report = inspect_retirement(selections=selections, evidence=[{
+            "kind": "manifest-deployment", "manifest": str(manifest_path), "deployment": str(deployment_path),
+            "backup_copies": {original: str(copy)},
+        }])
+        self.assertEqual(retirement_file_bytes(report=report, purpose="cleanup", target=str(config), before=raw), before)
+        copy.write_bytes(b"changed bytes")
+        with self.assertRaises(ContractError) as refused:
+            inspect_retirement(selections=selections, evidence=evidence)
+        self.assertEqual(refused.exception.code, "binding-violation")
+        self.assertEqual(config.read_bytes(), raw)
+
     def test_rc2_upgrade_receipt_admits_bound_mutation_and_restores_original(self):
         config = self.home / "mcp.json"
         before_doc = {"theme": "dark"}
@@ -898,6 +1162,17 @@ class RetirementProofTests(unittest.TestCase):
         self.assertTrue(item["write_authority"])
         rendered = retirement_file_bytes(report=report, purpose="upgrade", target=str(config), before=raw)
         self.assertEqual(rendered, before_raw)
+
+        moved_from = str(self.home / "retained" / "original.json")
+        row["backup_ref"]["path"] = moved_from
+        (binding,) = self._upgrade(resource, row)
+        backup.chmod(0o600)
+        report = inspect_retirement(selections=self._select(config), evidence=[
+            {**binding, "backup_copies": {moved_from: str(backup)}},
+        ])
+        self.assertEqual(
+            retirement_file_bytes(report=report, purpose="upgrade", target=str(config), before=raw), before_raw,
+        )
 
     def test_upgrade_kind_mismatch_and_outside_backup_fail(self):
         config = self.home / "mcp.json"

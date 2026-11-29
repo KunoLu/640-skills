@@ -28,14 +28,18 @@ def preview(
     args, *, action, operations, skills_root: Path, home: Path, environ, plan_entries,
     other_directory_targets=(),
 ):
-    """Return public disclosure and private in-process execution data. No writes."""
+    """Return disclosure, execution data, and suppressed operation indexes. No writes."""
     try:
         from sbtd_cleanup_legacy import _domain_paths, _retirement_view, _safe_path
 
-        roots = list(dict.fromkeys(
-            _safe_path(Path(value.strip()).expanduser())
-            for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
-        ))
+        roots = []
+        # A non-reset preflight does not inspect excluded project rules.
+        # Reset still checks them for separately authorized retirement.
+        if action == "reset" or not getattr(args, "skip_project_agents", False):
+            roots = list(dict.fromkeys(
+                _safe_path(Path(value.strip()).expanduser())
+                for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
+            ))
         platform = (getattr(args, "platform", None) or "").strip().lower().replace("_", "-")
         host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
         vault = _private_path(getattr(args, "retirement_backup_root", None))
@@ -44,13 +48,17 @@ def preview(
             require_private_directory(vault)
         if descriptor is not None and (vault is None or not descriptor.is_relative_to(vault)):
             raise ValueError("retirement evidence must be inside the selected private backup root")
-        active = [op for op in operations if not op.same_location]
-        targets = {op.target.resolve() for op in active}
-        directories = {op.target.resolve() for op in active if op.kind == "dir"}
+        write_targets = {
+            index: op.target.resolve()
+            for index, op in enumerate(operations) if not op.same_location
+        }
+        directories = {
+            path for index, path in write_targets.items() if operations[index].kind == "dir"
+        }
         directories.update(path.resolve() for path in other_directory_targets)
         if vault is not None and any(
             vault.is_relative_to(target) or target.is_relative_to(vault)
-            for target in directories | targets
+            for target in directories.union(write_targets.values())
         ):
             raise ValueError("retirement backup root overlaps an installation target")
         configs = _domain_paths(host, home, environ)
@@ -79,7 +87,7 @@ def preview(
                 if os.path.lexists(path := Path(config["path"]).with_name(".mcp.json"))
             )
         watched = config_paths | {Path(item["path"]) for item in report["items"]}
-        overlaps = {str(path) for path in watched if path.resolve() in targets}
+        watched_targets = {path.resolve() for path in watched}
         watched_files = watched | {path for path in project_rules if os.path.lexists(path)}
         directory_overlaps = [
             {"installationTarget": str(target), "retirementPath": str(path)}
@@ -87,12 +95,22 @@ def preview(
             for path in sorted(watched_files)
             if action == "reset" and path.resolve().is_relative_to(target)
         ]
-        retained = sorted(
-            c["path"] for c in candidates
-            if c["role"] == "agents-fence" and c["path"] in overlaps
-            and Path(c["path"]) in project_rules
+        fences = {
+            path.resolve() for candidate in candidates
+            if candidate["role"] == "agents-fence" and (path := Path(candidate["path"])) in project_rules
+        }
+        # Bind and omit the same operations, even when deduplication kept a
+        # global template spelling for a physical project AGENTS.md target.
+        suppressed = {
+            index for index, target in write_targets.items()
+            if operations[index].kind == "file" and target in fences
+        }
+        unsafe_overlap = action == "reset" and (
+            bool(directory_overlaps) or any(
+                target in watched_targets and index not in suppressed
+                for index, target in write_targets.items()
+            )
         )
-        unsafe_overlap = action == "reset" and bool(directory_overlaps or overlaps.difference(retained))
         stop = bool(report["status"] == "blocked" or render["stop"] or unsafe_overlap)
         reason = render.get("stop_reason")
         if unsafe_overlap:
@@ -114,18 +132,19 @@ def preview(
                 execution = (inputs, preview_plan["plan_id"])
                 binding = {
                     "retirementPlan": preview_plan["plan_id"],
-                    "installation": [row for row in plan_entries if row["target"] not in retained],
+                    "installation": [row for index, row in enumerate(plan_entries) if index not in suppressed],
                     "directoryInstallation": sorted(map(str, directories)),
                 }
                 plan_id = hashlib.sha256(canonical_json_bytes(binding)).hexdigest()
         public = {**report, "blocked": stop, "reason": reason, "globalEffects": render["global_effects"],
                   "targetsToRetire": [str(c["path"]) for c in candidates],
                   "directoryOverlaps": directory_overlaps,
-                  "skipTemplateWrites": retained, "confirmationId": plan_id}
-        return public, execution
+                  "skipTemplateWrites": sorted({str(write_targets[index]) for index in suppressed}),
+                  "confirmationId": plan_id}
+        return public, execution, suppressed
     except (ContractError, ValueError, OSError, RuntimeError) as error:
         return {"status": "blocked", "blocked": True, "items": [], "reason": getattr(error, "code", "unsafe-retirement-input"),
-                "nextStep": "Preserve existing files; check the selected physical paths and private evidence."}, None
+                "nextStep": "Preserve existing files; check the selected physical paths and private evidence."}, None, set()
 
 
 def apply_reset(public, execution, confirmation):
@@ -150,13 +169,16 @@ def print_report(payload: Mapping[str, Any]) -> None:
     report = payload.get("graftRetirement")
     if not isinstance(report, dict):
         return
-    print(f"Legacy retirement: {report['status']}")
+    status = "blocked" if report.get("blocked") else report["status"]
+    print(f"Legacy retirement: {status}")
     retiring = set(report.get("targetsToRetire", [])) if not report.get("blocked") else set()
     for item in report.get("items", []):
         status = item.get("status")
         detail = f"; ownership: {item['verification']}" if status == "dangling" else ""
         action = item.get("action") if item["path"] in retiring else "preserve"
         print(f"- {item['path']!r}: {item['entry']!r}: {action} ({status}{detail})")
+    for error in report.get("errors", []):
+        print(f"- {error['path']!a}: {error['code']}: {error['reason']}")
     for overlap in report.get("directoryOverlaps", []):
         print(f"- {overlap['retirementPath']!r}: overlaps installation directory {overlap['installationTarget']!r}")
     for path in report.get("skipTemplateWrites", []):

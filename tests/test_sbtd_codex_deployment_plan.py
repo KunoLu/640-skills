@@ -50,7 +50,9 @@ class CodexDeploymentPlanTests(unittest.TestCase):
                 validate_legacy_inputs(manifest, _reader)
                 self.assertEqual(file_contents(base), before)
                 payload = manifest["payload"]
-                self.assertIsNone(payload["deployment"])
+                self.assertEqual(payload["deployment"], {
+                    "mode": "init-projects", "platform": "codex", "inputs": [],
+                })
                 self.assertFalse(any(
                     op["phase"] == "deploy" for op in payload["projects"][0]["private_operations"]
                 ))

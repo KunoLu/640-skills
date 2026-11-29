@@ -660,6 +660,46 @@ class RecoveryApplyTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "unsupported-in-rc.3")
             self.assertEqual(snapshot(base), before)
 
+            # A custodian may already hold a sealed recovery plan from rc.2.
+            # With no stage receipts supplied its inverse set is empty, but
+            # confirming it must still refuse the manifest's retired writer.
+            manifest_path = old["manifest_path"]
+            manifest = json.loads(manifest_path.read_bytes())
+            rows = {}
+            operations = [
+                op for project in manifest["payload"]["projects"] for op in project["private_operations"]
+            ] + manifest["payload"]["shared_operations"]
+            for op in operations:
+                row = rows.setdefault(op["resource_id"], {
+                    key: op[key] for key in ("resource_id", "owner_kind", "target", "dependent_projects")
+                })
+                row.setdefault("operation_ids", []).append(op["operation_id"])
+                if op["before_requirement"]["kind"] == "state":
+                    row["state"] = op["before_requirement"]["state"]
+            for row in rows.values():
+                row["operation_ids"].sort()
+            historical_plan = seal_document("recovery_plan", {
+                "manifest_id": manifest["manifest_id"], "status": "planned",
+                "projects": [
+                    {key: project[key] for key in ("root", "source_ref", "head")}
+                    for project in manifest["payload"]["projects"]
+                ],
+                "shared_operation_ids": [], "resources": list(rows.values()), "steps": [],
+                "conflicts": [], "risks": [], "target": "pre-apply",
+                "created_at": manifest["payload"]["created_at"],
+                "input_evidence": {
+                    "manifest": {"path": str(manifest_path), "state": snapshot(manifest_path)},
+                    "apply_receipt": None, "deployment_evidence": None, "cleanup_receipt": None,
+                },
+            })
+            plan_path = manifest_path.parent / "historical-recovery.json"
+            save_document(plan_path, historical_plan, private_root=manifest_path.parent)
+            before = snapshot(base)
+            with self.assertRaises(ContractError) as refused:
+                apply_recovery(plan_path, confirm_recovery=historical_plan["plan_id"])
+            self.assertEqual(refused.exception.code, "unsupported-in-rc.3")
+            self.assertEqual(snapshot(base), before)
+
     def _install_lineage_fixture(self, base, predecessor, successor):
         import base64
 

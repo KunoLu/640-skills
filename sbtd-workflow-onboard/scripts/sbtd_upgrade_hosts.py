@@ -1,9 +1,10 @@
 r"""Upgrade host domains without Graft installation or Graft process launch.
 
 Planning is read-only. Codex uses only ``config_home/config.toml`` and the
-explicit sibling ``hooks.json``. OMP uses only the already-resolved config
-path in the scope. No HOME, profile, or account scan. Shell profiles are
-validated and are not rewritten. The launcher file is not a required asset.
+explicit sibling ``hooks.json``. OMP uses the selected agent's ``mcp.json``
+and observes its sibling ``.mcp.json`` without write authority. No HOME,
+profile, or account scan. Shell profiles are validated and not rewritten.
+The launcher file is not a required asset.
 
 ``verify_hosts(..., probe=True)`` spawns the selected Codex or OMP CLI in an
 isolated fixture and checks that host's own protocol and Skills. It never
@@ -18,6 +19,7 @@ import importlib
 import json
 import os
 import queue
+import re
 import shutil
 import stat
 import subprocess
@@ -41,6 +43,7 @@ from sbtd_migration_files import (
     require_private_directory,
     snapshot,
 )
+from sbtd_upgrade_paths import path_contains
 
 __all__ = [
     "build_host_resources",
@@ -63,7 +66,10 @@ _HOST_SHUTDOWN = 10.0
 _HOST_LOAD_EVIDENCE_SCOPE = "isolated-host/selected-projection"
 _LIVE_RELOAD = {"status": "unverified", "reason": "original-domain-not-authorized"}
 _REMOVED_SERVER = "sbtd-graft"
-_REMOVED_LAUNCHER = "sbtd_graft_entry.py"
+_REMOVED_RUNTIME_TOKEN = re.compile(
+    r"""(?:^|[/\\\s"'`=;|&()])(?:sbtd_graft_entry\.py|sbtd-graft|graft(?:\.(?:exe|cmd|ps1))?)(?=$|[\s"'`;|&()])""",
+    re.IGNORECASE,
+)
 
 
 def validate_project(root: Path) -> dict[str, Any]:
@@ -107,14 +113,10 @@ def _which(name: str) -> str | None:
 
 
 def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
-    for item in argv:
-        name = Path(item).name.lower()
-        if name in {"graft", "graft.exe", "graft.cmd", "graft.ps1"}:
-            return True
-        folded = item.lower()
-        if _REMOVED_LAUNCHER in folded or _REMOVED_SERVER in folded:
-            return True
-    return False
+    return any(
+        _REMOVED_RUNTIME_TOKEN.search(item) or item.lower().startswith("@nanonets/graft@")
+        for item in argv
+    )
 
 
 class _JsonLines:
@@ -536,7 +538,7 @@ def _same_file_entry(left: Path, right: Path) -> bool:
 
 
 def _canonical_host_scope(scope: dict[str, Any]) -> dict[str, Any]:
-    """Seal the effective config spelling while its alias can still be proven."""
+    """Normalize decisions but retain the selected spelling for historical receipt IDs."""
     raw = scope["hosts"]
     hosts = _scope_hosts(scope)
     aliases = {
@@ -551,14 +553,12 @@ def _canonical_host_scope(scope: dict[str, Any]) -> dict[str, Any]:
         target = aliases.get(target, target)
         if decisions.setdefault(target, decision) != decision:
             _fail("decision-conflict", "different decisions name one selected host config")
-    return {
-        **scope,
-        "hosts": [{**declared, "config": host["config"]} for declared, host in zip(raw, hosts, strict=True)],
-        "decisions": decisions,
-    }
+    return {**scope, "decisions": decisions}
 
 
-def _scope_hosts(scope: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _scope_hosts(
+    scope: Mapping[str, Any], *, completed_targets: Sequence[str] = (),
+) -> list[dict[str, Any]]:
     from sbtd_upgrade_inventory import normalize_host_platform
 
     raw = scope.get("hosts") or []
@@ -588,13 +588,33 @@ def _scope_hosts(scope: Mapping[str, Any]) -> list[dict[str, Any]]:
         ids.add(host_id)
         home_path = Path(config_home)
         config_path = Path(config)
-        if platform == "codex":
-            canonical_config = home_path / "config.toml"
-            if not _same_file_entry(config_path, canonical_config):
-                _fail("scope-conflict", "Codex config must be config_home/config.toml")
-            config = str(canonical_config)
-        elif config_path == home_path or not config_path.is_relative_to(home_path):
+        if platform != "codex" and (
+            config_path == home_path or not (
+                config_path.is_relative_to(home_path)
+                or (platform == "omp" and path_contains(_canonical(config_path), _canonical(home_path)))
+            )
+        ):
             _fail("scope-conflict", "a scope host config must live inside its config_home")
+        config_aliases: list[str] = []
+        if platform in _SUPPORTED:
+            canonical_config = (
+                home_path / "config.toml" if platform == "codex" else config_path.with_name("mcp.json")
+            )
+            canonical_text = str(canonical_config)
+            if config != canonical_text:
+                if _same_file_entry(config_path, canonical_config):
+                    config_aliases.append(config)
+                elif not (
+                    canonical_text in completed_targets
+                    and config.casefold() == canonical_text.casefold()
+                    and all(_lstat(_canonical(path)) is None for path in (config_path, canonical_config))
+                ):
+                    _fail(
+                        "scope-conflict",
+                        "Codex config must be config_home/config.toml" if platform == "codex"
+                        else "OMP config must be the selected agent's mcp.json",
+                    )
+            config = canonical_text
         skills_roots = _string_list(entry.get("skills_roots") or [], "host skills_roots")
         if any(os.path.normpath(item) not in top_roots for item in skills_roots):
             _fail("scope-conflict", "a scope host skills root is not a selected top-level root")
@@ -613,6 +633,7 @@ def _scope_hosts(scope: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "platform": platform,
                 "config_home": config_home,
                 "config": config,
+                "config_aliases": config_aliases,
                 "skills_roots": skills_roots,
                 "runtime": {key: runtime.get(key) for key in ("python", "node", "cli")},
                 "project_roots": _string_list(entry.get("project_roots") or [], "host project_roots"),
@@ -679,8 +700,8 @@ def _history_names() -> frozenset[str]:
     return frozenset(str(name) for name in names)
 
 
-def _protected_history(path: str) -> bool:
-    return any(part in _history_names() for part in Path(path).parts)
+def _protected_history(path: str, projects: Sequence[str]) -> bool:
+    return any(path_contains(Path(path), Path(root) / name) for root in projects for name in _history_names())
 
 
 def _regular_or_absent(path: str) -> str:
@@ -708,25 +729,37 @@ def _selections(
     retiring_launchers: Sequence[str],
     *,
     include_absent_configs: bool,
-) -> list[dict[str, Any]]:
+    completed_targets: Sequence[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     launchers = [str(path) for path in retiring_launchers]
-    if any(not _is_abs(path) or _protected_history(path) for path in launchers):
+    if any(not _is_abs(path) for path in launchers):
         _fail("unsafe-path", "a retiring launcher path is not an explicit absolute file path")
     selected: list[dict[str, Any]] = []
-    for host in _scope_hosts(scope):
+    observed: list[dict[str, Any]] = []
+    for host in _scope_hosts(scope, completed_targets=completed_targets):
         platform = host["platform"]
         if platform not in _SUPPORTED:
             continue
-        configs: list[dict[str, str]] = []
+        configs: list[dict[str, Any]] = []
+        role = f"{platform}-mcp"
+        if _regular_or_absent(host["config"]) == "file" or include_absent_configs:
+            config = {"role": role, "path": host["config"]}
+            if host["config_aliases"]:
+                config["aliases"] = host["config_aliases"]
+            configs.append(config)
         if platform == "codex":
-            if _regular_or_absent(host["config"]) == "file" or include_absent_configs:
-                configs.append({"role": "codex-mcp", "path": host["config"]})
             hooks = str(Path(host["config_home"]) / "hooks.json")
             if _regular_or_absent(hooks) == "file" or include_absent_configs:
                 configs.append({"role": "codex-hooks", "path": hooks})
         else:
-            if _regular_or_absent(host["config"]) == "file" or include_absent_configs:
-                configs.append({"role": "omp-mcp", "path": host["config"]})
+            alternate = Path(host["config"]).with_name(".mcp.json")
+            if _lstat(alternate) is not None:
+                observed.append({
+                    "host": platform,
+                    "configs": [{"role": role, "path": str(alternate)}],
+                    "vault": vault,
+                    "retiring_launchers": launchers,
+                })
         projects = [
             root for root in host["project_roots"] if _directory_or_absent(root) == "directory"
         ]
@@ -741,7 +774,7 @@ def _selections(
                 "retiring_launchers": launchers,
             }
         )
-    return selected
+    return selected, observed
 
 
 def _empty_disclosure() -> dict[str, Any]:
@@ -830,7 +863,13 @@ def plan_retirement(
     _scope_shell_profiles(scope)
     bindings = list(evidence or [])
     # Keep evidence scoped to the selected domain after an authorized file removal.
-    selections = _selections(scope, vault, retiring_launchers, include_absent_configs=bool(bindings))
+    selections, observations = _selections(
+        scope, vault, retiring_launchers, include_absent_configs=bool(bindings),
+        completed_targets=required_targets,
+    )
+    projects = [root for selection in selections for root in selection["projects"]]
+    if any(_protected_history(launcher, projects) for launcher in retiring_launchers):
+        _fail("unsafe-path", "a retiring launcher overlaps a selected project's historical graph")
     if required_targets:
         if not bindings:
             _fail("plan-stale", "a completed retirement lacks its selected ownership evidence")
@@ -840,7 +879,7 @@ def plan_retirement(
             _fail("plan-stale", "a completed retirement is outside the selected host or project paths")
     if bindings and not selections:
         _fail("scope-conflict", "retirement evidence requires a selected host config domain")
-    if not selections:
+    if not (selections or observations):
         return {"disclosure": _empty_disclosure(), "resources": []}
     if bindings and vault is None:
         _fail("scope-conflict", "retirement evidence requires the private backup root")
@@ -851,6 +890,14 @@ def plan_retirement(
         report = module.inspect_retirement(selections=selection, evidence=bindings)
         if not isinstance(report, dict):
             _fail("invalid-inventory", "retirement inspection must return an object")
+        reports.append(report)
+    for observation in observations:
+        # The alternate file contributes dependency status, never ownership evidence.
+        report = module.inspect_retirement(selections=observation, evidence=[])
+        if not isinstance(report, dict):
+            _fail("invalid-inventory", "retirement inspection must return an object")
+        reports.append({**report, "manual": []} if reports else report)
+    for report in reports:
         rendered = module.render_candidates(report, purpose="upgrade")
         if not isinstance(rendered, dict):
             _fail("invalid-inventory", "retirement rendering must return an object")
@@ -860,17 +907,16 @@ def plan_retirement(
             for path in preserved
         ):
             _fail("decision-conflict", "a retirement candidate conflicts with an explicit preserve decision")
-        reports.append(report)
         rendered_parts.append(rendered)
     disclosure = _merge_rendered(rendered_parts)
     disclosure["candidates"] = _public_rows(disclosure["candidates"], candidates=True)
     disclosure["blocked"] = _public_rows(disclosure["blocked"])
     disclosure["preserved"] = _public_rows(disclosure["preserved"])
-    resources = _resources(rendered_parts, reports)
+    resources = _resources(rendered_parts, reports, projects)
     return {"disclosure": disclosure, "resources": resources}
 
 
-def _candidate_fields(item: Mapping[str, Any]) -> dict[str, Any]:
+def _candidate_fields(item: Mapping[str, Any], projects: Sequence[str]) -> dict[str, Any]:
     for key in ("id", "target", "path", "action", "write_authority"):
         if key not in item:
             _fail("invalid-inventory", "a retirement candidate is missing a required field")
@@ -880,7 +926,7 @@ def _candidate_fields(item: Mapping[str, Any]) -> dict[str, Any]:
         _fail("invalid-inventory", "a displayed candidate lacks write authority")
     if item["action"] not in {"edit", "remove-file"}:
         _fail("invalid-inventory", "a retirement candidate action is not recognized")
-    if _protected_history(str(item["target"])):
+    if _protected_history(str(item["target"]), projects):
         _fail("scope-conflict", "historical graft data is not an upgrade deletion target")
     return {
         "id": item["id"],
@@ -912,7 +958,7 @@ def _render_target_bytes(report: Mapping[str, Any], target: str, before: bytes) 
 
 
 def _resources(
-    rendered_parts: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]]
+    rendered_parts: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]], projects: Sequence[str],
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     report_for: dict[str, dict[str, Any]] = {}
@@ -920,7 +966,7 @@ def _resources(
         for raw in rendered.get("candidates") or []:
             if not isinstance(raw, Mapping):
                 _fail("invalid-inventory", "a retirement candidate is not an object")
-            item = _candidate_fields(raw)
+            item = _candidate_fields(raw, projects)
             grouped.setdefault(item["target"], []).append(item)
             report_for[item["target"]] = report
     resources: list[dict[str, Any]] = []
@@ -989,7 +1035,7 @@ def _resources(
                 if not _is_abs(path) or path in seen:
                     continue
                 seen.add(str(path))
-                if _protected_history(str(path)):
+                if _protected_history(str(path), projects):
                     _fail("scope-conflict", "historical graft data is not an upgrade deletion target")
                 before = snapshot(Path(path))
                 resources.append(
@@ -1018,14 +1064,14 @@ def _resources(
 
 
 def build_host_resources(
-    scope: Mapping[str, Any], *, package_root: Path | str | None = None
+    scope: Mapping[str, Any], *, package_root: Path | str | None = None, completed_targets: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Validate host scope. Does not install or wire Graft."""
     if not isinstance(scope, Mapping):
         _fail("scope-conflict", "the upgrade scope must be a JSON object")
     _package_root(package_root)
     _scope_decisions(scope)
-    _scope_hosts(scope)
+    _scope_hosts(scope, completed_targets=completed_targets)
     _scope_shell_profiles(scope)
     return []
 
@@ -1070,9 +1116,8 @@ def _file_registers_removed_server(path: Path, role: str) -> bool:
         retirement = _retirement()
         if role == "codex-hooks":
             commands = retirement._hook_commands(retirement._json_document(raw))
-            return commands is None or any(
-                _REMOVED_SERVER in command.lower() or _REMOVED_LAUNCHER in command.lower()
-                or _argv_invokes_removed_runtime(retirement._hook_argv(command) or ())
+            return any(
+                _argv_invokes_removed_runtime((command, *(retirement._hook_argv(command) or ())))
                 for values in commands.values() for command in values
             )
         omp = role == "omp-mcp"
@@ -1110,6 +1155,8 @@ def _retained_server_would_launch(host: Mapping[str, Any], project: Path) -> boo
             (project / ".codex" / "config.toml", "codex-mcp"),
             (project / ".omp" / "mcp.json", "omp-mcp"),
             (project / ".omp" / ".mcp.json", "omp-mcp"),
+            (project / ".claude" / ".mcp.json", "omp-mcp"),
+            (project / ".claude" / "mcp.json", "omp-mcp"),
         )
     return any(_file_registers_removed_server(path, role) for path, role in paths)
 
@@ -1470,6 +1517,7 @@ def verify_hosts(
     package_root: Path | str | None = None,
     probe: bool = False,
     link_authorizations: Sequence[Mapping[str, Any]] | None = None,
+    completed_targets: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Selected-host protocol and Skills evidence. Never starts a removed server."""
     del package_root
@@ -1477,7 +1525,7 @@ def verify_hosts(
         _fail("invalid-argument", "link authorizations are only meaningful for an explicit probe")
     authorizations = list(link_authorizations or [])
     result: dict[str, Any] = {"probe": bool(probe), "hosts": [], "shell_profiles": []}
-    for host in _scope_hosts(scope):
+    for host in _scope_hosts(scope, completed_targets=completed_targets):
         result["hosts"].append(
             _host_entry(host, probe=bool(probe), authorizations=authorizations)
         )

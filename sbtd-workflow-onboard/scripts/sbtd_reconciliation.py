@@ -288,7 +288,7 @@ def reconcile_deployment(
         for operation in payload["shared_operations"]
         if operation["phase"] == "deploy"
     ]
-    zero_write = contracts._is_zero_write_project_successor(payload)
+    zero_write = contracts._is_zero_write_project_deployment(payload)
     if declaration is None or (not operations and not zero_write):
         _fail(
             "missing-deployment-plan",
@@ -327,10 +327,13 @@ def reconcile_deployment(
 
     from sbtd_migration_plan import approved_agents_provenance
 
-    _origin, approved_bodies = approved_agents_provenance(manifest)
+    origin, approved_bodies = approved_agents_provenance(manifest)
     resolution = contracts.resolution_stage_results(
         payload, {"apply": applied_results}
     )
+    apply_operations = _operations(manifest)
+    if origin is not manifest:
+        apply_operations.extend(_operations(origin))
     _check_source_backups(manifest)
     results: dict[str, Mapping[str, Any]] = {}
     expected_before: dict[str, Mapping[str, Any]] = {}
@@ -367,7 +370,7 @@ def reconcile_deployment(
                 {"apply": applied_results, "deploy": results},
             )
 
-    _require_apply_outcomes(_operations(manifest), applied_results, results)
+    _require_apply_outcomes(apply_operations, resolution["apply"], results)
     reports, failed_smokes = deployment.run_completed_smokes(
         payload["projects"],
         operations,
@@ -437,16 +440,21 @@ def reconcile_deployment(
         {"path": str(output_path), "evidence": evidence}
     )
     provenance = _require_reconciliation_provenance(manifest, evidence)
+    if origin is not manifest:
+        successor = payload["successor"]
+        provenance += (successor["manifest_ref"], successor["apply_receipt_ref"])
     for project in payload["projects"]:
         no_touch = project.get("agents_no_touch")
         if no_touch is not None:
             provenance += (no_touch["target"], no_touch["template"])
     # Final snapshot-only pass: no lineage parsing after observed artifacts.
     _check_source_backups(manifest)
-    _check_stage_backups({"apply": applied_results, "deploy": _result_index(evidence)})
+    if origin is not manifest:
+        _check_source_backups(origin)
+    _check_stage_backups({"apply": resolution["apply"], "deploy": _result_index(evidence)})
     # Apply-only drift gate before publication: the native check window must
     # not have mutated any receipt-proven apply target either.
-    _require_apply_outcomes(_operations(manifest), applied_results, results)
+    _require_apply_outcomes(apply_operations, resolution["apply"], results)
     for operation in operations:
         if snapshot(Path(operation["target"])) != results[operation["resource_id"]]["after"]:
             _fail(

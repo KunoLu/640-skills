@@ -1010,6 +1010,29 @@ class ScopeValidationTests(InventoryTests):
             "invalid-config", self.scope(skills_roots=[root], decisions={root: "overwrite"})
         )
 
+    def test_retirement_evidence_rejects_null_but_defaults_when_omitted(self):
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        self.assertEqual(inventory.normalize_scope(scope)["retirement_evidence"], [])
+        self.assert_code("invalid-config", {**scope, "retirement_evidence": None})
+
+    def test_retirement_evidence_deduplicates_bindings_not_shared_plan_paths(self):
+        vault = self.base / "vault"
+        vault.mkdir()
+        plan, first, second = [vault / f"{name}.json" for name in ("plan", "first", "second")]
+        for path in (plan, first, second):
+            path.write_bytes(b"{}")
+        original = self.base / "unselected" / "AGENTS.original"
+        copy = vault / "private.original"
+        one = {"kind": "upgrade-plan-apply", "plan": str(plan), "receipt": str(first)}
+        two = {
+            **one, "receipt": str(second), "backup_copies": {str(original): str(copy)},
+        }
+        sealed = inventory.normalize_scope(self.scope(
+            skills_roots=[str(self.skills_root)], retirement_evidence=[one, two, one],
+        ))
+        self.assertEqual(sealed["retirement_evidence"], [one, two])
+        self.assertFalse(original.exists())
+
     def test_empty_selection_is_rejected(self):
         self.assert_code("invalid-config", self.scope())
         self.assert_code("invalid-config", self.scope(skills_roots=[], hosts=[]))

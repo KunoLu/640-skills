@@ -9,7 +9,6 @@ import sys
 import tempfile
 import unittest
 import venv
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -36,7 +35,7 @@ class ReportFixture:
         self.private.mkdir(mode=0o700)
         self.report_path = self.private / "smoke.json"
         self.summary = self.private / "smoke.md"
-        self.summary.write_text("合成契约夹具；不证明真实host部署。\n")
+        self.summary.write_text("合成契约夹具；不证明真实host部署。\n", encoding="utf-8")
         self.head = "1" * 40
         self.raw: dict[str, Any] = {
             "repositoryKey": "fixture/project",
@@ -109,10 +108,10 @@ class ReportFixture:
         feature.write_text("Feature: auxiliary evidence\n")
         self.report_path = reports / "smoke.json"
         self.summary = reports / "smoke.md"
-        self.summary.write_text("合成 API 摘要；不证明真实host部署。\n")
+        self.summary.write_text("合成 API 摘要；不证明真实host部署。\n", encoding="utf-8")
         self.auxiliary_path = reports / "unit.xml"
         self.auxiliary_summary = reports / "unit.md"
-        self.auxiliary_summary.write_text("合成辅助报告；不证明 smoke。\n")
+        self.auxiliary_summary.write_text("合成辅助报告；不证明 smoke。\n", encoding="utf-8")
         locator = {
             "repositoryKey": "fixture/project",
             "path": "features/auxiliary.feature",
@@ -660,20 +659,14 @@ class DeploymentReportAcceptanceTests(unittest.TestCase):
                 validate_deployment_reports(fixture.deployment, fixture.project)
 
 
-def _file_ref(path: Path) -> dict:
-    return {
-        "path": str(path),
-        "state": {
-            "type": "file",
-            "checksum": hashlib.sha256(path.read_bytes()).hexdigest(),
-        },
-    }
-
-
 class MigrationVerifyPathTests(unittest.TestCase):
-    """冻结合法证据 + 真实 plan/apply 批次；只证明只读 verify 消费者边界。"""
+    """Real isolated deploy plus report variants; no actual host acceptance."""
 
     def test_a_complete_migration_verifies_without_writes(self):
+        from sbtd_deployment import execute_migration_deployment, load_deployment_context
+        from tests.test_sbtd_codex_deployment import _isolated_home
+        from tests.test_sbtd_migration_rc3_graft import _smoke_refs
+
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             root = legacy_project(base, "project")
@@ -682,12 +675,7 @@ class MigrationVerifyPathTests(unittest.TestCase):
             )
             for path in (home, vault, evidence):
                 path.mkdir(mode=0o700)
-            environment = {
-                "HOME": str(home),
-                "USERPROFILE": str(home),
-                "CODEX_HOME": str(home / ".codex"),
-                "AGENT_SKILLS_DIR": str(home / ".agent/skills"),
-            }
+            environment = _isolated_home(home, home / ".codex", home / ".agent/skills")
             with mock.patch.dict(os.environ, environment):
                 manifest = plan_migration(
                     [root],
@@ -695,6 +683,7 @@ class MigrationVerifyPathTests(unittest.TestCase):
                     "fixture-custodian",
                     None,
                     tool_versions=runtime_versions(),
+                    deployment_mode="init-projects",
                 )
                 manifest_path = evidence / "manifest.json"
                 manifest_path.write_bytes(canonical_json_bytes(manifest))
@@ -702,105 +691,15 @@ class MigrationVerifyPathTests(unittest.TestCase):
                     manifest_path, confirmed=True, no_routing_approvals=True
                 )
                 self.assertEqual(apply_code, 0, applied)
-                receipt = applied["migration"]["apply_receipt"]
-                apply_path = next(
-                    path
-                    for path in evidence.glob("*.json")
-                    if json.loads(path.read_text()).get("apply_id")
-                    == receipt["apply_id"]
-                )
-
-                moment = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-                report_path = evidence / "smoke.json"
-                summary = evidence / "smoke.md"
-                summary.write_text("合成契约夹具；不证明真实host部署。\n")
-                raw = {
-                    "repositoryKey": "fixture/project",
-                    "projectRoot": str(root),
-                    "sourceRef": "non-git",
-                    "sourceCommit": None,
-                    "worktreeState": "unknown",
-                    "sourceRevision": "unknown",
-                    "evidenceSource": "developer-local",
-                    "trigger": "manual",
-                    "environmentAlignment": "verified",
-                    "evidencePublication": "local-only",
-                    "e2eMode": "smoke-only",
-                    "mockStrategy": "none",
-                    "startedAt": moment,
-                    "finishedAt": moment,
-                    "command": ["fixture"],
-                    "stdout": "synthetic contract data",
-                    "stderr": "",
-                    "exitCode": 0,
-                    "timedOut": False,
-                }
-                report_path.write_text(json.dumps(raw))
-                envelope = {
-                    "schemaVersion": 1,
-                    "runId": "fixture-smoke",
-                    "createdAt": moment,
-                    "evidenceSource": "developer-local",
-                    "trigger": "manual",
-                    "repository": {
-                        "repositoryKey": "fixture/project",
-                        "sourceRef": "non-git",
-                        "sourceCommit": None,
-                        "worktreeState": "unknown",
-                    },
-                    "sourceRevision": "unknown",
-                    "environmentAlignment": "verified",
-                    "e2eMode": "smoke-only",
-                    "mockStrategy": "none",
-                    "featureSources": [],
-                    "reports": [
-                        {
-                            "testType": "api",
-                            "path": str(report_path),
-                            "summaryMd": str(summary),
-                            "sha256": hashlib.sha256(
-                                report_path.read_bytes()
-                            ).hexdigest(),
-                            "status": "passed",
-                            "mode": "smoke-only",
-                        }
-                    ],
-                    "evidencePublication": "local-only",
-                    "secretsRedacted": True,
-                }
-                evidence_path = evidence / "smoke.evidence.json"
-                evidence_path.write_text(json.dumps(envelope))
-                deployment = seal_document(
-                    "deployment_evidence",
-                    {
-                        "manifest_id": manifest["manifest_id"],
-                        "apply_id": receipt["apply_id"],
-                        "previous_deployment_id": None,
-                        "status": "succeeded",
-                        "projects": [
-                            {
-                                "root": str(root),
-                                "source_ref": None,
-                                "head": None,
-                                "status": "succeeded",
-                                "reason": "",
-                                "nextStep": "",
-                                "private_results": [],
-                                "shared_operation_ids": [],
-                                "report_refs": [
-                                    _file_ref(evidence_path),
-                                    _file_ref(report_path),
-                                    _file_ref(summary),
-                                ],
-                            }
-                        ],
-                        "shared_results": [],
-                        "started_at": moment,
-                        "finished_at": moment,
-                    },
-                )
+                apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+                apply_path = evidence / f"apply-{apply_id}.json"
                 deployment_path = evidence / "deployment.json"
-                deployment_path.write_bytes(canonical_json_bytes(deployment))
+                context = load_deployment_context(
+                    manifest_path, apply_path, deployment_path, previous_path=None,
+                    mode="init-projects", roots=[root], hooks_authorized=False,
+                )
+                deployed, deploy_code = execute_migration_deployment(context)
+                self.assertEqual((deploy_code, deployed["status"]), (0, "succeeded"), deployed)
 
                 before = snapshot(base)
                 verified, exit_code = verify_migration(
@@ -832,6 +731,31 @@ class MigrationVerifyPathTests(unittest.TestCase):
                     ],
                     [str(root / ".trellis")],
                 )
+
+                payload = json.loads(deployment_path.read_bytes())["payload"]
+                project = payload["projects"][0]
+                cli_refs = project["report_refs"]
+                native_refs = _smoke_refs(evidence, root, payload["started_at"], payload["finished_at"])
+                malformed = evidence / "malformed-native.json"
+                native = json.loads(Path(native_refs[0]["path"]).read_bytes())
+                malformed.write_bytes(canonical_json_bytes({**native, "reports": None}))
+                malformed_ref = {"path": str(malformed), "state": snapshot(malformed)}
+                cases = (
+                    ("native-only", native_refs, (3, "failed")),
+                    ("both", cli_refs + native_refs, (0, "verified")),
+                    ("malformed-native", [*cli_refs, malformed_ref, *native_refs[1:]], (3, "failed")),
+                )
+                for case, refs, expected in cases:
+                    with self.subTest(case=case):
+                        candidate = evidence / f"deployment-{case}.json"
+                        candidate_payload = {**payload, "projects": [{**project, "report_refs": refs}]}
+                        candidate.write_bytes(canonical_json_bytes(seal_document(
+                            "deployment_evidence", candidate_payload,
+                        )))
+                        before = snapshot(base)
+                        result, code = verify_migration(manifest_path, apply_path, candidate)
+                        self.assertEqual((code, result["status"]), expected, result)
+                        self.assertEqual(snapshot(base), before)
 
 
 

@@ -138,12 +138,23 @@ class AgentCliCommandTests(unittest.TestCase):
             ("reset", "--yes", "--graft-hooks"),
             ("init", "--graft-retire-legacy"),
             ("plan", "--graft-legacy-bindings", "unused.json"),
-            ("migration", "--phase", "plan", "--graft-hooks"),
+            (
+                "migration", "--phase", "plan", "--projects-root", str(self.root),
+                "--backup-root", str(self.root / "unused-vault"), "--custodian", "fixture",
+                "--graft-hooks",
+            ),
         ):
             with self.subTest(args=args):
                 completed = self.run_onboard(*args)
                 self.assertEqual(completed.returncode, 2, completed.stderr)
                 self.assertIn("usage:", completed.stderr)
+                help_args = ("--help",) if args[0] == "install-graft" else (args[0], "--help")
+                advertised = self.run_onboard(*help_args)
+                self.assertEqual(advertised.returncode, 0, advertised.stderr)
+                removed = next((arg for arg in args if arg.startswith("--graft-")), args[0])
+                self.assertNotIn(removed, advertised.stdout)
+                self.assertNotIn(str(self.root), completed.stderr)
+                self.assertFalse((self.root / "unused-vault").exists())
                 self.assertEqual(list(self.home.iterdir()), [])
 
     def test_plan_and_check_do_not_invoke_the_retired_cli(self):

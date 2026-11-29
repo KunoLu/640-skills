@@ -186,23 +186,18 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
         if len(hooks) > 1 or (hooks and hooks[0] != str(homes[0] / "hooks.json")):
             _fail("scope-conflict", "at most one hook resource may bind the sealed Codex HOME")
     else:
-        # rc.2 always sealed both provider settings and the alternate MCP
-        # file beside mcp.json, even when those read-only inputs were absent.
-        inputs = {Path(reference["path"]) for reference in declaration["inputs"]}
-        agents = {
-            path.parent for path in inputs
-            if path.name == ".mcp.json"
-            and path.with_name("config.yml") in inputs
-            and path.with_name("config.yaml") in inputs
-        }
-        if len(agents) != 1:
-            _fail("scope-conflict", "the archived OMP inputs must seal one agent directory")
-        agent = agents.pop()
-        if mcp[0] != str(agent / "mcp.json") or not any(
-            record["kind"] == "omp-home" and agent.is_relative_to(Path(record["path"]))
+        # Project .omp directories also contribute inputs. Only the selected
+        # MCP target's siblings prove the archived agent directory.
+        target = Path(mcp[0])
+        if target.name != "mcp.json" or not any(
+            record["kind"] == "omp-home"
+            and target.parent.is_relative_to(Path(record["path"]))
             for record in payload["shared_roots"]
         ):
             _fail("scope-conflict", "the MCP resource leaves the sealed OMP agent directory")
+        inputs = {Path(reference["path"]) for reference in declaration["inputs"]}
+        if not all(target.with_name(name) in inputs for name in ("config.yml", "config.yaml", ".mcp.json")):
+            _fail("scope-conflict", "the archived OMP inputs must bind the selected MCP siblings")
 
     # Validate the recorded installation sources without reading an old package.
     package = Path(policy["path"]).parent.parent
@@ -693,11 +688,10 @@ def attach_deployment(
             for operation in payload["shared_operations"]
             if project["root"] in operation["dependent_projects"]
         )
-    has_deploy = any(
+    if not project_only and not any(
         operation["phase"] == "deploy"
         for operation in contracts._manifest_operations(payload)
-    )
-    if not has_deploy and not contracts._is_zero_write_project_successor(payload):
+    ):
         payload["deployment"] = None
 
 
@@ -1072,7 +1066,7 @@ def validate_deployment_declarations(
                 "deployment operations require an explicit deployment declaration",
             )
         return ignored if cleanup_only else None
-    if not all_deploy and not contracts._is_zero_write_project_successor(payload):
+    if not all_deploy and not contracts._is_zero_write_project_deployment(payload):
         _fail(
             "semantic-violation",
             "a deployment declaration requires declared deployment operations",
@@ -1087,8 +1081,8 @@ def validate_deployment_declarations(
     platform = _deployment_platform(declaration, shared=bool(shared_deploy))
     if legacy:
         reject_legacy_execution(payload)
-    # Empty successor deployments must still prove no signed project writes
-    # were dropped. They do not grant authority over unsigned project rules.
+    # Empty project deployments must still prove no signed writes were dropped.
+    # They do not grant authority over unsigned project rules.
     _check_approved_agents_declarations(payload)
     shared = shared_deploy
     if not shared:
@@ -1214,6 +1208,14 @@ def _deployment_protected_paths(
         for reference in contracts._manifest_input_references(payload)
     }
     protected.update(Path(project["root"]) for project in payload["projects"])
+    declaration = payload["deployment"]
+    if declaration is not None and declaration["mode"] == "init" and declaration["platform"] == "omp":
+        from onboard import user_home
+        from sbtd_omp_sources import active_omp_paths
+
+        target = active_omp_paths(home=user_home(), environ=os.environ)["target"]
+        assert isinstance(target, Path)
+        protected.add(target)
     routing = payload["routing_approvals"]
     if routing is not None:
         protected.add(Path(routing["path"]))
@@ -1232,6 +1234,10 @@ def _deployment_protected_paths(
     if successor is not None:
         protected.add(Path(successor["manifest_ref"]["path"]))
         protected.add(Path(successor["apply_receipt_ref"]["path"]))
+        from sbtd_migration_plan import _verify_successor_predecessor
+
+        predecessor, _receipt = _verify_successor_predecessor(manifest)
+        protected.update(_source_backup_paths(predecessor).values())
         results.extend(successor["apply_results"])
     for result in results:
         if result["backup_ref"] is not None:
@@ -1344,7 +1350,7 @@ def load_deployment_context(
         for operation in manifest["payload"]["shared_operations"]
         if operation["phase"] == "deploy"
     ]
-    if not operations and not contracts._is_zero_write_project_successor(manifest["payload"]):
+    if not operations and not contracts._is_zero_write_project_deployment(manifest["payload"]):
         _fail(
             "missing-deployment-plan",
             "this manifest contains no declared deployment operations",
@@ -1865,6 +1871,10 @@ def execute_migration_deployment(
                 "a shared deployment target has no unique approved root",
             )
         scopes[operation["resource_id"]] = candidates[0]
+    if manifest["payload"].get("followup") is not None:
+        from sbtd_migration_plan import _require_followup_ignore_protection
+
+        _require_followup_ignore_protection(Path(project["root"]) for project in projects)
     vault = Path(manifest["payload"]["backup_root"])
     stopped = False
     for operation in operations:

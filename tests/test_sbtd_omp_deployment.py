@@ -119,7 +119,9 @@ class OmpDeploymentPlanTests(unittest.TestCase):
                 validate_legacy_inputs(manifest, _reader)
             self.assertEqual(file_contents(base), before)
             payload = manifest["payload"]
-            self.assertIsNone(payload["deployment"])
+            self.assertEqual(payload["deployment"], {
+                "mode": "init-projects", "platform": "omp", "inputs": [],
+            })
             self.assertFalse(
                 any(
                     operation["phase"] == "deploy"

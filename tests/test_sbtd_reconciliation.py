@@ -617,6 +617,25 @@ class CurrentStateReconciliationRefusalTests(unittest.TestCase):
         # Refusal drift targets are file-level fixture objects, not skill dirs.
         _focused_installation_templates(self)
 
+    def test_empty_deployment_cannot_omit_an_initial_signed_project_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _SignedBatch(Path(directory).resolve())
+            payload = batch.plan(deployment_mode="init-projects")["payload"]
+            operations = payload["projects"][0]["private_operations"]
+            self.assertEqual(sum(operation["phase"] == "deploy" for operation in operations), 1)
+            operations[:] = [operation for operation in operations if operation["phase"] != "deploy"]
+            manifest_path = batch.write_manifest(
+                contracts.seal_document("manifest", payload), "omitted-project-write.json",
+            )
+            before = snapshot(batch.base)
+            with (
+                mock.patch.dict(os.environ, batch.environment),
+                self.assertRaises(contracts.ContractError) as failure,
+            ):
+                apply_migration(manifest_path, confirmed=True, routing_approvals=batch.approval)
+            self.assertEqual(failure.exception.code, "semantic-violation")
+            self.assertEqual(snapshot(batch.base), before)
+
     def test_missing_consent_blocks_before_any_write_or_smoke(self):
         batch, manifest, manifest_path, apply_path, missing_path = (
             _interrupted_deployment(self)
@@ -1004,6 +1023,41 @@ class CurrentStateReconciliationRefusalTests(unittest.TestCase):
         self.assertFalse(output_path.exists())
         self.assertFalse(missing_path.exists())
         self.assertNotEqual(snapshot(target), after)
+
+    def test_inherited_apply_outcome_drift_after_validation_prevents_publication(self):
+        import sbtd_migration
+
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            with mock.patch.dict(os.environ, batch.environment):
+                original_path, original_apply = batch.apply(batch.plan(), "original")
+                successor = batch.plan(
+                    deployment_mode="init-projects", successor_manifest=original_path,
+                    successor_apply_receipt=original_apply,
+                )
+                manifest_path, apply_path = batch.apply(successor, "successor")
+                target = batch.root / ".sbtd/developer"
+                self.assertEqual(target.read_bytes(), b"name=dev01\n")
+                missing = batch.evidence / "interrupted.json"
+                output = batch.evidence / "reconciled.json"
+                validate_context = sbtd_migration._validate_context
+
+                def drift_after_validation(*args, **kwargs):
+                    validate_context(*args, **kwargs)
+                    if kwargs.get("deployment") is not None:
+                        target.write_bytes(b"name=changed\n")
+
+                with (
+                    mock.patch.object(sbtd_migration, "_validate_context", side_effect=drift_after_validation),
+                    self.assertRaises(contracts.ContractError) as failure,
+                ):
+                    reconcile_deployment(manifest_path, apply_path, missing, output, confirmed=True)
+                self.assertEqual(failure.exception.code, "state-conflict")
+                self.assertEqual(target.read_bytes(), b"name=changed\n")
+                self.assertFalse(output.exists())
+                self.assertFalse(missing.exists())
 
     def test_retry_output_cannot_claim_reconciled_missing_path(self):
         batch, manifest, manifest_path, apply_path, missing_path = (

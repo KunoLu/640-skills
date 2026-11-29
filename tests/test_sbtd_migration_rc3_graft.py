@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import stat
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -119,7 +120,8 @@ class LineageHopTests(unittest.TestCase):
 
 class NewPlanTests(unittest.TestCase):
     def test_new_plan_declares_no_graft_operations(self):
-        from sbtd_migration_plan import plan_migration
+        from onboard import main as onboard_main
+        from tests.test_sbtd_codex_deployment import _isolated_home
         from tests.test_sbtd_migration_apply import legacy_project
 
         with tempfile.TemporaryDirectory() as directory:
@@ -128,17 +130,31 @@ class NewPlanTests(unittest.TestCase):
             home, vault = base / "home", base / "vault"
             home.mkdir(mode=0o700)
             vault.mkdir(mode=0o700)
-            environment = {
-                "HOME": str(home),
-                "USERPROFILE": str(home),
-                "CODEX_HOME": str(home / ".codex"),
-                "AGENT_SKILLS_DIR": str(home / ".agent/skills"),
-            }
-            with mock.patch.dict(os.environ, environment):
-                manifest = plan_migration(
-                    [root], vault, "fixture-custodian", None, tool_versions=runtime_versions()
-                )
-            self.assertEqual(legacy_graft_operations(manifest["payload"]), [])
+            environment = _isolated_home(home, home / ".codex", home / ".agent/skills")
+            argv = [
+                str(SCRIPTS / "onboard.py"), "migration", "--phase", "plan", "--json",
+                "--projects-root", str(root), "--backup-root", str(vault),
+                "--custodian", "fixture-custodian", "--deployment-mode", "init",
+                "--deployment-platform", "codex",
+            ]
+            before = snapshot(base)
+            with (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(sys, "argv", argv),
+                redirect_stdout(io.StringIO()) as stdout,
+            ):
+                code = onboard_main()
+            result = json.loads(stdout.getvalue())
+            self.assertEqual((code, result["status"]), (0, "planned"), result)
+            payload = result["migration"]["manifest"]["payload"]
+            self.assertEqual(payload["deployment"], {"mode": "init", "platform": "codex", "inputs": []})
+            self.assertTrue(any(
+                op["phase"] == "deploy" and op["target"] == str(home / ".codex/AGENTS.md")
+                for op in payload["shared_operations"]
+            ))
+            self.assertNotIn("graft", payload["tool_versions"])
+            self.assertEqual(legacy_graft_operations(payload), [])
+            self.assertEqual(snapshot(base), before)
 
     def test_legacy_apply_refuses_sealed_inputs_before_lineage_or_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -265,7 +281,7 @@ def _install_lineage(directory: Path, predecessor: str, successor: str):
 def _smoke_refs(evidence: Path, root: Path, started: str, finished: str) -> list[dict]:
     report = evidence / f"smoke-{root.name}.json"
     summary = evidence / f"smoke-{root.name}.md"
-    summary.write_text("合成契约夹具；不证明真实host部署。\n")
+    summary.write_text("合成契约夹具；不证明真实host部署。\n", encoding="utf-8")
     report.write_text(
         json.dumps(
             {
@@ -427,7 +443,7 @@ def build_completed_historical(
             routing_approvals=approval,
         )
     payload = manifest["payload"]
-    created = datetime.now(timezone.utc) - timedelta(minutes=2)
+    created = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=2)
     payload["created_at"] = _iso(created)
     payload["tool_versions"] = {"onboard": predecessor, "graft": ARCHIVED_GRAFT_PIN}
     payload["deployment"] = {"mode": "init-projects", "platform": "codex", "inputs": []}
@@ -632,9 +648,15 @@ class ArchivedDeclarationTests(unittest.TestCase):
             )
             agent = omp_home / "profiles/historical/agent"
             absent = {"type": "absent", "checksum": None}
+            siblings = ("config.yml", "config.yaml", ".mcp.json")
             discovery = [
-                {"path": str(agent / name), "state": absent}
-                for name in ("config.yml", "config.yaml", ".mcp.json")
+                {"path": str(directory / name), "state": absent}
+                for directory in (agent, *(root / ".omp" for root in built["roots"]))
+                for name in siblings
+            ]
+            missing_selected_sibling = [
+                reference for reference in discovery
+                if reference["path"] != str(agent / "config.yaml")
             ]
 
             def scope(kind, path):
@@ -710,8 +732,12 @@ class ArchivedDeclarationTests(unittest.TestCase):
                     (sealed("codex", (mcp, omp_mcp, rules)), "scope-conflict", "sealed platform"),
                     (sealed("omp", (omp_mcp, hooks, rules)), "scope-conflict", "sealed platform"),
                     (sealed("omp", (omp_mcp, wrong_omp, rules)), "semantic-violation", "one complete MCP resource"),
-                    (sealed("omp", (wrong_omp, rules)), "scope-conflict", "sealed OMP agent directory"),
-                    (sealed("omp", (omp_mcp, rules), bindings=[]), "scope-conflict", "seal one agent directory"),
+                    (sealed("omp", (wrong_omp, rules)), "scope-conflict", "selected MCP siblings"),
+                    (
+                        sealed("omp", (omp_mcp, rules), bindings=missing_selected_sibling),
+                        "scope-conflict", "selected MCP siblings",
+                    ),
+                    (sealed("omp", (omp_mcp, rules), bindings=[]), "scope-conflict", "selected MCP siblings"),
                     (sealed("codex", (mcp, custom_rules)), "ownership-conflict", "unrecognized customized content"),
                 ):
                     with self.subTest(reason=reason, platform=invalid["deployment"]["platform"]):
@@ -723,7 +749,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
 
 class PublicVerifyTests(unittest.TestCase):
     def test_public_verify_records_three_states_and_does_not_authorize_writes(self):
-        from sbtd_migration import cleanup_migration
+        from onboard import main as onboard_main
 
         with tempfile.TemporaryDirectory() as directory:
             built = build_completed_historical(Path(directory).resolve())
@@ -781,16 +807,25 @@ class PublicVerifyTests(unittest.TestCase):
             verification = envelope["migration"]["verification"]
             verification_path = built["evidence"] / "verification.json"
             verification_path.write_bytes(canonical_json_bytes(verification))
-            with mock.patch.dict(os.environ, built["environment"]):
-                with self.assertRaises(ContractError) as raised:
-                    cleanup_migration(
-                        built["manifest_path"],
-                        built["apply_path"],
-                        built["deployment_path"],
-                        verification_path,
-                        confirm_cleanup=verification["verification_id"],
-                    )
-            self.assertEqual(raised.exception.code, "unverified-input")
+            argv = [
+                str(SCRIPTS / "onboard.py"), "migration", "--phase", "cleanup", "--json",
+                "--manifest", str(built["manifest_path"]),
+                "--apply-receipt", str(built["apply_path"]),
+                "--deployment-evidence", str(built["deployment_path"]),
+                "--verification", str(verification_path),
+                "--confirm-cleanup", verification["verification_id"],
+            ]
+            before_cleanup = snapshot(Path(directory).resolve())
+            with (
+                mock.patch.dict(os.environ, built["environment"]),
+                mock.patch.object(sys, "argv", argv),
+                redirect_stdout(io.StringIO()) as stdout,
+            ):
+                cleanup_code = onboard_main()
+            cleanup = json.loads(stdout.getvalue())
+            self.assertEqual((cleanup_code, cleanup["status"]), (2, "blocked"), cleanup)
+            self.assertEqual(cleanup["reason"], "migration cleanup requires a verification with status verified")
+            self.assertEqual(snapshot(Path(directory).resolve()), before_cleanup)
             with mock.patch("sbtd_migration_verify.os", wraps=os) as windows_os:
                 windows_os.name = "nt"
                 windows, _code = _verify(built)
@@ -879,14 +914,26 @@ class PublicVerifyTests(unittest.TestCase):
             path = built["attestation"]
             original = json.loads(path.read_bytes())
             entry = original["attestations"][0]
-            late = _mode_proof(
-                built["private"], original["deployment_id"], entry, entry["mode"], entry["after"],
-                _iso(datetime.now(timezone.utc) + timedelta(days=1)),
+            finished = datetime.fromisoformat(
+                json.loads(built["deployment_path"].read_bytes())["payload"]["finished_at"]
+            )
+            observed = datetime.fromisoformat(entry["observed_at"])
+            invalid_times = (
+                _iso(finished + timedelta(days=1)),
+                _iso(finished + timedelta(milliseconds=500)).replace(".", ",", 1),
+                entry["observed_at"].replace("T", " ", 1),
+                _z(observed + timedelta(hours=1)).removesuffix("Z") + "+00:60",
             )
             lineage = json.loads(built["pair"].read_bytes())
             variants = (
                 {key: value for key, value in entry.items() if key != "observed_at"},
-                late,
+                *(
+                    _mode_proof(
+                        built["private"], original["deployment_id"], entry,
+                        entry["mode"], entry["after"], moment,
+                    )
+                    for moment in invalid_times
+                ),
                 {**entry, "signature": "!"},
                 {**entry, "signature": lineage["signature"]},
             )

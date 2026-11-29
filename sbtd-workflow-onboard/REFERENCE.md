@@ -139,7 +139,7 @@ Project-only mode:
 6. Writes project AGENTS and `.gitignore`.
 7. Requires no Trellis CLI, developer name or pre-existing task state.
 8. Reports an explicitly present unfinished SBTD bootstrap task without creating one.
-9. Does not build a project graph or write a managed fence. Historical project trees are reported, not deleted. No HOME, user-level MCP, or hook writes.
+9. Does not build a project graph, write a managed fence, or inventory historical project trees. It leaves those trees untouched. Use `check` or `plan` to inspect retirement. No HOME, user-level MCP, or hook writes.
 
 The project AGENTS provides the existing minimum routing/safety fallback; project-only mode does not install or claim activation of global Skills. Missing optional tools do not freeze unrelated safe default/lite work, and no missing reviewer may be reported as passed.
 
@@ -669,6 +669,8 @@ python <installed-onboard.py> cleanup-legacy --phase apply --plan <private-clean
 
 `recovery` consumes migration-batch evidence only. To restore a supported standalone cleanup, use `cleanup-legacy --phase rollback` with that plan and its matching receipt. A loose backup without the required evidence is not automated restore authority; retain it for the custodian.
 
+To restore a directory automatically, its receipt must also bind the original permissions of its descendants. `descendant_modes_digest_before` covers relative paths and modes; a Trellis vendor receipt binds prepared directories in `vendor_descendant_modes_before`. Matching file bytes and the directory's root mode are insufficient. Keep an older backup without this proof for manual reconciliation; do not infer original permissions from the backup as it exists today.
+
 #### Upgrade-backed batch cleanup
 
 Ordinary `upgrade` does not require a local lineage signature. For a completed, verified **original** migration batch whose canonical Onboard package was subsequently replaced once, cleanup accepts the optional pair `--upgrade-plan` / `--upgrade-receipt`. This narrow continuation uses the native replacement proof rather than inventing a new signature:
@@ -706,6 +708,8 @@ rc.3 does not install Graft, write a managed MCP entry, install hooks, build a p
 **Reset is not cleanup consent.** Preview with `plan --action reset` and the same platform, roots and options. A retirement write requires the displayed digest as `--confirm-retirement`, `--yes`, and an existing private `--retirement-backup-root` outside all installation targets. Supply the `--retirement-evidence` descriptor inside the vault. Select the affected host before replacing an old launcher. A proven project fence gets a selective retirement write instead of a whole-file template overwrite. Other overlapping writes stop the reset; exclude the target and preview again. Omitting `--action` previews `init` and authorizes no write.
 
 `--retirement-evidence` points to a private JSON descriptor, not a directory to scan. Its envelope has exactly `schema_version: 1`, `payload`, and `descriptor_id`. The payload is `{"schema":"sbtd-retirement-evidence/1","items":[...]}`. Each item is one of `{"kind":"operation-results","path":"..."}`, `{"kind":"manifest-deployment","manifest":"...","deployment":"..."}`, or `{"kind":"upgrade-plan-apply","plan":"...","receipt":"..."}`. Replace each path with an absolute regular file inside the selected vault. Compute `descriptor_id` as SHA-256 of the payload's canonical UTF-8 JSON bytes (`canonical_json_bytes` in `onboard_contracts.py`). This digest detects changes; it does not prove who wrote a live entry. Never manufacture an old write receipt.
+
+If an rc.2 receipt names a backup inside the project, do not put the vault there. A custodian may supply a private copy using the optional `backup_copies` object on that evidence item (also supported by upgrade scopes). Its key is the exact `backup_ref.path` spelling in the receipt; its value is the absolute canonical path of a private regular file in the selected vault. Verification reads the selected copy, not the historical project path, and checks its bytes against the receipt. The copy's permissions do not prove the historical target's permissions. This choice does not authorize scanning or moving project backups.
 
 After a confirmed reset, keep `retirementResult.plan_path`, `retirementResult.receipt_path` and `retirementResult.retirement_plan_id` from the JSON result. They are the inputs to `cleanup-legacy --phase rollback`. The `graftRetirement.confirmationId` shown before reset binds installation and retirement together; it is **not** the rollback ID. This rollback restores eligible retired files, not the software installation.
 
@@ -907,6 +911,8 @@ python scripts/onboard.py upgrade --phase verify \
 ```
 
 apply 重新推导范围并校验源、完整前态与私有备份路径，先保存原件，再逐资源写入和测量；写入意图与累计回执供中断后调和。重试必须传入对应 `--receipt`；用户新增或未知后态停止，不通过重新规划丢弃失败事实。Onboard 自身更新由校验后的独立包副本执行，不在被覆盖目录中混合导入新旧模块。跨资源不承诺原子提交；失败报告与原件均保留。
+
+部分升级重试须显式提交同一计划最近保存的累计 `--receipt`；缺失或落后的回执不授权继续写入。只读核验仍可对照已持久化的较新结果。选中 OMP agent 的 `mcp.json` 与同目录 `.mcp.json` 都要检查；发现后者可能启动旧服务并不赋予改写它的权限。仅用于展示的历史目录提示变化不改变已确认的写入效果。
 
 只读 verify 检查计划内资源；默认不启动宿主，也不自动修复。另行确认 `--probe --yes` 才能检查所选 Codex／OMP 的协议和 Skills。各层证据不可替代：
 

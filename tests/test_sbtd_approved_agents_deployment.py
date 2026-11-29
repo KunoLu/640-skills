@@ -262,8 +262,6 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
                 if operation["selector"] == "approved-routing-replacement"
             ]
             self.assertEqual(len(routing), 1)
-            from sbtd_deployment import approved_agents_selector
-
             deployed = [
                 operation
                 for operation in manifest["payload"]["projects"][0]["private_operations"]
@@ -272,7 +270,8 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
             ]
             self.assertEqual(len(deployed), 1)
             self.assertEqual(
-                deployed[0]["selector"], approved_agents_selector(batch.body)
+                deployed[0]["selector"],
+                f"approved-agents:{hashlib.sha256(batch.body).hexdigest()}",
             )
             self.assertEqual(deployed[0]["change"]["kind"], "ensure-file-block")
             self.assertEqual(

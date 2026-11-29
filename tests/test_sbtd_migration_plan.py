@@ -6547,7 +6547,9 @@ class MigrationAgentsNoTouchTests(unittest.TestCase):
                 )
             self.assertEqual(_tree_bytes(base), before)
             payload = manifest["payload"]
-            self.assertIsNone(payload["deployment"])
+            self.assertEqual(payload["deployment"], {
+                "mode": "init-projects", "platform": "codex", "inputs": [],
+            })
             payload_project = payload["projects"][0]
             self.assertIsNotNone(payload_project.get("agents_no_touch"))
             deploy = [

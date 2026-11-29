@@ -115,7 +115,17 @@ class TaskStore:
             environment = self._git_environment()
             argv = native_git_argv(self.root, *arguments, path=environment.get("PATH", ""))
             cwd = Path(argv[0]).parent
-            environment.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
+            search = [str(cwd)]
+            if arguments and arguments[0] in {"fetch", "ls-remote"}:
+                # Remote inspection opts into user-installed transport helpers.
+                # Local introspection and deployment smoke do not.
+                for entry in environment.get("PATH", "").split(os.pathsep):
+                    folder = Path(entry)
+                    if folder.is_absolute():
+                        folder = folder.resolve()
+                        if not folder.is_relative_to(self.root):
+                            search.append(str(folder))
+            environment.update(PATH=os.pathsep.join(dict.fromkeys(search)), GIT_TERMINAL_PROMPT="0")
             result = subprocess.run(
                 argv,
                 cwd=cwd,

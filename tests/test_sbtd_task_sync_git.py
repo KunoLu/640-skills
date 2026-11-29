@@ -4,8 +4,10 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sbtd-workflow-onboard/scripts"))
@@ -87,6 +89,26 @@ class SyncGitTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-m", "CRLF 任务")
         self.assertEqual(TaskSync(self.store).check("sync").differences, ())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX Git remote helper")
+    def test_opted_in_remote_can_find_a_user_transport_outside_checkout(self):
+        self.git("init", "-b", "main")
+        revision = "4" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            helpers = Path(directory).resolve()
+            transport = helpers / "git-remote-sbtdtest"
+            transport.write_text(
+                "#!/bin/sh\nwhile IFS= read -r command; do\n"
+                "  case \"$command\" in\n"
+                "    capabilities) printf '\\n';;\n"
+                f"    list) printf '{revision} refs/heads/main\\n\\n';;\n"
+                "    *) exit 0;;\n  esac\ndone\n", encoding="utf-8",
+            )
+            transport.chmod(0o700)
+            with mock.patch.dict(os.environ, PATH=str(helpers) + os.pathsep + os.environ["PATH"]):
+                result = self.store._git("ls-remote", "--heads", "sbtdtest::local")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), revision + "\trefs/heads/main")
 
     def test_remote_missing_task_is_unknown_not_a_failed_check(self):
         self.git("init", "-b", "main")

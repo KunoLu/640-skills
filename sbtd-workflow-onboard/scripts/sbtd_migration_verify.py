@@ -15,14 +15,13 @@ Boundary (docs/prd/sbtd-workflow-v2-migration-runtime.md, main PRD 10.2/11):
   provenance, the verification payload exposes
   ``acceptance_basis = "current-state"``; ordinary executed-origin evidence
   keeps the historical shape with no marker.
-- ``validate_deployment_reports`` re-validates the native validation-evidence
-  v1/v2 envelopes and their raw runner reports for one supplied deployment
-  project record. The caller owns actual project Git and filesystem truth;
-  this helper only checks the supplied scope facts against readable,
-  checksum-matching report references bound to the current deployment
-  attempt. A passing native envelope alone is not acceptance: the current
-  attempt window, the raw API smoke exit status, the project root/ref/HEAD
-  binding, the verified environment and the non-mock mode are all checked.
+- ``validate_deployment_reports`` requires the manifest-bound Onboard CLI
+  capture for fresh deployments. It re-validates any native validation-evidence
+  v1/v2 envelopes and raw runner reports, including archived deployments that
+  used only native evidence. The caller owns actual project Git and filesystem
+  truth. Reports must be checksum-bound to the attempt, root and revision.
+  Native API acceptance also requires a clean raw exit and an environment-
+  verified non-mock run.
   Non-API reports remain non-acceptance-bearing but must be v2 typed reports
   with a passed locator-bound case; v1/untyped auxiliary formats are rejected
   rather than parsed generically. JSON shape or hash equality is never
@@ -324,14 +323,19 @@ def _decode_report(content: bytes) -> Any:
         return None
 
 
-def _attempt_time(container: Mapping[str, Any], key: str) -> Any:
+def _attempt_time(container: Mapping[str, Any], key: str) -> tuple[datetime, str]:
     try:
-        parsed = contracts._parse_timestamp(container[key])
-        timestamp, _fraction = parsed
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            raise ValueError("timestamp must carry an explicit UTC offset")
-        return parsed
-    except (KeyError, TypeError, ValueError, AttributeError):
+        value = container[key]
+        # fromisoformat accepts other separators and normalizes offset minutes.
+        if (
+            not isinstance(value, str)
+            or not value.isascii()
+            or contracts._TIMESTAMP_RE.fullmatch(value) is None
+            or (not value.endswith("Z") and value[-2:] > "59")
+        ):
+            raise ValueError
+        return contracts._parse_timestamp(value)
+    except (KeyError, ValueError):
         _fail("unexpected-type", "deployment scope fields are missing or invalid")
 
 
@@ -872,10 +876,11 @@ def validate_deployment_reports(
     within the same bound apply epoch, so the caller passes that epoch's lower
     bound (the bound apply receipt's finished_at) separately as
     ``epoch_started`` while the deployment bytes stay immutable. Every
-    reference must still be the exact recorded file. A trusted Onboard CLI
-    capture can satisfy project checking, not native API acceptance. When
-    native envelopes are supplied, they must pass unchanged v1/v2 validation
-    and prove a genuine non-mock API smoke for this root, revision and window.
+    reference must still be the exact recorded file. A bound migration requires
+    a trusted Onboard CLI capture unless its manifest was verified as an
+    archived Graft batch. This capture does not establish native API acceptance.
+    Any native envelopes supplied must still pass v1/v2 validation and prove a
+    genuine non-mock API smoke for this root, revision and window.
     When ``context_paths`` is supplied, the CLI record must also carry this
     payload's manifest/apply IDs and the exact argv for those paths. V1
     requires the installed command; V2 also binds its captured invocation
@@ -924,7 +929,6 @@ def validate_deployment_reports(
         for value in decoded
         if isinstance(value, dict)
         and value.get("schemaVersion") in (1, 2)
-        and isinstance(value.get("reports"), list)
     ]
     if cli_smoke:
         if len(cli_smoke) != 1:
@@ -946,13 +950,23 @@ def validate_deployment_reports(
         )
         if not envelopes:
             return
-    validator = _evidence_validator()
+    elif context_paths is not None and (
+        verified_manifest is None
+        or verified_manifest["payload"]["tool_versions"].get("graft")
+        != contracts.ARCHIVED_GRAFT_PIN
+    ):
+        _fail(
+            "report-unavailable",
+            "no bound Onboard check-projects capture is present for this project",
+            3,
+        )
     if not envelopes:
         _fail(
             "report-unavailable",
             "no native validation-evidence envelope is bound to this project",
             3,
         )
+    validator = _evidence_validator()
     api_smoke = False
     for envelope in envelopes:
         api_smoke |= _accept_envelope(
