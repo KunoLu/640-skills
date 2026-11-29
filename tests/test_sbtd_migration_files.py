@@ -75,6 +75,42 @@ class MigrationFileTests(unittest.TestCase):
             held = [Path(ref["path"]) for ref in caught.exception.retained_refs]
             self.assertTrue(any((p / "payload").is_file() and (p / "payload").read_bytes() == b"previous" for p in held))
 
+    def test_directory_withdrawal_guard_refuses_after_staging_without_moving_original(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target, source = root / "installed", root / "source"
+            vault = require_private_directory(root / "vault", create=True)
+            target.mkdir()
+            source.mkdir()
+            (target / "payload").write_bytes(b"previous")
+            (source / "payload").write_bytes(b"candidate")
+            before = snapshot(target)
+            identity = target.stat()
+            reference = {"path": str(source), "state": snapshot(source)}
+            backup = backup_reference({"path": str(target), "state": before}, vault / "original", private_root=vault)
+
+            def refuse(error):
+                (staging,) = root.glob(".sbtd-migration-stage-*")
+                self.assertEqual(snapshot(staging), reference["state"])
+                self.assertTrue(os.path.samestat(target.stat(), identity))
+                raise error
+
+            for error in (
+                ContractError("launcher-dependency", "a selected registration depends on the original"),
+                RuntimeError("cannot resolve a selected registration"),
+            ):
+                with self.subTest(error=type(error).__name__):
+                    with self.assertRaises(type(error)) as caught:
+                        install_reference(
+                            reference, target, before, scope=root, backup_ref=backup,
+                            before_withdrawal=lambda error=error: refuse(error),
+                        )
+                    self.assertIs(caught.exception, error)
+                    self.assertTrue(os.path.samestat(target.stat(), identity))
+                    self.assertEqual(snapshot(target), before)
+                    self.assertEqual(snapshot(Path(backup["path"])), before)
+                    self.assertEqual(list(root.glob(".sbtd-migration-*")), [])
+
     @unittest.skipUnless(os.name == "posix", "POSIX directory modes")
     def test_absent_install_discards_stage_with_readonly_nested_skill(self):
         with tempfile.TemporaryDirectory() as directory:

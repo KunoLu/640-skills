@@ -123,6 +123,12 @@ class DeploymentSmokeTests(unittest.TestCase):
             project.mkdir()
             evidence = _private(base / "evidence")
             git = Path(native_git_argv(project)[0])
+            subprocess.run(native_git_argv(project, "init", "-b", "main"), check=True, capture_output=True)
+            subprocess.run(native_git_argv(project, "-c", "user.name=Fixture", "-c",
+                                           "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                                           "commit", "--allow-empty", "-m", "fixture"),
+                           check=True, capture_output=True)
+            head = subprocess.check_output(native_git_argv(project, "rev-parse", "HEAD"), text=True).strip()
             project_bin = project / "bin"
             project_bin.mkdir()
             path = os.pathsep.join((str(project_bin), "bin", "", str(git.parent)))
@@ -153,7 +159,8 @@ class DeploymentSmokeTests(unittest.TestCase):
             ):
                 reports = run_project_smoke(project, evidence)
             self.assertEqual(len(reports), 2)
-            self.assertGreaterEqual(len(git_calls), 2)
+            self.assertIn(git, git_calls)
+            self.assertEqual(json.loads(Path(reports[0]["path"]).read_bytes())["sourceCommit"], head)
             self.assertEqual(len(scratch_dirs), 1)
             self.assertFalse(scratch_dirs[0].exists())
 
@@ -500,6 +507,21 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertEqual(project["playwright"]["configPaths"], [])
             self.assertEqual(project["playwright"]["e2ePaths"], [])
             self.assertTrue(project["reactBits"]["applicable"])
+
+    def test_bound_smoke_refuses_symlinked_repository_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, evidence, manifest, applied = _applied_retained_project(base, git_repository=True)
+            config = root / ".git/config"
+            outside = base / "external-git-config"
+            config.rename(outside)
+            config.symlink_to(outside)
+            before = outside.read_bytes()
+            with self.assertRaises(ContractError) as refused:
+                run_project_smoke(root, evidence, context_paths=(manifest, applied))
+            self.assertEqual(refused.exception.code, "unsafe-path")
+            self.assertEqual(outside.read_bytes(), before)
+            self.assertTrue(config.is_symlink())
 
     def test_bound_smoke_does_not_accept_an_external_repository_excludes_file(self):
         with tempfile.TemporaryDirectory() as directory:

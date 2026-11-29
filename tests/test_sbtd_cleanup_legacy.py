@@ -328,6 +328,81 @@ class CleanupLegacyTests(unittest.TestCase):
             ["codex", "claude", "kimi", "omp"],
         )
 
+    @unittest.skipUnless(os.name == "nt", "Windows HOME and USERPROFILE scope")
+    def test_windows_cleanup_protects_both_home_roots(self):
+        from onboard_contracts import ContractError
+
+        fixture = self.fixture
+        home, profile = fixture.base / "home-alt", fixture.base / "profile"
+        environ = {"HOME": str(home), "USERPROFILE": str(profile)}
+        for root in (home, profile):
+            (root / ".gitnexus").mkdir(parents=True)
+            (root / ".gitnexus/global.db").write_bytes(b"global index")
+        before = snapshot(fixture.base)
+        for root in (home, profile):
+            with self.subTest(root=root), self.assertRaises(ContractError) as caught:
+                plan_cleanup_legacy([root], fixture.vault, skills_root=fixture.skills, environ=environ)
+            self.assertEqual(caught.exception.code, "scope-conflict")
+        self.assertEqual(snapshot(fixture.base), before)
+
+        planned, code = plan_cleanup_legacy(
+            [fixture.project], fixture.vault, skills_root=fixture.skills, environ=environ,
+        )
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        envelope = planned["cleanup_legacy"]
+        self.assertEqual(envelope["plan"]["payload"]["home"], str(profile))
+        before = snapshot(fixture.base)
+        refused, code = apply_cleanup_legacy(
+            Path(envelope["plan_path"]), confirm_cleanup=planned["plan_id"],
+            environ={**environ, "HOME": str(fixture.project)},
+        )
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(snapshot(fixture.base), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows rc.2 HOME precedence")
+    def test_windows_rc2_retry_keeps_historical_home_binding(self):
+        from sbtd_migration_files import save_document
+
+        fixture = self.fixture
+        profile = fixture.base / "profile"
+        profile.mkdir()
+        fixture.environ["USERPROFILE"] = str(profile)
+        planned, code = fixture.plan()
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        payload = planned["cleanup_legacy"]["plan"]["payload"]
+        payload.pop("purpose")
+        payload.pop("graftRetirement")
+        payload["home"] = str(fixture.home)
+        plan = _seal_document(payload, "plan_id")
+        plan_id = plan["plan_id"]
+        plan_path = fixture.vault / f"cleanup-legacy-plan-{plan_id}.json"
+        save_document(plan_path, plan, private_root=fixture.vault)
+
+        # rc.2 stopped at the first graph removal without changing its bytes.
+        graph = fixture.project / ".gitnexus"
+        before = snapshot(graph)
+        batch = require_private_directory(fixture.vault / plan_id, create=True)
+        originals = require_private_directory(batch / "cleanup", create=True)
+        backup = backup_reference({"path": str(graph), "state": before}, originals / "000", private_root=fixture.vault)
+        receipt = _seal_document({
+            "plan_id": plan_id, "started_at": payload["created_at"], "finished_at": payload["created_at"],
+            "status": "failed", "results": [{
+                "resource_id": "cleanup-000", "kind": "directory-remove", "path": str(graph),
+                "status": "failed", "before": before, "after": before, "backup_ref": backup,
+                "error": "operation-failed",
+            }],
+        }, "receipt_id")
+        receipt_path = fixture.vault / f"cleanup-legacy-receipt-{receipt['receipt_id']}.json"
+        save_document(receipt_path, receipt, private_root=fixture.vault)
+
+        retried, code = fixture.apply(plan_path, plan_id, receipt_path)
+        self.assertEqual((code, retried["status"], retried["plan_id"]), (0, "cleaned", plan_id), retried)
+        self.assertFalse(graph.exists())
+        self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_CLEAN)
+        self.assertEqual(plan_path.read_bytes(), canonical_json_bytes(plan))
+        self.assertEqual(receipt_path.read_bytes(), canonical_json_bytes(receipt))
+        self.assertEqual(snapshot(Path(backup["path"])), before)
+
     def test_project_local_codex_home_without_config_does_not_block_cleanup(self):
         fixture = self.fixture
         codex_home = fixture.project / ".codex"
@@ -571,6 +646,36 @@ class CleanupLegacyTests(unittest.TestCase):
                     self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
                     self.assertIn("preserved Graft registration", refused["reason"])
                     self.assertEqual(snapshot(fixture.base), before)
+
+    def test_gitnexus_cleanup_cannot_delete_a_renamed_live_codex_registration(self):
+        fixture = self.fixture
+        config = fixture.home / ".codex/config.toml"
+        _, launcher = _append_managed_server(config, fixture.home)
+        raw = config.read_bytes().replace(b"mcp_servers.gitnexus", b"mcp_servers.real-index")
+        raw = raw.replace(b"mcp_servers.sbtd-graft", b"mcp_servers.gitnexus")
+        config.write_bytes(raw)
+        launcher_bytes = launcher.read_bytes()
+
+        planned, code = fixture.plan()
+        self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+        self.assertIn("preserved Graft registration", planned["reason"])
+        payload = planned["cleanup_legacy"]["plan"]["payload"]
+        graft = payload["graftRetirement"]
+        self.assertFalse(graft["candidates"])
+        (item,) = [row for row in graft["view"]["preserved"] if row["path"] == str(config)]
+        self.assertEqual((item["entry"], item["verification"], item["write_authority"]), ("gitnexus", "unproven", False))
+        self.assertTrue(item["launcher"]["present"])
+
+        old_payload = {key: value for key, value in payload.items() if key != "graftRetirement"}
+        old_path = fixture.vault / "before-live-codex-guard.json"
+        _write_sealed(old_path, old_payload, "plan_id")
+        before = snapshot(fixture.base)
+        refused, code = fixture.apply(old_path, _seal_document(old_payload, "plan_id")["plan_id"])
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertIn("preserved Graft registration", refused["reason"])
+        self.assertEqual(snapshot(fixture.base), before)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertEqual(launcher.read_bytes(), launcher_bytes)
 
     @unittest.skipUnless(os.name == "posix", "POSIX standalone MCP cleanup")
     def test_gitnexus_cleanup_preserves_expanded_omp_launcher(self):

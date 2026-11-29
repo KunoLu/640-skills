@@ -712,7 +712,7 @@ def apply_recovery(
         step_ids = [
             step["step_id"]
             for step in plan["payload"]["steps"]
-            if step["resource_id"] == rid and step["step_id"] in completed
+            if step["resource_id"] == rid and step["step_id"] in results
         ]
         if not step_ids:
             continue

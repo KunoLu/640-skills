@@ -1330,6 +1330,13 @@ def _protected_followup_ancestry(
     )
     prev_cleanup = protect_document(followup["cleanup_receipt_ref"], "cleanup_receipt")
     protect_manifest(prev_manifest)
+    # Observed Codex registrations are not evidence destinations, even if
+    # they were not written by the predecessor or the selected HOME changed.
+    for scope in prev_manifest["payload"]["shared_roots"]:
+        if scope["kind"] == "codex-home":
+            protected.extend(
+                (Path(scope["path"]) / name, False) for name in ("config.toml", "hooks.json")
+            )
     protect_results(prev_manifest, prev_apply)
     protect_results(prev_manifest, prev_deployment)
     protect_reports(prev_deployment)

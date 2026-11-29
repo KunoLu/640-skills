@@ -130,33 +130,23 @@ def _archived_skill_source(package: Path, name: str) -> Path:
     return package if name == "sbtd-workflow-onboard" else package / "templates" / "skills" / name
 
 
-def _archived_same_location(target: Path, source: Path) -> bool:
-    """Recognize the direct alias between a sealed target and catalog source."""
-    from sbtd_migration_files import _canonical
-
-    try:
-        _canonical(target.parent)
-        # Read the directory entry, never the archive referent.
-        link = target.readlink()
-    except (ContractError, OSError, RuntimeError, ValueError):
-        return False
-    if link.is_absolute():
-        if os.name == "nt":
-            text = str(link)
-            if text.startswith("\\\\?\\UNC\\"):
-                link = Path("\\\\" + text[8:])
-            elif text.startswith("\\\\?\\"):
-                link = Path(text[4:])
-        return link == source
-    # The archived source may no longer exist. Compare its sealed spelling
-    # without following or reading the referent named by the directory entry.
-    return Path(os.path.normpath(target.parent / link)) == source
+def _archived_skills_root(payload: Mapping[str, Any], targets: set[Path]) -> Path | None:
+    logical_roots = {
+        Path(scope["path"] if scope["kind"] == "skills" else scope["skills_root"])
+        for scope in payload["shared_roots"]
+        if scope["kind"] == "skills" or "skills_root" in scope
+    }
+    parents = {target.parent for target in targets}
+    roots = logical_roots or parents
+    if len(roots) > 1 or not parents <= roots:
+        _fail("semantic-violation", "the archived installation targets do not bind one Skills root")
+    return next(iter(roots), None)
 
 
 def archived_installation_references(
     payload: Mapping[str, Any], package: Path
 ) -> Iterator[Mapping[str, Any]]:
-    """Bind the complete historical Skill set and each archived copy source."""
+    """Bind each recorded installation source to its archived catalog entry."""
     skill_targets: set[Path] = set()
     codex_rules = {
         str(Path(scope["path"]) / "AGENTS.md")
@@ -192,6 +182,8 @@ def archived_installation_references(
         ):
             skill_targets.add(target)
             source = _archived_skill_source(package, target.name)
+            if target == source:
+                _fail("semantic-violation", "an archived Skill copy names its own source as target")
             expected = {
                 "path": str(source),
                 "state": {"type": "directory", "checksum": _ARCHIVED_SKILL_TREES[target.name]},
@@ -205,29 +197,32 @@ def archived_installation_references(
             _fail("ownership-conflict", "a historical installation does not bind its archived template")
         yield expected
     declaration = payload["deployment"]
-    if declaration is None or declaration["mode"] != "init":
-        return
-    logical_roots = {
-        Path(scope["path"] if scope["kind"] == "skills" else scope["skills_root"])
-        for scope in payload["shared_roots"]
-        if scope["kind"] == "skills" or "skills_root" in scope
-    }
-    parents = {target.parent for target in skill_targets}
-    roots = logical_roots or parents
-    if len(roots) != 1 or not parents <= roots:
-        _fail("semantic-violation", "the archived installation needs one complete Skills root")
-    root = next(iter(roots))
-    for name in _ARCHIVED_SKILL_TREES:
-        target = root / name
-        source = _archived_skill_source(package, name)
-        # Copied sources already bind the exact archived tree above. For an
-        # omitted row, rc.2's same-location filter is the only exemption.
-        if target in skill_targets:
-            matches = target != source
-        else:
-            matches = target == source or _archived_same_location(target, source)
-        if not matches:
-            _fail("semantic-violation", "the complete archived Skill installation set was changed")
+    if declaration is not None and declaration["mode"] == "init":
+        _archived_skills_root(payload, skill_targets)
+
+
+def archived_installation_omissions(payload: Mapping[str, Any]) -> list[str]:
+    """Identify unprovable copy omissions in an already validated archive."""
+    if payload["deployment"]["mode"] != "init":
+        return []
+    package = Path(archived_graft_policy_for(payload)["path"]).parent.parent
+    deploy = [operation for operation in payload["shared_operations"] if operation["phase"] == "deploy"]
+    skills = {Path(operation["target"]) for operation in deploy if operation["change"]["kind"] == "copy-directory"}
+    root = _archived_skills_root(payload, skills)
+    # rc.2's same-location filter did not seal alias paths. Current links
+    # cannot prove that an omitted copy was unnecessary at deployment time.
+    omitted = [
+        name for name in _ARCHIVED_SKILL_TREES
+        if root is None or (root / name not in skills and root / name != _archived_skill_source(package, name))
+    ]
+    reasons = []
+    if omitted:
+        reasons.append(f"No copy was recorded for archived Skills: {', '.join(omitted)}. Their state is not verified.")
+    if any(scope["kind"] == "omp-home" for scope in payload["shared_roots"]) and sum(
+        operation["selector"] == "global-rules" for operation in deploy
+    ) == 1:
+        reasons.append("No separate archived OMP global rules copy was recorded; its historical state is not verified.")
+    return reasons
 
 # kind -> (schema $def name, payload digest key or None)
 _DOCUMENT_KINDS: dict[str, tuple[str, str | None]] = {

@@ -2778,7 +2778,13 @@ def copy_operation(operation: Operation, *, reset: _ResetSkillCommit | None = No
     if operation.kind == "ensure-file-block":
         return ensure_file_contains(operation.source, operation.target)
     if operation.kind == "file":
-        shutil.copy2(operation.source, operation.target)
+        if reset is not None and reset.require_project_agents_clear(operation.target):
+            from sbtd_migration_files import _copy_file_fresh
+
+            # The backup vacated this name. Never overwrite a new occupant.
+            _copy_file_fresh(operation.source, operation.target)
+        else:
+            shutil.copy2(operation.source, operation.target)
         return "copied"
     sealed_states = reset.sealed_states if reset is not None else None
     exists = (
@@ -2878,6 +2884,46 @@ class GitignoreVerdict:
     origin: str
 
 
+def _smoke_git_config_scope(root: Path) -> bool:
+    """Reject linked config files before Git loads repository settings for smoke."""
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _canonical, _lstat, read_file
+
+    def pointer(path: Path, prefix: str = "") -> str:
+        line = read_file(path).decode("utf-8").rstrip("\r\n")
+        if not line.startswith(prefix) or not line[len(prefix):] or any(c in line for c in "\r\n\0"):
+            raise ValueError("invalid Git administration pointer")
+        return line[len(prefix):]
+
+    try:
+        dotgit = _canonical(root / ".git")
+        info = _lstat(dotgit)
+        if info is None:
+            return True
+        if stat.S_ISDIR(info.st_mode):
+            admin = common = dotgit
+        elif stat.S_ISREG(info.st_mode):
+            admin = _canonical(Path(os.path.abspath(root / pointer(dotgit, "gitdir: "))))
+            common = admin
+            if not admin.is_relative_to(root):
+                back = pointer(_canonical(admin / "gitdir"))
+                if not (admin / back).samefile(dotgit):
+                    return False
+            if _lstat(_canonical(admin / "commondir")) is not None:
+                common = _canonical(Path(os.path.abspath(admin / pointer(admin / "commondir"))))
+                if admin.parent.name != "worktrees" or not common.samefile(admin.parent.parent):
+                    return False
+        else:
+            return False
+        for path in (common / "config", admin / "config.worktree", common / "info/exclude"):
+            file_info = _lstat(_canonical(path))
+            if file_info is not None and (not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1):
+                return False
+        return True
+    except (ContractError, OSError, RuntimeError, UnicodeError, ValueError):
+        return False
+
+
 def gitignore_verdicts(
     project_root: Path,
     probes: tuple[str, ...],
@@ -2904,6 +2950,8 @@ def gitignore_verdicts(
     """
     config_args: tuple[str, ...] = ()
     if smoke:
+        if not _smoke_git_config_scope(project_root) or not os.path.lexists(project_root / ".git"):
+            return GITIGNORE_PROBE_ERROR
         # This is evidence about the selected checkout. Do not follow arbitrary
         # includes or let a user file outside the checkout establish protection.
         # In a linked worktree the administrative root may differ from the
@@ -3969,6 +4017,7 @@ class _ResetSkillStateChanged(RuntimeError):
 class _ResetSkillCommit:
     check_registrations: Callable[[Path], None]
     sealed_states: _SealedSkillStates | None
+    project_rules: tuple[Path, ...] = ()
 
     def require_clear(self, target: Path) -> None:
         from onboard_contracts import ContractError
@@ -3978,6 +4027,31 @@ class _ResetSkillCommit:
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
+
+    def require_project_agents_clear(self, target: Path) -> bool:
+        if not self.project_rules:
+            return False
+        from onboard_contracts import ContractError
+        from sbtd_retirement import inspect_retirement
+        from sbtd_upgrade_paths import path_contains
+
+        try:
+            physical = target.resolve()
+            projects = [
+                str(rule.parent) for rule in self.project_rules
+                if str(target) == str(rule) or path_contains(physical, rule)
+            ]
+            if not projects:
+                return False
+            report = inspect_retirement(selections={"projects": projects})
+        except (ContractError, OSError, RuntimeError, ValueError) as exc:
+            raise _ResetSkillStateChanged(f"Reset could not recheck project AGENTS.md at {target}") from exc
+        if report["status"] == "blocked" or report["items"]:
+            raise _ResetSkillStateChanged(
+                f"Reset refused to replace project AGENTS.md at {target}: "
+                "the current rules are unsafe or contain a Graft fence; preview reset again."
+            )
+        return True
 
 
 def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
@@ -5544,12 +5618,6 @@ def copy_caveman_entry(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def remove_caveman_entry(target: Path) -> None:
-    if target.is_symlink() or not target.is_dir():
-        target.unlink()
-    else:
-        shutil.rmtree(target)
-
 
 def caveman_payload_symlink_error(global_skills_dir: Path) -> str | None:
     """Return a fail-closed reason when any caveman family payload is a symlink.
@@ -5632,16 +5700,78 @@ def caveman_maintenance_plan(global_skills_dir: Path) -> dict[str, object]:
     return plan
 
 
-def restore_caveman_family(global_skills_dir: Path, backup_dir: Path | None) -> str | None:
+_CavemanEntry = tuple[dict[str, object], dict[str, tuple[int, ...]]]
+
+
+def _caveman_entry_state(path: Path) -> _CavemanEntry:
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _require_same_observation, directory_snapshot, snapshot
+
     try:
-        for target in caveman_family_dirs(global_skills_dir):
-            remove_caveman_entry(target)
-        if backup_dir:
-            for source in backup_dir.iterdir():
-                copy_caveman_entry(source, global_skills_dir / source.name)
-    except (OSError, shutil.Error) as exc:
-        return str(exc)
-    return None
+        root = path.lstat()
+        if stat.S_ISDIR(root.st_mode):
+            state, entries = directory_snapshot(path)
+        else:
+            state, entries = snapshot(path), []
+        members = {"": root, **{row["path"]: (path / row["path"]).lstat() for row in entries}}
+        _require_same_observation(root, path.lstat())
+    except ContractError as exc:
+        raise _ResetSkillStateChanged(f"Caveman entry cannot be checked: {path}: {exc.message}") from exc
+    # Rename can change the root's ctime. Child identity and metadata must
+    # still match even when the complete contents have the same checksum.
+    return state, {
+        name: (
+            info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, *((info.st_ctime_ns,) if name else ()),
+        )
+        for name, info in members.items()
+    }
+
+
+def _require_caveman_entry_state(path: Path, expected: _CavemanEntry) -> None:
+    if _caveman_entry_state(path) != expected:
+        raise _ResetSkillStateChanged(f"Caveman entry changed: {path}")
+
+
+def _restore_caveman_family(
+    moved: dict[Path, tuple[Path, _CavemanEntry]], published: dict[Path, _CavemanEntry],
+) -> str | None:
+    from sbtd_migration_files import rename_directory_exclusive
+
+    errors: list[str] = []
+    changed: set[Path] = set()
+    for target, expected in reversed(published.items()):
+        try:
+            _require_caveman_entry_state(target, expected)
+            held = _set_aside_sibling(target)
+        except (OSError, _ResetSkillStateChanged) as exc:
+            changed.add(target)
+            errors.append(f"Cannot withdraw {target}: {exc}")
+            continue
+        try:
+            _require_caveman_entry_state(held, expected)
+        except (OSError, _ResetSkillStateChanged) as exc:
+            changed.add(target)
+            try:
+                rename_directory_exclusive(held, target)
+            except OSError as restore_exc:
+                errors.append(f"Concurrent change retained at {held}: {restore_exc}")
+            errors.append(str(exc))
+            continue
+        if not _cleanup_external_path(held, expected[0], held.parent):
+            errors.append(f"Cannot discard attempt output retained at {held}")
+    for target, (original, expected) in reversed(moved.items()):
+        if target in changed:
+            errors.append(f"Original for {target} retained at {original}")
+            continue
+        try:
+            identity = original.lstat()
+            if (identity.st_dev, identity.st_ino) != expected[1][""][:2]:
+                raise _ResetSkillStateChanged("the held original was replaced")
+            rename_directory_exclusive(original, target)
+        except (OSError, _ResetSkillStateChanged) as exc:
+            errors.append(f"Original for {target} retained at {original}: {exc}")
+    return "; ".join(errors) or None
 
 def caveman_family_has_sibling_symlink(global_skills_dir: Path) -> bool:
     if not global_skills_dir.is_dir():
@@ -5821,6 +5951,12 @@ def _install_caveman_payload_staged(
                 or "Refusing to replace a symlinked caveman skill directory"
             )
             return result
+        original_states = {}
+        observation_error = None
+        try:
+            original_states = {target: _caveman_entry_state(target) for target in target_family}
+        except (OSError, _ResetSkillStateChanged) as exc:
+            observation_error = exc
         latest_plan = caveman_maintenance_plan(global_skills_dir)
         if latest_plan["state"] == "unknown-drift":
             result.update(latest_plan)
@@ -5837,6 +5973,8 @@ def _install_caveman_payload_staged(
                 )
             )
             return result
+        if observation_error is not None:
+            raise observation_error
 
         # Back up whenever a family payload exists at mutation time. Anything
         # computed before the clone cannot see a family that appeared during
@@ -5852,9 +5990,13 @@ def _install_caveman_payload_staged(
                         dir=global_skills_dir.parent,
                     )
                 )
-                for target in target_family:
-                    copy_caveman_entry(target, backup_dir / target.name)
-            except (OSError, shutil.Error) as exc:
+                for target, before in original_states.items():
+                    _require_caveman_entry_state(target, before)
+                    backup = backup_dir / target.name
+                    copy_caveman_entry(target, backup)
+                    if _caveman_entry_state(backup)[0] != before[0]:
+                        raise _ResetSkillStateChanged(f"Caveman backup differs from {target}")
+            except (OSError, _ResetSkillStateChanged) as exc:
                 result["status"] = "failed"
                 result["error"] = (
                     f"Unable to back up caveman workflow skill payload: {exc}"
@@ -5863,57 +6005,63 @@ def _install_caveman_payload_staged(
                     result["backup"] = str(backup_dir)
                 return result
 
-        mutation_started = False
+        moved: dict[Path, tuple[Path, _CavemanEntry]] = {}
+        published: dict[Path, _CavemanEntry] = {}
         try:
-            if sealed_states is not None:
-                target_family = caveman_family_dirs(global_skills_dir)
-                _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
-            for target in target_family:
+            with tempfile.TemporaryDirectory(prefix=".sbtd-caveman-payload-", dir=global_skills_dir) as staged:
+                staging = Path(staged)
+                for source in source_family:
+                    copy_caveman_entry(source, staging / source.name)
+                candidates = {
+                    staging / source.name: _caveman_entry_state(staging / source.name)
+                    for source in source_family
+                }
+                if classify_caveman_state(staging) != "current":
+                    raise _ResetSkillStateChanged("Caveman staged payload did not verify")
                 if sealed_states is not None:
-                    _require_reset_skill_state(target, sealed_states)
-                if reset is not None:
-                    reset.require_clear(target)
-                mutation_started = True
-                remove_caveman_entry(target)
-            for source in source_family:
-                target = global_skills_dir / source.name
-                if sealed_states is not None and filesystem_entry_exists(target):
-                    raise _ResetSkillStateChanged(f"confirmed reset Skill target reappeared: {target}")
-                mutation_started = True
-                copy_caveman_entry(source, target)
-        except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
-            restore_error = None
-            if mutation_started:
-                restore_error = (
-                    restore_caveman_family(global_skills_dir, backup_dir) if reset is None
-                    else "Automatic restore could overwrite concurrent changes; preserve the backup."
-                )
+                    _require_reset_caveman_states(global_skills_dir, caveman_family_dirs(global_skills_dir), sealed_states)
+                for target, before in original_states.items():
+                    if sealed_states is not None:
+                        _require_reset_skill_state(target, sealed_states)
+                    if reset is not None:
+                        reset.require_clear(target)
+                    _require_caveman_entry_state(target, before)
+                    # Hold the exact original, including metadata not carried by copy2.
+                    held = _set_aside_sibling(target)
+                    moved[target] = held, before
+                    _require_caveman_entry_state(held, before)
+                for source, expected in candidates.items():
+                    target = global_skills_dir / source.name
+                    _require_caveman_entry_state(source, expected)
+                    _publish_external_stage(source, target)
+                    published[target] = expected
+                    _require_caveman_entry_state(target, expected)
+            after_state = classify_caveman_state(global_skills_dir)
+            result["afterState"] = after_state
+            if after_state != "current":
+                raise _ResetSkillStateChanged("Caveman workflow skill payload did not verify after sync")
+        except (OSError, ExternalCleanupError, _ResetSkillStateChanged) as exc:
+            restore_error = _restore_caveman_family(moved, published)
             result["status"] = "failed"
             result["error"] = f"Unable to sync caveman workflow skill payload: {exc}"
             if restore_error:
                 result["restoreError"] = restore_error
-            if backup_dir:
-                result["backup"] = str(backup_dir)
-            return result
-
-        after_state = classify_caveman_state(global_skills_dir)
-        if after_state != "current":
-            restore_error = (
-                restore_caveman_family(global_skills_dir, backup_dir) if reset is None
-                else "Automatic restore could overwrite concurrent changes; preserve the backup."
-            )
-            result["status"] = "failed"
-            result["error"] = "Caveman workflow skill payload did not verify after sync"
-            result["afterState"] = after_state
-            if restore_error:
-                result["restoreError"] = restore_error
-            if backup_dir:
-                result["backup"] = str(backup_dir)
-            return result
-
-        result["status"] = "success"
-        result["afterState"] = after_state
-        result["familySkills"] = [source.name for source in source_family]
+        else:
+            retained = []
+            for held, expected in moved.values():
+                try:
+                    _require_caveman_entry_state(held, expected)
+                except (OSError, _ResetSkillStateChanged):
+                    retained.append(str(held))
+                    continue
+                if not _cleanup_external_path(held, expected[0], held.parent):
+                    retained.append(str(held))
+            if retained:
+                result["status"] = "failed"
+                result["error"] = "Caveman payload updated; original entries retained at " + ", ".join(retained)
+            else:
+                result["status"] = "success"
+                result["familySkills"] = [source.name for source in source_family]
         if backup_dir:
             result["backup"] = str(backup_dir)
         return result
@@ -7399,6 +7547,10 @@ def _reset_directory_effects(
 def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
     args = build_parser().parse_args(["plan", *argv])
+    if args.platform == "codex" and args.action == "init" and not args.projects_root:
+        # The global-only generic menu delegates to Codex. It never edits a
+        # registration through Onboard's retirement TOML writer.
+        return 0
     if args.platform == "codex":
         try:
             import tomlkit  # noqa: F401 - the retirement preview needs this parser after configuration.
@@ -7411,7 +7563,13 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
     if args.action != "reset":
         return 0
     from sbtd_upgrade_paths import path_contains
-    if any(path_contains(target, project) for project in resolve_project_roots(args)):
+    try:
+        physical_target = target.resolve()
+    except (OSError, RuntimeError):
+        print("The MCP destination cannot be resolved safely. No configuration was written.", file=sys.stderr)
+        return 2
+    if any(path_contains(target, project) or path_contains(physical_target, project)
+           for project in resolve_project_roots(args)):
         print("The MCP destination overlaps a selected reset project. No configuration was written.",
               file=sys.stderr)
         return 2
@@ -7732,7 +7890,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             reset = _ResetSkillCommit(partial(
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
-            ), sealed_states)
+            ), sealed_states, tuple(Path(root) / "AGENTS.md" for root in inputs["selections"]["projects"]))
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
             target_dir=global_skills_dir if sealed_states is not None else None, reset=reset,
@@ -7774,9 +7932,11 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 continue
             backup = backup_path(op.target)
             op.target.parent.mkdir(parents=True, exist_ok=True)
+            if reset is not None:
+                reset.require_project_agents_clear(op.target)
             shutil.move(str(op.target), str(backup))
         except (OSError, RuntimeError) as exc:
-            if sealed_states is None:
+            if sealed_states is None and not isinstance(exc, _ResetSkillStateChanged):
                 raise
             print(f"Reset could not back up {op.target}: {exc}", file=sys.stderr)
             plan_payload["backups"] = [

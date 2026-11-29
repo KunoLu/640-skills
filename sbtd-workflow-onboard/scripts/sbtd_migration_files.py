@@ -48,7 +48,7 @@ import stat
 import sys
 import tempfile
 import types
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -396,11 +396,11 @@ def snapshot(path: Path) -> dict[str, Any]:
 
 
 def _observation_read_failed(
-    error: OSError | ContractError, *, directory_type_drift: bool = False,
+    error: OSError | ContractError, *, unsafe_directory_contents: bool = False,
 ) -> bool:
     if isinstance(error, ContractError):
-        # An unsupported descendant does not erase a stable outer type mismatch.
-        return error.code == "read-failed" or directory_type_drift and error.code == "unsafe-path"
+        # An unsupported descendant need not erase stable root metadata.
+        return error.code == "read-failed" or unsafe_directory_contents and error.code == "unsafe-path"
     return error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 
 
@@ -409,8 +409,8 @@ def snapshot_with_mode(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Observe contract bytes and POSIX mode of the same no-follow object.
 
-    If requested, an unreadable object of the specified type may return
-    only its rechecked mode, with no claim about its content.
+    If requested, an object of the specified type may return only its
+    rechecked mode when its contents cannot be read safely.
     A stable, different type whose content could not be read returns
     ``(None, None)`` only when the caller supplies ``expected_type``.
     """
@@ -429,7 +429,7 @@ def snapshot_with_mode(
             else:
                 raise
             if kind == expected_type or not _observation_read_failed(
-                error, directory_type_drift=kind == "directory",
+                error, unsafe_directory_contents=kind == "directory",
             ):
                 raise
             _require_same_observation(before, _lstat(_canonical(target)))
@@ -467,7 +467,7 @@ def snapshot_with_mode(
         except (OSError, ContractError) as error:
             type_drift = expected_type is not None and kind != expected_type
             if not (type_drift or kind == mode_only_for) or not _observation_read_failed(
-                error, directory_type_drift=type_drift and kind == "directory",
+                error, unsafe_directory_contents=kind == "directory",
             ):
                 raise
             _require_same_observation(info, _entry_at(parent, target.name))
@@ -1471,6 +1471,7 @@ def _replace_directory(
     *,
     restore_root_mode: bool = False,
     retired_path: Path | None = None,
+    before_withdrawal: Callable[[], None] | None = None,
 ) -> None:
     """Controlled directory replacement behind an already verified backup.
 
@@ -1495,7 +1496,9 @@ def _replace_directory(
                 "state-conflict",
                 "install target changed while the replacement was staged",
             )
-    except (ContractError, OSError):
+        if before_withdrawal is not None:
+            before_withdrawal()
+    except (ContractError, OSError, RuntimeError):
         _remove_staging(staging, created)
         raise
     try:
@@ -2206,6 +2209,7 @@ def install_reference(
     *,
     scope: Path,
     backup_ref: Mapping[str, Any] | None = None,
+    before_withdrawal: Callable[[], None] | None = None,
 ) -> None:
     """Install one verified source file or directory at ``target``.
 
@@ -2217,7 +2221,9 @@ def install_reference(
     replaced only behind ``backup_ref`` — a caller-taken complete backup
     whose state matches ``expected`` exactly and which lives inside a
     verified private directory — and otherwise refused, never silently
-    deleting unrelated paths. Multi-resource transactions are not claimed.
+    deleting unrelated paths. The read-only ``before_withdrawal`` guard runs
+    only for replacement, after staging and immediately before withdrawing
+    the original directory. Multi-resource transactions are not claimed.
     """
     source_path, source_state = _reference(source_ref)
     source = _canonical(source_path)
@@ -2241,7 +2247,7 @@ def install_reference(
         if destination.is_relative_to(source):
             _fail("invalid-argument", "install destination lies inside its source")
         _verified_replacement_backup(backup_ref, before, destination)
-        _replace_directory(source, source_state, destination, before)
+        _replace_directory(source, source_state, destination, before, before_withdrawal=before_withdrawal)
         return
     if destination.is_relative_to(source):
         _fail("invalid-argument", "install destination lies inside its source")

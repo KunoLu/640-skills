@@ -427,17 +427,14 @@ def reconcile_deployment(
     evidence = deployment._assemble_deployment_evidence(
         context, results, reports, failed_smokes=failed_smokes, reconciliation=reconciliation
     )
+    # A smoke failure must not mask invalid lineage or another context refusal.
+    no_touch_refs = _validate_context(manifest_path, manifest, previous=applied, deployment=evidence)
     if evidence["payload"]["status"] != "succeeded":
         _fail(
             "report-acceptance",
             "the current state did not pass deployment acceptance; no evidence was recorded",
             3,
         )
-
-    # Revalidate the complete context against the assembled, provenance-marked
-    # evidence: runtime lineage, revisions, physical aliases, input references
-    # and retained backups, all through the ordinary validators.
-    no_touch_refs = _validate_context(manifest_path, manifest, previous=applied, deployment=evidence)
 
     # Validate the proposed result before the single write: a reconciled
     # record never claims its own cited missing historical path, and no
@@ -484,5 +481,6 @@ def reconcile_deployment(
             "the reconciliation evidence target appeared before publication",
         )
     require_retained_batch_trees(payload)
+    deployment._check_project_agents_declarations(payload)
     save_document(output_path, evidence, private_root=manifest_path.parent)
     return result

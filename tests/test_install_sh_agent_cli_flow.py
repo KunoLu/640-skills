@@ -1136,6 +1136,25 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertFalse((self.project_root / "host/config.toml").exists())
 
+    @unittest.skipUnless(os.name == "posix", "directory symlink fixture")
+    def test_omp_reset_menu_refuses_physical_destination_in_selected_project(self):
+        home = self.root / "menu-home"
+        (home / ".omp").mkdir(parents=True)
+        destination = self.project_root / "external-menu"
+        destination.mkdir()
+        (home / ".omp/agent").symlink_to(destination, target_is_directory=True)
+        selected = self.root / "selected-omp"
+        selected.mkdir()
+        self.env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"),
+                        PI_CONFIG_DIR=str(selected), OMP_PROFILE="work", FAKE_RESET_REAL_PLAN="1")
+        for state in ("npm", "agent"):
+            (self.state_dir / state).touch()
+        result = self.run_installer(action="reset", platform="oh-my-pi", global_skills_dir=self.root / "skills",
+                                    no_mcp=False, user_input="1\n")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("overlaps a selected reset project", result.stderr)
+        self.assertFalse((destination / "mcp.json").exists())
+
     def test_bash_reset_rejects_absent_menu_destination_before_write(self) -> None:
         skills, config = self.menu_overlap_fixture(self.env)
         completed = self.run_installer(
@@ -1272,6 +1291,17 @@ exit $LASTEXITCODE
             '#!/bin/sh\nif [ "$1 $2" = "mcp add" ]; then printf "%s\\n" "$*" >> "$FAKE_CODEX_LOG"; fi\n',
         )
         return marker
+
+    def test_rootless_codex_init_menu_does_not_require_retirement_writer(self):
+        marker = self.missing_toml_parser_fixture(self.env)
+        completed = subprocess.run(
+            ["/bin/bash", str(INSTALL_SH), "--platform", "codex", "--source-root", str(SOURCE_ROOT),
+             "--action", "init", "--yes", "--no-color"],
+            cwd=self.project_root, env=self.env, input="1\n", text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("mcp add", marker.read_text())
+        self.assertFalse((self.project_root / "AGENTS.md").exists())
 
     def test_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
         marker = self.missing_toml_parser_fixture(self.env)

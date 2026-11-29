@@ -1332,6 +1332,7 @@ def verify_migration(
     }
 
     proofs = _load_post_write_attestation(post_write_attestation, deployment) if legacy_ops else {}
+    archive_omissions = contracts.archived_installation_omissions(payload) if legacy_ops else []
     for project in deployment["payload"]["projects"]:
         try:
             validate_deployment_reports(
@@ -1493,6 +1494,7 @@ def verify_migration(
             status = "verified"
         if legacy_ops:
             parts = [row["reason"] for row in project_rows]
+            parts.extend(archive_omissions)
             if not parts or status in {"failed", "blocked"}:
                 parts.insert(0, _PROJECT_OUTCOME[status][0])
             reason = " ".join(parts)

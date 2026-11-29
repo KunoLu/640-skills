@@ -81,7 +81,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -1035,6 +1036,23 @@ def _rederive_upgrade(
     return baseline, fresh
 
 
+def _require_upgrade_withdrawal_clear(
+    payload: Mapping[str, Any], resource: Mapping[str, Any], vault: Path,
+    results: Sequence[Mapping[str, Any]],
+) -> None:
+    scope = payload["scope"]
+    # Completed retirements may have removed the only observation binding a
+    # selected host to this launcher. Reuse their preserved originals.
+    originals = {
+        row["target"]: row["backup_ref"] for row in results
+        if row["kind"] == "retirement" and row["result"] in _RETIREMENT_WRITES
+    }
+    _, disclosure, config_paths = _derive_retirement(scope, (resource,), vault, originals)
+    if not _same_retirement(payload, disclosure, completed_paths=set(originals)):
+        _fail("plan-stale", "retirement disclosure changed before withdrawing the Skill")
+    _preflight_read_only_targets((resource,), scope, config_paths, disclosure, payload.get("graftRetirement", {}))
+
+
 def _check_decisions(payload: Mapping[str, Any]) -> None:
     decisions = _scope_decisions(payload["scope"])
     for resource in payload["resources"]:
@@ -1917,13 +1935,18 @@ def _apply_upgrade_local(
             try:
                 created_parents = _ensure_parent_directories(Path(resource["target"]))
                 action["created_parents"] = created_parents
+                fresh = recomputed_by_id[resource["id"]]
+                before_withdrawal = None
+                if resource["kind"] == "skill" and action["mechanical_before"]["type"] == "directory":
+                    before_withdrawal = partial(_require_upgrade_withdrawal_clear, payload, fresh, vault, results)
                 _write_resource(
                     resource,
-                    recomputed_by_id[resource["id"]],
+                    fresh,
                     action["backup_ref"],
                     inventory_root,
                     action["mechanical_before"],
                     action,
+                    before_withdrawal,
                 )
                 after = (
                     _retirement_file_state(Path(resource["target"]))
@@ -2128,10 +2151,19 @@ def _bound_upgrade_receipt(plan: Mapping[str, Any], receipt: Mapping[str, Any], 
     return receipt_id
 
 
+def _recovery_started_path(vault: Path, plan_id: str) -> Path:
+    return vault / f"upgrade-recovery-started-{plan_id}.json"
+
+
 def _upgrade_continuation(
     plan: Mapping[str, Any], vault: Path, receipt: Mapping[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     plan_id = plan["plan_id"]
+    if _lstat(_recovery_started_path(vault, plan_id)) is not None:
+        _fail(
+            "upgrade-plan-closed",
+            "recovery closed this upgrade plan; finish recovery before confirming a fresh plan in a new private backup root",
+        )
     stored = vault / f"upgrade-plan-{plan_id}.json"
     if receipt is not None:
         _bound_upgrade_receipt(plan, receipt, vault)
@@ -2552,6 +2584,7 @@ def _write_resource(
     package_root: Path | None,
     expected: Mapping[str, Any],
     mutation: dict[str, Any],
+    before_withdrawal: Callable[[], None] | None = None,
 ) -> None:
     target = Path(sealed["target"])
     scope = target.parent
@@ -2626,14 +2659,15 @@ def _write_resource(
             shutil.copytree(source_path, candidate, symlinks=True)
             _purge_stage_caches(candidate)
             copy_notices(candidate, overlay)
-            _install_verified_payload(candidate, sealed, target, expected, scope, backup_ref, mutation)
+            _install_verified_payload(candidate, sealed, target, expected, scope, backup_ref, mutation, before_withdrawal)
         return
-    _install_verified_payload(source_path, sealed, target, expected, scope, backup_ref, mutation)
+    _install_verified_payload(source_path, sealed, target, expected, scope, backup_ref, mutation, before_withdrawal)
 
 
 def _install_verified_payload(
     source_path: Path, sealed: Mapping[str, Any], target: Path, expected: Mapping[str, Any],
     scope: Path, backup_ref: dict[str, Any] | None, mutation: dict[str, Any],
+    before_withdrawal: Callable[[], None] | None,
 ) -> None:
     if _payload_state(source_path) != sealed["desired"]:
         _fail(
@@ -2647,6 +2681,7 @@ def _install_verified_payload(
         expected,
         scope=scope,
         backup_ref=backup_ref,
+        before_withdrawal=before_withdrawal,
     )
 
 
@@ -3617,6 +3652,10 @@ def _apply_recovery_local(
     for action in actions:
         _record_result(results, _step_row(action["step"], "pending", None))
     try:
+        # Close forward execution for the original plan even if recovery is
+        # interrupted before its first write. This marker grants no authority.
+        plan_id = payload["plan_id"]
+        _save_once(_recovery_started_path(vault, plan_id), {"schema_version": 1, "plan_id": plan_id}, vault)
         initial_payload = _recovery_receipt_payload(
             recovery_id, payload, vault, previous_id, sequence, results, None, executor
         )

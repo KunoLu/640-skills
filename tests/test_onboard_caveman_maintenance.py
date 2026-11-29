@@ -89,7 +89,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory(prefix="sbtd-caveman-test-")
         self.addCleanup(self.temp_dir.cleanup)
-        self.root = Path(self.temp_dir.name)
+        self.root = Path(self.temp_dir.name).resolve()
         self.skills_dir = self.root / "skills"
         self.module_counter = 0
         self.snapshot_counter = 0
@@ -441,7 +441,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
         self.assertEqual(link.readlink(), original_link_target)
         self.assertEqual((external_secret / "SKILL.md").read_bytes(), secret_bytes)
 
-    def test_restore_preserves_nested_symlink_without_traversal(self) -> None:
+    def test_copy_preserves_nested_symlink_without_traversal(self) -> None:
         module = self.load_onboard_module()
         backup_dir = self.root / "backup"
         backup_caveman = backup_dir / "caveman"
@@ -452,10 +452,10 @@ class CavemanMaintenanceTests(unittest.TestCase):
         (external / "SKILL.md").write_bytes(b"---\nname: external\n---\n")
         (backup_caveman / "nested-link").symlink_to(external, target_is_directory=True)
 
-        self.write_skill("caveman", CURRENT_SKILL)
-        restore_error = module.restore_caveman_family(self.skills_dir, backup_dir)
-        self.assertIsNone(restore_error)
-        restored_link = self.skills_dir / "caveman" / "nested-link"
+        self.skills_dir.mkdir()
+        restored = self.skills_dir / "caveman"
+        module.copy_caveman_entry(backup_caveman, restored)
+        restored_link = restored / "nested-link"
         self.assertTrue(restored_link.is_symlink())
         self.assertEqual(
             restored_link.readlink(),
@@ -891,6 +891,95 @@ class CavemanMaintenanceTests(unittest.TestCase):
         self.assertEqual(
             (backups[0] / "caveman" / "SKILL.md").read_bytes(), OLDER_SKILL
         )
+
+    def test_reset_caveman_failure_restores_only_attempt_owned_targets(self) -> None:
+        from sbtd_migration_files import rename_directory_exclusive
+
+        module = self.load_onboard_module()
+        before = {"caveman": OLDER_SKILL, "cavecrew": OLDER_CAVECREW, "cavecrew-helper": OLDER_CAVECREW_HELPER}
+        after = {"caveman": CURRENT_SKILL, "cavecrew": CURRENT_CAVECREW, "cavecrew-helper": CURRENT_CAVECREW_HELPER}
+        source_repo = self.root / "upstream-reset"
+        for name, body in after.items():
+            self.write_skill_in(source_repo, name, body)
+        families = {
+            "v2.5.0": {name: {"SKILL.md": body} for name, body in before.items()},
+            "v2.6.0": {name: {"SKILL.md": body} for name, body in after.items()},
+        }
+        copy_entry = module.copy_caveman_entry
+        for failure in ("copy", "publish", "concurrent-edit", "concurrent-delete", "new-occupant"):
+            with self.subTest(failure=failure):
+                root = self.root / failure
+                skills = root / "skills"
+                for name, body in before.items():
+                    self.write_skill_in(root, name, body)
+                # This test isolates Caveman writes; the bundled Skill still has
+                # to satisfy reset's real canonical identity check.
+                self.write_skill_in(root, "sbtd-workflow-onboard", b"---\nname: sbtd-workflow-onboard\n---\n")
+                edited = skills / "cavecrew" / "SKILL.md"
+                concurrent = b"concurrent Caveman rules\n"
+                new_sibling = skills / "cavecrew-local" / "SKILL.md"
+
+                def copy_with_failure(source: Path, destination: Path) -> None:
+                    if failure == "copy" and source.name == "caveman" and source.parent.parent.name == "repository":
+                        destination.mkdir()
+                        (destination / "SKILL.md").write_bytes(b"partial copy\n")
+                        raise OSError("fixture copy failed")
+                    copy_entry(source, destination)
+
+                def publish_with_failure(source: Path, destination: Path) -> None:
+                    if destination == skills / "caveman" and source.parent.name.startswith(".sbtd-caveman-payload-"):
+                        self.assertEqual(edited.read_bytes(), CURRENT_CAVECREW)
+                        if failure == "concurrent-edit":
+                            edited.write_bytes(concurrent)
+                            new_sibling.parent.mkdir()
+                            new_sibling.write_bytes(concurrent)
+                        if failure == "concurrent-delete":
+                            shutil.rmtree(edited.parent)
+                        if failure == "new-occupant":
+                            self.write_skill_in(root, "caveman", concurrent)
+                        raise OSError("fixture publication failed")
+                    rename_directory_exclusive(source, destination)
+
+                args = module.build_parser().parse_args([
+                    "reset", "--global-skills-dir", str(skills), "--yes", "--json",
+                ])
+                stdout = io.StringIO()
+                environment = {
+                    key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP")
+                    if key in os.environ
+                }
+                environment.update(HOME=str(root), USERPROFILE=str(root), PATH=str(root / "bin"))
+                with (
+                    self.baseline_context(module, families),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(module, "build_operations", return_value=[]),
+                    mock.patch.object(module, "detect_ponytail_provider", return_value={"provider": "none"}),
+                    mock.patch.object(module, "install_required_external_skills", return_value=None),
+                    mock.patch.object(module, "clone_repo_at_revision", side_effect=self.fake_clone_from(source_repo)),
+                    mock.patch.object(module, "copy_caveman_entry", side_effect=copy_with_failure),
+                    mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=publish_with_failure),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    code = module.run("reset", args)
+                self.assertEqual(code, 0, stdout.getvalue())
+                payload = json.loads(stdout.getvalue())
+                self.assertNotIn("retirementResult", payload)
+                maintenance = payload["cavemanMaintenance"]
+                self.assertEqual(maintenance["status"], "failed", maintenance)
+                self.assertIn("fixture copy failed" if failure == "copy" else "fixture publication failed", maintenance["error"])
+                self.assertEqual(
+                    "restoreError" in maintenance, failure in {"concurrent-edit", "concurrent-delete", "new-occupant"},
+                )
+                if failure == "concurrent-edit":
+                    self.assertEqual(new_sibling.read_bytes(), concurrent)
+                backup = Path(maintenance["backup"])
+                for name, body in before.items():
+                    self.assertEqual((backup / name / "SKILL.md").read_bytes(), body)
+                    if name == "cavecrew" and failure == "concurrent-delete":
+                        self.assertFalse((skills / name).exists())
+                        continue
+                    changed = (name, failure) in {("cavecrew", "concurrent-edit"), ("caveman", "new-occupant")}
+                    self.assertEqual((skills / name / "SKILL.md").read_bytes(), concurrent if changed else body)
 
     def test_install_caveman_from_missing_backs_up_appearing_family(self) -> None:
         # The CLI wrapper starts from an empty directory before cloning; the

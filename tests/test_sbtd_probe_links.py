@@ -557,6 +557,52 @@ class IsolatedProbeProtocolTests(_LinksCase):
         self.assertEqual(entry["status"], "pass", entry)
         self.assertEqual(len(rig.host_spawns()), 1)
 
+    def test_probe_allows_literal_hook_messages_but_not_a_chained_launcher(self) -> None:
+        scope = self._scope()
+        hooks = Path(scope["hosts"][0]["config"]).with_name("hooks.json")
+        hooks.parent.mkdir(parents=True)
+        text = 'echo "graft (obsolete); sbtd_graft_entry.py is not a command here"'
+        launcher = self.base / "inert" / "sbtd_graft_entry.py"
+        rig = _Rig(self, ["alpha"]).install()
+        for command, expected in (
+            (text, "pass"),
+            (f'{text} {"&" if os.name == "nt" else ";"} "{launcher}"', "fail"),
+        ):
+            with self.subTest(command=command):
+                raw = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{
+                    "type": "command", "command": command,
+                }]}]}})
+                hooks.write_bytes(raw)
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if expected == "fail":
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                self.assertEqual(len(rig.host_spawns()), 1)
+                self.assertEqual(hooks.read_bytes(), raw)
+
+    def test_omp_probe_reuses_identical_skills_without_overwriting_conflicts(self) -> None:
+        primary = self.base / "skills"
+        duplicate = self.base / "second-skills"
+        first = _write_skill(primary, "alpha")
+        second = _write_skill(duplicate, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), primary, project)
+        host["skills_roots"].append(str(duplicate))
+        scope = {"hosts": [host], "skills_roots": host["skills_roots"]}
+        rig = _Rig(self, ["alpha"]).install()
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "pass", entry)
+        self.assertEqual(entry["host"]["checks"]["skills"]["skills"], ["alpha"])
+
+        (second / "reference.txt").write_bytes(b"different payload")
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "fail", entry)
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "state-conflict")
+        self.assertEqual(len(rig.host_spawns()), 1)
+        self.assertEqual((first / "reference.txt").read_text(), "alpha payload\n")
+        self.assertEqual((second / "reference.txt").read_bytes(), b"different payload")
+
 
     def test_omp_probe_refuses_selected_native_and_claude_project_registrations(self) -> None:
         root = self.base / "skills"
@@ -690,6 +736,25 @@ class IsolatedProbeProtocolTests(_LinksCase):
         self.assertEqual(entry["host"]["checks"]["protocol"], {
             "status": "failed", "reason": "host-request-refused",
         })
+
+    def test_codex_method_not_found_reports_unsupported_without_claiming_skills(self) -> None:
+        scope = self._scope()
+        rig = _Rig(self, ["alpha"]).install()
+        original = rig._codex_handler
+
+        def reply(request):
+            if request["method"] == "skills/extraRoots/set":
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {
+                    "code": -32601, "message": "method not found",
+                }}
+            return original(request)
+
+        with mock.patch.object(rig, "_codex_handler", side_effect=reply):
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual((entry["status"], entry["host"]["status"]), ("unsupported", "unsupported"))
+        checks = entry["host"]["checks"]
+        self.assertEqual(checks["protocol"], {"status": "unsupported", "reason": "host-method-unsupported"})
+        self.assertEqual(checks["skills"]["skills"], [])
 
     def test_codex_load_errors_cannot_hide_behind_enabled_skills(self) -> None:
         scope = self._scope()

@@ -25,43 +25,51 @@ def _private_path(value: str | None) -> Path | None:
     return path
 
 
-def _observe_registrations(selections, *, home, environ, replacing_launcher):
-    from sbtd_upgrade_hosts import _registration_observations, _same_file_entry
+def _observe_registrations(selections, *, home, environ, replacing_launcher, observation_roots=None):
+    from sbtd_upgrade_hosts import _merge_registration_contexts, _registration_observations, _same_file_entry
 
     host = selections["host"]
     if host not in {"codex", "omp"}:
-        return [], set()
+        return selections["configs"], [], set()
+    roots = selections["projects"] if observation_roots is None else observation_roots
     primary = next((Path(row["path"]) for row in selections["configs"]
                     if row["role"] == "omp-mcp"), None)
     configs, paths = _registration_observations(
-        host, primary, [Path(root) for root in selections["projects"]], home=home, environ=environ,
+        host, primary, [Path(root) for root in roots], home=home, environ=environ,
         replacing_launcher=replacing_launcher,
     )
-    explicit = [Path(row["path"]) for row in selections["configs"]]
-    return [row for row in configs if not any(
-        _same_file_entry(Path(row["path"]), path) for path in explicit
-    )], paths
+    explicit = [{f"{host}_cwds": roots, **row} for row in selections["configs"]]
+    observed = []
+    for row in configs:
+        for owner in explicit:
+            if row["role"] == owner["role"] and _same_file_entry(Path(row["path"]), Path(owner["path"])):
+                _merge_registration_contexts(owner, row)
+                break
+        else:
+            observed.append(row)
+    return explicit, observed, paths
 
 
-def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpose="reset"):
+def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpose="reset", observation_roots=None):
     from sbtd_cleanup_legacy import _home, _inspect_graft, _omp_launch_environment, _retirement
     from sbtd_upgrade_hosts import _has_live_launcher
 
     host = selections["host"]
-    selected = selections
+    context = {}
     if host == "omp":
         home = _home(environ) if home is None else home
-        selected = {**selections, "omp_environ": _omp_launch_environment(home, environ)}
-    report = _inspect_graft(selected, evidence, allow_observer_overlap=purpose != "reset")
-    module = _retirement()
-    if not isinstance(report, dict):
-        raise ContractError("invalid-document", "retirement discovery did not return an object")
-    configs, paths = _observe_registrations(
-        selections, home=home, environ=environ,
+        context["omp_environ"] = _omp_launch_environment(home, environ)
+    explicit, configs, paths = _observe_registrations(
+        selections, home=home, environ=environ, observation_roots=observation_roots,
         replacing_launcher=(
             host == "omp" and purpose == "reset" and _has_live_launcher(selections["retiring_launchers"])
         ),
     )
+    selected = {**selections, "configs": explicit, **context}
+    report = _inspect_graft(selected, evidence, allow_observer_overlap=purpose != "reset")
+    module = _retirement()
+    if not isinstance(report, dict):
+        raise ContractError("invalid-document", "retirement discovery did not return an object")
     if configs:
         observation = module.inspect_retirement(
             selections={**selected, "host": None, "configs": configs, "projects": []},
@@ -88,10 +96,9 @@ def require_reset_launcher_dependencies_clear(target: Path, *, selections, home:
         if live_launcher:
             raise ContractError("scope-conflict", "select the affected Codex or OMP domain before replacing a live legacy launcher")
         return
-    configs, watched = _observe_registrations(
+    explicit, configs, watched = _observe_registrations(
         selections, home=home, environ=environ, replacing_launcher=host == "omp" and live_launcher,
     )
-    explicit = [{f"{host}_cwds": selections["projects"], **row} for row in selections["configs"]]
     watched.update(row["path"] for row in explicit)
     if any(path_contains(Path(name), target) for name in watched):
         raise ContractError("scope-conflict", "the Skill contains a selected host configuration")
@@ -122,16 +129,15 @@ def preview(
     try:
         from sbtd_cleanup_legacy import _domain_paths, _safe_path
 
-        roots = []
-        # A non-reset preflight does not inspect excluded project rules.
-        # Reset still checks them for separately authorized retirement.
-        if action == "reset" or not getattr(args, "skip_project_agents", False):
-            roots = list(dict.fromkeys(
-                _safe_path(Path(value.strip()).expanduser())
-                for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
-            ))
+        # A non-reset preflight skips excluded project rules, not host registrations.
+        include_rules = action == "reset" or not getattr(args, "skip_project_agents", False)
         platform = (getattr(args, "platform", None) or "").strip().lower().replace("_", "-")
         host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
+        selected_projects = list(dict.fromkeys(
+            _safe_path(Path(value.strip()).expanduser())
+            for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
+        )) if host is not None or include_rules else []
+        roots = selected_projects if include_rules else []
         vault = _private_path(getattr(args, "retirement_backup_root", None))
         descriptor = _private_path(getattr(args, "retirement_evidence", None))
         if vault is not None:
@@ -168,6 +174,7 @@ def preview(
         purpose = action if action in {"reset", "check"} else "plan"
         report, render, observed_paths = _onboard_retirement_view(
             selections, evidence, environ=environ, home=home, purpose=purpose,
+            observation_roots=list(map(str, selected_projects)),
         )
         candidates = render["candidates"] if action == "reset" else []
         # A proven project fence is a selective write. Installing a whole
@@ -264,6 +271,10 @@ def preview(
         execution = (inputs, retirement_id) if action == "reset" and not stop else None
         return public, execution, suppressed
     except (ContractError, ValueError, OSError, RuntimeError) as error:
+        if (action == "init" and not getattr(args, "projects_root", None)
+                and isinstance(error, ContractError) and error.code == "toml-reader-unavailable"):
+            return {"status": "unverified", "blocked": False, "items": [], "reason": error.code,
+                    "nextStep": "Install the declared Python dependencies before inspecting or retiring registrations."}, None, set()
         return {"status": "blocked", "blocked": True, "items": [], "reason": getattr(error, "code", "unsafe-retirement-input"),
                 "nextStep": "Preserve existing files; check the selected physical paths and private evidence."}, None, set()
 

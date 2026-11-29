@@ -132,8 +132,22 @@ def _graft_package(value: str) -> bool:
 
 
 def _hook_invokes_removed_runtime(command: str) -> bool:
-    tokens = _retirement()._hook_dependency_tokens(command)
-    return tokens is None or any(
+    retirement = _retirement()
+    tokens = retirement._hook_dependency_tokens(command)
+    if tokens is None:
+        return True
+    message_commands = {"echo"} if os.name == "nt" else {"echo", "printf"}
+    dynamic = "%!\r\n" if os.name == "nt" else "`\r\n"
+    # Literal message arguments are data, not commands. Keep the conservative
+    # check when the shell can evaluate expansions, redirections or other commands.
+    if (
+        tokens and (tokens[0].casefold() if os.name == "nt" else tokens[0]) in message_commands
+        and not any(char in command for char in dynamic)
+        and (os.name == "nt" or "$(" not in command)
+        and not any(token and not token.strip(retirement._HOOK_OPERATORS) for token in tokens[1:])
+    ):
+        return False
+    return any(
         _REMOVED_RUNTIME_TOKEN.search(token) or _removed_executable(token) or _graft_package(token)
         for token in tokens
     )
@@ -956,7 +970,7 @@ def _guard_omp_plugin_registries(
     project: Path | None, plugin_root: Path, home: Path, environ: Mapping[str, str],
     switches: Mapping[str, set[str]], *, enabled_projects: bool,
 ) -> None:
-    from sbtd_omp_sources import _user_enabled, omp_config_root
+    from sbtd_omp_sources import _user_enabled, _workspace_plugin_anchor, omp_config_root
 
     disabled = switches["disabled"]
     legacy = "claude-plugins" not in disabled
@@ -975,10 +989,11 @@ def _guard_omp_plugin_registries(
         elif not enabled_projects:
             _fail("invalid-config", "a relative Claude plugin source needs a selected project")
     if project is not None and enabled_projects:
-        candidates.add(project / ".omp" / registry)
-        legacy_root = omp_config_root(project, environ)
-        if legacy_root.is_relative_to(project):
-            candidates.add(legacy_root / registry)
+        anchor = _workspace_plugin_anchor(project, environ.get("PI_CONFIG_DIR") or ".omp")
+        if anchor is not None:
+            config_dir = omp_config_root(anchor, environ)
+            if config_dir.is_relative_to(anchor):
+                candidates.add(config_dir / registry)
     if any(_lstat(_canonical(path.parent) / path.name) is not None for path in sorted(candidates)):
         _fail("invalid-config", "OMP plugin MCP sources cannot be safely analyzed")
 
@@ -1003,9 +1018,7 @@ def _registration_observations(
             "role": role, "path": key, **({"project_local": True} if local else {}),
         })
         if platform == "omp":
-            cwds = row.setdefault("omp_cwds", [])
-            if claude:
-                row["omp_ignore_cwd"] = True
+            cwds = row.setdefault("omp_claude_cwds" if claude else "omp_cwds", [])
         else:
             cwds = row.setdefault("codex_cwds", [])
         if cwd is not None and str(cwd) not in cwds:
@@ -1089,6 +1102,12 @@ def _registration_observations(
     return configs, paths
 
 
+def _merge_registration_contexts(owner: dict[str, Any], observation: Mapping[str, Any]) -> None:
+    for key in ("codex_cwds", "omp_cwds", "omp_claude_cwds"):
+        if key in observation:
+            owner[key] = sorted(set(owner.get(key, ())) | set(observation[key]))
+
+
 def _selections(
     hosts: Sequence[Mapping[str, Any]],
     vault: str | None,
@@ -1141,8 +1160,7 @@ def _selections(
         for row in registrations:
             prior = domain.setdefault(row["path"], row)
             if prior is not row:
-                cwd_key = "omp_cwds" if platform == "omp" else "codex_cwds"
-                prior[cwd_key] = sorted(set(prior[cwd_key]) | set(row[cwd_key]))
+                _merge_registration_contexts(prior, row)
         if not configs and not projects:
             continue
         selected.append(
@@ -1168,12 +1186,7 @@ def _selections(
                     # belongs only to this explicitly selected config.
                     if selection.setdefault("omp_environ", context["omp_environ"]) != context["omp_environ"]:
                         _fail("scope-conflict", "one selected config has conflicting OMP account contexts")
-                    selection_cwds = owner.get("omp_cwds", [])
-                    owner["omp_cwds"] = sorted(set(selection_cwds) | set(row["omp_cwds"]))
-                    if row.get("omp_ignore_cwd"):
-                        owner["omp_ignore_cwd"] = True
-                else:
-                    owner["codex_cwds"] = sorted(set(owner["codex_cwds"]) | set(row["codex_cwds"]))
+                _merge_registration_contexts(owner, row)
                 break
             else:
                 registrations.append(row)
@@ -1832,8 +1845,6 @@ def _probe_selected_host(
                     if kind != "directory" or snapshot(source / "SKILL.md")["type"] != "file":
                         continue
                     target = active_skills / name
-                    if _lstat(target) is not None:
-                        _fail("skill-identity-unproven", "duplicate Skills cannot share the OMP fixture name")
                     backup_reference(
                         {"path": str(source), "state": snapshot(source)},
                         target,
@@ -1945,7 +1956,7 @@ def _host_entry(
             "reason": error.reason,
             "skills": [],
         }
-        entry["status"] = "unavailable" if error.kind == "unavailable" else "fail"
+        entry["status"] = "fail" if error.kind == "failed" else error.kind
         entry["host"] = {
             "status": "failed" if error.kind == "failed" else error.kind,
             "checks": {

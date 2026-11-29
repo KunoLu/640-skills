@@ -419,6 +419,59 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(code, 0, document)
         self.assertFalse(document["graftRetirement"]["blocked"])
 
+    def test_reset_only_blocks_unbound_omp_interpolation_when_a_launcher_is_live(self):
+        config = self.home / ".omp/agent/mcp.json"
+        config.parent.mkdir(parents=True)
+        original = canonical_json_bytes({"mcpServers": {"ordinary": {
+            "command": "${FIXTURE_INTERPRETER}", "args": ["ordinary.py"],
+        }}})
+        config.write_bytes(original)
+        for live in (True, False):
+            with self.subTest(live=live):
+                if not live:
+                    self.launcher.unlink()
+                code, result = self.cli("plan", "--action", "reset", "--platform", "omp")
+                view = result["graftRetirement"]
+                self.assertEqual((code, view["blocked"]), (2, True) if live else (0, False), view)
+                (item,) = view["items"]
+                self.assertEqual((item["entry"], item["at_risk"], item["write_authority"]), ("ordinary", live, False))
+                self.assertEqual(view["targetsToRetire"], [])
+                self.assertEqual(config.read_bytes(), original)
+
+    def test_reset_observes_native_and_claude_launches_from_the_same_omp_file(self):
+        selected = self.root / "selected"
+        alternate = self.root / "alternate" / "nested"
+        selected.mkdir()
+        alternate.mkdir(parents=True)
+        relative = os.path.relpath(self.launcher, selected)
+        unrelated = Path(os.path.normpath(alternate / relative))
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_bytes(b"inert unselected launcher")
+        agent = self.home / ".omp/agent"
+        agent.mkdir(parents=True)
+        (agent / "config.yml").write_text("enabledProviders: [claude]\n", encoding="utf-8")
+        self.env["CLAUDE_CONFIG_DIR"] = str(agent)
+        config = agent / "mcp.json"
+
+        for project, native_cwd in ((selected, alternate), (alternate, selected)):
+            with self.subTest(project=project):
+                original = canonical_json_bytes({"mcpServers": {"retained": {
+                    "command": sys.executable, "args": [relative], "cwd": str(native_cwd),
+                }}})
+                config.write_bytes(original)
+                code, result = self.cli("plan", "--action", "reset", "--platform", "omp",
+                                        "--projects-root", str(project))
+                view = result["graftRetirement"]
+                self.assertEqual((code, view["blocked"]), (2, True), view)
+                (item,) = view["items"]
+                self.assertEqual(item["path"], str(config))
+                self.assertEqual(Path(os.path.normpath(item["launcher"]["path"])), self.launcher)
+                self.assertTrue(item["at_risk"])
+                self.assertFalse(item["write_authority"])
+                self.assertEqual(view["targetsToRetire"], [])
+                self.assertEqual(config.read_bytes(), original)
+                self.assertTrue(self.launcher.is_file())
+
     @unittest.skipUnless(os.name == "nt", "requires Windows HOME precedence")
     def test_omp_reset_confirmation_uses_userprofile_for_both_preview_and_apply(self):
         different_home = self.root / "different-home"
@@ -520,6 +573,29 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(self.launcher.read_bytes(), original_launcher)
                 self.assertFalse((self.codex / "AGENTS.md").exists())
                 self.assertFalse((selected / ".gitignore").exists())
+
+    def test_skipping_project_agents_does_not_hide_selected_project_registrations(self):
+        project = self.root / "selected"
+        config = project / ".codex/config.toml"
+        config.parent.mkdir(parents=True)
+        original = self.set_server()
+        self.config.unlink()
+        config.write_bytes(original)
+        self.launcher.unlink()
+        rules = project / "AGENTS.md"
+        rules.write_bytes(b"<!-- graft:start -->\nUnselected rules fence.\n<!-- graft:end -->\n")
+        args = ("--platform", "codex", "--projects-root", str(project), "--skip-project-agents")
+        for command in (("check",), ("plan", "--action", "init")):
+            with self.subTest(command=command):
+                code, result = self.cli(*command, *args)
+                view = result["graftRetirement"]
+                self.assertEqual(code, 0, view)
+                (item,) = view["items"]
+                self.assertEqual((item["path"], item["status"]), (str(config), "dangling"))
+                self.assertFalse(item["global_effect"])
+                self.assertFalse(item["write_authority"])
+                self.assertEqual(view["targetsToRetire"], [])
+                self.assertEqual(config.read_bytes(), original)
 
     def test_claude_check_and_plan_accept_nested_project_selection(self):
         parent = self.root / "project"

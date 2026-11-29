@@ -128,7 +128,7 @@ python scripts/onboard.py cleanup-legacy --phase apply \
   --plan "${PLAN_PATH:?}" --confirm-cleanup "${PLAN_ID:?}" --json
 ```
 
-单独决定回退时，将 `RECEIPT_PATH` 设为上述 apply 返回的 `cleanup_legacy.receipt_path`：
+回退前先核对 apply 回执中**所有成功的变更**。若为混合清理，下列命令也会恢复符合条件的非 Graft 变更，并非只撤销 Graft 退役。只有同意整个恢复集合才继续。将 `RECEIPT_PATH` 设为所选 apply 返回的 `cleanup_legacy.receipt_path`：
 
 ```bash
 python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}" \
@@ -145,7 +145,7 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 升级计划包含同一份 `graftRetirement` 披露。用既有升级确认来确认那份已显示的计划。升级成功不是清理同意。升级没有 `--retirement-evidence` 参数。退役只通过升级 scope 里的 `retirement_evidence` 回执绑定声明，并使用普通的单一私有 `backup_root`。不要传递未注册的参数。通用 `upgrade verify --probe` 和安装器能力探针保留；它们不启动 Graft，也不是宿主验收。
 
-仍含 `build-graft` 或 `configure-graft` 的密封迁移计划以 `unsupported-in-rc.3` fail-closed。重新生成计划。历史 `migration verify` 只在已安装签名把该精确前驱绑定到当前执行后继时读取旧回执。签名缺失或错误为 `version-conflict`。verify 保持只读，不重跑 smoke，也不启动 Graft。它比对记录的字节和已签名的写后模式。字节或可信模式不一致为 `drifted`；两者都匹配为 `verified`；字节匹配但没有可信写后权限证据为 `not-verified`。其他资源继续核验。这些结果都不授予写入权。曾经成功的 rc.2 部署，不能仅凭当时成功就视为可核验。新的迁移 deploy 和 reconcile 不运行 Graft CLI。执行代码实际做本地部署检查时，那是可信的只读 `check-projects`，外加对密封目标的复核。它不是业务 API、宿主或模型验收。本节不宣称该检查已通过。
+仍含 `build-graft` 或 `configure-graft` 的密封迁移计划以 `unsupported-in-rc.3` 拒绝执行，须重新生成。历史 `migration verify` 要求签名将精确前驱绑定到当前执行后继，否则返回 `version-conflict`。它不重跑 smoke，也不启动 Graft。普通文件的字节和可信写后 POSIX 模式都匹配时可判 `verified`；已证明的不一致为 `drifted`。字节匹配但缺少权限证据为 `not-verified`。图树的内容和根目录模式都匹配，**不能证明子项权限**。其他资源继续核验，结果不授予写入权。新的部署和调和使用本地只读 `check-projects` 并复核密封目标；这不是业务 API、宿主或模型验收。
 
 `migration --phase verify --post-write-attestation <private-file>` 只接受可信签发方针对该部署及资源的既有附证。签名绑定的写后模式、after 状态与 `observed_at` 必须对应原执行窗口；运行时沿革另行验签。操作人不得事后补签或传入自选信任公钥。rc.2 仅含字节的回执不能证明权限；字节匹配但缺可信权限证据时仍为 `not-verified`。任何核验结果都不授权写入。
 

@@ -123,19 +123,27 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertFalse(hasattr(sbtd_deployment, name), name)
 
     def test_public_init_refuses_a_bound_historical_deployment_before_writes(self):
+        from tests.test_sbtd_followup_batch import _failed_copy
+
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             built = build_completed_historical(base, drift=False)
             manifest = load_document(built["manifest_path"].read_bytes(), "manifest")
             applied = load_document(built["apply_path"].read_bytes(), "apply_receipt")
             validate_declared_bindings(manifest, {"apply_receipt": applied})
+            failed_path = _failed_copy(
+                built["apply_path"], "apply_receipt", built["evidence"] / "failed-apply.json",
+            )
+            failed = load_document(failed_path.read_bytes(), "apply_receipt")
+            validate_declared_bindings(manifest, {"apply_receipt": failed})
+            self.assertEqual(failed["payload"]["status"], "failed")
             output = built["evidence"] / "new-deployment.json"
             before = snapshot(base)
             argv = [
                 str(SCRIPTS / "onboard.py"), "init-projects", "--yes", "--json",
                 "--projects-root", ",".join(map(str, built["roots"])),
                 "--migration-manifest", str(built["manifest_path"]),
-                "--migration-apply-receipt", str(built["apply_path"]),
+                "--migration-apply-receipt", str(failed_path),
                 "--deployment-evidence-out", str(output),
             ]
             with (
@@ -144,6 +152,7 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as stdout,
             ):
                 self.assertEqual(onboard_main(), 2)
+            argv[argv.index("--migration-apply-receipt") + 1] = str(built["apply_path"])
             with (
                 mock.patch.dict(os.environ, built["environment"]),
                 mock.patch.object(sys, "argv", [arg for arg in argv if arg != "--json"]),
@@ -695,6 +704,34 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(code, 0, verified)
                 self.assertEqual({path: snapshot(path) for path in before}, before)
 
+    def test_zero_write_deploy_refuses_unsigned_agents_disappearance_after_smoke(self):
+        from sbtd_deployment_smoke import run_project_smoke
+
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+
+            def remove_after_smoke(*args, **kwargs):
+                refs = run_project_smoke(*args, **kwargs)
+                batch.agents.unlink()
+                return refs
+
+            with mock.patch.dict(os.environ, batch.environment):
+                mode = "init-projects"
+                manifest = batch.plan(deployment_mode=mode)
+                project, = manifest["payload"]["projects"]
+                self.assertIsNone(project.get("agents_no_touch"))
+                self.assertFalse(any(op["phase"] == "deploy" for op in project["private_operations"]))
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                output = batch.evidence / "deployment.json"
+                context = batch.load(manifest_path, apply_path, output, mode=mode)
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=remove_after_smoke):
+                    deployed, code = execute_migration_deployment(context)
+            self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+            self.assertEqual(deployed["operationResults"], [])
+            self.assertIsNone(deployed["deploymentEvidence"])
+            self.assertFalse(output.exists())
+            self.assertFalse(batch.agents.exists())
+
     def test_project_only_deploy_and_reconcile_ignore_unselected_host_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -984,10 +1021,47 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertEqual(observed["evidence"]["payload"]["status"], "succeeded")
             assert_proof_intact(self, proof)
 
+    def test_followup_reserves_absent_registrations_in_predecessor_codex_home(self):
+        from sbtd_migration_files import require_private_directory
+        from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            fixture = FollowupMigration(base, via_successor=False)
+            fixture.environment.update(PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"))
+            sealed_home = require_private_directory(Path(fixture.environment["CODEX_HOME"]), create=True)
+            fixture.build()
+            fixture.environment["CODEX_HOME"] = str(fixture.home / "current-codex")
+            fixture.followup_evidence = sealed_home
+            followup = fixture.plan_followup()
+            self.assertNotIn(str(sealed_home), {scope["path"] for scope in followup["payload"]["shared_roots"]})
+            applied, code, manifest_path = fixture.apply_followup(followup)
+            self.assertEqual(code, 0, applied)
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            apply_path = sealed_home / f"apply-{apply_id}.json"
+            before = snapshot(base)
+
+            with mock.patch.dict(os.environ, fixture.environment):
+                for name in ("config.toml", "hooks.json"):
+                    path = sealed_home / name
+                    with self.subTest(registration=name):
+                        self.assertFalse(path.exists())
+                        with self.assertRaises(ContractError) as deploy:
+                            fixture.execute_deployment(manifest_path, apply_path, path)
+                        self.assertEqual(deploy.exception.code, "private-scope")
+                        with self.assertRaises(ContractError) as reconcile:
+                            reconcile_deployment(
+                                manifest_path, apply_path, sealed_home / "missing.json", path, confirmed=True,
+                            )
+                        self.assertEqual(reconcile.exception.code, "private-scope")
+            self.assertEqual(snapshot(base), before)
+
     def test_followup_refuses_to_strand_live_registration_before_any_write(self):
         from dataclasses import replace
 
         from sbtd_deployment import _installation_templates
+        from sbtd_migration_files import _stage_tree
         from tests.test_sbtd_followup_batch import FollowupMigration, assert_proof_intact
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1045,6 +1119,42 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     self.assertIsNone(result["deploymentEvidence"])
                     self.assertEqual(snapshot(base), before)
                     config.unlink()
+            assert_proof_intact(self, proof)
+
+            followup = fixture.plan_followup()
+            applied, code, manifest_path = fixture.apply_followup(followup, name="staging-plan.json")
+            self.assertEqual(code, 0, applied)
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
+            replacement, = [
+                op for op in followup["payload"]["shared_operations"]
+                if op["target"] == str(launcher.parents[1])
+            ]
+
+            config, entry = registrations[-1]
+            registration = canonical_json_bytes({"mcpServers": {"retained": entry}})
+            original = snapshot(launcher.parents[1])
+
+            def register_during_staging(source, state, parent):
+                stage = _stage_tree(source, state, parent)
+                if source == Path(replacement["change"]["source_ref"]["path"]) and parent == launcher.parents[2]:
+                    config.write_bytes(registration)
+                return stage
+
+            with mock.patch("sbtd_migration_files._stage_tree", side_effect=register_during_staging):
+                partial, code, output = fixture.deploy_followup(manifest_path, apply_path)
+            self.assertEqual((code, partial["status"]), (5, "failed"), partial)
+            saved = load_document(output.read_bytes(), "deployment_evidence")
+            rows = _result_index(saved)
+            self.assertTrue(any(
+                row["status"] == "succeeded" and row["before"] != row["after"] for row in rows.values()
+            ))
+            attempt = rows[replacement["resource_id"]]
+            self.assertEqual((attempt["status"], attempt["before"], attempt["after"]), ("failed", original, original))
+            self.assertEqual(snapshot(Path(attempt["backup_ref"]["path"])), original)
+            self.assertEqual(snapshot(launcher.parents[1]), original)
+            self.assertEqual(config.read_bytes(), registration)
+            self.assertEqual({row["resource_id"]: row for row in partial["operationResults"]}, rows)
             assert_proof_intact(self, proof)
 
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):

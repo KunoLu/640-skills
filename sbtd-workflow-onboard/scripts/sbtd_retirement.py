@@ -72,7 +72,11 @@ _ROW_OPTIONAL = frozenset({
     "mode_before", "mode_after", "windows_acl_digest", "windows_acl_digest_after",
     "posix_owner", "posix_owner_after",
 })
-_FENCE_BODY_SHA = "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9"
+# Exact bodies read from the released producer assets and stripped by the producer.
+_FENCE_BODY_SHAS = frozenset({
+    "8fae5c5517be8fd263af5443ac16918e9c9993c1af205cedfd4a4421a6ff12dd",  # v2.1.0
+    "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9",  # v2.2.0-rc.2
+})
 # v2.2.0-rc.2 AGENTS.project.md plus the producer's separating newline.
 _RC2_FENCE_PREFIX_SHA = "aad02ce66a32aa03dbaa793615ca0c34fd3730e67cd2adeb98b58dadec453f92"
 _FENCE_START = "<!-- graft:start -->"
@@ -119,10 +123,10 @@ __all__ = [
 @dataclass(frozen=True)
 class _OmpObservation:
     environ: Mapping[str, str]
-    cwds: tuple[Path, ...]
+    cwds: tuple[Path, ...] | None
     config_dir: Path
-    ignore_cwd: bool
     native_codex: bool
+    claude_cwds: tuple[Path, ...] | None = None
 
 
 def _fail(code: str, message: str) -> None:
@@ -361,7 +365,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         if (
             not isinstance(item, Mapping)
             or not {"role", "path"} <= set(item)
-            or set(item) - {"role", "path", "aliases", "project_local", "omp_cwds", "omp_ignore_cwd", "codex_cwds"}
+            or set(item) - {"role", "path", "aliases", "project_local", "omp_cwds", "omp_claude_cwds", "codex_cwds"}
         ):
             _fail("invalid-argument", "a selected config must name its role and path")
         role = item.get("role")
@@ -379,16 +383,22 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         ):
             _fail("invalid-argument", "Codex observation needs absolute session directories")
         observation = None
+        if "omp_claude_cwds" in item and role != "omp-mcp":
+            _fail("invalid-argument", "Claude observation requires an OMP JSON input")
         if omp_environ is not None and (role == "omp-mcp" or role == "codex-mcp" and "omp_cwds" in item):
-            cwds = item.get("omp_cwds", ())
-            ignore_cwd = item.get("omp_ignore_cwd", False)
-            if isinstance(cwds, (str, bytes)) or not isinstance(cwds, Sequence) or type(ignore_cwd) is not bool:
-                _fail("invalid-argument", "OMP observation needs absolute session directories")
+            cwd_groups = {}
+            for field in ("omp_cwds", "omp_claude_cwds"):
+                if field not in item:
+                    continue
+                cwds = item[field]
+                if isinstance(cwds, (str, bytes)) or not isinstance(cwds, Sequence):
+                    _fail("invalid-argument", "OMP observation needs absolute session directories")
+                cwd_groups[field] = tuple(_as_path(cwd, "OMP session cwd") for cwd in cwds)
             observation = _OmpObservation(
-                omp_environ, tuple(_as_path(cwd, "OMP session cwd") for cwd in cwds),
-                path.parent, ignore_cwd, host == "codex",
+                omp_environ, cwd_groups.get("omp_cwds", None if cwd_groups else ()),
+                path.parent, host == "codex", claude_cwds=cwd_groups.get("omp_claude_cwds"),
             )
-        elif "omp_cwds" in item or "omp_ignore_cwd" in item:
+        elif "omp_cwds" in item or "omp_claude_cwds" in item:
             _fail("invalid-argument", "OMP observation needs a selected environment")
         aliases = item.get("aliases", ())
         if isinstance(aliases, (str, bytes)) or not isinstance(aliases, Sequence):
@@ -1259,12 +1269,14 @@ def _toml_document(raw: bytes) -> dict[str, Any]:
     if not raw.strip():
         return {}
     try:
-        import tomlkit
-    except ImportError:
-        _fail("runtime-unavailable", "the TOML parser is unavailable")
-        raise AssertionError
+        from tomllib import loads
+    except ImportError:  # Python 3.10: use the package's declared TOML reader.
+        try:
+            from tomlkit import loads
+        except ImportError:
+            _fail("toml-reader-unavailable", "the TOML reader is unavailable")
     try:
-        document = tomlkit.parse(raw.decode("utf-8"))
+        document = loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         _fail("invalid-config", "a selected file is not strict TOML")
         raise AssertionError
@@ -1328,16 +1340,26 @@ def _foreign_same(before: Mapping[str, Any], after: Mapping[str, Any], table: st
     return all(_same_value(_plain(before[key]), _plain(after[key])) for key in before_keys)
 
 
-def _attribute_mcp(before: bytes | None, after: bytes, *, omp: bool, toml: bool) -> tuple[list[tuple[str, str]], bool] | None:
+def _attribute_mcp(
+    before: bytes | None, after: bytes, *, omp: bool, toml: bool, fixed_additions_only: bool = False,
+) -> tuple[list[tuple[str, str]], bool] | None:
     after_document = _toml_document(after) if toml else _json_document(after, omp=omp)
     table = _table_key(after_document, omp=omp)
+    disabled: Sequence[str] = ()
+    if fixed_additions_only:
+        if toml and table != "mcp_servers":
+            return None
+        if omp and (blocked := after_document.get("disabledServers")) is not None:
+            if not isinstance(blocked, list) or any(not isinstance(key, str) for key in blocked):
+                return None
+            disabled = blocked
     after_servers = _servers(after_document, omp=omp)
     if before is None:
         if set(after_document) - {table}:
             return None
         managed = []
         for key, entry in after_servers.items():
-            if not isinstance(entry, Mapping):
+            if not isinstance(entry, Mapping) or fixed_additions_only and (key == _GLOBAL_KEY or key in disabled):
                 return None
             launcher = _mcp_launcher(key, _plain(entry), omp=omp)
             if launcher is None:
@@ -1363,9 +1385,13 @@ def _attribute_mcp(before: bytes | None, after: bytes, *, omp: bool, toml: bool)
             continue
         if _same_value(_plain(previous), plain):
             continue
+        if fixed_additions_only and (key == _GLOBAL_KEY or key in before_servers or key in disabled):
+            return None
         attributable.append((key, launcher))
     for key, entry in before_servers.items():
-        if key not in after_servers and _mcp_launcher(key, _plain(entry) if isinstance(entry, Mapping) else {}, omp=omp) is None:
+        if key not in after_servers and (
+            fixed_additions_only or _mcp_launcher(key, _plain(entry) if isinstance(entry, Mapping) else {}, omp=omp) is None
+        ):
             return None
     if table not in before_document and table in after_document and not attributable:
         return None
@@ -1457,7 +1483,8 @@ def _rc2_normalized_hook(
 ) -> bool:
     if (
         event not in _RC2_HOOK_METADATA or old_handler.get("type") != "command"
-        or _owned_hook_command(old_handler) != command
+        or old_handler.get("command") != command
+        or old_handler.keys() - {"type", "command", "commandWindows", "timeout"}
         or (_hook_argv(command) or [])[1:3] != list(_FLAGS)
     ):
         return False
@@ -1520,19 +1547,26 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
             return None
         # rc.2 can rewrite the matcher and normalize a single owned handler in place.
         rewrites = set()
-        for old_group, new_group in zip(previous, current):
+        old_commands = Counter(
+            command for group in previous for hook in group.get("hooks", [])
+            if isinstance(command := hook.get("command"), str)
+        )
+        compared_previous = list(previous)
+        for index, (old_group, new_group) in enumerate(zip(previous, current)):
             old_handlers = old_group.get("hooks", [])
             handlers = new_group.get("hooks", [])
             if len(old_handlers) != 1 or len(handlers) != 1 or _same_value(old_group, new_group):
                 continue
             command = _owned_hook_command(handlers[0])
             if (
-                command is not None and previous_counts[command] == current_counts[command] == 1
+                command is not None and old_commands[command] == current_counts[command] == 1
                 and (_same_value(old_handlers, handlers) or _rc2_normalized_hook(event, old_handlers[0], new_group, command))
             ):
                 rewrites.add(command)
+                # An override was foreign until this exact recorded rewrite.
+                compared_previous[index] = new_group
         unchanged = shared - rewrites
-        if not _same_value(_retained_hook_groups(previous, unchanged), _retained_hook_groups(current, unchanged)):
+        if not _same_value(_retained_hook_groups(compared_previous, unchanged), _retained_hook_groups(current, unchanged)):
             return None
         for command in current_commands:
             if command in unchanged:
@@ -1576,7 +1610,7 @@ def _pinned_fence_span(text: str) -> tuple[int, int] | None:
         return None
     start, end = span
     inner = text[start + len(_FENCE_START):end - len(_FENCE_END)]
-    if inner.startswith("\n") and inner.endswith("\n") and _sha(inner[1:-1].encode()) == _FENCE_BODY_SHA:
+    if inner.startswith("\n") and inner.endswith("\n") and _sha(inner[1:-1].encode()) in _FENCE_BODY_SHAS:
         return span
     return None
 
@@ -1804,13 +1838,17 @@ def _proof_for(proofs: Sequence[Mapping[str, Any]], target: str) -> Mapping[str,
         steps.append(step)
     if len(steps) == 1:
         return steps[0]
-    # Multiple hook runs may extend one file. Consume every edge of one unique,
+    # Hook and fixed-root MCP runs can extend a file. Consume every edge of one unique,
     # acyclic chain; a fork, merge, disconnected edge or cycle proves nothing.
     before = {step["before"]["checksum"]: step for step in steps}
     after = {step["after"]["checksum"] for step in steps}
     starts = before.keys() - after
+    role = steps[0]["role"]
     if (
-        any(step["role"] != "codex-hooks" for step in steps)
+        role not in _ROLES or any(step["role"] != role for step in steps)
+        or (role != "codex-hooks" and any(
+            step["kind"] not in {"operation-results", "manifest-deployment"} for step in steps
+        ))
         or len(before) != len(steps) or len(after) != len(steps) or len(starts) != 1
     ):
         return {"conflict": True}
@@ -1828,6 +1866,27 @@ def _proof_for(proofs: Sequence[Mapping[str, Any]], target: str) -> Mapping[str,
         "paths": tuple(dict.fromkeys(path for step in chain for path in step["paths"])),
         "chain": chain,
     }
+
+
+def _matches_proof_chain(
+    chain: Sequence[Mapping[str, Any]], original: bytes | None, live: bytes, path: Path,
+) -> bool:
+    role = chain[0]["role"]
+
+    def matches(before: bytes | None, after: bytes) -> bool:
+        if role == "codex-hooks":
+            return _attribute_hooks(before, after) is not None
+        attributed = _attribute_mcp(
+            before, after, omp=role == "omp-mcp", toml=role == "codex-mcp", fixed_additions_only=True,
+        )
+        return bool(attributed and attributed[0])
+
+    for step in chain[1:]:
+        intermediate = _read_proof_backup(step, path)
+        if not matches(original, intermediate):
+            return False
+        original = intermediate
+    return matches(original, live)
 
 
 def _launcher_paths(launcher: str) -> set[str]:
@@ -1951,7 +2010,7 @@ def _omp_launch_args(args: Sequence[Any]) -> Iterator[str]:
 
 def _omp_dependency(
     entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *,
-    inherited_codex: bool, replacement_roots: Sequence[Path],
+    inherited_codex: bool, replacement_roots: Sequence[Path], session_cwds: Sequence[Path], ignore_cwd: bool,
 ) -> tuple[str | None, bool]:
     """Resolve only launch tokens, using no ambient environment or shell."""
     if entry.get("type") in ("http", "sse") or (inherited_codex and entry.get("url")):
@@ -1960,7 +2019,7 @@ def _omp_dependency(
     args = args if isinstance(args, list) else ()
     command = entry.get("command")
     values = [command, *(args if inherited_codex else _omp_launch_args(args))]
-    cwd = None if observation.ignore_cwd else entry.get("cwd")
+    cwd = None if ignore_cwd else entry.get("cwd")
     unresolved = False
     cwd_unresolved = False
     if inherited_codex:
@@ -1984,7 +2043,7 @@ def _omp_dependency(
         cwds = (cwd,)
     elif not cwd_unresolved:
         relative = cwd if isinstance(cwd, str) else ""
-        cwds = tuple(os.path.normpath(root / relative) for root in observation.cwds)
+        cwds = tuple(os.path.normpath(root / relative) for root in session_cwds)
     return _launcher_token(
         values, retiring, cwds=cwds, replacement_roots=replacement_roots,
         # Standalone cleanup must preserve a matching registration even when no
@@ -1996,6 +2055,7 @@ def _omp_dependency(
 def _watch(
     raw: bytes, role: str, retiring: set[str], *, observation: _OmpObservation | None = None,
     codex_cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
+    observe_named: bool = False,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     """Split producer-shaped launchers from token hits. A name is not ownership."""
     recognized: list[tuple[str, str]] = []
@@ -2033,9 +2093,21 @@ def _watch(
             recognized.append((key, launcher))
             continue
         if observation is not None:
-            launcher, unresolved = _omp_dependency(
-                plain, retiring, observation, inherited_codex=not omp, replacement_roots=replacement_roots,
-            )
+            launcher = None
+            unresolved = False
+            for cwds, ignore_cwd in ((observation.cwds, False), (observation.claude_cwds, True)):
+                if cwds is None:
+                    continue
+                candidate, unknown = _omp_dependency(
+                    plain, retiring, observation, inherited_codex=not omp, replacement_roots=replacement_roots,
+                    session_cwds=cwds, ignore_cwd=ignore_cwd,
+                )
+                unresolved |= unknown
+                if candidate and _points_at_retiring(candidate, retiring, replacement_roots=replacement_roots):
+                    launcher = candidate
+                    break
+                if candidate and (launcher is None or _presence(candidate) == "absent"):
+                    launcher = candidate
             if launcher is not None or unresolved:
                 pointed.append((key, launcher))
             if launcher is not None or unresolved or not observation.native_codex:
@@ -2048,7 +2120,9 @@ def _watch(
         cwds = (cwd,) if _abs(cwd) else codex_cwds
         if isinstance(cwd, str) and cwd and not _abs(cwd):
             cwds = tuple(os.path.join(root, cwd) for root in cwds)
-        launcher = _launcher_token(values, retiring, cwds=cwds, replacement_roots=replacement_roots)
+        launcher = _launcher_token(
+            values, retiring, cwds=cwds, replacement_roots=replacement_roots, observe_named=observe_named,
+        )
         if launcher:
             pointed.append((key, launcher))
     return recognized, pointed
@@ -2265,6 +2339,7 @@ def _classify_file(
     observation: _OmpObservation | None = None,
     codex_cwds: Sequence[str] = (),
     replacement_roots: Sequence[Path] = (),
+    live_replacement: bool = False,
 ) -> list[dict[str, Any]]:
     mode = _mode(path)
     live = {"type": "file", "checksum": _sha(raw)}
@@ -2278,16 +2353,6 @@ def _classify_file(
             proof = {"conflict": True}
     if role == "codex-hooks":
         attributed = _attribute_hooks(original, raw)
-        if proof and proof.get("chain") and proof["after"] == live:
-            previous = original
-            for step in proof["chain"][1:]:
-                intermediate = _read_proof_backup(step, path)
-                if _attribute_hooks(previous, intermediate) is None:
-                    proof = {"conflict": True}
-                    break
-                previous = intermediate
-            if not proof.get("conflict") and _attribute_hooks(previous, raw) is None:
-                proof = {"conflict": True}
     elif role == "agents-fence":
         fence = _retire_fence(original, raw)
         if fence is None and proof and proof.get("fence_manifest") and proof["after"] == live:
@@ -2310,6 +2375,11 @@ def _classify_file(
         attributed = None if fence is None else ([("graft-fence", "")], fence[1])
     else:
         attributed = _attribute_mcp(original, raw, omp=omp, toml=toml)
+    if (
+        proof and proof.get("chain") and proof["after"] == live
+        and not _matches_proof_chain(proof["chain"], original, raw, path)
+    ):
+        proof = {"conflict": True}
     entries = attributed[0] if attributed else []
     created_only = bool(attributed and attributed[1])
     proven = bool(
@@ -2333,6 +2403,7 @@ def _classify_file(
             proven = False
     recognized_live, pointed = _watch(
         raw, role, retiring, observation=observation, codex_cwds=codex_cwds, replacement_roots=replacement_roots,
+        observe_named=not (retiring or replacement_roots),
     )
     shown = {entry: launcher for entry, launcher in recognized_live}
     shown.update({entry: launcher for entry, launcher in pointed})
@@ -2350,7 +2421,7 @@ def _classify_file(
         if proven and (not upgrade_launcher or not launcher or upgrade_launcher == launcher)
     }
     unresolved = {entry for entry, launcher in pointed if launcher is None}
-    risks = (unresolved if retiring or replacement_roots else set()) | {
+    risks = (unresolved if live_replacement else set()) | {
         entry for entry, launcher in shown.items()
         if launcher and (_points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
                          or _presence(launcher) == "absent")
@@ -2478,6 +2549,10 @@ def inspect_retirement(
     proofs, descriptor = _load_evidence(evidence, parsed, vault)
     retiring = _retiring_paths(parsed["retiring_launchers"])
     replacement_roots = tuple(map(Path, parsed["replacement_roots"]))
+    # Unbound interpolation is a risk only when the planned work could withdraw a live launcher.
+    possible_launchers = set(parsed["retiring_launchers"])
+    possible_launchers.update(str(root / LEGACY_LAUNCHER_RELATIVE) for root in replacement_roots)
+    live_replacement = any(_presence(path) != "absent" for path in possible_launchers)
     items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     for config in parsed["configs"]:
@@ -2490,6 +2565,7 @@ def inspect_retirement(
                 None if config["project_local"] else _proof_for(proofs, str(config["path"])),
                 retiring, errors, project_local=config["project_local"], observation=config["omp_observation"],
                 codex_cwds=config["codex_cwds"], replacement_roots=replacement_roots,
+                live_replacement=live_replacement,
             ))
         except ContractError as error:
             if error.code != "invalid-config":

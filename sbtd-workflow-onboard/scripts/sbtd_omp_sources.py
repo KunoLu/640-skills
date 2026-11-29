@@ -445,6 +445,13 @@ def _append_source(
         )
 
 
+def _workspace_plugin_anchor(root: Path, config_name: str) -> Path | None:
+    ancestry = (root, *root.parents)
+    return next(
+        (path for path in ancestry if (path / config_name).is_dir()), None,
+    ) or next((path for path in ancestry if (path / ".git").exists()), None)
+
+
 def _guard_claude_plugin_sources(
     roots: Sequence[Path],
     home: Path,
@@ -474,12 +481,7 @@ def _guard_claude_plugin_sources(
             xdg_root = xdg_root / "profiles" / profile
         registries.add(xdg_root / "plugins/installed_plugins.json")
     for root in roots:
-        ancestry = (root, *root.parents)
-        anchor = next(
-            (path for path in ancestry if (path / config_name).is_dir()), None
-        )
-        if anchor is None:
-            anchor = next((path for path in ancestry if (path / ".git").exists()), None)
+        anchor = _workspace_plugin_anchor(root, config_name)
         if anchor is not None:
             registries.add(anchor / config_name / "plugins/installed_plugins.json")
     for path in sorted(registries):

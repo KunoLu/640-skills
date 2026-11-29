@@ -1198,6 +1198,8 @@ def _bind_followup_predecessor(
             _fail("followup-conflict", "current-state reconciliation is not a historical Graft write receipt")
         _bind_legacy_d7(prev_manifest)
         validate_deployment_declarations(prev_payload, readonly_legacy=True)
+        if contracts.archived_installation_omissions(prev_payload):
+            _fail("followup-conflict", "historical predecessor has unproven installation omissions")
     _check_source_backups(prev_manifest)
     _check_stage_backups(
         {
@@ -1477,12 +1479,17 @@ def _bound_followup_retirement(
 
 
 def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> None:
-    """Recheck standalone proof and live state just before writing or publishing."""
-    if (manifest["payload"].get("followup") or {}).get("retirement") is not None:
-        predecessor, _, deployment, _, cleanup, _ = _verify_followup_predecessor(manifest)
-        retired = _bound_followup_retirement(manifest, predecessor, deployment, cleanup)
-        targets = {operation["target"] for operation in contracts._manifest_operations(manifest["payload"])}
-        _require_retirement_read_only(retired, targets)
+    """Re-prove the live predecessors, including any bound retirement, at the gate."""
+    payload = manifest["payload"]
+    if payload.get("followup") is None:
+        return
+    predecessor, applied, deployment, _, cleanup, ancestors = _verify_followup_predecessor(manifest)
+    retired = _bound_followup_retirement(manifest, predecessor, deployment, cleanup)
+    _check_followup_predecessor_outcomes(
+        _followup_outcome_chain(predecessor, applied, deployment, cleanup, ancestors),
+        overwritten={operation["target"] for operation in contracts._manifest_operations(payload)},
+        retired=retired,
+    )
 
 
 def _require_retirement_read_only(

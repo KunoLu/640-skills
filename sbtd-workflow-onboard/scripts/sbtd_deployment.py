@@ -13,9 +13,10 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -209,8 +210,6 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
             _fail("scope-conflict", "the MCP resource must bind one sealed Codex HOME")
         if len(hooks) > 1 or (hooks and hooks[0] != str(codex_home / "hooks.json")):
             _fail("scope-conflict", "at most one hook resource may bind the sealed Codex HOME")
-        if omp_homes and len(omp_rules) != 1:
-            _fail("semantic-violation", "the archived OMP global rules role is missing or altered")
     else:
         # MCP discovery uses its own agent directory. The rc.2 installer
         # could resolve the rule mirror under a separately recorded OMP HOME.
@@ -220,10 +219,9 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
         inputs = {Path(reference["path"]) for reference in declaration["inputs"]}
         if not all(target.with_name(name) in inputs for name in ("config.yml", "config.yaml", ".mcp.json")):
             _fail("scope-conflict", "the archived OMP inputs must bind the selected MCP siblings")
-        if len(omp_rules) != 1:
-            _fail("semantic-violation", "the complete archived global rules set is missing or altered")
-    required_rules.update(omp_rules)
-    if declared_rules != required_rules:
+    # rc.2 omitted an OMP rules copy if its resolved target was the Codex
+    # rules file. It preserved the OMP scope but recorded no alias evidence.
+    if len(omp_rules) > 1 or declared_rules != (required_rules | omp_rules):
         _fail("semantic-violation", "the complete archived global rules set is missing or altered")
 
     # Validate the recorded installation sources without reading an old package.
@@ -411,6 +409,7 @@ def execute_resource(
     root: Path,
     private_root: Path,
     backup_path: Path,
+    before_withdrawal: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """One observed resource result; caller persists cumulative stage evidence."""
     if graft_operation(operation):
@@ -477,18 +476,21 @@ def execute_resource(
                 before,
                 scope=root,
                 backup_ref=result.get("backup_ref"),
+                before_withdrawal=before_withdrawal,
             )
         after = snapshot(target)
         if approved_after is not None and after != approved_after:
             _fail("state-conflict", "the written project AGENTS differs from its signed body")
         result.update(status="succeeded", after=after, error=None)
-    except (contracts.ContractError, OSError, RuntimeError):
+    except (contracts.ContractError, OSError, RuntimeError) as error:
         result["status"] = "failed" if started else "blocked"
         result["error"] = (
             "deployment resource execution failed"
             if started
             else "deployment resource precondition failed"
         )
+        if isinstance(error, contracts.ContractError) and error.code == _LAUNCHER_DEPENDENCY[0]:
+            result["error"] = _LAUNCHER_DEPENDENCY[1]
         try:
             after = snapshot(target)
             # Recovery must not use another writer's bytes as a restore baseline.
@@ -1409,6 +1411,7 @@ def load_deployment_context(
             "migration deployment is supported only by init and init-projects",
         )
     manifest, manifest_raw = _private_document(manifest_path, "manifest", for_execution=True)
+    reject_legacy_execution(manifest["payload"])
     applied, apply_raw = _private_document(apply_path, "apply_receipt")
     previous = None
     documents = {"apply_receipt": applied}
@@ -1474,10 +1477,7 @@ def load_deployment_context(
     declaration = manifest["payload"]["deployment"]
     if declaration is None or declaration["mode"] != mode:
         _fail("scope-conflict", "the init entry must match the sealed deployment scope")
-    reject_legacy_execution(manifest["payload"])
-    if hooks_authorized or any(
-        operation["selector"] == "graft-hooks" for operation in operations
-    ):
+    if hooks_authorized:
         _fail(*_UNSUPPORTED)
     if mode == "init-projects":
         _require_project_only_evidence_name(output_path, private)
@@ -1784,6 +1784,7 @@ def save_deployment_evidence(
     for reference in (*provenance, *context.no_touch_refs):
         _check_reference(reference)
     require_retained_batch_trees(context.manifest["payload"])
+    _check_project_agents_declarations(context.manifest["payload"])
     save_document(
         context.output_path, evidence, private_root=context.manifest_path.parent
     )
@@ -1916,19 +1917,8 @@ def run_completed_smokes(
 
 def _require_followup_launcher_dependencies_clear(
     payload: Mapping[str, Any],
-    operations: Sequence[Mapping[str, Any]],
-    prior: Mapping[str, Mapping[str, Any]],
-    expected_before: Mapping[str, Mapping[str, Any]],
+    replacement_roots: Sequence[Path],
 ) -> None:
-    replacement_roots = tuple(
-        Path(operation["target"])
-        for operation in operations
-        if operation["change"]["kind"] == "copy-directory"
-        and Path(operation["target"]).name == "sbtd-workflow-onboard"
-        and prior.get(operation["resource_id"], {}).get("status") != "succeeded"
-        and expected_before[operation["resource_id"]]["type"] == "directory"
-        and expected_before[operation["resource_id"]] != operation["change"]["source_ref"]["state"]
-    )
     if not replacement_roots:
         return
     from onboard import user_home
@@ -1942,17 +1932,21 @@ def _require_followup_launcher_dependencies_clear(
     # domain and projects are in scope. Observation grants no retirement authority.
     reference = payload["followup"]["manifest_ref"]
     predecessor = contracts.load_document(read_file(Path(reference["path"]), reference["state"]), "manifest")
-    roles = {"graft-mcp": "codex-mcp", "graft-hooks": "codex-hooks"}
     roots = [project["root"] for project in payload["projects"]]
     configs = [
         {
             "path": operation["target"],
-            "role": roles[operation["selector"]],
+            "role": "codex-mcp",
             "codex_cwds": roots,
         }
         for operation in predecessor["payload"]["shared_operations"]
-        if operation["phase"] == "deploy" and operation["selector"] in roles
+        if operation["phase"] == "deploy" and operation["selector"] == "graft-mcp"
     ]
+    configs.extend(
+        {"path": str(Path(scope["path"]) / "hooks.json"), "role": "codex-hooks", "codex_cwds": roots}
+        for scope in predecessor["payload"]["shared_roots"]
+        if scope["kind"] == "codex-home"
+    )
     home = user_home()
     target = active_omp_paths(home=home, environ=os.environ)["target"]
     assert isinstance(target, Path)
@@ -1989,8 +1983,9 @@ def execute_migration_deployment(
     from sbtd_migration import _check_reference, _result_index, runtime_versions
 
     manifest = context.manifest
-    reject_legacy_execution(manifest["payload"])
-    projects = manifest["payload"]["projects"]
+    payload = manifest["payload"]
+    reject_legacy_execution(payload)
+    projects = payload["projects"]
     operations = [
         operation
         for project in projects
@@ -2001,8 +1996,6 @@ def execute_migration_deployment(
         for operation in manifest["payload"]["shared_operations"]
         if operation["phase"] == "deploy"
     ]
-    if any(graft_operation(operation) for operation in operations):
-        _fail(*_UNSUPPORTED)
     prior = _result_index(context.previous)
     previous_payload = context.previous["payload"] if context.previous else {}
     reconciliation = previous_payload.get("reconciliation")
@@ -2065,10 +2058,18 @@ def execute_migration_deployment(
         from sbtd_deployment_smoke import require_project_smoke_runtime
 
         require_project_smoke_runtime(Path(projects[0]["root"]), context.manifest_path.parent)
-    if manifest["payload"].get("followup") is not None:
-        _require_followup_launcher_dependencies_clear(
-            manifest["payload"], operations, prior, context.expected_before,
-        )
+    replacements: dict[str, Path] = {}
+    if payload.get("followup") is not None:
+        replacements = {
+            operation["resource_id"]: target
+            for operation in operations
+            if operation["change"]["kind"] == "copy-directory"
+            and (target := Path(operation["target"])).name == "sbtd-workflow-onboard"
+            and prior.get(operation["resource_id"], {}).get("status") != "succeeded"
+            and context.expected_before[operation["resource_id"]]["type"] == "directory"
+            and context.expected_before[operation["resource_id"]] != operation["change"]["source_ref"]["state"]
+        }
+        _require_followup_launcher_dependencies_clear(payload, tuple(replacements.values()))
     for project in projects:
         _project_agents_present(Path(project["root"]) / "AGENTS.md")
     from sbtd_migration_plan import _refresh_followup_retirement
@@ -2086,12 +2087,16 @@ def execute_migration_deployment(
         scope = scopes[resource]
         backup_path = vault / manifest["manifest_id"] / "deploy" / resource
         expected = context.expected_before[resource]
+        before_withdrawal = None
+        if (target := replacements.get(resource)) is not None:
+            before_withdrawal = partial(_require_followup_launcher_dependencies_clear, payload, (target,))
         result = execute_resource(
             operation,
             expected=expected,
             root=scope,
             private_root=vault,
             backup_path=backup_path,
+            before_withdrawal=before_withdrawal,
         )
         if old is not None and old["backup_ref"] is not None:
             result["backup_ref"] = old["backup_ref"]

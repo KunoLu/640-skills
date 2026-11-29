@@ -450,6 +450,7 @@ def build_completed_historical(
     untouched_template: bool = False,
     graph_mode: int | None = None,
     codex_registration: bool = False,
+    deduped_installation: bool = False,
 ) -> dict:
     """Model a completed rc.2 deployment without running Graft."""
     import sbtd_migration_plan as migration_plan
@@ -610,6 +611,19 @@ def build_completed_historical(
             shared_deploy.append(copy_operation)
         archive_digests["templates/agents/AGENTS.global.md"] = snapshot(globals_target)["checksum"]
         archive_skill_trees = {"sbtd-workflow-onboard": snapshot(installed)["checksum"]}
+        if deduped_installation:
+            # rc.2 compared resolved locations before declaring either copy.
+            source = old_package / "templates/skills/seo-geo"
+            source.mkdir(parents=True)
+            (source / "SKILL.md").write_bytes(b"---\nname: seo-geo\n---\n")
+            (skills / "seo-geo").symlink_to(source, target_is_directory=True)
+            archive_skill_trees["seo-geo"] = snapshot(source)["checksum"]
+            omp_agent = home / ".omp/agent"
+            omp_agent.mkdir(parents=True)
+            (omp_agent / "AGENTS.md").symlink_to(globals_target)
+            payload["shared_roots"].append({
+                "kind": "omp-home", "path": str(omp_agent.parent), "dependent_projects": dependents,
+            })
         payload["shared_operations"].extend(shared_deploy)
         for project in payload["projects"]:
             project["shared_operation_ids"] = sorted(op["operation_id"] for op in shared_deploy)
@@ -895,6 +909,11 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 skill["change"] = {"kind": "copy-directory", "source_ref": source}
                 skill["ownership"] = {"kind": "template-source", "reference": source}
                 skills.append(skill)
+            misplaced = configure(
+                codex_home / Path(skills[-1]["target"]).name,
+                "directory", "whole-resource",
+            )
+            misplaced.update(change=skills[-1]["change"], ownership=skills[-1]["ownership"])
             custom_rules = {
                 **rules,
                 "before_requirement": {
@@ -934,10 +953,14 @@ class ArchivedDeclarationTests(unittest.TestCase):
             ):
                 for valid in (
                     sealed("codex", (mcp, rules)),
+                    sealed("codex", (mcp, rules), copies=[]),
+                    sealed("codex", (mcp, rules), copies=skills[:-1]),
+                    sealed("codex", (mcp, rules), extra_scope=(scope("omp-home", omp_home),)),
                     sealed("codex", (mcp, hooks, rules)),
                     sealed("codex", (mcp, rules, omp_rules)),
                     sealed("codex", (mcp, rules, nested_rules)),
                     sealed("omp", (omp_mcp, rules, omp_rules)),
+                    sealed("omp", (omp_mcp, rules)),
                     sealed(
                         "omp", (split_mcp, rules, nested_rules), bindings=split_discovery,
                         extra_scope=(scope("omp-home", separate_agent),),
@@ -975,12 +998,14 @@ class ArchivedDeclarationTests(unittest.TestCase):
                                                  "ownership": unpinned_rules["ownership"]}, unpinned_rules)),
                         "ownership-conflict", "archived template",
                     ),
-                    (sealed("codex", (mcp, rules), copies=[]), "semantic-violation", "installation"),
-                    (sealed("codex", (mcp, rules), copies=skills[:-1]), "semantic-violation", "installation"),
+                    (
+                        sealed("codex", (mcp, rules), copies=[*skills[:-1], misplaced]),
+                        "semantic-violation", "installation",
+                    ),
                     (sealed("codex", (mcp,)), "semantic-violation", "global rules set"),
                     (
-                        sealed("codex", (mcp, rules), extra_scope=(scope("omp-home", omp_home),)),
-                        "semantic-violation", "OMP global rules role",
+                        sealed("codex", (mcp, rules, omp_rules, nested_rules)),
+                        "semantic-violation", "global rules set",
                     ),
                 ):
                     with self.subTest(reason=reason, platform=invalid["deployment"]["platform"]):
@@ -988,23 +1013,6 @@ class ArchivedDeclarationTests(unittest.TestCase):
                             validate_deployment_declarations(invalid, readonly_legacy=True)
                         self.assertEqual(rejected.exception.code, error)
             self.assertEqual(snapshot(base), before)
-
-            if os.name == "posix":
-                # rc.2 removed this target from the copy set because its
-                # directory entry already named the exact bundled source.
-                skipped = skills[-1]
-                alias = Path(skipped["target"])
-                source = Path(skipped["change"]["source_ref"]["path"])
-                skills_root.mkdir()
-                relative = os.path.relpath(source, skills_root)
-                alias.symlink_to(Path("..", skills_root.name, relative), target_is_directory=True)
-                narrow = sealed("codex", (mcp, rules), copies=skills[:-1])
-                validate_deployment_declarations(narrow, readonly_legacy=True)
-                alias.unlink()
-                alias.symlink_to(base / "unsealed-source", target_is_directory=True)
-                with self.assertRaises(ContractError) as unproven:
-                    validate_deployment_declarations(narrow, readonly_legacy=True)
-                self.assertEqual(unproven.exception.code, "semantic-violation")
 
 
 class HistoricalFollowupTests(unittest.TestCase):
@@ -1134,6 +1142,7 @@ class HistoricalFollowupTests(unittest.TestCase):
                         f"\n_ARCHIVED_FILES.update({built['archive_digests']!r})\n"
                         f"_ARCHIVED_SKILL_TREES = {built['archive_skill_trees']!r}\n"
                     )
+            omitted_skill_pin = contracts._ARCHIVED_SKILL_TREES["seo-geo"]
             with (
                 mock.patch.dict(os.environ, built["environment"]),
                 _installed(authority),
@@ -1149,6 +1158,10 @@ class HistoricalFollowupTests(unittest.TestCase):
                 output_dir.mkdir(mode=0o700)
                 retirement = {}
                 if codex_registration:
+                    with mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, {"seo-geo": omitted_skill_pin}):
+                        with self.assertRaisesRegex(ContractError, "unproven installation omissions") as omitted:
+                            plan_followup()
+                        self.assertEqual(omitted.exception.code, "followup-conflict")
                     config = built["config"]
                     wired = config.read_bytes()
                     before_retirement = plan_followup()
@@ -1297,10 +1310,62 @@ class HistoricalFollowupTests(unittest.TestCase):
                             execute_migration_deployment(context)
                         self.assertEqual(snapshot(base), changed_proof)
                         receipt_path.write_bytes(original_receipt)
+                        hooks = config.with_name("hooks.json")
+                        self.assertFalse(any(op["target"] == str(hooks) for op in manifest["payload"]["shared_operations"]))
+                        hooks.write_bytes(canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [
+                            {"type": "command", "command": f'python "{built["launcher"]}"'},
+                        ]}]}}))
+                        after_hook = snapshot(base)
+                        with self.assertRaises(ContractError) as live_hook:
+                            execute_migration_deployment(context)
+                        self.assertEqual(live_hook.exception.code, "retirement-required")
+                        self.assertEqual(snapshot(base), after_hook)
+                        preserved_hooks = canonical_json_bytes({"hooks": {}})
+                        hooks.write_bytes(preserved_hooks)
+
+                        graph = built["roots"][0] / "graft"
+                        moved_graph = base / "temporarily-missing-graph"
+                        graph.rename(moved_graph)
+                        after_graph = snapshot(base)
+                        with self.assertRaises(ContractError) as unrelated_drift:
+                            execute_migration_deployment(context)
+                        self.assertEqual(unrelated_drift.exception.code, "state-conflict")
+                        self.assertEqual(snapshot(base), after_graph)
+                        moved_graph.rename(graph)
                     deployed, code = execute_migration_deployment(context)
                     self.assertEqual(code, 0, deployed)
                     verdict, code = verify_migration(path, apply_path, deployment)
                     self.assertEqual(code, 0, verdict)
+                    if not codex_registration:
+                        from sbtd_deployment_smoke import run_project_smoke
+                        from sbtd_reconciliation import reconcile_deployment
+
+                        self.assertNotIn("retirement", followup["payload"]["followup"])
+                        retained_pair = authority.pair_path.with_suffix(".retained")
+                        retained_receipt = deployment.with_suffix(".retained")
+                        deployment.rename(retained_receipt)
+                        output = output_dir / "reconciled.json"
+
+                        def lose_signature_during_smoke(*args, **kwargs):
+                            if authority.pair_path.exists():
+                                authority.pair_path.rename(retained_pair)
+                            return run_project_smoke(*args, **kwargs)
+
+                        for late in (False, True):
+                            if not late:
+                                authority.pair_path.rename(retained_pair)
+                            with (
+                                self.subTest(late_lineage_loss=late),
+                                mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=lose_signature_during_smoke),
+                                self.assertRaises(ContractError) as unsigned_reconcile,
+                            ):
+                                reconcile_deployment(path, apply_path, deployment, output, confirmed=True)
+                            self.assertEqual(unsigned_reconcile.exception.code, "version-conflict")
+                            self.assertTrue(retained_pair.exists())
+                            self.assertFalse(deployment.exists())
+                            self.assertFalse(output.exists())
+                            retained_pair.rename(authority.pair_path)
+                        retained_receipt.rename(deployment)
                     if codex_registration:
                         import sbtd_migration_verify as migration_verify
                         import sbtd_recovery as recovery
@@ -1341,7 +1406,36 @@ class HistoricalFollowupTests(unittest.TestCase):
                                     receipt_path.write_bytes(original_receipt)
                                 self.assertEqual(snapshot(base), stable)
 
-                    (built["roots"][0] / "graft" / "INDEX.md").unlink()
+                        from sbtd_deployment_smoke import run_project_smoke
+
+                        def lose_graph_after_smoke(root, *args, **kwargs):
+                            refs = run_project_smoke(root, *args, **kwargs)
+                            if root == built["roots"][-1]:
+                                graph.rename(moved_graph)
+                            return refs
+
+                        retry_path = output_dir / "retry-deployment.json"
+                        retry = load_deployment_context(
+                            path, apply_path, retry_path, previous_path=deployment,
+                            mode="init", roots=built["roots"], hooks_authorized=False,
+                        )
+                        with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=lose_graph_after_smoke):
+                            partial, code = execute_migration_deployment(retry)
+                        self.assertFalse(graph.exists())
+                        self.assertEqual((code, partial["status"]), (5, "failed"), partial)
+                        self.assertIsNone(partial["deploymentEvidence"])
+                        self.assertFalse(retry_path.exists())
+                        self.assertEqual(
+                            {row["resource_id"]: row for row in partial["operationResults"]},
+                            _result_index(deployed["deploymentEvidence"]["evidence"]),
+                        )
+                        self.assertEqual(config.read_bytes(), built["foreign_config"])
+                        self.assertEqual(hooks.read_bytes(), preserved_hooks)
+                        moved_graph.rename(graph)
+
+                    graph_index = built["roots"][0] / "graft" / "INDEX.md"
+                    graph_bytes = graph_index.read_bytes()
+                    graph_index.unlink()
                     drifted_state = snapshot(base)
                     result, drift_code = verify_migration(path, apply_path, deployment)
                     self.assertEqual((drift_code, result["status"]), (3, "failed"))
@@ -1354,11 +1448,20 @@ class HistoricalFollowupTests(unittest.TestCase):
                     if codex_registration:
                         self.assertEqual(config.read_bytes(), built["foreign_config"])
                         self.assertFalse(built["launcher"].exists())
-                        restored, code = rollback_cleanup_legacy(
-                            plan_path, confirm_cleanup=retirement_plan["plan_id"],
-                            cleanup_receipt_path=receipt_path, environ=built["environment"],
+                        graph_index.write_bytes(graph_bytes)
+
+                        def roll_back_retirement():
+                            restored, code = rollback_cleanup_legacy(
+                                plan_path, confirm_cleanup=retirement_plan["plan_id"],
+                                cleanup_receipt_path=receipt_path, environ=built["environment"],
+                            )
+                            self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+
+                        self._assert_partial_shared_recovery(
+                            recovery_path, recovery_plan,
+                            Path(built["environment"]["CODEX_HOME"]) / "AGENTS.md",
+                            roll_back_retirement,
                         )
-                        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
                         self.assertEqual(config.read_bytes(), wired)
                         # A later user edit cannot revive a rolled-back proof.
                         config.write_bytes(built["foreign_config"])
@@ -1366,8 +1469,85 @@ class HistoricalFollowupTests(unittest.TestCase):
                             plan_followup(**retirement)
                         self.assertEqual(closed.exception.code, "cleanup-plan-closed")
 
+    def _assert_partial_shared_recovery(self, path, plan, shared_target, close_retirement):
+        import sbtd_recovery as recovery
+
+        steps = plan["payload"]["steps"]
+        targets = {row["resource_id"]: Path(row["target"]) for row in plan["payload"]["resources"]}
+        failed_at = next(
+            index for index, step in enumerate(steps) if targets[step["resource_id"]] == shared_target
+        )
+        self.assertGreater(failed_at, 0)
+        failed_step = steps[failed_at]
+        self.assertGreater(len(failed_step["dependent_projects"]), 1)
+        backup = recovery.backup_reference
+
+        def backup_then_close(source, destination, *, private_root):
+            protection = backup(source, destination, private_root=private_root)
+            if source["path"] == str(shared_target):
+                close_retirement()
+            return protection
+
+        with mock.patch.object(recovery, "backup_reference", side_effect=backup_then_close):
+            result, code = recovery.apply_recovery(path, confirm_recovery=plan["plan_id"])
+        self.assertEqual((code, result["status"]), (5, "failed"), result)
+        receipt = result["recovery"]["receipt"]
+        saved = path.parent / f"recovery-{receipt['receipt_id']}.json"
+        self.assertEqual(contracts.load_document(saved.read_bytes(), "recovery_receipt"), receipt)
+        payload = receipt["payload"]
+        completed = {step["step_id"] for step in steps[:failed_at]}
+        self.assertEqual(set(payload["completed_step_ids"]), completed)
+        self.assertEqual(set(payload["pending_step_ids"]), {step["step_id"] for step in steps[failed_at:]})
+        grouped = {step_id for row in payload["shared_results"] for step_id in row["step_ids"]}
+        self.assertTrue(grouped & completed)
+        self.assertIn(failed_step["step_id"], grouped)
+        failed = payload["results"][-1]
+        self.assertEqual((failed["step_id"], failed["status"], failed["error"]), (
+            failed_step["step_id"], "failed", "cleanup-plan-closed",
+        ))
+        self.assertEqual(failed["before"], failed_step["expected_current"])
+        self.assertEqual(failed["after"], failed["before"])
+        self.assertEqual(snapshot(Path(failed["protection_ref"]["path"])), failed["before"])
+        for index, step in enumerate(steps):
+            expected = step["restore_to"] if index < failed_at else step["expected_current"]
+            self.assertEqual(snapshot(targets[step["resource_id"]]), expected)
+
 
 class PublicVerifyTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires historical symlink aliases")
+    def test_omitted_copies_are_not_verified_and_do_not_hide_project_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(
+                base, drift=False, codex_registration=True, deduped_installation=True,
+            )
+            alpha, beta = built["roots"]
+            alias = Path(built["environment"]["AGENT_SKILLS_DIR"]) / "seo-geo"
+            omp_rules = Path(built["environment"]["HOME"]) / ".omp/agent/AGENTS.md"
+            for path in (alias, omp_rules):
+                self.assertTrue(path.is_symlink())
+                path.unlink()
+            with mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True):
+                before = snapshot(base)
+                result, code = _verify(built)
+                self.assertEqual((code, result["status"]), (2, "not-verified"), result)
+                for project in result["projects"]:
+                    self.assertEqual(project["status"], "not-verified")
+                    self.assertIn("seo-geo", project["reason"])
+                    self.assertIn("OMP global rules", project["reason"])
+                self.assertEqual(snapshot(base), before)
+
+                (beta / "graft/INDEX.md").write_bytes(b"changed graph\n")
+                changed = snapshot(base)
+                result, code = _verify(built)
+                self.assertEqual((code, result["status"]), (3, "failed"), result)
+                payload = result["migration"]["verification"]["payload"]
+                rows = {row["target"]: row["status"] for row in payload["legacy_resources"]}
+                self.assertEqual(rows[str(alpha / "AGENTS.md")], "verified")
+                self.assertEqual(rows[str(beta / "graft")], "drifted")
+                self.assertFalse({str(alias), str(omp_rules)} & rows.keys())
+                self.assertEqual(snapshot(base), changed)
+
     def test_public_verify_records_three_states_and_does_not_authorize_writes(self):
         from onboard import main as onboard_main
 
@@ -1634,6 +1814,37 @@ class PublicVerifyTests(unittest.TestCase):
             self.assertEqual((code, row["bytes"], row["mode"], row["status"]), (
                 3, "match", "differ", "drifted",
             ))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX permission evidence")
+    def test_graph_root_mode_drift_survives_an_unsafe_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_completed_historical(Path(directory).resolve(), drift=False, graph_mode=0o750)
+            alpha, beta = built["roots"]
+            graph, retained = alpha / "graft", beta / "AGENTS.md"
+            link = graph / "linked-child"
+            link.symlink_to(retained)
+            original = retained.read_bytes()
+            for mode, expected in (
+                (0o750, (2, "absent", "not-verified")), (0o700, (3, "differ", "drifted")),
+            ):
+                with self.subTest(mode=mode):
+                    graph.chmod(mode)
+                    envelope, code = _verify(built)
+                    payload = envelope["migration"]["verification"]["payload"]
+                    rows = {row["target"]: row for row in payload["legacy_resources"]}
+                    observed = rows[str(graph)]
+                    self.assertEqual((code, observed["mode"], observed["status"]), expected)
+                    self.assertEqual(observed["bytes"], "unreadable")
+                    self.assertEqual(observed["mode_source"], (
+                        {"kind": "signed-attestation", "purpose": "post-write-mode"}
+                        if mode == 0o700 else None
+                    ))
+                    self.assertNotIn(str(graph), {
+                        asset["path"] for project in payload["projects"] for asset in project["retained_assets"]
+                    })
+                    self.assertEqual(rows[str(retained)]["status"], "verified")
+            self.assertEqual(link.readlink(), retained)
+            self.assertEqual(retained.read_bytes(), original)
 
     def test_hardlinked_historical_targets_leave_independent_rows(self):
         with tempfile.TemporaryDirectory() as directory:

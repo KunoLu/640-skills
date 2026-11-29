@@ -75,8 +75,13 @@ def _safe_directory(path: Path, label: str) -> Path:
 
 
 def _source_identity(root: Path) -> tuple[str, str | None]:
+    from onboard import _smoke_git_config_scope
     from sbtd_migration import _project_revision
 
+    if not _smoke_git_config_scope(root):
+        _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
+    if not os.path.lexists(root / ".git"):
+        return "non-git", None
     branch, head = _project_revision(root)
     if head is None:
         return "non-git", None
@@ -113,9 +118,11 @@ def _child_environment(home: Path, git: Path) -> dict[str, str]:
 
 def require_project_smoke_runtime(root: Path, private: Path) -> None:
     """Prove the isolated check-projects interpreter matches the selected runtime."""
-    from onboard import native_git_argv
+    from onboard import _smoke_git_config_scope, native_git_argv
     from sbtd_migration import _PACKAGE
 
+    if not _smoke_git_config_scope(root):
+        _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
     expected = _installed_runtime_versions()
 
     try:
@@ -246,6 +253,9 @@ def _bound_smoke_context(
     )
 
     selected = _safe_directory(Path(root), "project root")
+    from onboard import _smoke_git_config_scope
+    if not _smoke_git_config_scope(selected):
+        _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
     manifest_path, manifest, manifest_raw = _bound_document(manifest_path, "manifest")
     apply_path, applied, apply_raw = _bound_document(apply_path, "apply_receipt")
     contracts.validate_declared_bindings(

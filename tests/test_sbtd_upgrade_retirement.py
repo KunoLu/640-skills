@@ -891,6 +891,47 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(codex.read_bytes(), original)
             self.assertFalse(active.exists())
 
+    def test_omp_upgrade_guards_only_the_effective_workspace_plugin_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "home"
+            config_name = "selected-omp"
+            config_home = home / config_name
+            active = config_home / "agent/mcp.json"
+            active.parent.mkdir(parents=True)
+            launcher = home / "skills/sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"inert launcher fixture\n")
+            workspace = base / "workspace"
+            project = workspace / "packages" / "application"
+            project.mkdir(parents=True)
+            (workspace / ".git").mkdir()
+            registry = Path("plugins/installed_plugins.json")
+            effective = workspace / config_name / registry
+            stale = (project / ".omp" / registry, base / config_name / registry)
+            for path in (effective, *stale):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"metadata presence only; do not parse\n")
+            host = {**_host(base, active), "platform": "omp", "config_home": str(config_home),
+                    "project_roots": [str(project)], "onboard_root": str(launcher.parent.parent)}
+            scope = {"hosts": [host]}
+            with mock.patch.dict(os.environ, {
+                "HOME": str(home), "USERPROFILE": str(home), "PI_CONFIG_DIR": config_name,
+            }, clear=True):
+                with self.assertRaises(ContractError) as denied:
+                    hosts.plan_retirement(scope, retiring_launchers=[str(launcher)])
+                self.assertEqual(denied.exception.code, "invalid-config")
+                self.assertTrue(effective.is_file())
+
+                effective.unlink()
+                view = hosts.plan_retirement(scope, retiring_launchers=[str(launcher)])["disclosure"]
+                self.assertFalse(view["stop"], view)
+                self.assertEqual(view["candidates"], [])
+            self.assertTrue(launcher.is_file())
+            self.assertFalse(active.exists())
+            for path in stale:
+                self.assertEqual(path.read_bytes(), b"metadata presence only; do not parse\n")
+
     def test_codex_only_observes_hooks_under_its_config_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -1008,6 +1049,50 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), original)
             self.assertEqual(launcher.read_bytes(), b"# inert launcher\n")
             self.assertEqual(list(vault.iterdir()), [])
+
+    def test_upgrade_rechecks_selected_registration_after_skill_staging(self) -> None:
+        from sbtd_migration_files import _stage_tree
+        from tests.test_sbtd_upgrade_inventory import build_package, skill_md, skill_names
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            package = build_package(base)
+            onboard = base / "skills" / "sbtd-workflow-onboard"
+            scope, vault, config, launcher, installed = _codex_retirement_fixture(
+                base, remove_file=True, onboard=onboard,
+            )
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# inert launcher\n")
+            (onboard / "SKILL.md").write_text(skill_md(onboard.name, "old"), encoding="utf-8")
+            scope["skills_roots"] = [str(onboard.parent)]
+            scope["decisions"] = {
+                str(onboard.parent / name): "replace" if name == onboard.name else "preserve"
+                for name in skill_names(package)
+            }
+            plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+            self.assertEqual(plan["payload"]["status"], "planned")
+            before = snapshot(onboard)
+            registration = installed.replace(b"mcp_servers.sbtd-graft", b"mcp_servers.late-entry")
+
+            def register_during_stage(source, state, parent):
+                staged = _stage_tree(source, state, parent)
+                self.assertFalse(config.exists())
+                config.write_bytes(registration)
+                return staged
+
+            with mock.patch("sbtd_migration_files._stage_tree", side_effect=register_during_stage):
+                receipt = sbtd_upgrade._apply_upgrade_local(
+                    plan, confirmed=plan["plan_id"], receipt=None, package_root=package,
+                )
+            self.assertEqual(receipt["status"], "partial")
+            rows = {row["target"]: row for row in receipt["payload"]["resources"]}
+            self.assertEqual(rows[str(config)]["result"], "succeeded")
+            failed = rows[str(onboard)]
+            self.assertEqual((failed["result"], failed["reason"], failed["mutated"]), ("failed", "plan-stale", False))
+            self.assertEqual(snapshot(onboard), before)
+            self.assertEqual(config.read_bytes(), registration)
+            self.assertEqual(snapshot(Path(failed["backup_ref"]["path"])), before)
+            self.assertEqual(list(onboard.parent.glob(".sbtd-migration-*")), [])
 
     def test_supported_host_only_plan_reaches_probe_and_reports_explicit_preserve(self) -> None:
         import jsonschema
@@ -1213,7 +1298,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             actual_order = []
             write = sbtd_upgrade._write_resource
 
-            def observe(resource, fresh, backup, package, expected, mutation):
+            def observe(resource, fresh, backup, package, expected, mutation, before_withdrawal):
                 target = Path(resource["target"])
                 actual_order.append(target)
                 if target == agents:
@@ -1221,7 +1306,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     self.assertEqual(Path(backup["path"]).read_bytes(), original_agents)
                 if target == global_rules:
                     self.assertEqual(agents.read_bytes(), retained_rules)
-                return write(resource, fresh, backup, package, expected, mutation)
+                return write(resource, fresh, backup, package, expected, mutation, before_withdrawal)
 
             with mock.patch.object(sbtd_upgrade, "_write_resource", side_effect=observe):
                 receipt = sbtd_upgrade._apply_upgrade_local(

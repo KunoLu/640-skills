@@ -952,7 +952,7 @@ class UpgradeEngineTests(unittest.TestCase):
         )
         self.assertEqual((target / "SKILL.md").stat().st_mtime_ns, mtime)
 
-    def test_partial_failure_records_measured_state_then_retry_completes(self):
+    def _partial_upgrade(self):
         skills = self._skills_root()
         target_a = skills / "skill-a"
         target_b = skills / "skill-b"
@@ -982,17 +982,19 @@ class UpgradeEngineTests(unittest.TestCase):
         plan = self._plan(scope, vault, package)
         real_install = sbtd_upgrade.install_reference
 
-        def failing_install(source_ref, target, expected, *, scope, backup_ref=None):
+        def failing_install(source_ref, target, expected, **options):
             if Path(target).name == "skill-b":
                 raise ContractError(
                     "write-failed", "injected write failure", exit_code=3
                 )
-            return real_install(
-                source_ref, target, expected, scope=scope, backup_ref=backup_ref
-            )
+            return real_install(source_ref, target, expected, **options)
 
         with mock.patch.object(sbtd_upgrade, "install_reference", failing_install):
             receipt = self._apply_local(plan)
+        return plan, receipt, target_a, target_b
+
+    def test_partial_failure_records_measured_state_then_retry_completes(self):
+        plan, receipt, target_a, target_b = self._partial_upgrade()
         self.assertEqual(receipt["payload"]["status"], "partial")
         rows = self._receipt_rows(receipt)
         self.assertEqual(rows[f"skill@{target_a}"]["result"], "succeeded")
@@ -1355,6 +1357,32 @@ class UpgradeEngineTests(unittest.TestCase):
                 recovery_plan, confirmed="1" * 64, receipt=None, package_root=None
             )
         self.assertEqual(wrong.exception.code, "confirmation-mismatch")
+
+    def test_forward_retry_stays_closed_after_recovery_interrupts_before_first_write(self):
+        plan, partial, replaced, pending = self._partial_upgrade()
+        recovery = sbtd_upgrade.plan_recovery(plan, partial)
+        self.assertEqual(recovery["payload"]["status"], "planned")
+        with (
+            mock.patch.object(sbtd_upgrade, "_execute_step", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self._apply_recovery_local(recovery)
+        self.assertEqual((replaced / "SKILL.md").read_bytes(), b"new a\n")
+        self.assertEqual((pending / "SKILL.md").read_bytes(), b"old b\n")
+        vault = Path(plan["payload"]["backup_root"])
+        before = snapshot(vault)
+        with self.assertRaises(ContractError) as denied:
+            sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=partial)
+        self.assertEqual(denied.exception.code, "upgrade-plan-closed")
+        self.assertEqual(snapshot(vault), before)
+
+        recovered = self._apply_recovery_local(recovery)
+        self.assertEqual(recovered["status"], "complete")
+        with self.assertRaises(ContractError) as denied:
+            self._apply_local(plan, receipt=partial)
+        self.assertEqual(denied.exception.code, "upgrade-plan-closed")
+        self.assertEqual((replaced / "SKILL.md").read_bytes(), b"old a\n")
+        self.assertEqual((pending / "SKILL.md").read_bytes(), b"old b\n")
 
     def test_interrupted_restore_with_retired_tree_cannot_be_reconciled(self):
         plan, receipt, target, _agents, vault = self._recovery_batch()
@@ -2532,10 +2560,10 @@ class UpgradeEngineTests(unittest.TestCase):
         sealed = {row["id"]: row for row in plan["payload"]["resources"]}
         real_install = sbtd_upgrade.install_reference
 
-        def failing_install(source_ref, target, expected, *, scope, backup_ref=None):
+        def failing_install(source_ref, target, expected, **options):
             if Path(target).name == "skill-b":
                 raise ContractError("write-failed", "injected write failure", exit_code=3)
-            return real_install(source_ref, target, expected, scope=scope, backup_ref=backup_ref)
+            return real_install(source_ref, target, expected, **options)
 
         with mock.patch.object(sbtd_upgrade, "install_reference", failing_install):
             receipt = self._apply_local(plan)

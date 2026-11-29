@@ -20,6 +20,7 @@ import onboard_contracts as contracts
 from sbtd_cleanup_targets import (
     RETIRED_SKILL_NAMES,
     _command_operand,
+    _home as _legacy_cleanup_home,
     detect_mcp_targets,
     detect_project_targets,
     detect_skill_targets,
@@ -211,6 +212,12 @@ def _home(environ: Mapping[str, str]) -> Path:
     if os.name == "nt":
         return _resolved(Path(environ.get("USERPROFILE") or environ.get("HOME") or Path.home()))
     return _resolved(Path(environ.get("HOME") or Path.home()))
+
+
+def _protected_homes(home: Path, environ: Mapping[str, str]) -> tuple[Path, ...]:
+    if os.name == "nt":
+        return home, _resolved(_legacy_cleanup_home(environ))
+    return (home,)
 
 
 def _omp_launch_environment(home: Path, environ: Mapping[str, str]) -> dict[str, str]:
@@ -570,11 +577,11 @@ def _cleanup_paths_overlap(first: Path, second: Path) -> bool:
     )
 
 
-def _roots(roots: Sequence[Path], vault: Path, home: Path) -> list[Path]:
+def _roots(roots: Sequence[Path], vault: Path, homes: Sequence[Path]) -> list[Path]:
     result: list[Path] = []
     for root in roots:
         _safe_path(root)
-        if not root.is_dir() or _same_entry(root, home) or root == Path(root.anchor):
+        if not root.is_dir() or any(_same_entry(root, home) for home in homes) or root == Path(root.anchor):
             _fail("scope-conflict", "select a project, not HOME or a filesystem root")
         if _cleanup_paths_overlap(root, vault):
             _fail(
@@ -735,10 +742,11 @@ def _unproven_mcp_removal(
         role = "codex-mcp" if item["format"] == "toml" else "omp-mcp"
         observation = None
         if role == "omp-mcp":
-            observation = module._OmpObservation(omp_environ, roots, Path(path).parent, False, False)
+            observation = module._OmpObservation(omp_environ, roots, Path(path).parent, native_codex=False)
         try:
             recognized, pointed = module._watch(
                 read_file(source, item["before"]), role, set(), observation=observation, codex_cwds=codex_cwds,
+                observe_named=True,
             )
         except contracts.ContractError as error:
             if error.code != "invalid-config":
@@ -832,7 +840,7 @@ def plan_cleanup_legacy(
 ) -> tuple[dict[str, Any], int]:
     vault = require_private_directory(_safe_path(backup_root))
     home = _home(environ)
-    selected = _roots(roots, vault, home)
+    selected = _roots(roots, vault, _protected_homes(home, environ))
     selections = _cleanup_selections(selected, vault, environ)
     _safe_path(skills_root)
     projects = []
@@ -1170,9 +1178,12 @@ def _validate_scope(
         return
     vault = require_private_directory(Path(payload["backup_root"]))
     home = _home(environ)
-    if str(home) != payload["home"]:
+    homes = _protected_homes(home, environ)
+    # rc.2 sealed HOME before USERPROFILE. Keep that identity on forward
+    # retry, but never allow either root to become a project target.
+    if all(payload["home"] != str(expected) for expected in (homes if legacy_retry else (home,))):
         _fail("scope-conflict", "cleanup HOME changed since the plan")
-    _roots([Path(p["root"]) for p in payload["projects"]], vault, home)
+    _roots([Path(p["root"]) for p in payload["projects"]], vault, homes)
     # The confirmed plan owns this selection; ambient settings cannot redirect it.
     skills_root = _safe_path(Path(payload["skills_root"]))
     blocked = _blocked(payload)
@@ -1311,7 +1322,7 @@ def _bound_replacement_roots(roots: Any, vault: Path | None) -> list[str]:
     return bound
 
 
-def _bound_projects(projects: Any, vault: Path, home: Path) -> list[str]:
+def _bound_projects(projects: Any, vault: Path, homes: Sequence[Path]) -> list[str]:
     if not isinstance(projects, list):
         _fail("invalid-document", "retirement projects are not a list")
     if not projects:
@@ -1322,7 +1333,7 @@ def _bound_projects(projects: Any, vault: Path, home: Path) -> list[str]:
         if str(path) != item:
             _fail("scope-conflict", "retirement project path is not canonical")
         roots.append(path)
-    return [str(root) for root in _roots(roots, vault, home)]
+    return [str(root) for root in _roots(roots, vault, homes)]
 
 
 def _bound_reset_selections(
@@ -1342,8 +1353,9 @@ def _bound_reset_selections(
     host = stored.get("host")
     if host not in (None, "codex", "omp"):
         _fail("scope-conflict", "retirement host is not the active domain")
+    home = _home(environ)
     active = {
-        item["role"]: item["path"] for item in _domain_paths(host, _home(environ), environ)
+        item["role"]: item["path"] for item in _domain_paths(host, home, environ)
     }
     configs = stored.get("configs")
     if not isinstance(configs, list):
@@ -1358,7 +1370,7 @@ def _bound_reset_selections(
         seen.add(role)
         if item["path"] != str(_safe_path(Path(active[role]))):
             _fail("scope-conflict", "retirement config path is not the active domain target")
-    projects = _bound_projects(stored.get("projects"), vault, _home(environ))
+    projects = _bound_projects(stored.get("projects"), vault, _protected_homes(home, environ))
     if projects != stored.get("projects"):
         _fail("scope-conflict", "retirement project selection is not the active domain")
     reserved = set(active.values())

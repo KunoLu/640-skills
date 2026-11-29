@@ -32,6 +32,8 @@ MACOS_CASES = (
 WINDOWS_CASES = (
     "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_upgrade_protects_distinct_case_selected_configuration_paths",
     "test_global_mcp_installation.GlobalRetirementTests.test_omp_reset_confirmation_uses_userprofile_for_both_preview_and_apply",
+    "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_windows_cleanup_protects_both_home_roots",
+    "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_windows_rc2_retry_keeps_historical_home_binding",
     "test_sbtd_omp_agents_target.BuildOperationsTargetTests.test_profile_targets_profile_agent_dir",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_junction_is_rejected_before_snapshot_or_copy_reads_target",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_private_directory_acl_gateway",

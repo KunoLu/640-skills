@@ -1096,6 +1096,9 @@ class ExternalSkillInstallTests(unittest.TestCase):
             ("diagnose", "sbtd-workflow-onboard", True),
             ("registration", "sbtd-workflow-onboard", True),
             ("registration", "diagnosing-bugs", False),
+            ("fence", "sbtd-workflow-onboard", True),
+            ("fence-created", "sbtd-workflow-onboard", True),
+            ("fence-after-backup", "sbtd-workflow-onboard", True),
         )
         for changed, target_name, confirmed in cases:
             with self.subTest(changed=changed, target=target_name, confirmed=confirmed):
@@ -1114,6 +1117,15 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 domain.mkdir()
                 config = domain / "config.toml"
                 flags = ["--platform", "codex", "--global-skills-dir", str(skills), "--json"]
+                project = root / "project"
+                agents = project / "AGENTS.md"
+                ordinary_rules = b"original project rules\n"
+                fenced_rules = ordinary_rules + b"\n<!-- graft:start -->\nGraft rules\n<!-- graft:end -->\n"
+                if changed.startswith("fence"):
+                    project.mkdir()
+                    if changed != "fence-created":
+                        agents.write_bytes(ordinary_rules)
+                    flags += ["--projects-root", str(project)]
                 if confirmed:
                     config.write_text(
                         '[mcp_servers.sbtd-graft]\ncommand = ' + json.dumps(sys.executable)
@@ -1147,13 +1159,22 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     f"args = [{json.dumps(str(launcher))}]\n"
                 ).encode()
                 stage = onboard.stage_external_skills
+                move_file = shutil.move
+
+                def add_fence_after_backup(source, destination, *args, **kwargs):
+                    backup = move_file(source, destination, *args, **kwargs)
+                    if changed == "fence-after-backup" and Path(source) == agents:
+                        agents.write_bytes(fenced_rules)
+                    return backup
 
                 def change_during_staging(*args):
                     staged = stage(*args)
                     if changed == "registration":
                         self.assertFalse(config.exists())
                         config.write_bytes(new_registration)
-                    else:
+                    elif changed in {"fence", "fence-created"}:
+                        agents.write_bytes(fenced_rules)
+                    elif changed != "fence-after-backup":
                         self.write_valid_skill(skills / changed, changed, "concurrent change")
                     return staged
 
@@ -1183,6 +1204,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
                             sbtd_migration_files, "rename_directory_exclusive",
                             wraps=sbtd_migration_files.rename_directory_exclusive,
                         ) as move,
+                        mock.patch.object(onboard.shutil, "move", side_effect=add_fence_after_backup),
                         contextlib.redirect_stdout(stdout),
                         contextlib.redirect_stderr(io.StringIO()),
                     ):
@@ -1190,7 +1212,19 @@ class ExternalSkillInstallTests(unittest.TestCase):
 
                 payload = json.loads(stdout.getvalue())
                 transaction = payload["requiredExternalInstall"]["transaction"]
-                if changed == "registration" and confirmed:
+                if changed.startswith("fence"):
+                    self.assertEqual(code, 3, payload)
+                    self.assertEqual(transaction["status"], "committed")
+                    self.assertEqual(agents.read_bytes(), fenced_rules)
+                    backups = list(project.glob("AGENTS.md.*"))
+                    if changed != "fence-after-backup":
+                        self.assertEqual(backups, [])
+                    else:
+                        (backup,) = backups
+                        self.assertEqual(backup.read_bytes(), ordinary_rules)
+                        denied = [row for row in payload["operationResults"] if row["target"] == str(agents)]
+                        self.assertEqual([row["status"] for row in denied], ["failed"])
+                elif changed == "registration" and confirmed:
                     # External staging completed, but the bundled launcher was not withdrawn.
                     self.assertEqual(code, 3, payload)
                     self.assertEqual(transaction["status"], "committed")
@@ -1201,16 +1235,19 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     self.assertEqual(transaction["status"], "aborted-before-commit")
                     move.assert_not_called()
                     self.assertEqual((skills / "diagnosing-bugs/SKILL.md").read_bytes(), before)
-                self.assertEqual(launcher.read_bytes(), b"old launcher; never execute\n")
-                self.assertEqual(user_data.read_bytes(), b"keep user data\n")
+                if changed != "fence-after-backup":
+                    self.assertEqual(launcher.read_bytes(), b"old launcher; never execute\n")
+                    self.assertEqual(user_data.read_bytes(), b"keep user data\n")
                 if changed == "registration":
                     self.assertEqual(config.read_bytes(), new_registration)
-                else:
+                elif not changed.startswith("fence"):
                     self.assertIn(b"concurrent change", (skills / changed / "SKILL.md").read_bytes())
                     self.assertFalse(config.exists())
                 if confirmed:
                     retirement = payload["retirementResult"]
                     self.assertEqual(retirement["status"], "cleaned")
+                    if changed.startswith("fence"):
+                        self.assertFalse(config.exists())
                     self.assertTrue(Path(retirement["receipt_path"]).is_file())
                     self.assertTrue(any(
                         path.read_bytes() == original_config for path in vault.rglob("*") if path.is_file()
