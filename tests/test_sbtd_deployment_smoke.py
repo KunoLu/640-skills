@@ -523,6 +523,20 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), before)
             self.assertTrue(config.is_symlink())
 
+    def test_complete_ignore_rules_do_not_bypass_git_include_preflight(self):
+        for relative, key in (("config", "include.path"), ("config.worktree", "includeIf.onbranch:main.path")):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                root, evidence, manifest, applied = _applied_retained_project(base, git_repository=True)
+                outside = base / "not-in-project"
+                outside.write_bytes(b"[core]\n\tfilemode = true\n")
+                subprocess.run(native_git_argv(root, "config", "--file", str(root / ".git" / relative),
+                                               key, str(outside)), check=True)
+                with self.assertRaises(ContractError) as refused:
+                    run_project_smoke(root, evidence, context_paths=(manifest, applied))
+                self.assertEqual(refused.exception.code, "unsafe-path")
+                self.assertEqual(outside.read_bytes(), b"[core]\n\tfilemode = true\n")
+
     def test_bound_smoke_does_not_accept_an_external_repository_excludes_file(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

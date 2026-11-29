@@ -676,6 +676,41 @@ print(json.dumps(receipt))
         with mock.patch.object(inventory.os.path, "normcase", side_effect=str.lower):
             self.assert_code("unsafe-path", self.scope(hosts=[host]))
 
+    def test_unicode_config_home_alias_requires_same_directory(self):
+        import sbtd_upgrade
+        from sbtd_migration_files import require_private_directory
+
+        composed = self.base / "Caf\u00e9"
+        decomposed = self.base / "Cafe\u0301"
+        composed.mkdir()
+        equivalent = decomposed.is_dir() and decomposed.samefile(composed)
+        if not equivalent:
+            decomposed.mkdir()
+        declared = decomposed / "config.toml"
+        declared.write_bytes(b'model = "selected"\n')
+        canonical = composed / declared.name
+        if not equivalent:
+            canonical.write_bytes(b'model = "distinct"\n')
+        host = {
+            "id": "unicode", "platform": "codex", "config_home": str(composed), "config": str(declared),
+            "skills_roots": [], "project_roots": [],
+            "runtime": {"python": None, "node": None, "cli": None},
+        }
+        scope = self.scope(hosts=[host], decisions={str(declared): "preserve"})
+        vault = require_private_directory(self.base / "vault", create=True)
+        if equivalent:
+            plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+            self.assertEqual(plan["payload"]["scope"]["hosts"][0]["config"], str(declared))
+            self.assertEqual(plan["payload"]["scope"]["decisions"], {str(canonical): "preserve"})
+            self.assertFalse(plan["payload"]["graftRetirement"]["stop"])
+        else:
+            with self.assertRaises(ContractError) as denied:
+                sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+            self.assertEqual(denied.exception.code, "unsafe-path")
+            self.assertEqual(canonical.read_bytes(), b'model = "distinct"\n')
+        self.assertEqual(declared.read_bytes(), b'model = "selected"\n')
+        self.assertEqual(list(vault.iterdir()), [])
+
     def test_selected_profile_alias_decision_seals_selected_spelling(self):
         """U21: non-Skill aliases bind without Skill-name normalization."""
         profile = self.base / "Profile.ps1"

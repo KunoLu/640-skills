@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -420,8 +421,13 @@ def _execute_step(
         result["protection_ref"] = protection
         if protection is not None:
             _refresh_followup_retirement(manifest)
+        before_withdrawal = (
+            partial(_refresh_followup_retirement, manifest)
+            if before["type"] == "directory" and manifest["payload"].get("followup") is not None
+            else None
+        )
         if step["restore_to"]["type"] == "absent":
-            remove_reference(target, before, scope=scope)
+            remove_reference(target, before, scope=scope, before_withdrawal=before_withdrawal)
         else:
             install_reference(
                 step["backup_ref"],
@@ -429,6 +435,7 @@ def _execute_step(
                 before,
                 scope=scope,
                 backup_ref=protection,
+                before_withdrawal=before_withdrawal,
             )
         result["after"] = snapshot(target)
         if result["after"] != step["restore_to"]:

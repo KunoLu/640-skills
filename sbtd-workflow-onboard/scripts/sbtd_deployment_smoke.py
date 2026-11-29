@@ -102,6 +102,7 @@ def _child_environment(home: Path, git: Path) -> dict[str, str]:
         TMP=str(home),
         TEMP=str(home),
         SBTD_PROJECT_SMOKE="1",
+        SBTD_SMOKE_GIT=str(git),
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
         HOME=str(home),

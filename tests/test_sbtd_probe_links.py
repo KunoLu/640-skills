@@ -564,8 +564,12 @@ class IsolatedProbeProtocolTests(_LinksCase):
         text = 'echo "graft (obsolete); sbtd_graft_entry.py is not a command here"'
         launcher = self.base / "inert" / "sbtd_graft_entry.py"
         rig = _Rig(self, ["alpha"]).install()
+        calls = 0
         for command, expected in (
             (text, "pass"),
+            ('echo graft ";"', "pass"),
+            ("printf '%s' 'graft $(literal) `text`'" if os.name != "nt" else 'echo graft "&"', "pass"),
+            (r'echo "graft \"quoted\""' if os.name != "nt" else 'echo "graft (quoted)"', "pass"),
             (f'{text} {"&" if os.name == "nt" else ";"} "{launcher}"', "fail"),
         ):
             with self.subTest(command=command):
@@ -577,7 +581,9 @@ class IsolatedProbeProtocolTests(_LinksCase):
                 self.assertEqual(entry["status"], expected, entry)
                 if expected == "fail":
                     self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
-                self.assertEqual(len(rig.host_spawns()), 1)
+                else:
+                    calls += 1
+                self.assertEqual(len(rig.host_spawns()), calls)
                 self.assertEqual(hooks.read_bytes(), raw)
 
     def test_omp_probe_reuses_identical_skills_without_overwriting_conflicts(self) -> None:

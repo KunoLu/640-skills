@@ -2885,6 +2885,7 @@
         "migration"
       ],
       "properties": {
+        "code": { "enum": ["unsupported-in-rc.3", "version-conflict"] },
         "mode": {
           "const": "migration"
         },
@@ -2948,6 +2949,10 @@
         }
       },
       "allOf": [
+        {
+          "if": { "required": ["code"] },
+          "then": { "properties": { "status": { "enum": ["blocked", "failed"] }, "migration": { "maxProperties": 0 } } }
+        },
         {
           "if": {
             "properties": {

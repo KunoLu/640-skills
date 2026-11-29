@@ -51,7 +51,7 @@ from onboard_arguments import (
 from onboard_contracts import canonical_json_bytes
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
 from sbtd_project import StateInspection, TaskDataError, inspect_project_state, open_regular_file
-from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
+from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES, LEGACY_LAUNCHER_RELATIVE
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SKILL_ENTRY_DIR = Path(__file__).absolute().parents[1]
@@ -690,7 +690,7 @@ def project_git_environment(
 
 
 def native_git_argv(
-    root: Path, *arguments: str, path: str | None = None, prefer_path: bool = False,
+    root: Path, *arguments: str, path: str | None = None,
 ) -> tuple[str, ...]:
     """Select a native Git outside the checkout; never dispatch a PATH wrapper."""
     from onboard_contracts import _path_contains
@@ -698,10 +698,7 @@ def native_git_argv(
     search = os.environ.get("PATH", "") if path is None else path
     directories = search.split(os.pathsep)
     if os.name == "posix":
-        if prefer_path:
-            directories.extend(("/usr/bin", "/bin"))
-        else:
-            directories[:0] = ["/usr/bin", "/bin"]
+        directories.extend(("/usr/bin", "/bin"))
     name = "git.exe" if os.name == "nt" else "git"
     for directory in directories:
         folder = Path(directory)
@@ -2763,7 +2760,10 @@ def ensure_file_contains(source: Path, target: Path) -> str:
     return "updated"
 
 
-def copy_operation(operation: Operation, *, reset: _ResetSkillCommit | None = None) -> str:
+def copy_operation(
+    operation: Operation, *, reset: _ResetSkillCommit | None = None,
+    init_args: argparse.Namespace | None = None,
+) -> str:
     if operation.same_location:
         return "skipped-same-location"
     if (
@@ -2792,8 +2792,7 @@ def copy_operation(operation: Operation, *, reset: _ResetSkillCommit | None = No
         if sealed_states is not None else operation.target.exists()
     )
     if exists:
-        if reset is not None:
-            reset.require_clear(operation.target)
+        _require_skill_withdrawal_clear(operation.target, reset=reset, init_args=init_args)
         remove_existing_target(operation.target)
         action = "overwritten-without-backup"
     else:
@@ -2915,12 +2914,25 @@ def _smoke_git_config_scope(root: Path) -> bool:
                     return False
         else:
             return False
+        git = Path(native_git_argv(root)[0])
         for path in (common / "config", admin / "config.worktree", common / "info/exclude"):
             file_info = _lstat(_canonical(path))
             if file_info is not None and (not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1):
                 return False
+            if file_info is not None and path != common / "info/exclude":
+                # Parse just this already-checked file. Do not discover the
+                # checkout, consult operator config, or open any include target.
+                with open_regular_file(path, "Git smoke config") as config:
+                    checked = subprocess.run(
+                        (str(git), "config", "--no-includes", "--file", "-", "--name-only",
+                         "--get-regexp", r"^(include\.path|includeif\..*\.path)$"),
+                        stdin=config, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        cwd=git.parent, env=project_git_environment(smoke=True), check=False, timeout=10,
+                    )
+                if checked.returncode != 1:  # 1 alone means no include directive matched.
+                    return False
         return True
-    except (ContractError, OSError, RuntimeError, UnicodeError, ValueError):
+    except (ContractError, TaskDataError, OSError, RuntimeError, UnicodeError, ValueError, subprocess.TimeoutExpired):
         return False
 
 
@@ -4054,6 +4066,72 @@ class _ResetSkillCommit:
         return True
 
 
+def _legacy_launcher_in_skill(target: Path) -> Path | None:
+    """Look only inside the Skill being withdrawn, never another Skill or account."""
+    from sbtd_migration_files import _is_reparse
+
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return None
+    canonical = target / LEGACY_LAUNCHER_RELATIVE
+    try:
+        canonical.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    else:
+        return canonical
+    if not stat.S_ISDIR(info.st_mode) or _is_reparse(info):
+        return None
+
+    # A released package installed under a nested Skills root can also be withdrawn.
+    pending = [target]
+    while pending:
+        with os.scandir(pending.pop()) as children:
+            for child in children:
+                if child.name.casefold() == canonical.name.casefold():
+                    return Path(child.path)
+                if child.is_dir(follow_symlinks=False) and not _is_reparse(child.stat(follow_symlinks=False)):
+                    pending.append(Path(child.path))
+    return None
+
+
+def _require_skill_withdrawal_clear(
+    target: Path, *, reset: _ResetSkillCommit | None = None,
+    init_args: argparse.Namespace | None = None,
+) -> None:
+    if reset is not None:
+        reset.require_clear(target)
+        return
+
+    from onboard_contracts import ContractError
+
+    try:
+        launcher = _legacy_launcher_in_skill(target)
+        if launcher is None:
+            return
+        platform = (getattr(init_args, "platform", None) or "").strip().lower().replace("_", "-")
+        host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
+        if init_args is not None and host is not None and launcher == target / LEGACY_LAUNCHER_RELATIVE:
+            from sbtd_cleanup_legacy import _domain_paths
+            from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
+
+            home = user_home()
+            require_reset_launcher_dependencies_clear(target, selections={
+                "host": host, "configs": _domain_paths(host, home, os.environ),
+                "projects": list(map(str, resolve_project_roots(init_args))),
+            }, home=home, environ=os.environ)
+            return
+        reason = "the Skill contains a legacy launcher and its affected host is not proven clear"
+    except (ContractError, OSError, RuntimeError, ValueError) as exc:
+        reason = exc.message if isinstance(exc, ContractError) else "the launcher or selected registrations cannot be inspected safely"
+
+    raise _ResetSkillStateChanged(
+        f"Refusing to withdraw {target}: {reason}. "
+        "Preserve the Skill and preview `plan --action reset` for the affected Codex or OMP domain."
+    )
+
+
 def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
     from onboard_contracts import ContractError
     from sbtd_migration_files import snapshot
@@ -4193,8 +4271,8 @@ def _commit_external_skills(
                 if sealed_states is not None else snapshot(target)
             )
             absent = before["type"] == "absent"
-            if reset is not None and identity is not None and not absent:
-                reset.require_clear(target)
+            if identity is not None and not absent:
+                _require_skill_withdrawal_clear(target, reset=reset)
             if reset is not None:
                 if (identity is None) != absent:
                     raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
@@ -4365,8 +4443,7 @@ def remove_legacy_external_targets(
         try:
             if sealed_states is not None:
                 _require_reset_skill_state(target, sealed_states)
-            if reset is not None:
-                reset.require_clear(target)
+            _require_skill_withdrawal_clear(target, reset=reset)
             remove_existing_target(target)
             results.append(
                 {
@@ -4537,7 +4614,10 @@ def run_external_migration(
 
     try:
         check_skill_replacement_targets([target_dir / name for name in legacy])
-    except OSError as exc:
+        if reset is None:
+            for name in legacy:
+                _require_skill_withdrawal_clear(target_dir / name)
+    except (OSError, _ResetSkillStateChanged) as exc:
         return [{"status": "failed", "phase": "preflight", "error": str(exc)}]
 
     for name in legacy:
@@ -4588,9 +4668,11 @@ def execute_external_skill_install(
     transaction: dict[str, object]
     retained: list[str] = []
     try:
-        check_skill_replacement_targets([
-            target_dir / name for name in (*selected, *external_transaction_aliases(selected))
-        ])
+        targets = [target_dir / name for name in (*selected, *external_transaction_aliases(selected))]
+        check_skill_replacement_targets(targets)
+        if reset is None:
+            for target in targets:
+                _require_skill_withdrawal_clear(target)
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
         staging = stage_external_skills(selected, resolved, target_dir)
@@ -4681,12 +4763,15 @@ def migrate_external_skills(args: argparse.Namespace) -> int:
 
     identity_failures = external_migration_identity_failures(plan)
     if not identity_failures:
-        target = Path(str(plan["targetDir"]))
+        root = Path(str(plan["targetDir"]))
         canonical = list(plan["requiredCanonical"])
         names = dict.fromkeys([*canonical, *external_transaction_aliases(canonical), *plan["removeLegacy"]])
         try:
-            check_skill_replacement_targets([target / str(name) for name in names])
-        except OSError as exc:
+            targets = [root / str(name) for name in names]
+            check_skill_replacement_targets(targets)
+            for target in targets:
+                _require_skill_withdrawal_clear(target)
+        except (OSError, _ResetSkillStateChanged) as exc:
             identity_failures.append({"status": "failed", "phase": "preflight", "error": str(exc)})
     if identity_failures:
         payload["status"] = "failed"
@@ -5875,6 +5960,9 @@ def install_caveman_payload(
         if sealed_states is not None:
             _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
         check_skill_replacement_targets(target_family)
+        if reset is None:
+            for target in target_family:
+                _require_skill_withdrawal_clear(target)
         return _install_caveman_payload_staged(global_skills_dir, result, reset)
     except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
         # Staging-directory creation/cleanup, staged reads and the source scan
@@ -5976,6 +6064,10 @@ def _install_caveman_payload_staged(
         if observation_error is not None:
             raise observation_error
 
+        if reset is None:
+            for target in target_family:
+                _require_skill_withdrawal_clear(target)
+
         # Back up whenever a family payload exists at mutation time. Anything
         # computed before the clone cannot see a family that appeared during
         # staging, so the recomputed `target_family` is the only safe
@@ -6023,9 +6115,8 @@ def _install_caveman_payload_staged(
                 for target, before in original_states.items():
                     if sealed_states is not None:
                         _require_reset_skill_state(target, sealed_states)
-                    if reset is not None:
-                        reset.require_clear(target)
                     _require_caveman_entry_state(target, before)
+                    _require_skill_withdrawal_clear(target, reset=reset)
                     # Hold the exact original, including metadata not carried by copy2.
                     held = _set_aside_sibling(target)
                     moved[target] = held, before
@@ -6588,7 +6679,9 @@ def run_project_command(
     try:
         if native_git or smoke:
             env = project_git_environment(env, smoke=smoke)
-            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""), prefer_path=not smoke)
+            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""))
+            if smoke and env.get("SBTD_SMOKE_GIT", argv[0]) != argv[0]:
+                return None
             cwd = Path(argv[0]).parent
             env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
         else:
@@ -7224,6 +7317,7 @@ def build_bundled_skill_migration_plan(
 
 def run_bundled_skill_migration(
     plan: dict[str, object], *, reset: _ResetSkillCommit | None = None,
+    init_args: argparse.Namespace | None = None,
 ) -> list[dict[str, object]]:
     if plan.get("status") == "skipped":
         return []
@@ -7251,8 +7345,7 @@ def run_bundled_skill_migration(
             try:
                 if sealed_states is not None:
                     _require_reset_skill_state(legacy_target, sealed_states)
-                if reset is not None:
-                    reset.require_clear(legacy_target)
+                _require_skill_withdrawal_clear(legacy_target, reset=reset, init_args=init_args)
                 remove_existing_target(legacy_target)
             except (OSError, _ResetSkillStateChanged) as exc:
                 results.append(
@@ -7547,15 +7640,20 @@ def _reset_directory_effects(
 def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
     args = build_parser().parse_args(["plan", *argv])
-    if args.platform == "codex" and args.action == "init" and not args.projects_root:
-        # The global-only generic menu delegates to Codex. It never edits a
-        # registration through Onboard's retirement TOML writer.
-        return 0
     if args.platform == "codex":
+        from onboard_contracts import ContractError
+
         try:
-            import tomlkit  # noqa: F401 - the retirement preview needs this parser after configuration.
-        except ImportError:
-            print("Prepare the selected Onboard Python dependencies first: tomlkit is unavailable.", file=sys.stderr)
+            from sbtd_retirement import _toml_document
+
+            # The menu creates nonempty TOML even when a rootless preflight
+            # had no config to read. Check the same reader used by plan/check.
+            _toml_document(b"[mcp_servers]\n")
+        except (ContractError, ImportError, TypeError):
+            print(
+                "Prepare the selected Onboard Python dependencies first: no usable TOML reader (tomllib or tomlkit).",
+                file=sys.stderr,
+            )
             return 2
         target = default_codex_home() / "config.toml"
     else:
@@ -7778,6 +7876,21 @@ def run(mode: str, args: argparse.Namespace) -> int:
             ]
     if developer_plan is not None:
         plan_payload["developerPlan"] = developer_plan
+
+    init_args = args if planned_action == "init" else None
+    withdrawal_error = None
+    if init_args is not None:
+        try:
+            for row in cast(list[dict[str, object]], plan_payload["operations"]):
+                if row.get("plannedActionOnInit") == "overwritten-without-backup":
+                    _require_skill_withdrawal_clear(Path(str(row["target"])), init_args=init_args)
+            for item in cast(list[dict[str, list[str]]], bundled_migration_plan["migrations"]):
+                for target in item["legacyTargets"]:
+                    _require_skill_withdrawal_clear(Path(target), init_args=init_args)
+        except _ResetSkillStateChanged as exc:
+            withdrawal_error = str(exc)
+            plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": withdrawal_error}
+            print(withdrawal_error, file=sys.stderr)
     if mode in {"init", "reset"}:
         plan_payload["requiredExternalInstall"] = None
     plan_json_emitted = False
@@ -7800,14 +7913,14 @@ def run(mode: str, args: argparse.Namespace) -> int:
             print_developer_plan(developer_plan)
     if mode == "plan":
         emit_plan_json()
-        if retirement and retirement["blocked"]:
+        if withdrawal_error or (retirement and retirement["blocked"]):
             return 2
         if developer_plan is not None:
             return developer_plan_exit_code(developer_plan)
         return 0
 
     ensure_confirmed(args, mode)
-    if retirement and retirement["blocked"]:
+    if withdrawal_error or (retirement and retirement["blocked"]):
         emit_plan_json()
         return 2
     if developer_plan is not None:
@@ -7952,7 +8065,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     operation_results: list[dict[str, object]] = []
     for op in active_operations:
         try:
-            action = copy_operation(op, reset=reset)
+            action = copy_operation(op, reset=reset, init_args=init_args)
             failures = verify_operation(op)
             if failures:
                 operation_results.append(
@@ -8038,7 +8151,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             emit_plan_json()
             return developer_exit
 
-    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, reset=reset)
+    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, reset=reset, init_args=init_args)
     failed_bundled_migrations = [
         item for item in bundled_migration_results if item["status"] == "failed"
     ]

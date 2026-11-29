@@ -65,7 +65,7 @@ from typing import Any, NoReturn
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_external_notices import notice_overlay
 from sbtd_project import TaskDataError, open_regular_file
-from sbtd_upgrade_paths import path_contains
+from sbtd_upgrade_paths import path_contains, relative_to_directory, same_file_entry
 
 __all__ = [
     "BASELINE_SCHEMA_VERSION",
@@ -894,15 +894,12 @@ def _validate_hosts(
         if home_info is not None and not stat.S_ISDIR(home_info.st_mode):
             _fail("invalid-config", f"host {host_id} config_home is not a directory")
         config = _resolved(item["config"], f"host {host_id} config")
-        if _norm(config) == _norm(config_home) or not path_contains(config, config_home):
+        relative = relative_to_directory(config, config_home)
+        if relative is None:
             _fail("unsafe-path", f"host {host_id} config must stay inside its config_home")
         # Present supported configs can carry an exact historical receipt spelling.
         if platform not in {"codex", "omp"} or _lstat(config) is None:
-            config = _canonical_target(config, root_identities)
-            if home_info is not None and home_info.st_ino:
-                config = _canonical_target(
-                    config, {(home_info.st_dev, home_info.st_ino): config_home},
-                )
+            config = config_home.joinpath(*relative)
         runtime = item["runtime"]
         if not isinstance(runtime, dict) or set(runtime) != _RUNTIME_KEYS:
             _fail("invalid-config", f"host {host_id} runtime must declare python, node and cli")
@@ -1106,14 +1103,15 @@ def _validate_scope(scope: object) -> dict[str, Any]:
 
     root_norms = frozenset(_norm(root) for root in skills_roots)
     non_skill_targets = {str(target) for target in agents_targets}
-    non_skill_targets.update(str(host["config"]) for host in hosts)
+    config_targets = {str(host["config"]): host["config"] for host in hosts}
+    non_skill_targets.update(config_targets)
     non_skill_targets.update(str(profile["path"]) for profile in shell_profiles)
     decision_identities = dict(root_identities)
     for host in hosts:
         home_key = _physical_key(host["config_home"])
         if home_key is not None:
             decision_identities.setdefault(home_key, host["config_home"])
-    for selected in sorted(non_skill_targets):
+    for selected in sorted(non_skill_targets - config_targets.keys()):
         key = _physical_key(Path(selected))
         if key is not None:
             decision_identities.setdefault(key, Path(selected))
@@ -1124,6 +1122,8 @@ def _validate_scope(scope: object) -> dict[str, Any]:
         _fail("invalid-config", "decisions must be an object keyed by absolute targets")
     for raw_target, raw_value in raw_decisions.items():
         target = _resolved(raw_target, "a decision target")
+        if str(target) not in non_skill_targets:
+            target = next((config for config in config_targets.values() if same_file_entry(target, config)), target)
         if str(target) not in non_skill_targets:
             target = _canonical_target(target, decision_identities)
         if str(target) not in non_skill_targets:

@@ -37,6 +37,7 @@ import onboard_contracts as contracts
 from onboard_contracts import ContractError
 from sbtd_migration_files import (
     _canonical,
+    _hash_file,
     _is_reparse,
     _lstat,
     backup_reference,
@@ -45,7 +46,8 @@ from sbtd_migration_files import (
     snapshot,
 )
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
-from sbtd_upgrade_paths import path_contains
+from sbtd_upgrade_paths import alias_spelling, path_contains, relative_to_directory, same_directory
+from sbtd_upgrade_paths import same_file_entry as _same_file_entry
 
 __all__ = [
     "build_host_resources",
@@ -133,20 +135,11 @@ def _graft_package(value: str) -> bool:
 
 def _hook_invokes_removed_runtime(command: str) -> bool:
     retirement = _retirement()
+    if retirement.literal_hook_message(command):
+        return False
     tokens = retirement._hook_dependency_tokens(command)
     if tokens is None:
         return True
-    message_commands = {"echo"} if os.name == "nt" else {"echo", "printf"}
-    dynamic = "%!\r\n" if os.name == "nt" else "`\r\n"
-    # Literal message arguments are data, not commands. Keep the conservative
-    # check when the shell can evaluate expansions, redirections or other commands.
-    if (
-        tokens and (tokens[0].casefold() if os.name == "nt" else tokens[0]) in message_commands
-        and not any(char in command for char in dynamic)
-        and (os.name == "nt" or "$(" not in command)
-        and not any(token and not token.strip(retirement._HOOK_OPERATORS) for token in tokens[1:])
-    ):
-        return False
     return any(
         _REMOVED_RUNTIME_TOKEN.search(token) or _removed_executable(token) or _graft_package(token)
         for token in tokens
@@ -596,31 +589,6 @@ def _validate_bin(value: Any, shell: str = "") -> None:
         _fail("unsafe-path", "the managed PATH entry cannot be represented in a POSIX PATH")
 
 
-def _same_file_entry(left: Path, right: Path) -> bool:
-    """Only existing case aliases of a single directory entry compare equal."""
-    if str(left) == str(right):
-        return True
-    if str(left).casefold() != str(right).casefold():
-        return False
-    first, second = (_lstat(_canonical(path)) for path in (left, right))
-    return (
-        first is not None and second is not None
-        and stat.S_ISREG(first.st_mode) and stat.S_ISREG(second.st_mode)
-        and first.st_ino != 0 and first.st_nlink == second.st_nlink == 1
-        and os.path.samestat(first, second)
-    )
-
-
-def _same_directory(left: Path, right: Path) -> bool:
-    if str(left) == str(right):
-        return True
-    first, second = (_lstat(_canonical(path)) for path in (left, right))
-    return (
-        first is not None and second is not None
-        and stat.S_ISDIR(first.st_mode) and stat.S_ISDIR(second.st_mode)
-        and bool(first.st_ino) and os.path.samestat(first, second)
-    )
-
 
 def _canonical_host_scope(scope: dict[str, Any]) -> dict[str, Any]:
     """Normalize decisions but retain the selected spelling for historical receipt IDs."""
@@ -673,12 +641,7 @@ def _scope_hosts(
         ids.add(host_id)
         home_path = Path(config_home)
         config_path = Path(config)
-        if platform != "codex" and (
-            config_path == home_path or not (
-                config_path.is_relative_to(home_path)
-                or (platform == "omp" and path_contains(_canonical(config_path), _canonical(home_path)))
-            )
-        ):
+        if platform != "codex" and relative_to_directory(config_path, home_path) is None:
             _fail("scope-conflict", "a scope host config must live inside its config_home")
         config_aliases: list[str] = []
         if platform in _SUPPORTED:
@@ -690,9 +653,15 @@ def _scope_hosts(
                 if _same_file_entry(config_path, canonical_config):
                     config_aliases.append(config)
                 elif not (
-                    canonical_text in completed_targets
-                    and config.casefold() == canonical_text.casefold()
-                    and all(_lstat(_canonical(path)) is None for path in (config_path, canonical_config))
+                    alias_spelling(config_path) == alias_spelling(canonical_config)
+                    and (
+                        same_directory(config_path, canonical_config)
+                        or (
+                            canonical_text in completed_targets
+                            and same_directory(config_path.parent, canonical_config.parent)
+                            and all(_lstat(_canonical(path)) is None for path in (config_path, canonical_config))
+                        )
+                    )
                 ):
                     _fail(
                         "scope-conflict",
@@ -781,11 +750,14 @@ def _protected_history(path: str, projects: Sequence[str]) -> bool:
     return any(path_contains(Path(path), Path(root) / name) for root in projects for name in HISTORY_DIRS)
 
 
-def _regular_or_absent(path: str) -> str:
-    """Inspect only the path chain, not siblings or file contents."""
+def _regular_or_absent(path: str, *, directory_faults: set[str] | None = None) -> str:
+    """Inspect only the path chain; verification can report a wrong-type directory."""
     info = _lstat(_canonical(Path(path)))
     if info is None:
         return "absent"
+    if directory_faults is not None and stat.S_ISDIR(info.st_mode):
+        directory_faults.add(path)
+        return "directory"
     if not stat.S_ISREG(info.st_mode):
         _fail("unsafe-path", "a selected path is not a regular file")
     return "file"
@@ -842,7 +814,7 @@ def _omp_project_policy(
 ) -> tuple[dict[str, set[str]], bool]:
     # The native settings provider skips its project layer at HOME. Project
     # config.yml overrides the legacy settings.json, not the agent config.yaml.
-    native = [] if home is not None and _same_directory(project, home) else [
+    native = [] if home is not None and same_directory(project, home) else [
         _omp_settings_file(project / ".omp" / name, inputs) or {}
         for name in ("settings.json", "config.yml")
     ]
@@ -859,13 +831,18 @@ def _omp_project_policy(
     return switches, enabled_projects
 
 
-def _claude_registration_paths(primary: Path, fallback: Path) -> list[Path]:
+def _claude_registration_paths(
+    primary: Path, fallback: Path, directory_faults: set[str] | None,
+) -> list[Path]:
     """OMP uses the first Claude file with a nonempty server map."""
     paths = []
     for path in (primary, fallback):
-        if _regular_or_absent(str(path)) == "absent":
+        kind = _regular_or_absent(str(path), directory_faults=directory_faults)
+        if kind == "absent":
             continue
         paths.append(path)
+        if kind == "directory":
+            break
         raw = read_file(path)
         retirement = _retirement()
         if retirement._servers(retirement._json_document(raw, omp=True), omp=True):
@@ -895,8 +872,8 @@ def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[st
     root = omp_config_root(home, environ)
     override = Path(environ.get("PI_CODING_AGENT_DIR", ""))
     if (
-        target.is_relative_to(root)
-        or (str(config_home).casefold() == str(root).casefold() and _same_directory(config_home, root))
+        target.parts[:len(root.parts)] == root.parts
+        or (alias_spelling(config_home) == alias_spelling(root) and same_directory(config_home, root))
         or (override.is_absolute() and _same_file_entry(target, override / "mcp.json"))
     ):
         try:
@@ -911,8 +888,8 @@ def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[st
             return None, {}
     # A different explicitly selected account supports the conventional layout
     # only. Never apply caller overrides to it or guess a custom root's HOME.
-    if config_home.name.casefold() == ".omp" and target.is_relative_to(config_home):
-        parts = target.relative_to(config_home).parts
+    parts = relative_to_directory(target, config_home)
+    if config_home.name.casefold() == ".omp" and parts is not None:
         if parts == ("agent", "mcp.json"):
             return config_home.parent, {}
         if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
@@ -959,8 +936,8 @@ def _omp_plugin_root_for_replacement(
         xdg_root = Path(xdg) / "omp"
         if isinstance(active["profile"], str):
             xdg_root /= Path("profiles") / active["profile"]
-        if _directory_or_absent(str(xdg_root)) == "directory" and (
-            str(target.parent) == str(config_root / "agent")
+        if _directory_or_absent(str(xdg_root)) == "directory" and _same_file_entry(
+            target, config_root / "agent" / "mcp.json",
         ):
             return xdg_root
     return config_root
@@ -1006,6 +983,7 @@ def _registration_observations(
     home: Path | None,
     environ: Mapping[str, str],
     replacing_launcher: bool = False,
+    directory_faults: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Only selected projects and user providers enabled by the selected OMP agent."""
     paths: set[str] = set()
@@ -1049,7 +1027,7 @@ def _registration_observations(
         def add_claude(primary: Path, fallback: Path, cwd: Path | None, *, local: bool = False) -> None:
             pair = str(primary), str(fallback)
             if pair not in claude_sources:
-                claude_sources[pair] = _claude_registration_paths(primary, fallback)
+                claude_sources[pair] = _claude_registration_paths(primary, fallback, directory_faults)
             for path in claude_sources[pair]:
                 add(path, "omp-mcp", cwd, local=local, claude=True)
 
@@ -1097,7 +1075,10 @@ def _registration_observations(
             if "claude" not in disabled:
                 directory = project / ".claude"
                 add_claude(directory / ".mcp.json", directory / "mcp.json", project, local=True)
-    configs = [row for path, row in registrations.items() if _regular_or_absent(path) == "file"]
+    configs = [
+        row for path, row in registrations.items()
+        if _regular_or_absent(path, directory_faults=directory_faults) != "absent"
+    ]
     paths.update(row["path"] for row in configs)
     return configs, paths
 
@@ -1115,6 +1096,7 @@ def _selections(
     replacement_roots: Sequence[str],
     *,
     include_absent_configs: bool,
+    directory_faults: set[str] | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
@@ -1140,19 +1122,21 @@ def _selections(
         projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
         configs: list[dict[str, Any]] = []
         role = f"{platform}-mcp"
-        if _regular_or_absent(host["config"]) == "file" or include_absent_configs:
+        kind = _regular_or_absent(host["config"], directory_faults=directory_faults)
+        if kind != "absent" or include_absent_configs:
             cwd_key = "omp_cwds" if platform == "omp" else "codex_cwds"
             config = {"role": role, "path": host["config"], cwd_key: list(projects)}
-            if host["config_aliases"]:
+            if kind == "file" and host["config_aliases"]:
                 config["aliases"] = host["config_aliases"]
             configs.append(config)
         if platform == "codex":
             hooks = str(Path(host["config_home"]) / "hooks.json")
-            if _regular_or_absent(hooks) == "file" or include_absent_configs:
+            if _regular_or_absent(hooks, directory_faults=directory_faults) != "absent" or include_absent_configs:
                 configs.append({"role": "codex-hooks", "path": hooks, "codex_cwds": list(projects)})
         registrations, paths = _registration_observations(
             platform, Path(host["config"]) if platform == "omp" else None,
             [Path(root) for root in projects], home=home, environ=environ, replacing_launcher=replacing_launcher,
+            directory_faults=directory_faults,
         )
         config_paths.update(paths)
         key = tuple(sorted(omp_environ.items())) if platform == "omp" else None
@@ -1221,7 +1205,7 @@ def _require_launcher_bindings(
         if info is None or not stat.S_ISREG(info.st_mode):
             continue
         if launcher.parent.name.casefold() == "scripts" and any(
-            _same_directory(launcher.parent.parent, installation) for installation in installations
+            same_directory(launcher.parent.parent, installation) for installation in installations
         ):
             continue
         unbound.append(value)
@@ -1327,6 +1311,7 @@ def plan_retirement(
     retiring_launchers: Sequence[str] = (),
     replacement_roots: Sequence[str] = (),
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
+    directory_faults: set[str] | None = None,
 ) -> dict[str, Any]:
     """Read-only retirement disclosure and resources for one upgrade scope."""
     if not isinstance(scope, Mapping):
@@ -1345,6 +1330,7 @@ def plan_retirement(
     # Keep evidence scoped to the selected domain after an authorized file removal.
     selections, observations, config_paths = _selections(
         hosts, vault, retiring_launchers, replacement_roots, include_absent_configs=bool(bindings),
+        directory_faults=directory_faults,
     )
     projects = [root for selection in selections for root in selection["projects"]]
     if any(_protected_history(launcher, projects) for launcher in retiring_launchers):
@@ -1374,7 +1360,9 @@ def plan_retirement(
         if not isinstance(report, dict):
             _fail("invalid-inventory", "retirement inspection must return an object")
         reports.append({**report, "manual": []} if reports else report)
-    _require_launcher_bindings(hosts, retiring_launchers, selections, reports, completed_originals)
+    if not directory_faults:
+        # A directory at a registration path already makes verification incomplete.
+        _require_launcher_bindings(hosts, retiring_launchers, selections, reports, completed_originals)
     for report in reports:
         rendered = module.render_candidates(report, purpose="upgrade")
         if not isinstance(rendered, dict):
@@ -1390,7 +1378,7 @@ def plan_retirement(
     disclosure["candidates"] = _public_rows(disclosure["candidates"], candidates=True)
     disclosure["blocked"] = _public_rows(disclosure["blocked"])
     disclosure["preserved"] = _public_rows(disclosure["preserved"])
-    resources = _resources(rendered_parts, reports, projects)
+    resources = _resources(rendered_parts, reports, projects, directory_faults=directory_faults)
     return {"disclosure": disclosure, "resources": resources, "config_paths": sorted(config_paths)}
 
 
@@ -1438,6 +1426,7 @@ def _render_target_bytes(report: Mapping[str, Any], target: str, before: bytes) 
 
 def _resources(
     rendered_parts: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]], projects: Sequence[str],
+    *, directory_faults: set[str] | None,
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     report_for: dict[str, dict[str, Any]] = {}
@@ -1522,7 +1511,14 @@ def _resources(
                 seen.add(str(path))
                 if _protected_history(str(path), projects):
                     _fail("scope-conflict", "historical graft data is not an upgrade deletion target")
-                before = snapshot(Path(path))
+                if directory_faults is None:
+                    before = snapshot(Path(path))
+                else:
+                    kind = _regular_or_absent(str(path), directory_faults=directory_faults)
+                    if kind == "directory":
+                        # Do not snapshot the unrelated tree at an expected file path.
+                        continue
+                    before = {"type": kind, "checksum": _hash_file(Path(path)) if kind == "file" else None}
                 resources.append(
                     {
                         "id": contracts.resource_id(_OWNER_KIND, str(path)),
@@ -1543,7 +1539,7 @@ def _resources(
                         "host": {"platform": "retirement", "config": str(path)},
                     }
                 )
-        if not any(resource["decision"] == "blocked" for resource in resources):
+        if not directory_faults and not any(resource["decision"] == "blocked" for resource in resources):
             _fail("blocked-resource", "retirement stop produced no blocked resource")
     return resources
 
@@ -1924,6 +1920,21 @@ def _host_entry(
     if not supported:
         entry["status"] = "unsupported"
         entry["host"] = {"status": "not-applicable"}
+        return entry
+    config_paths = [host["config"]]
+    if host["platform"] == "codex":
+        config_paths.append(str(Path(host["config_home"]) / "hooks.json"))
+    problems = []
+    for path in config_paths:
+        try:
+            _regular_or_absent(path)
+        except ContractError as error:
+            problems.append({"path": path, "reason": error.code})
+    if problems:
+        entry["status"] = "blocked"
+        entry["disk"] = {"status": "blocked", "problems": problems}
+        entry["legacy"] = {"status": "unknown"}
+        entry["host"] = {"status": "unverified"}
         return entry
     if not probe:
         entry["status"] = "unverified"

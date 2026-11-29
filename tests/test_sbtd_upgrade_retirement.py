@@ -1266,6 +1266,78 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(restored["status"], "complete")
             self.assertEqual(config.read_bytes(), installed)
 
+    def test_omp_case_alias_withdrawal_survives_completed_removal(self) -> None:
+        from onboard_contracts import canonical_json_bytes
+        from tests.test_sbtd_retirement import _result
+        from tests.test_sbtd_upgrade_inventory import build_runtime_package, skill_md, skill_names
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "home"
+            config_home = home / ".omp"
+            agent = config_home / "agent"
+            agent.mkdir(parents=True)
+            alias = home / ".OMP"
+            if not alias.is_dir() or not alias.samefile(config_home):
+                self.skipTest("requires a case-insensitive config root")
+            config = alias / "agent" / "mcp.json"
+            declared = config.with_name("MCP.JSON")
+            onboard = home / "skills" / "sbtd-workflow-onboard"
+            launcher = onboard / "scripts" / "sbtd_graft_entry.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# inert legacy launcher\n")
+            (onboard / "SKILL.md").write_text(skill_md(onboard.name, "old"), encoding="utf-8")
+            # Match the rc.2 OMP deployment producer: canonical JSON and one
+            # successful configure-graft operation at the then-active spelling.
+            original = canonical_json_bytes({"mcpServers": {"sbtd-graft": {
+                "type": "stdio", "command": str(base / "python"),
+                "args": ["-E", "-s", str(launcher), "mcp", "--node",
+                         str(base / "node"), "--entry", str(base / "cli.js")],
+                "env": {"DO_NOT_TRACK": "1", "DNT": "1"},
+            }}})
+            config.write_bytes(original)
+            vault = require_private_directory(base / "vault", create=True)
+            evidence = vault / "operation-results.json"
+            result = _result(
+                str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+            )
+            evidence.write_bytes(canonical_json_bytes({"graftWiring": {
+                "operationResults": [{**result, "dependent_projects": []}],
+            }}))
+            package = build_runtime_package(base)
+            scope = {
+                "schema_version": 1,
+                "skills_roots": [str(onboard.parent)],
+                "hosts": [{**_host(base, declared), "id": "omp", "platform": "omp", "config_home": str(config_home)}],
+                "decisions": {
+                    str(onboard.parent / name): "replace" if name == onboard.name else "preserve"
+                    for name in skill_names(package)
+                },
+                "retirement_evidence": [{"kind": "operation-results", "path": str(evidence)}],
+            }
+            scope["decisions"][str(declared)] = "replace"
+            with (
+                mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package),
+                mock.patch.dict(os.environ, {
+                    "HOME": str(home), "USERPROFILE": str(home), "PI_CONFIG_DIR": ".omp",
+                    "PI_CODING_AGENT_DIR": "", "PI_CONFIG_FILES": "", "OMP_PROFILE": "", "PI_PROFILE": "",
+                    "XDG_DATA_HOME": "", "CLAUDE_CONFIG_DIR": str(home / ".claude"), "NODE_ENV": "development",
+                }),
+            ):
+                plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+                self.assertEqual(plan["payload"]["status"], "planned")
+                self.assertEqual(plan["payload"]["scope"]["decisions"][str(config)], "replace")
+                self.assertEqual(plan["payload"]["graftRetirement"]["candidates"][0]["path"], str(config))
+                receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                self.assertEqual(receipt["status"], "complete", receipt["payload"]["failure"])
+                self.assertFalse((agent / "mcp.json").exists())
+                self.assertFalse(launcher.exists())
+                retry = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=receipt)
+                results = {row["target"]: row for row in retry["payload"]["resources"]}
+                self.assertEqual(results[str(config)]["result"], "skipped-complete")
+                self.assertEqual(results[str(onboard)]["result"], "skipped-complete")
+                self.assertEqual(Path(results[str(config)]["backup_ref"]["path"]).read_bytes(), original)
+
     def test_graph_disclosure_change_does_not_stale_a_retirement_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -1614,6 +1686,51 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), reappeared)
             self.assertEqual(changed.read_bytes(), b"# Independent user edit\n")
             self.assertEqual(snapshot(vault), before)
+
+    def test_verify_reports_config_directory_and_independent_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            scope, vault, config, _, _ = _codex_retirement_fixture(base)
+            valid_config = base / "healthy" / "config.toml"
+            valid_config.parent.mkdir()
+            valid_config.write_bytes(b'model = "unrelated"\n')
+            scope["hosts"].append({
+                **scope["hosts"][0], "id": "healthy",
+                "config_home": str(valid_config.parent), "config": str(valid_config),
+            })
+            project = base / "project"
+            project.mkdir()
+            scope["hosts"][0]["project_roots"] = [str(project)]
+            skill = base / "skills" / "sbtd-workflow-onboard"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+            rules = base / "global" / "AGENTS.md"
+            scope.update(skills_roots=[str(skill.parent)], agents_targets=[str(rules)],
+                         decisions={str(skill): "replace"})
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            config.unlink()
+            config.mkdir()
+            marker = config / "private-marker"
+            marker.write_bytes(b"leave directory contents alone\n")
+
+            for saved in (False, True):
+                if saved:
+                    sbtd_upgrade.save_plan(plan, vault / f"upgrade-plan-{plan['plan_id']}.json")
+                for probe in (False, True):
+                    with self.subTest(saved=saved, probe=probe), mock.patch.object(hosts, "_spawn") as spawn:
+                        measured = sbtd_upgrade.verify_upgrade(plan, probe=probe)
+                        spawn.assert_not_called()
+                        self.assertEqual(measured["status"], "blocked")
+                        payload = measured["payload"]
+                        reports = {row["id"]: row for row in payload["hosts"]["hosts"]}
+                        self.assertEqual(reports["codex"]["disk"]["status"], "blocked")
+                        self.assertEqual(reports["codex"]["legacy"]["status"], "unknown")
+                        self.assertEqual(reports["healthy"]["disk"]["status"], "not-applicable")
+                        self.assertEqual([row["path"] for row in payload["graftRetirement"]["blocked"]], [str(config)])
+                        rows = {row["target"]: row["result"] for row in payload["resources"]}
+                        self.assertEqual((rows[str(config)], rows[str(skill)], rows[str(rules)]),
+                                         ("blocked", "drift", "missing"))
+                        self.assertEqual(marker.read_bytes(), b"leave directory contents alone\n")
 
     @unittest.skipUnless(os.name == "posix", "POSIX sealed file ownership")
     def test_posix_retirement_refuses_a_mode_only_plan_without_writes(self) -> None:

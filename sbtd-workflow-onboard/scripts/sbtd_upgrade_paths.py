@@ -2,11 +2,62 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 import unicodedata
 from pathlib import Path
 
-from sbtd_migration_files import _lstat
+from sbtd_migration_files import _canonical, _is_reparse, _lstat
+
+
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    info = _lstat(_canonical(path))
+    if info is not None and stat.S_ISDIR(info.st_mode) and info.st_ino and not _is_reparse(info):
+        return info.st_dev, info.st_ino
+    return None
+
+
+def same_directory(left: Path, right: Path) -> bool:
+    identity = _directory_identity(left)
+    return identity is not None and (str(left) == str(right) or identity == _directory_identity(right))
+
+
+def relative_to_directory(path: Path, root: Path) -> tuple[str, ...] | None:
+    """Strict descendant suffix via a literal prefix or a proven directory alias."""
+    if path.parts == root.parts:
+        return None
+    if len(path.parts) > len(root.parts) and path.parts[:len(root.parts)] == root.parts:
+        return path.parts[len(root.parts):]
+    identity = _directory_identity(root)
+    if identity is not None:
+        for parent in path.parents:
+            if _directory_identity(parent) == identity:
+                return path.parts[len(parent.parts):]
+    return None
+
+
+def alias_spelling(path: Path) -> str:
+    """Filter potential spelling aliases; this never proves identity."""
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def same_file_entry(left: Path, right: Path) -> bool:
+    """Compare namespace entries, not just file inodes or folded path strings."""
+    if str(left) == str(right):
+        return True
+    if alias_spelling(left) != alias_spelling(right) or not same_directory(left.parent, right.parent):
+        return False
+    # Under the same directory, the canonical basename still identifies the
+    # effective entry after an authorized removal has unlinked the file.
+    if left.name == right.name:
+        return True
+    first, second = (_lstat(_canonical(path)) for path in (left, right))
+    return (
+        first is not None and second is not None
+        and stat.S_ISREG(first.st_mode) and stat.S_ISREG(second.st_mode)
+        and first.st_ino != 0 and first.st_nlink == second.st_nlink == 1
+        and os.path.samestat(first, second)
+    )
 
 
 def _directory_case_sensitive(path: Path) -> bool | None:

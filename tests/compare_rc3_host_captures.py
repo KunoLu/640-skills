@@ -18,7 +18,11 @@ from pathlib import Path
 
 
 def record(directory: Path, version: str, cli: Path, project: Path, skills: Path) -> None:
-    fixture = directory.resolve(strict=True).parent
+    output = directory.resolve(strict=True)
+    package = cli.resolve(strict=True).parents[1]
+    if any(package.samefile(parent) for parent in (output, *output.parents)):
+        raise ValueError("capture output cannot be inside the package being measured")
+    fixture = output.parent
     home = (fixture / "home").resolve(strict=True)
     temporary = (fixture / "tmp").resolve(strict=True)
     if not all(path.resolve(strict=True).is_relative_to(fixture) for path in (home, temporary, cli, project, skills)):

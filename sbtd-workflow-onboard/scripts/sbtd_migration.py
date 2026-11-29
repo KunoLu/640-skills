@@ -2656,6 +2656,7 @@ def run_migration(args: Any) -> int:
     """The live CLI projects private envelopes, never private error data as logs."""
     envelope: dict[str, Any]
     rejection: str | None = None
+    refusal_code: str | None = None
     try:
         if args.phase == "plan":
             from sbtd_migration_plan import plan_migration
@@ -2848,6 +2849,8 @@ def run_migration(args: Any) -> int:
     except contracts.ContractError as error:
         code = error.exit_code
         rejection = str(error)
+        if error.code in {"unsupported-in-rc.3", "version-conflict"}:
+            refusal_code = error.code
         confirmation = error.details
     except ImportError:
         code = 2
@@ -2872,6 +2875,13 @@ def run_migration(args: Any) -> int:
             "nextStep": "Preserve originals and private evidence; resolve the failure before retrying.",
             "migration": {},
         }
+        if refusal_code:
+            envelope["code"] = refusal_code
+            envelope["nextStep"] = (
+                "Regenerate the plan without retired operations; preserve the original manifest and evidence."
+                if refusal_code == "unsupported-in-rc.3"
+                else "Verify the exact signed predecessor and successor before retrying; preserve the evidence."
+            )
         if confirmation:
             envelope["confirmation"] = confirmation
     if args.json:
@@ -2881,6 +2891,8 @@ def run_migration(args: Any) -> int:
             print(json.dumps(envelope, ensure_ascii=False, allow_nan=False))
     else:
         print(f"Migration {args.phase}: {envelope['status']}")
+        if refusal_code:
+            print(f"{refusal_code}: {envelope['nextStep']}")
         for number, project in enumerate(envelope["projects"], 1):
             print(f"Project {number}: {project['status']}")
         print(

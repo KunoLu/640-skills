@@ -28,7 +28,10 @@ flowchart TD
   wantProjAgents --> earlyCheck[完整只读 check-projects, 尊重 AGENTS 选择]
   earlyCheck --> earlySafe{所有所选项目允许安装?}
   earlySafe -->|否| earlyBlock[报告冲突, 不执行全局或项目安装写入]
-  earlySafe -->|是| cliGate
+  earlySafe -->|是| earlyPlan["安装器先取只读 plan --action reset；不修复 CLI 或 Skills"]
+  earlyPlan --> earlyRetirement{退役与目录交叠预检允许继续？}
+  earlyRetirement -->|否| earlyBlock
+  earlyRetirement -->|是| cliGate
   cliGate["check-agent-cli --platform 唯一平台"] --> cliOk{该平台 version 命令通过?}
   cliOk -->|是| skipCli[already-installed: 不重装]
   cliOk -->|否| repairCli[只修复缺失或校验失败的 CLI]

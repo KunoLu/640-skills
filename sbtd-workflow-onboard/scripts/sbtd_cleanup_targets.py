@@ -318,6 +318,28 @@ def _home(environ: Mapping[str, str]) -> Path:
     return Path(environ.get("HOME") or environ.get("USERPROFILE") or str(Path.home()))
 
 
+def _codex_home(home: Path, environ: Mapping[str, str]) -> Path:
+    from sbtd_migration_files import _canonical
+
+    value = environ.get("CODEX_HOME")
+    if not value:
+        return home / ".codex"
+    selected = Path(value).expanduser().absolute()
+    if ".." not in selected.parts or not selected.is_absolute():
+        return _canonical(selected)
+
+    # Match Onboard's process-relative selection without resolving through
+    # links, including directories a later ".." would otherwise discard.
+    path = Path(selected.anchor)
+    for part in selected.parts[1:]:
+        if part == "..":
+            _canonical(path)
+            path = path.parent
+        else:
+            path /= part
+    return _canonical(path)
+
+
 def strict_json_object(raw: bytes) -> dict[str, Any]:
     def unique(pairs):
         result = {}
@@ -445,7 +467,7 @@ def legacy_mcp_locations(environ: Mapping[str, str]):
     from sbtd_omp_sources import active_omp_paths
 
     home = _home(environ)
-    codex_home = Path(environ.get("CODEX_HOME") or (home / ".codex"))
+    codex_home = _codex_home(home, environ)
     probes: list[tuple[str, Path, str, Callable[[Path, str], list[str]]]] = [
         ("codex", codex_home / "config.toml", "toml", _toml_server_present),
         ("codex", home / ".codex" / "config.toml", "toml", _toml_server_present),

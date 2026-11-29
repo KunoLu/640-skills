@@ -263,6 +263,7 @@ def _canonical_host_scope(scope):
 
 def plan_retirement(
     scope, *, vault=None, evidence=None, retiring_launchers=(), replacement_roots=(), completed_originals=None,
+    directory_faults=None,
 ):
     return {
         "config_paths": [],
@@ -1360,6 +1361,7 @@ class UpgradeEngineTests(unittest.TestCase):
 
     def test_forward_retry_stays_closed_after_recovery_interrupts_before_first_write(self):
         plan, partial, replaced, pending = self._partial_upgrade()
+        resources = {row["target"]: row for row in plan["payload"]["resources"]}
         recovery = sbtd_upgrade.plan_recovery(plan, partial)
         self.assertEqual(recovery["payload"]["status"], "planned")
         with (
@@ -1367,8 +1369,8 @@ class UpgradeEngineTests(unittest.TestCase):
             self.assertRaises(KeyboardInterrupt),
         ):
             self._apply_recovery_local(recovery)
-        self.assertEqual((replaced / "SKILL.md").read_bytes(), b"new a\n")
-        self.assertEqual((pending / "SKILL.md").read_bytes(), b"old b\n")
+        self.assertEqual(snapshot(replaced), resources[str(replaced)]["desired"])
+        self.assertEqual(snapshot(pending), resources[str(pending)]["before"])
         vault = Path(plan["payload"]["backup_root"])
         before = snapshot(vault)
         with self.assertRaises(ContractError) as denied:
@@ -1381,8 +1383,8 @@ class UpgradeEngineTests(unittest.TestCase):
         with self.assertRaises(ContractError) as denied:
             self._apply_local(plan, receipt=partial)
         self.assertEqual(denied.exception.code, "upgrade-plan-closed")
-        self.assertEqual((replaced / "SKILL.md").read_bytes(), b"old a\n")
-        self.assertEqual((pending / "SKILL.md").read_bytes(), b"old b\n")
+        self.assertEqual(snapshot(replaced), resources[str(replaced)]["before"])
+        self.assertEqual(snapshot(pending), resources[str(pending)]["before"])
 
     def test_interrupted_restore_with_retired_tree_cannot_be_reconciled(self):
         plan, receipt, target, _agents, vault = self._recovery_batch()

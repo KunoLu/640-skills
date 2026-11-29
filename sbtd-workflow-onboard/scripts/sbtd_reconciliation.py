@@ -240,7 +240,7 @@ def reconcile_deployment(
         _verified_runtime_lineage,
         runtime_versions,
     )
-    from sbtd_deployment_smoke import require_project_smoke_runtime, require_retained_batch_trees
+    from sbtd_deployment_smoke import require_project_smoke_runtime
 
     if not confirmed:
         _fail(
@@ -448,7 +448,7 @@ def reconcile_deployment(
         successor = payload["successor"]
         provenance += (successor["manifest_ref"], successor["apply_receipt_ref"])
     _refresh_followup_retirement(manifest)
-    # Final snapshot-only pass: no lineage parsing after observed artifacts.
+    # Recheck the observed outcomes after binding historical lineage.
     _check_source_backups(manifest)
     if origin is not manifest:
         _check_source_backups(origin)
@@ -473,6 +473,8 @@ def reconcile_deployment(
                     "state-conflict",
                     "a fresh report changed before evidence publication",
                 )
+    deployment._check_publication_declarations(payload)
+    # The provenance set includes the cited absence of historical evidence.
     for reference in (*provenance, *no_touch_refs):
         _check_reference(reference)
     if snapshot(output_path) != _ABSENT:
@@ -480,7 +482,5 @@ def reconcile_deployment(
             "state-conflict",
             "the reconciliation evidence target appeared before publication",
         )
-    require_retained_batch_trees(payload)
-    deployment._check_project_agents_declarations(payload)
     save_document(output_path, evidence, private_root=manifest_path.parent)
     return result

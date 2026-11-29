@@ -272,6 +272,38 @@ class CavemanMaintenanceTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
         clone.assert_not_called()
 
+    def test_optional_caveman_install_preserves_launcher_appearing_during_staging(self) -> None:
+        module = self.load_onboard_module()
+        source_repo = self.root / "upstream"
+        self.write_skill_in(source_repo, "caveman", CURRENT_SKILL)
+        launcher = self.skills_dir / "caveman/scripts/sbtd_graft_entry.py"
+
+        def appearing_clone(repo: str, revision: str, destination: Path):
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"historical entry; never execute\n")
+            return self.fake_clone_from(source_repo)(repo, revision, destination)
+
+        args = module.build_parser().parse_args([
+            "install-caveman", "--global-skills-dir", str(self.skills_dir), "--yes", "--json",
+        ])
+        out = io.StringIO()
+        with (
+            self.baseline_context(module),
+            mock.patch.dict(os.environ, {
+                "HOME": str(self.root), "USERPROFILE": str(self.root),
+                "CODEX_HOME": str(self.root / "codex"), "PI_CODING_AGENT_DIR": "",
+                "PI_CONFIG_DIR": ".omp", "OMP_PROFILE": "", "PI_PROFILE": "",
+            }),
+            mock.patch.object(module, "clone_repo_at_revision", side_effect=appearing_clone),
+            contextlib.redirect_stdout(out),
+        ):
+            code = module.run(args.mode, args)
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("affected Codex or OMP domain", json.loads(out.getvalue())["maintenance"]["error"])
+        self.assertEqual(launcher.read_bytes(), b"historical entry; never execute\n")
+        self.assertFalse(self.skill_path("caveman").exists())
+        self.assertEqual(list(self.root.glob("skills.caveman.bak-*")), [])
+
     def test_regular_file_caveman_is_repaired(self) -> None:
         module = self.load_onboard_module()
         self.skills_dir.mkdir(parents=True)
@@ -845,11 +877,6 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 return_value=(self.skills_dir, "explicit"),
             ),
             mock.patch.object(module, "build_operations", return_value=[]),
-            mock.patch.object(
-                module,
-                "build_bundled_skill_migration_plan",
-                return_value={"status": "skipped"},
-            ),
             mock.patch.object(
                 module,
                 "build_external_migration_plan",

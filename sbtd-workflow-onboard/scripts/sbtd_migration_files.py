@@ -400,7 +400,9 @@ def _observation_read_failed(
 ) -> bool:
     if isinstance(error, ContractError):
         # An unsupported descendant need not erase stable root metadata.
-        return error.code == "read-failed" or unsafe_directory_contents and error.code == "unsafe-path"
+        return error.code == "read-failed" or (
+            unsafe_directory_contents and error.code in {"unsafe-path", "malformed-unicode"}
+        )
     return error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 
 
@@ -1391,11 +1393,14 @@ def remove_reference(
     expected_windows_identity: str | None = None,
     expected_posix_identity: os.stat_result | None = None,
     expected_posix_tree_permissions: Mapping[str, list[int]] | None = None,
+    before_withdrawal: Callable[[], None] | None = None,
 ) -> None:
     """Remove only the captured entries; concurrent additions are retained.
 
-    Callers preserve the original first. This is a single-controller operation,
-    not a cross-process transaction: partial removal is reported, never hidden.
+    Callers preserve the original first. The read-only ``before_withdrawal``
+    guard runs only for directories, after validation and before removal.
+    This is a single-controller operation, not a cross-process transaction:
+    partial removal is reported, never hidden.
     """
     target = _target_in_scope(path, scope)
     before = _expect_state(expected)
@@ -1426,6 +1431,8 @@ def remove_reference(
         and _posix_tree_permissions(target) != expected_posix_tree_permissions
     ):
         _fail("state-conflict", "directory permissions changed before removal")
+    if before["type"] == "directory" and before_withdrawal is not None:
+        before_withdrawal()
     try:
         if before["type"] == "file":
             _capture_and_remove_file(target, before, expected_posix_identity=expected_posix_identity)
@@ -1850,12 +1857,15 @@ def preflight_posix_permissions(target: Path, owner: tuple[int, int], mode: int)
 
 
 def _preflight_posix_tree_permissions(target: Path, expected: Mapping[str, list[int]]) -> None:
-    """Exercise each distinct permission set on the target filesystem."""
-    holder = _private_sibling(_canonical(target).parent, ".sbtd-retirement-proof-")
+    """Rehearse permission replay and the actual rollback publication move."""
+    parent = _canonical(target).parent
+    holder = _private_sibling(parent, ".sbtd-retirement-proof-")
     identity = holder.lstat()
     probe = holder / "entry"
     try:
         for uid, gid, mode in {tuple(value) for value in expected.values()}:
+            permissions = [uid, gid, mode]
+            published: tuple[Path, os.stat_result] | None = None
             directory = stat.S_ISDIR(mode)
             if directory:
                 probe.mkdir(mode=0o700)
@@ -1863,20 +1873,23 @@ def _preflight_posix_tree_permissions(target: Path, expected: Mapping[str, list[
                 flags = os.O_DIRECTORY | os.O_RDONLY if directory else os.O_CREAT | os.O_EXCL | os.O_WRONLY
                 fd = os.open(probe, flags | os.O_NOFOLLOW, 0o600)
                 try:
-                    _replay_posix_metadata(fd, [uid, gid, mode])
+                    _replay_posix_metadata(fd, permissions)
+                    if permissions == expected["."]:
+                        # Rollback moves the fully permissioned root from
+                        # inside its private holder into the target parent.
+                        moved = _fresh_sibling(parent, ".sbtd-retirement-proof-")
+                        probe_identity = os.fstat(fd)
+                        rename_directory_exclusive(probe, moved)
+                        published = moved, probe_identity
                 finally:
                     os.close(fd)
             finally:
-                if directory:
+                if published is not None:
+                    _release_removal_holder(*published)
+                elif directory:
                     probe.rmdir()
                 else:
                     probe.unlink(missing_ok=True)
-        probe.mkdir(mode=0o700)
-        moved = holder / "moved"
-        try:
-            rename_directory_exclusive(probe, moved)
-        finally:
-            (moved if _lstat(moved) is not None else probe).rmdir()
     except ContractError as error:
         if error.code != "posix-ownership-unproven":
             raise

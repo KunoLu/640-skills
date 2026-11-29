@@ -111,6 +111,8 @@ rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`�
 
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。
 
+普通 `init` 保留有效的 Skill 目录。如果修复无效目录会移除启动器，且无法证明所选配置域不受影响，操作就会停止。不要靠删除目录强制修复；对受影响的 Codex 或 OMP 域重新预览 `plan --action reset`。安装器的必装 Skill 写入由受保护的操作统一执行。
+
 Windows 文件带有命名数据流时不作为退役候选：普通字节备份无法恢复该数据流。安装源版本过旧、不支持显式退役确认时，安装器在初始化之前拒绝执行。
 
 在已安装的 Onboard 目录执行 plan 并检查 JSON。确认目标后，才将 `PLAN_PATH` 设为 `cleanup_legacy.plan_path`、`PLAN_ID` 设为顶层 `plan_id`。

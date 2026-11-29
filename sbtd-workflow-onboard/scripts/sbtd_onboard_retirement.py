@@ -50,15 +50,27 @@ def _observe_registrations(selections, *, home, environ, replacing_launcher, obs
     return explicit, observed, paths
 
 
+def _launch_context(host, home, environ):
+    from sbtd_cleanup_legacy import _omp_launch_environment
+
+    if host == "codex":
+        return {"codex_environ": {
+            name: value for name in ("HOME", "USERPROFILE")
+            if (value := environ.get(name)) and Path(value).is_absolute() and "\x00" not in value
+        }}
+    if host == "omp":
+        return {"omp_environ": _omp_launch_environment(home, environ)}
+    return {}
+
+
 def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpose="reset", observation_roots=None):
-    from sbtd_cleanup_legacy import _home, _inspect_graft, _omp_launch_environment, _retirement
+    from sbtd_cleanup_legacy import _home, _inspect_graft, _retirement
     from sbtd_upgrade_hosts import _has_live_launcher
 
     host = selections["host"]
-    context = {}
-    if host == "omp":
-        home = _home(environ) if home is None else home
-        context["omp_environ"] = _omp_launch_environment(home, environ)
+    if host == "omp" and home is None:
+        home = _home(environ)
+    context = _launch_context(host, home, environ)
     explicit, configs, paths = _observe_registrations(
         selections, home=home, environ=environ, observation_roots=observation_roots,
         replacing_launcher=(
@@ -85,7 +97,7 @@ def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpos
 
 def require_reset_launcher_dependencies_clear(target: Path, *, selections, home: Path, environ) -> None:
     """Observe only selected registrations, for one live withdrawal. Not a cross-process CAS."""
-    from sbtd_cleanup_legacy import _omp_launch_environment, _retirement
+    from sbtd_cleanup_legacy import _retirement
     from sbtd_upgrade_hosts import _has_live_launcher
 
     if not target.is_dir():
@@ -109,7 +121,7 @@ def require_reset_launcher_dependencies_clear(target: Path, *, selections, home:
     report = module.inspect_retirement(selections={
         "configs": [*explicit, *configs],
         "replacement_roots": [str(target)],
-        **({"omp_environ": _omp_launch_environment(home, environ)} if host == "omp" else {}),
+        **_launch_context(host, home, environ),
     })
     if report["status"] == "blocked":
         raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")

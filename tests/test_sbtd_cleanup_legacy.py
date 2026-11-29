@@ -359,6 +359,52 @@ class CleanupLegacyTests(unittest.TestCase):
         self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
         self.assertEqual(snapshot(fixture.base), before)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX legacy home protection")
+    def test_posix_cleanup_protects_legacy_userprofile_fallback(self):
+        from onboard_contracts import ContractError
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+
+        fixture = self.fixture
+        profile = fixture.base / "profile"
+        global_data = profile / ".gitnexus" / "global.db"
+        global_data.parent.mkdir(parents=True)
+        global_data.write_bytes(b"global index")
+        fixture.environ.pop("HOME")
+        fixture.environ["USERPROFILE"] = str(profile)
+        baseline = snapshot(fixture.project)
+        with mock.patch.object(Path, "home", return_value=fixture.home):
+            with self.assertRaises(ContractError) as caught:
+                plan_cleanup_legacy(
+                    [profile], fixture.vault, skills_root=fixture.skills, environ=fixture.environ,
+                )
+            self.assertEqual(caught.exception.code, "scope-conflict")
+            plan_path, plan_id = fixture.prepare()
+            payload = json.loads(plan_path.read_bytes())["payload"]
+            self.assertEqual(payload["home"], str(fixture.home))
+            self.assertEqual(
+                payload["graftRetirement"]["selections"][1]["configs"],
+                [{"role": "omp-mcp", "path": str(fixture.home / ".omp/agent/mcp.json")}],
+            )
+
+            fixture.environ["USERPROFILE"] = str(fixture.project)
+            refused, code = fixture.apply(plan_path, plan_id)
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+            self.assertEqual(snapshot(fixture.project), baseline)
+
+            fixture.environ["USERPROFILE"] = str(profile)
+            applied, code = fixture.apply(plan_path, plan_id)
+            self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+            retired = snapshot(fixture.project)
+            fixture.environ["USERPROFILE"] = str(fixture.project)
+            refused, code = rollback_cleanup_legacy(
+                plan_path, confirm_cleanup=plan_id,
+                cleanup_receipt_path=Path(applied["cleanup_legacy"]["receipt_path"]),
+                environ=fixture.environ,
+            )
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+            self.assertEqual(snapshot(fixture.project), retired)
+        self.assertEqual(global_data.read_bytes(), b"global index")
+
     @unittest.skipUnless(os.name == "nt", "Windows rc.2 HOME precedence")
     def test_windows_rc2_retry_keeps_historical_home_binding(self):
         from sbtd_migration_files import save_document
@@ -420,6 +466,44 @@ class CleanupLegacyTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "config overlaps a project"):
             fixture.plan()
         self.assertEqual(config.read_bytes(), b"# existing project-local configuration\n")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX standalone rollback and nofollow")
+    def test_relative_codex_home_is_bound_without_following_links(self):
+        from onboard_contracts import ContractError
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+
+        fixture = self.fixture
+        domain = fixture.base / "relative-codex"
+        domain.mkdir()
+        config = domain / "config.toml"
+        original = b'[mcp_servers.gitnexus]\ncommand = "gitnexus"\n'
+        config.write_bytes(original)
+        link = fixture.base / "linked-codex"
+        link.symlink_to(domain, target_is_directory=True)
+        relative = os.path.relpath(domain)
+        fixture.environ["CODEX_HOME"] = relative
+        plan_path, plan_id = fixture.prepare()
+        for selected in (os.path.relpath(link), f"{os.path.relpath(link)}/../{domain.name}"):
+            with self.subTest(selected=selected):
+                fixture.environ["CODEX_HOME"] = selected
+                with self.assertRaises(ContractError):
+                    fixture.plan()
+                refused, code = fixture.apply(plan_path, plan_id)
+                self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                self.assertEqual(config.read_bytes(), original)
+                self.assertTrue((fixture.project / ".gitnexus").is_dir())
+
+        fixture.environ["CODEX_HOME"] = relative
+        applied, code = fixture.apply(plan_path, plan_id)
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        self.assertNotIn(b"gitnexus", config.read_bytes())
+        restored, code = rollback_cleanup_legacy(
+            plan_path, confirm_cleanup=plan_id,
+            cleanup_receipt_path=Path(applied["cleanup_legacy"]["receipt_path"]),
+            environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(config.read_bytes(), original)
 
     def test_cleanup_checks_physical_project_overlap_before_splitting_scopes(self):
         from onboard_contracts import ContractError
@@ -679,15 +763,22 @@ class CleanupLegacyTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX standalone MCP cleanup")
     def test_gitnexus_cleanup_preserves_expanded_omp_launcher(self):
-        for active in (True, False):
-            with self.subTest(active=active), tempfile.TemporaryDirectory() as directory:
+        for location in ("active", "inactive", "claude-alias", "claude-case-alias"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as directory:
                 fixture = CleanupLegacyFixture(Path(directory))
                 launcher = fixture.home / "sbtd_graft_entry.py"
                 launcher.write_bytes(b"fixture; never execute")
                 config = fixture.home / ".omp/agent/mcp.json"
-                if not active:
+                if location != "active":
                     config = fixture.home / ".omp/profiles/other/agent/mcp.json"
                     config.parent.mkdir(parents=True)
+                if location.startswith("claude-"):
+                    alternate = config.parent
+                    if location == "claude-case-alias":
+                        alternate = alternate.parent / alternate.name.upper()
+                        if not alternate.is_dir() or not alternate.samefile(config.parent):
+                            self.skipTest("requires case-insensitive directory aliases")
+                    fixture.environ["CLAUDE_CONFIG_DIR"] = str(alternate)
                 raw = canonical_json_bytes({"mcpServers": {
                     "gitnexus": {"command": sys.executable, "args": ["${HOME}/sbtd_graft_entry.py", "mcp"]},
                     "neighbor": {"command": "gitnexus", "args": ["mcp"]},
@@ -698,7 +789,7 @@ class CleanupLegacyTests(unittest.TestCase):
                 self.assertIn("preserved Graft registration", planned["reason"])
                 payload = planned["cleanup_legacy"]["plan"]["payload"]
                 self.assertFalse(payload["graftRetirement"]["candidates"])
-                if active:
+                if location == "active":
                     self.assertTrue(any(
                         item["entry"] == "gitnexus" and not item["write_authority"]
                         for item in payload["graftRetirement"]["view"]["preserved"]
@@ -717,6 +808,39 @@ class CleanupLegacyTests(unittest.TestCase):
                     self.assertIn("preserved Graft registration", refused["reason"])
                     self.assertEqual(config.read_bytes(), raw)
                     self.assertEqual(snapshot(fixture.base), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX standalone rollback")
+    def test_cleanup_edits_only_the_gitnexus_key_in_an_aliased_omp_config(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+
+        fixture = self.fixture
+        config = fixture.home / ".omp/profiles/other/agent/mcp.json"
+        config.parent.mkdir(parents=True)
+        fixture.environ["CLAUDE_CONFIG_DIR"] = str(config.parent)
+        neighbor = {"command": sys.executable, "args": ["${HOME}/sbtd_graft_entry.py", "mcp"]}
+        unchanged = json.dumps({"mcpServers": {"other": neighbor}}, indent=2).encode() + b"\n"
+        original = json.dumps({"mcpServers": {
+            "other": neighbor, "gitnexus": {"command": "gitnexus"},
+        }}, indent=2).encode() + b"\n"
+        config.write_bytes(original)
+
+        planned, code = fixture.plan()
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        sealed = planned["cleanup_legacy"]
+        candidates = sealed["plan"]["payload"]["shared"]["mcp"]["candidates"]
+        self.assertEqual([row["keys"] for row in candidates if row["path"] == str(config)], [["gitnexus"]])
+        plan_path = Path(sealed["plan_path"])
+        applied, code = fixture.apply(plan_path, planned["plan_id"])
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        self.assertEqual(config.read_bytes(), unchanged)
+        self.assertFalse((fixture.project / ".gitnexus").exists())
+        restored, code = rollback_cleanup_legacy(
+            plan_path, confirm_cleanup=planned["plan_id"],
+            cleanup_receipt_path=Path(applied["cleanup_legacy"]["receipt_path"]),
+            environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(config.read_bytes(), original)
 
     @unittest.skipUnless(os.name == "posix", "legacy-only cleanup policy")
     def test_disjoint_legacy_cleanup_discloses_blocked_retirement(self):
@@ -1027,6 +1151,36 @@ class CleanupLegacyTests(unittest.TestCase):
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(snapshot(fixture.project), before)
         self.assertEqual([permissions(path) for path in paths], expected)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory publication")
+    def test_directory_cleanup_rehearses_cross_parent_rename_at_recorded_mode(self):
+        from sbtd_migration_files import rename_directory_exclusive
+
+        fixture = self.fixture
+        tree = fixture.project / ".gitnexus"
+        (tree / "index/db.bin").unlink()
+        (tree / "index").rmdir()
+        tree.chmod(0o555)
+        original = tree.lstat()
+        plan, plan_id = fixture.prepare()
+        before = snapshot(fixture.base)
+        rehearsed = []
+
+        def rehearse(source, destination):
+            if destination.parent == tree.parent and source.parent != destination.parent:
+                info = source.lstat()
+                rehearsed.append((info.st_uid, info.st_gid, info.st_mode))
+                if not sys.platform.startswith("linux") or os.geteuid() == 0:
+                    # Linux checks write access on the moved directory itself.
+                    raise PermissionError("unprivileged Linux cross-parent rename denied")
+            rename_directory_exclusive(source, destination)
+
+        with mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=rehearse):
+            refused, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(rehearsed, [(original.st_uid, original.st_gid, original.st_mode)])
+        self.assertEqual(snapshot(fixture.base), before)
+        self.assertEqual(tree.lstat().st_mode, original.st_mode)
 
     def test_real_cli_plan_and_refusal_return_one_json_document(self):
         fixture = self.fixture
@@ -3169,7 +3323,8 @@ class RetirementArtifactTests(unittest.TestCase):
             "status": "planned", "backup_root": str(fixture.vault),
             "resources": [
                 {
-                    **identity, "classification": "unknown-drift", "source": str(_launcher),
+                    **identity, "classification": "unknown-drift",
+                    "source": {"path": str(_launcher), "state": None},
                     "details": {"launcher": {"path": str(_launcher)}},
                 }
             ],

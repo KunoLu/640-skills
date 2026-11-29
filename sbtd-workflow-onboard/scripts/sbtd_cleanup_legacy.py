@@ -11,7 +11,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -19,6 +19,7 @@ from typing import Any, NoReturn
 import onboard_contracts as contracts
 from sbtd_cleanup_targets import (
     RETIRED_SKILL_NAMES,
+    _codex_home,
     _command_operand,
     _home as _legacy_cleanup_home,
     detect_mcp_targets,
@@ -215,9 +216,7 @@ def _home(environ: Mapping[str, str]) -> Path:
 
 
 def _protected_homes(home: Path, environ: Mapping[str, str]) -> tuple[Path, ...]:
-    if os.name == "nt":
-        return home, _resolved(_legacy_cleanup_home(environ))
-    return (home,)
+    return home, _resolved(_legacy_cleanup_home(environ))
 
 
 def _omp_launch_environment(home: Path, environ: Mapping[str, str]) -> dict[str, str]:
@@ -318,11 +317,8 @@ def _inspect_graft(
 ) -> dict[str, Any]:
     module = _retirement()
     host = selections["host"]
-    context = selections.get("omp_environ")
-    if host == "omp" and context is None and environ is not None:
-        context = _omp_launch_environment(_home(environ), environ)
-    if context is not None:
-        selections = {**selections, "omp_environ": context}
+    if host in {"codex", "omp"} and environ is not None and selections.get(f"{host}_environ") is None:
+        selections = {**selections, f"{host}_environ": _omp_launch_environment(_home(environ), environ)}
     cwds = selections["projects"]
     projects = [Path(root) for root in cwds]
     configs = [
@@ -441,7 +437,7 @@ def _domain_paths(
     host: str | None, home: Path, environ: Mapping[str, str],
 ) -> list[dict[str, str]]:
     if host == "codex":
-        domain = Path(environ.get("CODEX_HOME") or home / ".codex")
+        domain = _codex_home(home, environ)
         return [{"role": role, "path": str(domain / name)} for role, name in (
             ("codex-mcp", "config.toml"), ("codex-hooks", "hooks.json"),
         )]
@@ -725,37 +721,68 @@ def _preserved_mcp_overlap(
 
 def _unproven_mcp_removal(
     plan: Mapping[str, Any], environ: Mapping[str, str],
-    done: Mapping[str, Any], progressed: Mapping[str, Any],
+    done: Mapping[str, Any], progressed: Mapping[str, Any], *, target: str | None = None,
 ) -> bool:
-    """Check exact removal keys, including locations outside active retirement."""
+    """Observe every known producer for the exact entry, not its first legacy label."""
     payload = plan["payload"]
+    pending = [
+        item for item in payload["shared"]["mcp"]["candidates"]
+        if item["path"] not in done and (target is None or item["path"] == target)
+    ]
+    if not pending:
+        return False
+    home = _home(environ)
+    locations = [
+        (f"{host}-mcp", path) for host, path, _, _ in legacy_mcp_locations(environ)
+        if host in {"codex", "omp"}
+    ]
+    if str(home) != str(_legacy_cleanup_home(environ)):
+        locations.extend(
+            (config["role"], Path(config["path"])) for host in ("codex", "omp")
+            for config in _domain_paths(host, home, environ) if config["role"].endswith("-mcp")
+        )
+    names = {Path(item["path"]).name for item in pending}
+    roles_by_entry = {}
+    for role, path in locations:
+        if path.name not in names:
+            continue
+        try:
+            _canonical(path)
+        except contracts.ContractError as error:
+            if error.code != "unsafe-path":
+                raise
+            continue
+        roles_by_entry.setdefault(_entry_identity(path), set()).add(role)
+
     module = _retirement()
     roots = tuple(Path(project["root"]) for project in payload["projects"])
     codex_cwds = tuple(map(str, roots))
-    omp_environ = _omp_launch_environment(_home(environ), environ)
-    for item in payload["shared"]["mcp"]["candidates"]:
-        path = item["path"]
-        if item["host"] not in {"codex", "omp"} or path in done:
+    launch_environ = _omp_launch_environment(home, environ)
+    for item in pending:
+        path = Path(item["path"])
+        roles = roles_by_entry.get(_entry_identity(path))
+        if not roles:
             continue
-        advance = progressed.get(path)
-        source = Path(path if advance is None else advance["backup_ref"]["path"])
-        role = "codex-mcp" if item["format"] == "toml" else "omp-mcp"
-        observation = None
-        if role == "omp-mcp":
-            observation = module._OmpObservation(omp_environ, roots, Path(path).parent, native_codex=False)
-        try:
-            recognized, pointed = module._watch(
-                read_file(source, item["before"]), role, set(), observation=observation, codex_cwds=codex_cwds,
-                observe_named=True,
-            )
-        except contracts.ContractError as error:
-            if error.code != "invalid-config":
-                raise
-            return True
+        advance = progressed.get(item["path"])
+        source = path if advance is None else Path(advance["backup_ref"]["path"])
+        raw = read_file(source, item["before"])
         graft = _graft_candidate(item)
         owned = {entry["entry"] for entry in graft["entries"]} if graft is not None else set()
-        if any(key in item["keys"] and key not in owned for key, _ in (*recognized, *pointed)):
-            return True
+        for role in roles:
+            observation = None
+            if role == "omp-mcp":
+                observation = module._OmpObservation(launch_environ, roots, path.parent, native_codex=False)
+            try:
+                recognized, pointed = module._watch(
+                    raw, role, set(), observation=observation, codex_cwds=codex_cwds,
+                    codex_environ=launch_environ, observe_named=True,
+                )
+            except contracts.ContractError as error:
+                if error.code != "invalid-config":
+                    raise
+                return True
+            if any(key in item["keys"] and key not in owned for key, _ in (*recognized, *pointed)):
+                return True
     return False
 
 
@@ -1834,6 +1861,7 @@ def _retirement_options(
 def _composed_retirement(
     item: Mapping[str, Any], options: Mapping[str, Any], advance: Mapping[str, Any] | None,
     *, publish: bool = False, completion: Mapping[str, Any] | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
     module = _retirement()
     receipt, vault = options["receipt_path"], options["vault"]
@@ -1902,6 +1930,8 @@ def _composed_retirement(
             guard.update(windows_permissions=retained, windows_mode=int(mode, 8))
         elif os.name == "posix":
             guard["posix_owner"] = _posix_owner(publication["posix_owner"])
+        if before_write is not None:
+            before_write()
         write_file(target, content, publication["before"], scope=options["scope"], **guard)
         committed = True
         body = module._completion_body(intent)
@@ -2445,6 +2475,19 @@ def apply_cleanup_legacy(
         for path, mode in modes_before.items()
         if path not in progressed or "mode_after" in progressed[path]
     }
+
+    def recheck_mcp(item: Mapping[str, Any]) -> None:
+        if reset or item["kind"] != "mcp-server-remove":
+            return
+        try:
+            unproven = _unproven_mcp_removal(plan, environ, done, progressed, target=item["path"])
+        except (RuntimeError, ValueError) as error:
+            raise contracts.ContractError(
+                "scope-conflict", "cleanup could not recheck the selected MCP scope", exit_code=2,
+            ) from error
+        if unproven:
+            _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
+
     retained = None
     for index, item in enumerate(candidates):
         if item["path"] in done:
@@ -2492,7 +2535,9 @@ def apply_cleanup_legacy(
                 if standalone:
                     outcome = _retirement().apply_candidate(item, **options)
                 else:
-                    outcome = _composed_retirement(item, options, advance, publish=True)
+                    outcome = _composed_retirement(
+                        item, options, advance, publish=True, before_write=lambda: recheck_mcp(item),
+                    )
                 results[str(path)] = _completed_retirement(item, outcome, options, index)
                 continue
             if item["kind"] == "trellis-uninstall":
@@ -2560,9 +2605,11 @@ def apply_cleanup_legacy(
                         )
                     elif not legacy_retry or owner is not None or row["mode_before"] is not None:
                         file_options.update(posix_owner=_posix_owner(owner), posix_mode=int(row["mode_before"], 8))
+                content = _render(item, original, vault=vault)
+                recheck_mcp(item)
                 write_file(
                     path,
-                    _render(item, original, vault=vault),
+                    content,
                     current_states[str(path)],
                     scope=path.parent,
                     **file_options,

@@ -770,6 +770,7 @@ def _derive_resources(
     vault: Path | None = None,
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     observe_retirement: bool = False,
+    directory_faults: set[str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any], list[str]]:
     completed_targets = sorted(completed_originals or ())
     inventory = _inventory_module().build_inventory(
@@ -803,7 +804,7 @@ def _derive_resources(
         for index, resource in enumerate(host_resources)
     ]
     retirement, disclosure, config_paths = _derive_retirement(
-        scope, resources, vault, completed_originals, observe=observe_retirement,
+        scope, resources, vault, completed_originals, observe=observe_retirement, directory_faults=directory_faults,
     )
     return baseline, resources + retirement, domains, disclosure, config_paths
 
@@ -811,7 +812,7 @@ def _derive_resources(
 def _derive_retirement(
     scope: Mapping[str, Any], resources: Sequence[Mapping[str, Any]], vault: Path | None,
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
-    *, observe: bool = False,
+    *, observe: bool = False, directory_faults: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     evidence = scope.get("retirement_evidence", [])
     if not isinstance(evidence, list):
@@ -829,6 +830,7 @@ def _derive_retirement(
         replacement_roots=roots,
         retiring_launchers=launchers,
         completed_originals=completed_originals,
+        directory_faults=directory_faults,
     )
     if not isinstance(retirement, Mapping):
         _fail("invalid-inventory", "retirement planning must return an object")
@@ -2769,24 +2771,32 @@ def verify_upgrade(
         _fail("invalid-argument", "probe must be a boolean")
     completed = _verify_completed_retirements(plan, vault, receipt, receipt_rows) if saved else {}
     completed_targets = sorted(row["target"] for row in completed.values())
+    directory_faults: set[str] = set()
     if saved:
-        fresh, disclosure, _config_paths = _derive_retirement(
+        baseline = payload["baseline"]
+        fresh, disclosure, config_paths = _derive_retirement(
             payload["scope"], payload["resources"], vault,
-            {row["target"]: row["backup_ref"] for row in completed.values()}, observe=not probe,
+            {row["target"]: row["backup_ref"] for row in completed.values()},
+            observe=not probe, directory_faults=directory_faults,
         )
-        if probe:
-            remaining = [
-                row for row in _unfinished_resources(payload, fresh, disclosure, completed)
-                if row["kind"] == "retirement"
-            ]
-            _check_plan_fresh(remaining, fresh, payload["baseline"], payload["baseline"])
-    elif probe:
-        _rederive_upgrade(payload, None, vault, {})
-        fresh, disclosure = [], {}
     else:
-        baseline, fresh, _domains, disclosure, _config_paths = _derive_resources(
-            payload["scope"], None, vault=vault, observe_retirement=True,
+        baseline, fresh, _domains, disclosure, config_paths = _derive_resources(
+            payload["scope"], None, vault=vault, observe_retirement=not probe,
+            directory_faults=directory_faults,
         )
+    # A selected directory makes retirement freshness unprovable. Preserve
+    # the per-target observations, but do not start any requested host probe.
+    run_probe = probe and not directory_faults
+    if run_probe:
+        remaining = _unfinished_resources(payload, fresh, disclosure, completed)
+        if saved:
+            remaining = [row for row in remaining if row["kind"] == "retirement"]
+        _check_plan_fresh(remaining, fresh, payload["baseline"], baseline)
+        if not saved:
+            _preflight_read_only_targets(
+                remaining, payload["scope"], config_paths, disclosure, payload.get("graftRetirement", {}),
+            )
+    elif not saved:
         _check_plan_fresh(
             [row for row in payload["resources"] if row["kind"] != "retirement"],
             [row for row in fresh if row["kind"] != "retirement"],
@@ -2796,8 +2806,8 @@ def verify_upgrade(
         link_authorizations, plan_id=plan_id, payload=payload, probe=probe
     )
     hosts_report = _hosts_module().verify_hosts(
-        payload["scope"], package_root=None, probe=probe, link_authorizations=sealed_links,
-        completed_targets=completed_targets,
+        payload["scope"], package_root=None, probe=run_probe,
+        link_authorizations=sealed_links if run_probe else None, completed_targets=completed_targets,
     )
     if not isinstance(hosts_report, Mapping):
         _fail("invalid-inventory", "host verification must return an object")
@@ -2807,7 +2817,7 @@ def verify_upgrade(
     drifted = False
     blocked = False
     unverified: set[str] = set()
-    if not probe:
+    if not run_probe:
         sealed = {row["id"]: row for row in payload["resources"] if row["kind"] == "retirement"}
         observed = {row["id"]: row for row in fresh if row["kind"] == "retirement"}
         package = payload["baseline"]["source"]["path"]
@@ -2816,7 +2826,7 @@ def verify_upgrade(
                 identifier not in observed or _identity_view(row, package) != _identity_view(observed[identifier], package)
             )
         }
-        blocked = disclosure["stop"] or bool(observed.keys() - sealed.keys())
+        blocked = bool(directory_faults) or disclosure["stop"] or bool(observed.keys() - sealed.keys())
     if probe:
         normalize_platform = getattr(
             _inventory_module(), "normalize_host_platform", None
@@ -2840,7 +2850,7 @@ def verify_upgrade(
             str(Path(row["path"])) for row in hosts_report.get("shell_profiles", [])
             if isinstance(row, Mapping) and isinstance(row.get("path"), str)
         }
-        blocked = bool(required_hosts - reported_hosts or required_profiles - reported_profiles)
+        blocked = blocked or bool(required_hosts - reported_hosts or required_profiles - reported_profiles)
         blocked = blocked or any(
             row.get("id") in required_hosts and row.get("applicability", "supported") != "supported"
             for row in hosts_report.get("hosts", []) if isinstance(row, Mapping)
@@ -2888,9 +2898,9 @@ def verify_upgrade(
         "domains": payload["domains"],
         "hosts": dict(hosts_report),
     }
-    report = payload.get("graftRetirement") if probe else disclosure
+    report = payload.get("graftRetirement") if run_probe else disclosure
     if isinstance(report, Mapping) and (
-        "graftRetirement" in payload or not probe and (report["stop"] or report.get("candidates"))
+        "graftRetirement" in payload or not run_probe and (report["stop"] or report.get("candidates"))
     ):
         verification_payload["graftRetirement"] = dict(report)
     return {

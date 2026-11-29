@@ -25,6 +25,8 @@ MACOS_MODULES = UPGRADE_MODULES + (
 )
 MACOS_CASES = (
     "test_sbtd_migration_files.MigrationFileTests.test_posix_restore_refuses_unrecorded_or_unreplayable_owner",
+    "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_nested_cleanup_candidates_across_directory_case_aliases_are_rejected",
+    "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_omp_case_alias_withdrawal_survives_completed_removal",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_refuses_vault_inside_case_alias_of_replaced_skill",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_omp_directory_alias_edits_once_and_rolls_back",
 )

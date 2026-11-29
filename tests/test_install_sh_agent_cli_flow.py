@@ -60,15 +60,37 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         )
 
     def fake_onboard_python_body(self) -> str:
-        return """
+        return r"""
             #!/bin/sh
+            with_toml_readers() {
+              exec "$REAL_PYTHON" -B -c '
+            import os
+            import runpy
+            import sys
+
+            readers = os.environ["FAKE_MCP_TOML_READERS"]
+            if readers != "tomlkit":
+                sys.modules["tomlkit"] = None
+            if readers != "tomllib":
+                sys.modules["tomllib"] = None
+            if sys.argv[1:3] == ["-B", "-"]:
+                sys.argv = sys.argv[2:]
+                exec(compile(sys.stdin.read(), "<installer MCP preflight>", "exec"))
+            else:
+                sys.argv.pop(0)
+                sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[0])))
+                os.environ["PATH"] = os.environ["FAKE_STATE_DIR"]
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            ' "$@"
+            }
+
             if [ "$1" = "-" ]; then
               exec "$REAL_PYTHON" "$@"
             fi
             if { [ "$1" = "-B" ] || [ "$1" = "-IB" ]; } && [ "$2" = "-" ]; then
               printf '%s\n' "$*" >> "$FAKE_ONBOARD_CAPABILITY_LOG"
-              if [ "$1" = "-B" ] && [ "${FAKE_MCP_NO_SITE:-}" = "1" ]; then
-                exec "$REAL_PYTHON" -S "$@"
+              if [ "$1" = "-B" ] && [ -n "${FAKE_MCP_TOML_READERS:-}" ]; then
+                with_toml_readers "$@"
               fi
               exec "$REAL_PYTHON" "$@"
             fi
@@ -76,13 +98,25 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             mode="$2"
             printf '%s\n' "$mode" >> "$FAKE_ONBOARD_LOG"
             printf '%s\n' "$*" >> "$FAKE_ONBOARD_ARGS_LOG"
+            if [ -n "${FAKE_MCP_TOML_READERS:-}" ] && [ -f "$CODEX_HOME/config.toml" ]; then
+              case "$mode" in
+                check|plan) with_toml_readers "$@" ;;
+              esac
+            fi
             npm_installed=false
             agent_installed=false
             caveman_installed=true
+            caveman_state=current
             external_installed=true
             [ -f "$FAKE_STATE_DIR/npm" ] && npm_installed=true
             [ -f "$FAKE_STATE_DIR/agent" ] && agent_installed=true
-            [ -f "$FAKE_STATE_DIR/caveman-missing" ] && caveman_installed=false
+            if [ -f "$FAKE_STATE_DIR/caveman-missing" ]; then
+              caveman_installed=false
+              caveman_state=missing
+            elif [ -f "$FAKE_STATE_DIR/caveman-abnormal" ]; then
+              caveman_installed=false
+              caveman_state=abnormal
+            fi
             [ -f "$FAKE_STATE_DIR/external-missing" ] && external_installed=false
 
             case "$mode" in
@@ -108,10 +142,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 done
                 if [ "$json" = true ]; then
                   if [ -f "$FAKE_STATE_DIR/ponytail-conflict" ]; then
-                    printf '{"runtime":{"npm":{"installed":true}},"tools":[],"skills":[],"manualChecks":[],"ponytailProvider":{"provider":"conflict"}}\\n'
+                    printf '{"runtime":{"npm":{"installed":true}},"tools":[],"skills":[],"manualChecks":[],"ponytailProvider":{"provider":"conflict"}}\n'
                     exit 4
                   fi
-                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":true},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"caveman","installed":%s},{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$caveman_installed" "$external_installed"
+                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":true},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"caveman","installed":%s,"maintenanceState":"%s"},{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$caveman_installed" "$caveman_state" "$external_installed"
                 else
                   printf 'preflight check\n'
                 fi
@@ -196,6 +230,15 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     build_parser().parse_args()
                 """
             ).lstrip(),
+            encoding="utf-8",
+        )
+        return source
+
+    def make_source_without_menu_preflight(self) -> Path:
+        source = self.make_legacy_plan_action_source()
+        (source / "scripts/onboard.py").write_text(
+            f"import sys\nsys.path.insert(0, {str(SOURCE_ROOT / 'scripts')!r})\n"
+            "from onboard import build_parser\ninstaller_mcp_preflight = None\n",
             encoding="utf-8",
         )
         return source
@@ -461,11 +504,11 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         modes = self.modes()
         self.assertEqual(modes[0], "check-agent-cli")
         self.assertLess(modes.index("check-agent-cli"), modes.index("check"))
-        for mode in ("install-caveman", "install-external-skills"):
-            self.assertLess(modes.index("plan"), modes.index(mode))
+        self.assertNotIn("install-external-skills", modes)
+        self.assertLess(modes.index("reset"), modes.index("install-caveman"))
+        for mode in ("reset", "install-caveman"):
             args = next(line for line in self.invocation_args() if line.split()[1:2] == [mode])
             self.assertIn(f"--global-skills-dir {skills}", args)
-        self.assertIn("reset", modes)
 
     def test_final_plan_forwards_selected_action_before_separate_execution(self) -> None:
         for action, dry_run in (("init", False), ("reset", False), ("reset", True)):
@@ -544,6 +587,14 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             str(SOURCE_ROOT / "scripts/onboard.py"),
             self.capability_log_path.read_text(encoding="utf-8"),
         )
+
+    def test_bash_source_probe_requires_menu_callable_before_actions(self) -> None:
+        completed = self.run_installer(
+            source_root=self.make_source_without_menu_preflight(), no_mcp=False, user_input="1\n",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("installer_mcp_preflight()", completed.stderr)
+        self.assertFalse(self.log_path.exists())
 
     def test_project_only_rejects_pre_retirement_source_without_changing_workflow_forwarding(self) -> None:
         source = self.make_legacy_plan_action_source()
@@ -1204,18 +1255,20 @@ exit $LASTEXITCODE
                     self.assertFalse(content.startswith(b"\xef\xbb\xbf"))
                     self.assertEqual(json.loads(content)["mcpServers"]["chrome-devtools"]["command"], "npx")
 
-    def test_root_installers_delegate_external_source_selection_to_onboard(
-        self,
-    ) -> None:
-        bash_source = INSTALL_SH.read_text(encoding="utf-8")
-        powershell_source = INSTALL_PS1.read_text(encoding="utf-8")
+    def test_powershell_init_and_reset_delegate_existing_skill_repairs(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        for state in ("npm", "agent", "caveman-abnormal", "external-missing"):
+            (self.state_dir / state).touch()
+        for action in ("init", "reset"):
+            with self.subTest(action=action):
+                self.log_path.unlink(missing_ok=True)
+                result = self.run_powershell_installer(runtime, environment, action=action)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                self.assertIn(action, self.modes())
+                self.assertNotIn("install-caveman", self.modes())
+                self.assertNotIn("install-external-skills", self.modes())
 
-        self.assertNotIn("EXTERNAL_SKILLS=(", bash_source)
-        self.assertNotIn("$ExternalSkills = @(", powershell_source)
-        self.assertIn("--source auto", bash_source)
-        self.assertIn('"--source", "auto"', powershell_source)
-
-    def test_bash_installs_missing_referenced_skills_with_auto_source(self) -> None:
+    def test_bash_init_delegates_missing_required_skills_to_onboard(self) -> None:
         (self.state_dir / "npm").touch()
         (self.state_dir / "agent").touch()
         (self.state_dir / "external-missing").touch()
@@ -1223,13 +1276,8 @@ exit $LASTEXITCODE
         completed = self.run_installer()
 
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
-        invocation = next(
-            line
-            for line in self.invocation_args()
-            if line.split()[1:2] == ["install-external-skills"]
-        )
-        self.assertIn("--skills diagnosing-bugs", invocation)
-        self.assertIn("--scope global --source auto --yes", invocation)
+        self.assertIn("init", self.modes())
+        self.assertNotIn("install-external-skills", self.modes())
 
     def test_working_target_cli_skips_npm_bootstrap(self) -> None:
         (self.state_dir / "agent").touch()
@@ -1279,52 +1327,119 @@ exit $LASTEXITCODE
                 self.assertFalse(self.log_path.exists())
                 self.assertFalse(self.args_log_path.exists())
 
-    def missing_toml_parser_fixture(self, environment: dict[str, str]) -> Path:
+    def codex_toml_reader_fixture(self, environment: dict[str, str], readers: str) -> tuple[Path, Path]:
         for state in ("npm", "agent"):
             (self.state_dir / state).touch()
-        environment["FAKE_MCP_NO_SITE"] = "1"
-        (self.project_root / "tomlkit.py").write_text("# not in Onboard's import path\n", encoding="utf-8")
+        home = self.root / "menu-python-home"
+        home.mkdir()
+        codex = home / ".codex"
         marker = self.root / "host-command"
-        environment["FAKE_CODEX_LOG"] = str(marker)
+        environment.update(
+            HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(codex),
+            AGENT_SKILLS_DIR=str(home / "skills"), PI_CONFIG_DIR=".omp",
+            PI_CODING_AGENT_DIR="", OMP_PROFILE="", PI_PROFILE="",
+            FAKE_MCP_TOML_READERS=readers, FAKE_CODEX_LOG=str(marker),
+        )
         self.write_executable(
             self.bin_dir / "codex",
-            '#!/bin/sh\nif [ "$1 $2" = "mcp add" ]; then printf "%s\\n" "$*" >> "$FAKE_CODEX_LOG"; fi\n',
+            r"""
+            #!/bin/sh
+            if [ "$1 $2" = "mcp add" ]; then
+              "$REAL_PYTHON" -Bc '
+            import os, sys
+            from pathlib import Path
+            config = Path(os.environ["CODEX_HOME"]) / "config.toml"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_bytes(b"[mcp_servers.chrome-devtools]\ncommand = \"npx\"\n")
+            with Path(os.environ["FAKE_CODEX_LOG"]).open("a", encoding="utf-8") as log:
+                print(" ".join(sys.argv[1:]), file=log)
+            ' "$@"
+            fi
+            """,
         )
-        return marker
+        return marker, codex / "config.toml"
 
-    def test_rootless_codex_init_menu_does_not_require_retirement_writer(self):
-        marker = self.missing_toml_parser_fixture(self.env)
+    @unittest.skipUnless(sys.version_info >= (3, 11), "native tomllib reader")
+    def test_codex_init_menu_and_late_checks_accept_tomllib_without_tomlkit(self) -> None:
+        marker, config = self.codex_toml_reader_fixture(self.env, "tomllib")
+        rootless = [
+            "/bin/bash", str(INSTALL_SH), "--platform", "codex", "--source-root", str(SOURCE_ROOT),
+            "--action", "init", "--yes", "--no-color",
+        ]
+        for selected_project in (False, True):
+            with self.subTest(selected_project=selected_project):
+                if selected_project:
+                    completed = self.run_installer(no_mcp=False, user_input="1\n", cwd=self.project_root)
+                else:
+                    completed = subprocess.run(
+                        rootless, cwd=self.project_root, env=self.env, input="1\n",
+                        text=True, capture_output=True, timeout=30, check=False,
+                    )
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                self.assertIn("mcp add", marker.read_text())
+                self.assertIn(b"[mcp_servers.chrome-devtools]", config.read_bytes())
+                self.assertFalse((self.project_root / "AGENTS.md").exists())
+                marker.unlink()
+                config.unlink()
+
+    def test_rootless_codex_init_menu_accepts_tomlkit_fallback(self) -> None:
+        marker, config = self.codex_toml_reader_fixture(self.env, "tomlkit")
         completed = subprocess.run(
             ["/bin/bash", str(INSTALL_SH), "--platform", "codex", "--source-root", str(SOURCE_ROOT),
              "--action", "init", "--yes", "--no-color"],
             cwd=self.project_root, env=self.env, input="1\n", text=True, capture_output=True, timeout=30,
         )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         self.assertIn("mcp add", marker.read_text())
-        self.assertFalse((self.project_root / "AGENTS.md").exists())
+        self.assertIn(b"[mcp_servers.chrome-devtools]", config.read_bytes())
+
+    def test_rootless_codex_init_without_toml_reader_stops_before_mcp_write(self) -> None:
+        marker, config = self.codex_toml_reader_fixture(self.env, "none")
+        completed = subprocess.run(
+            ["/bin/bash", str(INSTALL_SH), "--platform", "codex", "--source-root", str(SOURCE_ROOT),
+             "--action", "init", "--yes", "--no-color"],
+            cwd=self.project_root, env=self.env, input="1\n", text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("no usable TOML reader", completed.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(config.exists())
 
     def test_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
-        marker = self.missing_toml_parser_fixture(self.env)
+        marker, config = self.codex_toml_reader_fixture(self.env, "none")
         result = self.run_installer(no_mcp=False, user_input="1\n", cwd=self.project_root)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Codex MCP configuration was not changed", result.stderr)
-        self.assertIn("tomlkit is unavailable", result.stderr)
+        self.assertIn("no usable TOML reader", result.stderr)
         self.assertFalse(marker.exists())
+        self.assertFalse(config.exists())
 
         result = self.run_installer(cwd=self.project_root)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-        self.assertFalse(marker.exists())
+        self.assertFalse(config.exists())
 
     def test_powershell_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
-        marker = self.missing_toml_parser_fixture(environment)
+        marker, config = self.codex_toml_reader_fixture(environment, "none")
         result = self.run_powershell_installer(
             runtime, environment, no_mcp=False, user_input="1\n", cwd=self.project_root,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Codex MCP configuration was not changed", result.stderr)
-        self.assertIn("tomlkit is unavailable", result.stderr)
+        self.assertIn("no usable TOML reader", result.stderr)
         self.assertFalse(marker.exists())
+        self.assertFalse(config.exists())
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "native tomllib reader")
+    def test_powershell_menu_and_late_checks_accept_tomllib_without_tomlkit(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        marker, config = self.codex_toml_reader_fixture(environment, "tomllib")
+        result = self.run_powershell_installer(
+            runtime, environment, no_mcp=False, user_input="1\n", cwd=self.project_root,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("mcp add", marker.read_text())
+        self.assertIn(b"[mcp_servers.chrome-devtools]", config.read_bytes())
 
     def test_no_mcp_skips_menu_and_is_not_forwarded(self) -> None:
         (self.state_dir / "npm").touch()
@@ -1695,6 +1810,16 @@ exit $LASTEXITCODE
             str(SOURCE_ROOT / "scripts/onboard.py"),
             self.capability_log_path.read_text(encoding="utf-8"),
         )
+
+    def test_powershell_source_probe_requires_menu_callable_before_actions(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        completed = self.run_powershell_installer(
+            runtime, environment, source_root=self.make_source_without_menu_preflight(),
+            no_mcp=False, user_input="1\n",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("installer_mcp_preflight()", completed.stderr)
+        self.assertFalse(self.log_path.exists())
 
     def test_powershell_project_only_rejects_pre_retirement_source_before_workflow_forwarding(
         self,

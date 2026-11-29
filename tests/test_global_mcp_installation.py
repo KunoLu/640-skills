@@ -88,6 +88,27 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(self.launcher.read_bytes(), before)
                 self.assertFalse((self.codex / "AGENTS.md").exists())
 
+    def test_init_preserves_live_launcher_in_invalid_onboard(self):
+        original = self.set_server()
+        before = self.launcher.read_bytes()
+        for platform in ((), ("--platform", "codex")):
+            for mode, flags in (("plan", ("--action", "init")), ("init", ("--yes",))):
+                with self.subTest(platform=platform, mode=mode):
+                    code, result = self.cli(mode, *platform, *flags)
+                    self.assertEqual(code, 2, result)
+                    self.assertEqual(result["skillWithdrawal"]["status"], "blocked")
+                    self.assertIn("affected Codex or OMP domain", result["skillWithdrawal"]["reason"])
+                    self.assertNotIn("retirementResult", result)
+                    self.assertEqual(self.config.read_bytes(), original)
+                    self.assertEqual(self.launcher.read_bytes(), before)
+                    self.assertFalse((self.codex / "AGENTS.md").exists())
+
+        (self.launcher.parent.parent / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\n")
+        code, result = self.cli("init", "--platform", "codex", "--yes")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.launcher.read_bytes(), before)
+
     def test_codex_reset_uses_selected_session_cwd_for_relative_mcp_launcher(self):
         project = self.root / "selected"
         project.mkdir()
@@ -598,6 +619,7 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(config.read_bytes(), original)
 
     def test_claude_check_and_plan_accept_nested_project_selection(self):
+        self.launcher.unlink()
         parent = self.root / "project"
         child = parent / "nested"
         child.mkdir(parents=True)
@@ -607,7 +629,7 @@ class GlobalRetirementTests(unittest.TestCase):
         for mode in ("check", "plan"):
             with self.subTest(mode=mode):
                 code, result = self.cli(mode, *args)
-                self.assertEqual(code, 0, result["graftRetirement"])
+                self.assertEqual(code, 0, result)
                 self.assertFalse(result["graftRetirement"]["blocked"])
         for project in (parent, child):
             self.assertEqual((project / "AGENTS.md").read_bytes(), b"# Project rules\n")

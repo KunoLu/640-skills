@@ -302,7 +302,7 @@ find_python() {
   fi
 }
 
-# Probe the parser before collecting inputs; this does not authorize writes.
+# Probe source capabilities before collecting inputs; this does not authorize writes.
 assert_plan_action_support() {
   local probe='
 import runpy
@@ -324,9 +324,11 @@ for action in ("init", "reset"):
 reset = parser.parse_args(["reset", "--retirement-backup-root", "probe", "--confirm-retirement", "probe"])
 if reset.mode != "reset" or getattr(reset, "confirm_retirement", None) != "probe":
     raise SystemExit("reset does not support retirement confirmation.")
+if not callable(module.get("installer_mcp_preflight")):
+    raise SystemExit("onboard.py does not expose installer_mcp_preflight().")
 '
   if ! printf '%s\n' "$probe" | "$PYTHON_BIN" -IB - "$SOURCE_ROOT/scripts/onboard.py"; then
-    die "The selected Onboard source must support retirement-aware plan and reset. Pass --source-root for a compatible package. No onboarding actions were run."
+    die "The selected Onboard source must support retirement-aware plan, reset and MCP preflight. Pass --source-root for a compatible package. No onboarding actions were run."
   fi
 }
 
@@ -648,15 +650,8 @@ elif mode == "tool-installed":
     print("true" if find_tool(args[0]).get("installed") else "false")
 elif mode == "tool-flag":
     print("true" if find_tool(args[0]).get(args[1]) else "false")
-elif mode == "skill-installed":
-    print("true" if find_skill(args[0]).get("installed") else "false")
-elif mode == "missing-external-skills":
-    missing = [
-        item.get("name")
-        for item in data.get("skills", [])
-        if item.get("group") == "referenced" and not item.get("installed")
-    ]
-    print(",".join(missing))
+elif mode == "skill-maintenance-state":
+    print(find_skill(args[0]).get("maintenanceState", "unknown"))
 elif mode == "ponytail-provider":
     print(data.get("ponytailProvider", {}).get("provider", "unknown"))
 elif mode == "maestro-env-json":
@@ -874,7 +869,7 @@ assert_ponytail_provider_clear() {
   fi
 }
 
-install_missing_runtime_and_skills() {
+install_missing_runtime() {
   printf '\n'
   color '1;36' 'Preflight check'
   printf '\n'
@@ -899,28 +894,17 @@ install_missing_runtime_and_skills() {
     fi
     refresh_check_json
   fi
+}
 
-  if [[ "$(json_python skill-installed caveman)" != "true" ]]; then
-    if prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
-      local args=(--yes)
-      if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
-        args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
-      fi
-      run_onboard install-caveman "${args[@]}"
-      refresh_check_json
-    fi
-  fi
-
-  local missing_external
-  missing_external="$(json_python missing-external-skills)"
-  if [[ -n "$missing_external" ]]; then
-    printf '\nRequired global external skills are missing: %s\n' "$missing_external"
-    local external_args=(--skills "$missing_external" --scope global --source auto --yes)
+install_missing_caveman() {
+  # Existing payload repairs belong to guarded init/reset, not the wrapper.
+  if [[ "$(json_python skill-maintenance-state caveman)" == "missing" ]] &&
+    prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
+    local args=(--yes)
     if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
-      external_args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
+      args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
     fi
-    run_onboard install-external-skills "${external_args[@]}"
-    refresh_check_json
+    run_onboard install-caveman "${args[@]}"
   fi
 }
 
@@ -1297,13 +1281,16 @@ main() {
       run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action reset
     fi
     ensure_target_agent_cli
-    install_missing_runtime_and_skills
+    install_missing_runtime
     select_and_configure_mcp
   else
     printf '\nProject-only mode: skipped all global tool, Skill, Agent CLI, and MCP checks/installations.\n'
   fi
   configure_project_optional_items
   show_plan_and_execute
+  if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
+    install_missing_caveman
+  fi
   final_checks
 }
 

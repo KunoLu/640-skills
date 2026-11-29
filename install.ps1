@@ -274,7 +274,7 @@ function Find-Python {
   Stop-WithMessage "python or py is required to run $SourceRoot\scripts\onboard.py"
 }
 
-# Probe the parser before collecting inputs; this does not authorize writes.
+# Probe source capabilities before collecting inputs; this does not authorize writes.
 function Assert-PlanActionSupport {
   $probe = @'
 import runpy
@@ -296,11 +296,13 @@ for action in ("init", "reset"):
 reset = parser.parse_args(["reset", "--retirement-backup-root", "probe", "--confirm-retirement", "probe"])
 if reset.mode != "reset" or getattr(reset, "confirm_retirement", None) != "probe":
     raise SystemExit("reset does not support retirement confirmation.")
+if not callable(module.get("installer_mcp_preflight")):
+    raise SystemExit("onboard.py does not expose installer_mcp_preflight().")
 '@
   $arguments = $PythonPrefix + @("-IB", "-", (Get-OnboardPy))
   $probe | & $PythonExe @arguments
   if ($LASTEXITCODE -ne 0) {
-    Stop-WithMessage "The selected Onboard source must support retirement-aware plan and reset. Pass -SourceRoot for a compatible package. No onboarding actions were run."
+    Stop-WithMessage "The selected Onboard source must support retirement-aware plan, reset and MCP preflight. Pass -SourceRoot for a compatible package. No onboarding actions were run."
   }
 }
 
@@ -508,12 +510,6 @@ function Tool-Installed {
   return [bool]($item -and $item.installed)
 }
 
-function Skill-Installed {
-  param([string]$Name)
-  $item = Skill-ByName $Name
-  return [bool]($item -and $item.installed)
-}
-
 function Resolve-ProjectsRoot {
   param([string]$Value)
   $resolved = @()
@@ -603,7 +599,7 @@ function Assert-PonytailProviderClear {
   }
 }
 
-function Install-MissingRuntimeAndSkills {
+function Install-MissingRuntime {
   Write-Host ""
   Write-Colored "Preflight check" Cyan
   Show-Check -AllowProviderConflict
@@ -627,26 +623,16 @@ function Install-MissingRuntimeAndSkills {
     }
     Update-Check
   }
+}
 
-  if (-not (Skill-Installed "caveman")) {
+function Install-MissingCaveman {
+  # Existing payload repairs belong to guarded init/reset, not the wrapper.
+  if ((Skill-ByName "caveman").maintenanceState -eq "missing") {
     if (Prompt-YesNo "caveman skill is missing. Install it as a user-level global skill?" "n") {
       $args = @("--yes")
       if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
       Invoke-Onboard "install-caveman" $args
-      Update-Check
     }
-  }
-
-  $missingExternal = @($script:Check.skills | Where-Object {
-    ($_.group -eq "referenced") -and (-not $_.installed)
-  } | ForEach-Object { $_.name })
-  if ($missingExternal.Count -gt 0) {
-    Write-Host ""
-    Write-Host ("Required global external skills are missing: " + ($missingExternal -join ","))
-    $args = @("--skills", ($missingExternal -join ","), "--scope", "global", "--source", "auto", "--yes")
-    if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
-    Invoke-Onboard "install-external-skills" $args
-    Update-Check
   }
 }
 
@@ -1077,7 +1063,7 @@ if (-not $script:ProjectsOnly) {
     Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", "reset"))
   }
   Ensure-TargetAgentCli
-  Install-MissingRuntimeAndSkills
+  Install-MissingRuntime
   Select-AndConfigureMcp
 }
 else {
@@ -1086,4 +1072,7 @@ else {
 }
 Configure-ProjectOptionalItems
 Show-PlanAndExecute
+if (-not $script:ProjectsOnly) {
+  Install-MissingCaveman
+}
 Final-Checks

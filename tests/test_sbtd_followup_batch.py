@@ -938,6 +938,39 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             self.assertEqual(verify_error.exception.code, "followup-conflict")
             self.assertEqual(snapshot(fixture.base), before)
 
+    def test_followup_rechecks_inherited_ignore_before_publishing(self):
+        from sbtd_deployment_smoke import require_retained_batch_trees
+
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            ignore = fixture.root / ".gitignore"
+            original = ignore.read_bytes()
+            asset = SCRIPTS.parent / "assets" / "migration-local-ignore.txt"
+            ignore.write_bytes(original + asset.read_bytes())
+            fixture.build()
+            followup = fixture.plan_followup()
+            for batch in (fixture.manifest, followup):
+                self.assertFalse(any(
+                    op["owner_kind"] == "gitignore" for op in batch["payload"]["projects"][0]["private_operations"]
+                ))
+            applied, code, manifest_path = fixture.apply_followup(followup)
+            self.assertEqual(code, 0, applied)
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
+
+            def lose_protection(payload):
+                require_retained_batch_trees(payload)
+                ignore.write_bytes(original)
+
+            with mock.patch("sbtd_deployment_smoke.require_retained_batch_trees", side_effect=lose_protection):
+                result, code, output = fixture.deploy_followup(manifest_path, apply_path)
+            self.assertEqual((code, result["status"]), (5, "failed"), result)
+            self.assertIsNone(result["deploymentEvidence"])
+            self.assertFalse(output.exists())
+            self.assertEqual(ignore.read_bytes(), original)
+            self.assertTrue(result["operationResults"])
+            self.assertTrue(all(row["status"] == "succeeded" for row in result["operationResults"]))
+
     def test_followup_rejects_a_missing_predecessor_document(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())

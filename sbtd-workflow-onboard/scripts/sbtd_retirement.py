@@ -85,9 +85,17 @@ _GLOBAL_KEY = "sbtd-graft"
 _LAUNCHER_NAME = Path(LEGACY_LAUNCHER_RELATIVE).name
 _ENV = {"DO_NOT_TRACK": "1", "DNT": "1"}
 _FLAGS = ("-E", "-s")
-_OMP_PATH_VARS = frozenset({"HOME", "USERPROFILE"})
+_HOME_PATH_VARS = frozenset({"HOME", "USERPROFILE"})
 _OMP_VAR = re.compile(r"\$\{([^}:]+)(?::-([^}]*))?\}")
 _HOOK_OPERATORS = "();<>|&"
+# shlex does not distinguish literal punctuation arguments from shell operators.
+_LITERAL_POSIX_MESSAGE = re.compile(
+    r"""[ \t]*(?:echo|printf)(?=[ \t]|$)(?:[^'"`$\\;&|()<>\r\n\0]|'[^'\r\n\0]*'|"(?:[^"$`\\\r\n\0]|\\[^\r\n\0])*"|\\[^\r\n\0])*"""
+)
+_LITERAL_WINDOWS_MESSAGE = re.compile(
+    r'[ \t]*echo(?=[ \t]|$)(?:[^"%!$`^;&|()<>\r\n\0]|"[^"%!$`^\r\n\0]*")*',
+    re.IGNORECASE,
+)
 _HOOK_EVENTS = {
     "session-start": "SessionStart",
     "prompt": "UserPromptSubmit",
@@ -338,7 +346,8 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         _fail("invalid-argument", "selections must be a mapping")
     unknown = set(value) - {
-        "host", "configs", "projects", "vault", "retiring_launchers", "replacement_roots", "omp_environ",
+        "host", "configs", "projects", "vault", "retiring_launchers", "replacement_roots",
+        "omp_environ", "codex_environ",
     }
     if unknown:
         _fail("invalid-argument", "selections contain an unknown field")
@@ -346,12 +355,14 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
     if host not in {None, "codex", "omp"}:
         _fail("invalid-argument", "retirement host must be codex, omp, or absent")
     omp_environ = value.get("omp_environ")
-    if omp_environ is not None and (
-        not isinstance(omp_environ, Mapping)
-        or set(omp_environ) - _OMP_PATH_VARS
-        or any(not _abs(item) or "\x00" in item for item in omp_environ.values())
-    ):
-        _fail("invalid-argument", "OMP observation accepts only selected home paths")
+    codex_environ = value.get("codex_environ")
+    for environ, platform in ((omp_environ, "OMP"), (codex_environ, "Codex")):
+        if environ is not None and (
+            not isinstance(environ, Mapping)
+            or set(environ) - _HOME_PATH_VARS
+            or any(not _abs(item) or "\x00" in item for item in environ.values())
+        ):
+            _fail("invalid-argument", f"{platform} observation accepts only selected home paths")
     configs = value.get("configs", [])
     projects = value.get("projects", [])
     launchers = value.get("retiring_launchers", [])
@@ -403,6 +414,8 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         aliases = item.get("aliases", ())
         if isinstance(aliases, (str, bytes)) or not isinstance(aliases, Sequence):
             _fail("invalid-argument", "selected config aliases must be a list")
+        from sbtd_upgrade_paths import same_file_entry
+
         parsed_aliases = []
         for spelling in aliases:
             alias = _as_path(spelling, "config alias")
@@ -410,9 +423,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
             original = _file_stat(path, canonical=False)
             alternate = _file_stat(alias, canonical=False)
             if (
-                str(alias).casefold() != str(path).casefold()
-                or original is None or alternate is None
-                or not os.path.samestat(original, alternate)
+                original is None or alternate is None or not same_file_entry(path, alias)
             ):
                 _fail("scope-conflict", "a selected config alias does not name the same file")
             parsed_aliases.append(alias)
@@ -441,6 +452,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         "vault": None if vault is None else _as_path(vault, "vault"),
         "retiring_launchers": [str(_as_path(item, "retiring launcher")) for item in launchers],
         "replacement_roots": sorted({str(_as_path(item, "replacement root")) for item in replacement_roots}),
+        "codex_environ": codex_environ,
     }
 
 
@@ -992,7 +1004,9 @@ def _upgrade_proofs(
         replacement = (
             row["kind"] == "mcp" and row["decision"] == "replace"
             and row["id"] == resource_id("upgrade-host", spelling)
-            and launcher_path and resource.get("source") == launcher_path
+            # The rc.2 host inventory string is normalized to a reference
+            # before the plan is sealed; the launcher state lives in details.
+            and launcher_path and resource.get("source") == {"path": launcher_path, "state": None}
             and _is_sha256(prior_digest) and _is_sha256(managed_digest)
         )
         proofs.append({
@@ -1220,6 +1234,11 @@ def _hook_argv(command: str) -> list[str] | None:
         return shlex.split(command)
     except ValueError:
         return None
+
+
+def literal_hook_message(command: str) -> bool:
+    pattern = _LITERAL_WINDOWS_MESSAGE if os.name == "nt" else _LITERAL_POSIX_MESSAGE
+    return pattern.fullmatch(command) is not None
 
 
 def _hook_dependency_tokens(command: str) -> list[str] | None:
@@ -1615,7 +1634,7 @@ def _pinned_fence_span(text: str) -> tuple[int, int] | None:
     return None
 
 
-def _archived_fence_prefix(raw: bytes) -> bytes | None:
+def _archived_fence_prefix(raw: bytes, before: bytes | None) -> bytes | None:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -1623,11 +1642,17 @@ def _archived_fence_prefix(raw: bytes) -> bytes | None:
     span = _pinned_fence_span(text)
     if span is None or text[span[1]:] != "\n":
         return None
+    if before is not None and text[span[0]:span[1]].encode() in before:
+        return None
     prefix = text[:span[0]].encode()
     return prefix if _sha(prefix) == _RC2_FENCE_PREFIX_SHA else None
 
 
-def _retire_fence(before: bytes | None, after: bytes) -> tuple[bytes, bool] | None:
+def _retire_fence(
+    before: bytes | None, after: bytes, *, require_change: bool = False,
+) -> tuple[bytes, bool] | None:
+    if require_change and before == after:
+        return None
     try:
         text = after.decode("utf-8")
     except UnicodeDecodeError:
@@ -1971,7 +1996,7 @@ def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
 
     def substitute(match: re.Match[str]) -> str:
         name, fallback = match.groups()
-        if name not in _OMP_PATH_VARS or (name not in environ and fallback is None):
+        if name not in _HOME_PATH_VARS or (name not in environ and fallback is None):
             raise ValueError
         return environ.get(name, fallback) if fallback is not None else environ[name]
 
@@ -2052,14 +2077,130 @@ def _omp_dependency(
     ), unresolved
 
 
+def _codex_path(value: str, environ: Mapping[str, str]) -> str | None:
+    """Resolve only explicit home prefixes; never look up another user."""
+    spelling = value.replace("\\", "/") if os.name == "nt" else value
+    prefix, _, tail = spelling.partition("/")
+    if not prefix.startswith(("~", "$", "%")):
+        return value
+    if prefix == "~":
+        name = "USERPROFILE" if os.name == "nt" else "HOME"
+    elif prefix.startswith("${") and prefix.endswith("}"):
+        name = prefix[2:-1]
+    elif os.name == "nt" and prefix.startswith("%") and prefix.endswith("%"):
+        name = prefix[1:-1].upper()
+    elif os.name == "nt" and prefix.casefold().startswith("$env:"):
+        name = prefix[5:].upper()
+    elif prefix.startswith("$"):
+        name = prefix[1:]
+    else:
+        return None
+    if name not in environ or "$" in tail or (os.name == "nt" and "%" in tail):
+        return None
+    return environ[name] + value[len(prefix):]
+
+
+def _codex_launch_operands(
+    argv: Sequence[Any], *, shell_words: bool = False, inspect_shell: bool = True,
+) -> Iterator[str]:
+    if not argv or not isinstance(argv[0], str) or not argv[0]:
+        return
+    command = argv[0]
+    yield command
+    name = re.sub(r"\.(exe|cmd|bat)$", "", Path(command).name.casefold())
+    if not shell_words and name in {"echo", "printf"}:
+        return
+    args = iter(argv[1:])
+    shell = name in {"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"}
+    if not shell and not re.fullmatch(r"python[\d.]*|py|node(?:js)?|bun|deno", name):
+        # A custom wrapper can use a launcher path, but options are not paths.
+        yield from (arg for arg in args if isinstance(arg, str) and not arg.startswith("-"))
+        return
+    for arg in args:
+        if not isinstance(arg, str):
+            continue
+        if shell and arg.casefold() in {"-c", "-lc", "/c", "/k", "-command"}:
+            expression = next(args, None)
+            if inspect_shell and isinstance(expression, str):
+                yield from _codex_hook_operands(expression, inspect_shell=False)
+            return
+        if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
+            return
+        if arg in {"-W", "-X", "--port", "--inspect-port"}:
+            next(args, None)
+        elif arg in {"-r", "--require", "--import", "--"}:
+            operand = next(args, None)
+            if isinstance(operand, str):
+                yield operand
+            if arg == "--":
+                return
+        elif not arg.startswith("-"):
+            # A script's later arguments are not themselves launched.
+            yield arg
+            return
+
+
+def _codex_hook_operands(command: str, *, inspect_shell: bool = True) -> Iterator[str]:
+    if literal_hook_message(command):
+        return
+    argv: list[str] = []
+    redirect = False
+    for token in _hook_dependency_tokens(command) or ():
+        if token and not token.strip(_HOOK_OPERATORS):
+            if token.startswith(("<", ">")):
+                redirect = True
+            else:
+                yield from _codex_launch_operands(argv, shell_words=True, inspect_shell=inspect_shell)
+                argv.clear()
+                redirect = False
+        elif redirect:
+            redirect = False
+        else:
+            if inspect_shell and os.name != "nt" and token.startswith("$(") and token.endswith(")"):
+                yield from _codex_hook_operands(token[2:-1], inspect_shell=False)
+            argv.append(token)
+    yield from _codex_launch_operands(argv, shell_words=True, inspect_shell=inspect_shell)
+
+
+def _codex_dependency(
+    operands: Iterator[str], retiring: set[str], context: Mapping[str, str], *,
+    cwds: Sequence[str], replacement_roots: Sequence[Path], cwd: Any = None,
+    observe_named: bool = False,
+) -> tuple[str | None, bool]:
+    if isinstance(cwd, str) and cwd:
+        directory = _codex_path(cwd, context)
+        cwds = () if directory is None else (directory,) if _abs(directory) else tuple(
+            os.path.join(root, directory) for root in cwds
+        )
+    values = []
+    unresolved = False
+    for operand in operands:
+        if "\x00" in operand:
+            continue
+        path = _codex_path(operand, context)
+        # An arbitrary variable or argument is not evidence of a dependency.
+        # With no selected base, only a plausible launcher path is unresolved.
+        if (path is None or not (_abs(path) or cwds)) and (
+            Path(operand).name.casefold() == _LAUNCHER_NAME.casefold()
+        ):
+            unresolved = unresolved or bool(retiring or replacement_roots or observe_named)
+        if path is not None:
+            values.append(path)
+    return _launcher_token(
+        values, retiring, cwds=cwds, replacement_roots=replacement_roots, observe_named=observe_named,
+    ), unresolved
+
+
 def _watch(
     raw: bytes, role: str, retiring: set[str], *, observation: _OmpObservation | None = None,
     codex_cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
+    codex_environ: Mapping[str, str] | None = None,
     observe_named: bool = False,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     """Split producer-shaped launchers from token hits. A name is not ownership."""
     recognized: list[tuple[str, str]] = []
     pointed: list[tuple[str, str | None]] = []
+    context = {} if codex_environ is None else codex_environ
     if role == "agents-fence":
         return recognized, pointed
     if role == "codex-hooks":
@@ -2074,11 +2215,11 @@ def _watch(
                     if identity and identity[0] == event:
                         recognized.append((_hook_entry(event, command), identity[1]))
                         continue
-                    launcher = _launcher_token(
-                        _hook_dependency_tokens(command) or [], retiring,
-                        cwds=codex_cwds, replacement_roots=replacement_roots,
+                    launcher, unresolved = _codex_dependency(
+                        _codex_hook_operands(command), retiring, context,
+                        cwds=codex_cwds, replacement_roots=replacement_roots, observe_named=observe_named,
                     )
-                    if launcher:
+                    if launcher is not None or unresolved:
                         entry = _hook_entry(event, command) if owned_command is not None else f"{event}:{_digest(hook)}"
                         pointed.append((entry, launcher))
         return recognized, pointed
@@ -2112,6 +2253,16 @@ def _watch(
                 pointed.append((key, launcher))
             if launcher is not None or unresolved or not observation.native_codex:
                 continue
+        if not omp:
+            args = plain.get("args")
+            launcher, unresolved = _codex_dependency(
+                _codex_launch_operands([plain.get("command"), *(args if isinstance(args, list) else ())]),
+                retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
+                replacement_roots=replacement_roots, observe_named=observe_named,
+            )
+            if launcher is not None or unresolved:
+                pointed.append((key, launcher))
+            continue
         values = [plain.get("command")]
         args = plain.get("args")
         if isinstance(args, list):
@@ -2234,8 +2385,11 @@ def _safe_retired(
     *, replacement: Any = None, replacement_roots: Sequence[Path] = (), codex_cwds: Sequence[str] = (),
 ) -> bytes | None:
     watch_context = {"replacement_roots": replacement_roots, "codex_cwds": codex_cwds}
-    recognized_live, _ = _watch(live, role, retiring, **watch_context)
+    recognized_live, pointed_live = _watch(live, role, retiring, **watch_context)
     live_entries = set(recognized_live)
+    # Replay cannot introduce an unresolved path. Existing siblings are
+    # checked against selected home context by inspection, not stored here.
+    unresolved_live = {entry for entry, launcher in pointed_live if launcher is None}
     hook_keys = set(keys)
     foreign_hooks = _foreign_hook_slots(live, hook_keys) if role == "codex-hooks" else None
 
@@ -2243,7 +2397,8 @@ def _safe_retired(
         if foreign_hooks is not None and not _same_value(foreign_hooks, _foreign_hook_slots(rendered, hook_keys)):
             return False
         recognized, pointed = _watch(rendered, role, retiring, **watch_context)
-        return not (pointed or set(recognized) - live_entries or any(
+        return not (any(launcher is not None or entry not in unresolved_live for entry, launcher in pointed)
+                    or set(recognized) - live_entries or any(
             entry in keys or _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
             or _presence(launcher) == "absent"
             for entry, launcher in recognized
@@ -2270,6 +2425,8 @@ def _safe_retired(
             if not isinstance(old, dict) or not launcher or replacement != [launcher, _digest(old), _digest(new)]:
                 return None
             if omp:
+                if original.startswith(BOM_UTF8) or live != canonical_json_bytes(live_document):
+                    return None
                 # Match rc.2's prior-record constraints before ignoring fields
                 # it already replaced. These fields never confer live ownership.
                 enabled = old.get("enabled")
@@ -2338,6 +2495,7 @@ def _classify_file(
     project_local: bool = False,
     observation: _OmpObservation | None = None,
     codex_cwds: Sequence[str] = (),
+    codex_environ: Mapping[str, str] | None = None,
     replacement_roots: Sequence[Path] = (),
     live_replacement: bool = False,
 ) -> list[dict[str, Any]]:
@@ -2354,24 +2512,26 @@ def _classify_file(
     if role == "codex-hooks":
         attributed = _attribute_hooks(original, raw)
     elif role == "agents-fence":
-        fence = _retire_fence(original, raw)
+        fence = _retire_fence(original, raw, require_change=True)
         if fence is None and proof and proof.get("fence_manifest") and proof["after"] == live:
             manifest = proof["fence_manifest"]
             if manifest["payload"].get("followup") is None:
-                template = _archived_fence_prefix(raw)
-                if template is not None:
-                    fence = template, False
-                elif original is not None:
-                    body = _pause_stripped_body(original)
-                    projected = None if body is None else _retire_fence(body, raw)
-                    if projected is not None:
-                        try:
-                            source = _signed_fence_source(manifest, str(path), proof["before"], proof["fence_vault"])
-                            if source is not None and _signed_fence_body(original, str(path), source) == body:
-                                fence = projected
+                try:
+                    source = None if original is None else _signed_fence_source(
+                        manifest, str(path), proof["before"], proof["fence_vault"],
+                    )
+                    if source is None:
+                        template = _archived_fence_prefix(raw, original)
+                        if template is not None:
+                            fence = template, False
+                    else:
+                        body = _signed_fence_body(original, str(path), source)
+                        if body is not None:
+                            fence = _retire_fence(body, raw, require_change=True)
+                            if fence is not None:
                                 proof = {**proof, "fence_approval": source}
-                        except ContractError:
-                            proof = {"conflict": True}
+                except ContractError:
+                    proof = {"conflict": True}
         attributed = None if fence is None else ([("graft-fence", "")], fence[1])
     else:
         attributed = _attribute_mcp(original, raw, omp=omp, toml=toml)
@@ -2403,6 +2563,7 @@ def _classify_file(
             proven = False
     recognized_live, pointed = _watch(
         raw, role, retiring, observation=observation, codex_cwds=codex_cwds, replacement_roots=replacement_roots,
+        codex_environ=codex_environ,
         observe_named=not (retiring or replacement_roots),
     )
     shown = {entry: launcher for entry, launcher in recognized_live}
@@ -2455,7 +2616,7 @@ def _classify_file(
             if role == "codex-hooks":
                 reason = "retirement cannot preserve foreign hook trust or would leave a launcher dependency"
         elif entry in unresolved:
-            status, reason = "unproven", "an OMP launch path could not be resolved safely"
+            status, reason = "unproven", "a launch path could not be resolved safely"
         else:
             status, reason = "unproven", "no attributable managed change was proven"
         if this_write and not whole_file_writable:
@@ -2565,6 +2726,7 @@ def inspect_retirement(
                 None if config["project_local"] else _proof_for(proofs, str(config["path"])),
                 retiring, errors, project_local=config["project_local"], observation=config["omp_observation"],
                 codex_cwds=config["codex_cwds"], replacement_roots=replacement_roots,
+                codex_environ=parsed["codex_environ"],
                 live_replacement=live_replacement,
             ))
         except ContractError as error:
@@ -2762,10 +2924,10 @@ def render_candidate_bytes(
         base = original if source is None or original is None else _signed_fence_body(
             original, candidate["path"], source, vault=vault,
         )
-        edit = _retire_fence(base, raw)
+        edit = _retire_fence(base, raw, require_change=True)
         rendered = None if edit is None or edit[1] else edit[0]
         if rendered is None and source is None and candidate.get("evidence_kind") == "manifest-deployment":
-            rendered = _archived_fence_prefix(raw)
+            rendered = _archived_fence_prefix(raw, original)
         if (
             rendered is None
             or candidate.get("entries") != [{"role": "agents-fence", "entry": "graft-fence"}]

@@ -196,6 +196,16 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             with self.assertRaises(ContractError) as apply:
                 apply_migration(path, confirmed=True, no_routing_approvals=True)
             self.assertEqual(apply.exception.code, "unsupported-in-rc.3")
+            apply_args = [str(SCRIPTS / "onboard.py"), "migration", "--phase", "apply",
+                          "--manifest", str(path), "--yes", "--no-routing-approvals"]
+            for as_json in (False, True):
+                argv = [*apply_args, "--json"] if as_json else apply_args
+                with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(onboard_main(), 2)
+                if as_json:
+                    self.assertEqual(json.loads(stdout.getvalue())["code"], "unsupported-in-rc.3")
+                else:
+                    self.assertIn("unsupported-in-rc.3: Regenerate the plan", stdout.getvalue())
 
             argv = [
                 str(SCRIPTS / "onboard.py"), "init-projects", "--yes", "--json",
@@ -1084,16 +1094,27 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             proof = fixture.predecessor_proof()
             launcher = fixture.home / ".agent/skills/sbtd-workflow-onboard" / relative
             self.assertEqual(launcher.read_bytes(), (older / relative).read_bytes())
+            selected_codex_home = fixture.home / "followup-codex"
+            fixture.environment["CODEX_HOME"] = str(selected_codex_home)
+            selected_hook = selected_codex_home / "hooks.json"
+            hook_bytes = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [
+                {"type": "command", "command": f'python "{launcher}"'},
+            ]}]}})
+            project_mcp = fixture.root / ".omp/.mcp.json"
+            project_mcp_bytes = canonical_json_bytes({"mcpServers": {"retained": {
+                "command": "python", "args": [os.path.relpath(launcher, fixture.root)],
+            }}})
             registrations = (
-                (fixture.home / ".omp/agent/mcp.json", {"command": str(launcher)}),
-                (fixture.root / ".omp/.mcp.json", {
-                    "command": "python", "args": [os.path.relpath(launcher, fixture.root)],
-                }),
+                (fixture.home / ".omp/agent/mcp.json", canonical_json_bytes({
+                    "mcpServers": {"retained": {"command": str(launcher)}},
+                })),
+                (project_mcp, project_mcp_bytes),
+                (selected_hook, hook_bytes),
             )
-            for config, entry in registrations:
+            for config, registration in registrations:
                 with self.subTest(config=config):
                     config.parent.mkdir(parents=True, exist_ok=True)
-                    config.write_text(json.dumps({"mcpServers": {"retained": entry}}, indent=2) + "\n")
+                    config.write_bytes(registration)
                     followup = fixture.plan_followup()
                     applied, code, manifest_path = fixture.apply_followup(followup)
                     self.assertEqual(code, 0, applied)
@@ -1130,9 +1151,11 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 op for op in followup["payload"]["shared_operations"]
                 if op["target"] == str(launcher.parents[1])
             ]
+            self.assertIn(str(selected_codex_home), {
+                root["path"] for root in followup["payload"]["shared_roots"] if root["kind"] == "codex-home"
+            })
+            self.assertNotIn(str(selected_hook), {op["target"] for op in followup["payload"]["shared_operations"]})
 
-            config, entry = registrations[-1]
-            registration = canonical_json_bytes({"mcpServers": {"retained": entry}})
             original = snapshot(launcher.parents[1])
 
             def register_during_staging(source, state, parent):
@@ -1141,20 +1164,29 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     config.write_bytes(registration)
                 return stage
 
-            with mock.patch("sbtd_migration_files._stage_tree", side_effect=register_during_staging):
-                partial, code, output = fixture.deploy_followup(manifest_path, apply_path)
-            self.assertEqual((code, partial["status"]), (5, "failed"), partial)
-            saved = load_document(output.read_bytes(), "deployment_evidence")
-            rows = _result_index(saved)
-            self.assertTrue(any(
-                row["status"] == "succeeded" and row["before"] != row["after"] for row in rows.values()
-            ))
-            attempt = rows[replacement["resource_id"]]
-            self.assertEqual((attempt["status"], attempt["before"], attempt["after"]), ("failed", original, original))
-            self.assertEqual(snapshot(Path(attempt["backup_ref"]["path"])), original)
-            self.assertEqual(snapshot(launcher.parents[1]), original)
-            self.assertEqual(config.read_bytes(), registration)
-            self.assertEqual({row["resource_id"]: row for row in partial["operationResults"]}, rows)
+            previous = None
+            for index, (config, registration) in enumerate(((selected_hook, hook_bytes), (project_mcp, project_mcp_bytes))):
+                with (
+                    self.subTest(staged_registration=config.name),
+                    mock.patch("sbtd_migration_files._stage_tree", side_effect=register_during_staging),
+                ):
+                    partial, code, output = fixture.deploy_followup(
+                        manifest_path, apply_path, previous_path=previous, output_name=f"staging-result-{index}.json",
+                    )
+                    self.assertEqual((code, partial["status"]), (5, "failed"), partial)
+                    saved = load_document(output.read_bytes(), "deployment_evidence")
+                    rows = _result_index(saved)
+                    self.assertTrue(any(
+                        row["status"] == "succeeded" and row["before"] != row["after"] for row in rows.values()
+                    ))
+                    attempt = rows[replacement["resource_id"]]
+                    self.assertEqual((attempt["status"], attempt["before"], attempt["after"]), ("failed", original, original))
+                    self.assertEqual(snapshot(Path(attempt["backup_ref"]["path"])), original)
+                    self.assertEqual(snapshot(launcher.parents[1]), original)
+                    self.assertEqual(config.read_bytes(), registration)
+                    self.assertEqual({row["resource_id"]: row for row in partial["operationResults"]}, rows)
+                    config.unlink()
+                    previous = output
             assert_proof_intact(self, proof)
 
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):

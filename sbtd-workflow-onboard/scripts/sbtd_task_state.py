@@ -129,7 +129,7 @@ class TaskStore:
                 environment = self._git_environment()
                 environment["GIT_TERMINAL_PROMPT"] = "0"
             argv = native_git_argv(
-                self.root, *arguments, path=environment.get("PATH", ""), prefer_path=True
+                self.root, *arguments, path=environment.get("PATH", "")
             )
             cwd = Path(argv[0]).parent
             search = []

@@ -508,6 +508,22 @@ class ExternalSkillInstallTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
         self.assertFalse((config.parents[1] / "SKILL.md").exists())
 
+    def test_explicit_install_keeps_launcher_in_replaced_skill_tree(self) -> None:
+        target = self.write_valid_skill(self.skills_dir / "diagnosing-bugs", "diagnosing-bugs")
+        launcher = target / "nested/sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"historical entry; never execute\n")
+        completed = self.run_onboard(
+            "install-external-skills", "--scope", "global", "--global-skills-dir", str(self.skills_dir),
+            "--skills", "diagnosing-bugs", "--source", "stable", "--yes", "--json",
+        )
+        self.assertEqual(completed.returncode, 1, completed.stderr or completed.stdout)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["transaction"]["status"], "aborted-before-commit")
+        self.assertIn("affected Codex or OMP domain", result["results"][0]["error"])
+        self.assertEqual(launcher.read_bytes(), b"historical entry; never execute\n")
+        self.assertEqual(list(self.skills_dir.glob(".sbtd-external-*")), [])
+
     def test_install_preserves_active_config_inside_a_legacy_alias(self) -> None:
         alias = self.skills_dir / "writing-great-skills"
         self.write_valid_skill(alias, alias.name, "legacy payload")
@@ -1084,6 +1100,49 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 self.assertEqual(
                     recovery.read_text(encoding="utf-8"), "previous payload"
                 )
+
+    def test_init_rechecks_live_registrations_after_required_skills_stage(self) -> None:
+        onboard = self.load_onboard_module()
+        codex_home = self.home / ".codex"
+        codex_home.mkdir()
+        config = codex_home / "config.toml"
+        launcher = self.skills_dir / "sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"historical launcher; never execute\n")
+        registration = (
+            f"[mcp_servers.saved-during-staging]\ncommand = {json.dumps(sys.executable)}\n"
+            f"args = [{json.dumps(str(launcher))}]\n"
+        ).encode()
+        stage = onboard.stage_external_skills
+
+        def add_registration(*args):
+            staged = stage(*args)
+            config.write_bytes(registration)
+            return staged
+
+        args = onboard.build_parser().parse_args([
+            "init", "--platform", "codex", "--global-skills-dir", str(self.skills_dir), "--yes", "--json",
+        ])
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {
+                "HOME": str(self.home), "USERPROFILE": str(self.home), "CODEX_HOME": str(codex_home),
+                "PI_CONFIG_DIR": ".omp", "OMP_PROFILE": "", "PI_PROFILE": "", "PI_CODING_AGENT_DIR": "",
+                "PATH": str(self.bin_dir),
+            }, clear=True),
+            mock.patch.object(onboard, "stage_external_skills", side_effect=add_registration),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.run(args.mode, args)
+        self.assertEqual(code, 3, out.getvalue())
+        result = json.loads(out.getvalue())
+        row = next(row for row in result["operationResults"] if row["label"] == "global skill sbtd-workflow-onboard")
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("affected Codex or OMP domain", row["reason"])
+        self.assertNotIn("retirementResult", result)
+        self.assertEqual(config.read_bytes(), registration)
+        self.assertEqual(launcher.read_bytes(), b"historical launcher; never execute\n")
 
     def test_reset_rechecks_skills_and_registrations_after_external_staging(self) -> None:
         from onboard_contracts import canonical_json_bytes, operation_id, resource_id

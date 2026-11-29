@@ -146,32 +146,52 @@ def _archived_skills_root(payload: Mapping[str, Any], targets: set[Path]) -> Pat
 def archived_installation_references(
     payload: Mapping[str, Any], package: Path
 ) -> Iterator[Mapping[str, Any]]:
-    """Bind each recorded installation source to its archived catalog entry."""
-    skill_targets: set[Path] = set()
-    codex_rules = {
-        str(Path(scope["path"]) / "AGENTS.md")
-        for scope in payload["shared_roots"]
-        if scope["kind"] == "codex-home"
-    }
+    """Check the archived installation set and bind its recorded sources."""
+    operations = [
+        operation for operation in payload["shared_operations"] if operation["phase"] == "deploy"
+    ]
+    if not operations:
+        return
+    declaration = payload["deployment"]
+    if declaration is None or declaration["mode"] != "init":
+        _fail("scope-conflict", "shared archived installations require an init deployment")
+    codex_homes = [
+        Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "codex-home"
+    ]
+    if len(codex_homes) != 1:
+        _fail("scope-conflict", "shared deployment must bind one sealed Codex HOME")
+    codex_home = codex_homes[0]
+    codex_rules = str(codex_home / "AGENTS.md")
     omp_homes = {
         scope["path"] for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
     }
-    for operation in payload["shared_operations"]:
+    # rc.2 deduplicated equal HOME root paths but could record both rule
+    # copies. Do not infer other paths or aliases from the present filesystem.
+    coalesced_rules = (
+        str(codex_home / "agent" / "AGENTS.md")
+        if declaration["platform"] == "codex" and not omp_homes else None
+    )
+    declared_rules = {
+        operation["target"] for operation in operations if operation["selector"] == "global-rules"
+    }
+    mirrors = declared_rules - {codex_rules}
+    if codex_rules not in declared_rules or len(mirrors) > 1 or any(
+        target != coalesced_rules
+        and not any(target != home and _sealed_path_contains(home, target) for home in omp_homes)
+        for target in mirrors
+    ):
+        _fail("semantic-violation", "the complete archived global rules set is missing or altered")
+
+    skill_targets: set[Path] = set()
+    for operation in operations:
         kind = operation["change"]["kind"]
-        if operation["phase"] != "deploy" or kind == "configure-graft":
+        if kind == "configure-graft":
             continue
         target = Path(operation["target"])
         if (
             kind == "copy-file"
             and operation["selector"] == "global-rules"
             and operation["owner_kind"] == "markdown"
-            and (
-                operation["target"] in codex_rules
-                or any(
-                    operation["target"] != root and _sealed_path_contains(root, operation["target"])
-                    for root in omp_homes
-                )
-            )
         ):
             expected = archived_file_reference(package, "templates/agents/AGENTS.global.md")
         elif (
@@ -196,9 +216,7 @@ def archived_installation_references(
         ):
             _fail("ownership-conflict", "a historical installation does not bind its archived template")
         yield expected
-    declaration = payload["deployment"]
-    if declaration is not None and declaration["mode"] == "init":
-        _archived_skills_root(payload, skill_targets)
+    _archived_skills_root(payload, skill_targets)
 
 
 def archived_installation_omissions(payload: Mapping[str, Any]) -> list[str]:

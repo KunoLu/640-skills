@@ -459,6 +459,25 @@ class MigrationFileTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"new-user-content")
             self.assertEqual(list(root.iterdir()), [target])
 
+    def test_directory_removal_guard_runs_only_before_a_validated_withdrawal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "owned"
+            target.mkdir()
+            child = target / "first"
+            child.write_bytes(b"original")
+            original = snapshot(target)
+            guard = mock.Mock(side_effect=ContractError("guard-blocked", "a dependency remains"))
+            with self.assertRaises(ContractError) as changed:
+                remove_reference(target, ABSENT, scope=root, before_withdrawal=guard)
+            self.assertEqual(changed.exception.code, "state-conflict")
+            guard.assert_not_called()
+            with self.assertRaises(ContractError) as blocked:
+                remove_reference(target, original, scope=root, before_withdrawal=guard)
+            self.assertEqual(blocked.exception.code, "guard-blocked")
+            guard.assert_called_once_with()
+            self.assertEqual(snapshot(target), original)
+
     def test_directory_removal_keeps_later_user_edit_and_new_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

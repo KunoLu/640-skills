@@ -111,6 +111,8 @@ For a signed rc.2 migration followed by separately confirmed retirement, the new
 
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
 
+Ordinary `init` keeps valid Skill directories. If repairing an invalid directory would remove a launcher and the selected domain cannot be proven safe, it stops. Do not delete the directory to force repair; preview `plan --action reset` for the affected Codex or OMP domain. The installers delegate required Skill writes to the guarded operation.
+
 On Windows, a file with a named data stream is not a retirement candidate: the ordinary byte backup cannot restore that stream. A source that is too old to support explicit retirement confirmation is refused before onboarding.
 
 From the installed Onboard directory, run the plan and inspect its JSON. Only after approving its targets, set `PLAN_PATH` to `cleanup_legacy.plan_path` and `PLAN_ID` to the top-level `plan_id`.

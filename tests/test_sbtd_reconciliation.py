@@ -2059,6 +2059,26 @@ class CurrentStateFinalSnapshotTests(unittest.TestCase):
             with self.subTest(artifact=artifact):
                 self._assert_late_artifact_rejected("reconcile", artifact)
 
+    def test_reconcile_rechecks_historical_receipt_absence_before_publishing(self):
+        from sbtd_deployment_smoke import require_retained_batch_trees
+
+        batch, manifest, manifest_path, apply_path, missing_path = _interrupted_deployment(self)
+        output = batch.evidence / "current-state-evidence.json"
+        appeared = b"concurrent historical evidence\n"
+
+        def return_historical_evidence(payload):
+            require_retained_batch_trees(payload)
+            missing_path.write_bytes(appeared)
+
+        with (
+            mock.patch("sbtd_deployment_smoke.require_retained_batch_trees", side_effect=return_historical_evidence),
+            self.assertRaises(contracts.ContractError) as refusal,
+        ):
+            _reconcile(batch, manifest, manifest_path, apply_path, missing_path, output)
+        self.assertEqual(refusal.exception.code, "state-conflict")
+        self.assertEqual(missing_path.read_bytes(), appeared)
+        self.assertFalse(output.exists())
+
     def test_verify_rechecks_artifacts_after_provenance_validation(self):
         for artifact in ("target", "original", "installation", "report"):
             with self.subTest(artifact=artifact):

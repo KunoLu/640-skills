@@ -451,6 +451,7 @@ def build_completed_historical(
     graph_mode: int | None = None,
     codex_registration: bool = False,
     deduped_installation: bool = False,
+    coalesced_home: bool = False,
 ) -> dict:
     """Model a completed rc.2 deployment without running Graft."""
     import sbtd_migration_plan as migration_plan
@@ -499,7 +500,7 @@ def build_completed_historical(
         "CODEX_HOME": str(home / ".codex"),
         "AGENT_SKILLS_DIR": str(home / ".agent/skills"),
         "PI_CODING_AGENT_DIR": "",
-        "PI_CONFIG_DIR": ".omp",
+        "PI_CONFIG_DIR": ".codex" if coalesced_home else ".omp",
         "PI_CONFIG_FILES": "",
         "OMP_PROFILE": "default",
         "PI_PROFILE": "default",
@@ -584,6 +585,14 @@ def build_completed_historical(
         launcher.write_bytes(b"# inert historical launcher fixture\n")
         globals_target = codex / "AGENTS.md"
         globals_target.write_bytes(b"# Archived global rules for this fixture.\n")
+        rule_targets = [globals_target]
+        if coalesced_home:
+            # rc.2 build_operations selected both copies while attach_deployment
+            # kept only the first shared root for the same physical path.
+            omp_mirror = codex / "agent" / "AGENTS.md"
+            omp_mirror.parent.mkdir()
+            omp_mirror.write_bytes(globals_target.read_bytes())
+            rule_targets.append(omp_mirror)
         config = codex / "config.toml"
         foreign_config = b'model = "fixture"\n'
         config.write_bytes(foreign_config)
@@ -597,7 +606,8 @@ def build_completed_historical(
         mcp["dependent_projects"] = dependents
         shared_deploy.append(mcp)
         for target, owner, selector, relative, kind in (
-            (globals_target, "markdown", "global-rules", "templates/agents/AGENTS.global.md", "copy-file"),
+            *((target, "markdown", "global-rules", "templates/agents/AGENTS.global.md", "copy-file")
+              for target in rule_targets),
             (installed, "directory", "whole-resource", "", "copy-directory"),
         ):
             reference = {"path": str(old_package / relative), "state": snapshot(target)}
@@ -880,6 +890,10 @@ class ArchivedDeclarationTests(unittest.TestCase):
             omp_rules = configure(agent / "AGENTS.md", "markdown", "global-rules")
             omp_rules["change"] = rules["change"]
             omp_rules["ownership"] = rules["ownership"]
+            unrecognized_rule = configure(
+                codex_home / "agent" / "rules.md", "markdown", "global-rules",
+            )
+            unrecognized_rule.update(change=rules["change"], ownership=rules["ownership"])
             # The rc.2 catalog resolved AGENTS.md before sealing the copy;
             # a resolved mirror need not be an immediate agent sibling.
             nested_rules = configure(
@@ -1007,6 +1021,10 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         sealed("codex", (mcp, rules, omp_rules, nested_rules)),
                         "semantic-violation", "global rules set",
                     ),
+                    (
+                        sealed("codex", (mcp, rules, unrecognized_rule)),
+                        "semantic-violation", "global rules set",
+                    ),
                 ):
                     with self.subTest(reason=reason, platform=invalid["deployment"]["platform"]):
                         with self.assertRaisesRegex(ContractError, reason) as rejected:
@@ -1022,7 +1040,10 @@ class HistoricalFollowupTests(unittest.TestCase):
     def test_signed_followup_requires_exact_confirmed_standalone_retirement(self):
         self._complete_historical_followup(codex_registration=True)
 
-    def _complete_historical_followup(self, *, codex_registration):
+    def test_signed_followup_rechecks_retained_outcomes_at_directory_withdrawal(self):
+        self._complete_historical_followup(codex_registration=True, drift_during_deploy=True)
+
+    def _complete_historical_followup(self, *, codex_registration, drift_during_deploy=False):
         from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy, rollback_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from sbtd_migration import _cleanup_projects, _now, _result_index
@@ -1332,6 +1353,11 @@ class HistoricalFollowupTests(unittest.TestCase):
                         self.assertEqual(unrelated_drift.exception.code, "state-conflict")
                         self.assertEqual(snapshot(base), after_graph)
                         moved_graph.rename(graph)
+                        if drift_during_deploy:
+                            self._assert_staged_deployment_preserves_target(
+                                context, built["launcher"].parents[1], graph, moved_graph,
+                            )
+                            return
                     deployed, code = execute_migration_deployment(context)
                     self.assertEqual(code, 0, deployed)
                     verdict, code = verify_migration(path, apply_path, deployment)
@@ -1449,6 +1475,9 @@ class HistoricalFollowupTests(unittest.TestCase):
                         self.assertEqual(config.read_bytes(), built["foreign_config"])
                         self.assertFalse(built["launcher"].exists())
                         graph_index.write_bytes(graph_bytes)
+                        interrupted = self._assert_recovery_preserves_directory_after_inventory(
+                            recovery_path, recovery_plan, graph, moved_graph,
+                        )
 
                         def roll_back_retirement():
                             restored, code = rollback_cleanup_legacy(
@@ -1458,9 +1487,8 @@ class HistoricalFollowupTests(unittest.TestCase):
                             self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
 
                         self._assert_partial_shared_recovery(
-                            recovery_path, recovery_plan,
-                            Path(built["environment"]["CODEX_HOME"]) / "AGENTS.md",
-                            roll_back_retirement,
+                            recovery_path, recovery_plan, built["launcher"].parents[1], roll_back_retirement,
+                            previous=interrupted,
                         )
                         self.assertEqual(config.read_bytes(), wired)
                         # A later user edit cannot revive a rolled-back proof.
@@ -1469,8 +1497,76 @@ class HistoricalFollowupTests(unittest.TestCase):
                             plan_followup(**retirement)
                         self.assertEqual(closed.exception.code, "cleanup-plan-closed")
 
-    def _assert_partial_shared_recovery(self, path, plan, shared_target, close_retirement):
+    def _assert_staged_deployment_preserves_target(self, context, target, graph, moved_graph):
+        from sbtd_deployment import execute_migration_deployment
+        from sbtd_migration_files import _stage_tree
+
+        operation = next(op for op in context.manifest["payload"]["shared_operations"] if op["target"] == str(target))
+        source_path = Path(operation["change"]["source_ref"]["path"])
+        original = snapshot(target)
+
+        def stage_then_drift(source, state, parent):
+            staged = _stage_tree(source, state, parent)
+            if source == source_path and parent == target.parent:
+                graph.rename(moved_graph)
+            return staged
+
+        with mock.patch("sbtd_migration_files._stage_tree", side_effect=stage_then_drift):
+            result, code = execute_migration_deployment(context)
+        self.assertEqual((code, result["status"]), (5, "failed"), result)
+        self.assertIsNone(result["deploymentEvidence"])
+        self.assertFalse(context.output_path.exists())
+        self.assertTrue(moved_graph.exists())
+        rows = {row["resource_id"]: row for row in result["operationResults"]}
+        self.assertTrue(any(row["status"] == "succeeded" and row["before"] != row["after"] for row in rows.values()))
+        failed = rows[operation["resource_id"]]
+        self.assertEqual((failed["status"], failed["before"], failed["after"]), ("failed", original, original))
+        self.assertEqual(snapshot(Path(failed["backup_ref"]["path"])), original)
+        self.assertEqual(snapshot(target), original)
+
+    def _assert_recovery_preserves_directory_after_inventory(self, path, plan, graph, moved_graph):
         import sbtd_recovery as recovery
+        from sbtd_migration_files import directory_snapshot
+
+        step = next(
+            step for step in plan["payload"]["steps"]
+            if step["expected_current"]["type"] == "directory" and step["restore_to"]["type"] == "absent"
+        )
+        target = next(
+            Path(row["target"]) for row in plan["payload"]["resources"]
+            if row["resource_id"] == step["resource_id"]
+        )
+        remove = recovery.remove_reference
+
+        def inventory_then_drift(candidate):
+            observed = directory_snapshot(candidate)
+            if candidate == target:
+                graph.rename(moved_graph)
+            return observed
+
+        def remove_with_drift(candidate, state, **options):
+            if candidate != target:
+                return remove(candidate, state, **options)
+            with mock.patch("sbtd_migration_files.directory_snapshot", side_effect=inventory_then_drift):
+                return remove(candidate, state, **options)
+
+        with mock.patch.object(recovery, "remove_reference", side_effect=remove_with_drift):
+            result, code = recovery.apply_recovery(path, confirm_recovery=plan["plan_id"])
+        self.assertEqual((code, result["status"]), (5, "failed"), result)
+        receipt = result["recovery"]["receipt"]
+        failed = receipt["payload"]["results"][-1]
+        self.assertEqual((failed["step_id"], failed["status"], failed["error"]), (
+            step["step_id"], "failed", "state-conflict",
+        ))
+        self.assertEqual(snapshot(target), step["expected_current"])
+        self.assertEqual(failed["before"], step["expected_current"])
+        self.assertEqual(failed["after"], failed["before"])
+        moved_graph.rename(graph)
+        return path.parent / f"recovery-{receipt['receipt_id']}.json"
+
+    def _assert_partial_shared_recovery(self, path, plan, shared_target, close_retirement, *, previous):
+        import sbtd_recovery as recovery
+        from sbtd_migration_files import _stage_tree
 
         steps = plan["payload"]["steps"]
         targets = {row["resource_id"]: Path(row["target"]) for row in plan["payload"]["resources"]}
@@ -1480,16 +1576,19 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertGreater(failed_at, 0)
         failed_step = steps[failed_at]
         self.assertGreater(len(failed_step["dependent_projects"]), 1)
-        backup = recovery.backup_reference
+        original = Path(failed_step["backup_ref"]["path"])
+        self.assertEqual(failed_step["restore_to"]["type"], "directory")
 
-        def backup_then_close(source, destination, *, private_root):
-            protection = backup(source, destination, private_root=private_root)
-            if source["path"] == str(shared_target):
+        def stage_then_close(source, state, parent):
+            staged = _stage_tree(source, state, parent)
+            if source == original and parent == shared_target.parent:
                 close_retirement()
-            return protection
+            return staged
 
-        with mock.patch.object(recovery, "backup_reference", side_effect=backup_then_close):
-            result, code = recovery.apply_recovery(path, confirm_recovery=plan["plan_id"])
+        with mock.patch("sbtd_migration_files._stage_tree", side_effect=stage_then_close):
+            result, code = recovery.apply_recovery(
+                path, previous_receipt_path=previous, confirm_recovery=plan["plan_id"],
+            )
         self.assertEqual((code, result["status"]), (5, "failed"), result)
         receipt = result["recovery"]["receipt"]
         saved = path.parent / f"recovery-{receipt['receipt_id']}.json"
@@ -1514,6 +1613,31 @@ class HistoricalFollowupTests(unittest.TestCase):
 
 
 class PublicVerifyTests(unittest.TestCase):
+    def test_signed_verify_accepts_rc2_coalesced_codex_and_omp_home_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False, codex_registration=True, coalesced_home=True)
+            home = Path(built["environment"]["CODEX_HOME"])
+            mirror = home / "agent" / "AGENTS.md"
+            built["environment"].update(CODEX_HOME=str(base / "unrelated"), PI_CONFIG_DIR=".elsewhere")
+            with mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True):
+                before = snapshot(base)
+                result, code = _verify(built)
+                self.assertEqual((code, result["status"]), (2, "not-verified"), result)
+                payload = result["migration"]["verification"]["payload"]
+                for project in payload["projects"]:
+                    retained = {asset["path"]: asset["state"] for asset in project["retained_assets"]}
+                    self.assertEqual(retained[str(home / "AGENTS.md")], retained[str(mirror)])
+                    self.assertEqual(retained[str(mirror)], snapshot(mirror))
+                self.assertNotIn(str(mirror), {row["target"] for row in payload["legacy_resources"]})
+                self.assertEqual(snapshot(base), before)
+
+                mirror.write_bytes(b"changed archived rules\n")
+                changed = snapshot(base)
+                drift, code = _verify(built)
+                self.assertEqual((code, drift["status"]), (3, "failed"), drift)
+                self.assertEqual(snapshot(base), changed)
+
     @unittest.skipUnless(os.name == "posix", "requires historical symlink aliases")
     def test_omitted_copies_are_not_verified_and_do_not_hide_project_drift(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1846,6 +1970,31 @@ class PublicVerifyTests(unittest.TestCase):
             self.assertEqual(link.readlink(), retained)
             self.assertEqual(retained.read_bytes(), original)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires raw POSIX filenames")
+    def test_graph_root_mode_drift_survives_a_non_utf8_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_completed_historical(Path(directory).resolve(), drift=False, graph_mode=0o750)
+            alpha, beta = built["roots"]
+            graph = alpha / "graft"
+            raw_path = os.fsencode(graph) + b"/child-\xff"
+            with open(raw_path, "wb") as child:
+                child.write(b"new content")
+            graph.chmod(0o700)
+
+            envelope, code = _verify(built)
+            self.assertEqual((code, envelope["status"]), (3, "failed"), envelope)
+            payload = envelope["migration"]["verification"]["payload"]
+            rows = {row["target"]: row for row in payload["legacy_resources"]}
+            row = rows[str(graph)]
+            self.assertEqual((row["bytes"], row["mode"], row["status"]), ("unreadable", "differ", "drifted"))
+            self.assertEqual(row["mode_source"], {"kind": "signed-attestation", "purpose": "post-write-mode"})
+            self.assertEqual(rows[str(beta / "AGENTS.md")]["status"], "verified")
+            self.assertNotIn(str(graph), {
+                asset["path"] for project in payload["projects"] for asset in project["retained_assets"]
+            })
+            with open(raw_path, "rb") as child:
+                self.assertEqual(child.read(), b"new content")
+
     def test_hardlinked_historical_targets_leave_independent_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -2013,9 +2162,21 @@ class PublicVerifyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             current = runtime_versions()["onboard"]
+            equal_built = build_completed_historical(base / "equal", predecessor=current)
             with self.assertRaises(ContractError) as equal:
-                _verify(build_completed_historical(base / "equal", predecessor=current))
+                _verify(equal_built)
             self.assertEqual(equal.exception.code, "version-conflict")
+            from onboard import main as onboard_main
+            with mock.patch.object(sys, "argv", [
+                str(SCRIPTS / "onboard.py"), "migration", "--phase", "verify", "--json",
+                "--manifest", str(equal_built["manifest_path"]),
+                "--apply-receipt", str(equal_built["apply_path"]),
+                "--deployment-evidence", str(equal_built["deployment_path"]),
+            ]), mock.patch.dict(os.environ, equal_built["environment"]), \
+                    mock.patch.dict(contracts._ARCHIVED_FILES, equal_built["archive_digests"]), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(onboard_main(), 2)
+            self.assertEqual(json.loads(out.getvalue())["code"], "version-conflict")
             built = build_completed_historical(base / "bad", drift=False)
             pair = json.loads(built["pair"].read_bytes())
             accepted, code = _verify(built)

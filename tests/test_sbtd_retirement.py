@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -13,13 +14,14 @@ import sys
 import tempfile
 import unittest
 from codecs import BOM_UTF8
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from onboard_contracts import ContractError, canonical_json_bytes, operation_id, resource_id
+from onboard_contracts import ContractError, archived_graft_policy, canonical_json_bytes, operation_id, resource_id
 from sbtd_migration_files import require_private_directory, save_document, snapshot
 from sbtd_retirement import (
     apply_candidate,
@@ -209,6 +211,23 @@ class RetirementProofTests(unittest.TestCase):
             "retiring_launchers": [str(self.launcher)],
         }
 
+    def _onboard_cli(self, *args, **environment):
+        from onboard import main
+
+        env = {
+            name: os.environ[name] for name in ("SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP")
+            if name in os.environ
+        }
+        env.update(HOME=str(self.home), USERPROFILE=str(self.home), PATH=str(self.root / "empty-bin"))
+        env.update(environment)
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["onboard.py", *args, "--json"]),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            code = main()
+        return code, json.loads(out.getvalue())
+
     def _execution(self, candidate, name):
         return {
             "scope": Path(candidate["path"]).parent,
@@ -240,7 +259,7 @@ class RetirementProofTests(unittest.TestCase):
         }
 
     def _upgrade(self, resource, row, *, status="complete", previous=None, sequence=0):
-        plan_payload = {"plan_schema": "upgrade-plan", "resources": [resource]}
+        plan_payload = {"plan_schema": "upgrade-plan", "status": "planned", "resources": [resource]}
         plan_id = hashlib.sha256(canonical_json_bytes(plan_payload)).hexdigest()
         receipt_payload = {
             "receipt_schema": "upgrade-receipt",
@@ -255,16 +274,16 @@ class RetirementProofTests(unittest.TestCase):
         receipt_id = hashlib.sha256(canonical_json_bytes(receipt_payload)).hexdigest()
         plan_path = self.vault / "upgrade-plan.json"
         receipt_path = self.vault / f"upgrade-receipt-{receipt_id}.json"
-        plan_path.write_bytes(json.dumps({
+        plan_path.write_bytes(canonical_json_bytes({
             "schema_version": 1, "payload": plan_payload, "plan_id": plan_id,
-        }).encode())
-        receipt_path.write_bytes(json.dumps({
+        }))
+        receipt_path.write_bytes(canonical_json_bytes({
             "schema_version": 1,
             "receipt_path": str(receipt_path),
             "status": status,
             "payload": receipt_payload,
             "receipt_id": receipt_id,
-        }).encode())
+        }))
         return [{"kind": "upgrade-plan-apply", "plan": str(plan_path), "receipt": str(receipt_path)}]
 
 
@@ -1083,72 +1102,119 @@ class RetirementProofTests(unittest.TestCase):
     def test_bound_upgrade_removes_the_replaced_key_without_replaying_old_launcher(self):
         older_args = self._global()
         older_args[5] = str(self.home / "old-node")
+        project = self.root / "project"
+        project.mkdir()
+        descriptor = self.vault / "retirement-evidence.json"
         selections_by_host = {
-            "omp": ("mcp.json", "omp-mcp"),
-            "codex": ("config.toml", "codex-mcp"),
+            "omp": (".omp/agent/mcp.json", "omp-mcp"),
+            "codex": (".codex/config.toml", "codex-mcp"),
         }
         for host, (name, role) in selections_by_host.items():
             config = self.home / name
-            previous = self.vault / name
+            previous = self.vault / config.name
+            config.parent.mkdir(parents=True, exist_ok=True)
             old_entry, new_entry = self._server(older_args), self._server(self._global())
             if host == "omp":
                 # OMP's verified prior entry can rely on the default transport.
                 del old_entry["type"]
                 old_entry["enabled"] = "true"
                 other = {"other": {"command": "keep"}}
-                expected = {"theme": "dark", "mcpServers": other}
-                old = BOM_UTF8 + self._write(previous, {"theme": "dark", "mcpServers": {**other, "sbtd-graft": old_entry}})
-                raw = BOM_UTF8 + self._write(config, {"theme": "dark", "mcpServers": {**other, "sbtd-graft": new_entry}})
-                previous.write_bytes(old)
-                config.write_bytes(raw)
+                expected = canonical_json_bytes({"theme": "dark", "mcpServers": other})
+                old = self._write(previous, {"theme": "dark", "mcpServers": {**other, "sbtd-graft": old_entry}})
+                raw = canonical_json_bytes({"theme": "dark", "mcpServers": {**other, "sbtd-graft": new_entry}})
             else:
                 del old_entry["type"], new_entry["type"]
                 expected = b'# Keep comment\nmodel = "keep"\n[mcp_servers.other]\ncommand = "keep"\n'
 
-                def configured(entry):
+                def configured(entry, env):
                     return expected + (
                         '\n[mcp_servers.sbtd-graft]\ncommand = ' + json.dumps(entry["command"])
-                        + "\nargs = " + json.dumps(entry["args"])
-                        + '\nenv = { DO_NOT_TRACK = "1", DNT = "1" }\n'
+                        + "\nargs = " + json.dumps(entry["args"]) + "\n" + env
                     ).encode()
 
-                old, raw = configured(old_entry), configured(new_entry)
+                old = configured(old_entry, 'env = { DO_NOT_TRACK = "1", DNT = "1" }\n')
+                raw = configured(new_entry, '\n[mcp_servers.sbtd-graft.env]\nDO_NOT_TRACK = "1"\nDNT = "1"\n')
                 previous.write_bytes(old)
-                config.write_bytes(raw)
+            config.write_bytes(raw)
             backup = {"path": str(previous), "state": snapshot(previous)}
             details = {
-                "launcher": {"path": str(self.launcher)},
+                "launcher": {
+                    "path": str(self.launcher), "state": snapshot(self.launcher), "desired": snapshot(self.launcher),
+                },
                 "managed_digest": _sha(canonical_json_bytes(new_entry)),
                 "before_managed_digest": _sha(canonical_json_bytes(old_entry)),
             }
             resource = {
                 "id": resource_id("upgrade-host", str(config)), "kind": "mcp",
-                "target": str(config), "source": str(self.launcher), "decision": "replace",
-                "before": snapshot(previous), "desired": snapshot(config),
+                "target": str(config), "source": {"path": str(self.launcher), "state": None},
+                "classification": "unknown-drift", "decision": "replace",
+                "before": snapshot(previous), "desired": snapshot(config), "details": details,
             }
             selections = self._select(config, host=host)
             selections["configs"] = [{"role": role, "path": str(config)}]
-            for valid in (True, False):
-                with self.subTest(host=host, valid=valid):
-                    resource["details"] = details if valid else {**details, "before_managed_digest": "0" * 64}
-                    evidence = self._upgrade(resource, self._bound_row(resource, backup=backup))
+            for changed in (
+                {"source": str(self.launcher)},
+                {"source": {"path": str(self.home / "other-launcher"), "state": None}},
+                {"details": {**details, "before_managed_digest": "0" * 64}},
+            ):
+                with self.subTest(host=host, changed=tuple(changed)):
+                    bad = {**resource, **changed}
+                    evidence = self._upgrade(bad, self._bound_row(bad, backup=backup))
                     view = render_candidates(
                         inspect_retirement(selections=selections, evidence=evidence), purpose="upgrade",
                     )
-                    self.assertEqual(view["stop"], not valid)
-                    if valid:
-                        (candidate,) = view["candidates"]
-                        rendered = render_candidate_bytes(raw, candidate)
-                        if host == "omp":
-                            self.assertTrue(rendered.startswith(BOM_UTF8))
-                            self.assertEqual(json.loads(rendered), expected)
-                        else:
-                            self.assertIn(expected, rendered)
-                            self.assertNotIn(b"sbtd-graft", rendered)
-                    else:
-                        self.assertEqual(view["candidates"], [])
+                    self.assertTrue(view["stop"])
+                    self.assertEqual(view["candidates"], [])
                     self.assertEqual(config.read_bytes(), raw)
-                    self.assertEqual(previous.read_bytes(), old)
+            if host == "omp":
+                for before_bytes, after_bytes in ((BOM_UTF8 + old, raw), (old, raw + b"\n")):
+                    with self.subTest(host=host, bom_before=before_bytes.startswith(BOM_UTF8)):
+                        previous.write_bytes(before_bytes)
+                        config.write_bytes(after_bytes)
+                        bad_backup = {"path": str(previous), "state": snapshot(previous)}
+                        bad = {**resource, "before": bad_backup["state"], "desired": snapshot(config)}
+                        evidence = self._upgrade(bad, self._bound_row(bad, backup=bad_backup))
+                        view = render_candidates(
+                            inspect_retirement(selections=selections, evidence=evidence), purpose="upgrade",
+                        )
+                        self.assertTrue(view["stop"])
+                        self.assertEqual(view["candidates"], [])
+                previous.write_bytes(old)
+                config.write_bytes(raw)
+
+            # rc.2 sealed the reference after normalization and recorded the
+            # original file hash and the hash of the renderer's exact output.
+            evidence = self._upgrade(resource, self._bound_row(resource, backup=backup))
+            descriptor.write_bytes(canonical_json_bytes(_seal({
+                "schema": "sbtd-retirement-evidence/1", "items": evidence,
+            }, "descriptor_id")))
+            code, planned = self._onboard_cli(
+                "cleanup-legacy", "--phase", "plan", "--projects-root", str(project),
+                "--backup-root", str(self.vault), "--global-skills-dir", str(self.home / "skills"),
+                "--retirement-evidence", str(descriptor),
+            )
+            self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+            plan = planned["cleanup_legacy"]
+            (candidate,) = plan["plan"]["payload"]["graftRetirement"]["candidates"]
+            self.assertEqual(candidate["path"], str(config))
+            self.assertEqual(candidate["entries"], [{"role": role, "entry": "sbtd-graft"}])
+            self.assertEqual(config.read_bytes(), raw)
+            code, applied = self._onboard_cli(
+                "cleanup-legacy", "--phase", "apply", "--plan", plan["plan_path"],
+                "--confirm-cleanup", planned["plan_id"],
+            )
+            self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+            (result,) = applied["cleanup_legacy"]["receipt"]["payload"]["results"]
+            self.assertEqual((result["path"], result["status"]), (str(config), "succeeded"))
+            self.assertIs(result["writes"], True)
+            retired = config.read_bytes()
+            if host == "omp":
+                self.assertEqual(retired, expected)
+            else:
+                self.assertIn(expected, retired)
+                self.assertNotIn(b"sbtd-graft", retired)
+            self.assertEqual(previous.read_bytes(), old)
+            config.unlink()
 
     def test_matcher_only_group_preserves_detection_of_a_sibling_hook(self):
         config = self.home / "hooks.json"
@@ -1242,6 +1308,75 @@ class RetirementProofTests(unittest.TestCase):
                     self.assertFalse(item["recognized"])
                     self.assertFalse(item["write_authority"])
                 self.assertEqual(config.read_bytes(), raw)
+
+    def test_global_only_codex_home_and_relative_launchers_block_withdrawal(self):
+        from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
+
+        domain = self.root / "codex-selected-elsewhere"
+        domain.mkdir()
+        target = self.launcher.parent.parent
+        environ = {"HOME": str(self.home), "USERPROFILE": str(self.home), "CODEX_HOME": str(domain)}
+        home_prefix = "%USERPROFILE%" if os.name == "nt" else "$HOME"
+        relative = self.launcher.relative_to(self.home).as_posix()
+        cases = [
+            ("codex-hooks", f'python -E -s "{home_prefix}/{relative}"', (), None, self.launcher),
+            ("codex-mcp", "python", ("~/" + relative,), None, self.launcher),
+            ("codex-mcp", "python", (relative,), "~", self.launcher),
+            ("codex-mcp", "python", ("./" + relative,), None, None),
+        ]
+        if os.name == "posix":
+            cases.append(("codex-hooks", f"""sh -c 'python "{home_prefix}/{relative}"'""", (), None, self.launcher))
+        for role, command, args, cwd, expected in cases:
+            with self.subTest(role=role, command=command, args=args):
+                path = domain / ("hooks.json" if role == "codex-hooks" else "config.toml")
+                if role == "codex-hooks":
+                    raw = self._write(path, {"hooks": {"SessionStart": [{"hooks": [{"command": command}]}]}})
+                else:
+                    raw = (
+                        f"[mcp_servers.custom]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n"
+                        + (f"cwd = {json.dumps(cwd)}\n" if cwd is not None else "")
+                    ).encode()
+                    path.write_bytes(raw)
+                code, preview = self._onboard_cli(
+                    "plan", "--action", "reset", "--platform", "codex",
+                    "--global-skills-dir", str(self.home / "skills"), **environ,
+                )
+                self.assertEqual(code, 2, preview)
+                self.assertTrue(preview["graftRetirement"]["blocked"])
+                (item,) = preview["graftRetirement"]["items"]
+                self.assertEqual(Path(item["launcher"]["path"]) if item["launcher"] else None, expected)
+                self.assertTrue(item["at_risk"])
+                self.assertFalse(item["write_authority"])
+                selections = {"host": "codex", "projects": [], "configs": [{"role": role, "path": str(path)}]}
+                for context in (environ, {}):
+                    with self.assertRaises(ContractError) as caught:
+                        require_reset_launcher_dependencies_clear(target, selections=selections, home=self.home, environ=context)
+                    self.assertEqual(caught.exception.code, "launcher-dependency")
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(self.launcher.read_bytes(), b"launcher")
+                path.unlink()
+
+    def test_global_only_codex_literal_arguments_do_not_block_withdrawal(self):
+        from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
+
+        relative = "~/" + self.launcher.relative_to(self.home).as_posix()
+        hooks = self.home / "hooks.json"
+        config = self.home / "config.toml"
+        self._write(hooks, {"hooks": {"SessionStart": [{"hooks": [
+            {"command": f'echo "{relative}"'},
+            {"command": f'python ordinary.py "{relative}"'},
+        ]}]}})
+        config.write_bytes((
+            '[mcp_servers.ordinary]\ncommand = "python"\n'
+            f'args = {json.dumps(["ordinary.py", relative, "${OPTION}"])}\n'
+        ).encode())
+        selections = {"host": "codex", "projects": [], "configs": [
+            {"role": "codex-hooks", "path": str(hooks)}, {"role": "codex-mcp", "path": str(config)},
+        ], "retiring_launchers": [str(self.launcher)]}
+        self.assertEqual(inspect_retirement(selections=selections)["items"], [])
+        require_reset_launcher_dependencies_clear(
+            self.launcher.parent.parent, selections=selections, home=self.home, environ={},
+        )
 
     def test_changed_fixed_root_restores_original_and_keeps_third_party(self):
         config = self.home / "mcp.json"
@@ -1621,6 +1756,11 @@ class RetirementProofTests(unittest.TestCase):
             report = inspect_retirement(selections=selections, evidence=[binding])
             (candidate,) = render_candidates(report, purpose="cleanup")["candidates"]
             self.assertEqual(render_candidate_bytes(raw, candidate), prefix)
+            # The template pin cannot launder the identical fence in a paused original.
+            pause = (SCRIPTS.parent / "assets" / "migration-paused-agents.txt").read_bytes()
+            evidence(raw, prior=pause + b"\n" + raw)
+            report = inspect_retirement(selections=selections, evidence=[binding])
+            self.assertEqual(render_candidates(report, purpose="cleanup")["candidates"], [])
 
     def test_migration_fence_authenticates_the_signed_pause_stripped_body(self):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1629,36 +1769,44 @@ class RetirementProofTests(unittest.TestCase):
         project.mkdir()
         agents = project / "AGENTS.md"
         body = "# Approved 项目规则\n".encode()
-        paused = (SCRIPTS.parent / "assets" / "migration-paused-agents.txt").read_bytes() + b"\n" + body
+        pause = (SCRIPTS.parent / "assets" / "migration-paused-agents.txt").read_bytes() + b"\n"
         original, approval = (self.vault / name for name in ("paused-before", "approvals.json"))
-        original.write_bytes(paused)
-        candidate_ref = {"path": str(self.vault / "offline-signed-candidate"), "state": snapshot(original)}
-        backup = {"path": str(original), "state": snapshot(original)}
         old_state = {"type": "file", "checksum": _sha(b"pre-approval rules")}
-        approval_payload = {"schema_version": 1, "items": [{
-            "role": "demo-project", "target_path": str(agents), "before": old_state,
-            "candidate_ref": candidate_ref, "basis": "fixture approval",
-        }]}
-        key = Ed25519PrivateKey.generate()
-        signature = base64.b64encode(key.sign(canonical_json_bytes(approval_payload))).decode()
+        fenced = body + b"\n" + RC2_GRAFT_FENCE
         manifest_path, deployment_path = (self.vault / name for name in ("manifest.json", "deployment.json"))
         binding = {"kind": "manifest-deployment", "manifest": str(manifest_path), "deployment": str(deployment_path)}
         selections = {"projects": [str(project)], "vault": str(self.vault)}
-        with patch("sbtd_migration_plan._routing_approval_public_key", return_value=key.public_key()):
-            for signed, current_body, expected in (
-                (True, body, True),
-                (False, body, False),
-                (True, b"# Another body\n", False),
+        key = Ed25519PrivateKey.generate()
+        with (
+            patch("sbtd_migration_plan._routing_approval_public_key", return_value=key.public_key()),
+            patch("sbtd_retirement._RC2_FENCE_PREFIX_SHA", _sha(body + b"\n")),
+        ):
+            for name, approved, raw, rendered in (
+                ("inserted", body, fenced, body),
+                ("replaced", body + b"\n" + V210_GRAFT_FENCE, fenced, body + b"\n\n"),
+                ("preexisting", fenced, fenced, None),
+                ("invalid signature", body, fenced, None),
+                ("changed body", body, b"# Another body\n\n" + RC2_GRAFT_FENCE, None),
             ):
-                with self.subTest(signed=signed, expected=expected):
-                    raw = current_body + b"\n" + RC2_GRAFT_FENCE
+                with self.subTest(name=name):
+                    original.write_bytes(pause + approved)
+                    candidate_ref = {"path": str(self.vault / "offline-signed-candidate"), "state": snapshot(original)}
+                    backup = {"path": str(original), "state": snapshot(original)}
+                    approval_payload = {"schema_version": 1, "items": [{
+                        "role": "demo-project", "target_path": str(agents), "before": old_state,
+                        "candidate_ref": candidate_ref, "basis": "fixture approval",
+                    }]}
+                    signature = base64.b64encode(key.sign(canonical_json_bytes(approval_payload))).decode()
                     agents.write_bytes(raw)
                     approval.write_bytes(canonical_json_bytes({
-                        **approval_payload, "signature": signature if signed else "AA==",
+                        **approval_payload, "signature": "AA==" if name == "invalid signature" else signature,
                     }))
                     approval_ref = {"path": str(approval), "state": snapshot(approval)}
                     row = _result(str(agents), "markdown", "graft-agents", snapshot(original), snapshot(agents), backup)
                     deploy = _configure_operation(agents, "markdown", "graft-agents", row)
+                    policy = archived_graft_policy()
+                    deploy["change"]["source_ref"] = policy
+                    deploy["ownership"] = {"kind": "template-source", "reference": policy}
                     deploy["before_requirement"] = {"kind": "phase-after", "phase": "apply", "resource_id": row["resource_id"]}
                     apply = {
                         **deploy, "phase": "apply", "selector": "approved-routing-replacement",
@@ -1680,9 +1828,14 @@ class RetirementProofTests(unittest.TestCase):
                     }, "deployment_id")))
                     report = inspect_retirement(selections=selections, evidence=[binding])
                     view = render_candidates(report, purpose="cleanup")
-                    self.assertEqual(bool(view["candidates"]), expected)
-                    if expected:
-                        self.assertEqual(render_candidate_bytes(raw, view["candidates"][0]), body)
+                    if rendered is None:
+                        self.assertEqual(view["candidates"], [])
+                        (item,) = view["preserved"]
+                        self.assertFalse(item["write_authority"])
+                    else:
+                        (candidate,) = view["candidates"]
+                        self.assertEqual(candidate["entries"], [{"role": "agents-fence", "entry": "graft-fence"}])
+                        self.assertEqual(render_candidate_bytes(raw, candidate), rendered)
                     self.assertEqual(agents.read_bytes(), raw)
                     self.assertFalse(Path(candidate_ref["path"]).exists())
 
@@ -1874,13 +2027,15 @@ class RetirementProofTests(unittest.TestCase):
         before_raw = (json.dumps(before_doc, indent=2) + "\n").encode()
         backup = self.vault / "original.json"
         backup.write_bytes(before_raw)
-        raw = self._write(config, {"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = canonical_json_bytes({"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        config.write_bytes(raw)
         before_state = {"type": "file", "checksum": _sha(before_raw)}
         after_state = {"type": "file", "checksum": _sha(raw)}
         resource = {
-            "id": "mcp",
+            "id": resource_id("upgrade-host", str(config)),
             "kind": "mcp",
             "target": str(config),
+            "source": {"path": str(self.launcher), "state": None},
             "before": before_state,
             "desired": after_state,
             "decision": "replace",
@@ -1909,9 +2064,11 @@ class RetirementProofTests(unittest.TestCase):
         config = self.home / "mcp.json"
         backup = self.vault / "original.json"
         original = self._write(backup, {"theme": "dark"})
-        raw = self._write(config, {"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = canonical_json_bytes({"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        config.write_bytes(raw)
         resource = {
-            "id": "mcp", "kind": "mcp", "target": str(config), "decision": "replace",
+            "id": resource_id("upgrade-host", str(config)), "kind": "mcp", "target": str(config), "decision": "replace",
+            "source": {"path": str(self.launcher), "state": None},
             "before": snapshot(backup), "desired": snapshot(config),
         }
         row = self._bound_row(resource, backup={"path": str(backup), "state": resource["before"]})
