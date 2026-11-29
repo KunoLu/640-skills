@@ -1045,9 +1045,10 @@ class CurrentStateReconciliationRefusalTests(unittest.TestCase):
                 validate_context = sbtd_migration._validate_context
 
                 def drift_after_validation(*args, **kwargs):
-                    validate_context(*args, **kwargs)
+                    result = validate_context(*args, **kwargs)
                     if kwargs.get("deployment") is not None:
                         target.write_bytes(b"name=changed\n")
+                    return result
 
                 with (
                     mock.patch.object(sbtd_migration, "_validate_context", side_effect=drift_after_validation),
@@ -2054,12 +2055,12 @@ class CurrentStateFinalSnapshotTests(unittest.TestCase):
         _focused_installation_templates(self)
 
     def test_reconcile_rechecks_artifacts_after_provenance_validation(self):
-        for artifact in ("target", "original", "report"):
+        for artifact in ("target", "original", "installation", "report"):
             with self.subTest(artifact=artifact):
                 self._assert_late_artifact_rejected("reconcile", artifact)
 
     def test_verify_rechecks_artifacts_after_provenance_validation(self):
-        for artifact in ("target", "original", "report"):
+        for artifact in ("target", "original", "installation", "report"):
             with self.subTest(artifact=artifact):
                 self._assert_late_artifact_rejected("verify", artifact)
 
@@ -2099,13 +2100,15 @@ class CurrentStateFinalSnapshotTests(unittest.TestCase):
                         and row["backup_ref"]["state"]["type"] == "file"
                     )
                     path = Path(reference["path"])
-                else:
+                elif artifact == "installation":
                     path = next(
                         Path(operation["target"])
                         for operation in manifest["payload"]["shared_operations"]
                         if operation["phase"] == "deploy"
                         and operation["change"]["kind"] == "copy-file"
                     )
+                else:
+                    path = Path(deployment_document["payload"]["projects"][0]["report_refs"][0]["path"])
                 damaged = path.read_bytes() + b"\nconcurrent artifact drift\n"
                 path.write_bytes(damaged)
                 changed = path, damaged
@@ -2145,7 +2148,7 @@ class CurrentStateRetrySnapshotTests(unittest.TestCase):
         import sbtd_deployment as deployment
         import sbtd_migration as migration
 
-        for artifact in ("target", "original", "report"):
+        for artifact in ("target", "original", "installation", "report"):
             with self.subTest(artifact=artifact):
                 batch, manifest, manifest_path, apply_path, missing_path = (
                     _interrupted_deployment(self)
@@ -2180,13 +2183,15 @@ class CurrentStateRetrySnapshotTests(unittest.TestCase):
                                 if row["backup_ref"] is not None
                                 and row["backup_ref"]["state"]["type"] == "file"
                             ))
-                        else:
+                        elif artifact == "installation":
                             path = next(
                                 Path(operation["target"])
                                 for operation in manifest["payload"]["shared_operations"]
                                 if operation["phase"] == "deploy"
                                 and operation["change"]["kind"] == "copy-file"
                             )
+                        else:
+                            path = Path(evidence["payload"]["projects"][0]["report_refs"][0]["path"])
                         damaged = path.read_bytes() + b"\nlate retry drift\n"
                         path.write_bytes(damaged)
                         changed.append((path, damaged))

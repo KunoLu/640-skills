@@ -26,7 +26,7 @@ def _private_path(value: str | None) -> Path | None:
 
 def preview(
     args, *, action, operations, skills_root: Path, home: Path, environ, plan_entries,
-    other_directory_targets=(),
+    other_directory_targets=(), developer_plan=None,
 ):
     """Return disclosure, execution data, and suppressed operation indexes. No writes."""
     try:
@@ -135,6 +135,8 @@ def preview(
                     "installation": [row for index, row in enumerate(plan_entries) if index not in suppressed],
                     "directoryInstallation": sorted(map(str, directories)),
                 }
+                if developer_plan is not None:
+                    binding["developerPlan"] = developer_plan
                 plan_id = hashlib.sha256(canonical_json_bytes(binding)).hexdigest()
         public = {**report, "blocked": stop, "reason": reason, "globalEffects": render["global_effects"],
                   "targetsToRetire": [str(c["path"]) for c in candidates],

@@ -521,6 +521,176 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertFalse(active.exists())
             self.assertEqual(list(vault.iterdir()), [])
 
+    def test_selected_project_mcp_blocks_launcher_replacement_without_write_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            skills = base / "skills"
+            onboard = skills / "sbtd-workflow-onboard"
+            launcher = onboard / "scripts" / "sbtd_graft_entry.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# retained fixture launcher\n")
+            (onboard / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+            home = base / ".omp"
+            active = home / "agent" / "mcp.json"
+            first, second = base / "first-project", base / "second-project"
+            first.mkdir()
+            project_config = second / ".omp" / "mcp.json"
+            project_config.parent.mkdir(parents=True)
+            document = {
+                "mcpServers": {"sbtd-graft": {
+                    "type": "stdio",
+                    "command": str(base / "python"),
+                    "args": ["-E", "-s", str(launcher), "mcp", "--node", str(base / "node"),
+                             "--entry", str(base / "cli.js")],
+                    "env": {"DO_NOT_TRACK": "1", "DNT": "1"},
+                }},
+            }
+            project_config.write_text(json.dumps(document), encoding="utf-8")
+            original = project_config.read_bytes()
+            host = {**_host(base, active), "platform": "omp", "config_home": str(home)}
+            host["project_roots"] = [str(first), str(second)]
+            vault = require_private_directory(base / "vault", create=True)
+            proof_path = vault / "historical.json"
+            identity = resource_id("json", str(project_config))
+            proof_path.write_text(json.dumps({"operationResults": [{
+                "phase": "deploy", "resource_id": identity,
+                "operation_ids": [operation_id("deploy", identity, "graft-omp-mcp")],
+                "dependent_projects": [str(second)], "status": "succeeded", "backup_ref": None,
+                "before": {"type": "absent", "checksum": None}, "after": snapshot(project_config),
+                "error": None,
+            }]}), encoding="utf-8")
+            scope = {
+                "schema_version": 1, "hosts": [host], "skills_roots": [str(skills)],
+                "decisions": {str(onboard): "replace"},
+                "retirement_evidence": [{"kind": "operation-results", "path": str(proof_path)}],
+            }
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            self.assertEqual(plan["payload"]["status"], "blocked")
+            report = plan["payload"]["graftRetirement"]
+            self.assertEqual(report["candidates"], [])
+            (blocked,) = report["blocked"]
+            self.assertEqual(blocked["path"], str(project_config))
+            self.assertFalse(blocked["write_authority"])
+            self.assertFalse(blocked["global_effect"])
+            with self.assertRaises(ContractError) as denied:
+                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(denied.exception.code, "blocked-resource")
+            self.assertEqual(project_config.read_bytes(), original)
+            self.assertTrue(launcher.is_file())
+            self.assertEqual(list(vault.iterdir()), [proof_path])
+
+    def test_supported_host_only_plan_reaches_probe_and_reports_explicit_preserve(self) -> None:
+        import jsonschema
+
+        schema = json.loads((SCRIPTS.parent / "upgrade.schema.json").read_text(encoding="utf-8"))
+        for platform in ("codex", "omp"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                home = base / "host-home"
+                config = home / ("config.toml" if platform == "codex" else "agent/mcp.json")
+                config.parent.mkdir(parents=True)
+                config.write_bytes(b'model = "custom"\n' if platform == "codex" else b'{}\n')
+                original = config.read_bytes()
+                host = {**_host(base, config), "platform": platform, "config_home": str(home)}
+                project = base / "project"
+                project.mkdir()
+                host["project_roots"] = [str(project)]
+                vault = require_private_directory(base / "vault", create=True)
+                scope = {"schema_version": 1, "hosts": [host]}
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                self.assertEqual(plan["payload"]["resources"], [])
+                jsonschema.validate(plan, schema)
+                self.assertEqual(sbtd_upgrade.verify_upgrade(plan)["status"], "aligned")
+                with mock.patch.object(hosts, "_which", return_value=None), mock.patch.object(hosts, "_spawn") as spawn:
+                    verified = sbtd_upgrade.verify_upgrade(plan, probe=True)
+                (outcome,) = verified["payload"]["hosts"]["hosts"]
+                self.assertEqual(outcome["host"]["checks"]["host_load"]["reason"], "host-cli-not-found")
+                spawn.assert_not_called()
+                self.assertEqual(list(vault.iterdir()), [])
+                preserved = sbtd_upgrade.plan_upgrade({**scope, "decisions": {str(config): "preserve"}}, vault)
+                receipt = sbtd_upgrade.apply_upgrade(preserved, confirmed=preserved["plan_id"])
+                self.assertEqual(receipt["status"], "complete")
+                self.assertEqual(receipt["payload"]["resources"], [])
+                verified = sbtd_upgrade.verify_upgrade(preserved, receipt=receipt)
+                self.assertEqual(verified["status"], "exceptions")
+                self.assertEqual(verified["payload"]["exceptions"], [str(config)])
+                self.assertEqual(config.read_bytes(), original)
+
+    def test_upgrade_refuses_same_bytes_replacement_after_retirement_plan(self) -> None:
+        for remove_file in (False, True):
+            with self.subTest(remove_file=remove_file), tempfile.TemporaryDirectory() as directory:
+                scope, vault, config, _, installed = _codex_retirement_fixture(
+                    Path(directory).resolve(), remove_file=remove_file,
+                )
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                original = config.rename(config.with_suffix(".held"))
+                config.write_bytes(installed)
+                config.chmod(stat.S_IMODE(original.stat().st_mode))
+                self.assertFalse(config.samefile(original))
+                self.assertEqual(snapshot(config), snapshot(original))
+                before = snapshot(vault)
+                with self.assertRaises(ContractError) as refused:
+                    sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                self.assertEqual(refused.exception.code, "plan-stale")
+                self.assertEqual(config.read_bytes(), installed)
+                self.assertEqual(original.read_bytes(), installed)
+                self.assertEqual(snapshot(vault), before)
+
+    def test_recovery_refuses_same_bytes_replacement_after_recovery_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual(recovery["payload"]["status"], "planned")
+            retired = config.read_bytes()
+            self.assertNotEqual(retired, installed)
+            original = config.rename(config.with_suffix(".held"))
+            config.write_bytes(retired)
+            config.chmod(stat.S_IMODE(original.stat().st_mode))
+            self.assertFalse(config.samefile(original))
+            with self.assertRaises(ContractError) as refused:
+                sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(refused.exception.code, "plan-stale")
+            self.assertEqual(config.read_bytes(), retired)
+            self.assertEqual(original.read_bytes(), retired)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_posix_retirement_edit_and_recovery_refuse_mode_drift_while_staging(self) -> None:
+        from sbtd_migration_files import _stage
+
+        for phase in ("upgrade", "recovery"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                scope, vault, config, _, _ = _codex_retirement_fixture(Path(directory).resolve())
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                if phase == "recovery":
+                    upgraded = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                    self.assertEqual(upgraded["status"], "complete")
+                    recovery = sbtd_upgrade.plan_recovery(plan, upgraded)
+                original = config.read_bytes()
+
+                def stage_with_changed_mode(parent, content, **options):
+                    staged = _stage(parent, content, **options)
+                    if parent == config.parent or (
+                        parent.parent == config.parent and parent.name.startswith(".sbtd-retirement-stage-")
+                    ):
+                        config.chmod(0o640)
+                    return staged
+
+                with mock.patch("sbtd_migration_files._stage", side_effect=stage_with_changed_mode):
+                    if phase == "upgrade":
+                        receipt = sbtd_upgrade._apply_upgrade_local(
+                            plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                    else:
+                        receipt = sbtd_upgrade._apply_recovery_local(
+                            recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                self.assertEqual(receipt["status"], "failed")
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+
     def test_case_alias_receipt_binds_the_canonical_config_cutover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, alias, _, installed = _codex_retirement_fixture(
@@ -530,13 +700,17 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             if not config.is_file():
                 self.skipTest("requires a case-insensitive directory")
             self.assertTrue(config.samefile(alias))
+            scope["decisions"] = {str(alias): "replace"}
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             self.assertEqual(plan["payload"]["scope"]["hosts"][0]["config"], str(alias))
+            self.assertEqual(plan["payload"]["scope"]["decisions"], {str(config): "replace"})
             (resource,) = plan["payload"]["resources"]
             self.assertEqual(resource["target"], str(config))
             receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
             self.assertEqual(receipt["status"], "complete")
             self.assertFalse(alias.exists())
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=receipt)
+            self.assertEqual(receipt["payload"]["resources"][0]["result"], "skipped-complete")
             self.assertEqual(sbtd_upgrade.verify_upgrade(plan, receipt=receipt)["status"], "aligned")
             recovery = sbtd_upgrade.plan_recovery(plan, receipt)
             restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
@@ -847,6 +1021,13 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), installed)
             self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), installed)
             self.assertEqual(format(stat.S_IMODE(config.stat().st_mode), "04o"), mode)
+            restored_file = config.stat()
+            retry = sbtd_upgrade.apply_recovery(
+                recovery, confirmed=recovery["recovery_id"], receipt=restored,
+            )
+            self.assertEqual(retry["payload"]["steps"][0]["result"], "skipped-complete")
+            self.assertTrue(os.path.samestat(config.stat(), restored_file))
+            self.assertEqual(config.read_bytes(), installed)
 
             schema = json.loads(
                 (SCRIPTS.parent / "upgrade.schema.json").read_text(encoding="utf-8")

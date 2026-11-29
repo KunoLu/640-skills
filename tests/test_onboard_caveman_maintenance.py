@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -254,6 +255,22 @@ class CavemanMaintenanceTests(unittest.TestCase):
         self.assertTrue(sibling_link.is_symlink())
         self.assertEqual(sibling_link.readlink(), original_link_target)
         self.assertEqual((external / "SKILL.md").read_bytes(), external_bytes)
+
+    def test_optional_family_repair_preserves_nested_host_directory(self) -> None:
+        module = self.load_onboard_module()
+        config = self.skills_dir / "caveman" / "private-domain" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b'keep = "fixture"\n')
+        with (
+            self.baseline_context(module),
+            mock.patch.dict(os.environ, CODEX_HOME=str(config.parent)),
+            mock.patch.object(module, "clone_repo_at_revision") as clone,
+        ):
+            result = module.install_caveman_payload(self.skills_dir)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertIn("overlaps", result["error"])
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        clone.assert_not_called()
 
     def test_regular_file_caveman_is_repaired(self) -> None:
         module = self.load_onboard_module()

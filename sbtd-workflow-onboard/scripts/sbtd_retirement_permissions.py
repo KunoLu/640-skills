@@ -49,6 +49,7 @@ _FILE_INFORMATION_RENAME = 3
 _FILE_INFORMATION_DISPOSITION = 4
 _FILE_STREAM_INFO = 7
 _NT_FILE_EA_INFORMATION = 7  # FILE_INFORMATION_CLASS, not FILE_INFO_BY_HANDLE_CLASS
+_FILE_ID_INFO = 18
 _FILE_INFORMATION_DISPOSITION_EX = 21
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _EFFECTIVE_TOKEN = ctypes.c_void_p(-6)  # GetCurrentThreadEffectiveToken(), a query-only pseudo-handle
@@ -310,6 +311,23 @@ def _require_preservable_file(handle: int) -> None:
     default_name = "::$DATA".encode("utf-16-le")
     if following or name_bytes != len(default_name) or buffer.raw[24:24 + name_bytes] != default_name:
         _unproved("retirement cannot preserve additional Windows file streams")
+
+
+def _file_identity(handle: int) -> str:
+    # FILE_ID_INFO: ULONGLONG volume serial followed by FILE_ID_128.
+    identity = (ctypes.c_ubyte * 24)()
+    if not _win32().GetFileInformation(handle, _FILE_ID_INFO, identity, ctypes.sizeof(identity)):
+        _unproved("Windows file ID could not be verified")
+    volume, identifier = struct.unpack("<Q16s", identity)
+    if identifier == bytes(16):
+        _unproved("Windows file ID is unavailable")
+    return f"{volume:016x}{identifier.hex()}"
+
+
+def file_identity(path: Path) -> str:
+    """Return the volume and 128-bit file ID of a no-follow retirement file."""
+    with _file(path) as (handle, _):
+        return _file_identity(handle)
 
 
 def capture(path: Path) -> bytes:

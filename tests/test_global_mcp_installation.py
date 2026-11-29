@@ -88,6 +88,22 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(self.launcher.read_bytes(), before)
                 self.assertFalse((self.codex / "AGENTS.md").exists())
 
+    def test_reset_approval_cannot_authorize_another_developer(self):
+        original = self.set_server()
+        project = self.root / "project"
+        project.mkdir()
+        args = (*self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp")),
+                "--projects-root", str(project))
+        code, plan = self.cli("plan", "--action", "reset", "--developer", "alice", *args)
+        self.assertEqual(code, 0, plan)
+        confirmation = plan["graftRetirement"]["confirmationId"]
+        self.assertIsNotNone(confirmation)
+        code, refused = self.cli("reset", "--yes", "--confirm-retirement", confirmation,
+                                 "--developer", "bob", *args)
+        self.assertEqual((code, refused["retirementResult"]["status"]), (2, "blocked"), refused)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertFalse((project / ".sbtd/developer").exists())
+
     def test_proven_reset_requires_displayed_confirmation_and_supports_rollback(self):
         raw = self.set_server()
         args = self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp"))

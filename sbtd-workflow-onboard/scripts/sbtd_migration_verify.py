@@ -73,6 +73,7 @@ _EVIDENCE_VALIDATOR = (
 _GENUINE_MODES = frozenset({"full-stack", "smoke-only", "backend-only"})
 ONBOARD_CLI_SMOKE_SCHEMA = "sbtd-onboard-cli-smoke-1"
 ONBOARD_CLI_SMOKE_BOUND_SCHEMA = "sbtd-onboard-cli-smoke-2"
+_ONBOARD_CLI_PYTHON_FLAGS = ("-I", "-B", "-X", "utf8")
 ONBOARD_CLI_BOOTSTRAP = (
     "import os,runpy,sys;sys.argv=sys.argv[1:];"
     "sys.path.insert(0,os.path.dirname(sys.argv[0]));"
@@ -108,8 +109,7 @@ def onboard_cli_smoke_command(
     """Exact check-projects argv. Token membership is not acceptance."""
     command = [
         sys.executable if executable is None else executable,
-        "-I",
-        "-B",
+        *_ONBOARD_CLI_PYTHON_FLAGS,
         "-c",
         ONBOARD_CLI_BOOTSTRAP,
         str((migration._PACKAGE / "scripts" / "onboard.py").resolve()),
@@ -881,6 +881,8 @@ def validate_deployment_reports(
     archived Graft batch. This capture does not establish native API acceptance.
     Any native envelopes supplied must still pass v1/v2 validation and prove a
     genuine non-mock API smoke for this root, revision and window.
+    Extra references must be explained by a validated envelope or the CLI
+    capture and its same-stem Markdown summary.
     When ``context_paths`` is supplied, the CLI record must also carry this
     payload's manifest/apply IDs and the exact argv for those paths. V1
     requires the installed command; V2 also binds its captured invocation
@@ -917,19 +919,20 @@ def validate_deployment_reports(
     if source_ref is None:
         source_ref = "HEAD" if head is not None else "non-git"
     bound = _bound_reports(project_record)
-    decoded = [_decode_report(content) for content in bound.values()]
+    decoded = {path: _decode_report(content) for path, content in bound.items()}
     cli_smoke = [
-        value
-        for value in decoded
+        (path, value)
+        for path, value in decoded.items()
         if isinstance(value, dict)
         and value.get("schema") in (ONBOARD_CLI_SMOKE_SCHEMA, ONBOARD_CLI_SMOKE_BOUND_SCHEMA)
     ]
-    envelopes = [
-        value
-        for value in decoded
+    envelopes = {
+        path: value
+        for path, value in decoded.items()
         if isinstance(value, dict)
         and value.get("schemaVersion") in (1, 2)
-    ]
+    }
+    claimed: set[str] = set()
     if cli_smoke:
         if len(cli_smoke) != 1:
             _fail(
@@ -937,8 +940,9 @@ def validate_deployment_reports(
                 "multiple Onboard CLI smoke identities are bound to this project",
                 3,
             )
+        path, document = cli_smoke[0]
         _accept_onboard_cli_smoke(
-            cli_smoke[0],
+            document,
             started=started,
             finished=finished,
             root=root,
@@ -948,8 +952,15 @@ def validate_deployment_reports(
             verified_manifest=verified_manifest,
             context_paths=context_paths,
         )
-        if not envelopes:
-            return
+        report = Path(path)
+        summary = str(report.with_suffix(".md"))
+        if report.suffix != ".json" or summary not in bound:
+            _fail(
+                "report-unavailable",
+                "the Onboard CLI smoke requires a bound same-stem Markdown summary",
+                3,
+            )
+        claimed.update((path, summary))
     elif context_paths is not None and (
         verified_manifest is None
         or verified_manifest["payload"]["tool_versions"].get("graft")
@@ -960,26 +971,35 @@ def validate_deployment_reports(
             "no bound Onboard check-projects capture is present for this project",
             3,
         )
-    if not envelopes:
+    api_smoke = False
+    if envelopes:
+        validator = _evidence_validator()
+        for path, envelope in envelopes.items():
+            api_smoke |= _accept_envelope(
+                validator,
+                envelope,
+                started=started,
+                finished=finished,
+                root=root,
+                source_ref=source_ref,
+                head=head,
+                bound=bound,
+            )
+            claimed.add(path)
+            claimed.update(
+                str(_report_path(root, report[key]))
+                for report in envelope["reports"]
+                for key in ("path", "summaryMd")
+            )
+    elif not cli_smoke:
         _fail(
             "report-unavailable",
             "no native validation-evidence envelope is bound to this project",
             3,
         )
-    validator = _evidence_validator()
-    api_smoke = False
-    for envelope in envelopes:
-        api_smoke |= _accept_envelope(
-            validator,
-            envelope,
-            started=started,
-            finished=finished,
-            root=root,
-            source_ref=source_ref,
-            head=head,
-            bound=bound,
-        )
-    if not api_smoke:
+    if bound.keys() - claimed:
+        _fail("report-acceptance", "a bound deployment report has no accepted artifact role", 3)
+    if envelopes and not api_smoke:
         _fail(
             "report-acceptance",
             "no genuine API smoke report is bound to this project",
@@ -1158,7 +1178,7 @@ def verify_migration(
     contracts._bind_success_gate(deployment, {"succeeded"})
     legacy_by_id = {operation["resource_id"]: operation for operation in legacy_ops}
     legacy_observations: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any]]] = {}
-    migration._validate_context(
+    no_touch_refs = migration._validate_context(
         manifest_path,
         manifest,
         previous=apply_document,
@@ -1433,10 +1453,7 @@ def verify_migration(
     )
     provenance = migration._require_reconciliation_provenance(manifest, deployment)
     if status == "verified" and track_freshness:
-        for project in payload["projects"]:
-            no_touch = project.get("agents_no_touch")
-            if no_touch is not None:
-                provenance += (no_touch["target"], no_touch["template"])
+        provenance += no_touch_refs
         # Refresh the same observed states, including absent resources, after
         # all semantic/lineage work. Previously failed outcomes stay unchanged.
         migration._check_source_backups(manifest)

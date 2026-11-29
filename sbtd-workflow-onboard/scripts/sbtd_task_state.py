@@ -122,7 +122,10 @@ class TaskStore:
                 for entry in environment.get("PATH", "").split(os.pathsep):
                     folder = Path(entry)
                     if folder.is_absolute():
-                        folder = folder.resolve()
+                        try:
+                            folder = folder.resolve()
+                        except (OSError, RuntimeError):
+                            continue  # Unresolvable PATH entries are not transport helpers.
                         if not folder.is_relative_to(self.root):
                             search.append(str(folder))
             environment.update(PATH=os.pathsep.join(dict.fromkeys(search)), GIT_TERMINAL_PROMPT="0")

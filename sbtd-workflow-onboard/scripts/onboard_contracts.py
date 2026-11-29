@@ -126,10 +126,15 @@ def archived_graft_policy_for(payload: Mapping[str, Any]) -> dict[str, Any]:
     return policy
 
 
+def _archived_skill_source(package: Path, name: str) -> Path:
+    return package if name == "sbtd-workflow-onboard" else package / "templates" / "skills" / name
+
+
 def archived_installation_references(
     payload: Mapping[str, Any], package: Path
 ) -> Iterator[Mapping[str, Any]]:
-    """Bind historical installation sources to frozen catalog roles and bytes."""
+    """Bind the complete historical Skill set and each archived copy source."""
+    skill_targets: set[Path] = set()
     for operation in payload["shared_operations"]:
         kind = operation["change"]["kind"]
         if operation["phase"] != "deploy" or kind == "configure-graft":
@@ -142,11 +147,14 @@ def archived_installation_references(
             and target.name == "AGENTS.md"
         ):
             expected = archived_file_reference(package, "templates/agents/AGENTS.global.md")
-        elif kind == "copy-directory" and target.name in _ARCHIVED_SKILL_TREES:
-            source = (
-                package if target.name == "sbtd-workflow-onboard"
-                else package / "templates" / "skills" / target.name
-            )
+        elif (
+            kind == "copy-directory"
+            and operation["selector"] == "whole-resource"
+            and operation["owner_kind"] == "directory"
+            and target.name in _ARCHIVED_SKILL_TREES
+        ):
+            skill_targets.add(target)
+            source = _archived_skill_source(package, target.name)
             expected = {
                 "path": str(source),
                 "state": {"type": "directory", "checksum": _ARCHIVED_SKILL_TREES[target.name]},
@@ -159,6 +167,25 @@ def archived_installation_references(
         ):
             _fail("ownership-conflict", "a historical installation does not bind its archived template")
         yield expected
+    declaration = payload["deployment"]
+    if declaration is None or declaration["mode"] != "init":
+        return
+    parents = {target.parent for target in skill_targets}
+    if len(parents) != 1:
+        _fail("semantic-violation", "the archived installation needs one complete Skills root")
+    root = next(iter(parents))
+    sealed_roots = {
+        Path(scope["path"] if scope["kind"] == "skills" else scope["skills_root"])
+        for scope in payload["shared_roots"]
+        if scope["kind"] == "skills" or "skills_root" in scope
+    }
+    expected_targets = {
+        root / name for name in _ARCHIVED_SKILL_TREES
+        # rc.2 omitted copies whose targets were already their own sources.
+        if root / name != _archived_skill_source(package, name)
+    }
+    if (sealed_roots and root not in sealed_roots) or skill_targets != expected_targets:
+        _fail("semantic-violation", "the complete archived Skill installation set was changed")
 
 # kind -> (schema $def name, payload digest key or None)
 _DOCUMENT_KINDS: dict[str, tuple[str, str | None]] = {
@@ -3511,6 +3538,8 @@ def validate_declared_bindings(
         _bind_stage_receipt(manifest_payload, apply_document, "apply")
     deployment = supplied.get("deployment_evidence")
     if deployment is not None:
+        if manifest_payload["deployment"] is None:
+            _fail("binding-violation", "deployment evidence requires a manifest deployment declaration")
         _bind_success_gate(apply_document, {"applied", "already-complete"})
         if apply_document is not None and (
             deployment["payload"]["apply_id"] != apply_document["apply_id"]

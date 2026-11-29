@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 import subprocess
-
+import sys
 import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -25,6 +25,7 @@ from sbtd_migration_verify import (
     ONBOARD_CLI_SMOKE_BOUND_SCHEMA,
     ONBOARD_CLI_BOOTSTRAP,
     ONBOARD_CLI_SMOKE_SCHEMA,
+    _ONBOARD_CLI_PYTHON_FLAGS,
     onboard_cli_smoke_command,
     onboard_cli_smoke_producer,
 )
@@ -104,13 +105,39 @@ def _child_environment(home: Path, git: Path) -> dict[str, str]:
         XDG_DATA_HOME=str(home / "data"),
         DO_NOT_TRACK="1",
         DNT="1",
-        PYTHONDONTWRITEBYTECODE="1",
-        PYTHONNOUSERSITE="1",
-        PYTHONUTF8="1",
-        PYTHONIOENCODING="utf-8",
         LC_ALL=environment.get("LC_ALL", "C.UTF-8"),
     )
     return environment
+
+
+def require_project_smoke_runtime(root: Path, private: Path) -> None:
+    """Check required imports in the isolated interpreter without creating scratch."""
+    from onboard import native_git_argv
+
+    try:
+        git = Path(native_git_argv(root)[0])
+        result = subprocess.run(
+            [
+                sys.executable, *_ONBOARD_CLI_PYTHON_FLAGS, "-c",
+                "import yaml, jsonschema, markdown_it, tomlkit;"
+                "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey",
+            ],
+            cwd=private,
+            env=_child_environment(private, git),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    _fail(
+        "isolated-dependencies-unavailable",
+        "prepare the declared Python dependencies in the isolated check-projects interpreter",
+    )
 
 
 def _installed_runtime_versions() -> dict[str, str]:
@@ -205,7 +232,9 @@ def _bound_smoke_context(
     from sbtd_deployment import reject_legacy_execution
     from sbtd_migration_files import read_file, require_private_directory, snapshot
     from sbtd_migration_plan import (
+        _check_agents_no_touch_untouched,
         _check_cleanup_operation,
+        _inherited_agents_package,
         _validate_successor_project_operations,
         _verify_followup_predecessor,
         _verify_successor_predecessor,
@@ -277,6 +306,13 @@ def _bound_smoke_context(
             or any(operation["phase"] != "deploy" for operation in payload["shared_operations"])
         ):
             _fail("followup-conflict", "the followup changed its inherited project scope")
+        if project.get("agents_no_touch") is not None:
+            _check_agents_no_touch_untouched(
+                project,
+                archived_package=_inherited_agents_package(
+                    previous_manifest, current_onboard=current["onboard"],
+                ),
+            )
         cleanup = [operation for operation in previous["private_operations"] if operation["phase"] == "cleanup"]
         if (
             len(cleanup) != 1
@@ -305,7 +341,12 @@ def _bound_smoke_context(
                 or project.get("agents_no_touch") != previous.get("agents_no_touch")
             ):
                 _fail("lineage-conflict", "the successor changed its inherited project scope")
-            _validate_successor_project_operations(selected, project)
+            _validate_successor_project_operations(
+                selected, project,
+                archived_package=_inherited_agents_package(
+                    previous_manifest, current_onboard=current["onboard"],
+                ) if project.get("agents_no_touch") is not None else None,
+            )
             if [operation for operation in project["private_operations"] if operation["phase"] == "cleanup"] != [
                 operation for operation in previous["private_operations"] if operation["phase"] == "cleanup"
             ]:
@@ -363,7 +404,8 @@ def run_project_smoke(
     identity = versions["onboard"]
     started = datetime.now(timezone.utc)
     command = onboard_cli_smoke_command(selected, context_paths=context_paths)
-    if len(command) < 5 or command[4] != ONBOARD_CLI_BOOTSTRAP:
+    bootstrap = [*_ONBOARD_CLI_PYTHON_FLAGS, "-c", ONBOARD_CLI_BOOTSTRAP]
+    if command[1 : len(bootstrap) + 1] != bootstrap:
         _fail("runtime-unavailable", "the installed check-projects command is not the sealed bootstrap")
     producer = (
         None if bound is None

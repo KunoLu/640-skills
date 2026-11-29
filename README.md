@@ -131,6 +131,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` is optional on plan and must stay inside the selected vault. Apply may also pass the previous `--cleanup-receipt` for a retry. Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command.
 
+After a successful rollback, retain the rollback receipt. Start a new plan and confirm its new ID before retiring the same resource again. An unfinished rollback or an old confirmation does not authorize another write.
+
 These are not deleted: project `graft/` and `.graft`, the user telemetry file, and the global npm package. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`. You decide.
 
 An upgrade plan includes the same `graftRetirement` disclosure. Confirm that displayed plan with the existing upgrade confirmation. Upgrade success is not cleanup consent. Upgrade has no `--retirement-evidence` flag. Declare retirement only as scoped `retirement_evidence` receipt bindings in the upgrade scope, together with the normal single private `backup_root`. Do not pass an unregistered flag. Generic `upgrade verify --probe` and the installer capability probe stay; they do not start Graft and are not host acceptance.

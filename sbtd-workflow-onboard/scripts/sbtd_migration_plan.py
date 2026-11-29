@@ -1041,9 +1041,9 @@ def _assign_items(
 
 def _validate_successor_project_operations(
     root: Path, project: Mapping[str, Any], *, archived_package: Path | None = None
-) -> None:
+) -> tuple[Mapping[str, Any], ...]:
     """A successor project carries exactly its pending legacy retirement."""
-    _check_agents_no_touch_untouched(project, archived_package=archived_package)
+    no_touch_references = _check_agents_no_touch_untouched(project, archived_package=archived_package)
     sources = project["sources"]
     if (
         len(sources) != 1
@@ -1062,6 +1062,7 @@ def _validate_successor_project_operations(
             "a successor project carries exactly its legacy retirement",
         )
     _check_cleanup_operation(root, remaining[0], sources[0])
+    return no_touch_references
 
 
 def _verify_successor_predecessor(
@@ -1187,6 +1188,10 @@ def _bind_followup_predecessor(
             "followup-conflict",
             "a followup batch cannot follow another followup batch",
         )
+    from sbtd_deployment import legacy_graft_operations
+
+    if prev_deployment["payload"].get("reconciliation") is not None and legacy_graft_operations(prev_payload):
+        _fail("followup-conflict", "current-state reconciliation is not a historical Graft write receipt")
     _check_source_backups(prev_manifest)
     _check_stage_backups(
         {
@@ -1295,22 +1300,6 @@ def _followup_outcome_chain(
     return chain
 
 
-def _reject_graft_operations(operations: Sequence[Mapping[str, Any]]) -> None:
-    """Refuse a sealed Graft operation before any followup write."""
-    if any(
-        operation.get("change", {}).get("kind") in {"build-graft", "configure-graft"}
-        or operation.get("selector")
-        in {"graft-agents", "graft-mcp", "graft-hooks", "graft-omp-mcp"}
-        for operation in operations
-    ):
-        _fail(
-            "unsupported-in-rc.3",
-            "a sealed plan still contains Graft operations; regenerate the plan",
-        )
-
-
-
-
 def _historical_followup_fence_before(
     result: Mapping[str, Any] | None,
 ) -> Mapping[str, Any]:
@@ -1337,7 +1326,7 @@ def _check_followup_predecessor_outcomes(
     chain: Sequence[tuple[Mapping[str, Any], Mapping[str, Mapping[str, Any]]]],
     *,
     overwritten: Collection[str],
-    bind_historical: bool = False,
+    historical_followup: bool = False,
     historical_deploy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Require current predecessor outcomes; exempt followup-overwritten targets.
@@ -1351,7 +1340,9 @@ def _check_followup_predecessor_outcomes(
     concrete before-requirement and receipts carry the proof. A normal
     followup does not claim new project AGENTS bytes outside retired
     markers. Historical verification proves an overwritten managed fence
-    in the followup original. Mutation rejects Graft operations.
+    in the followup original. Archived predecessor declarations are
+    authenticated here regardless of the consuming phase; this does not
+    authorize executing any of their operations.
     """
     from sbtd_deployment import (
         _is_approved_agents,
@@ -1374,14 +1365,11 @@ def _check_followup_predecessor_outcomes(
             for project in manifest["payload"]["projects"]
             for operation in project["private_operations"]
         ] + list(manifest["payload"]["shared_operations"])
-        if bind_historical:
-            if any(graft_operation(operation) for operation in operations):
-                from sbtd_migration import _bind_legacy_d7
+        if any(graft_operation(operation) for operation in operations):
+            from sbtd_migration import _bind_legacy_d7
 
-                _bind_legacy_d7(manifest)
-                validate_archived_graft_declarations(manifest["payload"])
-        else:
-            _reject_graft_operations(operations)
+            _bind_legacy_d7(manifest)
+            validate_archived_graft_declarations(manifest["payload"])
         for operation in operations:
             proven = False
             results = stage_results.get(operation["phase"])
@@ -1419,12 +1407,10 @@ def _check_followup_predecessor_outcomes(
             )
     outcomes = {target: item[1]["after"] for target, item in latest.items()}
     for target, (_key, result, operation) in latest.items():
-        if bind_historical and graft_operation(operation):
-            if operation["selector"] == "graft-agents" and target in overwritten:
+        if target in overwritten:
+            if historical_followup and operation["selector"] == "graft-agents":
                 original = (historical_deploy or {}).get(operation["resource_id"])
                 outcomes[target] = _historical_followup_fence_before(original)
-            continue
-        if target in overwritten:
             continue
         path = Path(target)
         live = snapshot(path)
@@ -1475,6 +1461,7 @@ def validate_legacy_inputs(
     cleanup_only: bool = False,
     readonly_legacy: bool = False,
     archived_package: Path | None = None,
+    no_touch_references: list[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Re-validate the complete legacy closure of a sealed manifest.
 
@@ -1499,7 +1486,13 @@ def validate_legacy_inputs(
     returned (sorted by path, each with its sealed and live state) so the
     cleanup receipt can report truthfully what this phase did not
     re-validate. Every other caller receives the historical None return.
+    ``no_touch_references`` receives only live evidence for later refresh;
+    a frozen template is an identity, not a current filesystem input.
     """
+    def record_no_touch(references: tuple[Mapping[str, Any], ...]) -> None:
+        if no_touch_references is not None:
+            no_touch_references.extend(references)
+
     if archived_package is not None and not readonly_legacy:
         _fail("ownership-conflict", "archive template identities are read-only")
     payload = manifest["payload"]
@@ -1527,7 +1520,9 @@ def validate_legacy_inputs(
             for operation in project["private_operations"]
         ] + list(payload["shared_operations"])
         if not readonly_legacy:
-            _reject_graft_operations(followup_operations)
+            from sbtd_deployment import reject_legacy_execution
+
+            reject_legacy_execution(payload)
         if any(
             operation["before_requirement"]["kind"] != "state"
             for operation in followup_operations
@@ -1561,8 +1556,8 @@ def validate_legacy_inputs(
                 "semantic-violation",
                 "a followup batch cannot bind routing approvals",
             )
+        no_touch_package = _inherited_agents_package(prev_manifest)
         for project in payload["projects"]:
-            _check_agents_no_touch_untouched(project, archived_package=archived_package)
             if (
                 project["sources"]
                 or project["platforms"] != prev_by_root[project["root"]]["platforms"]
@@ -1573,6 +1568,7 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "a followup batch alters an inherited project binding",
                 )
+            record_no_touch(_check_agents_no_touch_untouched(project, archived_package=no_touch_package))
             if any(
                 operation["phase"] != "deploy"
                 for operation in project["private_operations"]
@@ -1594,7 +1590,7 @@ def validate_legacy_inputs(
                 prev_manifest, prev_apply, prev_deployment, prev_cleanup, ancestors
             ),
             overwritten=overwritten,
-            bind_historical=readonly_legacy,
+            historical_followup=archived_package is not None,
             historical_deploy=None if stage_results is None else stage_results.get("deploy"),
         )
         for operation in followup_operations:
@@ -1631,6 +1627,7 @@ def validate_legacy_inputs(
     if payload.get("successor") is not None:
         prev_manifest, _prev_receipt = _verify_successor_predecessor(manifest)
         prev_payload = prev_manifest["payload"]
+        no_touch_package = _inherited_agents_package(prev_manifest)
         successor_roots = sorted(project["root"] for project in payload["projects"])
         prev_by_root = {
             project["root"]: project for project in prev_payload["projects"]
@@ -1666,9 +1663,6 @@ def validate_legacy_inputs(
         prev_operations: dict[str, Mapping[str, Any]] = {}
         for project in payload["projects"]:
             root = Path(project["root"])
-            _validate_successor_project_operations(
-                root, project, archived_package=archived_package
-            )
             prev_project = prev_by_root[project["root"]]
             if (
                 project["sources"] != prev_project["sources"]
@@ -1680,6 +1674,9 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "a successor batch alters an inherited project binding",
                 )
+            record_no_touch(_validate_successor_project_operations(
+                root, project, archived_package=no_touch_package
+            ))
             carried = [
                 operation
                 for operation in project["private_operations"]
@@ -1752,7 +1749,8 @@ def validate_legacy_inputs(
         from sbtd_deployment import validate_deployment_declarations
 
         ignored = validate_deployment_declarations(
-            payload, cleanup_only=cleanup_only, readonly_legacy=readonly_legacy
+            payload, cleanup_only=cleanup_only, readonly_legacy=readonly_legacy,
+            archived_no_touch_package=no_touch_package,
         )
         _bind_approved_routing(
             payload, [Path(root) for root in successor_roots], bind_live=False
@@ -1801,6 +1799,7 @@ def validate_legacy_inputs(
             "state": {"type": "file", "checksum": metadata["checksum"]},
         }
         _check_generated_legacy_bytes(root, inventory_root, entries, hashes)
+        record_no_touch(_check_agents_no_touch_untouched(project, archived_package=archived_package))
         _validate_project_operations(
             root,
             project,
@@ -2141,7 +2140,6 @@ def _validate_project_operations(
     *,
     archived_package: Path | None = None,
 ) -> None:
-    _check_agents_no_touch_untouched(project, archived_package=archived_package)
     sources = project["sources"]
     if (
         len(sources) != 1
@@ -3093,9 +3091,44 @@ def _project_template_reference(archived_package: Path | None) -> dict[str, Any]
     return _present_file_reference(_PROJECT_AGENTS_TEMPLATE, "the project template")
 
 
+def _inherited_agents_package(
+    predecessor: Mapping[str, Any], *, current_onboard: str | None = None
+) -> Path | None:
+    """Return the frozen package identity for a bound predecessor's untouched rules."""
+    from sbtd_migration import _legacy_deploy_operations, _require_archived_runtime_hop
+
+    def proofs(payload: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+        return {
+            project["root"]: project["agents_no_touch"] for project in payload["projects"]
+            if project.get("agents_no_touch") is not None
+        }
+
+    origin = predecessor
+    payload = origin["payload"]
+    inherited = proofs(payload)
+    if not inherited:
+        return None
+    if payload.get("successor") is not None:
+        origin, _ = _verify_successor_predecessor(predecessor)
+        payload = origin["payload"]
+        if proofs(payload) != inherited:
+            _fail("binding-violation", "the predecessor changed its inherited AGENTS proof")
+    versions = payload["tool_versions"]
+    if "graft" not in versions:
+        return None
+    _require_archived_runtime_hop(versions, current_onboard=current_onboard)
+    if _legacy_deploy_operations(origin):
+        policy = contracts.archived_graft_policy_for(payload)
+        return Path(policy["path"]).parent.parent
+    template = Path(next(iter(inherited.values()))["template"]["path"])
+    if len(template.parts) <= 4 or template.parts[-3:] != ("templates", "agents", "AGENTS.project.md"):
+        _fail("semantic-violation", "the untouched AGENTS proof has no archived package root")
+    return template.parents[2]
+
+
 def _check_agents_no_touch_untouched(
     project: Mapping[str, Any], *, archived_package: Path | None = None
-) -> None:
+) -> tuple[Mapping[str, Any], ...]:
     """Re-prove the exact current or archived template binding and forbid writes.
 
     Later batches must not trust a predecessor's re-sealed proof merely
@@ -3103,7 +3136,7 @@ def _check_agents_no_touch_untouched(
     """
     proof = project.get("agents_no_touch")
     if proof is None:
-        return
+        return ()
     target = str(Path(project["root"]) / "AGENTS.md")
     template = _project_template_reference(archived_package)
     if (
@@ -3143,6 +3176,7 @@ def _check_agents_no_touch_untouched(
                 "semantic-violation",
                 "an operation targets the proven untouched AGENTS",
             )
+    return (proof["target"], proof["template"]) if archived_package is None else (proof["target"],)
 
 
 def _platform_operations(
@@ -3451,6 +3485,7 @@ def _plan_successor(
         for operation in prev_payload["shared_operations"]
         if operation["phase"] == "apply"
     }
+    no_touch_package = _inherited_agents_package(prev_manifest)
     projects: list[dict[str, Any]] = []
     for prev_project in prev_projects:
         root = Path(prev_project["root"])
@@ -3490,7 +3525,7 @@ def _plan_successor(
                     "state-conflict",
                     "the proven untouched AGENTS drifted from the completed batch",
                 )
-            _check_agents_no_touch_untouched(prev_project)
+            _check_agents_no_touch_untouched(prev_project, archived_package=no_touch_package)
             project_payload["agents_no_touch"] = copy.deepcopy(proof)
         projects.append(project_payload)
     embedded = [
@@ -3682,6 +3717,7 @@ def _plan_followup(
         for result in _result_index(prev_deployment).values()
         if result["status"] == "succeeded" and result["after"] is not None
     }
+    no_touch_package = _inherited_agents_package(prev_manifest)
     projects: list[dict[str, Any]] = []
     for prev_project in prev_projects:
         root = Path(prev_project["root"])
@@ -3704,7 +3740,7 @@ def _plan_followup(
                     "state-conflict",
                     "the proven untouched AGENTS drifted from the completed batch",
                 )
-            _check_agents_no_touch_untouched(prev_project)
+            _check_agents_no_touch_untouched(prev_project, archived_package=no_touch_package)
             project_payload["agents_no_touch"] = copy.deepcopy(proof)
         projects.append(project_payload)
     payload = {

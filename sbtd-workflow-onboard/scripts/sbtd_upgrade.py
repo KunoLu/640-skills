@@ -126,6 +126,7 @@ RECOVERY_RECEIPT_SCHEMA = "upgrade-recovery-receipt"
 _HEX = frozenset("0123456789abcdef")
 _ABSENT = {"type": "absent", "checksum": None}
 _STATE_TYPES = ("absent", "file", "directory")
+_RETIREMENT_WRITES = ("succeeded", "skipped-complete")
 _WINDOWS_ACL = "windows_acl_digest"
 _WINDOWS_ACL_AFTER = "windows_acl_digest_after"
 _RESOURCE_KINDS = ("skill", "agents", "mcp", "shell", "retirement")
@@ -232,6 +233,22 @@ def _validate_windows_acl_fields(row: Mapping[str, Any], what: str) -> None:
         _expect_hex(row.get(_WINDOWS_ACL), f"{what} Windows ACL digest")
     if row.get(_WINDOWS_ACL_AFTER) is not None:
         _expect_hex(row[_WINDOWS_ACL_AFTER], f"{what} after-state Windows ACL digest")
+
+
+def _expect_file_identity(value: Any) -> list[int] | str:
+    if os.name == "nt":
+        valid = (
+            isinstance(value, str) and len(value) == 48 and all(char in _HEX for char in value)
+            and any(char != "0" for char in value[16:])
+        )
+    else:
+        valid = (
+            isinstance(value, list) and len(value) == 2 and all(type(item) is int for item in value)
+            and value[0] >= 0 and value[1] > 0
+        )
+    if not valid:
+        _fail("invalid-document", "retirement requires a sealed file identity")
+    return value
 
 
 def _expect_abs_path(value: Any, what: str) -> str:
@@ -415,6 +432,13 @@ def _canonical_scope(scope: Mapping[str, Any]) -> dict[str, Any]:
     return _hosts_module()._canonical_host_scope(normalized) if normalized.get("hosts") else normalized
 
 
+def _selects_supported_host(scope: Mapping[str, Any]) -> bool:
+    hosts = scope.get("hosts")
+    return isinstance(hosts, list) and any(
+        isinstance(host, Mapping) and host.get("platform") in ("codex", "omp") for host in hosts
+    )
+
+
 def _validate_plan(plan: Any) -> tuple[str, dict[str, Any]]:
     document = _expect_mapping(plan, "plan")
     if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
@@ -430,13 +454,15 @@ def _validate_plan(plan: Any) -> tuple[str, dict[str, Any]]:
             exit_code=3,
         )
     _validate_baseline(payload.get("baseline"))
-    _validate_scope(payload.get("scope"))
+    scope = _validate_scope(payload.get("scope"))
     _expect_abs_path(payload.get("backup_root"), "plan backup_root")
     if payload.get("status") not in ("planned", "blocked"):
         _fail("invalid-document", "plan status is not planned or blocked")
     resources = payload.get("resources")
-    if not isinstance(resources, list) or not resources:
-        _fail("invalid-document", "plan must seal at least one resource")
+    if not isinstance(resources, list) or not resources and (
+        payload["status"] != "planned" or not _selects_supported_host(scope)
+    ):
+        _fail("invalid-document", "only a planned scope with a supported host may seal zero resources")
     for index, resource in enumerate(resources):
         _validate_resource(resource, f"plan resource {index}")
     if not isinstance(payload.get("domains"), list):
@@ -579,6 +605,8 @@ def _validate_step(step: Any, what: str) -> dict[str, Any]:
             f"{what} expected_current must describe the batch outcome",
         )
     _validate_windows_acl_fields(row, what)
+    if row.get("kind") == "retirement" and row["status"] == "actionable" and expected["type"] == "file":
+        _expect_file_identity(row.get("expected_file_identity"))
     return row
 
 
@@ -714,7 +742,9 @@ def _derive_resources(
     vault: Path | None = None,
     required_retirement_targets: Sequence[str] = (),
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any]]:
-    inventory = _inventory_module().build_inventory(scope, package_root=package_root)
+    inventory = _inventory_module().build_inventory(
+        scope, package_root=package_root, completed_targets=required_retirement_targets,
+    )
     result = _expect_mapping(inventory, "inventory result")
     baseline = _validate_baseline(result.get("baseline"))
     raw_resources = result.get("resources")
@@ -957,6 +987,7 @@ def _check_decisions(payload: Mapping[str, Any]) -> None:
                 expected = "keep"
             if resource["decision"] in _WRITABLE:
                 _retirement_binding(resource)
+                _expect_file_identity(resource["details"].get("identity_before"))
         if resource["decision"] in _WRITABLE and resource["before"] == resource["desired"]:
             _fail("plan-inconsistent", "a semantically current resource cannot be approved as a write")
         if resource["decision"] != expected:
@@ -1475,7 +1506,7 @@ def plan_upgrade(
     _require_isolated_dependencies()
     root = None if package_root is None else Path(package_root)
     baseline, resources, domains, disclosure = _derive_resources(sealed_scope, root, vault=vault)
-    if not resources:
+    if not resources and not _selects_supported_host(sealed_scope):
         _fail("invalid-scope", "the scope selects no resources")
     if paths_overlap(vault, Path(baseline["source"]["path"])):
         _fail("backup-root-overlap", "the backup root overlaps the package")
@@ -1664,8 +1695,6 @@ def _apply_upgrade_local(
         )
         if action["verb"] == "write":
             target = Path(resource["target"])
-            if os.name == "posix" and resource["kind"] == "retirement" and resource["details"]["action"] == "remove-file":
-                action["posix_identity"] = _lstat(_canonical(target))
             action["mechanical_before"] = (
                 _retirement_file_state(target) if resource["kind"] == "retirement" else snapshot(target)
             )
@@ -1719,14 +1748,18 @@ def _apply_upgrade_local(
                         "align the provider domain first, then re-plan the consumer against its measured state",
                     )
     # Preflight complete: take every original backup before the first write.
-    intents_dir = _ensure_private_subdir(vault, "intents")
-    originals_dir = _ensure_private_subdir(vault, "originals")
-    batch_dir = originals_dir / plan_id[:16]
     if actions:
+        intents_dir = _ensure_private_subdir(vault, "intents")
+        batch_dir = _ensure_private_subdir(vault, "originals") / plan_id[:16]
         require_private_directory(batch_dir, create=True)
     for action in actions:
         resource = action["resource"]
         backup_ref: dict[str, Any] | None = None
+        permissions = _retirement_binding(resource)
+        if permissions:
+            target = Path(resource["target"])
+            identity = resource["details"]["identity_before"]
+            _require_retirement_identity(target, identity, permissions["mode_before"])
         if resource["before"]["type"] != "absent":
             destination = _upgrade_original_path(vault, plan_id, resource["id"])
             backup_ref = backup_reference(
@@ -1737,12 +1770,10 @@ def _apply_upgrade_local(
                 destination,
                 private_root=vault,
             )
-            permissions = _retirement_binding(resource)
             if permissions:
-                target = Path(resource["target"])
+                _require_retirement_identity(target, identity, permissions["mode_before"])
                 if (
                     action["mechanical_before"] != resource["before"]
-                    or _posix_mode(target) != permissions["mode_before"]
                     or _posix_mode(destination) != permissions["mode_before"]
                 ):
                     _fail("state-conflict", "retirement bytes or permissions changed before preservation")
@@ -1801,6 +1832,8 @@ def _apply_upgrade_local(
                 "created_parents": action["created_parents"],
                 **_retirement_binding(resource),
             }
+            if resource["kind"] == "retirement":
+                intent["identity_before"] = resource["details"]["identity_before"]
             action["mechanical_desired"] = intent["mechanical_desired"]
             _save_once(
                 intents_dir / f"intent-{plan_id[:16]}-{_digest(resource['id'])[:32]}.json",
@@ -2182,12 +2215,11 @@ def _posix_mode(path: Path) -> str | None:
     return format(stat.S_IMODE(info.st_mode), "04o")
 
 
-def _require_retirement_mode(sealed: Mapping[str, Any], target: Path) -> str:
-    details = sealed.get("details")
-    expected = details.get("mode_before") if isinstance(details, Mapping) else None
-    if not isinstance(expected, str) or _posix_mode(target) != expected:
-        _fail("state-conflict", "retirement target mode changed or was never proven")
-    return expected
+def _require_retirement_identity(target: Path, expected: Any, mode: str | None) -> os.stat_result:
+    identity, info = _hosts_module()._retirement_file_identity(target)
+    if identity != expected or format(stat.S_IMODE(info.st_mode), "04o") != mode:
+        _fail("state-conflict", "retirement target identity or mode changed since planning")
+    return info
 
 
 def _matches_binding(record: Mapping[str, Any], binding: Mapping[str, Any]) -> bool:
@@ -2224,6 +2256,7 @@ def _check_retirement_intent(
         "intent_schema": "upgrade-write-intent", "plan_id": plan_id, "resource_id": resource["id"],
         "target": resource["target"], "before": resource["before"], "desired": resource["desired"],
         "mechanical_before": resource["before"], "mechanical_desired": resource["desired"], **binding,
+        "identity_before": resource["details"]["identity_before"],
     }):
         _fail("intent-mismatch", "retirement intent contradicts the canonical write or permissions")
 
@@ -2237,7 +2270,7 @@ def _check_retirement_row(
         "backup_ref": intent["backup_ref"], "mechanical_before": intent["mechanical_before"],
     }):
         _fail("receipt-mismatch", "retirement outcome is not bound to its plan and intent")
-    if row["result"] in _COMPLETED_TOKENS and (
+    if row["result"] == "reconciled" or row["result"] in _RETIREMENT_WRITES and (
         row["mutated"] is not True
         or not _matches_binding(row, {"after": resource["desired"], "mechanical_after": resource["desired"], **binding})
     ):
@@ -2372,8 +2405,12 @@ def _attributed_mutation(
             row.get("mode_after") == intent["mode_before"]
             and (_WINDOWS_ACL not in intent or row.get(_WINDOWS_ACL_AFTER) == intent[_WINDOWS_ACL])
         ):
+            try:
+                _require_retirement_identity(Path(intent["target"]), intent["identity_before"], intent["mode_before"])
+            except ContractError:
+                return None
             return False
-        if row.get("mechanical_after") == intent["mechanical_desired"] and _matches_binding(
+        if action.get("mutation_committed") and row.get("mechanical_after") == intent["mechanical_desired"] and _matches_binding(
             row, _retirement_binding(action["resource"]),
         ):
             return True
@@ -2407,42 +2444,39 @@ def _write_resource(
     ):
         _fail("state-conflict", "a target changed immediately before its write")
     if sealed["kind"] == "retirement":
-        mode_before = _require_retirement_mode(sealed, target)
+        mode_before = sealed["details"].get("mode_before")
+        identity = sealed["details"].get("identity_before")
+        observed = _require_retirement_identity(target, identity, mode_before)
         permissions = _retirement_binding(sealed)
-        windows_write: dict[str, Any] = {}
+        guard: dict[str, Any] = {"expected_posix_identity": observed}
+        replay: dict[str, Any] = {"posix_mode": int(mode_before, 8)}
         if os.name == "nt":
             if _WINDOWS_ACL not in permissions:
                 _fail("windows-acl-unrecorded", "Windows retirement requires a sealed native ACL")
             if backup_ref is None or snapshot(Path(backup_ref["path"])) != expected:
                 _fail("preservation-failed", "retirement original changed before its write", exit_code=3)
-            windows_write = {
-                "windows_permissions": _read_upgrade_acl(backup_ref, mutation["windows_vault"], permissions[_WINDOWS_ACL]),
+            guard = {
                 "expected_windows_digest": permissions[_WINDOWS_ACL],
+                "expected_windows_identity": identity,
+                "expected_windows_mode": int(mode_before, 8),
+            }
+            replay = {
+                "windows_permissions": _read_upgrade_acl(backup_ref, mutation["windows_vault"], permissions[_WINDOWS_ACL]),
                 "windows_mode": int(mode_before, 8),
             }
         if sealed["details"].get("action") == "remove-file":
-            identity = mutation.get("posix_identity")
-            if os.name == "posix" and (
-                identity is None or format(stat.S_IMODE(identity.st_mode), "04o") != mode_before
-            ):
-                _fail("state-conflict", "the captured retirement file or mode changed before removal")
             mutation["mutation_started"] = True
-            if _WINDOWS_ACL in permissions:
-                remove_reference(
-                    target, expected, scope=scope, expected_windows_digest=permissions[_WINDOWS_ACL],
-                    expected_windows_mode=int(mode_before, 8),
-                )
-            else:
-                remove_reference(target, expected, scope=scope, expected_posix_identity=identity)
+            remove_reference(target, expected, scope=scope, **guard)
+            mutation["mutation_committed"] = True
             return
         content = _hosts_module().render_resource(fresh, package_root=package_root)
         if not isinstance(content, (bytes, bytearray)):
             _fail("invalid-inventory", "rendered retirement content must be bytes")
         if _bytes_digest(bytes(content)) != sealed["desired"]["checksum"]:
             _fail("render-drift", "freshly rendered retirement content differs from the sealed desired state")
-        _require_retirement_mode(sealed, target)
         mutation["mutation_started"] = True
-        write_file(target, bytes(content), expected, scope=scope, **windows_write)
+        write_file(target, bytes(content), expected, scope=scope, **guard, **replay)
+        mutation["mutation_committed"] = True
         return
     if _removed_graft_operation(sealed):
         _fail(
@@ -2649,6 +2683,11 @@ def verify_upgrade(
     for resource_id in host_exceptions:
         if resource_id not in exceptions:
             exceptions.append(resource_id)
+    resource_targets = {row["target"] for row in resources}
+    exceptions.extend(
+        target for target, decision in sorted(_scope_decisions(payload["scope"]).items())
+        if decision == "preserve" and target not in resource_targets and target not in exceptions
+    )
 
     if blocked:
         status = "blocked"
@@ -2860,7 +2899,7 @@ def _authorize_recovery_evidence(
         and resource["decision"] in _WRITABLE
         and resource["before"]["type"] == "file"
         and resource["desired"]["type"] in {"file", "absent"}
-        and row.get("result") in _COMPLETED_TOKENS
+        and row.get("result") in _RETIREMENT_WRITES
         and row.get("mutated") is True
         and all(row.get(key) == resource[key] for key in ("kind", "target", "decision", "before", "desired"))
         and row.get("after") == row.get("mechanical_after") == resource["desired"]
@@ -2884,6 +2923,11 @@ def _authorize_recovery_evidence(
             continue
         actual = _identity_view(resource, str(source))
         derived = _identity_view(expected[identifier], baseline["source"]["path"])
+        if identifier in completed_retirements:
+            # Restoration republishes the original bytes, not the retired object.
+            # The upgrade intent, checked below, still binds the original identity.
+            actual["bindings"]["retirement"].pop("identity_before")
+            derived["bindings"]["retirement"].pop("identity_before")
         if resource["kind"] in ("mcp", "shell"):
             # Bind managed intent independently from unrelated live file bytes.
             actual["desired"] = derived["desired"] = None
@@ -3007,6 +3051,10 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
         if receipt_proof or intent_proof:
             step["status"] = "actionable"
             step["reason"] = None
+            if step["kind"] == "retirement" and step["expected_mechanical"]["type"] == "file":
+                step["expected_file_identity"] = _expect_file_identity(
+                    None if intent is None else intent.get("expected_file_identity"),
+                )
     expected["status"] = "blocked" if any(step["status"] == "blocked" for step in expected["steps"]) else "planned"
     if payload != expected:
         _fail("plan-stale", "recovery effects or eligibility differ from the trusted evidence")
@@ -3217,6 +3265,9 @@ def _plan_recovery(
             )
             blocked = True
             continue
+        if row["kind"] == "retirement" and live["type"] == "file":
+            identity, _ = _hosts_module()._retirement_file_identity(Path(target))
+            base["expected_file_identity"] = identity
         steps.append(
             {
                 **base,
@@ -3427,6 +3478,8 @@ def _apply_recovery_local(
                 "restore_state": step["restore_state"],
                 **_recovery_permission_binding(step),
             }
+            if "expected_file_identity" in step:
+                intent["expected_file_identity"] = step["expected_file_identity"]
             if step["expected_mechanical"]["type"] == "directory" and (
                 step["step_id"] not in intents or "directory_cutover" in intents[step["step_id"]]
             ):
@@ -3621,6 +3674,8 @@ def _reconcile_step(
     current = live == step["expected_current"] and mechanical == step["expected_mechanical"]
     if intent is not None and not _matches_binding(intent, _recovery_permission_binding(step)):
         _fail("intent-mismatch", "the recovery intent contradicts the sealed retirement permissions")
+    if intent is not None and intent.get("expected_file_identity") != step.get("expected_file_identity"):
+        _fail("intent-mismatch", "the recovery intent contradicts the sealed retirement file identity")
     if windows:
         restored = restored and _retirement_permissions_match(
             Path(step["target"]), live, windows["mode_before"], windows[_WINDOWS_ACL],
@@ -3685,10 +3740,14 @@ def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault
         or not _retirement_permissions_match(target, expected, windows["mode_after"], windows[_WINDOWS_ACL_AFTER])
     ):
         _fail("state-conflict", "retirement bytes or Windows ACL changed before recovery")
+    identity = step.get("expected_file_identity")
+    observed = None
     if step.get("kind") == "retirement" or "mode_before" in step or "mode_after" in step:
         if "mode_before" not in step or "mode_after" not in step:
             _fail("state-conflict", "retirement recovery lacks a proven after-state mode")
-        if _posix_mode(target) != step["mode_after"]:
+        if expected["type"] == "file" and step.get("kind") == "retirement":
+            observed = _require_retirement_identity(target, identity, step["mode_after"])
+        elif _posix_mode(target) != step["mode_after"]:
             _fail("state-conflict", "retirement target mode changed before recovery")
     if step["action"] == "remove":
         if windows:
@@ -3719,12 +3778,20 @@ def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault
         write_file(
             target, original, expected, scope=scope, windows_permissions=raw,
             expected_windows_digest=windows[_WINDOWS_ACL_AFTER], windows_mode=int(windows["mode_before"], 8),
+            expected_windows_identity=identity,
+            expected_windows_mode=None if observed is None else int(step["mode_after"], 8),
         )
         if not _retirement_permissions_match(target, step["restore_state"], windows["mode_before"], windows[_WINDOWS_ACL]):
             _fail("state-conflict", "restored retirement permissions differ from the retained original")
-    elif step["restore_state"]["type"] == "file":
-        if "mode_before" in step and _posix_mode(Path(backup_ref["path"])) != step["mode_before"]:
+    elif step.get("kind") == "retirement":
+        original = read_file(Path(backup_ref["path"]), backup_ref["state"])
+        if _posix_mode(Path(backup_ref["path"])) != step["mode_before"]:
             _fail("preservation-failed", "original retirement mode changed before recovery", exit_code=3)
+        write_file(
+            target, original, expected, scope=scope, expected_posix_identity=observed,
+            posix_mode=int(step["mode_before"], 8),
+        )
+    elif step["restore_state"]["type"] == "file":
         install_reference(backup_ref, target, expected, scope=scope)
     elif expected["type"] == "directory":
         restore_directory_reference(

@@ -58,7 +58,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -1563,7 +1563,9 @@ def _build_domains(
 # ---------------------------------------------------------------------------
 
 
-def build_inventory(scope: object, *, package_root: Path | str | None = None) -> dict[str, Any]:
+def build_inventory(
+    scope: object, *, package_root: Path | str | None = None, completed_targets: Sequence[str] = (),
+) -> dict[str, Any]:
     """Inventory every selected target against the fixed catalog baseline.
 
     Read-only: no writes, no cache or directory creation, no host probes and
@@ -1579,7 +1581,8 @@ def build_inventory(scope: object, *, package_root: Path | str | None = None) ->
     if info is None or not stat.S_ISDIR(info.st_mode):
         _fail("invalid-config", "the package root is not a directory")
 
-    validated = _scope_paths(normalize_scope(scope))
+    sealed = normalize_scope(scope)
+    validated = _scope_paths(sealed)
     cache = _PayloadCache()
     baseline, entries, stable, agents_pin = _build_baseline(root, cache)
 
@@ -1593,6 +1596,19 @@ def build_inventory(scope: object, *, package_root: Path | str | None = None) ->
     # mcp/shell resources are owned by sbtd_upgrade_hosts; their selected
     # targets legitimately appear in decisions and pass through for it.
     selected_targets.update(str(host["config"]) for host in validated["hosts"])
+    if completed_targets:
+        from sbtd_upgrade_hosts import _scope_hosts
+
+        # A completed retirement can leave both proved config spellings absent.
+        # Keep its canonical decision in scope without inferring a new alias.
+        observed = _scope_hosts(scope, completed_targets=completed_targets)
+        for host, declared in zip(validated["hosts"], observed, strict=True):
+            target = declared["config"]
+            if target in completed_targets:
+                selected_targets.add(target)
+                # Normalization can canonicalize an absent config's parent
+                # through an existing, physically equivalent home directory.
+                selected_targets.add(str(host["config"].with_name(Path(target).name)))
     selected_targets.update(str(profile["path"]) for profile in validated["shell_profiles"])
     for decision_target in validated["decisions"]:
         if decision_target not in selected_targets:

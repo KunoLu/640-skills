@@ -78,6 +78,8 @@ def _deployment_platform(declaration: Mapping[str, Any], *, shared: bool) -> str
         _fail(
             "invalid-argument", "the deployment platform must be explicitly supported"
         )
+    if not shared and declaration["inputs"]:
+        _fail("scope-conflict", "project-only deployment does not discover host inputs")
     if platform == "codex" and declaration["inputs"]:
         _fail(
             "scope-conflict",
@@ -148,8 +150,8 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
                 "the complete private deployment set is missing or altered",
             )
     if not shared:
-        if declaration["inputs"]:
-            _fail("scope-conflict", "project-only deployment does not discover host inputs")
+        if payload["shared_operations"]:
+            _fail("scope-conflict", "project-only deployment cannot consume a shared-HOME batch")
         return
     roots = sorted(project["root"] for project in payload["projects"])
     if any(operation["dependent_projects"] != roots for operation in shared):
@@ -176,15 +178,32 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
             "semantic-violation",
             f"shared {'Codex' if codex else 'OMP'} deployment requires one complete MCP resource",
         )
+    codex_homes = [
+        Path(record["path"]) for record in payload["shared_roots"]
+        if record["kind"] == "codex-home"
+    ]
+    if len(codex_homes) != 1:
+        _fail("scope-conflict", "shared deployment must bind one sealed Codex HOME")
+    codex_home = codex_homes[0]
+    required_rules = {codex_home / "AGENTS.md"}
+    declared_rules = {
+        Path(operation["target"]) for operation in shared
+        if operation["selector"] == "global-rules"
+    }
     if codex:
-        homes = [
-            Path(record["path"]) for record in payload["shared_roots"]
-            if record["kind"] == "codex-home"
-        ]
-        if len(homes) != 1 or mcp[0] != str(homes[0] / "config.toml"):
+        if mcp[0] != str(codex_home / "config.toml"):
             _fail("scope-conflict", "the MCP resource must bind one sealed Codex HOME")
-        if len(hooks) > 1 or (hooks and hooks[0] != str(homes[0] / "hooks.json")):
+        if len(hooks) > 1 or (hooks and hooks[0] != str(codex_home / "hooks.json")):
             _fail("scope-conflict", "at most one hook resource may bind the sealed Codex HOME")
+        omp_homes = {
+            Path(record["path"]) for record in payload["shared_roots"]
+            if record["kind"] == "omp-home"
+        }
+        if omp_homes:
+            omp_rules = {path for path in declared_rules if path.parent.parent in omp_homes}
+            if len(omp_rules) != 1:
+                _fail("semantic-violation", "the archived OMP global rules role is missing or altered")
+            required_rules.update(omp_rules)
     else:
         # Project .omp directories also contribute inputs. Only the selected
         # MCP target's siblings prove the archived agent directory.
@@ -198,6 +217,9 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
         inputs = {Path(reference["path"]) for reference in declaration["inputs"]}
         if not all(target.with_name(name) in inputs for name in ("config.yml", "config.yaml", ".mcp.json")):
             _fail("scope-conflict", "the archived OMP inputs must bind the selected MCP siblings")
+        required_rules.add(target.with_name("AGENTS.md"))
+    if declared_rules != required_rules:
+        _fail("semantic-violation", "the complete archived global rules set is missing or altered")
 
     # Validate the recorded installation sources without reading an old package.
     package = Path(policy["path"]).parent.parent
@@ -1017,6 +1039,7 @@ def validate_deployment_declarations(
     stage_results: Mapping[str, Mapping[str, Any]] | None = None,
     cleanup_only: bool = False,
     readonly_legacy: bool = False,
+    archived_no_touch_package: Path | None = None,
 ) -> list[dict[str, Any]] | None:
     """Re-derive the closed deploy write set without trusting a resealed list.
 
@@ -1095,7 +1118,7 @@ def validate_deployment_declarations(
             from sbtd_migration_plan import _check_agents_no_touch_untouched
 
             for project in payload["projects"]:
-                _check_agents_no_touch_untouched(project)
+                _check_agents_no_touch_untouched(project, archived_package=archived_no_touch_package)
         return ignored if cleanup_only else None
     if any(operation["dependent_projects"] != roots for operation in shared):
         _fail(
@@ -1173,6 +1196,7 @@ class DeploymentContext:
     apply_raw: bytes
     context_paths: tuple[Path, Path]
     smoke_dirs: dict[str, Path]
+    no_touch_refs: tuple[Mapping[str, Any], ...] = ()
 
 
 def _require_output_clear_of_missing(
@@ -1200,6 +1224,7 @@ def _deployment_protected_paths(
     applied: Mapping[str, Any],
     previous: Mapping[str, Any] | None = None,
 ) -> set[Path]:
+    from onboard import default_codex_home
     from sbtd_migration import _result_index, _source_backup_paths
 
     payload = manifest["payload"]
@@ -1208,6 +1233,10 @@ def _deployment_protected_paths(
         for reference in contracts._manifest_input_references(payload)
     }
     protected.update(Path(project["root"]) for project in payload["projects"])
+    codex_homes = {default_codex_home()} | {
+        Path(record["path"]) for record in payload["shared_roots"] if record["kind"] == "codex-home"
+    }
+    protected.update(home / name for home in codex_homes for name in ("config.toml", "hooks.json"))
     declaration = payload["deployment"]
     if declaration is not None and declaration["mode"] == "init" and declaration["platform"] == "omp":
         from onboard import user_home
@@ -1257,16 +1286,17 @@ def _check_smoke_directories(paths: Iterable[Path]) -> None:
 
 
 def _preflight_smoke_evidence_paths(
-    private_root: Path, roots: Iterable[str], *, reserved: Iterable[Path]
+    private_root: Path, manifest_id: str, roots: Iterable[str], *, reserved: Iterable[Path]
 ) -> dict[str, Path]:
     """Check the complete smoke write scope without creating directories."""
     parent = private_root / "deployment-smoke"
+    # Bind one directory to each batch/project without adding path depth on Windows.
     paths = {
-        root: parent / hashlib.sha256(root.encode("utf-8")).hexdigest()
+        root: parent / hashlib.sha256(f"{manifest_id}\0{root}".encode("utf-8")).hexdigest()
         for root in roots
     }
     reserved_paths = tuple(reserved)
-    for path in (parent, *paths.values()):
+    for path in paths.values():
         _require_disjoint_evidence_path(path, reserved_paths)
     _check_smoke_directories((parent, *paths.values()))
     return paths
@@ -1383,10 +1413,11 @@ def load_deployment_context(
     reserved = managed | evidence_inputs | {path for path, _ in protected}
     _require_disjoint_evidence_path(
         output_path,
-        reserved | stage_outputs,
+        reserved | stage_outputs | {private / "deployment-smoke"},
     )
     smoke_dirs = _preflight_smoke_evidence_paths(
         private,
+        manifest["manifest_id"],
         declared_roots,
         reserved=reserved | {output_path},
     )
@@ -1394,7 +1425,7 @@ def load_deployment_context(
     if snapshot(output_path) != _ABSENT:
         _fail("state-conflict", "the deployment evidence target already exists")
     try:
-        _validate_context(manifest_path, manifest, previous=applied, deployment=previous)
+        no_touch_refs = _validate_context(manifest_path, manifest, previous=applied, deployment=previous)
         _check_source_backups(manifest)
     except contracts.ContractError as error:
         if error.code != "approved-routing-drift":
@@ -1445,6 +1476,7 @@ def load_deployment_context(
         apply_raw,
         (manifest_path, apply_path),
         smoke_dirs,
+        no_touch_refs,
     )
 
 
@@ -1652,10 +1684,6 @@ def save_deployment_evidence(
 
     provenance = _require_reconciliation_provenance(context.manifest, evidence)
     if provenance:
-        for project in context.manifest["payload"]["projects"]:
-            no_touch = project.get("agents_no_touch")
-            if no_touch is not None:
-                provenance += (no_touch["target"], no_touch["template"])
         _check_source_backups(context.manifest)
         _check_stage_backups({"apply": _result_index(context.applied), "deploy": results})
         for operation in _operations(context.manifest):
@@ -1668,8 +1696,8 @@ def save_deployment_evidence(
         for project in evidence["payload"]["projects"]:
             for reference in project["report_refs"]:
                 _check_reference(reference)
-        for reference in provenance:
-            _check_reference(reference)
+    for reference in (*provenance, *context.no_touch_refs):
+        _check_reference(reference)
     save_document(
         context.output_path, evidence, private_root=context.manifest_path.parent
     )
@@ -1705,7 +1733,7 @@ def collect_project_smoke(
             _fail("state-conflict", "a smoke report does not match its reference")
         checked.append({"path": str(path), "state": dict(ref["state"])})
     report, summary = (Path(item["path"]) for item in checked)
-    if report.suffix != ".json" or report.stem != summary.stem or summary.suffix == ".json":
+    if report.suffix != ".json" or summary != report.with_suffix(".md"):
         _fail(
             "report-acceptance",
             "project smoke did not return its JSON report and same-stem summary",
@@ -1875,6 +1903,10 @@ def execute_migration_deployment(
         from sbtd_migration_plan import _require_followup_ignore_protection
 
         _require_followup_ignore_protection(Path(project["root"]) for project in projects)
+    if not carry_observer_reports:
+        from sbtd_deployment_smoke import require_project_smoke_runtime
+
+        require_project_smoke_runtime(Path(projects[0]["root"]), context.manifest_path.parent)
     vault = Path(manifest["payload"]["backup_root"])
     stopped = False
     for operation in operations:

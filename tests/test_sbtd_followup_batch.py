@@ -1199,6 +1199,27 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             cleanup_path = legacy.evidence / (
                 "cleanup-" + cleanup_receipt["cleanup_id"] + ".json"
             )
+            undeclared = contracts.seal_document("manifest", {
+                **legacy.manifest["payload"], "deployment": None,
+            })
+            legacy.manifest_path.write_bytes(canonical_json_bytes(undeclared))
+            bindings = {"manifest_id": undeclared["manifest_id"]}
+            for kind, path in (
+                ("apply_receipt", legacy.apply_path),
+                ("deployment_evidence", legacy.deployment_path),
+                ("verification", legacy.verification_path),
+                ("cleanup_receipt", cleanup_path),
+            ):
+                document = contracts.load_document(path.read_bytes(), kind)
+                document = contracts.seal_document(kind, {**document["payload"], **bindings})
+                raw = canonical_json_bytes(document)
+                path.write_bytes(raw)
+                if kind == "apply_receipt":
+                    bindings["apply_id"] = document["apply_id"]
+                elif kind == "deployment_evidence":
+                    bindings["deployment_evidence_hash"] = hashlib.sha256(raw).hexdigest()
+                elif kind == "verification":
+                    bindings["verification_id"] = document["verification_id"]
             with (
                 mock.patch.dict(os.environ, legacy.environment),
                 self.assertRaises(ContractError) as error,
@@ -1217,7 +1238,8 @@ class FollowupPredecessorGateTests(unittest.TestCase):
                     followup_verification=legacy.verification_path,
                     followup_cleanup_receipt=cleanup_path,
                 )
-            self.assertEqual(error.exception.code, "followup-conflict")
+            self.assertEqual(error.exception.code, "binding-violation")
+            self.assertIn("requires a manifest deployment declaration", str(error.exception))
 
     def test_followup_rejects_missing_predecessor_backup(self):
         with tempfile.TemporaryDirectory() as directory:

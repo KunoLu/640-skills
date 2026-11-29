@@ -131,6 +131,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` 只在 plan 可选，且必须位于所选 vault 内。apply 重试还可传入此前的 `--cleanup-receipt`。rollback 只在当前字节和权限仍与记录的退役后状态一致时恢复该资源。没有 `restore-retirement` 命令。
 
+回退成功后保留回退回执。同一资源再次退役，须重新计划并确认新的计划 ID。未完成的回退或上次确认都不能授权再次写入。
+
 下列对象不自动删除：项目 `graft/` 与 `.graft`、用户遥测文件，以及全局 npm 包。报告列出已存在的项目目录和手工命令，其中包括 `npm uninstall -g @nanonets/graft`。由你决定。
 
 升级计划包含同一份 `graftRetirement` 披露。用既有升级确认来确认那份已显示的计划。升级成功不是清理同意。升级没有 `--retirement-evidence` 参数。退役只通过升级 scope 里的 `retirement_evidence` 回执绑定声明，并使用普通的单一私有 `backup_root`。不要传递未注册的参数。通用 `upgrade verify --probe` 和安装器能力探针保留；它们不启动 Graft，也不是宿主验收。

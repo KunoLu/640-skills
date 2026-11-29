@@ -26,7 +26,7 @@ Prefer actual source, LSP, and contracts. Use `ast-grep` or `rg` when they are a
 
 Read only an authorized single repository root. Nested repositories and submodules need separate authorization and stay off by default. Do not query a shared parent as a federation shortcut. Observe the worktree, branch, and root; do not infer them from an open tool.
 
-Do not upload source, diffs, or author data to PR artifacts, public viewers, or knowledge systems. Do not enable LLM or cloud enrichment. An output request is not authorization to publish raw project data or personal identifiers.
+Keep raw structural-search output, embedded source, diffs and author data out of PR artifacts, public viewers and knowledge systems. This does not prohibit a separately authorized PR containing the intended code changes. Do not enable LLM or cloud enrichment.
 
 An empty result or exit 0 is not proof of no impact. Record the actual diff basis, including untracked, deleted, renamed, mode-only, and unindexed files. A text search is not a complete audit of every language or format.
 

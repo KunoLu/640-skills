@@ -492,6 +492,21 @@ class ExternalSkillInstallTests(unittest.TestCase):
         )
         self.assertFalse(self.git_log.exists())
 
+    def test_explicit_skill_install_preserves_nested_host_configuration(self) -> None:
+        config = self.skills_dir / "diagnosing-bugs" / "domain" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b'keep = "fixture"\n')
+        self.env["CODEX_HOME"] = str(config.parent)
+        completed = self.run_onboard(
+            "install-external-skills", "--scope", "global", "--global-skills-dir", str(self.skills_dir),
+            "--skills", "diagnosing-bugs", "--source", "stable", "--yes", "--json",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["transaction"]["status"], "aborted-before-commit")
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        self.assertFalse((config.parents[1] / "SKILL.md").exists())
+
     def test_stable_reset_install_replaces_retired_writing_skill(self) -> None:
         self.write_valid_skill(
             self.skills_dir / "writing-great-skills",

@@ -198,6 +198,14 @@ def _require_same_observation(
         _fail("state-conflict", "the resource changed during its read-only observation")
 
 
+def _search_directory_flags() -> int:
+    search = getattr(os, "O_SEARCH", None)
+    if search is None:
+        # Darwin's O_SEARCH is O_EXEC | O_DIRECTORY; Python may omit it.
+        search = 0x40000000 if sys.platform == "darwin" else getattr(os, "O_PATH", os.O_RDONLY)
+    return search | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
 @contextlib.contextmanager
 def _open_observed_at(
     parent: int, name: str, info: os.stat_result, *, ancestor: bool = False
@@ -205,7 +213,7 @@ def _open_observed_at(
     directory = stat.S_ISDIR(info.st_mode)
     if not (directory or stat.S_ISREG(info.st_mode)):
         _fail("unsafe-path", "a historical resource contains a link or special entry")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = _search_directory_flags() if ancestor else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if directory:
         flags |= os.O_DIRECTORY
     fd = os.open(name, flags, dir_fd=parent)
@@ -393,7 +401,7 @@ def snapshot_with_mode(path: Path) -> tuple[dict[str, Any], str | None]:
         _require_same_observation(before, _lstat(_canonical(target)))
         return state, None  # Windows st_mode does not prove a DACL.
     with contextlib.ExitStack() as stack:
-        parent = os.open(target.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = os.open(target.anchor, _search_directory_flags())
         stack.callback(os.close, parent)
         for name in target.parts[1:-1]:
             info = _entry_at(parent, name)
@@ -1289,10 +1297,26 @@ def _remove_directory_files(target: Path, entries: list[dict[str, Any]]) -> None
             _release_removal_holder(holder, identity)
 
 
+def _check_posix_identity(
+    info: os.stat_result | None, before: Mapping[str, Any], *, single_link: bool = False,
+) -> None:
+    if info is None:
+        return
+    if (
+        os.name != "posix" or before["type"] != "file"
+        or not isinstance(info, os.stat_result)
+        or not stat.S_ISREG(info.st_mode) or info.st_nlink < 1 or not info.st_ino
+    ):
+        _fail("invalid-argument", "POSIX identity proof requires a regular file")
+    if single_link and info.st_nlink != 1:
+        _fail("invalid-argument", "POSIX removal identity proof requires a single-link regular file")
+
+
 def remove_reference(
     path: Path, expected: Mapping[str, Any], *, scope: Path,
     expected_windows_digest: str | None = None,
     expected_windows_mode: int | None = None,
+    expected_windows_identity: str | None = None,
     expected_posix_identity: os.stat_result | None = None,
 ) -> None:
     """Remove only the captured entries; concurrent additions are retained.
@@ -1302,18 +1326,17 @@ def remove_reference(
     """
     target = _target_in_scope(path, scope)
     before = _expect_state(expected)
-    if expected_posix_identity is not None and (
-        os.name != "posix" or before["type"] != "file"
-        or not stat.S_ISREG(expected_posix_identity.st_mode)
-        or expected_posix_identity.st_nlink != 1
-        or not expected_posix_identity.st_ino
-    ):
-        _fail("invalid-argument", "POSIX identity proof requires a single-link regular file")
-    if expected_windows_digest is not None or expected_windows_mode is not None:
-        if os.name != "nt" or before["type"] != "file" or expected_windows_digest is None:
-            _fail("invalid-argument", "Windows permission proof requires an existing Windows file")
+    _check_posix_identity(expected_posix_identity, before, single_link=True)
+    if expected_windows_digest is not None or expected_windows_mode is not None or expected_windows_identity is not None:
+        if (
+            os.name != "nt" or before["type"] != "file"
+            or expected_windows_digest is None or expected_windows_mode is None or expected_windows_identity is None
+        ):
+            _fail("invalid-argument", "Windows removal requires the approved file ID, mode and ACL")
         _check_windows_mode(expected_windows_mode)
-        _remove_windows_file(target, before["checksum"], expected_windows_digest, expected_windows_mode)
+        _remove_windows_file(
+            target, before["checksum"], expected_windows_digest, expected_windows_mode, expected_windows_identity,
+        )
         return
     if before["type"] == "directory":
         current, entries = directory_snapshot(target)
@@ -1465,7 +1488,7 @@ def _replace_directory(
 # ---------------------------------------------------------------------------
 
 
-def _stage(parent: Path, content: bytes) -> str:
+def _stage(parent: Path, content: bytes, *, mode: int | None = None) -> str:
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".sbtd-migration-", dir=parent)
     except OSError:
@@ -1474,6 +1497,8 @@ def _stage(parent: Path, content: bytes) -> str:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(content)
             handle.flush()
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
     except OSError:
         _unlink_quiet(Path(temporary))
@@ -1525,18 +1550,28 @@ def _windows_handle_checksum(fd: int) -> str:
     return observed.hexdigest()
 
 
+def _require_windows_original(handle: int, fd: int, identity: str, mode: int, raw: bytes) -> None:
+    permissions = _retirement_permissions
+    permissions._require_preservable_file(handle)
+    info = os.fstat(fd)
+    if (
+        permissions._file_identity(handle) != identity
+        or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode) or _is_reparse(info)
+        or stat.S_IMODE(info.st_mode) != mode or permissions._read_handle(handle) != raw
+    ):
+        _fail("state-conflict", "live Windows file identity, mode or permissions changed")
+
+
 @contextlib.contextmanager
 def _hold_windows_original(
-    target: Path, held: Path, checksum: str, raw: bytes, mode: int | None,
+    target: Path, held: Path, checksum: str, raw: bytes, mode: int, identity: str, retained: list[Path],
 ) -> Iterator[None]:
     """Hold the verified object until its successor has claimed the vacant name."""
     permissions = _retirement_permissions
     with permissions._file(target, permissions._DELETE | permissions._READ_DATA, share=0) as (live, fd):
-        permissions._require_preservable_file(live)
-        info = os.fstat(fd)
-        if (stat.S_IMODE(info.st_mode) != mode or _windows_handle_checksum(fd) != checksum
-                or permissions._read_handle(live) != raw):
-            _fail("state-conflict", "live Windows bytes, mode or permissions changed before publication")
+        if _windows_handle_checksum(fd) != checksum:
+            _fail("state-conflict", "live Windows file bytes changed before publication")
+        _require_windows_original(live, fd, identity, mode, raw)
         permissions._rename_handle(live, held)
         try:
             yield
@@ -1546,14 +1581,16 @@ def _hold_windows_original(
                 # rather than replacing that file in an attempted rollback.
                 permissions._rename_handle(live, target)
             except OSError:
-                raise RetainedObjectError(held) from None
+                retained.append(held)
             raise
         else:
             try:
-                permissions._require_preservable_file(live)
-                permissions._delete_handle(live, read_only=not info.st_mode & stat.S_IWUSR)
+                # Share modes do not block metadata-only access.
+                _require_windows_original(live, fd, identity, mode, raw)
+                permissions._delete_handle(live, read_only=not mode & stat.S_IWUSR)
             except (ContractError, OSError):
-                raise RetainedObjectError(held) from None
+                retained.append(held)
+                raise
 
 
 def _windows_replay_stage(
@@ -1563,13 +1600,15 @@ def _windows_replay_stage(
     mode: int | None,
     *,
     before: dict[str, Any] | None = None,
+    expected_identity: str | None = None,
+    expected_mode: int | None = None,
 ) -> None:
     permissions = _retirement_permissions
     raw = permissions._pack(*permissions._parts(raw))
     checksum = _bytes_checksum(content)
     holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
     identity = holder.lstat()
-    retained = False
+    retained: list[Path] = []
     try:
         staged = holder / "candidate"
         try:
@@ -1604,14 +1643,19 @@ def _windows_replay_stage(
                     permissions._verify_staged(staged, raw)
                     if mode is not None and _windows_mode(staged) != mode:
                         _fail("preservation-failed", "Windows staged read-only attribute differs", exit_code=3)
+                    permissions._require_preservable_file(handle)
                     if before is None:
                         return
                     if permissions._read_handle(handle) != raw:
                         _fail("state-conflict", "staged Windows file permissions changed before publication")
-                    guard = (
-                        _hold_windows_original(target, holder / "original", before["checksum"], raw, mode)
-                        if before["type"] == "file" else contextlib.nullcontext()
-                    )
+                    if before["type"] == "file":
+                        assert expected_identity is not None and expected_mode is not None
+                        guard = _hold_windows_original(
+                            target, holder / "original", before["checksum"], raw,
+                            expected_mode, expected_identity, retained,
+                        )
+                    else:
+                        guard = contextlib.nullcontext()
                     with guard:
                         permissions._rename_handle(handle, target)
                         published = True
@@ -1620,7 +1664,8 @@ def _windows_replay_stage(
                         try:
                             permissions._delete_handle(handle, read_only=not os.fstat(fd).st_mode & stat.S_IWUSR)
                         except OSError:
-                            raise RetainedObjectError(staged) from None
+                            retained.append(staged)
+                            raise
         except FileExistsError:
             _fail("state-conflict", "target appeared during a no-overwrite Windows create")
         except OSError:
@@ -1628,12 +1673,11 @@ def _windows_replay_stage(
         finally:
             if not opened:
                 _unlink_quiet(staged)
-    except RetainedObjectError:
-        retained = True
-        raise
     finally:
-        if not retained:
-            _release_removal_holder(holder, identity)
+        # Measure both paths only after their handles release the sharing guards.
+        if retained:
+            raise RetainedObjectError(*retained) from None
+        _release_removal_holder(holder, identity)
     with permissions._file(target, permissions._READ_DATA, share=1) as (live, live_fd):
         intact = _windows_handle_checksum(live_fd) == checksum and permissions._read_handle(live) == raw
     if not intact or (mode is not None and _windows_mode(target) != mode):
@@ -1647,26 +1691,22 @@ def preflight_windows_permissions(target: Path, raw: bytes) -> None:
     _windows_replay_stage(_canonical(target), b"", raw, None)
 
 
-def _remove_windows_file(target: Path, checksum: str, expected_digest: str, expected_mode: int | None) -> None:
+def _remove_windows_file(
+    target: Path, checksum: str, expected_digest: str, expected_mode: int, expected_identity: str,
+) -> None:
     permissions = _retirement_permissions
     raw = permissions.capture(target)
     if permissions.digest(raw) != expected_digest:
         _fail("state-conflict", "live Windows file permissions changed before removal")
-    mode = _windows_mode(target)
-    if expected_mode is not None and mode != expected_mode:
+    if _windows_mode(target) != expected_mode:
         _fail("state-conflict", "live Windows file mode changed before removal")
-    _windows_replay_stage(target, b"", raw, mode)
+    _windows_replay_stage(target, b"", raw, expected_mode)
     with permissions._file(target, permissions._DELETE | permissions._READ_DATA, share=0) as (handle, fd):
         try:
-            read_only = not os.fstat(fd).st_mode & stat.S_IWUSR
-            if (
-                _windows_handle_checksum(fd) != checksum
-                or read_only != (not mode & stat.S_IWUSR)
-                or permissions._read_handle(handle) != raw
-            ):
-                _fail("state-conflict", "retirement file changed before Windows removal")
-            permissions._require_preservable_file(handle)
-            permissions._delete_handle(handle, read_only=read_only)
+            if _windows_handle_checksum(fd) != checksum:
+                _fail("state-conflict", "retirement file bytes changed before Windows removal")
+            _require_windows_original(handle, fd, expected_identity, expected_mode, raw)
+            permissions._delete_handle(handle, read_only=not expected_mode & stat.S_IWUSR)
         except OSError:
             _fail("write-failed", "the verified Windows file could not be removed")
     if snapshot(target) != _ABSENT:
@@ -1679,6 +1719,9 @@ def _commit_staged(
     before: dict[str, Any],
     mode_source: Path | None,
     expected_checksum: str,
+    *,
+    expected_posix_identity: os.stat_result | None = None,
+    staged_mode: int | None = None,
 ) -> None:
     """Atomic commit of a staged file against an expected before-state.
 
@@ -1698,7 +1741,11 @@ def _commit_staged(
         if snapshot(target) != before:
             _fail("state-conflict", "target changed while the write was staged")
         mode_info = None
-        if mode_source is not None:
+        if staged_mode is not None:
+            info = _lstat(Path(pending))
+            if info is None or stat.S_IMODE(info.st_mode) != staged_mode:
+                _fail("preservation-failed", "staged file mode does not match the approved mode", exit_code=3)
+        elif mode_source is not None:
             mode_info = _lstat(mode_source)
         elif before["type"] == "file":
             mode_info = _lstat(target)
@@ -1714,6 +1761,10 @@ def _commit_staged(
             if before["type"] == "absent":
                 os.link(pending, target)
             else:
+                # Check after staging, at the last possible point before rename.
+                # POSIX replace does not provide a compare-and-swap syscall.
+                if expected_posix_identity is not None:
+                    _require_same_observation(expected_posix_identity, _lstat(_canonical(target)))
                 os.replace(pending, target)
                 pending = None
         except FileExistsError:
@@ -1807,18 +1858,22 @@ def backup_reference(
 
 def write_file(
     path: Path, content: bytes, expected: Mapping[str, Any], *, scope: Path,
+    expected_posix_identity: os.stat_result | None = None,
+    posix_mode: int | None = None,
     windows_permissions: bytes | None = None,
     expected_windows_digest: str | None = None,
+    expected_windows_identity: str | None = None,
+    expected_windows_mode: int | None = None,
     windows_mode: int | None = None,
 ) -> None:
     """Write one file inside ``scope`` against its expected before-state.
 
     An originally absent target is created without overwrite; an existing
-    file is replaced atomically only while it still matches ``expected``.
-    Unknown target or user changes are rejected before publication.
+    file is atomically replaced after rechecking its expected state. Scoped
+    retirement can also bind the approved live file identity and mode.
 
-    Retirement-only Windows writes prove access before and after publication.
-    An absent-name restore supplies its recorded read-only mode separately.
+    A restore stages the archived mode before publication. An absent target
+    has no live mode, identity, or Windows ACL to bind.
     """
     if not isinstance(content, (bytes, bytearray)):
         _fail("invalid-argument", "write content must be bytes")
@@ -1826,22 +1881,46 @@ def write_file(
     before = _expect_state(expected)
     if before["type"] == "directory":
         _fail("invalid-argument", "write_file cannot replace a directory")
+    _check_posix_identity(expected_posix_identity, before)
     target = _target_in_scope(path, scope)
     if snapshot(target) != before:
         _fail("state-conflict", "write target changed before the authorized write")
-    if windows_permissions is not None or expected_windows_digest is not None or windows_mode is not None:
-        if os.name != "nt" or windows_permissions is None:
-            _fail("invalid-argument", "Windows retirement writes require a native Windows security descriptor")
+    live_windows = (expected_windows_digest, expected_windows_identity, expected_windows_mode)
+    if windows_permissions is not None or windows_mode is not None or any(item is not None for item in live_windows):
+        if os.name != "nt" or windows_permissions is None or windows_mode is None:
+            _fail("invalid-argument", "Windows retirement writes require a native descriptor and staged mode")
         _check_windows_mode(windows_mode)
+        _check_windows_mode(expected_windows_mode)
         desired = _retirement_permissions.digest(windows_permissions)
         if before["type"] == "file":
+            if any(item is None for item in live_windows):
+                _fail("invalid-argument", "Windows replacement requires the approved file ID, mode and ACL")
             if desired != expected_windows_digest:
                 _fail("state-conflict", "retained Windows permissions do not match the approved live digest")
-            if windows_mode is None:
-                windows_mode = _windows_mode(target)
-        elif expected_windows_digest is not None or windows_mode is None:
-            _fail("invalid-argument", "an absent Windows target requires archived mode and no live digest")
-        _windows_replay_stage(target, payload, windows_permissions, windows_mode, before=before)
+        elif any(item is not None for item in live_windows):
+            _fail("invalid-argument", "an absent Windows target cannot have a live identity, mode or ACL")
+        _windows_replay_stage(
+            target, payload, windows_permissions, windows_mode, before=before,
+            expected_identity=expected_windows_identity, expected_mode=expected_windows_mode,
+        )
+        return
+    if expected_posix_identity is not None or posix_mode is not None:
+        if (
+            os.name != "posix" or (before["type"] == "file" and expected_posix_identity is None)
+            or (posix_mode is not None and (type(posix_mode) is not int or not 0 <= posix_mode <= 0o7777))
+        ):
+            _fail("invalid-argument", "POSIX mode staging requires an absent or identity-bound POSIX file")
+        mode = posix_mode if posix_mode is not None else stat.S_IMODE(expected_posix_identity.st_mode)
+        holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
+        identity = holder.lstat()
+        try:
+            temporary = _stage(holder, payload, mode=mode)
+            _commit_staged(
+                target, temporary, before, None, _bytes_checksum(payload),
+                expected_posix_identity=expected_posix_identity, staged_mode=mode,
+            )
+        finally:
+            _release_removal_holder(holder, identity)
         return
     temporary = _stage(target.parent, payload)
     _commit_staged(target, temporary, before, None, _bytes_checksum(payload))

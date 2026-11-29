@@ -396,6 +396,13 @@ def build_completed_historical(
         "USERPROFILE": str(home),
         "CODEX_HOME": str(home / ".codex"),
         "AGENT_SKILLS_DIR": str(home / ".agent/skills"),
+        "PI_CODING_AGENT_DIR": "",
+        "PI_CONFIG_DIR": ".omp",
+        "PI_CONFIG_FILES": "",
+        "OMP_PROFILE": "default",
+        "PI_PROFILE": "default",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
     }
     successor = runtime_versions()["onboard"]
     if predecessor is None:
@@ -409,22 +416,20 @@ def build_completed_historical(
         routing_public.write_bytes(
             routing_key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
         )
-        target = home / ".codex/AGENTS.md"
-        target.parent.mkdir()
-        target.write_bytes(b"Legacy global routing.\n")
-        candidate = vault / "routing-candidate.md"
+        approvals = []
         pause = (SCRIPTS.parent / "assets/migration-paused-agents.txt").read_bytes()
-        candidate.write_bytes(pause + b"\nApproved body.\n")
-        routing = {
-            "schema_version": 1,
-            "items": [{
-                "role": "codex-global",
+        for root in roots:
+            target = root / "AGENTS.md"
+            candidate = vault / f"routing-candidate-{root.name}.md"
+            candidate.write_bytes(pause + b"\nApproved body.\n")
+            approvals.append({
+                "role": "demo-project",
                 "target_path": str(target),
                 "before": snapshot(target),
                 "candidate_ref": {"path": str(candidate), "state": snapshot(candidate)},
                 "basis": "fixture custodian approval",
-            }],
-        }
+            })
+        routing = {"schema_version": 1, "items": approvals}
         routing["signature"] = base64.b64encode(
             routing_key.sign(canonical_json_bytes(routing))
         ).decode("ascii")
@@ -638,15 +643,17 @@ def _verify(built: dict):
 
 class ArchivedDeclarationTests(unittest.TestCase):
     def test_shared_graft_declarations_match_sealed_rc2_host(self):
+        from onboard import SKILL_SOURCES
+
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             built = build_completed_historical(base, drift=False)
             payload = json.loads(built["manifest_path"].read_bytes())["payload"]
             dependents = sorted(project["root"] for project in payload["projects"])
-            codex_home, other_codex, omp_home = (
-                base / name for name in ("archived-codex", "other-codex", "archived-omp")
+            codex_home, other_codex, omp_home, skills_root = (
+                base / name for name in ("archived-codex", "other-codex", "archived-omp", "archived-skills")
             )
-            agent = omp_home / "profiles/historical/agent"
+            agent = omp_home / "agent"
             absent = {"type": "absent", "checksum": None}
             siblings = ("config.yml", "config.yaml", ".mcp.json")
             discovery = [
@@ -675,13 +682,29 @@ class ArchivedDeclarationTests(unittest.TestCase):
             other_mcp = configure(other_codex / "config.toml", "toml", "graft-mcp")
             hooks = configure(codex_home / "hooks.json", "json", "graft-hooks")
             omp_mcp = configure(agent / "mcp.json", "json", "graft-omp-mcp")
-            wrong_omp = configure(omp_home / "agent/mcp.json", "json", "graft-omp-mcp")
+            wrong_omp = configure(omp_home / "profiles/other/agent/mcp.json", "json", "graft-omp-mcp")
             rules = configure(codex_home / "AGENTS.md", "markdown", "global-rules")
             source = contracts.archived_file_reference(
                 built["old_package"], "templates/agents/AGENTS.global.md"
             )
             rules["change"] = {"kind": "copy-file", "source_ref": source}
             rules["ownership"] = {"kind": "template-source", "reference": source}
+            omp_rules = configure(agent / "AGENTS.md", "markdown", "global-rules")
+            omp_rules["change"] = rules["change"]
+            omp_rules["ownership"] = rules["ownership"]
+            skills = []
+            for name in SKILL_SOURCES:
+                skill = configure(skills_root / name, "directory", "whole-resource")
+                source = {
+                    "path": str(
+                        built["old_package"] if name == "sbtd-workflow-onboard"
+                        else built["old_package"] / "templates" / "skills" / name
+                    ),
+                    "state": {"type": "directory", "checksum": contracts._ARCHIVED_SKILL_TREES[name]},
+                }
+                skill["change"] = {"kind": "copy-directory", "source_ref": source}
+                skill["ownership"] = {"kind": "template-source", "reference": source}
+                skills.append(skill)
             custom_rules = {
                 **rules,
                 "before_requirement": {
@@ -690,7 +713,11 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 },
             }
 
-            def sealed(platform, operations, *, bindings=None, extra_scope=()):
+            def sealed(platform, operations, *, bindings=None, extra_scope=(), copies=None):
+                operations = [*operations, *(skills if copies is None else copies)]
+                omp_scope = [
+                    scope("omp-home", omp_home)
+                ] if any(Path(op["target"]).is_relative_to(omp_home) for op in operations) else []
                 return seal_document("manifest", {
                     **payload,
                     "deployment": {
@@ -700,7 +727,8 @@ class ArchivedDeclarationTests(unittest.TestCase):
                     },
                     "shared_operations": list(operations),
                     "shared_roots": [
-                        scope("codex-home", codex_home), scope("omp-home", omp_home), *extra_scope,
+                        scope("codex-home", codex_home), scope("skills", skills_root),
+                        *omp_scope, *extra_scope,
                     ],
                     "projects": [{
                         **project,
@@ -717,7 +745,8 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 for valid in (
                     sealed("codex", (mcp, rules)),
                     sealed("codex", (mcp, hooks, rules)),
-                    sealed("omp", (omp_mcp, rules)),
+                    sealed("codex", (mcp, rules, omp_rules)),
+                    sealed("omp", (omp_mcp, rules, omp_rules)),
                 ):
                     validate_deployment_declarations(valid, readonly_legacy=True)
                 for invalid, error, reason in (
@@ -734,17 +763,163 @@ class ArchivedDeclarationTests(unittest.TestCase):
                     (sealed("omp", (omp_mcp, wrong_omp, rules)), "semantic-violation", "one complete MCP resource"),
                     (sealed("omp", (wrong_omp, rules)), "scope-conflict", "selected MCP siblings"),
                     (
-                        sealed("omp", (omp_mcp, rules), bindings=missing_selected_sibling),
+                        sealed("omp", (omp_mcp, rules, omp_rules), bindings=missing_selected_sibling),
                         "scope-conflict", "selected MCP siblings",
                     ),
-                    (sealed("omp", (omp_mcp, rules), bindings=[]), "scope-conflict", "selected MCP siblings"),
+                    (sealed("omp", (omp_mcp, rules, omp_rules), bindings=[]), "scope-conflict", "selected MCP siblings"),
                     (sealed("codex", (mcp, custom_rules)), "ownership-conflict", "unrecognized customized content"),
+                    (sealed("codex", (mcp, rules), copies=[]), "semantic-violation", "installation"),
+                    (sealed("codex", (mcp, rules), copies=skills[:-1]), "semantic-violation", "installation"),
+                    (sealed("codex", (mcp,)), "semantic-violation", "global rules set"),
+                    (
+                        sealed("codex", (mcp, rules), extra_scope=(scope("omp-home", omp_home),)),
+                        "semantic-violation", "OMP global rules role",
+                    ),
                 ):
                     with self.subTest(reason=reason, platform=invalid["deployment"]["platform"]):
                         with self.assertRaisesRegex(ContractError, reason) as rejected:
                             validate_deployment_declarations(invalid, readonly_legacy=True)
                         self.assertEqual(rejected.exception.code, error)
             self.assertEqual(snapshot(base), before)
+
+
+class HistoricalFollowupTests(unittest.TestCase):
+    def test_signed_codex_history_can_plan_omp_followup_but_retained_drift_blocks_verify(self):
+        from sbtd_deployment import execute_migration_deployment, load_deployment_context
+        from sbtd_migration import _cleanup_projects, _now, _result_index
+        from sbtd_migration_plan import plan_migration
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+        from tests.test_sbtd_migration_cleanup import (
+            _fake_execute_trellis_uninstall,
+            _fake_prepare_trellis_uninstall,
+        )
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False)
+            manifest = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
+            # The legacy fixture records its own outcomes; today's verification
+            # cannot turn a current observation into an old write receipt.
+            apply_document = contracts.load_document(built["apply_path"].read_bytes(), "apply_receipt")
+            deploy_raw = built["deployment_path"].read_bytes()
+            deploy_document = contracts.load_document(deploy_raw, "deployment_evidence")
+            applied_and_deployed = _result_index(apply_document) | _result_index(deploy_document)
+            verified_projects = []
+            cleanup_operations = []
+            for project in manifest["payload"]["projects"]:
+                retained = {}
+                candidates = []
+                for operation in project["private_operations"]:
+                    rid = operation["resource_id"]
+                    target = operation["target"]
+                    if operation["phase"] == "cleanup":
+                        cleanup_operations.append(operation)
+                        candidates.append({
+                            "resource_id": rid,
+                            "target": target,
+                            "state": operation["before_requirement"]["state"],
+                            "operation_ids": [operation["operation_id"]],
+                            "dependent_projects": operation["dependent_projects"],
+                        })
+                    elif (after := applied_and_deployed[rid]["after"])["type"] != "absent":
+                        retained[target] = {"path": target, "state": after}
+                verified_projects.append({
+                    **{field: project[field] for field in ("root", "source_ref", "head")},
+                    "status": "verified",
+                    "reason": "",
+                    "nextStep": "",
+                    "retained_assets": list(retained.values()),
+                    "cleanup_candidates": candidates,
+                })
+            verification_payload = {
+                "manifest_id": manifest["manifest_id"],
+                "apply_id": apply_document["apply_id"],
+                "deployment_evidence_hash": hashlib.sha256(deploy_raw).hexdigest(),
+                "status": "verified",
+                "projects": verified_projects,
+                "shared_cleanup_candidates": [],
+                "verified_at": _now(),
+            }
+            checked = seal_document("verification", verification_payload)
+            evidence = built["evidence"]
+            checked_path = evidence / "verification.json"
+            checked_path.write_bytes(canonical_json_bytes(checked))
+            vault = Path(manifest["payload"]["backup_root"])
+            results = {}
+            started = _now()
+            for operation in cleanup_operations:
+                (owner,) = operation["dependent_projects"]
+                root = Path(owner)
+                (observed,) = _fake_execute_trellis_uninstall(
+                    root, _fake_prepare_trellis_uninstall(root), vault,
+                )["results"]
+                results[operation["resource_id"]] = _stage_result(
+                    operation, observed["before"], observed["after"], observed["backup_ref"],
+                )
+            cleanup = seal_document("cleanup_receipt", {
+                "manifest_id": manifest["manifest_id"],
+                "verification_id": checked["verification_id"],
+                "apply_id": verification_payload["apply_id"],
+                "deployment_evidence_hash": verification_payload["deployment_evidence_hash"],
+                "previous_receipt_id": None,
+                "status": "cleaned",
+                "projects": _cleanup_projects(manifest, checked, results, None, None),
+                "shared_results": [],
+                "retained_assets": [
+                    asset for project in verified_projects for asset in project["retained_assets"]
+                ],
+                "started_at": started,
+                "finished_at": _now(),
+            })
+            cleanup_path = evidence / "cleanup.json"
+            cleanup_path.write_bytes(canonical_json_bytes(cleanup))
+
+            def plan_followup():
+                return plan_migration(
+                    built["roots"], vault, "fixture-custodian", None,
+                    tool_versions=runtime_versions(), deployment_mode="init", deployment_platform="omp",
+                    followup_manifest=built["manifest_path"], followup_apply_receipt=built["apply_path"],
+                    followup_deployment_evidence=built["deployment_path"],
+                    followup_verification=checked_path, followup_cleanup_receipt=cleanup_path,
+                )
+
+            with mock.patch.dict(os.environ, built["environment"]):
+                with self.assertRaises(ContractError) as unsigned:
+                    plan_followup()
+                self.assertEqual(unsigned.exception.code, "version-conflict")
+                with (
+                    mock.patch("sbtd_migration._LINEAGE_PUBLIC_KEY", built["public"]),
+                    mock.patch("sbtd_migration._LINEAGE_DOCUMENT", built["pair"]),
+                ):
+                    before = snapshot(base)
+                    followup = plan_followup()
+                    self.assertEqual(snapshot(base), before)
+                    self.assertFalse(legacy_graft_operations(followup["payload"]))
+                    output_dir = base / "followup"
+                    output_dir.mkdir(mode=0o700)
+                    path = output_dir / "manifest.json"
+                    path.write_bytes(canonical_json_bytes(followup))
+                    applied, code = apply_migration(path, confirmed=True, no_routing_approvals=True)
+                    self.assertEqual(code, 0, applied)
+                    apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+                    apply_path = output_dir / f"apply-{apply_id}.json"
+                    deployment = output_dir / "deployment.json"
+                    context = load_deployment_context(
+                        path, apply_path, deployment, previous_path=None,
+                        mode="init", roots=built["roots"], hooks_authorized=False,
+                    )
+                    deployed, code = execute_migration_deployment(context)
+                    self.assertEqual(code, 0, deployed)
+                    verdict, code = verify_migration(path, apply_path, deployment)
+                    self.assertEqual(code, 0, verdict)
+
+                    (built["roots"][0] / "graft" / "INDEX.md").unlink()
+                    drifted_state = snapshot(base)
+                    with self.assertRaises(ContractError) as drift:
+                        verify_migration(path, apply_path, deployment)
+                    self.assertEqual(drift.exception.code, "state-conflict")
+                    self.assertEqual(snapshot(base), drifted_state)
 
 
 class PublicVerifyTests(unittest.TestCase):
@@ -1144,21 +1319,20 @@ class PublicVerifyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             built = build_completed_historical(base, drift=False, signed_route=True)
-            route = base / "home/.codex/AGENTS.md"
             alpha, beta = built["roots"]
-            agents = alpha / "AGENTS.md"
+            route, agents = alpha / "AGENTS.md", beta / "AGENTS.md"
 
             def check_unavailable() -> None:
                 envelope, code = _verify(built)
                 self.assertEqual(code, 2, envelope)
-                self.assertEqual(envelope["status"], "blocked")
+                self.assertEqual(envelope["status"], "not-verified")
                 payload = envelope["migration"]["verification"]["payload"]
                 rows = {row["target"]: row for row in payload["legacy_resources"]}
                 self.assertEqual(len(rows), 4)
                 self.assertEqual(rows[str(beta / "graft")]["bytes"], "match")
-                self.assertEqual(rows[str(agents)]["bytes"], "unreadable")
-                self.assertEqual(rows[str(agents)]["status"], "not-verified")
-                self.assertTrue(all(project["status"] == "blocked" for project in payload["projects"]))
+                for target in (route, agents):
+                    self.assertEqual(rows[str(target)]["bytes"], "unreadable")
+                    self.assertEqual(rows[str(target)]["status"], "not-verified")
 
             def unreadable(path: Path, *, mode: bool = False):
                 if path in {route, agents}:
@@ -1196,9 +1370,9 @@ class PublicVerifyTests(unittest.TestCase):
 
                 # A preexisting escape is not a safely bound observation.
                 route.unlink()
-                route.symlink_to(base / "outside-codex.md")
+                route.symlink_to(base / "outside-project.md")
                 with self.assertRaisesRegex(
-                    ContractError, "shared target needs one declared root"
+                    ContractError, "private target must belong to its project"
                 ) as raised:
                     _verify(built)
                 self.assertEqual(raised.exception.code, "semantic-violation")

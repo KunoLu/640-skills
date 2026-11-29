@@ -165,6 +165,113 @@ def _plan_successor_batch(batch):
 
 
 class SuccessorBatchTests(unittest.TestCase):
+    def test_signed_successor_preserves_archived_untouched_agents(self):
+        from sbtd_deployment_smoke import bound_retained_tree
+        from sbtd_migration import runtime_versions
+        from tests.test_sbtd_migration_rc3_graft import _install_lineage
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            project = legacy_project(base, "project")
+            home, vault, evidence = (base / name for name in ("home", "vault", "evidence"))
+            for path in (home, vault, evidence):
+                path.mkdir(mode=0o700)
+            relative = "templates/agents/AGENTS.project.md"
+            template = base / "historical-package" / relative
+            template.parent.mkdir(parents=True)
+            old_rules = b"# Frozen rules from the isolated predecessor\n"
+            template.write_bytes(old_rules)
+            agents = project / "AGENTS.md"
+            agents.write_bytes(old_rules)
+            old_digest = hashlib.sha256(old_rules).hexdigest()
+            hashes = project / ".trellis/.template-hashes.json"
+            metadata = json.loads(hashes.read_bytes())
+            metadata["hashes"]["AGENTS.md"] = old_digest
+            hashes.write_bytes(canonical_json_bytes(metadata))
+            previous_versions = {
+                "onboard": "runtime-sha256:" + "42" * 32,
+                "graft": contracts.ARCHIVED_GRAFT_PIN,
+            }
+            current = runtime_versions()
+            _, key, pair = _install_lineage(
+                base / "fixture-issuer", previous_versions["onboard"], current["onboard"]
+            )
+            environment = {
+                **_apply_environment(home),
+                "PI_CODING_AGENT_DIR": "",
+                "PI_CONFIG_DIR": ".omp",
+                "PI_CONFIG_FILES": "",
+                "OMP_PROFILE": "default",
+                "PI_PROFILE": "default",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+            with (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(sbtd_migration_plan, "_PROJECT_AGENTS_TEMPLATE", template),
+                mock.patch("sbtd_migration.runtime_versions", return_value=previous_versions),
+            ):
+                previous = plan_migration(
+                    [project], vault, "fixture", None, tool_versions=current,
+                )
+                previous["payload"]["tool_versions"] = previous_versions
+                previous = contracts.seal_document("manifest", previous["payload"])
+                manifest_path = evidence / "predecessor.json"
+                manifest_path.write_bytes(canonical_json_bytes(previous))
+                applied, code = apply_migration(
+                    manifest_path, confirmed=True, no_routing_approvals=True
+                )
+            self.assertEqual(code, 0, applied)
+            receipt = applied["migration"]["apply_receipt"]
+            receipt_path = evidence / f"apply-{receipt['apply_id']}.json"
+            proof = previous["payload"]["projects"][0]["agents_no_touch"]
+            template.write_bytes(b"# Different rules installed later\n")
+
+            def plan():
+                return plan_migration(
+                    [project], vault, "fixture", None, tool_versions=current,
+                    deployment_mode="init-projects", successor_manifest=manifest_path,
+                    successor_apply_receipt=receipt_path,
+                )
+
+            with mock.patch.dict(os.environ, environment):
+                with self.assertRaises(ContractError) as unsigned:
+                    plan()
+                self.assertEqual(unsigned.exception.code, "version-conflict")
+                with (
+                    mock.patch("sbtd_migration._LINEAGE_PUBLIC_KEY", key),
+                    mock.patch("sbtd_migration._LINEAGE_DOCUMENT", pair),
+                    mock.patch.dict(contracts._ARCHIVED_FILES, {relative: old_digest}),
+                ):
+                    before = snapshot(base)
+                    successor = plan()
+                    self.assertEqual(snapshot(base), before)
+                    self.assertEqual(successor["payload"]["projects"][0]["agents_no_touch"], proof)
+                    successor_path = evidence / "successor.json"
+                    successor_path.write_bytes(canonical_json_bytes(successor))
+                    finalized, code = apply_migration(
+                        successor_path, confirmed=True, no_routing_approvals=True
+                    )
+                    self.assertEqual(code, 0, finalized)
+                    apply_id = finalized["migration"]["apply_receipt"]["apply_id"]
+                    successor_apply = evidence / f"apply-{apply_id}.json"
+                    load_deployment_context(
+                        successor_path, successor_apply, evidence / "deployment.json",
+                        previous_path=None, mode="init-projects", roots=[project], hooks_authorized=False,
+                    )
+                    self.assertEqual(
+                        bound_retained_tree(project, successor_path, successor_apply),
+                        snapshot(project / ".trellis"),
+                    )
+                    self.assertEqual(agents.read_bytes(), old_rules)
+
+                    agents.write_bytes(old_rules + b"\nLocal edit\n")
+                    drifted_state = snapshot(base)
+                    with self.assertRaises(ContractError) as drift:
+                        apply_migration(successor_path, confirmed=True, no_routing_approvals=True)
+                    self.assertEqual(drift.exception.code, "state-conflict")
+                    self.assertEqual(snapshot(base), drifted_state)
+
     def test_successor_plan_apply_and_deployment_context(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

@@ -263,7 +263,7 @@ class OmpCurrentStateReconciliationRefusalTests(unittest.TestCase):
 
     def test_reconciliation_reserves_both_outputs_from_the_smoke_directory(self):
         batch = _OmpBatch(self)
-        digest = hashlib.sha256(str(batch.root).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(f"{batch.manifest['manifest_id']}\0{batch.root}".encode("utf-8")).hexdigest()
         smoke_path = batch.evidence / "deployment-smoke" / digest / "receipt.json"
         plain_path = batch.evidence / "current-state-evidence.json"
         before = snapshot(batch.base)

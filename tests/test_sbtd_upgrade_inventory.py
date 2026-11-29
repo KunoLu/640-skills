@@ -373,6 +373,32 @@ class PhysicalTargetPlanTests(InventoryTests):
         self.assertEqual(preserved["decision"], "preserve")
         self.assertFalse(agents.exists())
 
+    def test_completed_omp_config_keeps_canonical_decision_through_parent_alias(self):
+        from sbtd_upgrade_hosts import _canonical_host_scope
+
+        home = self.base / ".omp"
+        agent = home / "agent"
+        agent.mkdir(parents=True)
+        alias = case_variant(home)
+        if alias is None:
+            self.skipTest("requires a case-insensitive directory")
+        declared = alias / "agent" / "MCP.JSON"
+        canonical = declared.with_name("mcp.json")
+        declared.write_bytes(b"{}\n")
+        host = {
+            "id": "omp", "platform": "omp", "config_home": str(home), "config": str(declared),
+            "skills_roots": [], "project_roots": [], "runtime": {"python": None, "node": None, "cli": None},
+        }
+        scope = _canonical_host_scope(inventory.normalize_scope(self.scope(
+            hosts=[host], decisions={str(declared): "replace"},
+        )))
+        self.assertEqual(scope["decisions"], {str(canonical): "replace"})
+        declared.unlink()
+        self.assert_code("decision-conflict", scope)
+        rebuilt = self.build(scope, completed_targets=(str(canonical),))
+        self.assertEqual(rebuilt["resources"], [])
+        self.assertFalse(canonical.exists())
+
     def test_absent_normalization_alias_preserve_is_never_installed(self):
         """U27: NFC/NFD equivalents cannot become two independently writable files."""
         import sbtd_upgrade

@@ -100,6 +100,7 @@ class DeploymentSmokeTests(unittest.TestCase):
             self.assertEqual(document["onboardVersion"], runtime_versions()["onboard"])
             command = document["command"]
             self.assertEqual(command, onboard_cli_smoke_command(project))
+            self.assertEqual(command[1:6], ["-I", "-B", "-X", "utf8", "-c"])
             projection = document["projection"]
             self.assertEqual(projection, {
                 "mode": "check-projects",
@@ -130,7 +131,7 @@ class DeploymentSmokeTests(unittest.TestCase):
             scratch_dirs = []
 
             def observe_call(argv, **kwargs):
-                if argv[4:5] == [ONBOARD_CLI_BOOTSTRAP]:
+                if argv[6:7] == [ONBOARD_CLI_BOOTSTRAP]:
                     scratch = Path(kwargs["env"]["HOME"])
                     scratch_dirs.append(scratch)
                     self.assertEqual(scratch.parent, evidence)
@@ -181,7 +182,7 @@ class DeploymentSmokeTests(unittest.TestCase):
 
                 def change_after_check(argv, **kwargs):
                     result = real_run(argv, **kwargs)
-                    if argv[4:5] == [ONBOARD_CLI_BOOTSTRAP]:
+                    if argv[6:7] == [ONBOARD_CLI_BOOTSTRAP]:
                         self.assertEqual(result.returncode, 0)
                         checked.append(True)
                         if change == "ref":
@@ -273,8 +274,8 @@ def _run_cli(root: Path, home: Path, extra: list[str] | None = None):
     )
 
 
-def _applied_retained_project(base: Path):
-    root = legacy_project(base, "project")
+def _applied_retained_project(base: Path, name: str = "project"):
+    root = legacy_project(base, name)
     home = _private(base / "home")
     vault = _private(base / "vault")
     evidence = _private(base / "evidence")
@@ -325,7 +326,7 @@ class BoundMigrationSmokeTests(unittest.TestCase):
     def test_real_bound_apply_succeeds_without_project_writes(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            root, evidence, manifest_path, apply_path = _applied_retained_project(base)
+            root, evidence, manifest_path, apply_path = _applied_retained_project(base, "项目-é")
             cli_home = _private(base / "cli-home")
             arguments = _migration_arguments(manifest_path, apply_path)
             retained_before = snapshot(root / ".trellis")

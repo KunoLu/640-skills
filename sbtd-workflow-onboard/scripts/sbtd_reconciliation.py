@@ -240,7 +240,7 @@ def reconcile_deployment(
         _verified_runtime_lineage,
         runtime_versions,
     )
-    from sbtd_deployment_smoke import _require_canonical_input
+    from sbtd_deployment_smoke import _require_canonical_input, require_project_smoke_runtime
 
     if not confirmed:
         _fail(
@@ -294,6 +294,9 @@ def reconcile_deployment(
             "missing-deployment-plan",
             "this manifest contains no declared deployment operations",
         )
+    deployment._deployment_platform(
+        declaration, shared=any(op["phase"] == "deploy" for op in payload["shared_operations"]),
+    )
     vault = Path(payload["backup_root"])
     applied_results = _result_index(applied)
     reserved = deployment._deployment_protected_paths(manifest, applied) | {
@@ -302,12 +305,14 @@ def reconcile_deployment(
     protected = _protected_followup_ancestry(manifest)
     for label, candidate in (("missing historical", missing_path), ("output", output_path)):
         _check_candidate_path(
-            label, candidate, private=private, reserved=reserved, protected=protected
+            label, candidate, private=private,
+            reserved=reserved | {private / "deployment-smoke"}, protected=protected,
         )
 
     roots = [Path(project["root"]) for project in payload["projects"]]
     smoke_dirs = deployment._preflight_smoke_evidence_paths(
         private,
+        manifest["manifest_id"],
         (str(root) for root in roots),
         reserved=reserved | {missing_path, output_path} | {path for path, _ in protected},
     )
@@ -371,6 +376,7 @@ def reconcile_deployment(
             )
 
     _require_apply_outcomes(apply_operations, resolution["apply"], results)
+    require_project_smoke_runtime(roots[0], private)
     reports, failed_smokes = deployment.run_completed_smokes(
         payload["projects"],
         operations,
@@ -430,7 +436,7 @@ def reconcile_deployment(
     # Revalidate the complete context against the assembled, provenance-marked
     # evidence: runtime lineage, revisions, physical aliases, input references
     # and retained backups, all through the ordinary validators.
-    _validate_context(manifest_path, manifest, previous=applied, deployment=evidence)
+    no_touch_refs = _validate_context(manifest_path, manifest, previous=applied, deployment=evidence)
 
     # Validate the proposed result before the single write: a reconciled
     # record never claims its own cited missing historical path, and no
@@ -443,10 +449,6 @@ def reconcile_deployment(
     if origin is not manifest:
         successor = payload["successor"]
         provenance += (successor["manifest_ref"], successor["apply_receipt_ref"])
-    for project in payload["projects"]:
-        no_touch = project.get("agents_no_touch")
-        if no_touch is not None:
-            provenance += (no_touch["target"], no_touch["template"])
     # Final snapshot-only pass: no lineage parsing after observed artifacts.
     _check_source_backups(manifest)
     if origin is not manifest:
@@ -472,7 +474,7 @@ def reconcile_deployment(
                     "state-conflict",
                     "a fresh report changed before evidence publication",
                 )
-    for reference in provenance:
+    for reference in (*provenance, *no_touch_refs):
         _check_reference(reference)
     if snapshot(output_path) != _ABSENT:
         _fail(

@@ -2,8 +2,9 @@ r"""Upgrade host domains without Graft installation or Graft process launch.
 
 Planning is read-only. Codex uses only ``config_home/config.toml`` and the
 explicit sibling ``hooks.json``. OMP uses the selected agent's ``mcp.json``
-and observes its sibling ``.mcp.json`` without write authority. No HOME,
-profile, or account scan. Shell profiles are validated and not rewritten.
+and observes its sibling ``.mcp.json`` without write authority. Selected
+project registrations are also read-only dependencies. No HOME, profile, or
+account scan. Shell profiles are validated and not rewritten.
 The launcher file is not a required asset.
 
 ``verify_hosts(..., probe=True)`` spawns the selected Codex or OMP CLI in an
@@ -66,8 +67,9 @@ _HOST_SHUTDOWN = 10.0
 _HOST_LOAD_EVIDENCE_SCOPE = "isolated-host/selected-projection"
 _LIVE_RELOAD = {"status": "unverified", "reason": "original-domain-not-authorized"}
 _REMOVED_SERVER = "sbtd-graft"
+_REMOVED_EXECUTABLES = frozenset({"graft", _REMOVED_SERVER, "sbtd_graft_entry.py"})
 _REMOVED_RUNTIME_TOKEN = re.compile(
-    r"""(?:^|[/\\\s"'`=;|&()])(?:sbtd_graft_entry\.py|sbtd-graft|graft(?:\.(?:exe|cmd|ps1))?)(?=$|[\s"'`;|&()])""",
+    r"""(?:^|[/\\\s"'`=;|&()<>])(?:sbtd_graft_entry\.py|sbtd-graft|graft(?:\.(?:exe|cmd|bat|ps1))?)(?=$|[\s"'`;|&()<>])""",
     re.IGNORECASE,
 )
 
@@ -112,11 +114,59 @@ def _which(name: str) -> str | None:
     return shutil.which(name)
 
 
-def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
-    return any(
-        _REMOVED_RUNTIME_TOKEN.search(item) or item.lower().startswith("@nanonets/graft@")
-        for item in argv
+def _executable_name(value: str) -> str:
+    return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", re.split(r"[/\\]", value)[-1].casefold())
+
+
+def _graft_package(value: str) -> bool:
+    return value.casefold().split("@", 2)[:2] == ["", "nanonets/graft"]
+
+
+def _hook_invokes_removed_runtime(command: str) -> bool:
+    tokens = _retirement()._hook_dependency_tokens(command)
+    return tokens is None or any(
+        _REMOVED_RUNTIME_TOKEN.search(token) or _graft_package(token) for token in tokens
     )
+
+
+def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
+    if not argv:
+        return False
+    command = _executable_name(argv[0])
+    if command in _REMOVED_EXECUTABLES:
+        return True
+    args = iter(argv[1:])
+    if command in {"npm", "npx"}:
+        if command == "npm" and next(args, None) not in {"exec", "x"}:
+            return False
+        for arg in args:
+            if arg in {"--package", "-p"}:
+                if _graft_package(next(args, "")):
+                    return True
+            elif arg.startswith("--package="):
+                if _graft_package(arg.removeprefix("--package=")):
+                    return True
+            elif not arg.startswith("-"):
+                return _graft_package(arg) or _executable_name(arg) in _REMOVED_EXECUTABLES
+        return False
+    shell = command in {"sh", "bash", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"}
+    if not shell and not re.fullmatch(r"python\d*(?:\.\d+)?|py|node(?:js)?|bun|deno", command):
+        return False
+    for arg in args:
+        if shell and arg.casefold() in {"-c", "-lc", "/c", "/k", "-command"}:
+            return _hook_invokes_removed_runtime(next(args, ""))
+        if arg in {"-W", "-X", "-r", "--require", "--import"}:
+            operand = next(args, "")
+            if arg in {"-r", "--require", "--import"} and _executable_name(operand) in _REMOVED_EXECUTABLES:
+                return True
+        elif arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
+            return arg == "-m" and next(args, "") == "sbtd_graft_entry"
+        elif arg == "--":
+            return _executable_name(next(args, "")) in _REMOVED_EXECUTABLES
+        elif not arg.startswith("-") and (command != "cmd" or arg.casefold() not in {"/d", "/s", "/q"}):
+            # Only the script operand is executable; subsequent arguments are data.
+            return _executable_name(arg) in _REMOVED_EXECUTABLES
+    return False
 
 
 class _JsonLines:
@@ -723,6 +773,22 @@ def _directory_or_absent(path: str) -> str:
     return "directory"
 
 
+def _project_registrations(platform: str, project: Path) -> tuple[tuple[Path, str], ...]:
+    if platform == "codex":
+        return (
+            (project / ".codex" / "config.toml", "codex-mcp"),
+            (project / ".codex" / "hooks.json", "codex-hooks"),
+            (project / "hooks.json", "codex-hooks"),
+        )
+    return (
+        (project / ".codex" / "config.toml", "codex-mcp"),
+        (project / ".omp" / "mcp.json", "omp-mcp"),
+        (project / ".omp" / ".mcp.json", "omp-mcp"),
+        (project / ".claude" / ".mcp.json", "omp-mcp"),
+        (project / ".claude" / "mcp.json", "omp-mcp"),
+    )
+
+
 def _selections(
     scope: Mapping[str, Any],
     vault: str | None,
@@ -736,6 +802,7 @@ def _selections(
         _fail("unsafe-path", "a retiring launcher path is not an explicit absolute file path")
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
+    project_configs: dict[str, str] = {}
     for host in _scope_hosts(scope, completed_targets=completed_targets):
         platform = host["platform"]
         if platform not in _SUPPORTED:
@@ -763,6 +830,10 @@ def _selections(
         projects = [
             root for root in host["project_roots"] if _directory_or_absent(root) == "directory"
         ]
+        for root in projects:
+            for path, role in _project_registrations(platform, Path(root)):
+                if str(path) not in project_configs and _regular_or_absent(str(path)) == "file":
+                    project_configs[str(path)] = role
         if not configs and not projects:
             continue
         selected.append(
@@ -774,6 +845,15 @@ def _selections(
                 "retiring_launchers": launchers,
             }
         )
+    if project_configs:
+        observed.append({
+            "configs": [
+                {"role": role, "path": path, "project_local": True}
+                for path, role in project_configs.items()
+            ],
+            "vault": vault,
+            "retiring_launchers": launchers,
+        })
     return selected, observed
 
 
@@ -892,7 +972,7 @@ def plan_retirement(
             _fail("invalid-inventory", "retirement inspection must return an object")
         reports.append(report)
     for observation in observations:
-        # The alternate file contributes dependency status, never ownership evidence.
+        # Alternate and project configs contribute dependency status, never ownership.
         report = module.inspect_retirement(selections=observation, evidence=[])
         if not isinstance(report, dict):
             _fail("invalid-inventory", "retirement inspection must return an object")
@@ -975,7 +1055,9 @@ def _resources(
         if len(actions) != 1:
             _fail("invalid-inventory", "one retirement target mixes edit and removal")
         action = next(iter(actions))
-        before = snapshot(Path(target))
+        path = Path(target)
+        identity, observed = _retirement_file_identity(path)
+        before = snapshot(path)
         if before["type"] != "file" or any(item["before"] != before for item in items):
             _fail("state-conflict", "retirement candidates no longer match the live file bytes")
         source = {"path": target, "state": before}
@@ -992,7 +1074,8 @@ def _resources(
             "items": items,
             "report": report_for[target],
             "historical_mode": "unknown",
-            "mode_before": _require_live_mode(Path(target), items),
+            "mode_before": _require_live_mode(path, items),
+            "identity_before": identity,
         }
         if os.name == "nt":
             from sbtd_retirement_permissions import capture, digest
@@ -1003,19 +1086,17 @@ def _resources(
             if digest(capture(Path(target))) != sealed_acl:
                 _fail("state-conflict", "retirement candidate Windows ACL is not the live ACL")
             details["windows_acl_digest"] = sealed_acl
-        if action == "remove-file":
-            resources.append(
-                {
-                    **base,
-                    "desired": {"type": "absent", "checksum": None},
-                    "classification": "known-old",
-                    "decision": "replace",
-                    "details": details,
-                }
-            )
-            continue
-        rendered = _render_target_bytes(report_for[target], target, read_file(Path(target), before))
-        desired = {"type": "file", "checksum": hashlib.sha256(rendered).hexdigest()}
+        desired = (
+            {"type": "absent", "checksum": None} if action == "remove-file" else
+            {"type": "file", "checksum": hashlib.sha256(
+                _render_target_bytes(report_for[target], target, read_file(path, before))
+            ).hexdigest()}
+        )
+        current_identity, current = _retirement_file_identity(path)
+        if current_identity != identity or (
+            current.st_mode, current.st_mtime_ns, current.st_ctime_ns
+        ) != (observed.st_mode, observed.st_mtime_ns, observed.st_ctime_ns):
+            _fail("state-conflict", "retirement target changed while sealing its identity")
         resources.append(
             {
                 **base,
@@ -1090,6 +1171,20 @@ def render_resource(
     return _render_target_bytes(details["report"], str(target), read_file(target, resource["before"]))
 
 
+def _retirement_file_identity(path: Path) -> tuple[list[int] | str, os.stat_result]:
+    """Use the same physical file identity as the native retirement primitive."""
+    info = _lstat(_canonical(path))
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        _fail("state-conflict", "retirement requires a single-link regular file")
+    if os.name == "nt":
+        from sbtd_retirement_permissions import file_identity
+
+        return file_identity(path), info
+    if not info.st_ino:
+        _fail("state-conflict", "retirement requires a proven file identity")
+    return [info.st_dev, info.st_ino], info
+
+
 def _live_mode(path: Path) -> str | None:
     try:
         info = path.lstat()
@@ -1117,7 +1212,7 @@ def _file_registers_removed_server(path: Path, role: str) -> bool:
         if role == "codex-hooks":
             commands = retirement._hook_commands(retirement._json_document(raw))
             return any(
-                _argv_invokes_removed_runtime((command, *(retirement._hook_argv(command) or ())))
+                _hook_invokes_removed_runtime(command)
                 for values in commands.values() for command in values
             )
         omp = role == "omp-mcp"
@@ -1137,28 +1232,19 @@ def _file_registers_removed_server(path: Path, role: str) -> bool:
     return False
 
 
-def _retained_server_would_launch(host: Mapping[str, Any], project: Path) -> bool:
-    """Check only effective registration files in the selected host and project."""
-    if host["platform"] == "codex":
-        paths = (
-            (Path(host["config"]), "codex-mcp"),
-            (Path(host["config_home"]) / "hooks.json", "codex-hooks"),
-            (project / ".codex" / "config.toml", "codex-mcp"),
-            (project / ".codex" / "hooks.json", "codex-hooks"),
-            (project / "hooks.json", "codex-hooks"),
-        )
-    else:
-        config = Path(host["config"])
-        paths = (
-            (config, "omp-mcp"),
-            (config.with_name(".mcp.json"), "omp-mcp"),
-            (project / ".codex" / "config.toml", "codex-mcp"),
-            (project / ".omp" / "mcp.json", "omp-mcp"),
-            (project / ".omp" / ".mcp.json", "omp-mcp"),
-            (project / ".claude" / ".mcp.json", "omp-mcp"),
-            (project / ".claude" / "mcp.json", "omp-mcp"),
-        )
-    return any(_file_registers_removed_server(path, role) for path, role in paths)
+def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
+    """Check effective registration files in the selected host and every selected project."""
+    platform = host["platform"]
+    config = Path(host["config"])
+    sibling = Path(host["config_home"]) / "hooks.json" if platform == "codex" else config.with_name(".mcp.json")
+    sibling_role = "codex-hooks" if platform == "codex" else "omp-mcp"
+    if _file_registers_removed_server(config, f"{platform}-mcp") or _file_registers_removed_server(sibling, sibling_role):
+        return True
+    return any(
+        _file_registers_removed_server(path, role)
+        for root in host["project_roots"]
+        for path, role in _project_registrations(platform, Path(root))
+    )
 
 
 def _proven_project_root(host: Mapping[str, Any]) -> Path | None:
@@ -1283,7 +1369,7 @@ def _probe_selected_host(
     proven = _proven_project_root(host)
     if proven is None:
         raise _ProbeError("unavailable", "no-proven-project-root")
-    if _retained_server_would_launch(host, proven):
+    if _retained_server_would_launch(host):
         raise _ProbeError("failed", "unsafe-registered-server")
     platform = host["platform"]
     binary = "codex" if platform == "codex" else "omp"

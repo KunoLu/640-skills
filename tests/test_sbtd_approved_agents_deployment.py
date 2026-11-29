@@ -304,6 +304,58 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
             with mock.patch.dict(os.environ, batch.environment):
                 _assert_verified(self, manifest_path, apply_path, deployment_path)
 
+    def test_project_only_omp_rejects_unchecked_host_inputs_with_approved_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _SignedBatch(Path(directory).resolve())
+            host_input = batch.home / ".omp/agent/config.yml"
+            host_input.parent.mkdir(parents=True)
+            host_input.write_bytes(b"enabledProviders: []\n")
+            manifest = batch.plan(deployment_mode="init-projects", deployment_platform="omp")
+            valid_path = batch.write_manifest(manifest, "valid-plan.json")
+            payload = manifest["payload"]
+            self.assertTrue(any(
+                operation["phase"] == "deploy" for operation in payload["projects"][0]["private_operations"]
+            ))
+            self.assertEqual(payload["deployment"]["inputs"], [])
+            payload["deployment"]["inputs"] = [{"path": str(host_input), "state": snapshot(host_input)}]
+            host_input.write_bytes(b"enabledProviders: [operator edit]\n")
+            tampered = contracts.seal_document("manifest", payload)
+            manifest_path = batch.write_manifest(tampered, "plan.json")
+            before = snapshot(batch.base)
+            with (
+                mock.patch.dict(os.environ, batch.environment),
+                self.assertRaises(ContractError) as failure,
+            ):
+                apply_migration(manifest_path, confirmed=True, routing_approvals=batch.approval)
+            self.assertEqual(failure.exception.code, "scope-conflict")
+            self.assertEqual(snapshot(batch.base), before)
+
+            receipt, _ = batch.apply(valid_path, routing_approvals=batch.approval)
+            apply_path = batch.evidence / "tampered-apply.json"
+            save_document(
+                apply_path,
+                contracts.seal_document("apply_receipt", {
+                    **receipt["payload"], "manifest_id": tampered["manifest_id"],
+                }),
+                private_root=batch.evidence,
+            )
+            output = batch.evidence / "deployment.json"
+            before = snapshot(batch.base)
+            with mock.patch.dict(os.environ, batch.environment):
+                with self.assertRaises(ContractError) as deploy:
+                    load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None,
+                        mode="init-projects", roots=[batch.root], hooks_authorized=False,
+                    )
+                with self.assertRaises(ContractError) as reconcile:
+                    reconcile_deployment(
+                        manifest_path, apply_path, batch.evidence / "missing.json",
+                        output, confirmed=True,
+                    )
+            self.assertEqual(deploy.exception.code, "scope-conflict")
+            self.assertEqual(reconcile.exception.code, "scope-conflict")
+            self.assertEqual(snapshot(batch.base), before)
+
     def test_mixed_project_batch_requires_two_real_smokes_for_deploy_and_reconcile(self):
         with tempfile.TemporaryDirectory() as directory:
             batch = _SignedBatch(Path(directory).resolve())

@@ -171,7 +171,7 @@ class RecoveryPlanTests(unittest.TestCase):
             (skill / "SKILL.md").write_text(
                 "---\nname: trellis-workflow\n---\n# another 1.0.x release\n"
             )
-            fixture.build()
+            fixture.build(shared_deployment=True)
             cleaned, code = fixture.cleanup(
                 confirm_cleanup=fixture.verification["verification_id"]
             )
@@ -180,22 +180,24 @@ class RecoveryPlanTests(unittest.TestCase):
                 f"cleanup-{cleaned['migration']['cleanup_receipt']['cleanup_id']}.json"
             )
             before = _tree_bytes(base)
-            blocked, blocked_code = plan_recovery(
-                fixture.manifest_path,
-                apply_receipt_path=fixture.apply_path,
-                deployment_evidence_path=fixture.deployment_path,
-                cleanup_receipt_path=cleanup,
-                projects_root=str(fixture.roots[0]),
-            )
+            with mock.patch.dict(os.environ, fixture.environment):
+                blocked, blocked_code = plan_recovery(
+                    fixture.manifest_path,
+                    apply_receipt_path=fixture.apply_path,
+                    deployment_evidence_path=fixture.deployment_path,
+                    cleanup_receipt_path=cleanup,
+                    projects_root=str(fixture.roots[0]),
+                )
             self.assertEqual(blocked_code, 2, blocked)
             self.assertEqual(blocked["recovery"]["plan"]["payload"]["steps"], [])
             self.assertEqual(_tree_bytes(base), before)
-            planned, planned_code = plan_recovery(
-                fixture.manifest_path,
-                apply_receipt_path=fixture.apply_path,
-                deployment_evidence_path=fixture.deployment_path,
-                cleanup_receipt_path=cleanup,
-            )
+            with mock.patch.dict(os.environ, fixture.environment):
+                planned, planned_code = plan_recovery(
+                    fixture.manifest_path,
+                    apply_receipt_path=fixture.apply_path,
+                    deployment_evidence_path=fixture.deployment_path,
+                    cleanup_receipt_path=cleanup,
+                )
             resources = planned["recovery"]["plan"]["payload"]["resources"]
             shared = next(resource for resource in resources if resource["target"] == str(skill))
             self.assertEqual(shared["dependent_projects"], sorted(map(str, fixture.roots)))

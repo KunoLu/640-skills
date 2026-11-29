@@ -68,12 +68,15 @@ _ROW_OPTIONAL = frozenset({
     "mode_before", "mode_after", "windows_acl_digest", "windows_acl_digest_after",
 })
 _FENCE_BODY_SHA = "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9"
+# v2.2.0-rc.2 AGENTS.project.md plus the producer's separating newline.
+_RC2_FENCE_PREFIX_SHA = "aad02ce66a32aa03dbaa793615ca0c34fd3730e67cd2adeb98b58dadec453f92"
 _FENCE_START = "<!-- graft:start -->"
 _FENCE_END = "<!-- graft:end -->"
 _GLOBAL_KEY = "sbtd-graft"
 _LAUNCHER_NAME = Path(LEGACY_LAUNCHER_RELATIVE).name
 _ENV = {"DO_NOT_TRACK": "1", "DNT": "1"}
 _FLAGS = ("-E", "-s")
+_HOOK_OPERATORS = "();<>|&"
 _HOOK_EVENTS = {
     "session-start": "SessionStart",
     "prompt": "UserPromptSubmit",
@@ -112,7 +115,6 @@ def _files():
         from sbtd_migration_files import (
             assert_private_file,
             backup_reference,
-            install_reference,
             read_file,
             remove_reference,
             require_private_directory,
@@ -126,7 +128,6 @@ def _files():
     return {
         "assert_private_file": assert_private_file,
         "backup_reference": backup_reference,
-        "install_reference": install_reference,
         "read_file": read_file,
         "remove_reference": remove_reference,
         "require_private_directory": require_private_directory,
@@ -324,13 +325,16 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         if (
             not isinstance(item, Mapping)
             or not {"role", "path"} <= set(item)
-            or set(item) - {"role", "path", "aliases"}
+            or set(item) - {"role", "path", "aliases", "project_local"}
         ):
             _fail("invalid-argument", "a selected config must name its role and path")
         role = item.get("role")
         if role not in _ROLES or (host is not None and role not in _HOST_ROLES[host]):
             _fail("invalid-argument", "a selected config role is not valid for the host")
         path = _as_path(item.get("path"), "config path")
+        project_local = item.get("project_local", False)
+        if type(project_local) is not bool:
+            _fail("invalid-argument", "project_local must be a boolean")
         aliases = item.get("aliases", ())
         if isinstance(aliases, (str, bytes)) or not isinstance(aliases, Sequence):
             _fail("invalid-argument", "selected config aliases must be a list")
@@ -347,7 +351,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
             ):
                 _fail("scope-conflict", "a selected config alias does not name the same file")
             parsed_aliases.append(alias)
-        parsed_configs.append({"role": role, "path": path, "aliases": parsed_aliases})
+        parsed_configs.append({"role": role, "path": path, "aliases": parsed_aliases, "project_local": project_local})
         seen.append(path)
     parsed_projects = []
     for item in projects:
@@ -507,13 +511,15 @@ def _result(value: Any) -> dict[str, Any] | None:
 def _operation_results(document: Any) -> list[dict[str, Any]]:
     found: list[Any] = []
     if isinstance(document, dict):
-        if "reconciliation" in document:
-            return []
-        if isinstance(document.get("operationResults"), list):
-            found.extend(document["operationResults"])
-        wiring = document.get("graftWiring")
-        if isinstance(wiring, dict) and "reconciliation" not in wiring and isinstance(wiring.get("operationResults"), list):
-            found.extend(wiring["operationResults"])
+        for envelope in (document, document.get("graftWiring")):
+            if not isinstance(envelope, dict):
+                continue
+            # A migration retry copies observation rows, even when publishing
+            # its nested deployment evidence fails.
+            if envelope.keys() & {"deploymentEvidence", "migration", "reconciliation"}:
+                _fail("binding-violation", "migration operation results require a bound manifest and deployment")
+            if isinstance(envelope.get("operationResults"), list):
+                found.extend(envelope["operationResults"])
     results = [item for item in (_result(value) for value in found) if item is not None]
     if not results:
         _fail("binding-violation", "operation evidence does not contain a bound write result")
@@ -575,6 +581,8 @@ def _deployment_results(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
 def _proof_targets(selections: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
     targets = {str(root / "AGENTS.md"): ("agents-fence", str(root / "AGENTS.md")) for root in selections["projects"]}
     for config in selections["configs"]:
+        if config["project_local"]:
+            continue
         target = (config["role"], str(config["path"]))
         for path in (config["path"], *config["aliases"]):
             if targets.setdefault(str(path), target) != target:
@@ -704,21 +712,81 @@ def _upgrade_wrapper(document: Mapping[str, Any], path: Path, payload: Mapping[s
         _fail("binding-violation", "upgrade receipt_path is not the file that was read")
 
 
+def _upgrade_rows(
+    receipt: Mapping[str, Any], plan_id: str, resources: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    if receipt.get("receipt_schema") != "upgrade-receipt" or receipt.get("plan_id") != plan_id:
+        _fail("binding-violation", "upgrade receipt is not bound to its plan")
+    rows = receipt.get("resources")
+    if not isinstance(rows, list):
+        _fail("binding-violation", "upgrade evidence is not a plan and apply receipt")
+    bound = {}
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("id"), str)
+            or _UPGRADE_ROW_KEYS - set(row)
+            or set(row) - _UPGRADE_ROW_KEYS - _ROW_OPTIONAL
+            or not isinstance(row.get("created_parents"), list)
+            or row["id"] in bound
+        ):
+            _fail("binding-violation", "upgrade receipt row is not the producer shape")
+        resource = resources.get(row["id"])
+        if resource is None or any(row.get(key) != resource.get(key) for key in _UPGRADE_BIND):
+            _fail("binding-violation", "upgrade receipt row is not bound to its plan resource")
+        bound[row["id"]] = row
+    return bound
+
+
+def _carried_upgrade_paths(
+    row: dict[str, Any],
+    receipt: Mapping[str, Any],
+    resources: Mapping[str, Mapping[str, Any]],
+    receipt_path: Path,
+    vault: Path,
+    cached: dict[str, tuple[dict[str, Any], dict[str, dict[str, Any]]]],
+) -> tuple[str, ...] | None:
+    paths = []
+    while row["result"] == "skipped-complete":
+        prior_id = receipt.get("previous_receipt_id")
+        sequence = receipt.get("sequence")
+        if not _is_sha256(prior_id) or type(sequence) is not int or sequence < 1:
+            return None
+        prior_path = receipt_path.with_name(f"upgrade-receipt-{prior_id}.json")
+        if prior_id not in cached:
+            document = _optional_document(prior_path, vault)
+            if document is None:
+                return None
+            prior = _sealed(document, "receipt_id", extra=_UPGRADE_WRAPPER)
+            _upgrade_wrapper(document, prior_path, prior)
+            if document["receipt_id"] != prior_id:
+                _fail("binding-violation", "upgrade predecessor digest does not match its receipt link")
+            cached[prior_id] = prior, _upgrade_rows(prior, receipt["plan_id"], resources)
+        prior, rows = cached[prior_id]
+        earlier = rows.get(row["id"])
+        if (
+            type(prior.get("sequence")) is not int or prior["sequence"] != sequence - 1
+            or any(prior.get(key) != receipt.get(key) for key in ("backup_root", "baseline_id"))
+            or earlier is None or earlier["result"] not in ("succeeded", "skipped-complete")
+            or not _same_value(row, {**earlier, "result": "skipped-complete"})
+        ):
+            return None
+        paths.append(str(prior_path))
+        row, receipt = earlier, prior
+    return tuple(paths)
+
+
 def _upgrade_proofs(
     plan: Mapping[str, Any],
     receipt: Mapping[str, Any],
     selections: Mapping[str, Any],
     paths: tuple[str, ...],
+    vault: Path,
     known_sources: Mapping[str, object],
     sources: dict[str, tuple[str, str]],
 ) -> list[dict[str, Any]]:
-    if plan.get("plan_schema") != "upgrade-plan" or receipt.get("receipt_schema") != "upgrade-receipt":
-        _fail("binding-violation", "upgrade evidence is not a plan and apply receipt")
-    if receipt.get("plan_id") != _digest(plan):
-        _fail("binding-violation", "upgrade receipt is not bound to its plan")
     resources = plan.get("resources")
-    rows = receipt.get("resources")
-    if not isinstance(resources, list) or not isinstance(rows, list):
+    if plan.get("plan_schema") != "upgrade-plan" or not isinstance(resources, list):
         _fail("binding-violation", "upgrade evidence is not a plan and apply receipt")
     by_id: dict[str, Mapping[str, Any]] = {}
     for resource in resources:
@@ -727,21 +795,12 @@ def _upgrade_proofs(
         by_id[resource["id"]] = resource
     selected = _proof_targets(selections)
     proofs = []
-    for row in rows:
-        if (
-            not isinstance(row, dict)
-            or not isinstance(row.get("id"), str)
-            or _UPGRADE_ROW_KEYS - set(row)
-            or set(row) - _UPGRADE_ROW_KEYS - _ROW_OPTIONAL
-            or not isinstance(row.get("created_parents"), list)
-        ):
-            _fail("binding-violation", "upgrade receipt row is not the producer shape")
-        resource = by_id.get(row["id"])
-        if resource is None or any(row.get(key) != resource.get(key) for key in _UPGRADE_BIND):
-            _fail("binding-violation", "upgrade receipt row is not bound to its plan resource")
-        if row.get("result") != "succeeded" or row.get("mutated") is not True:
+    receipt_path = Path(paths[1])
+    cached: dict[str, tuple[dict[str, Any], dict[str, dict[str, Any]]]] = {}
+    for row in _upgrade_rows(receipt, _digest(plan), by_id).values():
+        if row["result"] not in ("succeeded", "skipped-complete") or row["mutated"] is not True:
             continue
-        if row.get("decision") not in {"install", "replace"}:
+        if row["kind"] not in ("agents", "mcp") or row["decision"] not in ("install", "replace"):
             continue
         after = _state(row.get("after"))
         before = _state(row.get("before"))
@@ -751,10 +810,19 @@ def _upgrade_proofs(
         if _state(row.get("mechanical_before")) != before or _state(row.get("mechanical_after")) != after:
             continue
         backup = row.get("backup_ref")
-        if row["kind"] in ("agents", "mcp") and row["decision"] == "replace":
+        spelling = row["target"]
+        is_selected = isinstance(spelling, str) and spelling in selected
+        ancestry = ()
+        if row["result"] == "skipped-complete":
+            source_path = backup.get("path") if isinstance(backup, dict) else None
+            if not is_selected and not (isinstance(source_path, str) and source_path in known_sources):
+                continue
+            ancestry = _carried_upgrade_paths(row, receipt, by_id, receipt_path, vault, cached)
+            if ancestry is None:
+                continue
+        if row["decision"] == "replace":
             _bind_copy_source(known_sources, sources, backup, before, row["id"])
-        spelling = row.get("target")
-        if not isinstance(spelling, str) or spelling not in selected:
+        if not is_selected:
             continue
         role, target = selected[spelling]
         if row["kind"] != ("agents" if role == "agents-fence" else "mcp"):
@@ -769,6 +837,7 @@ def _upgrade_proofs(
             backup = {"path": backup["path"], "state": before}
         elif backup is not None:
             continue
+        resource = by_id[row["id"]]
         details = resource.get("details") if isinstance(resource.get("details"), dict) else {}
         launcher = details.get("launcher") if isinstance(details.get("launcher"), dict) else {}
         launcher_path = launcher.get("path")
@@ -776,7 +845,7 @@ def _upgrade_proofs(
             launcher_path = None
         proofs.append({
             "kind": "upgrade-plan-apply",
-            "paths": paths,
+            "paths": (*paths, *ancestry),
             "target": target,
             "recorded_target": spelling,
             "role": role,
@@ -850,7 +919,7 @@ def _proofs_from_binding(
         plan = _sealed(_evidence_document(Path(paths[0]), vault), "plan_id")
         receipt = _sealed(receipt_document, "receipt_id", extra=_UPGRADE_WRAPPER)
         _upgrade_wrapper(receipt_document, receipt_path, receipt)
-        proofs = _upgrade_proofs(plan, receipt, selections, paths, known_sources, sources)
+        proofs = _upgrade_proofs(plan, receipt, selections, paths, vault, known_sources, sources)
     if not copies.keys() <= sources.keys():
         _fail("binding-violation", "a selected copy does not match an original in its receipt")
     for original, binding in sources.items():
@@ -946,7 +1015,7 @@ def _mcp_launcher(key: str, entry: Mapping[str, Any], *, omp: bool) -> str | Non
     return None
 
 
-def _cmd_split(command: str) -> list[str]:
+def _cmd_split(command: str, *, punctuation: str = "") -> list[str]:
     argv: list[str] = []
     index = 0
     while index < len(command):
@@ -954,6 +1023,13 @@ def _cmd_split(command: str) -> list[str]:
             index += 1
         if index >= len(command):
             break
+        if command[index] in punctuation:
+            end = index + 1
+            while end < len(command) and command[end] in punctuation:
+                end += 1
+            argv.append(command[index:end])
+            index = end
+            continue
         token: list[str] = []
         quoted = False
         while index < len(command):
@@ -962,7 +1038,7 @@ def _cmd_split(command: str) -> list[str]:
                 quoted = not quoted
                 index += 1
                 continue
-            if not quoted and char in " \t":
+            if not quoted and (char in " \t" or char in punctuation):
                 break
             token.append(char)
             index += 1
@@ -975,6 +1051,19 @@ def _hook_argv(command: str) -> list[str] | None:
         return _cmd_split(command)
     try:
         return shlex.split(command)
+    except ValueError:
+        return None
+
+
+def _hook_dependency_tokens(command: str) -> list[str] | None:
+    """Read shell words and operators without interpreting or executing them."""
+    if os.name == "nt":
+        return _cmd_split(command, punctuation=_HOOK_OPERATORS)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=_HOOK_OPERATORS)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
     except ValueError:
         return None
 
@@ -995,6 +1084,8 @@ def _hook_identity(command: str) -> tuple[str, str] | None:
         return None
     event = flags[7]
     if event not in _HOOK_EVENTS or not all(_abs(item) for item in (launcher, flags[1], flags[3], flags[5])):
+        return None
+    if _hook_dependency_tokens(command) != argv:
         return None
     return _HOOK_EVENTS[event], launcher
 
@@ -1265,6 +1356,18 @@ def _pinned_fence_span(text: str) -> tuple[int, int] | None:
     return None
 
 
+def _archived_fence_prefix(raw: bytes) -> bytes | None:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    span = _pinned_fence_span(text)
+    if span is None or text[span[1]:] != "\n":
+        return None
+    prefix = text[:span[0]].encode()
+    return prefix if _sha(prefix) == _RC2_FENCE_PREFIX_SHA else None
+
+
 def _attribute_fence(before: bytes | None, after: bytes) -> tuple[list[tuple[str, str]], bool] | None:
     try:
         text = after.decode("utf-8")
@@ -1302,6 +1405,7 @@ def _item(
     status: str,
     reason: str,
     write: bool,
+    global_effect: bool,
     mode: str | None,
     windows_acl_digest: str | None,
     action: str | None,
@@ -1333,7 +1437,7 @@ def _item(
         "verification": ownership,
         "write_authority": writable,
         "reason": reason,
-        "global_effect": role != "agents-fence",
+        "global_effect": global_effect,
         "guidance": "Do not delete this entry by name." if not writable else None,
         "launcher": None if launcher is None else {"path": launcher, "present": presence == "present", "presence": presence},
         "historical_mode": "unknown",
@@ -1372,23 +1476,36 @@ def _proof_for(proofs: Sequence[Mapping[str, Any]], target: str) -> Mapping[str,
     return min(matched, key=lambda proof: (not proof.get("launcher"), proof["kind"], proof["paths"]))
 
 
-def _launcher_paths(launcher: str) -> set[Path]:
+def _launcher_paths(launcher: str) -> set[str]:
     """Alternate spellings for dependency reporting only; never a file authority."""
     if not _abs(launcher) or "\x00" in launcher:
         return set()
-    paths = {Path(os.path.normpath(launcher))}
+    paths = {os.path.normpath(launcher)}
     try:
-        paths.add(Path(os.path.realpath(launcher)))
+        paths.add(os.path.realpath(launcher))
     except (OSError, ValueError, RuntimeError):
         pass
     return paths
 
 
-def _retiring_paths(launchers: Sequence[str]) -> set[Path]:
+def _retiring_paths(launchers: Sequence[str]) -> set[str]:
     return {path for launcher in launchers for path in _launcher_paths(launcher)}
 
 
-def _launcher_token(values: Sequence[Any], retiring: set[Path], *, cwd: Any = None) -> str | None:
+def _matching_launcher_path(paths: set[str], retiring: set[str]) -> bool:
+    if paths & retiring:
+        return True
+    for path in paths:
+        for target in retiring:
+            try:
+                if os.path.samefile(path, target):
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
+def _launcher_token(values: Sequence[Any], retiring: set[str], *, cwd: Any = None) -> str | None:
     for value in values:
         if not isinstance(value, str) or not value or "\x00" in value:
             continue
@@ -1397,18 +1514,18 @@ def _launcher_token(values: Sequence[Any], retiring: set[Path], *, cwd: Any = No
                 continue
             value = os.path.join(cwd, value)
         paths = _launcher_paths(value)
-        if paths & retiring:
+        if _matching_launcher_path(paths, retiring):
             return value
-        if any(Path(path.name) == Path(_LAUNCHER_NAME) for path in paths) and _presence(value) == "absent":
+        if any(Path(Path(path).name) == Path(_LAUNCHER_NAME) for path in paths) and _presence(value) == "absent":
             return value
     return None
 
 
-def _points_at_retiring(launcher: str, retiring: set[Path]) -> bool:
-    return bool(retiring and _launcher_paths(launcher) & retiring)
+def _points_at_retiring(launcher: str, retiring: set[str]) -> bool:
+    return bool(retiring) and _matching_launcher_path(_launcher_paths(launcher), retiring)
 
 
-def _watch(raw: bytes, role: str, retiring: set[Path]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+def _watch(raw: bytes, role: str, retiring: set[str]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Split producer-shaped launchers from token hits. A name is not ownership."""
     recognized: list[tuple[str, str]] = []
     pointed: list[tuple[str, str]] = []
@@ -1422,7 +1539,7 @@ def _watch(raw: bytes, role: str, retiring: set[Path]) -> tuple[list[tuple[str, 
                 if identity and identity[0] == event:
                     recognized.append((_hook_entry(event, command), identity[1]))
                 else:
-                    launcher = _launcher_token(_hook_argv(command) or [], retiring)
+                    launcher = _launcher_token(_hook_dependency_tokens(command) or [], retiring)
                     if launcher:
                         pointed.append((_hook_entry(event, command), launcher))
         return recognized, pointed
@@ -1514,7 +1631,7 @@ def _selective_remove(live: bytes, role: str, keys: Sequence[str]) -> bytes | No
 
 
 def _safe_retired(
-    original: bytes, live: bytes, role: str, keys: Sequence[str], retiring: set[Path],
+    original: bytes, live: bytes, role: str, keys: Sequence[str], retiring: set[str],
 ) -> bytes | None:
     if role == "agents-fence":
         if _FENCE_START.encode() in original or _FENCE_END.encode() in original:
@@ -1567,14 +1684,17 @@ def _classify_file(
     role: str,
     raw: bytes,
     proof: Mapping[str, Any] | None,
-    retiring: set[Path],
+    retiring: set[str],
     errors: list[dict[str, str]],
+    *,
+    project_local: bool = False,
 ) -> list[dict[str, Any]]:
     mode = _mode(path)
     live = {"type": "file", "checksum": _sha(raw)}
     toml = role == "codex-mcp"
     omp = role == "omp-mcp"
     original = None
+    archived_prefix = None
     if proof and proof.get("backup_ref"):
         original = _read_bytes(_proof_backup_path(proof, path))
         if _sha(original) != proof["before"]["checksum"] or proof["backup_ref"]["state"] != proof["before"]:
@@ -1583,6 +1703,13 @@ def _classify_file(
         attributed = _attribute_hooks(original, raw)
     elif role == "agents-fence":
         attributed = _attribute_fence(original, raw)
+        if (
+            attributed is None and proof and not proof.get("conflict")
+            and proof["kind"] == "manifest-deployment" and proof["before"]["type"] == "absent"
+        ):
+            archived_prefix = _archived_fence_prefix(raw)
+            if archived_prefix is not None:
+                attributed = [("graft-fence", "")], False
     else:
         attributed = _attribute_mcp(original, raw, omp=omp, toml=toml)
     entries = attributed[0] if attributed else []
@@ -1594,9 +1721,9 @@ def _classify_file(
         and entries
         and (proof["before"]["type"] == "absent" or original is not None)
     )
-    if proof and not proof.get("conflict") and proof.get("before", {}).get("type") == "absent" and not created_only:
+    if original is None and not created_only and archived_prefix is None:
         proven = False
-    file_safe = None
+    file_safe = archived_prefix
     replay_blocked = False
     if proven and original is not None and not created_only:
         file_safe = _safe_retired(original, raw, role, [entry for entry, _launcher in entries], retiring)
@@ -1638,7 +1765,9 @@ def _classify_file(
         if proof and not proof.get("conflict") and proof["after"] != live:
             status, reason, this_write = "drifted", "live bytes differ from the recorded post-write state", False
         elif this_write:
-            status, reason = "proven", "the retained original shows this entry changed"
+            status = "proven"
+            reason = ("the bound receipt shows this entry was created" if original is None
+                      else "the retained original shows this entry changed")
         elif proof and proof.get("conflict"):
             status, reason = "not-verified", "retirement evidence disagrees or does not match the retained original"
         elif replay_blocked:
@@ -1660,6 +1789,7 @@ def _classify_file(
         items.append(_item(
             role="fixed-root-mcp" if entry in recognized_names and entry.startswith(f"{_GLOBAL_KEY}-") else role,
             path=str(path), entry=entry, status=status, reason=reason, write=this_write and whole_file_writable,
+            global_effect=role != "agents-fence" and not project_local,
             mode=mode, windows_acl_digest=acl_digest, action=action, before=live,
             after=None if not proof or proof.get("conflict") else proof["after"],
             desired=desired, launcher=launcher or None,
@@ -1743,8 +1873,9 @@ def inspect_retirement(
             continue
         try:
             items.extend(_classify_file(
-                config["path"], config["role"], raw, _proof_for(proofs, str(config["path"])),
-                retiring, errors,
+                config["path"], config["role"], raw,
+                None if config["project_local"] else _proof_for(proofs, str(config["path"])),
+                retiring, errors, project_local=config["project_local"],
             ))
         except ContractError as error:
             if error.code != "invalid-config":
@@ -1903,20 +2034,6 @@ def render_candidates(report: Mapping[str, Any], *, purpose: str) -> dict[str, A
     }
 
 
-def _splice(raw: bytes, candidate: Mapping[str, Any]) -> bytes:
-    if candidate.get("role") == "agents-fence" or candidate.get("format") == "agents":
-        text = raw.decode("utf-8")
-        span = _pinned_fence_span(text)
-        if span is None:
-            _fail("ownership-conflict", "the live Graft fence does not match the pinned producer body")
-        start, end = span
-        if text[end:end + 1] == "\n":
-            end += 1
-        return (text[:start] + text[end:]).encode()
-    _fail("unsupported-operation", "this entry cannot be removed without rewriting unrelated bytes")
-    raise AssertionError
-
-
 def render_candidate_bytes(
     raw: bytes, candidate: Mapping[str, Any], *, vault: Path | None = None,
 ) -> bytes:
@@ -1927,8 +2044,15 @@ def render_candidate_bytes(
         _fail("unsupported-operation", "a created file is removed, not rewritten empty")
     if (candidate.get("before") or {}).get("checksum") != _sha(bytes(raw)):
         _fail("state-conflict", "live bytes differ from the captured candidate")
-    if vault is None and "backup_copy" not in candidate:
-        rendered = _splice(bytes(raw), candidate)
+    if candidate.get("backup_ref") is None:
+        rendered = None
+        if (
+            candidate.get("evidence_kind") == "manifest-deployment"
+            and candidate.get("entries") == [{"role": "agents-fence", "entry": "graft-fence"}]
+        ):
+            rendered = _archived_fence_prefix(bytes(raw))
+        if rendered is None:
+            _fail("ownership-conflict", "retirement has no attributable fence or retained original")
     else:
         original = _read_proof_backup(candidate, Path(candidate["path"]), vault)
         rendered = _retired_from_candidate(original, bytes(raw), candidate)
@@ -1938,11 +2062,9 @@ def render_candidate_bytes(
 
 
 def retirement_file_bytes(*, report: Mapping[str, Any], purpose: str, target: str, before: bytes) -> bytes:
-    """Return verified original bytes for an attributable edit.
+    """Render an attributable edit from the report and its verified evidence.
 
-    ``before`` is the live file, not a caller-supplied backup. The backup path
-    is the one already verified in the fresh report. A declared path is reread
-    only when it is a canonical regular file whose checksum matches that report.
+    ``before`` is the live file, not a caller-supplied backup.
     """
     if purpose not in _EXECUTABLE:
         _fail("invalid-argument", "retirement rendering is not executable for this purpose")
@@ -1953,15 +2075,7 @@ def retirement_file_bytes(*, report: Mapping[str, Any], purpose: str, target: st
     items = [item for item in report.get("items", []) if isinstance(item, Mapping) and item.get("path") == target]
     if candidate is None or not items or any(not item.get("write_authority") for item in items):
         _fail("ownership-conflict", "a target has an entry without write authority")
-    if candidate.get("action") == "remove-file":
-        _fail("unsupported-operation", "a created file is removed, not rewritten empty")
-    if (candidate.get("before") or {}).get("checksum") != _sha(bytes(before)):
-        _fail("state-conflict", "live bytes differ from the captured candidate")
-    original = _read_proof_backup(candidate, Path(target))
-    rendered = _retired_from_candidate(original, bytes(before), candidate)
-    if (candidate.get("desired") or {}).get("checksum") != _sha(rendered):
-        _fail("unsupported-operation", "retirement would not preserve the retained original bytes")
-    return rendered
+    return render_candidate_bytes(before, candidate)
 
 
 def _expected_file(expected: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
@@ -2111,6 +2225,23 @@ def _stat_identity(info: os.stat_result) -> list[int]:
 def _file_identity(path: Path) -> list[int] | None:
     info = _file_stat(path)
     return None if info is None else _stat_identity(info)
+
+
+def _publication_guard(
+    target: Path, observed: os.stat_result | None, mode: str | None, acl_digest: str | None,
+) -> dict[str, Any]:
+    if observed is None or f"{stat.S_IMODE(observed.st_mode):04o}" != mode:
+        _fail("state-conflict", "the publication target does not match the recorded mode")
+    if os.name == "nt":
+        native_identity = windows_permissions.file_identity(target)
+        if _file_identity(target) != _stat_identity(observed):
+            _fail("state-conflict", "the publication target changed while capturing its Windows file identity")
+        return {
+            "expected_windows_identity": native_identity,
+            "expected_windows_digest": acl_digest,
+            "expected_windows_mode": stat.S_IMODE(observed.st_mode),
+        }
+    return {"expected_posix_identity": observed}
 
 
 def _record(document: Mapping[str, Any], key: str) -> dict[str, Any]:
@@ -2274,19 +2405,13 @@ def apply_candidate(
         if not _same_value(_evidence_document(intent_path, vault), intent_document):
             _fail("binding-violation", "saved retirement intent differs from the sealed transition")
 
-    native_options: dict[str, Any] = {}
-    if os.name == "nt":
-        native_options["expected_windows_digest"] = binding["windows_acl_digest"]
-        if action == "remove-file":
-            native_options["expected_windows_mode"] = int(mode, 8)
-        else:
-            native_options.update(windows_permissions=retained, windows_mode=int(mode, 8))
-    elif action == "remove-file":
-        native_options["expected_posix_identity"] = observed
     committed = False
     try:
         if not _original_matches(target, binding, identity):
             _interrupted(receipt)
+        native_options = _publication_guard(target, observed, mode, binding.get("windows_acl_digest"))
+        if os.name == "nt" and action == "edit":
+            native_options.update(windows_permissions=retained, windows_mode=int(mode, 8))
         if action == "remove-file":
             files["remove_reference"](target, state, scope=scope, **native_options)
         else:
@@ -2431,18 +2556,23 @@ def restore_candidate(
         or (os.name == "nt" and expected.get("windows_acl_digest") != payload.get("windows_acl_digest_after"))
     ):
         _fail("state-conflict", "restore expected state does not match the receipt")
+    native_options = {}
+    if after.get("type") == "file":
+        native_options = _publication_guard(
+            allowed, _file_stat(allowed), payload["mode_after"], payload.get("windows_acl_digest_after"),
+        )
     if not _matches_after(allowed, payload):
         _fail("state-conflict", "the current target differs from the recorded post-retirement state")
     retained = _verified_backup(payload, vault, allowed)
+    mode = int(payload["mode_before"], 8)
     if os.name == "nt":
-        files["write_file"](
-            allowed, files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"]), after,
-            scope=scope, windows_permissions=retained,
-            expected_windows_digest=payload["windows_acl_digest_after"], windows_mode=int(payload["mode_before"], 8),
-        )
-        capture_windows_permissions(allowed, payload["windows_acl_digest"])
+        native_options.update(windows_permissions=retained, windows_mode=mode)
     else:
-        files["install_reference"](payload["backup_ref"], allowed, after, scope=scope)
+        native_options["posix_mode"] = mode
+    original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"])
+    files["write_file"](allowed, original, after, scope=scope, **native_options)
+    if os.name == "nt":
+        capture_windows_permissions(allowed, payload["windows_acl_digest"])
     restored = _snapshot(allowed)
     restored_mode = _mode(allowed)
     if restored != payload["before"] or restored_mode != payload["mode_before"]:

@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 from unittest import mock
 
@@ -260,12 +261,14 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             base = Path(directory).resolve()
             batch = _Batch(base, evidence_in_codex=True)
             with mock.patch.dict(os.environ, batch.environment):
-                manifest_path, apply_path = batch.apply(batch.plan(deployment_mode="init"), "plan")
+                manifest = batch.plan(deployment_mode="init")
+                manifest_path, apply_path = batch.apply(manifest, "plan")
                 smoke = batch.evidence / "deployment-smoke"
-                digest = hashlib.sha256(str(batch.root).encode("utf-8")).hexdigest()
+                digest = hashlib.sha256(f"{manifest['manifest_id']}\0{batch.root}".encode("utf-8")).hexdigest()
+                project_smoke = smoke / digest
                 for output in (
                     smoke, smoke / "another-scope.json",
-                    smoke / digest / "receipt.json", batch.codex / "AGENTS.md",
+                    project_smoke / "receipt.json", batch.codex / "AGENTS.md",
                 ):
                     with self.subTest(output=output):
                         before = snapshot(base)
@@ -274,10 +277,10 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                         self.assertEqual(failure.exception.code, "private-scope")
                         self.assertEqual(snapshot(base), before)
                         self.assertFalse(smoke.exists())
-                (smoke / digest).mkdir(mode=0o700, parents=True)
+                project_smoke.mkdir(mode=0o700, parents=True)
                 before = snapshot(base)
                 with self.assertRaises(ContractError) as failure:
-                    batch.load(manifest_path, apply_path, smoke / digest / "receipt.json")
+                    batch.load(manifest_path, apply_path, project_smoke / "receipt.json")
                 self.assertEqual(failure.exception.code, "private-scope")
                 self.assertEqual(snapshot(base), before)
 
@@ -311,6 +314,19 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self._assert_reserved_by_deploy_and_reconcile(
                     batch, manifest_path, apply_path, path, mode="init",
                 )
+
+    def test_deploy_and_reconcile_reserve_absent_codex_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve(), evidence_in_codex=True)
+            with mock.patch.dict(os.environ, batch.environment):
+                mode = "init-projects"
+                manifest_path, apply_path = batch.apply(batch.plan(deployment_mode=mode), "plan")
+                for name in ("config.toml", "hooks.json", "CONFIG.TOML"):
+                    path = batch.codex / name
+                    self.assertFalse(path.exists())
+                    self._assert_reserved_by_deploy_and_reconcile(
+                        batch, manifest_path, apply_path, path, mode=mode,
+                    )
 
     def test_deploy_and_reconcile_reserve_predecessor_source_backup_subtree(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -350,6 +366,36 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                         self.assertFalse((batch.evidence / "deployment-smoke").exists())
                         path.write_bytes(original)
 
+    def test_isolated_dependencies_are_required_before_deploy_or_reconcile_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            isolated = base / "without-dependencies"
+            venv.EnvBuilder().create(isolated)
+            python = isolated / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            for mode in ("init", "init-projects"):
+                with self.subTest(mode=mode):
+                    scope = base / mode
+                    scope.mkdir()
+                    batch = _Batch(scope)
+                    output = batch.evidence / "deployment.json"
+                    with mock.patch.dict(os.environ, batch.environment):
+                        manifest_path, apply_path = batch.apply(batch.plan(deployment_mode=mode), "plan")
+                        context = batch.load(manifest_path, apply_path, output, mode=mode)
+                        before = snapshot(scope)
+                        with (
+                            mock.patch.object(sys, "executable", str(python)),
+                            self.assertRaises(ContractError) as refusal,
+                        ):
+                            if mode == "init":
+                                execute_migration_deployment(context)
+                            else:
+                                reconcile_deployment(
+                                    manifest_path, apply_path, batch.evidence / "missing.json",
+                                    output, confirmed=True,
+                                )
+                    self.assertEqual(refusal.exception.code, "isolated-dependencies-unavailable")
+                    self.assertEqual(snapshot(scope), before)
+
     def test_initial_project_only_zero_write_deployment_smokes_and_verifies(self):
         with tempfile.TemporaryDirectory() as directory:
             batch = _Batch(Path(directory).resolve())
@@ -376,6 +422,43 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 verified, code = verify_migration(manifest_path, apply_path, output)
                 self.assertEqual(code, 0, verified)
                 self.assertEqual({path: snapshot(path) for path in before}, before)
+
+    def test_no_touch_drift_after_smoke_blocks_deployment_publication(self):
+        from onboard import PROJECT_AGENTS_TEMPLATE
+        from sbtd_deployment_smoke import run_project_smoke
+
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            template = PROJECT_AGENTS_TEMPLATE.read_bytes()
+            batch.agents.write_bytes(template)
+            hashes_path = batch.root / ".trellis/.template-hashes.json"
+            hashes = json.loads(hashes_path.read_bytes())
+            hashes["hashes"]["AGENTS.md"] = hashlib.sha256(batch.foreign).hexdigest()
+            hashes_path.write_bytes(json.dumps(hashes).encode("utf-8"))
+            drift = template + b"\nConcurrent operator edit.\n"
+
+            def edit_after_smoke(*args, **kwargs):
+                refs = run_project_smoke(*args, **kwargs)
+                batch.agents.write_bytes(drift)
+                return refs
+
+            with mock.patch.dict(os.environ, batch.environment):
+                mode = "init-projects"
+                manifest = batch.plan(deployment_mode=mode)
+                project = manifest["payload"]["projects"][0]
+                self.assertIsNotNone(project.get("agents_no_touch"))
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                output = batch.evidence / "deployment.json"
+                context = batch.load(manifest_path, apply_path, output, mode=mode)
+                before = {path: snapshot(path) for path in (batch.home, batch.vault)}
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=edit_after_smoke):
+                    result, code = execute_migration_deployment(context)
+                    self.assertEqual((code, result["status"]), (5, "failed"), result)
+            self.assertEqual(result["operationResults"], [])
+            self.assertIsNone(result["deploymentEvidence"])
+            self.assertFalse(output.exists())
+            self.assertEqual(batch.agents.read_bytes(), drift)
+            self.assertEqual({path: snapshot(path) for path in before}, before)
 
     def test_zero_apply_predecessor_can_plan_and_deploy_project_successor(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -461,6 +544,38 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(batch.agents.read_bytes(), batch.foreign)
                 self.assertEqual(snapshot(batch.home), home_before)
 
+    def test_followup_reuses_private_evidence_root_without_touching_predecessor_reports(self):
+        from tests.test_sbtd_followup_batch import FollowupMigration, assert_proof_intact
+
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            fixture.environment.update(PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"))
+            fixture.build()
+            proof = fixture.predecessor_proof()
+            fixture.followup_evidence = fixture.evidence
+            followup = fixture.plan_followup()
+            applied, code, manifest_path = fixture.apply_followup(followup, name="followup-manifest.json")
+            self.assertEqual(code, 0, applied)
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            apply_path = fixture.evidence / f"apply-{apply_id}.json"
+            deployed, code, output = fixture.deploy_followup(
+                manifest_path, apply_path, output_name="followup-deployment.json",
+            )
+            self.assertEqual(code, 0, deployed)
+            digest = hashlib.sha256(f"{followup['manifest_id']}\0{fixture.root}".encode("utf-8")).hexdigest()
+            batch_dir = fixture.evidence / "deployment-smoke" / digest
+            for ref in deployed["projects"][0]["report_refs"]:
+                self.assertTrue(Path(ref["path"]).is_relative_to(batch_dir))
+            assert_proof_intact(self, proof)
+
+            output.unlink()
+            with mock.patch.dict(os.environ, fixture.environment):
+                observed = reconcile_deployment(
+                    manifest_path, apply_path, output, fixture.evidence / "observed.json", confirmed=True,
+                )
+            self.assertEqual(observed["evidence"]["payload"]["status"], "succeeded")
+            assert_proof_intact(self, proof)
+
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -475,13 +590,13 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             unchanged = snapshot(base)
             with self.assertRaises(ContractError) as raised:
                 _check_followup_predecessor_outcomes(chain, overwritten=())
-            self.assertEqual(raised.exception.code, "unsupported-in-rc.3")
+            self.assertEqual(raised.exception.code, "version-conflict")
             with (
                 mock.patch("sbtd_migration._LINEAGE_PUBLIC_KEY", built["public"]),
                 mock.patch("sbtd_migration._LINEAGE_DOCUMENT", built["pair"]),
                 self.assertRaises(ContractError) as incomplete,
             ):
-                _check_followup_predecessor_outcomes(chain, overwritten=(), bind_historical=True)
+                _check_followup_predecessor_outcomes(chain, overwritten=())
             self.assertEqual(incomplete.exception.code, "followup-conflict")
             self.assertEqual(snapshot(base), unchanged)
 

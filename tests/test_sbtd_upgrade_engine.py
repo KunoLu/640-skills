@@ -101,7 +101,7 @@ def _decision(classification, choice):
     return "blocked"
 
 
-def build_inventory(scope, *, package_root=None):
+def build_inventory(scope, *, package_root=None, completed_targets=()):
     root = _root(package_root)
     spec = _spec(root)
     decisions = scope.get("decisions", {})

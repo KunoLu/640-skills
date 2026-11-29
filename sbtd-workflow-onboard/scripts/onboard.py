@@ -665,14 +665,19 @@ def resolve_project_roots(
     return roots
 
 
-def native_git_argv(root: Path, *arguments: str, path: str | None = None) -> tuple[str, ...]:
+def native_git_argv(
+    root: Path, *arguments: str, path: str | None = None, prefer_path: bool = False,
+) -> tuple[str, ...]:
     """Select a native Git outside the checkout; never dispatch a PATH wrapper."""
     from onboard_contracts import _path_contains
 
     search = os.environ.get("PATH", "") if path is None else path
     directories = search.split(os.pathsep)
     if os.name == "posix":
-        directories[:0] = ["/usr/bin", "/bin"]
+        if prefer_path:
+            directories.extend(("/usr/bin", "/bin"))
+        else:
+            directories[:0] = ["/usr/bin", "/bin"]
     name = "git.exe" if os.name == "nt" else "git"
     for directory in directories:
         folder = Path(directory)
@@ -4293,6 +4298,27 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
     return results
 
 
+def check_skill_replacement_targets(targets: list[Path]) -> None:
+    """A replaceable Skill must not contain a host's active configuration."""
+    from onboard_contracts import ContractError, _path_contains
+    from sbtd_omp_sources import active_omp_agent_dir
+
+    try:
+        existing = [str(target.resolve()) for target in targets if target.is_dir()]
+        if not existing:
+            return
+        omp = Path(str(active_omp_agent_dir(home=user_home(), environ=os.environ)["agent_dir"]))
+        codex = default_codex_home()
+        protected = {str(path.resolve()) for path in (
+            codex, codex / "config.toml", codex / "hooks.json", omp, omp / "mcp.json", omp / ".mcp.json",
+        )}
+    except (ContractError, OSError, RuntimeError, ValueError):
+        raise OSError("Active host configuration paths could not be checked before Skill replacement.") from None
+    for physical in protected:
+        if any(_path_contains(target, physical) for target in existing):
+            raise OSError("A selected Skill replacement overlaps the active host configuration directory.")
+
+
 def execute_external_skill_install(
     args: argparse.Namespace, selected: list[str], target_dir: Path
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
@@ -4300,6 +4326,7 @@ def execute_external_skill_install(
     transaction: dict[str, object]
     retained: list[str] = []
     try:
+        check_skill_replacement_targets([target_dir / name for name in selected])
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
         staging = stage_external_skills(selected, resolved, target_dir)
@@ -5497,6 +5524,7 @@ def install_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
 
 
     try:
+        check_skill_replacement_targets(caveman_family_dirs(global_skills_dir))
         return _install_caveman_payload_staged(global_skills_dir, result)
     except (OSError, shutil.Error) as exc:
         # Staging-directory creation/cleanup, staged reads and the source scan
@@ -5559,6 +5587,7 @@ def _install_caveman_payload_staged(
             return result
 
         target_family = caveman_family_dirs(global_skills_dir)
+        check_skill_replacement_targets(target_family)
         symlink_error = caveman_payload_symlink_error(global_skills_dir)
         if symlink_error is not None or any(
             target.is_symlink() for target in target_family
@@ -6173,16 +6202,15 @@ def run_project_command(
 ) -> subprocess.CompletedProcess[str] | None:
     try:
         if native_git:
+            inherited = os.environ if env is None else env
             env = {
-                key: value for key, value in (os.environ if env is None else env).items()
+                key: value for key, value in inherited.items()
                 if not key.upper().startswith("GIT_")
+                or key.upper() in {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"}
             }
-            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""))
+            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""), prefer_path=True)
             cwd = Path(argv[0]).parent
-            env.update(
-                PATH=str(cwd), GIT_TERMINAL_PROMPT="0",
-                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-            )
+            env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
         else:
             argv = subprocess_command(command)
         return subprocess.run(
@@ -7193,6 +7221,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if mode == "plan":
         plan_payload["plannedAction"] = planned_action
     retirement = execution = None
+    developer_plan = build_developer_plan(args)
     if mode in {"plan", "reset"}:
         from sbtd_onboard_retirement import preview
 
@@ -7211,7 +7240,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
         retirement, execution, suppressed = preview(
             args, action=planned_action, operations=operations, skills_root=global_skills_dir,
             home=user_home(), environ=os.environ, plan_entries=plan_payload["operations"],
-            other_directory_targets=other_directory_targets,
+            other_directory_targets=other_directory_targets, developer_plan=developer_plan,
         )
         plan_payload["graftRetirement"] = retirement
         if suppressed:
@@ -7219,7 +7248,6 @@ def run(mode: str, args: argparse.Namespace) -> int:
             plan_payload["operations"] = [
                 row for index, row in enumerate(plan_payload["operations"]) if index not in suppressed
             ]
-    developer_plan = build_developer_plan(args)
     if developer_plan is not None:
         plan_payload["developerPlan"] = developer_plan
     if mode in {"init", "reset"}:

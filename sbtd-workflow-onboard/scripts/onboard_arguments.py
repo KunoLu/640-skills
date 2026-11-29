@@ -163,7 +163,7 @@ _CLEANUP_LEGACY_PHASES = ("plan", "apply", "rollback")
 _CLEANUP_LEGACY_RULES = {
     "plan": (("projects_root", "backup_root"), ("global_skills_dir", "retirement_evidence", "json")),
     "apply": (("plan",), ("cleanup_receipt", "confirm_cleanup", "json")),
-    "rollback": (("plan", "cleanup_receipt", "confirm_cleanup"), ("json",)),
+    "rollback": (("plan", "cleanup_receipt"), ("confirm_cleanup", "json")),
 }
 _CLEANUP_LEGACY_VALUE_OPTIONS = (
     "projects_root",

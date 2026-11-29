@@ -777,6 +777,13 @@ class CleanupLegacyPhaseTests(ParseErrorAssertions):
         self.assertEqual(args.phase, "apply")
         self.assertIsNone(args.confirm_cleanup)
 
+    def test_rollback_leaves_missing_confirmation_to_runtime_gate(self) -> None:
+        base = ["cleanup-legacy", "--phase", "rollback", "--plan", "/private/plan.json"]
+        self.assert_parse_error(base)
+        args = parse_workflow_args(base + ["--cleanup-receipt", "/private/receipt.json", "--json"])
+        self.assertEqual(args.phase, "rollback")
+        self.assertIsNone(args.confirm_cleanup)
+
     def test_plan_rejects_execution_confirmation(self) -> None:
         self.assert_parse_error(
             [

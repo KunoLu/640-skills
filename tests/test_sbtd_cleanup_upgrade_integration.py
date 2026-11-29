@@ -43,7 +43,8 @@ from test_sbtd_migration_cleanup import (
 
 class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def _run_transition(
-        self, *, reconciled: bool, late_drift: str | None = None, mixed_layout: bool = False
+        self, *, reconciled: bool, late_drift: str | None = None, mixed_layout: bool = False,
+        zero_apply: bool = False,
     ) -> None:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -69,6 +70,12 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             pair = installed / "assets" / "runtime-lineage.json"
             pair.unlink()
             fixture = VerifiedMigration(base)
+            if zero_apply:
+                (fixture.root / ".trellis/.developer").unlink()
+                shutil.rmtree(fixture.root / ".codex")
+                (fixture.root / ".trellis/.template-hashes.json").write_bytes(
+                    b'{"__version":2,"hashes":{}}'
+                )
             upgrade_vault = base / "upgrade-vault"
             require_private_directory(upgrade_vault, create=True)
             with (
@@ -80,6 +87,10 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 _fake_vendor_adapter(),
             ):
                 fixture.build()
+                if zero_apply:
+                    applied = json.loads(fixture.apply_path.read_bytes())
+                    self.assertEqual(applied["payload"]["status"], "applied")
+                    self.assertFalse(migration._result_index(applied))
                 if reconciled:
                     predecessor = fixture.manifest["payload"]["tool_versions"]["onboard"]
                     source.write_bytes(source.read_bytes() + b"\n# accepted observer successor\n")
@@ -259,6 +270,9 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
     def test_completed_batch_exits_through_native_upgrade_without_new_signature(self) -> None:
         self._run_transition(reconciled=False)
+
+    def test_zero_apply_batch_exits_through_native_upgrade_without_new_signature(self) -> None:
+        self._run_transition(reconciled=False, zero_apply=True)
 
     def test_native_upgrade_cannot_authorize_mixed_previous_runtime_layout(self) -> None:
         self._run_transition(reconciled=False, mixed_layout=True)

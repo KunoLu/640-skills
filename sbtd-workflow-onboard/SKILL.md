@@ -301,7 +301,7 @@ python scripts/onboard.py plan --action reset --platform codex --projects-root /
 # After reviewing the plan, set RETIREMENT_ID to graftRetirement.confirmationId.
 python scripts/onboard.py reset --platform codex --projects-root /abs/one \
   --retirement-backup-root /abs/private-vault --retirement-evidence /abs/private-vault/evidence.json \
-  --confirm-retirement "${RETIREMENT_ID:?}" --yes
+  --confirm-retirement "${RETIREMENT_ID:?}" --yes --json
 ```
 
 The preview does not write. `--confirm-retirement` must be the displayed digest. `--yes` alone does not authorize retirement. See [Host Wiring and Deployment](REFERENCE.md#codex-and-omp-wiring-and-deployment).

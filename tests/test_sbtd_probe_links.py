@@ -537,7 +537,13 @@ class IsolatedProbeProtocolTests(_LinksCase):
         config.parent.mkdir(parents=True)
         config.write_text(
             "[mcp_servers.unrelated]\n"
-            f"command = {json.dumps(str(parent / 'unrelated'))}\n",
+            f"command = {json.dumps(str(parent / 'unrelated'))}\n"
+            "[mcp_servers.filesystem]\n"
+            'command = "npx"\n'
+            f"args = {json.dumps(['-y', '@modelcontextprotocol/server-filesystem', str(parent)])}\n"
+            "[mcp_servers.script]\n"
+            'command = "python"\n'
+            f"args = {json.dumps(['server.py', str(parent / 'sbtd_graft_entry.py')])}\n",
             encoding="utf-8",
         )
         rig = _Rig(self, ["alpha"]).install()
@@ -553,10 +559,13 @@ class IsolatedProbeProtocolTests(_LinksCase):
         project.mkdir()
         document = {"mcpServers": {"sbtd-graft": {"command": "fixture-only"}}}
         host = _omp_host(self.base, _runtime(self.base), root, project)
+        second = self.base / "second-project"
+        second.mkdir()
+        host["project_roots"].append(str(second))
         rig = _Rig(self, ["alpha"]).install()
-        for relative in (".omp/.mcp.json", ".claude/.mcp.json", ".claude/mcp.json"):
+        for relative in (".omp/mcp.json", ".omp/.mcp.json", ".claude/.mcp.json", ".claude/mcp.json"):
             with self.subTest(source=relative):
-                config = project / relative
+                config = second / relative
                 config.parent.mkdir(exist_ok=True)
                 config.write_text(json.dumps(document), encoding="utf-8")
                 (entry,) = hosts.verify_hosts({"hosts": [host], "skills_roots": [str(root)]}, probe=True)["hosts"]

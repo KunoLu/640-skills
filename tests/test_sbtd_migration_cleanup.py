@@ -132,6 +132,12 @@ class VerifiedMigration:
             "USERPROFILE": str(self.home),
             "CODEX_HOME": str(self.home / ".codex"),
             "AGENT_SKILLS_DIR": str(self.home / ".agent/skills"),
+            "PI_CODING_AGENT_DIR": "",
+            "PI_CONFIG_DIR": ".omp",
+            "OMP_PROFILE": "default",
+            "PI_PROFILE": "default",
+            "PI_CONFIG_FILES": "",
+            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
         }
         self.manifest: dict[str, Any] = {}
         self.manifest_path = self.evidence / "manifest.json"
@@ -140,7 +146,7 @@ class VerifiedMigration:
         self.verification_path = self.evidence / "verification.json"
         self.verification: dict[str, Any] = {}
 
-    def build(self) -> None:
+    def prepare(self, *, deployment_mode: str | None) -> None:
         with mock.patch.dict(os.environ, self.environment):
             self.manifest = plan_migration(
                 list(self.roots),
@@ -148,6 +154,7 @@ class VerifiedMigration:
                 "fixture-custodian",
                 None,
                 tool_versions=runtime_versions(),
+                deployment_mode=deployment_mode,
             )
             self.manifest_path.write_bytes(canonical_json_bytes(self.manifest))
             applied, apply_code = apply_migration(
@@ -155,9 +162,24 @@ class VerifiedMigration:
             )
             if apply_code != 0:
                 raise AssertionError(f"apply failed: {applied}")
-            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
-            self.apply_path = self.evidence / f"apply-{apply_id}.json"
-            self.save_synthetic_deployment(apply_id)
+            self.apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            self.apply_path = self.evidence / f"apply-{self.apply_id}.json"
+
+    def build(self, *, shared_deployment=False) -> None:
+        self.prepare(deployment_mode="init" if shared_deployment else "init-projects")
+        with mock.patch.dict(os.environ, self.environment):
+            if shared_deployment:
+                from sbtd_deployment import execute_migration_deployment, load_deployment_context
+
+                context = load_deployment_context(
+                    self.manifest_path, self.apply_path, self.deployment_path,
+                    previous_path=None, mode="init", roots=self.roots, hooks_authorized=False,
+                )
+                deployed, code = execute_migration_deployment(context)
+                if code != 0:
+                    raise AssertionError(f"deployment failed: {deployed}")
+            else:
+                self.save_synthetic_deployment(self.apply_id)
             verified, verify_code = verify_migration(
                 self.manifest_path,
                 self.apply_path,
@@ -254,7 +276,7 @@ class VerifiedMigration:
             if fake_vendor
             else nullcontext()
         )
-        with vendor:
+        with mock.patch.dict(os.environ, self.environment), vendor:
             return cleanup_migration(
                 self.manifest_path,
                 self.apply_path,
@@ -492,7 +514,7 @@ class CleanupMigrationTests(unittest.TestCase):
                 snapshot(skill),
                 sbtd_migration_plan._ownership_pins()["skills"]["trellis-workflow"],
             )
-            fixture.build()
+            fixture.build(shared_deployment=True)
             envelope, code = fixture.cleanup(
                 confirm_cleanup=fixture.verification["verification_id"]
             )
@@ -521,7 +543,7 @@ class CleanupMigrationTests(unittest.TestCase):
             )
             from sbtd_migration_files import remove_reference as real_remove
 
-            fixture.build()
+            fixture.build(shared_deployment=True)
 
             def refuse_skill(path, expected, *, scope):
                 if Path(path) == skill:
@@ -782,7 +804,7 @@ class CleanupMigrationTests(unittest.TestCase):
             (skill / "SKILL.md").write_text(
                 "---\nname: trellis-channel\n---\n# different 1.0.x bytes\n"
             )
-            fixture.build()
+            fixture.build(shared_deployment=True)
             first, code = fixture.cleanup(
                 confirm_cleanup=fixture.verification["verification_id"]
             )

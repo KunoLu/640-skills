@@ -29,7 +29,9 @@ from sbtd_cleanup_targets import (
     strict_json_object,
 )
 from sbtd_migration_files import (
+    _canonical,
     _is_reparse,
+    _lstat,
     _tree_entries,
     assert_private_file,
     backup_reference,
@@ -43,6 +45,7 @@ from sbtd_migration_files import (
     write_file,
 )
 from sbtd_project import TaskDataError
+from sbtd_upgrade_paths import paths_overlap
 
 
 def _fail(code: str, message: str) -> NoReturn:
@@ -69,10 +72,17 @@ _VENDOR_OVERLAP_UNPROVEN = (
     "The vendor footprint overlaps another cleanup target without a bound transition for that target. "
     "Separate those cleanup targets and plan again."
 )
-_VENDOR_REFUSALS = {
+_WINDOWS_ROLLBACK_ACL_UNPROVEN = (
+    "Windows rollback requires bound native ACL evidence for every restored target. "
+    "Preserve the private backups for manual reconciliation."
+)
+_CLOSED_EXECUTION = "Rollback closed this cleanup plan. Preview and confirm a fresh plan after proven rollback."
+_PREFLIGHT_REFUSALS = {
     "vendor-mode-unproven": _VENDOR_MODE_UNPROVEN,
     "vendor-overlap-unproven": _VENDOR_OVERLAP_UNPROVEN,
     "windows-retirement-vendor-overlap": _WINDOWS_VENDOR_OVERLAP,
+    "windows-rollback-acl-unproven": _WINDOWS_ROLLBACK_ACL_UNPROVEN,
+    "cleanup-plan-closed": _CLOSED_EXECUTION,
 }
 
 
@@ -109,6 +119,13 @@ def _mode_text(path: Path) -> str | None:
     if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
         return None
     return f"{stat.S_IMODE(info.st_mode):04o}"
+
+
+def _posix_live_file(path: Path, mode: str) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or f"{stat.S_IMODE(info.st_mode):04o}" != mode:
+        _fail("state-conflict", "the live file mode changed before staging")
+    return info
 
 
 def _descendant_modes_digest(root: Path) -> str:
@@ -231,11 +248,7 @@ def _inspect_graft(
         # selected path sealed so a newly present overlap still blocks apply.
         for config in configs:
             path = Path(config["path"])
-            if any(path.is_relative_to(root) or root.is_relative_to(path) for root in projects):
-                try:
-                    _safe_path(path).lstat()
-                except FileNotFoundError:
-                    continue
+            if _lstat(path) is not None and any(paths_overlap(path, root) for root in projects):
                 _fail("scope-conflict", "a selected retirement config overlaps a project")
         reports.extend([
             module.inspect_retirement(selections={**selections, "projects": []}, evidence=list(evidence)),
@@ -393,10 +406,15 @@ def _cleanup_selections(
     home = _home(environ)
     selections = []
     for host in ("codex", "omp"):
-        bound = [
-            {"role": item["role"], "path": str(_safe_path(Path(item["path"])))}
-            for item in _domain_paths(host, home, environ)
-        ]
+        bound = []
+        for item in _domain_paths(host, home, environ):
+            path = Path(item["path"])
+            if item["role"] == "codex-hooks":
+                # Only observe the hook entry; retirement reports an unsafe leaf without following it.
+                _canonical(path.parent)
+            else:
+                _safe_path(path)
+            bound.append({"role": item["role"], "path": str(path)})
         selections.append(
             {
                 "host": host,
@@ -769,6 +787,38 @@ def _read_document(
     return document
 
 
+def _rollback_paths(vault: Path, plan_id: str) -> tuple[Path, Path]:
+    stem = f"cleanup-legacy-rollback-{plan_id}"
+    return vault / f"{stem}.intent.json", vault / f"{stem}.json"
+
+
+def _require_open_execution(vault: Path, plan_id: str) -> None:
+    if any(_lstat(path) is not None for path in _rollback_paths(vault, plan_id)):
+        _fail("cleanup-plan-closed", _CLOSED_EXECUTION)
+
+
+def _reset_plan_id(payload: dict[str, Any], vault: Path) -> str:
+    # Keep unchanged failed attempts retryable. Only a proven rollback rolls
+    # the same sealed scope forward; its earlier confirmations remain closed.
+    payload.pop("previous_rollback_id", None)
+    while True:
+        plan_id = _digest(payload)
+        intent_path, completion_path = _rollback_paths(vault, plan_id)
+        if _lstat(completion_path) is None:
+            _require_open_execution(vault, plan_id)
+            return plan_id
+        intent = _read_document(intent_path, "intent_id", vault=vault)
+        completed = _read_document(completion_path, "rollback_id", vault=vault)
+        binding = intent["payload"]
+        if (
+            set(binding) != {"plan_id", "cleanup_receipt_id"}
+            or binding["plan_id"] != plan_id
+            or completed["payload"] != {**binding, "intent_id": intent["intent_id"]}
+        ):
+            _fail("binding-violation", "rollback completion does not match its plan and intent")
+        payload["previous_rollback_id"] = completed["rollback_id"]
+
+
 def _render(candidate: Mapping[str, Any], raw: bytes, *, vault: Path) -> bytes:
     graft = _graft_candidate(candidate)
     if graft is not None:
@@ -1139,6 +1189,8 @@ def _validate_retirement(
     ):
         _fail("blocked-target", "a retirement-only plan cannot carry other cleanup")
     vault = require_private_directory(Path(payload["backup_root"]))
+    if plan["plan_id"] != _reset_plan_id(dict(payload), vault):
+        _fail("binding-violation", "reset execution is not bound to the current rollback history")
     _check_candidate_paths(plan, vault)
     _recheck_graft(plan, purpose="reset", done=done, environ=environ)
     for candidate in _all_candidates(plan):
@@ -1380,6 +1432,7 @@ def _previous_receipt(
     candidates = _all_candidates(plan)
     by_path = {item["path"]: item for item in candidates}
     results = {}
+    previous = None
     if path is not None:
         if not _safe_path(path).is_relative_to(vault):
             _fail("scope-conflict", "cleanup receipt is outside the plan vault")
@@ -1499,7 +1552,7 @@ def _previous_receipt(
             )
     for transition in progressed.values():
         _retired_matches(transition, check_mode="mode_after" in transition)
-    return results, done, progressed, vendor_rows
+    return results, done, progressed, vendor_rows, previous["receipt_id"] if previous else None
 
 
 def _rejection(phase: str, reason: str, code: int = 2):
@@ -1533,10 +1586,11 @@ def apply_cleanup_legacy(
             )
         if confirm_cleanup != plan["plan_id"]:
             _fail("confirmation-required", "confirm this plan_id before cleanup")
+        _require_open_execution(vault, plan["plan_id"])
         # rc.2 cleanup had byte/state receipts, with no modes and no Graft
         # retirement scope. Resume only that already-sealed, non-Graft work.
         legacy_retry = cleanup_receipt_path is not None and "graftRetirement" not in plan["payload"]
-        results, done, progressed, _vendor_rows = _previous_receipt(
+        results, done, progressed, _vendor_rows, _receipt_id = _previous_receipt(
             cleanup_receipt_path, plan, vault, environ, legacy_retry=legacy_retry,
         )
         _validate_scope(plan, done, progressed, environ, legacy_retry=legacy_retry)
@@ -1555,7 +1609,7 @@ def apply_cleanup_legacy(
             if details.get("retirement_intent"):
                 envelope["cleanup_legacy"]["retirement_intent"] = details["retirement_intent"]
             return envelope, code
-        return _rejection("apply", _VENDOR_REFUSALS.get(
+        return _rejection("apply", _PREFLIGHT_REFUSALS.get(
             getattr(error, "code", None), "cleanup confirmation, scope, identity or evidence validation failed",
         ))
     from sbtd_migration import _prepare_backup_parent
@@ -1619,10 +1673,12 @@ def apply_cleanup_legacy(
                 **({"descendant_modes_digest_before": descendant_modes_before[item["path"]]}
                    if item["path"] in descendant_modes_before else {}),
             }, vault, Path(item["path"]))
-    except (contracts.ContractError, TaskDataError, OSError):
+    except (contracts.ContractError, TaskDataError, OSError) as error:
         envelope, code = _rejection(
             "apply", "backup preservation failed; no cleanup execution started", 3
         )
+        if retained := getattr(error, "retained_refs", None):
+            envelope["cleanup_legacy"]["retained_refs"] = retained
         if reset:
             envelope["writes"] = _retirement_writes(results)
         return envelope, code
@@ -1639,6 +1695,7 @@ def apply_cleanup_legacy(
         for path, mode in modes_before.items()
         if path not in progressed or "mode_after" in progressed[path]
     }
+    retained = None
     for index, item in enumerate(candidates):
         if item["path"] in done:
             continue
@@ -1714,23 +1771,32 @@ def apply_cleanup_legacy(
                 remove_reference(path, current_states[str(path)], scope=path.parent)
             else:
                 original = read_file(Path(backups[str(path)]["path"]), item["before"])
-                native_options = {}
+                file_options = {}
+                live_mode = current_modes.get(str(path))
                 if native:
                     from sbtd_retirement import retained_windows_permissions
+                    from sbtd_retirement_permissions import file_identity
 
-                    native_options = {
+                    file_options = {
+                        "expected_windows_identity": file_identity(path),
+                        "expected_windows_digest": row["windows_acl_digest"],
+                        "expected_windows_mode": int(live_mode, 8),
                         "windows_permissions": retained_windows_permissions(
                             backups[str(path)], row["windows_acl_digest"], vault=vault,
                         ),
-                        "expected_windows_digest": row["windows_acl_digest"],
-                        "windows_mode": int(row["mode_before"], 8),
+                        "windows_mode": int(live_mode, 8),
+                    }
+                elif os.name == "posix" and live_mode is not None:
+                    file_options = {
+                        "expected_posix_identity": _posix_live_file(path, live_mode),
+                        "posix_mode": int(live_mode, 8),
                     }
                 write_file(
                     path,
                     _render(item, original, vault=vault),
                     current_states[str(path)],
                     scope=path.parent,
-                    **native_options,
+                    **file_options,
                 )
             row["after"] = snapshot(path)
             row["mode_after"] = (
@@ -1751,6 +1817,9 @@ def apply_cleanup_legacy(
             row["status"] = "succeeded"
         except (contracts.ContractError, TaskDataError, OSError, ValueError) as error:
             row["error"] = getattr(error, "code", "operation-failed")
+            retained = getattr(error, "retained_refs", None)
+            if retained:
+                row["retained_refs"] = retained
             if native:
                 row.pop("windows_acl_digest_after", None)
             try:
@@ -1787,6 +1856,8 @@ def apply_cleanup_legacy(
             3,
         )
         envelope["plan_id"] = plan["plan_id"]
+        if retained:
+            envelope["cleanup_legacy"]["retained_refs"] = retained
         if reset:
             envelope["writes"] = _retirement_writes(results)
         return envelope, code
@@ -1800,6 +1871,8 @@ def apply_cleanup_legacy(
         ],
         "cleanup_legacy": {"receipt": receipt, "receipt_path": str(destination)},
     }
+    if retained:
+        envelope["cleanup_legacy"]["retained_refs"] = retained
     if reset:
         # Not the composed confirmation digest shown beside ordinary template writes.
         envelope["purpose"] = "retirement-reset"
@@ -1876,7 +1949,7 @@ def plan_reset_retirement(
     payload = _retirement_payload(
         selected, bound, fresh, view, sealed, vault=vault_path, stop=stop
     )
-    plan_id = _digest(payload)
+    plan_id = _reset_plan_id(payload, vault_path) if sealed and vault_path is not None else _digest(payload)
     plan = {"schema_version": 1, "payload": payload, "plan_id": plan_id}
     status = "blocked" if stop else ("planned" if sealed else "nothing-to-clean")
     preview = {
@@ -1918,7 +1991,8 @@ def plan_reset_retirement(
             "receipt_id": None,
         }
     applied, _code = apply_cleanup_legacy(destination, confirm_cleanup=plan_id, environ=environ)
-    receipt = applied.get("cleanup_legacy", {}).get("receipt") or {}
+    evidence = applied.get("cleanup_legacy", {})
+    receipt = evidence.get("receipt") or {}
     return {
         "mode": "cleanup-legacy",
         "phase": "apply",
@@ -1927,10 +2001,11 @@ def plan_reset_retirement(
         "plan_id": plan_id,
         "retirement_plan_id": plan_id,
         "plan_path": str(destination),
-        "receipt_path": applied.get("cleanup_legacy", {}).get("receipt_path"),
+        "receipt_path": evidence.get("receipt_path"),
         "receipt_id": receipt.get("receipt_id"),
         "graftRetirement": view,
         "writes": applied.get("writes", False),
+        **({"retained_refs": evidence["retained_refs"]} if "retained_refs" in evidence else {}),
         **({"reason": applied["reason"]} if "reason" in applied else {}),
     }
 
@@ -2050,6 +2125,8 @@ def _preflight_restore_row(
     kind = candidate.get("kind")
     graft = _graft_candidate(candidate)
     native = os.name == "nt" and graft is not None
+    if os.name == "nt" and not native:
+        _fail("windows-rollback-acl-unproven", _WINDOWS_ROLLBACK_ACL_UNPROVEN)
     if row.get("retirement_receipt"):
         if kind != "graft-retire" or str(path) not in allowed:
             _fail(
@@ -2125,25 +2202,34 @@ def _restore_retired(row: Mapping[str, Any], vault: Path, target: Path, *, nativ
             scope=path.parent,
         )
     elif row["before"]["type"] == "file":
-        native_options = {}
         if native:
             from sbtd_retirement import retained_windows_permissions
+            from sbtd_retirement_permissions import file_identity
 
-            if _mode_text(path) != row["mode_after"]:
-                _fail("state-conflict", "retirement target mode changed during rollback")
-            native_options = {
+            live_options = {}
+            if row["after"]["type"] == "file":
+                live_options = {
+                    "expected_windows_identity": file_identity(path),
+                    "expected_windows_digest": row["windows_acl_digest_after"],
+                    "expected_windows_mode": int(row["mode_after"], 8),
+                }
+            file_options = {
+                **live_options,
                 "windows_permissions": retained_windows_permissions(
                     row["backup_ref"], row["windows_acl_digest"], vault=vault,
                 ),
-                "expected_windows_digest": row["windows_acl_digest_after"],
                 "windows_mode": int(row["mode_before"], 8),
             }
+        else:
+            file_options = {"posix_mode": int(row["mode_before"], 8)}
+            if row["after"]["type"] == "file":
+                file_options["expected_posix_identity"] = _posix_live_file(path, row["mode_after"])
         write_file(
             path,
             read_file(Path(row["backup_ref"]["path"]), row["before"]),
             row["after"],
             scope=path.parent,
-            **native_options,
+            **file_options,
         )
     else:
         _fail("unsupported-operation", "rollback cannot restore this retired resource")
@@ -2151,11 +2237,6 @@ def _restore_retired(row: Mapping[str, Any], vault: Path, target: Path, *, nativ
         from sbtd_retirement import capture_windows_permissions
 
         capture_windows_permissions(path, row["windows_acl_digest"])
-    elif row["before"]["type"] != "absent":
-        mode = row.get("mode_before")
-        if not isinstance(mode, str):
-            _fail("state-conflict", "rollback has no recorded pre-retirement mode")
-        os.chmod(path, int(mode, 8))
     _restored_matches(row, path)
 
 
@@ -2187,10 +2268,13 @@ def rollback_cleanup_legacy(
                 "confirmation-required",
                 "confirm the sealed plan_id; a composed confirmation digest is not a rollback id",
             )
+        _require_open_execution(vault, plan["plan_id"])
         receipt_path = _safe_path(cleanup_receipt_path)
         if not receipt_path.is_relative_to(vault) or receipt_path == plan_path:
             _fail("scope-conflict", "cleanup receipt is outside the plan vault")
-        _results, done, progressed, vendor_rows = _previous_receipt(receipt_path, plan, vault, environ)
+        _results, done, progressed, vendor_rows, cleanup_receipt_id = _previous_receipt(
+            receipt_path, plan, vault, environ,
+        )
         _validate_scope(plan, done, progressed, environ)
         allowed = _bound_graft_paths(plan, environ, vault)
         rows = []
@@ -2236,6 +2320,15 @@ def rollback_cleanup_legacy(
                 **row, "backup_ref": {"path": str(original), "state": row["before"]},
             }, vault, target)
             covered.setdefault(parent, []).append((row, target))
+        evidence = {"receipt_path": str(receipt_path)}
+        if restore:
+            intent_path, completion_path = _rollback_paths(vault, plan["plan_id"])
+            binding = {"plan_id": plan["plan_id"], "cleanup_receipt_id": cleanup_receipt_id}
+            intent_id = _digest(binding)
+            save_document(intent_path, {
+                "schema_version": 1, "payload": binding, "intent_id": intent_id,
+            }, private_root=vault)
+            evidence["rollback_intent_path"] = str(intent_path)
     except (
         contracts.ContractError,
         TaskDataError,
@@ -2246,20 +2339,33 @@ def rollback_cleanup_legacy(
     ) as error:
         if getattr(error, "code", None) == "retirement-interrupted":
             return _rejection("rollback", "retirement outcome is unproven; preserve the private vault")
-        return _rejection("rollback", _VENDOR_REFUSALS.get(
+        envelope, code = _rejection("rollback", _PREFLIGHT_REFUSALS.get(
             getattr(error, "code", None), "rollback confirmation, scope, identity or evidence validation failed",
         ))
+        if retained := getattr(error, "retained_refs", None):
+            envelope["cleanup_legacy"]["retained_refs"] = retained
+        return envelope, code
     try:
         for row, sealed_target, native in restore:
             _restore_retired(row, vault, sealed_target, native=native)
             for nested, path in covered.get(sealed_target, ()):
                 _restored_matches(nested, path)
-    except (contracts.ContractError, TaskDataError, OSError, ValueError):
-        return _rejection(
-            "rollback",
-            "rollback failed after a retired resource changed; preserve the private backups",
-            3,
+        if restore:
+            completion = {**binding, "intent_id": intent_id}
+            rollback_id = _digest(completion)
+            save_document(completion_path, {
+                "schema_version": 1, "payload": completion, "rollback_id": rollback_id,
+            }, private_root=vault)
+            evidence.update(rollback_receipt_path=str(completion_path), rollback_receipt_id=rollback_id)
+    except (contracts.ContractError, TaskDataError, OSError, ValueError) as error:
+        envelope, code = _rejection(
+            "rollback", "rollback completion is unproven; preserve the private backups", 3,
         )
+        envelope["plan_id"] = plan["plan_id"]
+        if retained := getattr(error, "retained_refs", None):
+            evidence["retained_refs"] = retained
+        envelope["cleanup_legacy"] = evidence
+        return envelope, code
     return {
         "mode": "cleanup-legacy",
         "phase": "rollback",
@@ -2272,7 +2378,7 @@ def rollback_cleanup_legacy(
             {"root": project["root"], "status": "rolled-back"}
             for project in plan["payload"]["projects"]
         ],
-        "cleanup_legacy": {"receipt_path": str(receipt_path)},
+        "cleanup_legacy": evidence,
     }, 0
 
 

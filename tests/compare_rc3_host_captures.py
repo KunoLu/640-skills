@@ -18,7 +18,7 @@ from pathlib import Path
 def record(directory: Path, version: str, cli: Path, project: Path, skills: Path) -> None:
     for host in ("codex", "omp"):
         for action in ("check", "plan"):
-            argv = [sys.executable, "-B", str(cli.resolve()), action, "--platform", host,
+            argv = [sys.executable, "-B", "-X", "utf8", str(cli.resolve()), action, "--platform", host,
                     "--projects-root", str(project.resolve()), "--global-skills-dir",
                     str(skills.resolve()), "--json"]
             completed = subprocess.run(argv, stdout=subprocess.PIPE, check=True)
@@ -34,7 +34,7 @@ def compare(directory: Path, host: str, action: str, baselines: tuple[str, str])
     ]
     for row in records:
         argv = row["argv"]
-        if argv[3:6] != [action, "--platform", host] or row["result"]["mode"] != action:
+        if argv[5:8] != [action, "--platform", host] or row["result"]["mode"] != action:
             raise ValueError(f"{host} {action}: capture does not match its invocation")
     if records[0]["argv"] != records[1]["argv"]:
         raise ValueError("captures must use the same fixture paths and options")

@@ -314,6 +314,32 @@ class CleanupLegacyTests(unittest.TestCase):
             fixture.plan()
         self.assertEqual(config.read_bytes(), b"# existing project-local configuration\n")
 
+    def test_cleanup_checks_physical_project_overlap_before_splitting_scopes(self):
+        from onboard_contracts import ContractError
+
+        fixture = self.fixture
+        alias = fixture.project.with_name("PROJECT")
+        same_project = alias.is_dir() and alias.samefile(fixture.project)
+        if not same_project:
+            alias.mkdir()
+        codex_home = alias / ".codex"
+        fixture.environ["CODEX_HOME"] = str(codex_home)
+        plan, plan_id = fixture.prepare()
+        codex_home.mkdir()
+        config = codex_home / "config.toml"
+        config.write_bytes(b"# unrelated settings\n")
+        before = snapshot(fixture.project)
+        if same_project:
+            with self.assertRaisesRegex(ContractError, "config overlaps a project"):
+                fixture.plan()
+            refused, code = fixture.apply(plan, plan_id)
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        else:
+            planned, code = fixture.plan()
+            self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        self.assertEqual(config.read_bytes(), b"# unrelated settings\n")
+        self.assertEqual(snapshot(fixture.project), before)
+
     def test_retirement_only_list_rejects_a_legacy_kind(self):
         from onboard_contracts import ContractError
         from sbtd_cleanup_legacy import _all_candidates
@@ -425,6 +451,25 @@ class CleanupLegacyTests(unittest.TestCase):
         self.assertFalse((fixture.project / ".gitnexus").exists())
         blocked, code = fixture.plan()
         self.assertEqual((code, blocked["status"]), (2, "blocked"), blocked)
+
+    @unittest.skipUnless(os.name == "posix", "legacy-only cleanup and symlink policy")
+    def test_dangling_codex_hooks_are_blocked_without_stopping_disjoint_cleanup(self):
+        fixture = self.fixture
+        hooks = fixture.home / ".codex/hooks.json"
+        missing = fixture.base / "missing-hooks.json"
+        hooks.symlink_to(missing)
+        planned, code = fixture.plan()
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        sealed = planned["cleanup_legacy"]
+        view = sealed["plan"]["payload"]["graftRetirement"]["view"]
+        self.assertTrue(view["stop"])
+        self.assertEqual([item["path"] for item in view["blocked"]], [str(hooks)])
+        applied, code = fixture.apply(Path(sealed["plan_path"]), planned["plan_id"])
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        self.assertEqual(applied["graftRetirement"], {"status": "blocked", "scope": "legacy-only"})
+        self.assertEqual(hooks.readlink(), missing)
+        self.assertFalse(missing.exists())
+        self.assertFalse((fixture.project / ".gitnexus").exists())
 
     def test_confirmation_is_required_before_every_target_write(self):
         fixture = self.fixture
@@ -665,6 +710,55 @@ class CleanupLegacyTests(unittest.TestCase):
         self.assertEqual(json.loads(rejected.stdout)["status"], "blocked")
         self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
 
+    def test_cli_rollback_without_confirmation_returns_blocked_json(self):
+        fixture = self.fixture
+        plan, plan_id = fixture.prepare()
+        applied, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        receipt = applied["cleanup_legacy"]["receipt_path"]
+        before = snapshot(fixture.project)
+        evidence = set(fixture.vault.rglob("*"))
+        rejected = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS / "onboard.py"), "cleanup-legacy",
+             "--phase", "rollback", "--plan", str(plan), "--cleanup-receipt", receipt, "--json"],
+            env=dict(os.environ, **fixture.environ),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertEqual(rejected.stderr, "")
+        self.assertEqual(json.loads(rejected.stdout)["status"], "blocked")
+        self.assertEqual(snapshot(fixture.project), before)
+        self.assertEqual(set(fixture.vault.rglob("*")), evidence)
+
+    @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
+    def test_windows_legacy_rollback_requires_native_acl_evidence(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+        from tests.test_sbtd_retirement import native_file_acl
+
+        fixture = self.fixture
+        plan, plan_id = fixture.prepare()
+        applied, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        agents = fixture.project / "AGENTS.md"
+        before = snapshot(fixture.project)
+        mode = agents.stat().st_mode
+        prior_acl = native_file_acl(agents, world_rights="ReadAttributes")
+        edited_acl = native_file_acl(agents, world_rights="ReadData")
+        self.assertNotEqual(edited_acl, prior_acl)
+        refused, code = rollback_cleanup_legacy(
+            plan, confirm_cleanup=plan_id,
+            cleanup_receipt_path=Path(applied["cleanup_legacy"]["receipt_path"]),
+            environ=fixture.environ,
+        )
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertIn("native ACL evidence", refused["reason"])
+        self.assertEqual(snapshot(fixture.project), before)
+        self.assertEqual(agents.stat().st_mode, mode)
+        self.assertEqual(native_file_acl(agents), edited_acl)
+        self.assertFalse((fixture.skills / "trellis-workflow").exists())
+
     def test_cli_explicit_skills_root_overrides_environment_and_stays_sealed(self):
         fixture = self.fixture
         custom = fixture.base / "custom-skills"
@@ -854,9 +948,22 @@ class CleanupLegacyTests(unittest.TestCase):
         self.assertEqual(snapshot(fixture.project), retired_project)
         self.assertFalse((fixture.skills / "trellis-workflow").exists())
         backup.chmod(0o640)
-        with mock.patch.object(cleanup, "_restore_retired", wraps=cleanup._restore_retired) as restore:
+        published_modes = []
+        replace = os.replace
+
+        def observe_publication(source, target, **kwargs):
+            if Path(target).name == scrubbed.name:
+                mode = os.stat(source, dir_fd=kwargs.get("src_dir_fd"), follow_symlinks=False).st_mode
+                published_modes.append(mode & 0o777)
+            return replace(source, target, **kwargs)
+
+        with (
+            mock.patch.object(cleanup, "_restore_retired", wraps=cleanup._restore_retired) as restore,
+            mock.patch("sbtd_migration_files.os.replace", side_effect=observe_publication),
+        ):
             restored, code = rollback(receipt)
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(published_modes, [0o640])
         order = [call.args[2] for call in restore.call_args_list if call.args[2].is_relative_to(fixture.project)]
         self.assertEqual(order, [agents, fixture.project / ".gitnexus", pruned, trellis, scrubbed])
         self.assertEqual({path: (snapshot(path), path.stat().st_mode) for path in before}, before)
@@ -869,6 +976,11 @@ class CleanupLegacyTests(unittest.TestCase):
         restored, code = rollback_cleanup_legacy(
             plan, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
         )
+        if os.name == "nt":
+            self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+            self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), _vendor_scrub(AGENTS_RAW))
+            self.assertFalse((fixture.project / ".trellis").exists())
+            return
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
         self.assertTrue((fixture.project / ".trellis" / "state.json").is_file())
@@ -1335,6 +1447,11 @@ class RetirementPlanTests(unittest.TestCase):
                 cleanup_receipt_path=Path(applied["cleanup_legacy"]["receipt_path"]),
                 environ=fixture.environ,
             )
+        if os.name == "nt":
+            self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+            self.assertNotEqual(agents.read_bytes(), before)
+            self.assertFalse((fixture.project / ".gitnexus").exists())
+            return
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(agents.read_bytes(), before)
         self.assertEqual(agents.stat().st_mode & 0o777, mode)
@@ -1627,6 +1744,90 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertFalse(config.exists())
         self.assertEqual(saved.read_bytes(), sealed_bytes)
 
+    def test_reset_after_rollback_requires_fresh_confirmation_and_rejects_old_journal(self):
+        from onboard_contracts import ContractError
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+
+        fixture = self.fixture
+        config, result = self._created_codex_config()
+        original = config.read_bytes()
+        options = self._reset_options(result)
+        first = plan_reset_retirement(**options)
+        first_apply = plan_reset_retirement(**options, confirm=first["plan_id"])
+        self.assertEqual((first_apply["status"], first_apply["writes"]), ("cleaned", True), first_apply)
+        self.assertFalse(config.exists())
+        first_plan, first_receipt = Path(first_apply["plan_path"]), Path(first_apply["receipt_path"])
+        restored, code = rollback_cleanup_legacy(
+            first_plan, confirm_cleanup=first["plan_id"], cleanup_receipt_path=first_receipt,
+            environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(config.read_bytes(), original)
+        proof = restored["cleanup_legacy"]
+        self.assertEqual(proof["receipt_path"], str(first_receipt))
+        self.assertTrue(Path(proof["rollback_receipt_path"]).is_file())
+        next_plan = plan_reset_retirement(**options)
+        self.assertEqual(next_plan["status"], "planned", next_plan)
+        self.assertNotEqual(next_plan["plan_id"], first["plan_id"])
+        self.assertEqual(next_plan, plan_reset_retirement(**options))
+        with self.assertRaises(ContractError) as old_confirmation:
+            plan_reset_retirement(**options, confirm=first["plan_id"])
+        self.assertEqual(old_confirmation.exception.code, "confirmation-required")
+        refused, code = fixture.apply(first_plan, first["plan_id"], first_receipt)
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(config.read_bytes(), original)
+
+        second_apply = plan_reset_retirement(**options, confirm=next_plan["plan_id"])
+        self.assertEqual((second_apply["status"], second_apply["writes"]), ("cleaned", True), second_apply)
+        refused, code = rollback_cleanup_legacy(
+            first_plan, confirm_cleanup=first["plan_id"], cleanup_receipt_path=first_receipt,
+            environ=fixture.environ,
+        )
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertFalse(config.exists())
+        restored, code = rollback_cleanup_legacy(
+            Path(second_apply["plan_path"]), confirm_cleanup=next_plan["plan_id"],
+            cleanup_receipt_path=Path(second_apply["receipt_path"]), environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertNotIn(plan_reset_retirement(**options)["plan_id"], {first["plan_id"], next_plan["plan_id"]})
+
+    def test_unproven_rollback_completion_cannot_open_a_fresh_reset_cycle(self):
+        from onboard_contracts import ContractError
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+        from sbtd_migration_files import save_document
+
+        fixture = self.fixture
+        config, result = self._created_codex_config()
+        original = config.read_bytes()
+        options = self._reset_options(result)
+        preview = plan_reset_retirement(**options)
+        applied = plan_reset_retirement(**options, confirm=preview["plan_id"])
+        self.assertEqual((applied["status"], applied["writes"]), ("cleaned", True), applied)
+        plan, receipt = Path(applied["plan_path"]), Path(applied["receipt_path"])
+
+        def fail_completion(path, document, *, private_root):
+            if "rollback_id" in document:
+                raise OSError("rollback completion persistence denied")
+            return save_document(path, document, private_root=private_root)
+
+        with mock.patch("sbtd_cleanup_legacy.save_document", side_effect=fail_completion):
+            failed, code = rollback_cleanup_legacy(
+                plan, confirm_cleanup=preview["plan_id"], cleanup_receipt_path=receipt,
+                environ=fixture.environ,
+            )
+        self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+        self.assertTrue(Path(failed["cleanup_legacy"]["rollback_intent_path"]).is_file())
+        self.assertNotIn("rollback_receipt_path", failed["cleanup_legacy"])
+        self.assertEqual(config.read_bytes(), original)
+        with self.assertRaises(ContractError) as unopened:
+            plan_reset_retirement(**options)
+        self.assertEqual(unopened.exception.code, "cleanup-plan-closed")
+        refused, code = fixture.apply(plan, preview["plan_id"], receipt)
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(config.read_bytes(), original)
+
     def test_partial_reset_rolls_back_measured_completion_if_inner_receipt_save_fails(self):
         from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
         from sbtd_migration_files import save_document
@@ -1755,6 +1956,36 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
         self.assertFalse(config.exists())
 
+    def test_cleanup_failure_reports_both_retained_cutover_objects(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+        from sbtd_migration_files import RetainedObjectError
+
+        fixture = self.fixture
+        config, result = self._created_codex_config()
+        original = config.read_bytes()
+        options = self._reset_options(result)
+        preview = plan_reset_retirement(**options)
+        held = [fixture.base / "held-original", fixture.base / "held-candidate"]
+        for path in held:
+            path.write_bytes(path.name.encode())
+        expected = [{"path": str(path), "state": snapshot(path)} for path in held]
+        with mock.patch("sbtd_migration_files.remove_reference", side_effect=RetainedObjectError(*held)):
+            failed = plan_reset_retirement(**options, confirm=preview["plan_id"])
+        self.assertEqual((failed["status"], failed["writes"]), ("failed", False), failed)
+        self.assertEqual(failed["retained_refs"], expected)
+        self.assertEqual(config.read_bytes(), original)
+        plan = Path(failed["plan_path"])
+        result, code = fixture.apply(plan, preview["plan_id"], Path(failed["receipt_path"]))
+        self.assertEqual((code, result["status"]), (0, "cleaned"), result)
+        receipt = Path(result["cleanup_legacy"]["receipt_path"])
+        with mock.patch("sbtd_retirement.restore_candidate", side_effect=RetainedObjectError(*held)):
+            failed, code = rollback_cleanup_legacy(
+                plan, confirm_cleanup=preview["plan_id"], cleanup_receipt_path=receipt, environ=fixture.environ,
+            )
+        self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+        self.assertEqual(failed["cleanup_legacy"]["retained_refs"], expected)
+        self.assertFalse(config.exists())
+
     def test_operation_receipt_plans_applies_rolls_back_and_retries(self):
         from sbtd_cleanup_legacy import rollback_cleanup_legacy
 
@@ -1787,11 +2018,25 @@ class RetirementArtifactTests(unittest.TestCase):
             cleanup_receipt_path=receipt,
             environ=fixture.environ,
         )
+        if os.name == "nt":
+            self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+            self.assertEqual(agents.read_bytes(), cleaned)
+            self.assertFalse((fixture.skills / "trellis-workflow").exists())
+            return
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(agents.read_bytes(), live)
         self.assertTrue((fixture.skills / "trellis-workflow").is_dir())
-        retried, code = fixture.apply(plan_path, envelope["plan_id"])
-        self.assertEqual(code, 0, retried)
+        refused, code = fixture.apply(plan_path, envelope["plan_id"])
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(agents.read_bytes(), live)
+        fresh, code = plan_cleanup_legacy(
+            [fixture.project], fixture.vault, skills_root=fixture.skills,
+            environ=fixture.environ, retirement_evidence=str(descriptor),
+        )
+        self.assertEqual((code, fresh["status"]), (0, "planned"), fresh)
+        self.assertNotEqual(fresh["plan_id"], envelope["plan_id"])
+        reapplied, code = fixture.apply(Path(fresh["cleanup_legacy"]["plan_path"]), fresh["plan_id"])
+        self.assertEqual((code, reapplied["status"]), (0, "cleaned"), reapplied)
         self.assertEqual(agents.read_bytes(), cleaned)
 
     def test_composed_mcp_cleanup_removes_only_attributed_and_legacy_servers(self):
@@ -1824,6 +2069,10 @@ class RetirementArtifactTests(unittest.TestCase):
             cleanup_receipt_path=Path(applied["cleanup_legacy"]["receipt_path"]),
             environ=fixture.environ,
         )
+        if os.name == "nt":
+            self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+            self.assertEqual(config.read_bytes(), retired)
+            return
         self.assertEqual(code, 0, restored)
         self.assertEqual(config.read_bytes(), live)
 
@@ -1872,6 +2121,7 @@ class RetirementArtifactTests(unittest.TestCase):
         (row,) = (row for row in outcome["receipt"]["payload"]["results"]
                   if row["path"] in {str(config), str(alias)})
         self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), live)
+        retired = config.read_bytes()
         self.assertEqual(json.loads(config.read_bytes()), {
             "mcpServers": {"browser": {"command": "npx", "args": ["@playwright/mcp"]}},
         })
@@ -1881,6 +2131,10 @@ class RetirementArtifactTests(unittest.TestCase):
         restored, code = rollback_cleanup_legacy(
             plan, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
         )
+        if os.name == "nt":
+            self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+            self.assertEqual(config.read_bytes(), retired)
+            return
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(config.read_bytes(), live)
         self.assertTrue(config.samefile(alias))
@@ -1891,11 +2145,17 @@ class RetirementArtifactTests(unittest.TestCase):
         from tests.test_sbtd_retirement import native_file_acl
 
         fixture = self.fixture
+        config, config_proof = self._created_codex_config()
+        config_before = config.read_bytes()
+        shutil.rmtree(fixture.project / ".gitnexus")
+        shutil.rmtree(fixture.skills / "trellis-workflow")
+        for relative in (".claude.json", ".kimi-code/mcp.json", ".omp/agent/mcp.json"):
+            (fixture.home / relative).unlink()
         agents = fixture.project / "AGENTS.md"
         live = agents.read_bytes()
         original_mode = agents.stat().st_mode
         acl = native_file_acl(agents, world_rights="ReadAttributes")
-        descriptor = self._fence_evidence()
+        descriptor = self._evidence_descriptor(self._fence_result(), config_proof)
         envelope, code = plan_cleanup_legacy(
             [fixture.project], fixture.vault, skills_root=fixture.skills,
             environ=fixture.environ, retirement_evidence=str(descriptor),
@@ -1908,7 +2168,7 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual((code, blocked["status"]), (2, "blocked"))
         self.assertEqual(agents.read_bytes(), live)
         self.assertEqual(agents.stat().st_mode, original_mode)
-        self.assertTrue((fixture.project / ".gitnexus").is_dir())
+        self.assertEqual(config.read_bytes(), config_before)
         self.assertTrue(native_file_acl(agents, world_rights="ReadAttributes") == acl)
         result, code = fixture.apply(plan, plan_id)
         self.assertEqual(code, 0, result)
@@ -1928,13 +2188,14 @@ class RetirementArtifactTests(unittest.TestCase):
             plan, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
         )
         self.assertEqual((code, blocked["status"]), (2, "blocked"))
-        self.assertFalse((fixture.project / ".gitnexus").exists())
+        self.assertFalse(config.exists())
         self.assertTrue(native_file_acl(agents, world_rights="ReadAttributes") == acl)
         restored, code = rollback_cleanup_legacy(
             plan, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
         )
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(agents.read_bytes(), live)
+        self.assertEqual(config.read_bytes(), config_before)
         self.assertTrue(native_file_acl(agents) == acl, "composed rollback changed Windows ACL")
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")

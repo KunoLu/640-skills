@@ -573,6 +573,8 @@ python <installed-onboard.py> cleanup-legacy --phase apply --plan <private-clean
 
 `--post-write-attestation` is verify-only. The detached private record has `schema_version: 1`, `purpose: post-write-mode`, `deployment_id` and `attestations`. Each `signed-attestation` entry binds the deployment and resource IDs, `after`, four octal mode digits and the issuer's signed `observed_at` within the original execution window. Verify uses the existing trusted issuer; this is not a timestamp service, a signer, a new trust key, or a substitute for the signed runtime hop. Do not mint permissions after the fact. Undated or untrusted observations do not establish the historical mode. Verification never rewrites the original receipt or grants cleanup, deployment or repair authority.
 
+Historical mode attestations apply only to POSIX mode bits. They do not establish Windows owner, group or DACL history. Native Windows ACL checks during a newly confirmed retirement are a separate contract.
+
 
 Each command returns one envelope. Subsequent file arguments require the corresponding bare subobject: `response.migration.manifest`, `response.migration.apply_receipt`, `response.migration.verification`, `response.migration.cleanup_receipt`, `response.recovery.plan`, `response.recovery.receipt`, or `response.cleanup_legacy.plan` / `response.cleanup_legacy.receipt`; reconcile returns the bare `response.migration.deployment_evidence` document plus its absolute `deployment_evidence_path`; the whole response envelope is not a manifest/receipt/plan. Store output only in the authorized private location. Explicit caller-side saving does not make plan/verify writable.
 
@@ -732,9 +734,11 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command. Project `graft/` and `.graft`, the user telemetry file, and the global npm package are not deleted. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`.
 
+Starting rollback closes that execution to further apply. Keep the original apply `receipt_path` and the rollback's `rollback_intent_path`. On successful rollback, keep `rollback_receipt_path` and `rollback_receipt_id` as well. A subsequent identical retirement must use a fresh preview and confirmation bound to the completed rollback; an unfinished rollback does not authorize a new cycle. On Windows, do not automate restore from a legacy row lacking both original and post-state native permission evidence. A backup's inherited ACL or POSIX-style mode is not a substitute.
+
 An upgrade plan includes `graftRetirement`. Confirm that displayed plan with the existing upgrade confirmation. Upgrade success is not cleanup consent. Upgrade has no `--retirement-evidence` flag. Declare retirement only as scoped `retirement_evidence` receipt bindings in the upgrade scope, together with the normal single private `backup_root`. Shell profiles are not rewritten to place a removed command on `PATH`. Generic `upgrade verify --probe` stays and does not start Graft.
 
-Upgrade retirement uses the [upgrade recovery](#upgrade-alignment) plan and its confirmed recovery apply, not a standalone cleanup receipt. For an initial migration deployment, after successful migration apply, use the sealed `init` or `init-projects` mode with the same project roots and a new private output path:
+Upgrade retirement uses the [upgrade recovery](#upgrade-alignment) plan and its confirmed recovery apply, not a standalone cleanup receipt. To request an initial migration deployment, select `--deployment-mode init` (or `init-projects`) and `--deployment-platform codex` (or `omp`) during `migration --phase plan`. Review and save that manifest, then perform the approved migration apply. Invoke the matching sealed mode with the same project roots, its apply receipt and a new private evidence output:
 
 ```bash
 python scripts/onboard.py init --projects-root "${PROJECT_ROOTS:?}" \
@@ -1030,30 +1034,30 @@ python scripts/onboard.py recovery --phase apply \
 | U07 重复执行 | Given 上次已完成且后态未变；When 重试或重新计划；Then 不重复改写与制造备份 |
 | U08 故障恢复 | Given 部分失败或写后中断；When 续作或确认恢复；Then 记录真实后态且保护原件和用户新增 |
 | U09 自升级隔离 | Given 当前包属于更新集合；When apply；Then 独立已校验包执行，载荷不混版 |
-| U10 混合配置保护 | Given 其他 MCP 与注释；When 接线；Then 保留无关内容，未知受管所有权拒绝 |
+| U10 混合配置保护 | Given 其他 MCP 与注释；When 退役已确认条目；Then 保留无关内容，未知归属不授权写入 |
 | U11 分层验收 | Given 文件对齐但未有真实宿主证据；When verify；Then disk 与 host 分开，host 不冒报通过 |
 | U12 退役身份 | Given 精确旧名及同名异身份目录；When cleanup；Then 仅获批且身份通过者可退出，冲突保留 |
-| U13 PATH 与 MCP 分离 | Given 所选 profile；When 确认应用；Then 受管块幂等，MCP 不依赖 shell PATH |
+| U13 PATH 与 MCP 分离 | Given 所选 profile；When 确认升级；Then 不插入 PATH 块、不创建 MCP 注册 |
 | U14 路径安全 | Given 中文/空格路径或 symlink/junction/重叠目标；When plan/apply；Then 合法路径正确处理，越界拒绝 |
 | U15 脱敏输出 | Given 配置含私密字段；When 计划、验证或错误；Then 不打印原始配置或凭据 |
-| U16 输入与编码拒绝 | Given UTF-16 profile、不可表达的 PATH 项或非规范 Codex 配置名；When plan／render；Then 写前拒绝，原字节与未选配置不变 |
-| U17 真实探测证据 | Given 交互守卫、命令遮蔽、npm shim 或 OMP 工具文本；When 显式 probe；Then 真实优先级与受限 CLI 指向可验证，只有有效 RPC 注册表可证明 OMP 加载，写入／响应均受期限约束 |
+| U16 输入与编码边界 | Given UTF-16 profile 或非规范宿主配置目标；When plan／apply；Then 保留 profile 原字节，不用未证实目标执行写入 |
+| U17 真实探测证据 | Given 选定的 Skills 与支持的宿主；When 显式 probe；Then 区分实际发现与预期；OMP 使用 `get_available_commands` 返回的结构化项目，RPC 有共同期限 |
 | U18 物理路径边界 | Given 物理路径别名、大小写敏感目录或父目录中的无关链接；When plan／apply；Then 同一资源只绑定一次，不合并不同目录，不递归读取无关兄弟，根路径包含判断正确 |
 | U19 状态与失败入口 | Given 写后证据失败、平台别名或混合域状态；When CLI 返回／verify；Then 保留绑定批次的 checkpoint 与实测／unknown，平台统一，blocked 不被 drift 掩盖，合法无关 MCP 与非法配置区分 |
 | U20 冲突目标别名 | Given 同一既有定制 AGENTS 的不同大小写物理别名分别声明 replace／preserve；When plan／apply；Then 写入前拒绝重叠，原文件及 vault 不变 |
 | U21 决定与依赖别名 | Given 已选配置／profile／Onboard 子目录的真实别名或继承输入别名；When 绑定决定／预检；Then 合法决定绑定封存目标，依赖写入冲突在任意目标修改前拒绝 |
 | U22 协议边界 | Given data-only method 回复、缺失／不支持 MCP 协商版本或异常关闭；When probe；Then 不报告 verified；支持的协商版本可正常使用，缺失宿主方法脱敏报告 unsupported |
-| U23 Profile 兼容性 | Given 首行 UTF-8 BOM、Unicode PowerShell PATH 或登录守卫；When render／probe；Then 保留既有 BOM，新 PowerShell profile 兼容 5.1，登录 profile 在隔离登录模式检验 |
+| U23 Profile 兼容性 | Given BOM、Unicode 路径或登录守卫；When upgrade／probe；Then 不执行、不改写已有 profile，不新建缺失的 profile |
 | U24 受控 CLI 拒绝 | Given 未授权 probe 或无法展开的用户目录；When CLI；Then 返回满足 failureDocument 的脱敏拒绝，前者不读取 plan |
 | U25 写入归属保护 | Given intent 后明确记录未写入且用户内容恰等于 desired；When retry／用旧 checkpoint recovery；Then 不认领或删除用户内容；有 intent 的未知现场阻断恢复，不静默空恢复成功 |
-| U26 宿主配置隔离 | Given 真实项目存在未选 Codex MCP／配置；When 授权隔离 probe；Then 不加载该项目配置，仍验证所选受管连接与 Skills |
+| U26 宿主配置隔离 | Given 真实项目存在未选 Codex MCP／配置；When 授权隔离 probe；Then 不加载项目配置，只验证选定的宿主协议和 Skills |
 | U27 缺失 Unicode 别名 | Given APFS 下缺失目标的 NFC／NFD 等价拼写及 preserve；When plan／apply；Then 目标写入前拒绝重叠，不改变 preserve 现场 |
-| U28 Shell 命令依赖 | Given 受管 shell 命令位于同批被替换的 Skill 内；When apply；Then 先拒绝依赖冲突，目标均不写入 |
-| U29 既有 Profile 与路径编码 | Given 非空 BOMless PowerShell profile、Unicode 路径或 npm shim 字面标点；When render／probe；Then 无关字节保持，5.1正确解释PATH、stdout正确解码、路径内部Unicode分隔符不被截断、动态shim仍拒绝 |
+| U28 配置与安装目录重叠 | Given 宿主配置位于待替换的 Skill 内；When 预检；Then 在替换前拒绝，保留配置 |
+| U29 既有 Profile 与路径编码 | Given 非空 BOMless PowerShell profile 或 Unicode 路径；When verify／probe；Then profile 字节保持，协议按实际编码处理 |
 | U30 有效域与状态汇总 | Given OMP有效继承旧入口、非文件配置或不支持的host RPC；When verify；Then legacy按有效选定来源报告，非文件unknown，unsupported不降为unverified |
 | U31 封存范围稳定 | Given 缺失Skills根与AGENTS路径是大小写／规范化别名；When plan；Then 写前拒绝范围重叠，合法范围在创建目录后仍可重试／恢复 |
 | U32 隔离依赖一致 | Given 仅父解释器user-site可见的依赖或执行解释器不同于计划时；When plan／apply；Then 在目标和vault写入前确认当前隔离解释器可用性，否则受控拒绝并引导准备依赖 |
-| U33 POSIX换行保全 | Given 带CRLF注释的Bash/zsh profile；When加入PATH块并加载；Then 保留原字节，原PATH最后目录仍能解析命令 |
-| U34 原生shim编码证明 | Given PowerShell5.1与BOMless非ASCII npm shim；When probe；Then 按实际解码证明CLI指向或拒绝matched，不执行wrapper |
+| U33 POSIX 换行保全 | Given 带 CRLF 注释的 Bash/zsh profile；When upgrade／probe；Then 不写 PATH，不加载 profile，原字节不变 |
+| U34 Shell 入口边界 | Given 非 ASCII 的 npm shim 或 shell 包装器；When probe；Then 不执行未知包装器，不将文本匹配作为宿主通过 |
 | U35 RPC类型与版本 | Given Boolean ID或MCP缺失／错误jsonrpc版本；When probe；Then 不获得verified，合法Number ID与Codex兼容保持 |
 | U36 未发现不等于不存在 | Given OMP接线前置条件不满足或Windows Bash旧PATH为POSIX拼写；When verify；Then 未完成来源发现为unknown，已选旧PATH仍报告，同前缀或子目录不计 |

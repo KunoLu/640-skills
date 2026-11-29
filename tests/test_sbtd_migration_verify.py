@@ -740,10 +740,19 @@ class MigrationVerifyPathTests(unittest.TestCase):
                 native = json.loads(Path(native_refs[0]["path"]).read_bytes())
                 malformed.write_bytes(canonical_json_bytes({**native, "reports": None}))
                 malformed_ref = {"path": str(malformed), "state": snapshot(malformed)}
+                unreadable = evidence / "unreadable.evidence.json"
+                unreadable.write_bytes(b'{"schemaVersion":')
+                unreadable_ref = {"path": str(unreadable), "state": snapshot(unreadable)}
+                unsupported = evidence / "unsupported.evidence.json"
+                unsupported.write_bytes(canonical_json_bytes({**native, "schemaVersion": 3}))
+                unsupported_ref = {"path": str(unsupported), "state": snapshot(unsupported)}
                 cases = (
                     ("native-only", native_refs, (3, "failed")),
                     ("both", cli_refs + native_refs, (0, "verified")),
+                    ("missing-cli-summary", cli_refs[:1], (3, "failed")),
                     ("malformed-native", [*cli_refs, malformed_ref, *native_refs[1:]], (3, "failed")),
+                    ("invalid-json-sidecar", [*cli_refs, *native_refs, unreadable_ref], (3, "failed")),
+                    ("unknown-schema-sidecar", [*cli_refs, *native_refs, unsupported_ref], (3, "failed")),
                 )
                 for case, refs, expected in cases:
                     with self.subTest(case=case):
@@ -756,6 +765,21 @@ class MigrationVerifyPathTests(unittest.TestCase):
                         result, code = verify_migration(manifest_path, apply_path, candidate)
                         self.assertEqual((code, result["status"]), expected, result)
                         self.assertEqual(snapshot(base), before)
+
+    def test_bound_smoke_without_deployment_declaration_cannot_verify(self):
+        from tests.test_sbtd_migration_cleanup import VerifiedMigration
+
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = VerifiedMigration(Path(directory).resolve())
+            with mock.patch.dict(os.environ, fixture.environment):
+                fixture.prepare(deployment_mode=None)
+                self.assertIsNone(fixture.manifest["payload"]["deployment"])
+                fixture.save_synthetic_deployment(fixture.apply_id)
+                before = snapshot(fixture.base)
+                with self.assertRaises(ContractError) as failure:
+                    verify_migration(fixture.manifest_path, fixture.apply_path, fixture.deployment_path)
+            self.assertEqual(failure.exception.code, "binding-violation")
+            self.assertEqual(snapshot(fixture.base), before)
 
 
 
@@ -831,11 +855,14 @@ class OnboardCliSmokeTests(unittest.TestCase):
             }
             path = root / "cli-smoke.json"
             path.write_text(json.dumps(document), encoding="utf-8")
+            summary = path.with_suffix(".md")
+            summary.write_text("合成契约夹具，不证明执行。\n", encoding="utf-8")
+            summary_ref = {"path": str(summary), "state": snapshot(summary)}
             record = {
                 "root": str(root),
                 "source_ref": None,
                 "head": None,
-                "report_refs": [{"path": str(path), "state": snapshot(path)}],
+                "report_refs": [{"path": str(path), "state": snapshot(path)}, summary_ref],
             }
             payload = {
                 "started_at": "2026-11-27T00:00:00Z",
@@ -843,11 +870,15 @@ class OnboardCliSmokeTests(unittest.TestCase):
                 "previous_deployment_id": None,
             }
             validate_deployment_reports(payload, record)
+            record["report_refs"].pop()
+            with self.assertRaises(ContractError) as missing_summary:
+                validate_deployment_reports(payload, record)
+            self.assertEqual(missing_summary.exception.code, "report-unavailable")
             for exit_code in (False, 0.0, 1):
                 with self.subTest(exit_code=exit_code):
                     document["exitCode"] = exit_code
                     path.write_text(json.dumps(document), encoding="utf-8")
-                    record["report_refs"] = [{"path": str(path), "state": snapshot(path)}]
+                    record["report_refs"] = [{"path": str(path), "state": snapshot(path)}, summary_ref]
                     with self.assertRaisesRegex(
                         ContractError, "an Onboard CLI smoke record did not exit cleanly"
                     ) as raised:
@@ -856,7 +887,7 @@ class OnboardCliSmokeTests(unittest.TestCase):
             document["exitCode"] = 0
             document["mockStrategy"] = "app-mocked"
             path.write_text(json.dumps(document), encoding="utf-8")
-            record["report_refs"] = [{"path": str(path), "state": snapshot(path)}]
+            record["report_refs"] = [{"path": str(path), "state": snapshot(path)}, summary_ref]
             with self.assertRaises(ContractError) as raised:
                 validate_deployment_reports(payload, record)
             self.assertEqual(raised.exception.code, "report-acceptance")
@@ -878,7 +909,7 @@ class OnboardCliSmokeTests(unittest.TestCase):
                 projectionSha256=hashlib.sha256(canonical_json_bytes(projection)).hexdigest(),
             )
             path.write_text(json.dumps(document), encoding="utf-8")
-            project["report_refs"].append({"path": str(path), "state": snapshot(path)})
+            project["report_refs"].extend(({"path": str(path), "state": snapshot(path)}, summary_ref))
             with self.assertRaisesRegex(
                 ContractError, "an API smoke raw run did not exit cleanly"
             ) as raised:
@@ -888,7 +919,9 @@ class OnboardCliSmokeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires a separate symlinked Python environment")
     def test_completed_bound_smoke_accepts_equivalent_interpreter_not_arbitrary_argv(self):
         from onboard_contracts import load_document
-        from sbtd_migration_verify import ONBOARD_CLI_SMOKE_BOUND_SCHEMA, ONBOARD_CLI_SMOKE_SCHEMA
+        from sbtd_migration_verify import (
+            ONBOARD_CLI_SMOKE_BOUND_SCHEMA, ONBOARD_CLI_SMOKE_SCHEMA, onboard_cli_smoke_producer,
+        )
         from tests.test_sbtd_deployment_smoke import _applied_retained_project
 
         with tempfile.TemporaryDirectory() as directory:
@@ -941,7 +974,7 @@ class OnboardCliSmokeTests(unittest.TestCase):
 
             def accept(document, *, historical=True):
                 report_path.write_bytes(canonical_json_bytes(document))
-                record["report_refs"] = [{"path": str(report_path), "state": snapshot(report_path)}]
+                record["report_refs"] = [{"path": str(report_path), "state": snapshot(report_path)}, refs[1]]
                 validate_deployment_reports(
                     payload, record, context_paths=context_paths,
                     verified_manifest=manifest if historical else None,
@@ -953,13 +986,22 @@ class OnboardCliSmokeTests(unittest.TestCase):
             recorded = report["command"]
             legacy = {key: value for key, value in report.items() if key != "producer"}
             legacy["schema"] = ONBOARD_CLI_SMOKE_SCHEMA
+            legacy_argv = [*recorded[:3], *recorded[5:]]
+            legacy_invocation = {
+                **report,
+                "command": legacy_argv,
+                "producer": onboard_cli_smoke_producer(
+                    legacy_argv, report["onboardVersion"], report["manifestId"], report["applyId"],
+                ),
+            }
             bad_reports = (
                 {**report, "command": [str(different), *recorded[1:]]},
-                {**report, "command": [*recorded[:5], str(other_script), *recorded[6:]]},
+                {**report, "command": [*recorded[:7], str(other_script), *recorded[8:]]},
                 {**report, "command": [*recorded[:-1], str(base / "other-apply.json")]},
                 {**report, "command": recorded, "applyId": "different-apply"},
                 {**report, "producer": {**report["producer"], "imageSha256": "0" * 64}},
                 legacy,
+                legacy_invocation,
             )
             for invalid in bad_reports:
                 with self.subTest(command=invalid["command"]), self.assertRaises(ContractError) as error:

@@ -457,16 +457,18 @@ def _original_reference(
 
 
 def _all_input_references(manifest: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    payload = manifest["payload"]
     references = [
-        reference
-        for project in manifest["payload"]["projects"]
-        for reference in project["sources"]
+        reference for project in payload["projects"] for reference in project["sources"]
     ]
-    for project in manifest["payload"]["projects"]:
+    inherited = payload.get("successor") is not None or payload.get("followup") is not None
+    for project in payload["projects"]:
         no_touch = project.get("agents_no_touch")
         if no_touch is not None:
             references.append(no_touch["target"])
-            references.append(no_touch["template"])
+            # Inherited template identity is checked against the bound parent.
+            if not inherited:
+                references.append(no_touch["template"])
     for item in manifest["payload"]["publication_decisions"]["items"]:
         references.extend(item["sources"])
         if item["candidate_ref"] is not None:
@@ -839,10 +841,8 @@ def _require_runtime_lineage(
         not isinstance(payload, Mapping)
         or payload.get("manifest_id") != manifest.get("manifest_id")
         or payload.get("status") not in {"applied", "already-complete"}
-        or not apply_ops
-        or any(operation["resource_id"] not in results for operation in apply_ops)
         or any(
-            results[operation["resource_id"]].get("status") != "succeeded"
+            results.get(operation["resource_id"], {}).get("status") != "succeeded"
             for operation in apply_ops
         )
     ):
@@ -989,22 +989,12 @@ def historical_lineage_grants_verify(
     )
 
 
-def _bind_legacy_d7(
-    manifest: Mapping[str, Any], *, current_onboard: str | None = None
-) -> dict[str, Any]:
-    """Read-only. Exact signed predecessor to this executor. No write grant.
-
-    rc.3 cannot have produced this deployment. Equality with the executing
-    fingerprint is not historical. A local unsigned file is not a signature.
-    """
-    sealed = manifest["payload"]["tool_versions"]
+def _require_archived_runtime_hop(
+    sealed: Mapping[str, Any], *, current_onboard: str | None = None
+) -> None:
+    """Authenticate an archived identity for read-only use, not execution."""
     if sealed.get("graft") != contracts.ARCHIVED_GRAFT_PIN:
         _fail("version-conflict", "the historical graft pin is not the archived pin")
-    if not _legacy_deploy_operations(manifest):
-        _fail(
-            "version-conflict",
-            "legacy verification requires historical Graft operations",
-        )
     if current_onboard is None:
         current_onboard = runtime_versions()["onboard"]
     sealed_onboard = sealed.get("onboard")
@@ -1020,6 +1010,17 @@ def _bind_legacy_d7(
             "version-conflict",
             "the historical runtime is not an exact signed predecessor of this runtime",
         )
+
+
+def _bind_legacy_d7(
+    manifest: Mapping[str, Any], *, current_onboard: str | None = None
+) -> dict[str, Any]:
+    """Bind the retired policy for historical observation only."""
+    if not _legacy_deploy_operations(manifest):
+        _fail("version-conflict", "legacy verification requires historical Graft operations")
+    _require_archived_runtime_hop(
+        manifest["payload"]["tool_versions"], current_onboard=current_onboard
+    )
     return contracts.archived_graft_policy_for(manifest["payload"])
 
 
@@ -1034,7 +1035,8 @@ def _validate_context(
     cleanup_only: bool = False,
     previous_package: Path | None = None,
     readonly_legacy: bool = False,
-) -> None:
+) -> tuple[Mapping[str, Any], ...]:
+    """Validate stage context and return live no-touch references for refresh."""
     if previous_package is not None and not cleanup_only:
         _fail("upgrade-lineage-conflict", "upgrade trust is restricted to cleanup")
     if cleanup is not None and cleanup["payload"].get("upgrade_context") is not None:
@@ -1138,6 +1140,7 @@ def _validate_context(
             )
         return _read_reference(resolved)
 
+    no_touch_references: list[Mapping[str, Any]] = []
     validate_legacy_inputs(
         manifest,
         read_original,
@@ -1154,7 +1157,9 @@ def _validate_context(
         cleanup_only=cleanup_only,
         readonly_legacy=readonly_legacy,
         archived_package=archived_package,
+        no_touch_references=no_touch_references,
     )
+    return tuple(no_touch_references)
 
 
 def _prepare_backup_parent(destination: Path, vault: Path) -> None:
@@ -2307,6 +2312,14 @@ def cleanup_migration(
             for row in _result_index(predecessor_deployment).values()
             if row["status"] == "succeeded" and row["after"] is not None
         }
+    archived_no_touch_package = None
+    if manifest["payload"].get("successor") is not None and any(
+        project.get("agents_no_touch") for project in manifest["payload"]["projects"]
+    ):
+        from sbtd_migration_plan import _inherited_agents_package, _verify_successor_predecessor
+
+        predecessor, _ = _verify_successor_predecessor(manifest)
+        archived_no_touch_package = _inherited_agents_package(predecessor)
 
     def check_deployment_inputs(
         cleanup_results: Mapping[str, Any] | None = None,
@@ -2324,6 +2337,7 @@ def cleanup_migration(
                 ),
             },
             cleanup_only=True,
+            archived_no_touch_package=archived_no_touch_package,
         ) or []
 
     # Reject cheap scope conflicts before the full original/evidence walk.

@@ -30,10 +30,12 @@ from sbtd_migration_files import (
     require_private_directory,
     save_document,
     snapshot,
+    snapshot_with_mode,
     write_file,
 )
 from sbtd_retirement_permissions import capture as capture_windows_permissions
 from sbtd_retirement_permissions import digest as windows_permissions_digest
+from sbtd_retirement_permissions import file_identity as windows_file_identity
 
 ABSENT = {"type": "absent", "checksum": None}
 
@@ -214,6 +216,95 @@ class MigrationFileTests(unittest.TestCase):
             self.assertNotEqual(
                 destination.read_bytes(), b"SYNTHETIC_PRIVATE_CANDIDATE"
             )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes and identity")
+    def test_posix_retirement_guards_approved_identity_and_mode_after_staging(self):
+        for drift in ("identity", "mode"):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                target, replacement = root / "rules", root / "identical-replacement"
+                for path in (target, replacement):
+                    path.write_bytes(b"original")
+                    path.chmod(0o640)
+                approved = target.lstat()
+                other = replacement.lstat()
+                fsync = os.fsync
+
+                def edit_during_stage(fd):
+                    fsync(fd)
+                    if drift == "identity":
+                        os.replace(replacement, target)
+                    else:
+                        target.chmod(0o600)
+
+                with (
+                    mock.patch.object(os, "fsync", side_effect=edit_during_stage),
+                    self.assertRaises(ContractError) as refused,
+                ):
+                    write_file(target, b"new", file_state(b"original"), scope=root,
+                               expected_posix_identity=approved)
+                self.assertEqual(refused.exception.code, "state-conflict")
+                self.assertEqual(target.read_bytes(), b"original")
+                observed = target.lstat()
+                self.assertTrue(os.path.samestat(other if drift == "identity" else approved, observed))
+                self.assertEqual(stat.S_IMODE(observed.st_mode), 0o640 if drift == "identity" else 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes and identity")
+    def test_posix_restore_stages_original_mode_before_create_or_replace(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                target = root / "rules"
+                other = root / "unselected"
+                if existing:
+                    target.write_bytes(b"edited")
+                    target.chmod(0o600)
+                    other.hardlink_to(target)
+                write_call = "replace" if existing else "link"
+                publish = getattr(os, write_call)
+                seen = []
+
+                def observe_publication(staged, live):
+                    seen.append((Path(live), stat.S_IMODE(Path(staged).lstat().st_mode)))
+                    return publish(staged, live)
+
+                with mock.patch.object(os, write_call, side_effect=observe_publication):
+                    write_file(target, b"original", file_state(b"edited") if existing else ABSENT,
+                               scope=root, expected_posix_identity=target.lstat() if existing else None,
+                               posix_mode=0o640)
+                self.assertEqual(seen, [(target, 0o640)])
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(stat.S_IMODE(target.lstat().st_mode), 0o640)
+                if existing:
+                    self.assertEqual(other.read_bytes(), b"edited")
+                    self.assertEqual(stat.S_IMODE(other.lstat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX search-only directory modes")
+    def test_historical_snapshot_traverses_search_only_ancestors_without_following_links(self):
+        if os.geteuid() == 0 or not (
+            sys.platform == "darwin" or hasattr(os, "O_SEARCH") or hasattr(os, "O_PATH")
+        ):
+            self.skipTest("requires unprivileged search-only directory access")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            parent = root / "search-only"
+            parent.mkdir(mode=0o700)
+            target = parent / "rules"
+            target.write_bytes(b"historic")
+            target.chmod(0o640)
+            alias = root / "alias"
+            alias.symlink_to(parent, target_is_directory=True)
+            parent.chmod(0o100)
+            try:
+                with self.assertRaises(PermissionError):
+                    list(parent.iterdir())
+                self.assertEqual(snapshot_with_mode(target), (file_state(b"historic"), "0640"))
+                with self.assertRaises(PermissionError):
+                    snapshot_with_mode(parent)
+                with self.assertRaises(ContractError):
+                    snapshot_with_mode(alias / target.name)
+            finally:
+                parent.chmod(0o700)
 
     def test_conflicting_restore_reports_the_retained_object_without_overwriting(self):
         for directory_target in (False, True):
@@ -1311,6 +1402,14 @@ class WindowsRetirementDigestTests(unittest.TestCase):
             windows_permissions_digest(struct.pack("<BBHIIII", 1, 0, 0x8000, 0, 0, 0, 0))
 
 
+def _approved_windows_file(path: Path, raw: bytes) -> dict:
+    return {
+        "expected_windows_digest": windows_permissions_digest(raw),
+        "expected_windows_identity": windows_file_identity(path),
+        "expected_windows_mode": stat.S_IMODE(path.lstat().st_mode),
+    }
+
+
 @unittest.skipUnless(os.name == "nt", "requires native Windows file security")
 class WindowsRetirementPermissionTests(unittest.TestCase):
     def test_retirement_refuses_named_stream_without_modifying_either_stream(self):
@@ -1320,14 +1419,15 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             target.write_bytes(b"original")
             descriptor = capture_windows_permissions(target)
             before = snapshot(target)
+            approved = _approved_windows_file(target, descriptor)
             alternate = Path(str(target) + ":fixture-note")
             alternate.write_bytes(b"retain this metadata")
-            fingerprint = windows_permissions_digest(descriptor)
             with self.assertRaises(ContractError):
                 write_file(target, b"replacement", before, scope=root,
-                           windows_permissions=descriptor, expected_windows_digest=fingerprint)
+                           windows_permissions=descriptor, windows_mode=approved["expected_windows_mode"],
+                           **approved)
             with self.assertRaises(ContractError):
-                remove_reference(target, before, scope=root, expected_windows_digest=fingerprint)
+                remove_reference(target, before, scope=root, **approved)
             self.assertEqual(target.read_bytes(), b"original")
             self.assertEqual(alternate.read_bytes(), b"retain this metadata")
 
@@ -1341,6 +1441,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             target.write_bytes(b"before")
             descriptor = capture_windows_permissions(target)
             before = snapshot(target)
+            approved = _approved_windows_file(target, descriptor)
             name, value = b"SBTD.TEST", b"retained"
             entry = struct.pack("<IBBH", 0, 0, len(name), len(value)) + name + b"\0" + value
             set_ea = ctypes.WinDLL("ntdll").NtSetEaFile
@@ -1350,8 +1451,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                 status = (ctypes.c_size_t * 2)()
                 self.assertEqual(set_ea(msvcrt.get_osfhandle(stream.fileno()), status, entry, len(entry)), 0)
             with self.assertRaises(ContractError) as refused:
-                remove_reference(target, before, scope=target.parent,
-                                 expected_windows_digest=windows_permissions_digest(descriptor))
+                remove_reference(target, before, scope=target.parent, **approved)
             self.assertEqual(refused.exception.code, "permissions-unproven")
             self.assertEqual(target.read_bytes(), b"before")
 
@@ -1366,6 +1466,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             target.write_bytes(b"before")
             before = snapshot(target)
             descriptor = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, descriptor)
             api = permissions._win32()
             query = api.GetFileInformation
 
@@ -1378,43 +1479,189 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             with mock.patch.object(api, "GetFileInformation", side_effect=encrypted):
                 for operation in (
                     lambda: capture_windows_permissions(target),
-                    lambda: remove_reference(target, before, scope=target.parent,
-                                             expected_windows_digest=windows_permissions_digest(descriptor)),
+                    lambda: remove_reference(target, before, scope=target.parent, **approved),
                 ):
                     with self.assertRaises(ContractError) as refused:
                         operation()
                     self.assertEqual(refused.exception.code, "permissions-unproven")
             self.assertEqual(target.read_bytes(), b"before")
 
-    def test_publication_preserves_a_recreated_target_and_held_original(self):
+    def test_refuses_inherited_encryption_in_staged_candidate(self):
+        import ctypes
         import sbtd_retirement_permissions as permissions
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             target = root / "rules"
             target.write_bytes(b"original")
-            before = snapshot(target)
             descriptor = capture_windows_permissions(target)
-            rename = permissions._rename_handle
-            held = []
+            approved = _approved_windows_file(target, descriptor)
+            api = permissions._win32()
+            query = api.GetFileInformation
 
-            def publish(handle, destination):
-                if destination.name == "original":
+            # Inject inheritance at the native attribute read, not EFS setup.
+            def encrypted_candidate(handle, kind, buffer, length):
+                result = query(handle, kind, buffer, length)
+                if result and kind == permissions._FILE_INFORMATION_BASIC:
+                    name = ctypes.create_unicode_buffer(api.FinalName(handle, None, 0, 0))
+                    self.assertTrue(api.FinalName(handle, name, len(name), 0))
+                    if name.value.endswith("\\candidate"):
+                        ctypes.cast(buffer, ctypes.POINTER(api.BasicInformation)).contents.Attributes |= stat.FILE_ATTRIBUTE_ENCRYPTED
+                return result
+
+            with mock.patch.object(api, "GetFileInformation", side_effect=encrypted_candidate):
+                with self.assertRaisesRegex(ContractError, "cannot preserve Windows file encryption"):
+                    preflight_windows_permissions(target, descriptor)
+                with self.assertRaisesRegex(ContractError, "cannot preserve Windows file encryption"):
+                    write_file(target, b"new", file_state(b"original"), scope=root,
+                               windows_permissions=descriptor, windows_mode=approved["expected_windows_mode"],
+                               **approved)
+            self.assertEqual(list(root.iterdir()), [target])
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(windows_file_identity(target), approved["expected_windows_identity"])
+
+    def test_write_and_removal_reject_a_byte_identical_replacement_at_exclusive_open(self):
+        import sbtd_retirement_permissions as permissions
+
+        for removing in (False, True):
+            with self.subTest(removing=removing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                target, replacement, saved = (root / name for name in ("rules", "replacement", "saved"))
+                for path in (target, replacement):
+                    path.write_bytes(b"original")
+                descriptor = capture_windows_permissions(target)
+                approved = _approved_windows_file(target, descriptor)
+                replacement_id = windows_file_identity(replacement)
+                self.assertNotEqual(replacement_id, approved["expected_windows_identity"])
+                self.assertEqual(capture_windows_permissions(replacement), descriptor)
+                self.assertEqual(stat.S_IMODE(replacement.lstat().st_mode), approved["expected_windows_mode"])
+                open_file = permissions._file
+
+                def replace_before_exclusive_open(path, access=0, *, share=7):
+                    if path == target and share == 0:
+                        target.rename(saved)
+                        replacement.rename(target)
+                    return open_file(path, access, share=share)
+
+                with (
+                    mock.patch.object(permissions, "_file", side_effect=replace_before_exclusive_open),
+                    self.assertRaises(ContractError) as refused,
+                ):
+                    if removing:
+                        remove_reference(target, file_state(b"original"), scope=root, **approved)
+                    else:
+                        write_file(target, b"new", file_state(b"original"), scope=root,
+                                   windows_permissions=descriptor, windows_mode=approved["expected_windows_mode"],
+                                   **approved)
+                self.assertEqual(refused.exception.code, "state-conflict")
+                self.assertEqual(windows_file_identity(target), replacement_id)
+                self.assertEqual(windows_file_identity(saved), approved["expected_windows_identity"])
+                for path in (target, saved):
+                    self.assertEqual(path.read_bytes(), b"original")
+                    self.assertEqual(capture_windows_permissions(path), descriptor)
+
+    def test_retains_held_original_on_acl_only_or_read_only_drift_after_publication(self):
+        import ctypes
+        import sbtd_retirement_permissions as permissions
+
+        for drift in ("DACL", "read-only"):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                target = root / "rules"
+                target.write_bytes(b"original")
+                descriptor = capture_windows_permissions(target)
+                approved = _approved_windows_file(target, descriptor)
+                attrs = target.lstat().st_file_attributes
+                api = sbtd_migration_files._win32()
+                # Metadata-only access is not denied by the cutover's share=0.
+                editor = api.CreateFileW(str(target), 0x60100, 7, None, 3, 0x200000, None)
+                self.assertNotIn(editor, (None, ctypes.c_void_p(-1).value))
+                dacl = ctypes.c_void_p()
+                security = ctypes.c_void_p()
+                rename = permissions._rename_handle
+
+                def edit_after_publication(handle, destination):
                     rename(handle, destination)
-                    held.append(destination)
-                    with target.open("xb") as other:
-                        other.write(b"new occupant")
-                    return
-                rename(handle, destination)
+                    if destination != target:
+                        return
+                    if drift == "DACL":
+                        self.assertEqual(api.SetSecurityInfo(editor, 1, 0x80000004, None, None, dacl, None), 0)
+                    else:
+                        permissions._set_read_only(editor, attrs, enabled=True)
 
-            with mock.patch.object(permissions, "_rename_handle", side_effect=publish), self.assertRaises(RetainedObjectError) as failure:
-                write_file(target, b"replacement", before, scope=root,
-                           windows_permissions=descriptor, expected_windows_digest=windows_permissions_digest(descriptor))
-            self.assertEqual(target.read_bytes(), b"new occupant")
-            self.assertEqual(len(held), 1)
-            self.assertIn(str(held[0]), [ref["path"] for ref in failure.exception.retained_refs])
-            self.assertEqual(held[0].read_bytes(), b"original")
-            self.assertEqual(capture_windows_permissions(held[0]), descriptor)
+                try:
+                    self.assertEqual(api.GetSecurityInfo(
+                        editor, 1, 4, None, None, ctypes.byref(dacl), None, ctypes.byref(security),
+                    ), 0)
+                    with (
+                        mock.patch.object(permissions, "_rename_handle", side_effect=edit_after_publication),
+                        self.assertRaises(RetainedObjectError) as failure,
+                    ):
+                        write_file(target, b"new", file_state(b"original"), scope=root,
+                                   windows_permissions=descriptor, windows_mode=approved["expected_windows_mode"],
+                                   **approved)
+                finally:
+                    if security.value:
+                        api.LocalFree(security)
+                    api.CloseHandle(editor)
+                self.assertEqual(target.read_bytes(), b"new")
+                ref, = failure.exception.retained_refs
+                held = Path(ref["path"])
+                self.assertEqual(ref["state"], file_state(b"original"))
+                self.assertEqual(held.read_bytes(), b"original")
+                self.assertEqual(windows_file_identity(held), approved["expected_windows_identity"])
+                if drift == "DACL":
+                    self.assertNotEqual(capture_windows_permissions(held), descriptor)
+                else:
+                    self.assertFalse(held.lstat().st_mode & stat.S_IWUSR)
+                    held.chmod(stat.S_IWRITE)
+
+    def test_publication_preserves_a_recreated_target_and_held_original(self):
+        import sbtd_retirement_permissions as permissions
+
+        for cleanup_fails in (False, True):
+            with self.subTest(cleanup_fails=cleanup_fails), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                target = root / "rules"
+                target.write_bytes(b"original")
+                before = snapshot(target)
+                descriptor = capture_windows_permissions(target)
+                approved = _approved_windows_file(target, descriptor)
+                rename = permissions._rename_handle
+                delete = permissions._delete_handle
+                held = []
+
+                def publish(handle, destination):
+                    rename(handle, destination)
+                    if destination.name == "original":
+                        held.append(destination)
+                        with target.open("xb") as other:
+                            other.write(b"new occupant")
+
+                def dispose(handle, *, read_only):
+                    if cleanup_fails:
+                        raise OSError("candidate removal failed")
+                    delete(handle, read_only=read_only)
+
+                with (
+                    mock.patch.object(permissions, "_rename_handle", side_effect=publish),
+                    mock.patch.object(permissions, "_delete_handle", side_effect=dispose),
+                    self.assertRaises(RetainedObjectError) as failure,
+                ):
+                    write_file(target, b"replacement", before, scope=root,
+                               windows_permissions=descriptor, windows_mode=approved["expected_windows_mode"],
+                               **approved)
+                self.assertEqual(target.read_bytes(), b"new occupant")
+                original, = held
+                refs = {Path(ref["path"]): ref["state"] for ref in failure.exception.retained_refs}
+                expected = {original: file_state(b"original")}
+                if cleanup_fails:
+                    candidate = original.with_name("candidate")
+                    expected[candidate] = file_state(b"replacement")
+                    self.assertEqual(candidate.read_bytes(), b"replacement")
+                self.assertEqual(refs, expected)
+                self.assertEqual(original.read_bytes(), b"original")
+                self.assertEqual(capture_windows_permissions(original), descriptor)
 
     def test_protected_file_permissions_survive_writes_removal_and_restore(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1461,14 +1708,14 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
 
             write_file(
                 target, b"after", file_state(b"before"), scope=root,
-                windows_permissions=raw, expected_windows_digest=fingerprint, windows_mode=mode,
+                windows_permissions=raw, windows_mode=mode, **_approved_windows_file(target, raw),
             )
             self.assertEqual(target.read_bytes(), b"after")
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
             self.assertEqual(_retirement_acl_oracle(target), before)
             remove_reference(
                 target, file_state(b"after"), scope=root,
-                expected_windows_digest=fingerprint, expected_windows_mode=mode,
+                **_approved_windows_file(target, raw),
             )
             self.assertFalse(target.exists())
             write_file(target, backup.read_bytes(), ABSENT, scope=root, windows_permissions=raw, windows_mode=mode)
@@ -1488,9 +1735,10 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             self.assertTrue(before["inherited"])
 
             raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
             write_file(
                 target, b"after", file_state(b"before"), scope=root,
-                windows_permissions=raw, expected_windows_digest=windows_permissions_digest(raw),
+                windows_permissions=raw, windows_mode=approved["expected_windows_mode"], **approved,
             )
             self.assertEqual(target.read_bytes(), b"after")
             self.assertEqual(_retirement_acl_oracle(target), before)
@@ -1505,7 +1753,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
             identity = target.stat()
             before = file_state(b"before")
             raw = capture_windows_permissions(target)
-            fingerprint = windows_permissions_digest(raw)
+            approved = _approved_windows_file(target, raw)
             api = sbtd_migration_files._win32()
             handle = api.CreateFileW(str(target), 0x60000, 7, None, 3, 0x200000, None)
             self.assertNotIn(handle, (None, ctypes.c_void_p(-1).value))
@@ -1530,11 +1778,11 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                         with self.assertRaises(ContractError) as rejected:
                             write_file(
                                 target, b"replacement", before, scope=root,
-                                windows_permissions=raw, expected_windows_digest=fingerprint,
+                                windows_permissions=raw, windows_mode=approved["expected_windows_mode"], **approved,
                             )
                         self.assertIn(rejected.exception.code, {"permissions-unproven", "read-failed"})
                         with self.assertRaises(ContractError) as rejected:
-                            remove_reference(target, before, scope=root, expected_windows_digest=fingerprint)
+                            remove_reference(target, before, scope=root, **approved)
                         self.assertIn(rejected.exception.code, {"permissions-unproven", "read-failed"})
                         if acl is None:
                             with self.assertRaisesRegex(ContractError, "null DACL"):
