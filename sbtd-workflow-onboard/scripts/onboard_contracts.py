@@ -986,6 +986,11 @@ def _manifest_input_references(
         approval = operation["ownership"].get("approval_ref")
         if approval is not None:
             yield approval
+    followup = payload.get("followup")
+    if followup is not None and (retirement := followup.get("retirement")) is not None:
+        yield retirement["plan_ref"]
+        yield retirement["receipt_ref"]
+        yield from retirement["evidence_refs"]
 
 
 def _manifest_initial_snapshots(
@@ -1162,6 +1167,21 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
                 )
             embedded_results[result["resource_id"]] = result
     backup_root = payload["backup_root"]
+    if followup is not None and (retirement := followup.get("retirement")) is not None:
+        vault = Path(backup_root)
+        paths = [ref["path"] for ref in retirement["evidence_refs"]]
+        plan_path = vault / f"cleanup-legacy-plan-{retirement['plan_id']}.json"
+        receipt_path = vault / f"cleanup-legacy-receipt-{retirement['receipt_id']}.json"
+        if (
+            retirement["plan_ref"]["path"] != str(plan_path)
+            or retirement["receipt_ref"]["path"] != str(receipt_path)
+            or paths != sorted(set(paths))
+            or any(
+                Path(path) in {vault, plan_path, receipt_path}
+                or not _sealed_path_contains(backup_root, path) for path in paths
+            )
+        ):
+            _fail("semantic-violation", "followup retirement evidence must bind distinct private cleanup artifacts")
     for root in roots:
         if contains(root, backup_root) or contains(backup_root, root):
             _fail(
@@ -2246,7 +2266,16 @@ def _kind_info(kind: Any) -> tuple[str, str | None]:
     return _DOCUMENT_KINDS[kind]
 
 
-def validate_document(value: Any, kind: str) -> Any:
+def _check_document_id(value: Mapping[str, Any], kind: str, id_key: str | None) -> None:
+    if id_key is not None and value[id_key] != _digest(value["payload"]):
+        _fail(
+            "id-mismatch",
+            f"{kind} id does not match the canonical payload digest",
+            exit_code=3,
+        )
+
+
+def validate_document(value: Any, kind: str, *, for_execution: bool = False) -> Any:
     """Schema, semantic-invariant and canonical-ID validation for one document."""
     def_name, id_key = _kind_info(kind)
     if not isinstance(value, dict):
@@ -2254,6 +2283,16 @@ def validate_document(value: Any, kind: str) -> Any:
     _check_json_safe(value)
     _schema_validate(value, def_name, kind)
     record = value.get("payload", value)
+    if (
+        kind == "manifest" and for_execution
+        and record["tool_versions"].get("graft") not in (None, ARCHIVED_GRAFT_PIN)
+    ):
+        # Recognize older retired operations only to refuse them. A successful
+        # load, including every historical read, still requires full semantics.
+        from sbtd_deployment import reject_legacy_execution
+
+        _check_document_id(value, kind, id_key)
+        reject_legacy_execution(record)
     if kind in {"recovery_plan", "recovery_receipt"}:
         evidence_paths = [
             reference["path"]
@@ -2294,19 +2333,16 @@ def validate_document(value: Any, kind: str) -> Any:
         _check_recovery_receipt_payload(value["payload"])
     else:
         _check_envelope(value, kind)
-    if id_key is not None and value[id_key] != _digest(value["payload"]):
-        _fail(
-            "id-mismatch",
-            f"{kind} id does not match the canonical payload digest",
-            exit_code=3,
-        )
+    _check_document_id(value, kind, id_key)
     return value
 
 
-def load_document(raw: bytes | bytearray | str, kind: str) -> Any:
-    """Strict UTF-8 JSON decode followed by full contract validation."""
+def load_document(
+    raw: bytes | bytearray | str, kind: str, *, for_execution: bool = False,
+) -> Any:
+    """Strict decode and validation, with an early refusal for older retired operations."""
     _kind_info(kind)
-    return validate_document(_decode_strict(raw), kind)
+    return validate_document(_decode_strict(raw), kind, for_execution=for_execution)
 
 
 def seal_document(kind: str, payload: Any) -> dict[str, Any]:

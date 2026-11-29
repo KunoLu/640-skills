@@ -1085,59 +1085,76 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     recovery.read_text(encoding="utf-8"), "previous payload"
                 )
 
-    def test_confirmed_reset_rejects_skill_drift_during_external_staging(self) -> None:
+    def test_reset_rechecks_skills_and_registrations_after_external_staging(self) -> None:
         from onboard_contracts import canonical_json_bytes, operation_id, resource_id
         from sbtd_migration_files import require_private_directory, snapshot
         import sbtd_migration_files
 
         onboard = self.load_onboard_module()
-        for changed in ("writing-for-agents", "diagnose"):
-            with self.subTest(changed=changed):
-                root = self.root / changed
+        cases = (
+            ("writing-for-agents", "sbtd-workflow-onboard", True),
+            ("diagnose", "sbtd-workflow-onboard", True),
+            ("registration", "sbtd-workflow-onboard", True),
+            ("registration", "diagnosing-bugs", False),
+        )
+        for changed, target_name, confirmed in cases:
+            with self.subTest(changed=changed, target=target_name, confirmed=confirmed):
+                root = self.root / f"{target_name}-{changed}"
                 skills = root / "skills"
-                launcher = skills / "sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+                target = skills / target_name
+                entry = "scripts/sbtd_graft_entry.py" if confirmed else "scripts/old/sbtd_graft_entry.py"
+                launcher = target / entry
                 launcher.parent.mkdir(parents=True)
-                launcher.write_text("old launcher\n", encoding="utf-8")
-                for name in ("diagnosing-bugs", "writing-for-agents"):
+                launcher.write_bytes(b"old launcher; never execute\n")
+                user_data = target / "user-note.txt"
+                user_data.write_bytes(b"keep user data\n")
+                for name in ("diagnosing-bugs", "writing-for-agents") if confirmed else (target_name,):
                     self.write_valid_skill(skills / name, name, "before")
                 domain = root / "codex"
                 domain.mkdir()
                 config = domain / "config.toml"
-                config.write_text(
-                    '[mcp_servers.sbtd-graft]\ncommand = ' + json.dumps(sys.executable)
-                    + "\nargs = " + json.dumps([
-                        "-E", "-s", str(launcher), "mcp", "--node", str(root / "node"),
-                        "--entry", str(root / "cli.js"),
-                    ]) + '\nenv = { DO_NOT_TRACK = "1", DNT = "1" }\n',
-                    encoding="utf-8",
-                )
-                original_config = config.read_bytes()
-                vault = require_private_directory(root / "vault", create=True)
-                history = vault / "historical-result.json"
-                resource = resource_id("toml", str(config))
-                history.write_bytes(canonical_json_bytes({"graftWiring": {"operationResults": [{
-                    "phase": "deploy", "resource_id": resource,
-                    "operation_ids": [operation_id("deploy", resource, "graft-mcp")],
-                    "dependent_projects": [], "status": "succeeded", "error": None,
-                    "before": {"type": "absent", "checksum": None}, "backup_ref": None,
-                    "after": snapshot(config),
-                }]}}))
-                descriptor = vault / "descriptor.json"
-                binding = {"schema": "sbtd-retirement-evidence/1",
-                           "items": [{"kind": "operation-results", "path": str(history)}]}
-                descriptor.write_bytes(canonical_json_bytes({
-                    "schema_version": 1, "payload": binding,
-                    "descriptor_id": hashlib.sha256(canonical_json_bytes(binding)).hexdigest(),
-                }))
-                flags = [
-                    "--platform", "codex", "--global-skills-dir", str(skills), "--json",
-                    "--retirement-backup-root", str(vault), "--retirement-evidence", str(descriptor),
-                ]
+                flags = ["--platform", "codex", "--global-skills-dir", str(skills), "--json"]
+                if confirmed:
+                    config.write_text(
+                        '[mcp_servers.sbtd-graft]\ncommand = ' + json.dumps(sys.executable)
+                        + "\nargs = " + json.dumps([
+                            "-E", "-s", str(launcher), "mcp", "--node", str(root / "node"),
+                            "--entry", str(root / "cli.js"),
+                        ]) + '\nenv = { DO_NOT_TRACK = "1", DNT = "1" }\n',
+                        encoding="utf-8",
+                    )
+                    original_config = config.read_bytes()
+                    vault = require_private_directory(root / "vault", create=True)
+                    history = vault / "historical-result.json"
+                    resource = resource_id("toml", str(config))
+                    history.write_bytes(canonical_json_bytes({"graftWiring": {"operationResults": [{
+                        "phase": "deploy", "resource_id": resource,
+                        "operation_ids": [operation_id("deploy", resource, "graft-mcp")],
+                        "dependent_projects": [], "status": "succeeded", "error": None,
+                        "before": {"type": "absent", "checksum": None}, "backup_ref": None,
+                        "after": snapshot(config),
+                    }]}}))
+                    descriptor = vault / "descriptor.json"
+                    binding = {"schema": "sbtd-retirement-evidence/1",
+                               "items": [{"kind": "operation-results", "path": str(history)}]}
+                    descriptor.write_bytes(canonical_json_bytes({
+                        "schema_version": 1, "payload": binding,
+                        "descriptor_id": hashlib.sha256(canonical_json_bytes(binding)).hexdigest(),
+                    }))
+                    flags += ["--retirement-backup-root", str(vault), "--retirement-evidence", str(descriptor)]
+                new_registration = (
+                    f"[mcp_servers.saved-during-staging]\ncommand = {json.dumps(sys.executable)}\n"
+                    f"args = [{json.dumps(str(launcher))}]\n"
+                ).encode()
                 stage = onboard.stage_external_skills
 
                 def change_during_staging(*args):
                     staged = stage(*args)
-                    self.write_valid_skill(skills / changed, changed, "concurrent change")
+                    if changed == "registration":
+                        self.assertFalse(config.exists())
+                        config.write_bytes(new_registration)
+                    else:
+                        self.write_valid_skill(skills / changed, changed, "concurrent change")
                     return staged
 
                 parser = onboard.build_parser()
@@ -1155,7 +1172,9 @@ class ExternalSkillInstallTests(unittest.TestCase):
                         code = onboard.run("plan", parser.parse_args(["plan", "--action", "reset", *flags]))
                     self.assertEqual(code, 0, stdout.getvalue())
                     confirmation = json.loads(stdout.getvalue())["graftRetirement"]["confirmationId"]
-                    self.assertIsNotNone(confirmation)
+                    self.assertEqual(confirmation is not None, confirmed)
+                    if confirmation is not None:
+                        flags += ["--confirm-retirement", confirmation]
                     before = (skills / "diagnosing-bugs/SKILL.md").read_bytes()
                     stdout = io.StringIO()
                     with (
@@ -1167,26 +1186,37 @@ class ExternalSkillInstallTests(unittest.TestCase):
                         contextlib.redirect_stdout(stdout),
                         contextlib.redirect_stderr(io.StringIO()),
                     ):
-                        code = onboard.run("reset", parser.parse_args([
-                            "reset", "--yes", "--confirm-retirement", confirmation, *flags,
-                        ]))
+                        code = onboard.run("reset", parser.parse_args(["reset", "--yes", *flags]))
 
                 payload = json.loads(stdout.getvalue())
-                self.assertEqual(code, 4, payload)
-                self.assertEqual(
-                    payload["requiredExternalInstall"]["transaction"]["status"], "aborted-before-commit",
-                )
-                move.assert_not_called()
-                self.assertEqual((skills / "diagnosing-bugs/SKILL.md").read_bytes(), before)
-                self.assertIn(b"concurrent change", (skills / changed / "SKILL.md").read_bytes())
-                self.assertTrue(launcher.is_file())
-                self.assertFalse(config.exists())
-                retirement = payload["retirementResult"]
-                self.assertEqual(retirement["status"], "cleaned")
-                self.assertTrue(Path(retirement["receipt_path"]).is_file())
-                self.assertTrue(any(
-                    path.read_bytes() == original_config for path in vault.rglob("*") if path.is_file()
-                ))
+                transaction = payload["requiredExternalInstall"]["transaction"]
+                if changed == "registration" and confirmed:
+                    # External staging completed, but the bundled launcher was not withdrawn.
+                    self.assertEqual(code, 3, payload)
+                    self.assertEqual(transaction["status"], "committed")
+                    denied = [row for row in payload["operationResults"] if row["target"] == str(target)]
+                    self.assertEqual([row["status"] for row in denied], ["failed"])
+                else:
+                    self.assertEqual(code, 4, payload)
+                    self.assertEqual(transaction["status"], "aborted-before-commit")
+                    move.assert_not_called()
+                    self.assertEqual((skills / "diagnosing-bugs/SKILL.md").read_bytes(), before)
+                self.assertEqual(launcher.read_bytes(), b"old launcher; never execute\n")
+                self.assertEqual(user_data.read_bytes(), b"keep user data\n")
+                if changed == "registration":
+                    self.assertEqual(config.read_bytes(), new_registration)
+                else:
+                    self.assertIn(b"concurrent change", (skills / changed / "SKILL.md").read_bytes())
+                    self.assertFalse(config.exists())
+                if confirmed:
+                    retirement = payload["retirementResult"]
+                    self.assertEqual(retirement["status"], "cleaned")
+                    self.assertTrue(Path(retirement["receipt_path"]).is_file())
+                    self.assertTrue(any(
+                        path.read_bytes() == original_config for path in vault.rglob("*") if path.is_file()
+                    ))
+                else:
+                    self.assertNotIn("retirementResult", payload)
 
     def test_stable_manifest_paths_cannot_escape_the_declared_root(self) -> None:
         onboard = self.load_onboard_module()

@@ -228,7 +228,6 @@ def reconcile_deployment(
     a sanitized ContractError before any accepted evidence exists.
     """
     from sbtd_migration import (
-        _LEGACY_TREE,
         _check_reference,
         _check_source_backups,
         _check_stage_backups,
@@ -241,7 +240,7 @@ def reconcile_deployment(
         _verified_runtime_lineage,
         runtime_versions,
     )
-    from sbtd_deployment_smoke import require_project_smoke_runtime
+    from sbtd_deployment_smoke import require_project_smoke_runtime, require_retained_batch_trees
 
     if not confirmed:
         _fail(
@@ -257,7 +256,7 @@ def reconcile_deployment(
             "private-scope",
             "the new evidence path must be distinct from the missing historical path",
         )
-    manifest, manifest_raw = _private_document(manifest_path, "manifest")
+    manifest, manifest_raw = _private_document(manifest_path, "manifest", for_execution=True)
     deployment.reject_legacy_execution(manifest["payload"])
     applied, apply_raw = _private_document(apply_path, "apply_receipt")
     contracts.validate_declared_bindings(
@@ -307,6 +306,8 @@ def reconcile_deployment(
             label, candidate, private=private,
             reserved=reserved | {private / "deployment-smoke"}, protected=protected,
         )
+        if declaration["mode"] == "init-projects":
+            deployment._require_project_only_evidence_name(candidate, private)
 
     roots = [Path(project["root"]) for project in payload["projects"]]
     smoke_dirs = deployment._preflight_smoke_evidence_paths(
@@ -329,7 +330,7 @@ def reconcile_deployment(
         # deployment set before creating any report evidence.
         _validate_context(manifest_path, manifest, previous=applied)
 
-    from sbtd_migration_plan import approved_agents_provenance
+    from sbtd_migration_plan import _refresh_followup_retirement, approved_agents_provenance
 
     origin, approved_bodies = approved_agents_provenance(manifest)
     resolution = contracts.resolution_stage_results(
@@ -375,6 +376,7 @@ def reconcile_deployment(
             )
 
     _require_apply_outcomes(apply_operations, resolution["apply"], results)
+    _refresh_followup_retirement(manifest)
     require_project_smoke_runtime(roots[0], private)
     reports, failed_smokes = deployment.run_completed_smokes(
         payload["projects"],
@@ -448,6 +450,7 @@ def reconcile_deployment(
     if origin is not manifest:
         successor = payload["successor"]
         provenance += (successor["manifest_ref"], successor["apply_receipt_ref"])
+    _refresh_followup_retirement(manifest)
     # Final snapshot-only pass: no lineage parsing after observed artifacts.
     _check_source_backups(manifest)
     if origin is not manifest:
@@ -480,9 +483,6 @@ def reconcile_deployment(
             "state-conflict",
             "the reconciliation evidence target appeared before publication",
         )
-    for project in payload["projects"]:
-        retained = _ABSENT if payload.get("followup") is not None else project["sources"][0]["state"]
-        if snapshot(Path(project["root"]) / _LEGACY_TREE) != retained:
-            _fail("state-conflict", "the retained tree changed before evidence publication")
+    require_retained_batch_trees(payload)
     save_document(output_path, evidence, private_root=manifest_path.parent)
     return result

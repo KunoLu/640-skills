@@ -11,7 +11,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -118,6 +118,7 @@ _PREFLIGHT_REFUSALS = {
     "cleanup-plan-closed": _CLOSED_EXECUTION,
     "retirement-cleanup-overlap": _PRESERVED_MCP_OVERLAP,
     "cleanup-receipt-stale": _REFRESH_CLEANUP_RECEIPT,
+    "posix-ownership-unproven": "POSIX owner, group or mode cannot be replayed without elevation.",
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
     "posix-tree-permissions-unproven": _POSIX_TREE_UNPROVEN,
 }
@@ -207,7 +208,20 @@ def _contract_object(value: Any) -> dict[str, Any] | None:
 
 
 def _home(environ: Mapping[str, str]) -> Path:
-    return _resolved(Path(environ.get("HOME") or environ.get("USERPROFILE") or Path.home()))
+    if os.name == "nt":
+        return _resolved(Path(environ.get("USERPROFILE") or environ.get("HOME") or Path.home()))
+    return _resolved(Path(environ.get("HOME") or Path.home()))
+
+
+def _omp_launch_environment(home: Path, environ: Mapping[str, str]) -> dict[str, str]:
+    paths = {"USERPROFILE" if os.name == "nt" else "HOME": str(home)}
+    for name in ("HOME", "USERPROFILE"):
+        if value := environ.get(name):
+            if Path(value).is_absolute():
+                paths[name] = value
+            else:
+                paths.pop(name, None)
+    return paths
 
 
 
@@ -292,18 +306,26 @@ def _inspect_graft(
     selections: Mapping[str, Any],
     evidence: Sequence[Mapping[str, Any]],
     *,
+    environ: Mapping[str, str] | None = None,
     allow_observer_overlap: bool = False,
 ) -> dict[str, Any]:
     module = _retirement()
-    configs = selections["configs"]
-    projects = [Path(root) for root in selections["projects"]]
+    host = selections["host"]
+    context = selections.get("omp_environ")
+    if host == "omp" and context is None and environ is not None:
+        context = _omp_launch_environment(_home(environ), environ)
+    if context is not None:
+        selections = {**selections, "omp_environ": context}
+    cwds = selections["projects"]
+    projects = [Path(root) for root in cwds]
+    configs = [
+        {"codex_cwds": cwds, **row} if host == "codex" and row["role"].startswith("codex-")
+        else {"omp_cwds": cwds, **row} if host == "omp" and row["role"] == "omp-mcp"
+        else row
+        for row in selections["configs"]
+    ]
     reports = []
     if configs and projects:
-        configs = [
-            {**row, "codex_cwds": selections["projects"]}
-            if row["role"] == "codex-hooks" and "codex_cwds" not in row else row
-            for row in configs
-        ]
         # An absent config has no footprint to overlap a project. Keep the
         # selected path sealed so a newly present overlap still blocks apply.
         if not allow_observer_overlap:
@@ -316,7 +338,7 @@ def _inspect_graft(
             module.inspect_retirement(selections={**selections, "configs": []}, evidence=list(evidence)),
         ])
     else:
-        reports.append(module.inspect_retirement(selections=dict(selections), evidence=list(evidence)))
+        reports.append(module.inspect_retirement(selections={**selections, "configs": configs}, evidence=list(evidence)))
     if len(reports) == 1:
         return reports[0]
     merged = module.merge_reports(reports)
@@ -464,12 +486,14 @@ def _cleanup_selections(
 def _merged_graft(
     selections: Sequence[Mapping[str, Any]],
     evidence: Sequence[Mapping[str, Any]],
+    *,
+    environ: Mapping[str, str],
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """Use the same merged inspection and stop rules for plan and apply."""
     module = _retirement()
     reports = []
     for item in selections:
-        copied = _contract_object(_inspect_graft(item, evidence))
+        copied = _contract_object(_inspect_graft(item, evidence, environ=environ))
         if copied is None:
             _fail("invalid-document", "retirement inspection is not canonical contract JSON")
         reports.append(copied)
@@ -692,9 +716,49 @@ def _preserved_mcp_overlap(
     )
 
 
-def _cleanup_retirement_block(plan: Mapping[str, Any], view: Mapping[str, Any]) -> str | None:
+def _unproven_mcp_removal(
+    plan: Mapping[str, Any], environ: Mapping[str, str],
+    done: Mapping[str, Any], progressed: Mapping[str, Any],
+) -> bool:
+    """Check exact removal keys, including locations outside active retirement."""
+    payload = plan["payload"]
+    module = _retirement()
+    roots = tuple(Path(project["root"]) for project in payload["projects"])
+    codex_cwds = tuple(map(str, roots))
+    omp_environ = _omp_launch_environment(_home(environ), environ)
+    for item in payload["shared"]["mcp"]["candidates"]:
+        path = item["path"]
+        if item["host"] not in {"codex", "omp"} or path in done:
+            continue
+        advance = progressed.get(path)
+        source = Path(path if advance is None else advance["backup_ref"]["path"])
+        role = "codex-mcp" if item["format"] == "toml" else "omp-mcp"
+        observation = None
+        if role == "omp-mcp":
+            observation = module._OmpObservation(omp_environ, roots, Path(path).parent, False, False)
+        try:
+            recognized, pointed = module._watch(
+                read_file(source, item["before"]), role, set(), observation=observation, codex_cwds=codex_cwds,
+            )
+        except contracts.ContractError as error:
+            if error.code != "invalid-config":
+                raise
+            return True
+        graft = _graft_candidate(item)
+        owned = {entry["entry"] for entry in graft["entries"]} if graft is not None else set()
+        if any(key in item["keys"] and key not in owned for key, _ in (*recognized, *pointed)):
+            return True
+    return False
+
+
+def _cleanup_retirement_block(
+    plan: Mapping[str, Any], view: Mapping[str, Any], environ: Mapping[str, str],
+    *, done: Mapping[str, Any] | None = None, progressed: Mapping[str, Any] | None = None,
+) -> str | None:
     candidates = _all_candidates(plan)
-    if _preserved_mcp_overlap(candidates, view):
+    if _preserved_mcp_overlap(candidates, view) or _unproven_mcp_removal(
+        plan, environ, done or {}, progressed or {},
+    ):
         return _PRESERVED_MCP_OVERLAP
     if not view.get("stop"):
         return None
@@ -823,7 +887,7 @@ def plan_cleanup_legacy(
         "mcp": _seal_candidates(detect_mcp_targets(environ=environ)),
     }
     evidence = _descriptor_evidence(retirement_evidence, vault)
-    _report, view, grafts = _merged_graft(selections, evidence)
+    _report, view, grafts = _merged_graft(selections, evidence, environ=environ)
     standalone = _attach_graft(
         [project["candidates"] for project in projects]
         + [shared["skills"]["candidates"], shared["mcp"]["candidates"]],
@@ -860,7 +924,7 @@ def plan_cleanup_legacy(
     elif any(item["reason"] == "vendor-mode-unproven" for item in _blocked(payload)):
         retirement_block = _VENDOR_MODE_UNPROVEN
     else:
-        retirement_block = _cleanup_retirement_block(plan, view)
+        retirement_block = _cleanup_retirement_block(plan, view, environ)
         if retirement_block is not None:
             payload["graftRetirement"]["blocked"] = True
     if retirement_block is None:
@@ -890,9 +954,7 @@ def plan_cleanup_legacy(
     }, 2 if status == "blocked" else 0
 
 
-def _read_document(
-    path: Path, id_key: str, *, vault: Path | None = None,
-) -> dict[str, Any]:
+def _read_document_bytes(path: Path, *, vault: Path | None = None) -> bytes:
     _safe_path(path)
     require_private_directory(path.parent)
     if os.name == "nt":
@@ -902,7 +964,11 @@ def _read_document(
                     break
                 require_private_directory(parent)
         assert_private_file(path)
-    document = strict_json_object(read_file(path))
+    return read_file(path)
+
+
+def _decode_document(raw: bytes, id_key: str) -> dict[str, Any]:
+    document = strict_json_object(raw)
     if (
         type(document.get("schema_version")) is not int
         or document["schema_version"] != 1
@@ -917,6 +983,10 @@ def _read_document(
             "cleanup document content does not match its identifier",
         )
     return document
+
+
+def _read_document(path: Path, id_key: str, *, vault: Path | None = None) -> dict[str, Any]:
+    return _decode_document(_read_document_bytes(path, vault=vault), id_key)
 
 
 def _rollback_paths(vault: Path, plan_id: str) -> tuple[Path, Path]:
@@ -1092,6 +1162,7 @@ def _validate_scope(
     environ: Mapping[str, str],
     *,
     legacy_retry: bool = False,
+    rehearse_permissions: bool = False,
 ) -> None:
     payload = plan["payload"]
     if payload.get("purpose") == "retirement-reset":
@@ -1184,7 +1255,9 @@ def _validate_scope(
             _retired_matches(completed, check_mode=not legacy_retry or "mode_after" in completed)
             continue
         if candidate["kind"] == "trellis-uninstall":
-            _preflight_vendor(candidate, vault, legacy_retry=legacy_retry)
+            _preflight_vendor(
+                candidate, vault, legacy_retry=legacy_retry, rehearse_permissions=rehearse_permissions,
+            )
         advance = progressed.get(path)
         allowed = advance["after"] if advance is not None else candidate["before"]
         if snapshot(Path(path)) != allowed:
@@ -1361,16 +1434,8 @@ def _recheck_graft(
     if sealed is None:
         if _graft_index(plan):
             _fail("binding-violation", "retirement candidates require a sealed inspection")
-        for item in payload["shared"]["mcp"]["candidates"]:
-            path = item["path"]
-            if item["host"] not in {"codex", "omp"} or path in done:
-                continue
-            advance = (progressed or {}).get(path)
-            source = Path(path if advance is None else advance["backup_ref"]["path"])
-            role = "codex-mcp" if item["format"] == "toml" else "omp-mcp"
-            recognized, pointed = _retirement()._watch(read_file(source, item["before"]), role, set())
-            if any(key in item["keys"] for key, _launcher in (*recognized, *pointed)):
-                _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
+        if _unproven_mcp_removal(plan, environ, done, progressed or {}):
+            _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
         return
     if not isinstance(sealed, dict):
         _fail("invalid-document", "retirement block is not an object")
@@ -1404,8 +1469,8 @@ def _recheck_graft(
         if view.get("stop"):
             _fail("blocked-target", "retirement inspection is blocked")
     else:
-        _report, view, candidates = _merged_graft(selections, evidence)
-        reason = _cleanup_retirement_block(plan, view)
+        _report, view, candidates = _merged_graft(selections, evidence, environ=environ)
+        reason = _cleanup_retirement_block(plan, view, environ, done=done, progressed=progressed)
         if reason == _PRESERVED_MCP_OVERLAP:
             _fail("retirement-cleanup-overlap", reason)
         if reason is not None:
@@ -1579,6 +1644,7 @@ def _vendor_backup_path(vault: Path, candidate: Mapping[str, Any], index: int) -
 def _preflight_vendor(
     candidate: Mapping[str, Any], vault: Path, *, legacy_retry: bool = False,
     require_backups: bool = False,
+    rehearse_permissions: bool = False,
     descendant_modes: Mapping[str, str] | None = None,
     composed: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
@@ -1610,7 +1676,7 @@ def _preflight_vendor(
             }, vault, target, check_mode=mode_bound)
         if path in owners:
             _posix_live_file(target, modes[path], owners[path])
-            if require_backups:
+            if require_backups or rehearse_permissions:
                 preflight_posix_permissions(target, _posix_owner(owners[path]), int(modes[path], 8))
         if composed is not None and path in composed:
             _retirement()._candidate_stat(composed[path], target)
@@ -1879,6 +1945,157 @@ def _retirement_writes(results: Mapping[str, Mapping[str, Any]]) -> bool | None:
     return True if True in effects else None if None in effects else False
 
 
+def _bound_cleanup_artifact(path: Path, vault: Path, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    prefix = f"cleanup-legacy-{kind}-"
+    document_id = path.name.removeprefix(prefix).removesuffix(".json")
+    if not _retirement()._is_sha256(document_id) or path != vault / f"{prefix}{document_id}.json":
+        _fail("scope-conflict", "use the canonical cleanup document in the selected private vault")
+    if os.name == "posix":
+        info = _lstat(path)
+        if (
+            info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_mode & 0o077
+        ):
+            _fail("privacy-unproven", "standalone retirement evidence must be a private regular file")
+    raw = _read_document_bytes(path, vault=vault)
+    id_key = f"{kind}_id"
+    document = _decode_document(raw, id_key)
+    if document[id_key] != document_id or raw != contracts.canonical_json_bytes(document):
+        _fail("binding-violation", "standalone retirement evidence differs from its canonical document")
+    return document, {"path": str(path), "state": {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}}
+
+
+def _cleanup_timestamp(value: Any) -> tuple[datetime, str]:
+    if not isinstance(value, str) or not contracts._is_timestamp(value):
+        _fail("invalid-document", "standalone retirement evidence has an invalid timestamp")
+    return contracts._parse_timestamp(value)
+
+
+def _require_latest_cleanup_receipt(
+    vault: Path, receipt: Path, plan_id: str, finished: tuple[datetime, str],
+) -> None:
+    for path in vault.glob("cleanup-legacy-receipt-*.json"):
+        if path == receipt or not _retirement()._is_sha256(path.stem.removeprefix("cleanup-legacy-receipt-")):
+            continue
+        other, _ = _bound_cleanup_artifact(path, vault, "receipt")
+        payload = other["payload"]
+        if payload.get("plan_id") == plan_id and _cleanup_timestamp(payload["finished_at"]) >= finished:
+            _fail("cleanup-receipt-stale", "use the latest completed standalone cleanup receipt")
+
+
+def inspect_standalone_retirement(
+    plan_path: Path,
+    receipt_path: Path,
+    *,
+    vault: Path,
+    environ: Mapping[str, str],
+    expected_roots: Collection[str],
+    expected_targets: Collection[str],
+) -> dict[str, Any]:
+    """Read executed standalone transitions, not authority to apply or restore them.
+
+    The caller supplies trusted scope and must bind the returned transitions to its
+    historical provenance. Do not inspect ancillary cleanup targets or load descriptors.
+    """
+    try:
+        vault = require_private_directory(_safe_path(vault))
+        if plan_path.parent != vault or receipt_path.parent != vault:
+            _fail("scope-conflict", "standalone cleanup artifacts must stay in the selected vault")
+        plan, plan_ref = _bound_cleanup_artifact(plan_path, vault, "plan")
+        receipt, receipt_ref = _bound_cleanup_artifact(receipt_path, vault, "receipt")
+        plan_id = plan["plan_id"]
+        sealed, recorded = plan["payload"], receipt["payload"]
+        if sealed["purpose"] != "cleanup-legacy" or sealed["backup_root"] != str(vault):
+            _fail("scope-conflict", "the evidence is not standalone cleanup in this vault")
+        if recorded["plan_id"] != plan_id or recorded["status"] != "cleaned":
+            _fail("binding-violation", "standalone retirement requires a completed apply receipt for this plan")
+        created_at, finished_at = sealed["created_at"], recorded["finished_at"]
+        finished = _cleanup_timestamp(finished_at)
+        if not _cleanup_timestamp(created_at) <= _cleanup_timestamp(recorded["started_at"]) <= finished:
+            _fail("binding-violation", "standalone retirement timestamps are not ordered")
+        roots = tuple(project["root"] for project in sealed["projects"])
+        if not roots or len(roots) != len(set(roots)) or set(roots) != set(expected_roots):
+            _fail("scope-conflict", "standalone retirement project scope differs from the historical batch")
+        if sealed["home"] != str(_home(environ)):
+            _fail("scope-conflict", "standalone retirement HOME differs from the selected account")
+        _require_open_execution(vault, plan_id)
+        graft = sealed["graftRetirement"]
+        view, selections = graft["view"], graft["selections"]
+        if (
+            graft.get("blocked") or _blocked(sealed) or view["purpose"] != "cleanup" or view["stop"] is not False
+            or graft["report"]["selections"] != selections
+            or [selection["host"] for selection in selections] != ["codex", "omp"]
+            or any(
+                tuple(selection["projects"]) != roots or selection["vault"] != str(vault)
+                or selection["retiring_launchers"] != [] or selection.get("replacement_roots")
+                for selection in selections
+            )
+        ):
+            _fail("scope-conflict", "standalone retirement was not sealed in the selected domain")
+        candidates = _all_candidates(plan)
+        direct = {item["path"]: item for item in candidates if item["kind"] == "graft-retire"}
+        proposed = {item["path"]: item for item in _actionable_graft(view)}
+        if (
+            not direct or direct != proposed or any(item.get("graft") is not None for item in candidates)
+            or not direct.keys() <= set(expected_targets)
+            or not direct.keys() <= _allowed_graft_paths(selections)
+        ):
+            _fail("scope-conflict", "standalone retirement targets differ from the historical scope")
+        results = recorded["results"]
+        rows = {row["path"]: row for row in results}
+        if (
+            not isinstance(results, list) or len(rows) != len(results) or len(rows) != len(candidates)
+            or rows.keys() != {item["path"] for item in candidates}
+        ):
+            _fail("binding-violation", "standalone receipt does not cover the entire cleanup plan")
+        for index, candidate in enumerate(candidates):
+            row = rows[candidate["path"]]
+            if (
+                row["resource_id"] != f"cleanup-{index:03d}" or row["kind"] != candidate["kind"]
+                or row["status"] != "succeeded" or row["before"] != candidate["before"]
+                or _retirement()._state(row["after"]) is None
+            ):
+                _fail("binding-violation", "standalone receipt has an incomplete or unbound cleanup result")
+        _require_latest_cleanup_receipt(vault, receipt_path, plan_id, finished)
+        transitions = {}
+        paths = set(_rollback_paths(vault, plan_id))
+        module = _retirement()
+        for index, candidate in enumerate(candidates):
+            target = candidate["path"]
+            if target not in direct:
+                continue
+            options = _retirement_options(candidate, plan_id, index, vault)
+            journal = options["receipt_path"]
+            row = rows[target]
+            # Require durable completion, not a row recovered from current state
+            # or an embedded result without its own durable journal.
+            outcome = module.reconcile_candidate(candidate, **options)
+            if (
+                outcome is None or outcome["result"] != "skipped-complete" or outcome["receipt_path"] != str(journal)
+                or contracts.canonical_json_bytes(row) != contracts.canonical_json_bytes(
+                    _completed_retirement(candidate, outcome, options, index)
+                )
+            ):
+                _fail("binding-violation", "standalone receipt does not match the durable retirement completion")
+            backup = options["backup_path"]
+            require_private_directory(backup.parent)
+            paths.update({journal, module._intent_path(journal), backup})
+            if os.name == "nt":
+                paths.add(backup.with_name(backup.name + ".windows-acl"))
+            transitions[target] = {"candidate": candidate, "row": row}
+        _require_open_execution(vault, plan_id)
+        return {
+            "plan_id": plan_id, "receipt_id": receipt["receipt_id"], "roots": roots,
+            "created_at": created_at, "finished_at": finished_at,
+            "plan_ref": plan_ref, "receipt_ref": receipt_ref, "evidence_paths": tuple(sorted(map(str, paths))),
+            "transitions": transitions,
+        }
+    except (AttributeError, KeyError, OSError, RuntimeError, TaskDataError, TypeError, ValueError) as error:
+        raise contracts.ContractError(
+            "binding-violation", "standalone retirement evidence cannot be inspected safely", exit_code=2,
+        ) from error
+
+
 def _previous_receipt(
     path: Path | None, plan: Mapping[str, Any], vault: Path, environ: Mapping[str, str],
     *, legacy_retry: bool = False, require_receipt_scope: bool = False,
@@ -2031,6 +2248,25 @@ def _rejection(phase: str, reason: str, code: int = 2):
     }, code
 
 
+def _preflight_ordinary_posix_file(
+    path: Path, advance: Mapping[str, Any] | None, *, legacy_retry: bool,
+) -> tuple[str, list[int]] | None:
+    if advance is not None and advance["after"]["type"] == "absent":
+        mode, owner = advance.get("mode_before"), advance.get("posix_owner")
+        if not legacy_retry or mode is not None or owner is not None:
+            preflight_posix_permissions(path, _posix_owner(owner), int(mode, 8))
+        # An rc.2 transition without metadata permits forward creation, not permission replay.
+        return None
+    observed = _posix_live_file(
+        path, advance.get("mode_after") if advance is not None else None,
+        advance.get("posix_owner_after") if advance is not None else None,
+    )
+    mode = stat.S_IMODE(observed.st_mode)
+    owner = (observed.st_uid, observed.st_gid)
+    preflight_posix_permissions(path, owner, mode)
+    return f"{mode:04o}", list(owner)
+
+
 def apply_cleanup_legacy(
     plan_path: Path,
     *,
@@ -2039,6 +2275,7 @@ def apply_cleanup_legacy(
     environ: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     environ = dict(os.environ) if environ is None else environ
+    preflighted_files: dict[str, tuple[str, list[int]]] = {}
     try:
         plan = _read_document(plan_path, "plan_id")
         vault = require_private_directory(plan_path.parent)
@@ -2058,12 +2295,18 @@ def apply_cleanup_legacy(
         results, done, progressed, _vendor_rows, _receipt_id = _previous_receipt(
             cleanup_receipt_path, plan, vault, environ, legacy_retry=legacy_retry,
         )
-        _validate_scope(plan, done, progressed, environ, legacy_retry=legacy_retry)
+        _validate_scope(plan, done, progressed, environ, legacy_retry=legacy_retry, rehearse_permissions=True)
         if len(done) < len(candidates) and _windows_mixed_cleanup(candidates):
             _fail("windows-mixed-cleanup-acl-unproven", _WINDOWS_MIXED_CLEANUP)
         for item in candidates:
             path = item["path"]
-            if os.name != "posix" or item["before"]["type"] != "directory" or path in done:
+            if os.name != "posix" or path in done:
+                continue
+            if item["before"]["type"] == "file" and _graft_candidate(item) is None:
+                replay = _preflight_ordinary_posix_file(Path(path), progressed.get(path), legacy_retry=legacy_retry)
+                if replay is not None:
+                    preflighted_files[path] = replay
+            if item["before"]["type"] != "directory":
                 continue
             resources = _vendor_resources(item) if item["kind"] == "trellis-uninstall" else None
             for member, expected in _bound_tree_permissions(item, resources, legacy_retry=legacy_retry).items():
@@ -2127,7 +2370,12 @@ def apply_cleanup_legacy(
             if mode is None or (graft is not None and mode != graft.get("mode")):
                 _fail("state-conflict", "cleanup could not bind the original mode before backing up")
             if os.name == "posix" and item["before"]["type"] == "file":
-                owner = graft["posix_owner"] if graft is not None else None
+                if graft is not None:
+                    owner = graft["posix_owner"]
+                else:
+                    preflighted_mode, owner = preflighted_files[item["path"]]
+                    if mode != preflighted_mode:
+                        _fail("state-conflict", "the live file mode changed after permission preflight")
                 observed = _posix_live_file(Path(item["path"]), mode, owner)
                 owners_before[item["path"]] = [observed.st_uid, observed.st_gid]
             if item["before"]["type"] == "directory" and item["path"] not in descendant_modes_before:
@@ -2293,8 +2541,12 @@ def apply_cleanup_legacy(
                 if os.name == "posix":
                     owner = row.get("posix_owner")
                     if current_states[str(path)]["type"] == "file":
-                        file_options["expected_posix_identity"] = _posix_live_file(path, live_mode, owner)
-                    else:
+                        preflighted_mode, preflighted_owner = preflighted_files[str(path)]
+                        file_options["expected_posix_identity"] = _posix_live_file(
+                            path, live_mode if live_mode is not None else preflighted_mode,
+                            owner if owner is not None else preflighted_owner,
+                        )
+                    elif not legacy_retry or owner is not None or row["mode_before"] is not None:
                         file_options.update(posix_owner=_posix_owner(owner), posix_mode=int(row["mode_before"], 8))
                 write_file(
                     path,

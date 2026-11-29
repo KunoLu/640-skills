@@ -146,7 +146,7 @@ def _smoke_input_digests(context_bytes: tuple[bytes, bytes] | None) -> dict[str,
 
 def onboard_cli_smoke_producer(
     command: list[str], onboard_version: str, manifest_id: str, apply_id: str,
-    *, context_bytes: tuple[bytes, bytes] | None = None,
+    *, context_bytes: tuple[bytes, bytes],
 ) -> dict[str, str]:
     """Bind an invocation to the trusted Python image and its migration evidence."""
     return _onboard_cli_stamp(
@@ -805,15 +805,20 @@ def _matches_onboard_cli_command(
         # authenticated retroactively by walking a path from its report.
         return command == onboard_cli_smoke_command(root, context_paths=context_paths)
     producer = document["producer"]
-    if not isinstance(producer, Mapping):
+    if not isinstance(producer, Mapping) or len(context_digests) != len(_SMOKE_INPUT_DIGESTS):
         return False
     input_digests = {key: producer[key] for key in _SMOKE_INPUT_DIGESTS if key in producer}
-    if input_digests and (
-        input_digests.keys() != set(_SMOKE_INPUT_DIGESTS)
-        or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
-               for value in input_digests.values())
-        or context_digests and context_digests != input_digests
-    ):
+    sealed_digests = input_digests
+    if not input_digests and historical and reconciliation is not None:
+        # Older completed reconciliation already seals both original digests.
+        try:
+            sealed_digests = {
+                key: reconciliation[reference]["state"]["checksum"]
+                for key, reference in zip(_SMOKE_INPUT_DIGESTS, ("manifest_ref", "apply_receipt_ref"))
+            }
+        except (KeyError, TypeError):
+            return False
+    if sealed_digests != context_digests:
         return False
     if (
         not isinstance(command, list) or not command
@@ -823,28 +828,16 @@ def _matches_onboard_cli_command(
         or not historical and command[0] != sys.executable
     ):
         return False
-    if historical and context_paths is not None and context_digests:
-        # Reconciliation already seals its original raw-byte digests.
-        if reconciliation is not None and not input_digests:
-            try:
-                sealed_digests = {
-                    key: reconciliation[reference]["state"]["checksum"]
-                    for key, reference in zip(_SMOKE_INPUT_DIGESTS, ("manifest_ref", "apply_receipt_ref"))
-                }
-            except (KeyError, TypeError):
-                return False
-        else:
-            sealed_digests = input_digests
-        if sealed_digests == context_digests and len(command) >= 4:
-            recorded_paths = (command[-3], command[-1])
-            try:
-                for path in recorded_paths:
-                    contracts._is_normalized_absolute_path(path)
-            except ValueError:
-                return False
-            context_paths = (Path(recorded_paths[0]), Path(recorded_paths[1]))
-            if context_paths[0] == context_paths[1]:
-                return False
+    if historical and context_paths is not None and len(command) >= 4:
+        recorded_paths = (command[-3], command[-1])
+        try:
+            for path in recorded_paths:
+                contracts._is_normalized_absolute_path(path)
+        except ValueError:
+            return False
+        context_paths = (Path(recorded_paths[0]), Path(recorded_paths[1]))
+        if context_paths[0] == context_paths[1]:
+            return False
     if command != onboard_cli_smoke_command(root, context_paths=context_paths, executable=command[0]):
         return False
     # The checksum-bound report retains the original invocation. No path
@@ -899,7 +892,7 @@ def _accept_onboard_cli_smoke(
             3,
         )
     commit = document.get("sourceCommit")
-    if (commit.lower() if isinstance(commit, str) else None) != head:
+    if (commit.lower() if isinstance(commit, str) else commit) != head:
         _fail(
             "report-acceptance",
             "an Onboard CLI smoke record is bound to another root or revision",
@@ -996,6 +989,8 @@ def validate_deployment_reports(
     payload's manifest/apply IDs and exact argv. A completed V2 report may
     cite different input paths only when the caller's raw bytes match the
     recorded digests. Fresh acceptance matches the caller paths exactly.
+    V2 requires both raw input digests, from the producer or an authenticated
+    older reconciliation record.
     No interpreter or input path from a report is opened.
     Fresh acceptance requires the installed runtime, which must also match
     the reconciliation observer when present. Pass ``verified_manifest`` only
@@ -1583,6 +1578,9 @@ def verify_migration(
     )
     provenance = migration._require_reconciliation_provenance(manifest, deployment)
     if status == "verified" and track_freshness:
+        from sbtd_migration_plan import _refresh_followup_retirement
+
+        _refresh_followup_retirement(manifest)
         provenance += no_touch_refs
         # Refresh the same observed states, including absent resources, after
         # all semantic/lineage work. Previously failed outcomes stay unchanged.

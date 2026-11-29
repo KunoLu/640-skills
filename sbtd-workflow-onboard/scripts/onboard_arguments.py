@@ -64,6 +64,8 @@ _MIGRATION_RULES = {
             "followup_deployment_evidence",
             "followup_verification",
             "followup_cleanup_receipt",
+            "followup_retirement_plan",
+            "followup_retirement_receipt",
             "deployment_mode",
             "deployment_platform",
             "json",
@@ -111,6 +113,8 @@ _MIGRATION_VALUE_OPTIONS = (
     "followup_deployment_evidence",
     "followup_verification",
     "followup_cleanup_receipt",
+    "followup_retirement_plan",
+    "followup_retirement_receipt",
     "deployment_mode",
     "deployment_platform",
     "manifest",
@@ -194,6 +198,7 @@ _FOLLOWUP_INPUTS = (
     "followup_verification",
     "followup_cleanup_receipt",
 )
+_FOLLOWUP_RETIREMENT_INPUTS = ("followup_retirement_plan", "followup_retirement_receipt")
 
 
 def _option_name(dest: str) -> str:
@@ -364,11 +369,13 @@ def add_migration_parser(
         "routing_approval_key": "Private key outside the vault and selected projects. Plan uses it only to sign the routing approval file.",
         "successor_manifest": "Private manifest of one completed deployment-less batch; pairs with --successor-apply-receipt.",
         "successor_apply_receipt": "Private complete apply receipt of the same completed batch.",
-        "followup_manifest": "Private manifest of the completed codex predecessor batch; requires all five --followup-* inputs.",
+        "followup_manifest": "Private manifest of the completed Codex predecessor batch; requires the five predecessor inputs.",
         "followup_apply_receipt": "Private complete apply receipt of the codex predecessor batch.",
         "followup_deployment_evidence": "Private successful deployment evidence of the codex predecessor batch.",
         "followup_verification": "Private verified verification record of the codex predecessor batch.",
         "followup_cleanup_receipt": "Private successful cleanup receipt of the codex predecessor batch.",
+        "followup_retirement_plan": "Private standalone cleanup-legacy plan; pair with its completed apply receipt to explain historical drift.",
+        "followup_retirement_receipt": "Completed cleanup-legacy apply receipt for --followup-retirement-plan; never grants write authority.",
         "deployment_mode": "Declare deployment before apply: init or init-projects.",
         "deployment_platform": "Declare the deployment host: codex or omp.",
         "manifest": "Explicit private migration manifest file.",
@@ -702,6 +709,11 @@ def validate_migration_args(
     followup_seen = any(
         getattr(args, dest, None) is not None for dest in _FOLLOWUP_INPUTS
     )
+    retirement = tuple(getattr(args, dest, None) for dest in _FOLLOWUP_RETIREMENT_INPUTS)
+    if any(value is not None for value in retirement) and not (
+        followup_seen and all(isinstance(value, str) and value.strip() for value in retirement)
+    ):
+        parser.error("followup retirement needs both private paths and all five predecessor inputs")
     if args.phase == "plan" and followup_seen:
         missing = [
             _option_name(dest)

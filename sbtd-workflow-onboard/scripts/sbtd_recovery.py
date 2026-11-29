@@ -30,6 +30,7 @@ from sbtd_migration_files import (
     save_document,
     snapshot,
 )
+from sbtd_migration_plan import _refresh_followup_retirement
 from sbtd_project import TaskDataError
 
 _STAGE_PHASES = ("apply", "deploy", "cleanup")
@@ -45,7 +46,7 @@ def _document_from_reference(
     reference: Mapping[str, Any], kind: str
 ) -> tuple[dict[str, Any], bytes]:
     raw = read_file(Path(reference["path"]), reference["state"])
-    return contracts.load_document(raw, kind), raw
+    return contracts.load_document(raw, kind, for_execution=kind == "manifest"), raw
 
 
 def _evidence_ref(path: Path) -> dict[str, Any]:
@@ -168,7 +169,7 @@ def plan_recovery(
 ) -> tuple[dict[str, Any], int]:
     """Read-only recovery plan for one manifest scope; caller owns saving."""
     manifest_path = Path(manifest_path)
-    manifest, manifest_raw = _private_document(manifest_path, "manifest")
+    manifest, manifest_raw = _private_document(manifest_path, "manifest", for_execution=True)
     documents: dict[str, Any] = {}
     raw_documents = {"manifest": manifest_raw}
     input_paths = {
@@ -365,6 +366,7 @@ def plan_recovery(
         {"manifest_id": manifest["manifest_id"], "plan_id": plan["plan_id"]},
     )
     _require_reconciliation_provenance(manifest, documents.get("deployment_evidence"))
+    _refresh_followup_retirement(manifest)
     return envelope, 0
 
 
@@ -416,6 +418,8 @@ def _execute_step(
         scope = _resource_scope(manifest, operation)
         protection = _protection_ref(plan_path, step, before, target)
         result["protection_ref"] = protection
+        if protection is not None:
+            _refresh_followup_retirement(manifest)
         if step["restore_to"]["type"] == "absent":
             remove_reference(target, before, scope=scope)
         else:
@@ -658,13 +662,18 @@ def apply_recovery(
     _require_reconciliation_provenance(
         manifest, stage_documents.get("deployment_evidence")
     )
+    _refresh_followup_retirement(manifest)
     started = _now()
     global_error = None
+    first_step = True
     try:
         for step in plan["payload"]["steps"]:
             old = previous_results.get(step["step_id"])
             if old is not None and old["status"] == "succeeded":
                 continue
+            if not first_step:
+                _refresh_followup_retirement(manifest)
+            first_step = False
             result = _execute_step(
                 manifest,
                 operations[step["resource_id"]],
@@ -752,10 +761,11 @@ def apply_recovery(
         _require_reconciliation_provenance(
             manifest, stage_documents.get("deployment_evidence")
         )
+        _refresh_followup_retirement(manifest)
     except contracts.ContractError:
         # Restoration has already happened. Preserve completed steps and
         # protections, but do not accept a result against stale provenance.
-        provenance_error = "reconciliation provenance changed before recovery receipt publication"
+        provenance_error = "migration provenance changed before recovery receipt publication"
         global_error = (
             f"{global_error}; {provenance_error}" if global_error else provenance_error
         )

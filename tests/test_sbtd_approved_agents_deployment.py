@@ -469,9 +469,20 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
             future_evidence = batch.evidence / "followup"
             future_evidence.mkdir(mode=0o700)
             missing = future_evidence / "deployment-smoke"
-            manifest = batch.plan(deployment_mode="init")
+            # Signed project bodies intentionally reject unsigned edits. Exercise
+            # the ordinary template path so the output boundary is reached.
+            batch.agents.unlink()
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = plan_migration(
+                    [batch.root], batch.vault, "fixture", None,
+                    tool_versions=runtime_versions(), deployment_mode="init",
+                )
+            self.assertIn("project-rules", {
+                operation["selector"]
+                for operation in manifest["payload"]["projects"][0]["private_operations"]
+            })
             manifest_path = batch.write_manifest(manifest, "manifest.json")
-            _receipt, apply_path = batch.apply(manifest_path, routing_approvals=batch.approval)
+            _receipt, apply_path = batch.apply(manifest_path, no_routing_approvals=True)
             result, code = batch.execute(manifest_path, apply_path, missing)
             self.assertEqual(code, 0, result)
             missing.unlink()
@@ -492,7 +503,7 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
                 self.assertEqual(code, 0, cleaned)
                 cleanup_id = cleaned["migration"]["cleanup_receipt"]["cleanup_id"]
                 cleanup_path = batch.evidence / f"cleanup-{cleanup_id}.json"
-                edited = batch.body + b"\nOperator notes added after cleanup.\n"
+                edited = batch.agents.read_bytes() + b"\nOperator notes added after cleanup.\n"
                 batch.agents.write_bytes(edited)
                 followup = plan_migration(
                     [batch.root], batch.vault, "fixture", None, tool_versions=runtime_versions(),

@@ -90,6 +90,13 @@ _HOOK_EVENTS = {
     "post-edit": "PostToolUse",
     "stop": "Stop",
 }
+# v2.2.0-rc.2 sbtd_codex_wiring.py _HOOK_SPECS.
+_RC2_HOOK_METADATA = {
+    "SessionStart": ("startup|resume|clear|compact", 10),
+    "UserPromptSubmit": (None, 15),
+    "PostToolUse": ("apply_patch|Write|Edit|MultiEdit", 10),
+    "Stop": (None, 130),
+}
 
 __all__ = [
     "REPORT_SCHEMA",
@@ -364,12 +371,13 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         project_local = item.get("project_local", False)
         if type(project_local) is not bool:
             _fail("invalid-argument", "project_local must be a boolean")
-        codex_cwds = item.get("codex_cwds", projects) if role == "codex-hooks" else ()
+        is_codex = role in _HOST_ROLES["codex"]
+        codex_cwds = item.get("codex_cwds", projects) if is_codex else ()
         if (
-            ("codex_cwds" in item and role != "codex-hooks")
+            ("codex_cwds" in item and not is_codex)
             or isinstance(codex_cwds, (str, bytes)) or not isinstance(codex_cwds, Sequence)
         ):
-            _fail("invalid-argument", "Codex hook observation needs absolute session directories")
+            _fail("invalid-argument", "Codex observation needs absolute session directories")
         observation = None
         if omp_environ is not None and (role == "omp-mcp" or role == "codex-mcp" and "omp_cwds" in item):
             cwds = item.get("omp_cwds", ())
@@ -1444,6 +1452,22 @@ def _retained_hook_groups(groups: list, commands: set[str], *, keep_slots: bool 
     return retained
 
 
+def _rc2_normalized_hook(
+    event: str, old_handler: Mapping[str, Any], new_group: Mapping[str, Any], command: str,
+) -> bool:
+    if (
+        event not in _RC2_HOOK_METADATA or old_handler.get("type") != "command"
+        or _owned_hook_command(old_handler) != command
+        or (_hook_argv(command) or [])[1:3] != list(_FLAGS)
+    ):
+        return False
+    matcher, timeout = _RC2_HOOK_METADATA[event]
+    desired: dict[str, Any] = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+    if matcher is not None:
+        desired["matcher"] = matcher
+    return _same_value(new_group, desired)
+
+
 def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str, str]], bool] | None:
     after_document = _json_document(after)
     if before is None:
@@ -1494,16 +1518,18 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
                    for command, count in counts.items() if command not in shared)
         ):
             return None
-        # rc.2 can rewrite a matcher's value in place for one exact owned handler.
+        # rc.2 can rewrite the matcher and normalize a single owned handler in place.
         rewrites = set()
         for old_group, new_group in zip(previous, current):
+            old_handlers = old_group.get("hooks", [])
             handlers = new_group.get("hooks", [])
-            if len(handlers) != 1 or not _same_value(old_group.get("hooks", []), handlers):
-                continue
-            if _same_value(old_group, new_group):
+            if len(old_handlers) != 1 or len(handlers) != 1 or _same_value(old_group, new_group):
                 continue
             command = _owned_hook_command(handlers[0])
-            if command is not None and previous_counts[command] == current_counts[command] == 1:
+            if (
+                command is not None and previous_counts[command] == current_counts[command] == 1
+                and (_same_value(old_handlers, handlers) or _rc2_normalized_hook(event, old_handlers[0], new_group, command))
+            ):
                 rewrites.add(command)
         unchanged = shared - rewrites
         if not _same_value(_retained_hook_groups(previous, unchanged), _retained_hook_groups(current, unchanged)):
@@ -1849,8 +1875,10 @@ def _in_replacement(launcher: str, paths: set[str], roots: Sequence[Path]) -> bo
 def _launcher_token(
     values: Sequence[Any], retiring: set[str], *,
     cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
+    observe_named: bool = False,
 ) -> str | None:
     missing = None
+    observed = None
     for value in values:
         if not isinstance(value, str) or not value or "\x00" in value:
             continue
@@ -1859,10 +1887,14 @@ def _launcher_token(
             paths = _launcher_paths(path)
             if _matching_launcher_path(paths, retiring) or _in_replacement(path, paths, replacement_roots):
                 return path
-            if missing is None and any(Path(Path(p).name) == Path(_LAUNCHER_NAME) for p in paths):
-                if _presence(path) == "absent":
+            if any(Path(Path(p).name) == Path(_LAUNCHER_NAME) for p in paths) or (
+                observe_named and Path(Path(path).name) == Path(_LAUNCHER_NAME)
+            ):
+                if missing is None and _presence(path) == "absent":
                     missing = path
-    return missing
+                if observe_named and observed is None:
+                    observed = path
+    return missing or observed
 
 
 def _points_at_retiring(
@@ -1890,6 +1922,33 @@ def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
         return None
 
 
+def _omp_launch_args(args: Sequence[Any]) -> Iterator[str]:
+    # Port values are data, not launcher operands. Unknown options may select paths.
+    options = True
+    port_value = False
+    for arg in args:
+        if not isinstance(arg, str):
+            continue
+        if options:
+            if port_value and not arg.startswith("-"):
+                port_value = False
+                continue
+            port_value = False
+            if arg == "--":
+                options = False
+                continue
+            if arg.startswith("-"):
+                option, equals, value = arg.partition("=")
+                if option in ("--port", "--inspect-port"):
+                    port_value = not equals
+                    continue
+                if equals and not _OMP_VAR.search(option):
+                    arg = value
+                elif not _OMP_VAR.search(arg) and Path(arg).name == arg:
+                    continue
+        yield arg
+
+
 def _omp_dependency(
     entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *,
     inherited_codex: bool, replacement_roots: Sequence[Path],
@@ -1898,10 +1957,12 @@ def _omp_dependency(
     if entry.get("type") in ("http", "sse") or (inherited_codex and entry.get("url")):
         return None, False
     args = entry.get("args")
+    args = args if isinstance(args, list) else ()
     command = entry.get("command")
-    values = [command, *(args if isinstance(args, list) else ())]
+    values = [command, *(args if inherited_codex else _omp_launch_args(args))]
     cwd = None if observation.ignore_cwd else entry.get("cwd")
     unresolved = False
+    cwd_unresolved = False
     if inherited_codex:
         # This provider roots relative cwd and ./ commands at the TOML file,
         # but passes args through to the actual session cwd.
@@ -1915,12 +1976,21 @@ def _omp_dependency(
         values = expanded
         if isinstance(cwd, str):
             cwd = _omp_path(cwd, observation.environ)
-            unresolved |= cwd is None and any(isinstance(value, str) and not _abs(value) for value in values)
+            cwd_unresolved = cwd is None
+            unresolved |= cwd_unresolved and any(isinstance(value, str) and not _abs(value) for value in values)
 
-    cwds = (cwd,) if _abs(cwd) else tuple(
-        os.path.normpath(root / (cwd if isinstance(cwd, str) else "")) for root in observation.cwds
-    )
-    return _launcher_token(values, retiring, cwds=cwds, replacement_roots=replacement_roots), unresolved
+    cwds = ()
+    if _abs(cwd):
+        cwds = (cwd,)
+    elif not cwd_unresolved:
+        relative = cwd if isinstance(cwd, str) else ""
+        cwds = tuple(os.path.normpath(root / relative) for root in observation.cwds)
+    return _launcher_token(
+        values, retiring, cwds=cwds, replacement_roots=replacement_roots,
+        # Standalone cleanup must preserve a matching registration even when no
+        # launcher replacement is planned. Observation confers no ownership.
+        observe_named=not inherited_codex and not (retiring or replacement_roots),
+    ), unresolved
 
 
 def _watch(
@@ -1975,9 +2045,10 @@ def _watch(
         if isinstance(args, list):
             values.extend(args)
         cwd = plain.get("cwd")
-        launcher = _launcher_token(
-            values, retiring, cwds=(cwd,) if _abs(cwd) else (), replacement_roots=replacement_roots,
-        )
+        cwds = (cwd,) if _abs(cwd) else codex_cwds
+        if isinstance(cwd, str) and cwd and not _abs(cwd):
+            cwds = tuple(os.path.join(root, cwd) for root in cwds)
+        launcher = _launcher_token(values, retiring, cwds=cwds, replacement_roots=replacement_roots)
         if launcher:
             pointed.append((key, launcher))
     return recognized, pointed

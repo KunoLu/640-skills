@@ -96,7 +96,7 @@ class _ProbeError(Exception):
 
 
 def _spawn(argv: list[str], *, env: Mapping[str, str], cwd: str) -> subprocess.Popen[bytes]:
-    if _argv_invokes_removed_runtime(argv):
+    if _argv_invokes_removed_runtime(argv) or (argv and _removed_executable(str(Path(argv[0]).resolve()))):
         raise _ProbeError("failed", "unsafe-registered-server")
     return subprocess.Popen(
         argv,
@@ -117,6 +117,16 @@ def _executable_name(value: str) -> str:
     return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", re.split(r"[/\\]", value)[-1].casefold())
 
 
+def _removed_executable(value: str) -> bool:
+    if _executable_name(value) in _REMOVED_EXECUTABLES:
+        return True
+    path = "/" + value.replace("\\", "/").casefold().lstrip("/")
+    return path.endswith((
+        "/node_modules/@nanonets/graft/dist/bin/graft.js",
+        "/node_modules/@nanonets/graft/dist/cli.js",
+    ))
+
+
 def _graft_package(value: str) -> bool:
     return value.casefold().split("@", 2)[:2] == ["", "nanonets/graft"]
 
@@ -124,7 +134,8 @@ def _graft_package(value: str) -> bool:
 def _hook_invokes_removed_runtime(command: str) -> bool:
     tokens = _retirement()._hook_dependency_tokens(command)
     return tokens is None or any(
-        _REMOVED_RUNTIME_TOKEN.search(token) or _graft_package(token) for token in tokens
+        _REMOVED_RUNTIME_TOKEN.search(token) or _removed_executable(token) or _graft_package(token)
+        for token in tokens
     )
 
 
@@ -132,7 +143,7 @@ def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
     if not argv:
         return False
     command = _executable_name(argv[0])
-    if command in _REMOVED_EXECUTABLES:
+    if _removed_executable(argv[0]):
         return True
     args = iter(argv[1:])
     if command in {"npm", "npx"}:
@@ -146,7 +157,7 @@ def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
                 if _graft_package(arg.removeprefix("--package=")):
                     return True
             elif not arg.startswith("-"):
-                return _graft_package(arg) or _executable_name(arg) in _REMOVED_EXECUTABLES
+                return _graft_package(arg) or _removed_executable(arg)
         return False
     shell = command in {"sh", "bash", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"}
     if not shell and not re.fullmatch(r"python\d*(?:\.\d+)?|py|node(?:js)?|bun|deno", command):
@@ -156,15 +167,15 @@ def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
             return _hook_invokes_removed_runtime(next(args, ""))
         if arg in {"-W", "-X", "-r", "--require", "--import"}:
             operand = next(args, "")
-            if arg in {"-r", "--require", "--import"} and _executable_name(operand) in _REMOVED_EXECUTABLES:
+            if arg in {"-r", "--require", "--import"} and _removed_executable(operand):
                 return True
         elif arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
             return arg == "-m" and next(args, "") == "sbtd_graft_entry"
         elif arg == "--":
-            return _executable_name(next(args, "")) in _REMOVED_EXECUTABLES
+            return _removed_executable(next(args, ""))
         elif not arg.startswith("-") and (command != "cmd" or arg.casefold() not in {"/d", "/s", "/q"}):
             # Only the script operand is executable; subsequent arguments are data.
-            return _executable_name(arg) in _REMOVED_EXECUTABLES
+            return _removed_executable(arg)
     return False
 
 
@@ -813,11 +824,11 @@ def _omp_provider_policy(*layers: Mapping[str, Any]) -> tuple[dict[str, set[str]
 
 
 def _omp_project_policy(
-    base: Mapping[str, Any], project: Path, home: Path, inputs: set[str],
+    base: Mapping[str, Any], project: Path, home: Path | None, inputs: set[str],
 ) -> tuple[dict[str, set[str]], bool]:
     # The native settings provider skips its project layer at HOME. Project
     # config.yml overrides the legacy settings.json, not the agent config.yaml.
-    native = [] if _same_directory(project, home) else [
+    native = [] if home is not None and _same_directory(project, home) else [
         _omp_settings_file(project / ".omp" / name, inputs) or {}
         for name in ("settings.json", "config.yml")
     ]
@@ -848,6 +859,130 @@ def _claude_registration_paths(primary: Path, fallback: Path) -> list[Path]:
     return paths
 
 
+def _has_live_launcher(paths: Sequence[str]) -> bool:
+    for path in paths:
+        try:
+            Path(path).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            _fail("scope-conflict", "the selected legacy launcher cannot be inspected")
+        return True
+    return False
+
+
+def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[str, str]]:
+    from sbtd_cleanup_legacy import _home
+    from sbtd_omp_sources import _checked_profile, active_omp_paths, omp_config_root
+
+    config_home, target = Path(host["config_home"]), Path(host["config"])
+    environ = os.environ
+    home = _home(environ)
+    root = omp_config_root(home, environ)
+    override = Path(environ.get("PI_CODING_AGENT_DIR", ""))
+    if (
+        target.is_relative_to(root)
+        or (str(config_home).casefold() == str(root).casefold() and _same_directory(config_home, root))
+        or (override.is_absolute() and _same_file_entry(target, override / "mcp.json"))
+    ):
+        try:
+            active = active_omp_paths(home=home, environ=environ)
+        except ContractError:
+            return None, {}
+        active_target = active["target"]
+        assert isinstance(active_target, Path)
+        if _same_file_entry(target, active_target):
+            return home, environ
+        if str(root) != str(home / ".omp"):
+            return None, {}
+    # A different explicitly selected account supports the conventional layout
+    # only. Never apply caller overrides to it or guess a custom root's HOME.
+    if config_home.name.casefold() == ".omp" and target.is_relative_to(config_home):
+        parts = target.relative_to(config_home).parts
+        if parts == ("agent", "mcp.json"):
+            return config_home.parent, {}
+        if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
+            try:
+                if _checked_profile(parts[1]) == parts[1]:
+                    return config_home.parent, {"OMP_PROFILE": parts[1]}
+            except ContractError:
+                pass
+    return None, {}
+
+
+def _omp_plugin_root_for_replacement(
+    target: Path, projects: Sequence[Path], home: Path, environ: Mapping[str, str],
+) -> Path:
+    from sbtd_omp_sources import active_omp_paths, omp_config_root
+
+    if environ.get("PI_CONFIG_FILES"):
+        _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
+    active = active_omp_paths(home=home, environ=environ)
+    active_target = active["target"]
+    assert isinstance(active_target, Path)
+    if not _same_file_entry(target, active_target):
+        _fail("scope-conflict", "the effective OMP MCP target is not proven")
+    config_root = active["config_root"]
+    assert isinstance(config_root, Path)
+
+    # OMP refreshes its directories after loading dotenv. Check only entry
+    # presence; neither dotenv contents nor destinations are trusted evidence.
+    mode = environ.get("NODE_ENV") or "development"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", mode):
+        _fail("invalid-config", "OMP dotenv sources cannot be safely analyzed")
+    dotenv = {path / ".env" for path in (home, omp_config_root(home, environ), config_root, target.parent)}
+    for project in projects:
+        dotenv.update(project / name for name in (".env", ".env.local"))
+        for suffix in {mode, "development", "production", "test"}:
+            dotenv.update((project / f".env.{suffix}", project / f".env.{suffix}.local"))
+    if any(_lstat(_canonical(path.parent) / path.name) is not None for path in sorted(dotenv)):
+        _fail("invalid-config", "OMP dotenv sources cannot be safely analyzed")
+
+    xdg = environ.get("XDG_DATA_HOME")
+    if os.name == "posix" and xdg:
+        if not _is_abs(xdg):
+            _fail("invalid-config", "OMP plugin sources cannot be safely analyzed")
+        xdg_root = Path(xdg) / "omp"
+        if isinstance(active["profile"], str):
+            xdg_root /= Path("profiles") / active["profile"]
+        if _directory_or_absent(str(xdg_root)) == "directory" and (
+            str(target.parent) == str(config_root / "agent")
+        ):
+            return xdg_root
+    return config_root
+
+
+def _guard_omp_plugin_registries(
+    project: Path | None, plugin_root: Path, home: Path, environ: Mapping[str, str],
+    switches: Mapping[str, set[str]], *, enabled_projects: bool,
+) -> None:
+    from sbtd_omp_sources import _user_enabled, omp_config_root
+
+    disabled = switches["disabled"]
+    legacy = "claude-plugins" not in disabled
+    portable = "agent-plugins" not in disabled
+    if not legacy and not portable:
+        return
+    registry = Path("plugins") / "installed_plugins.json"
+    candidates = {plugin_root / registry}
+    if portable or any(_user_enabled(name, switches, environ) for name in ("claude", "claude-plugins")):
+        override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        directory = Path(override) if override else home / ".claude"
+        if directory.is_absolute():
+            candidates.add(directory / registry)
+        elif project is not None:
+            candidates.add(Path(os.path.normpath(project / directory)) / registry)
+        elif not enabled_projects:
+            _fail("invalid-config", "a relative Claude plugin source needs a selected project")
+    if project is not None and enabled_projects:
+        candidates.add(project / ".omp" / registry)
+        legacy_root = omp_config_root(project, environ)
+        if legacy_root.is_relative_to(project):
+            candidates.add(legacy_root / registry)
+    if any(_lstat(_canonical(path.parent) / path.name) is not None for path in sorted(candidates)):
+        _fail("invalid-config", "OMP plugin MCP sources cannot be safely analyzed")
+
+
 def _registration_observations(
     platform: str,
     omp_target: Path | None,
@@ -855,6 +990,7 @@ def _registration_observations(
     *,
     home: Path | None,
     environ: Mapping[str, str],
+    replacing_launcher: bool = False,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Only selected projects and user providers enabled by the selected OMP agent."""
     paths: set[str] = set()
@@ -870,10 +1006,8 @@ def _registration_observations(
             cwds = row.setdefault("omp_cwds", [])
             if claude:
                 row["omp_ignore_cwd"] = True
-        elif role == "codex-hooks":
-            cwds = row.setdefault("codex_cwds", [])
         else:
-            return
+            cwds = row.setdefault("codex_cwds", [])
         if cwd is not None and str(cwd) not in cwds:
             cwds.append(str(cwd))
 
@@ -884,10 +1018,13 @@ def _registration_observations(
     else:
         from sbtd_omp_sources import _user_enabled
 
-        if home is None or not home.is_absolute() or omp_target is None:
-            _fail("scope-conflict", "OMP observation requires the selected account and agent directory")
-        if environ.get("PI_CONFIG_FILES"):
-            _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
+        if omp_target is None:
+            _fail("scope-conflict", "OMP observation requires the selected agent directory")
+        plugin_root = None
+        if replacing_launcher:
+            if home is None or not home.is_absolute():
+                _fail("scope-conflict", "the effective OMP account HOME is not proven")
+            plugin_root = _omp_plugin_root_for_replacement(omp_target, projects, home, environ)
         base: dict[str, Any] = {}
         for name in ("config.yml", "config.yaml", "settings.json"):
             settings = _omp_settings_file(omp_target.with_name(name), paths)
@@ -910,11 +1047,17 @@ def _registration_observations(
                 else _omp_provider_policy(base)
             )
             disabled = switches["disabled"]
+            if plugin_root is not None:
+                assert home is not None
+                _guard_omp_plugin_registries(
+                    project, plugin_root, home, environ, switches,
+                    enabled_projects=enabled_projects if project is not None else bool(projects),
+                )
             if "native" not in disabled:
                 add(omp_target.with_name(".mcp.json"), "omp-mcp", project)
-            if _user_enabled("codex", switches, environ):
+            if home is not None and _user_enabled("codex", switches, environ):
                 add(home / ".codex" / "config.toml", "codex-mcp", project)
-            if _user_enabled("claude", switches, environ):
+            if home is not None and _user_enabled("claude", switches, environ):
                 override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
                 if override:
                     directory = Path(override)
@@ -956,25 +1099,33 @@ def _selections(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
-    configs_by_home: dict[str | None, dict[str, dict[str, Any]]] = {}
+    configs_by_context: dict[tuple[tuple[str, str], ...] | None, dict[str, dict[str, Any]]] = {}
     config_paths: set[str] = set()
     footprint = {
         "retiring_launchers": list(retiring_launchers),
         **({"replacement_roots": list(replacement_roots)} if replacement_roots else {}),
     }
+    replacing_launcher = any(host["platform"] == "omp" for host in hosts) and _has_live_launcher(retiring_launchers)
     for host in hosts:
         platform = host["platform"]
-        home = Path(host["config_home"]).parent if platform == "omp" else None
-        context = {} if home is None else {"omp_environ": {"HOME": str(home), "USERPROFILE": str(home)}}
+        home: Path | None = None
+        environ: Mapping[str, str] = {}
+        omp_environ: Mapping[str, str] = {}
+        if platform == "omp":
+            from sbtd_cleanup_legacy import _omp_launch_environment
+
+            home, environ = _omp_scope_context(host)
+            if home is not None:
+                omp_environ = _omp_launch_environment(home, environ)
+        context = {"omp_environ": omp_environ} if platform == "omp" else {}
         projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
         configs: list[dict[str, Any]] = []
         role = f"{platform}-mcp"
         if _regular_or_absent(host["config"]) == "file" or include_absent_configs:
-            config = {"role": role, "path": host["config"]}
+            cwd_key = "omp_cwds" if platform == "omp" else "codex_cwds"
+            config = {"role": role, "path": host["config"], cwd_key: list(projects)}
             if host["config_aliases"]:
                 config["aliases"] = host["config_aliases"]
-            if platform == "omp":
-                config["omp_cwds"] = list(projects)
             configs.append(config)
         if platform == "codex":
             hooks = str(Path(host["config_home"]) / "hooks.json")
@@ -982,14 +1133,16 @@ def _selections(
                 configs.append({"role": "codex-hooks", "path": hooks, "codex_cwds": list(projects)})
         registrations, paths = _registration_observations(
             platform, Path(host["config"]) if platform == "omp" else None,
-            [Path(root) for root in projects], home=home, environ={},
+            [Path(root) for root in projects], home=home, environ=environ, replacing_launcher=replacing_launcher,
         )
         config_paths.update(paths)
-        domain = configs_by_home.setdefault(None if home is None else str(home), {})
+        key = tuple(sorted(omp_environ.items())) if platform == "omp" else None
+        domain = configs_by_context.setdefault(key, {})
         for row in registrations:
             prior = domain.setdefault(row["path"], row)
-            if prior is not row and home is not None:
-                prior["omp_cwds"] = sorted(set(prior["omp_cwds"]) | set(row["omp_cwds"]))
+            if prior is not row:
+                cwd_key = "omp_cwds" if platform == "omp" else "codex_cwds"
+                prior[cwd_key] = sorted(set(prior[cwd_key]) | set(row[cwd_key]))
         if not configs and not projects:
             continue
         selected.append(
@@ -1003,14 +1156,14 @@ def _selections(
             }
         )
     explicit = [(selection, row) for selection in selected for row in selection["configs"]]
-    for home, domain in configs_by_home.items():
-        context = {} if home is None else {"omp_environ": {"HOME": str(home), "USERPROFILE": str(home)}}
+    for key, domain in configs_by_context.items():
+        context = {} if key is None else {"omp_environ": dict(key)}
         registrations = []
         for row in domain.values():
             for selection, owner in explicit:
                 if row["role"] != owner["role"] or not _same_file_entry(Path(row["path"]), Path(owner["path"])):
                     continue
-                if home is not None:
+                if key is not None:
                     # Observe with the OMP session context; authorization still
                     # belongs only to this explicitly selected config.
                     if selection.setdefault("omp_environ", context["omp_environ"]) != context["omp_environ"]:
@@ -1019,7 +1172,7 @@ def _selections(
                     owner["omp_cwds"] = sorted(set(selection_cwds) | set(row["omp_cwds"]))
                     if row.get("omp_ignore_cwd"):
                         owner["omp_ignore_cwd"] = True
-                elif row["role"] == "codex-hooks":
+                else:
                     owner["codex_cwds"] = sorted(set(owner["codex_cwds"]) | set(row["codex_cwds"]))
                 break
             else:
@@ -1475,14 +1628,14 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
     platform = host["platform"]
     config = Path(host["config"])
     projects = [Path(root) for root in host["project_roots"]]
-    home = Path(host["config_home"]).parent if platform == "omp" else None
+    home, environ = _omp_scope_context(host) if platform == "omp" else (None, {})
     if _file_registers_removed_server(config, f"{platform}-mcp"):
         return True
     if platform == "codex" and _file_registers_removed_server(config.with_name("hooks.json"), "codex-hooks"):
         return True
     try:
         configs, _ = _registration_observations(
-            platform, config if platform == "omp" else None, projects, home=home, environ={},
+            platform, config if platform == "omp" else None, projects, home=home, environ=environ,
         )
     except (ContractError, OSError):
         return True
@@ -1623,14 +1776,14 @@ def _probe_selected_host(
         raise _ProbeError("unavailable", "host-cli-not-found")
     try:
         path = Path(executable)
-        if _executable_name(executable) in _REMOVED_EXECUTABLES or (
-            path.is_symlink() and _executable_name(str(path.readlink())) in _REMOVED_EXECUTABLES
+        if _removed_executable(executable) or (
+            path.is_symlink() and _removed_executable(str(path.readlink()))
         ):
             raise _ProbeError("failed", "unsafe-registered-server")
         executable = str(path.resolve())
     except (OSError, RuntimeError, ValueError):
         raise _ProbeError("unavailable", "host-cli-unavailable") from None
-    if _executable_name(executable) in _REMOVED_EXECUTABLES:
+    if _removed_executable(executable):
         raise _ProbeError("failed", "unsafe-registered-server")
     holder, fixture = _probe_fixture("sbtd-upgrade-host-")
     try:

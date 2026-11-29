@@ -235,11 +235,12 @@ def _check_reference(reference: Mapping[str, Any], exit_code: int = 2) -> None:
 
 
 def _private_document(
-    path: Path, kind: str, *, state: Mapping[str, Any] | None = None
+    path: Path, kind: str, *, state: Mapping[str, Any] | None = None,
+    for_execution: bool = False,
 ) -> tuple[dict[str, Any], bytes]:
     require_private_directory(path.parent)
     raw = read_file(path, state)
-    return contracts.load_document(raw, kind), raw
+    return contracts.load_document(raw, kind, for_execution=for_execution), raw
 
 
 def _project_revision(root: Path) -> tuple[str | None, str | None]:
@@ -782,7 +783,7 @@ def _require_runtime_lineage(
     cleanup: Mapping[str, Any] | None = None,
     previous_package: Path | None = None,
     for_recovery: bool = False,
-) -> None:
+) -> bool:
     """Consume one signed predecessor only for its paired successor.
 
     The pairing file is outside the runtime fingerprint, so its signature is
@@ -793,6 +794,7 @@ def _require_runtime_lineage(
     deploy/cleanup outcomes supersede apply; a bound recovery receipt then
     supplies the latest succeeded inverse state. Stage-specific retry and
     restoration checks still decide whether another write is safe.
+    Return whether the signed apply-only recovery exception was authenticated.
     """
     onboard = sealed.get("onboard") if isinstance(sealed, Mapping) else None
     consumer = current
@@ -906,6 +908,7 @@ def _require_runtime_lineage(
                 "lineage-conflict",
                 "a receipt backup no longer matches its recorded state",
             )
+    return recovering_apply_only_archive
 
 
 def _require_reconciliation_provenance(
@@ -1074,6 +1077,7 @@ def _validate_context(
     legacy_operations = _legacy_deploy_operations(manifest) if readonly_legacy else ()
     historical_targets = {Path(operation["target"]) for operation in legacy_operations}
     archived_package = None
+    archived_no_touch_package = None
     archive_references: dict[str, Mapping[str, Any]] = {}
     if legacy_operations:
         # Ordinary and followup verifies stay read-only too. Lineage binding
@@ -1089,7 +1093,7 @@ def _validate_context(
         )
         archive_references = {ref["path"]: ref for ref in archived_sources}
     elif previous_package is not None or sealed_versions != current_versions:
-        _require_runtime_lineage(
+        recovering_archive = _require_runtime_lineage(
             manifest,
             previous,
             sealed_versions,
@@ -1100,6 +1104,19 @@ def _validate_context(
             previous_package=previous_package,
             for_recovery=for_recovery,
         )
+        if recovering_archive:
+            from sbtd_migration_plan import _inherited_agents_package
+
+            # Only the untouched rules' template uses the archive. All
+            # recovery target, source and backup checks remain live.
+            archived_no_touch_package = _inherited_agents_package(
+                manifest, current_onboard=current_versions["onboard"],
+            )
+            if archived_no_touch_package is not None:
+                template = contracts.archived_file_reference(
+                    archived_no_touch_package, "templates/agents/AGENTS.project.md",
+                )
+                archive_references[template["path"]] = template
     _check_evidence_apply_boundary(manifest_path, manifest)
     require_private_directory(Path(manifest["payload"]["backup_root"]))
     resource_inodes: dict[tuple[int, int], str] = {}
@@ -1170,6 +1187,7 @@ def _validate_context(
         cleanup_only=cleanup_only,
         readonly_legacy=readonly_legacy,
         archived_package=archived_package,
+        archived_no_touch_package=archived_no_touch_package,
         no_touch_references=no_touch_references,
         followup_issues=followup_issues,
     )
@@ -1292,6 +1310,15 @@ def _protected_followup_ancestry(
         for project in document["payload"]["projects"]:
             for asset in project.get("retained_assets", ()):
                 protect(asset)
+
+    retirement = followup.get("retirement")
+    if retirement is not None:
+        from sbtd_cleanup_legacy import _rollback_paths
+
+        for reference in (retirement["plan_ref"], retirement["receipt_ref"], *retirement["evidence_refs"]):
+            protect(reference)
+        vault = Path(manifest["payload"]["backup_root"])
+        protected.extend((path, False) for path in _rollback_paths(vault, retirement["plan_id"]))
 
     prev_manifest = protect_document(followup["manifest_ref"], "manifest")
     prev_apply = protect_document(followup["apply_receipt_ref"], "apply_receipt")
@@ -1582,7 +1609,7 @@ def apply_migration(
             "confirmation-required",
             "migration apply requires this plan's explicit confirmation",
         )
-    manifest, manifest_raw = _private_document(manifest_path, "manifest")
+    manifest, manifest_raw = _private_document(manifest_path, "manifest", for_execution=True)
     previous = None
     if previous_receipt_path is not None:
         previous, previous_raw = _private_document(
@@ -1695,6 +1722,9 @@ def apply_migration(
     contracts.validate_cumulative(previous, receipt, "apply_receipt")
     contracts.validate_declared_bindings(manifest, {"apply_receipt": receipt})
     _require_reconciliation_provenance(manifest, None)
+    from sbtd_migration_plan import _refresh_followup_retirement
+
+    _refresh_followup_retirement(manifest)
     destination = manifest_path.parent / f"apply-{receipt['apply_id']}.json"
     try:
         save_document(destination, receipt, private_root=manifest_path.parent)
@@ -2238,7 +2268,7 @@ def cleanup_migration(
     upgrade_receipt_path: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     manifest_path = Path(manifest_path)
-    manifest, manifest_raw = _private_document(manifest_path, "manifest")
+    manifest, manifest_raw = _private_document(manifest_path, "manifest", for_execution=True)
     apply_document, apply_raw = _private_document(
         Path(apply_receipt_path), "apply_receipt"
     )
@@ -2438,6 +2468,9 @@ def cleanup_migration(
             upgrade_context.revalidate()
         deployment_only_inputs = check_deployment_inputs(results)
         check_retained_project_state()
+        from sbtd_migration_plan import _refresh_followup_retirement
+
+        _refresh_followup_retirement(manifest)
 
     last_cleanup_gate()
     started = _now()
@@ -2685,6 +2718,16 @@ def run_migration(args: Any) -> int:
                 followup_cleanup_receipt=(
                     _argument_path(args.followup_cleanup_receipt)
                     if getattr(args, "followup_cleanup_receipt", None) is not None
+                    else None
+                ),
+                followup_retirement_plan=(
+                    _argument_path(args.followup_retirement_plan)
+                    if getattr(args, "followup_retirement_plan", None) is not None
+                    else None
+                ),
+                followup_retirement_receipt=(
+                    _argument_path(args.followup_retirement_receipt)
+                    if getattr(args, "followup_retirement_receipt", None) is not None
                     else None
                 ),
             )

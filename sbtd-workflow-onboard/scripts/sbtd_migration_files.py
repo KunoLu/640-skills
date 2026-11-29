@@ -395,9 +395,12 @@ def snapshot(path: Path) -> dict[str, Any]:
     _fail("unsafe-path", "path is a link or special file, not absent")
 
 
-def _observation_read_failed(error: OSError | ContractError) -> bool:
+def _observation_read_failed(
+    error: OSError | ContractError, *, directory_type_drift: bool = False,
+) -> bool:
     if isinstance(error, ContractError):
-        return error.code == "read-failed"
+        # An unsupported descendant does not erase a stable outer type mismatch.
+        return error.code == "read-failed" or directory_type_drift and error.code == "unsafe-path"
     return error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 
 
@@ -417,10 +420,7 @@ def snapshot_with_mode(
         try:
             state = snapshot(target)
         except (OSError, ContractError) as error:
-            if (
-                expected_type is None or before is None or _is_reparse(before)
-                or not _observation_read_failed(error)
-            ):
+            if expected_type is None or before is None or _is_reparse(before):
                 raise
             if stat.S_ISDIR(before.st_mode):
                 kind = "directory"
@@ -428,7 +428,9 @@ def snapshot_with_mode(
                 kind = "file"
             else:
                 raise
-            if kind == expected_type:
+            if kind == expected_type or not _observation_read_failed(
+                error, directory_type_drift=kind == "directory",
+            ):
                 raise
             _require_same_observation(before, _lstat(_canonical(target)))
             return None, None
@@ -449,9 +451,12 @@ def snapshot_with_mode(
         if info is None:
             _require_same_observation(None, _entry_at(parent, target.name))
             return dict(_ABSENT), None
-        if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
-            _fail("unsafe-path", "a historical file has ambiguous physical ownership")
-        kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
+        if stat.S_ISDIR(info.st_mode):
+            kind = "directory"
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            kind = "file"
+        else:
+            _fail("unsafe-path", "a historical resource has an unsafe or ambiguous identity")
         try:
             with _open_observed_at(parent, target.name, info) as fd:
                 if kind == "directory":
@@ -461,7 +466,9 @@ def snapshot_with_mode(
                         checksum = _hash_stream(handle)
         except (OSError, ContractError) as error:
             type_drift = expected_type is not None and kind != expected_type
-            if not (type_drift or kind == mode_only_for) or not _observation_read_failed(error):
+            if not (type_drift or kind == mode_only_for) or not _observation_read_failed(
+                error, directory_type_drift=type_drift and kind == "directory",
+            ):
                 raise
             _require_same_observation(info, _entry_at(parent, target.name))
             if type_drift:

@@ -225,6 +225,10 @@ def _reference(path: Path) -> dict[str, Any]:
     return {"path": str(path), "state": snapshot(path)}
 
 
+def _raw_file_reference(path: Path, raw: bytes) -> dict[str, Any]:
+    return {"path": str(path), "state": {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}}
+
+
 def _present_file_reference(path: Path, label: str) -> dict[str, Any]:
     reference = _reference(path)
     if reference["state"]["type"] != "file":
@@ -1301,6 +1305,193 @@ def _followup_outcome_chain(
     return chain
 
 
+_FOLLOWUP_RETIREMENT_ROLES = {
+    "graft-mcp": "codex-mcp", "graft-hooks": "codex-hooks", "graft-agents": "agents-fence",
+}
+
+_FollowupTransitions = dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]]
+
+
+def _check_followup_retirement_candidate(
+    predecessor: Mapping[str, Any],
+    operation: Mapping[str, Any],
+    result: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    row: Mapping[str, Any],
+    vault: Path,
+) -> None:
+    """Re-prove what the cleanup journal recorded, not what live bytes suggest."""
+    from sbtd_retirement import (
+        _attribute_hooks,
+        _attribute_mcp,
+        _host_role,
+        _retire_fence,
+        _signed_fence_source,
+        render_candidate_bytes,
+    )
+
+    target = operation["target"]
+    role = _FOLLOWUP_RETIREMENT_ROLES[operation["selector"]]
+    original = result["backup_ref"]
+    copy_ref = candidate.get("backup_ref")
+    copy_binding = candidate.get("backup_copy")
+    if copy_binding is None:
+        backup_matches = copy_ref == original
+    else:
+        backup_matches = (
+            original is not None and isinstance(copy_ref, Mapping)
+            and copy_ref.get("state") == original["state"]
+            and copy_binding == {"source_id": contracts._digest(original["path"]), "vault": str(vault)}
+        )
+    allowed_roles = {role, "fixed-root-mcp"} if role == "codex-mcp" else {role}
+    entries = candidate["entries"]
+    if (
+        _host_role(candidate) != role or not isinstance(entries, list) or not entries
+        or any(
+            not isinstance(entry, Mapping) or set(entry) != {"role", "entry"}
+            or not isinstance(entry["role"], str) or entry["role"] not in allowed_roles
+            or not isinstance(entry["entry"], str)
+            for entry in entries
+        )
+        or result["before"] == result["after"]
+        or candidate["before"] != result["after"] or candidate.get("recorded_after") != result["after"]
+        or row["before"] != result["after"] or row["after"] != candidate["desired"]
+        or not backup_matches or candidate.get("retiring_launchers") or candidate.get("replacement_roots")
+    ):
+        _fail("binding-violation", "retirement does not prove the same historical Graft resource")
+    if (fence_approval := candidate.get("fence_approval")) is not None and (
+        role != "agents-fence" or fence_approval != _signed_fence_source(predecessor, target, result["before"], vault)
+    ):
+        _fail("ownership-conflict", "retirement changed the predecessor's signed fence ownership")
+    retained = row["backup_ref"]
+    raw = read_file(Path(retained["path"]), retained["state"])
+    if candidate["action"] == "edit":
+        rendered = render_candidate_bytes(raw, candidate, vault=vault)
+        if row["after"] != _raw_file_reference(Path(target), rendered)["state"]:
+            _fail("binding-violation", "retirement after-state differs from the attributable edit")
+    elif candidate["action"] == "remove-file" and result["before"] == row["after"] == _ABSENT:
+        if role == "agents-fence":
+            fence = _retire_fence(None, raw)
+            attributable = fence is not None and fence[1] and entries == [{"role": role, "entry": "graft-fence"}]
+        else:
+            attributed = _attribute_hooks(None, raw) if role == "codex-hooks" else _attribute_mcp(
+                None, raw, omp=False, toml=True,
+            )
+            attributable = bool(attributed and attributed[1] and {
+                entry["entry"] for entry in entries
+            } == {entry for entry, _launcher in attributed[0]})
+        if not attributable:
+            _fail("ownership-conflict", "retirement does not prove an exclusively Graft-created file")
+    else:
+        _fail("binding-violation", "retirement action does not match the historical write")
+
+
+def _load_followup_retirement(
+    predecessor: Mapping[str, Any],
+    deployment: Mapping[str, Any],
+    cleanup: Mapping[str, Any],
+    followup: Mapping[str, Any],
+    paths: tuple[Path, Path],
+    *,
+    created_at: str,
+) -> tuple[dict[str, Any], _FollowupTransitions]:
+    """Load the explicit standalone completion for one already-bound chain."""
+    from sbtd_cleanup_legacy import _rollback_paths, inspect_standalone_retirement
+    from sbtd_migration import _legacy_deploy_operations, _result_index
+
+    payload = predecessor["payload"]
+    vault = Path(payload["backup_root"])
+    evidence_paths = [followup[key]["path"] for key in ("manifest_ref", "deployment_evidence_ref")]
+    operations = {
+        op["target"]: op for op in _legacy_deploy_operations(predecessor)
+        if op["selector"] in _FOLLOWUP_RETIREMENT_ROLES
+    }
+    if not operations or deployment["payload"].get("reconciliation") is not None:
+        _fail("followup-conflict", "standalone retirement needs an exact historical Graft write receipt")
+    if any(not Path(path).is_relative_to(vault) for path in evidence_paths):
+        _fail("private-scope", "use the same private predecessor files supplied to standalone retirement")
+    roots = {project["root"] for project in payload["projects"]}
+    observed = inspect_standalone_retirement(
+        *paths, vault=vault, environ=os.environ, expected_roots=roots, expected_targets=operations.keys(),
+    )
+    if not (
+        contracts._parse_timestamp(cleanup["payload"]["finished_at"])
+        <= contracts._parse_timestamp(observed["created_at"])
+        <= contracts._parse_timestamp(observed["finished_at"])
+        <= contracts._parse_timestamp(created_at)
+    ):
+        _fail("binding-violation", "retirement is outside the completed predecessor and followup window")
+    results = _result_index(deployment)
+    transitions: _FollowupTransitions = {}
+    reserved = set(map(Path, observed["evidence_paths"])) - set(_rollback_paths(vault, observed["plan_id"]))
+    for target, transition in observed["transitions"].items():
+        candidate, row = transition["candidate"], transition["row"]
+        operation = operations[target]
+        result = results[operation["resource_id"]]
+        cwds = candidate.get("codex_cwds", [])
+        if (
+            candidate.get("evidence_kind") != "manifest-deployment"
+            or candidate.get("evidence_paths") != evidence_paths
+            or not isinstance(cwds, list)
+            or any(not isinstance(root, str) or root not in roots for root in cwds)
+        ):
+            _fail("binding-violation", "retirement did not use the selected historical deployment evidence")
+        _check_followup_retirement_candidate(predecessor, operation, result, candidate, row, vault)
+        if (original := candidate.get("backup_ref")) is not None:
+            reserved.add(Path(original["path"]))
+        if (approval := candidate.get("fence_approval")) is not None:
+            reserved.add(Path(approval["approval"]["path"]))
+        transitions[target] = (result, row["after"])
+    if not transitions:
+        _fail("followup-conflict", "cleanup did not complete a separately retired historical resource")
+    proof = {
+        key: observed[key] for key in ("plan_id", "receipt_id", "plan_ref", "receipt_ref")
+    }
+    reserved.difference_update(paths)
+    proof["evidence_refs"] = [
+        _raw_file_reference(path, read_file(path)) for path in sorted(reserved, key=str)
+    ]
+    bound = followup.get("retirement")
+    if bound is not None and proof != bound:
+        _fail("binding-violation", "sealed followup retirement evidence changed")
+    return proof, transitions
+
+
+def _bound_followup_retirement(
+    manifest: Mapping[str, Any],
+    predecessor: Mapping[str, Any],
+    deployment: Mapping[str, Any],
+    cleanup: Mapping[str, Any],
+) -> _FollowupTransitions:
+    payload = manifest["payload"]
+    followup = payload["followup"]
+    retirement = followup.get("retirement")
+    if retirement is None:
+        return {}
+    _, transitions = _load_followup_retirement(
+        predecessor, deployment, cleanup, followup,
+        (Path(retirement["plan_ref"]["path"]), Path(retirement["receipt_ref"]["path"])),
+        created_at=payload["created_at"],
+    )
+    return transitions
+
+
+def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> None:
+    """Recheck standalone proof and live state just before writing or publishing."""
+    if (manifest["payload"].get("followup") or {}).get("retirement") is not None:
+        predecessor, _, deployment, _, cleanup, _ = _verify_followup_predecessor(manifest)
+        retired = _bound_followup_retirement(manifest, predecessor, deployment, cleanup)
+        targets = {operation["target"] for operation in contracts._manifest_operations(manifest["payload"])}
+        _require_retirement_read_only(retired, targets)
+
+
+def _require_retirement_read_only(
+    retired: Collection[str], targets: Collection[str],
+) -> None:
+    if any(contracts._publication_paths_overlap(path, target) for path in retired for target in targets):
+        _fail("scope-conflict", "followup cannot write a separately retired resource")
+
+
 def _historical_followup_fence_before(
     result: Mapping[str, Any] | None,
 ) -> Mapping[str, Any]:
@@ -1327,6 +1518,7 @@ def _check_followup_predecessor_outcomes(
     chain: Sequence[tuple[Mapping[str, Any], Mapping[str, Mapping[str, Any]]]],
     *,
     overwritten: Collection[str],
+    retired: Mapping[str, tuple[Mapping[str, Any], Mapping[str, Any]]] | None = None,
     historical_followup: bool = False,
     historical_deploy: Mapping[str, Any] | None = None,
     issues: dict[str, str] | None = None,
@@ -1411,7 +1603,13 @@ def _check_followup_predecessor_outcomes(
                 "the completed batch history cannot prove every declared resource",
             )
     outcomes = {target: item[1]["after"] for target, item in latest.items()}
-    for target, (_key, result, operation) in latest.items():
+    _require_retirement_read_only(retired or (), overwritten)
+    if retired is not None:
+        for target, (original, after) in retired.items():
+            if target not in latest or latest[target][1] != original:
+                _fail("binding-violation", "retirement does not follow the latest historical write")
+            outcomes[target] = after
+    for target, (_key, _result, operation) in latest.items():
         if target in overwritten:
             if historical_followup and operation["selector"] == "graft-agents":
                 original = (historical_deploy or {}).get(operation["resource_id"])
@@ -1428,7 +1626,7 @@ def _check_followup_predecessor_outcomes(
                 raise
             report(operation, "blocked")
             continue
-        if live == result["after"]:
+        if live == outcomes[target]:
             continue
         ownership = operation.get("ownership", {})
         retired_marker = (
@@ -1444,7 +1642,7 @@ def _check_followup_predecessor_outcomes(
             and ownership.get("kind") == "template-source"
         )
         if (
-            target in project_agents and live["type"] == result["after"]["type"] == "file"
+            target in project_agents and live["type"] == outcomes[target]["type"] == "file"
             and (retired_marker or ordinary_project_rules)
         ):
             from sbtd_cleanup_targets import _marker_events
@@ -1486,6 +1684,8 @@ def validate_legacy_inputs(
     archived_package: Path | None = None,
     no_touch_references: list[Mapping[str, Any]] | None = None,
     followup_issues: dict[str, str] | None = None,
+    *,
+    archived_no_touch_package: Path | None = None,
 ) -> list[dict[str, Any]] | None:
     """Re-validate the complete legacy closure of a sealed manifest.
 
@@ -1512,6 +1712,8 @@ def validate_legacy_inputs(
     re-validate. Every other caller receives the historical None return.
     ``no_touch_references`` receives only live evidence for later refresh;
     a frozen template is an identity, not a current filesystem input.
+    Signed apply-only recovery can use that frozen template without enabling
+    the broader read-only archive rules for any other input or operation.
     """
     def record_no_touch(references: tuple[Mapping[str, Any], ...]) -> None:
         if no_touch_references is not None:
@@ -1609,11 +1811,13 @@ def validate_legacy_inputs(
                 "a followup batch carries only deployment operations",
             )
         overwritten = {operation["target"] for operation in followup_operations}
+        retired = _bound_followup_retirement(manifest, prev_manifest, prev_deployment, prev_cleanup)
         predecessor_states = _check_followup_predecessor_outcomes(
             _followup_outcome_chain(
                 prev_manifest, prev_apply, prev_deployment, prev_cleanup, ancestors
             ),
             overwritten=overwritten,
+            retired=retired,
             historical_followup=archived_package is not None,
             historical_deploy=None if stage_results is None else stage_results.get("deploy"),
             issues=followup_issues if _legacy_deploy_operations(prev_manifest) else None,
@@ -1788,6 +1992,7 @@ def validate_legacy_inputs(
     assigned = _assign_items(roots, items)
     private_strings = _private_strings(Path(payload["backup_root"]))
     full_init = archived_package is None and (payload["deployment"] or {}).get("mode") == "init"
+    no_touch_package = archived_package or archived_no_touch_package
     for project in payload["projects"]:
         root = Path(project["root"])
         closures, documents, optional = _classify_project_items(root, assigned[root])
@@ -1827,7 +2032,7 @@ def validate_legacy_inputs(
             "state": {"type": "file", "checksum": metadata["checksum"]},
         }
         _check_generated_legacy_bytes(root, inventory_root, entries, hashes)
-        record_no_touch(_check_agents_no_touch_untouched(project, archived_package=archived_package))
+        record_no_touch(_check_agents_no_touch_untouched(project, archived_package=no_touch_package))
         _validate_project_operations(
             root,
             project,
@@ -1836,6 +2041,7 @@ def validate_legacy_inputs(
             metadata_reference,
             version,
             archived_package=archived_package,
+            archived_no_touch_package=no_touch_package,
             full_init=full_init,
         )
         _inventory_coverage(
@@ -2168,6 +2374,7 @@ def _validate_project_operations(
     version: str,
     *,
     archived_package: Path | None = None,
+    archived_no_touch_package: Path | None = None,
     full_init: bool = False,
 ) -> None:
     sources = project["sources"]
@@ -2242,7 +2449,7 @@ def _validate_project_operations(
         metadata_reference,
         version,
         project.get("agents_no_touch"),
-        archived_package=archived_package,
+        archived_package=archived_no_touch_package,
     )
 
 
@@ -3630,6 +3837,7 @@ def _load_followup_predecessor(
     dict[str, Any],
     dict[str, Any],
     list[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    dict[str, Any],
 ]:
     """Load and fully bind the completed Codex predecessor chain. Read-only."""
     from sbtd_migration import _private_document
@@ -3663,19 +3871,20 @@ def _load_followup_predecessor(
         Path(verification_path), "verification"
     )
     prev_cleanup, cleanup_raw = _private_document(Path(cleanup_path), "cleanup_receipt")
+    raw_documents = {
+        "manifest": manifest_raw,
+        "apply_receipt": apply_raw,
+        "deployment_evidence": deployment_raw,
+        "verification": verification_raw,
+        "cleanup_receipt": cleanup_raw,
+    }
     ancestors = _bind_followup_predecessor(
         prev_manifest,
         prev_apply,
         prev_deployment,
         prev_verification,
         prev_cleanup,
-        {
-            "manifest": manifest_raw,
-            "apply_receipt": apply_raw,
-            "deployment_evidence": deployment_raw,
-            "verification": verification_raw,
-            "cleanup_receipt": cleanup_raw,
-        },
+        raw_documents,
     )
     return (
         prev_manifest,
@@ -3684,6 +3893,13 @@ def _load_followup_predecessor(
         prev_verification,
         prev_cleanup,
         ancestors,
+        {
+            "manifest_ref": _raw_file_reference(Path(manifest_path), manifest_raw),
+            "apply_receipt_ref": _raw_file_reference(Path(apply_path), apply_raw),
+            "deployment_evidence_ref": _raw_file_reference(Path(deployment_path), deployment_raw),
+            "verification_ref": _raw_file_reference(Path(verification_path), verification_raw),
+            "cleanup_receipt_ref": _raw_file_reference(Path(cleanup_path), cleanup_raw),
+        },
     )
 
 
@@ -3698,11 +3914,8 @@ def _plan_followup(
     prev_verification: Mapping[str, Any],
     prev_cleanup: Mapping[str, Any],
     ancestors: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
-    followup_manifest_path: Path,
-    followup_apply_path: Path,
-    followup_deployment_path: Path,
-    followup_verification_path: Path,
-    followup_cleanup_path: Path,
+    predecessor_refs: Mapping[str, Any],
+    retirement_paths: tuple[Path, Path] | None,
 ) -> dict[str, Any]:
     """Seal a followup batch bound to one fully completed Codex batch.
 
@@ -3735,11 +3948,28 @@ def _plan_followup(
             "approval-conflict",
             "a followup batch keeps the recorded custodian",
         )
+    created_at = datetime.now().astimezone().isoformat(timespec="microseconds")
+    followup = {
+        "manifest_id": prev_manifest["manifest_id"],
+        "apply_id": prev_apply["apply_id"],
+        "deployment_id": prev_deployment["deployment_id"],
+        "verification_id": prev_verification["verification_id"],
+        "cleanup_id": prev_cleanup["cleanup_id"],
+        **predecessor_refs,
+    }
+    retired = {}
+    if retirement_paths is not None:
+        proof, retired = _load_followup_retirement(
+            prev_manifest, prev_deployment, prev_cleanup, followup, retirement_paths,
+            created_at=created_at,
+        )
+        followup["retirement"] = proof
     _check_followup_predecessor_outcomes(
         _followup_outcome_chain(
             prev_manifest, prev_apply, prev_deployment, prev_cleanup, ancestors
         ),
         overwritten=(),
+        retired=retired,
     )
     followup_deployed = {
         result["resource_id"]: result["after"]
@@ -3780,37 +4010,11 @@ def _plan_followup(
         "routing_approvals": None,
         "custodian": custodian,
         "backup_root": str(vault),
-        "created_at": datetime.now().astimezone().isoformat(timespec="microseconds"),
+        "created_at": created_at,
         "retention": copy.deepcopy(prev_payload["retention"]),
         "tool_versions": dict(tool_versions),
         "deployment": None,
-        "followup": {
-            "manifest_id": prev_manifest["manifest_id"],
-            "apply_id": prev_apply["apply_id"],
-            "deployment_id": prev_deployment["deployment_id"],
-            "verification_id": prev_verification["verification_id"],
-            "cleanup_id": prev_cleanup["cleanup_id"],
-            "manifest_ref": {
-                "path": str(followup_manifest_path),
-                "state": snapshot(followup_manifest_path),
-            },
-            "apply_receipt_ref": {
-                "path": str(followup_apply_path),
-                "state": snapshot(followup_apply_path),
-            },
-            "deployment_evidence_ref": {
-                "path": str(followup_deployment_path),
-                "state": snapshot(followup_deployment_path),
-            },
-            "verification_ref": {
-                "path": str(followup_verification_path),
-                "state": snapshot(followup_verification_path),
-            },
-            "cleanup_receipt_ref": {
-                "path": str(followup_cleanup_path),
-                "state": snapshot(followup_cleanup_path),
-            },
-        },
+        "followup": followup,
     }
     _require_followup_ignore_protection(roots)
     from sbtd_deployment import attach_deployment
@@ -3822,6 +4026,7 @@ def _plan_followup(
         platform="omp",
         followup_deployed=followup_deployed,
     )
+    _require_retirement_read_only(retired, {op["target"] for op in contracts._manifest_operations(payload)})
     _check_physical_aliases(
         [
             operation
@@ -3833,6 +4038,8 @@ def _plan_followup(
     _bind_approved_routing(payload, roots, bind_live=True)
     manifest = contracts.seal_document("manifest", payload)
     _require_reconciliation_provenance(prev_manifest, prev_deployment)
+    if retired:
+        _refresh_followup_retirement(manifest)
     return manifest
 
 
@@ -4943,6 +5150,8 @@ def plan_migration(
     followup_deployment_evidence: Any = None,
     followup_verification: Any = None,
     followup_cleanup_receipt: Any = None,
+    followup_retirement_plan: Any = None,
+    followup_retirement_receipt: Any = None,
 ) -> dict[str, Any]:
     """Verify the authorized preparation and seal a bound migration manifest.
 
@@ -5014,6 +5223,14 @@ def plan_migration(
         followup_verification,
         followup_cleanup_receipt,
     )
+    retirement_values = (followup_retirement_plan, followup_retirement_receipt)
+    retirement_paths = None
+    if any(value is not None for value in retirement_values):
+        if not all(value is not None for value in followup_values) or not all(
+            isinstance(value, (str, os.PathLike)) for value in retirement_values
+        ):
+            _fail("invalid-argument", "followup retirement needs both private paths and all five predecessor inputs")
+        retirement_paths = (Path(followup_retirement_plan), Path(followup_retirement_receipt))
     if any(value is not None for value in followup_values):
         if successor_manifest is not None or successor_apply_receipt is not None:
             _fail(
@@ -5052,6 +5269,7 @@ def plan_migration(
             prev_verification,
             prev_cleanup,
             ancestors,
+            predecessor_refs,
         ) = _load_followup_predecessor(
             followup_manifest,
             followup_apply_receipt,
@@ -5070,11 +5288,8 @@ def plan_migration(
             prev_verification,
             prev_cleanup,
             ancestors,
-            Path(followup_manifest),
-            Path(followup_apply_receipt),
-            Path(followup_deployment_evidence),
-            Path(followup_verification),
-            Path(followup_cleanup_receipt),
+            predecessor_refs,
+            retirement_paths,
         )
     if successor_manifest is not None or successor_apply_receipt is not None:
         if publication_path is not None:

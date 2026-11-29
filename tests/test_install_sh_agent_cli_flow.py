@@ -1119,6 +1119,23 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             (self.state_dir / state).touch()
         return skills, home / ".omp/agent/mcp.json"
 
+    def test_reset_menu_does_not_create_absent_codex_config_inside_selected_project(self):
+        for state in ("npm", "agent"):
+            (self.state_dir / state).touch()
+        self.env["CODEX_HOME"] = str(self.project_root / "host")
+        self.env["FAKE_RESET_REAL_PLAN"] = "1"
+        marker = self.root / "unexpected-mcp-add"
+        self.env["FAKE_CODEX_LOG"] = str(marker)
+        self.write_executable(
+            self.bin_dir / "codex",
+            '#!/bin/sh\nif [ "$1 $2" = "mcp add" ]; then printf "%s\\n" "$*" >> "$FAKE_CODEX_LOG"; fi\n',
+        )
+        completed = self.run_installer(action="reset", no_mcp=False, user_input="1\n")
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("overlaps a selected reset project", completed.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.project_root / "host/config.toml").exists())
+
     def test_bash_reset_rejects_absent_menu_destination_before_write(self) -> None:
         skills, config = self.menu_overlap_fixture(self.env)
         completed = self.run_installer(

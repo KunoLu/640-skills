@@ -118,7 +118,7 @@ class LineageHopTests(unittest.TestCase):
         self.assertIn("scripts/sbtd_graft_deployment.py", _HISTORICAL_RUNTIME_FILES)
 
     def test_completed_apply_only_history_needs_exact_signed_recovery_hop(self):
-        from sbtd_migration_plan import plan_migration
+        import sbtd_migration_plan as migration_plan
         from sbtd_recovery import apply_recovery, plan_recovery
         from tests.test_sbtd_codex_deployment import _isolated_home
         from tests.test_sbtd_migration_apply import legacy_project
@@ -133,10 +133,27 @@ class LineageHopTests(unittest.TestCase):
             current = runtime_versions()
             key, public, pair = _install_lineage(base / "trust", RC2_ONBOARD, current["onboard"])
             original_ignore = (root / ".gitignore").read_bytes()
+            rules = root / "AGENTS.md"
+            original_rules = b"# Rules aligned with the archived project template\n"
+            rules.write_bytes(original_rules)
+            hashes_path = root / ".trellis/.template-hashes.json"
+            hashes = json.loads(hashes_path.read_bytes())
+            hashes["hashes"]["AGENTS.md"] = hashlib.sha256(original_rules).hexdigest()
+            hashes_path.write_bytes(canonical_json_bytes(hashes))
+            relative = "templates/agents/AGENTS.project.md"
+            template = base / "old-package" / relative
+            template.parent.mkdir(parents=True)
+            template.write_bytes(original_rules)
             manifest_path = evidence / "manifest.json"
-            with mock.patch.dict(os.environ, _isolated_home(home, home / ".codex", home / ".agent/skills")):
+            with (
+                mock.patch.dict(os.environ, _isolated_home(home, home / ".codex", home / ".agent/skills")),
+                mock.patch.object(migration_plan, "_PROJECT_AGENTS_TEMPLATE", template),
+                mock.patch.dict(contracts._ARCHIVED_FILES, {relative: hashes["hashes"]["AGENTS.md"]}),
+            ):
                 with mock.patch("sbtd_migration.runtime_versions", return_value=predecessor):
-                    draft = plan_migration([root], vault, "fixture", None, tool_versions={"onboard": RC2_ONBOARD})
+                    draft = migration_plan.plan_migration(
+                        [root], vault, "fixture", None, tool_versions={"onboard": RC2_ONBOARD},
+                    )
                     # A retained rc.2 envelope contains the historical pin; the
                     # current plan command intentionally cannot mint this shape.
                     manifest = seal_document("manifest", {**draft["payload"], "tool_versions": predecessor})
@@ -144,6 +161,9 @@ class LineageHopTests(unittest.TestCase):
                     applied, code = apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
                 self.assertEqual((code, applied["status"]), (0, "applied"), applied)
                 self.assertFalse(legacy_graft_operations(manifest["payload"]))
+                proof = manifest["payload"]["projects"][0]["agents_no_touch"]
+                self.assertEqual(proof["template"], {"path": str(template), "state": snapshot(template)})
+                template.write_bytes(b"# The installed rc.3 template replaces rc.2\n")
                 apply_id = applied["migration"]["apply_receipt"]["apply_id"]
                 apply_path = evidence / f"apply-{apply_id}.json"
                 with (
@@ -172,12 +192,22 @@ class LineageHopTests(unittest.TestCase):
                     self.assertEqual(snapshot(base), before)
                     plan = planned["recovery"]["plan"]
                     self.assertEqual({step["phase"] for step in plan["payload"]["steps"]}, {"apply"})
+                    self.assertNotIn(str(rules), {row["target"] for row in plan["payload"]["resources"]})
                     plan_path = evidence / "recovery-plan.json"
                     plan_path.write_bytes(canonical_json_bytes(plan))
+                    rules.write_bytes(original_rules + b"Changed after recovery planning.\n")
+                    drifted = snapshot(base)
+                    with self.assertRaises(ContractError) as drift:
+                        apply_recovery(plan_path, confirm_recovery=plan["plan_id"])
+                    self.assertEqual(drift.exception.code, "state-conflict")
+                    self.assertEqual(snapshot(base), drifted)
+                    rules.write_bytes(original_rules)
                     restored, code = apply_recovery(plan_path, confirm_recovery=plan["plan_id"])
                     self.assertEqual((code, restored["status"]), (0, "restored"), restored)
             self.assertEqual((root / ".gitignore").read_bytes(), original_ignore)
             self.assertFalse((root / ".sbtd/developer").exists())
+            self.assertEqual(rules.read_bytes(), original_rules)
+            self.assertNotEqual(snapshot(template), proof["template"]["state"])
             self.assertEqual(manifest_path.read_bytes(), canonical_json_bytes(manifest))
 
 
@@ -419,6 +449,7 @@ def build_completed_historical(
     signed_route: bool = False,
     untouched_template: bool = False,
     graph_mode: int | None = None,
+    codex_registration: bool = False,
 ) -> dict:
     """Model a completed rc.2 deployment without running Graft."""
     import sbtd_migration_plan as migration_plan
@@ -434,6 +465,11 @@ def build_completed_historical(
     from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
 
     roots = [legacy_project(base, name) for name in ("alpha", "beta")]
+    if codex_registration:
+        # Only the historical Codex registration needs standalone retirement.
+        # Neither project's retained rules should carry an unrelated cleanup marker.
+        for root in roots:
+            (root / "AGENTS.md").write_bytes(b"# Retained project rules\n")
     agents = roots[0] / "AGENTS.md"
     old_package = base / "archived-install"
     old_ignore = old_package / "assets/migration-local-ignore.txt"
@@ -448,10 +484,11 @@ def build_completed_historical(
         template.write_bytes(original_rules)
         agents.write_bytes(original_rules)
         archive_digests[relative] = hashlib.sha256(original_rules).hexdigest()
-    hashes_path = roots[0] / ".trellis/.template-hashes.json"
-    hashes = json.loads(hashes_path.read_bytes())
-    hashes["hashes"]["AGENTS.md"] = hashlib.sha256(agents.read_bytes()).hexdigest()
-    hashes_path.write_bytes(canonical_json_bytes(hashes))
+    if not codex_registration:
+        hashes_path = roots[0] / ".trellis/.template-hashes.json"
+        hashes = json.loads(hashes_path.read_bytes())
+        hashes["hashes"]["AGENTS.md"] = hashlib.sha256(agents.read_bytes()).hexdigest()
+        hashes_path.write_bytes(canonical_json_bytes(hashes))
     home, vault, evidence = (base / name for name in ("home", "vault", "evidence"))
     for path in (home, vault, evidence):
         path.mkdir(mode=0o700)
@@ -533,6 +570,49 @@ def build_completed_historical(
             ))
         project["private_operations"].extend(operations)
         graft_ops[str(root)] = operations
+    shared_deploy = []
+    if codex_registration:
+        from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
+
+        codex = home / ".codex"
+        codex.mkdir()
+        skills = home / ".agent/skills"
+        installed = skills / "sbtd-workflow-onboard"
+        launcher = installed / LEGACY_LAUNCHER_RELATIVE
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"# inert historical launcher fixture\n")
+        globals_target = codex / "AGENTS.md"
+        globals_target.write_bytes(b"# Archived global rules for this fixture.\n")
+        config = codex / "config.toml"
+        foreign_config = b'model = "fixture"\n'
+        config.write_bytes(foreign_config)
+        dependents = sorted(map(str, roots))
+        payload["deployment"]["mode"] = "init"
+        payload["shared_roots"] = [
+            {"kind": "codex-home", "path": str(codex), "dependent_projects": dependents},
+            {"kind": "skills", "path": str(skills), "dependent_projects": dependents},
+        ]
+        mcp = _graft_operation(roots[0], config, "toml", "graft-mcp", "configure-graft", [], package=old_package)
+        mcp["dependent_projects"] = dependents
+        shared_deploy.append(mcp)
+        for target, owner, selector, relative, kind in (
+            (globals_target, "markdown", "global-rules", "templates/agents/AGENTS.global.md", "copy-file"),
+            (installed, "directory", "whole-resource", "", "copy-directory"),
+        ):
+            reference = {"path": str(old_package / relative), "state": snapshot(target)}
+            copy_operation = _graft_operation(roots[0], target, owner, selector, kind, [], package=old_package)
+            copy_operation.update(
+                change={"kind": kind, "source_ref": reference},
+                ownership={"kind": "template-source", "reference": reference},
+                before_requirement={"kind": "state", "state": {"type": "absent", "checksum": None}},
+                dependent_projects=dependents,
+            )
+            shared_deploy.append(copy_operation)
+        archive_digests["templates/agents/AGENTS.global.md"] = snapshot(globals_target)["checksum"]
+        archive_skill_trees = {"sbtd-workflow-onboard": snapshot(installed)["checksum"]}
+        payload["shared_operations"].extend(shared_deploy)
+        for project in payload["projects"]:
+            project["shared_operation_ids"] = sorted(op["operation_id"] for op in shared_deploy)
     sealed = seal_document("manifest", payload)
     manifest_path = evidence / "manifest.json"
     manifest_path.write_bytes(canonical_json_bytes(sealed))
@@ -546,6 +626,22 @@ def build_completed_historical(
             applied[result["resource_id"]] = result
     apply_projects = _apply_projects(sealed, applied, None, None, originals_ready=True)
     manifest_id = sealed["manifest_id"]
+    shared_results = []
+    for operation in shared_deploy:
+        target = Path(operation["target"])
+        before = operation["before_requirement"]["state"]
+        backup = None
+        if operation["selector"] == "graft-mcp":
+            destination = vault / manifest_id / "deploy" / operation["resource_id"]
+            _prepare_backup_parent(destination, vault)
+            backup = backup_reference({"path": str(target), "state": before}, destination, private_root=vault)
+            args = ["-E", "-s", str(launcher), "mcp", "--node", str(base / "node"), "--entry", str(base / "cli.js")]
+            target.write_bytes(foreign_config + (
+                f"\n[mcp_servers.sbtd-graft]\ncommand = {json.dumps(sys.executable)}\n"
+                f"args = {json.dumps(args)}\n"
+                '[mcp_servers.sbtd-graft.env]\nDO_NOT_TRACK = "1"\nDNT = "1"\n'
+            ).encode())
+        shared_results.append(_stage_result(operation, before, snapshot(target), backup))
 
     deploy_projects = []
     proof_specs = []
@@ -602,7 +698,7 @@ def build_completed_historical(
             "head": project["head"],
             "reason": "",
             "nextStep": "",
-            "shared_operation_ids": [],
+            "shared_operation_ids": sorted(op["operation_id"] for op in shared_deploy),
         }
         deploy_projects.append(
             {
@@ -638,7 +734,7 @@ def build_completed_historical(
             "previous_deployment_id": None,
             "status": "succeeded",
             "projects": deploy_projects,
-            "shared_results": [],
+            "shared_results": shared_results,
             "started_at": _iso(created + timedelta(seconds=15)),
             "finished_at": _iso(created + timedelta(seconds=25)),
         },
@@ -684,6 +780,10 @@ def build_completed_historical(
         "routing_public": routing_public,
         "attestation": attestation,
         "archive_digests": archive_digests,
+        **({
+            "config": config, "foreign_config": foreign_config, "launcher": launcher,
+            "archive_skill_trees": archive_skill_trees,
+        } if codex_registration else {}),
         "old_package": old_package,
     }
 
@@ -909,6 +1009,13 @@ class ArchivedDeclarationTests(unittest.TestCase):
 
 class HistoricalFollowupTests(unittest.TestCase):
     def test_signed_codex_history_can_plan_omp_followup_and_reports_retained_drift(self):
+        self._complete_historical_followup(codex_registration=False)
+
+    def test_signed_followup_requires_exact_confirmed_standalone_retirement(self):
+        self._complete_historical_followup(codex_registration=True)
+
+    def _complete_historical_followup(self, *, codex_registration):
+        from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy, rollback_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from sbtd_migration import _cleanup_projects, _now, _result_index
         from sbtd_migration_plan import plan_migration
@@ -922,7 +1029,7 @@ class HistoricalFollowupTests(unittest.TestCase):
         _focused_installation_templates(self)
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            built = build_completed_historical(base, drift=False)
+            built = build_completed_historical(base, drift=False, codex_registration=codex_registration)
             manifest = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
             # The legacy fixture records its own outcomes; today's verification
             # cannot turn a current observation into an old write receipt.
@@ -949,6 +1056,9 @@ class HistoricalFollowupTests(unittest.TestCase):
                         })
                     elif (after := applied_and_deployed[rid]["after"])["type"] != "absent":
                         retained[target] = {"path": target, "state": after}
+                for operation in manifest["payload"]["shared_operations"]:
+                    target = operation["target"]
+                    retained[target] = {"path": target, "state": applied_and_deployed[operation["resource_id"]]["after"]}
                 verified_projects.append({
                     **{field: project[field] for field in ("root", "source_ref", "head")},
                     "status": "verified",
@@ -991,39 +1101,185 @@ class HistoricalFollowupTests(unittest.TestCase):
                 "status": "cleaned",
                 "projects": _cleanup_projects(manifest, checked, results, None, None),
                 "shared_results": [],
-                "retained_assets": [
-                    asset for project in verified_projects for asset in project["retained_assets"]
-                ],
+                "retained_assets": list({
+                    asset["path"]: asset
+                    for project in verified_projects for asset in project["retained_assets"]
+                }.values()),
                 "started_at": started,
                 "finished_at": _now(),
             })
             cleanup_path = evidence / "cleanup.json"
             cleanup_path.write_bytes(canonical_json_bytes(cleanup))
 
-            def plan_followup():
+            def plan_followup(**retirement):
                 return plan_migration(
                     built["roots"], vault, "fixture-custodian", None,
                     tool_versions=runtime_versions(), deployment_mode="init", deployment_platform="omp",
-                    followup_manifest=built["manifest_path"], followup_apply_receipt=built["apply_path"],
-                    followup_deployment_evidence=built["deployment_path"],
+                    followup_manifest=copied_manifest, followup_apply_receipt=built["apply_path"],
+                    followup_deployment_evidence=copied_deployment,
                     followup_verification=checked_path, followup_cleanup_receipt=cleanup_path,
+                    **retirement,
                 )
 
+            copied_manifest = built["manifest_path"]
+            copied_deployment = built["deployment_path"]
+
             authority = _LineageAuthority(base)
-            with mock.patch.dict(os.environ, built["environment"]), _installed(authority):
+            if codex_registration:
+                # The real check-projects subprocess must use the same isolated
+                # archival data as its parent. The production pins stay unchanged.
+                fixture_codec = authority.package / "scripts/onboard_contracts.py"
+                with fixture_codec.open("a", encoding="utf-8") as stream:
+                    stream.write(
+                        f"\n_ARCHIVED_FILES.update({built['archive_digests']!r})\n"
+                        f"_ARCHIVED_SKILL_TREES = {built['archive_skill_trees']!r}\n"
+                    )
+            with (
+                mock.patch.dict(os.environ, built["environment"]),
+                _installed(authority),
+                mock.patch.dict(contracts._ARCHIVED_FILES, built["archive_digests"]),
+                mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True)
+                if codex_registration else nullcontext(),
+            ):
                 with self.assertRaises(ContractError) as unsigned:
                     plan_followup()
                 self.assertEqual(unsigned.exception.code, "version-conflict")
                 authority.install(built["predecessor"], runtime_versions()["onboard"])
+                output_dir = base / "followup"
+                output_dir.mkdir(mode=0o700)
+                retirement = {}
+                if codex_registration:
+                    config = built["config"]
+                    wired = config.read_bytes()
+                    before_retirement = plan_followup()
+                    self.assertNotIn("retirement", before_retirement["payload"]["followup"])
+                    unretired_path = output_dir / "unretired.json"
+                    unretired_path.write_bytes(canonical_json_bytes(before_retirement))
+                    applied, code = apply_migration(unretired_path, confirmed=True, no_routing_approvals=True)
+                    self.assertEqual(code, 0, applied)
+                    apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+                    unretired = load_deployment_context(
+                        unretired_path, output_dir / f"apply-{apply_id}.json",
+                        output_dir / "unretired-deployment.json", previous_path=None,
+                        mode="init", roots=built["roots"], hooks_authorized=False,
+                    )
+                    blocked_state = snapshot(base)
+                    with self.assertRaises(ContractError) as active:
+                        execute_migration_deployment(unretired)
+                    self.assertEqual(active.exception.code, "retirement-required")
+                    self.assertEqual(snapshot(base), blocked_state)
+
+                    config.write_bytes(built["foreign_config"])
+                    with self.assertRaises(ContractError) as observation_only:
+                        plan_followup()
+                    self.assertEqual(observation_only.exception.code, "state-conflict")
+                    config.write_bytes(wired)
+                    copied_manifest = vault / "historical-manifest.json"
+                    copied_manifest.write_bytes(built["manifest_path"].read_bytes())
+                    copied_deployment = vault / "historical-deployment.json"
+                    copied_deployment.write_bytes(deploy_raw)
+                    descriptor = {"schema": "sbtd-retirement-evidence/1", "items": [{
+                        "kind": "manifest-deployment", "manifest": str(copied_manifest),
+                        "deployment": str(copied_deployment),
+                    }]}
+                    descriptor_path = vault / "standalone-provenance.json"
+                    descriptor_path.write_bytes(canonical_json_bytes({
+                        "schema_version": 1, "payload": descriptor,
+                        "descriptor_id": hashlib.sha256(canonical_json_bytes(descriptor)).hexdigest(),
+                    }))
+                    project_rules = {root / "AGENTS.md": (root / "AGENTS.md").read_bytes() for root in built["roots"]}
+                    retirement_plan, code = plan_cleanup_legacy(
+                        built["roots"], vault, skills_root=built["launcher"].parents[2],
+                        environ=built["environment"], retirement_evidence=str(descriptor_path),
+                    )
+                    self.assertEqual((code, retirement_plan["status"]), (0, "planned"), retirement_plan)
+                    plan_path = Path(retirement_plan["cleanup_legacy"]["plan_path"])
+                    retired, code = apply_cleanup_legacy(
+                        plan_path, confirm_cleanup=retirement_plan["plan_id"], environ=built["environment"],
+                    )
+                    self.assertEqual((code, retired["status"]), (0, "cleaned"), retired)
+                    cleanup_candidates = retirement_plan["cleanup_legacy"]["plan"]["payload"]["graftRetirement"]["candidates"]
+                    self.assertEqual({candidate["path"] for candidate in cleanup_candidates}, {str(config)})
+                    receipt_path = Path(retired["cleanup_legacy"]["receipt_path"])
+                    retirement = {
+                        "followup_retirement_plan": plan_path, "followup_retirement_receipt": receipt_path,
+                    }
+                    self.assertEqual(config.read_bytes(), built["foreign_config"])
+                    self.assertEqual({path: path.read_bytes() for path in project_rules}, project_rules)
+                    unrelated_rules = built["roots"][1] / "AGENTS.md"
+                    unrelated_rules.write_bytes(project_rules[unrelated_rules] + b"\nUnbound edit.\n")
+                    drifted = snapshot(base)
+                    with self.assertRaises(ContractError) as unrelated_drift:
+                        plan_followup(**retirement)
+                    self.assertEqual(unrelated_drift.exception.code, "state-conflict")
+                    self.assertEqual(snapshot(base), drifted)
+                    unrelated_rules.write_bytes(project_rules[unrelated_rules])
+                    with self.assertRaises(ContractError) as missing_pair:
+                        plan_followup(followup_retirement_plan=plan_path)
+                    self.assertEqual(missing_pair.exception.code, "invalid-argument")
+                    with self.assertRaises(ContractError) as no_proof:
+                        plan_followup()
+                    self.assertEqual(no_proof.exception.code, "state-conflict")
+                    with self.assertRaises(ContractError) as wrong_receipt:
+                        plan_followup(**{**retirement, "followup_retirement_receipt": cleanup_path})
+                    self.assertEqual(wrong_receipt.exception.code, "scope-conflict")
+
+                    row, = (item for item in retired["cleanup_legacy"]["receipt"]["payload"]["results"]
+                            if item["path"] == str(config))
+                    completion = Path(row["retirement_receipt"])
+                    moved_journal = completion.with_suffix(".retained-fixture")
+                    completion.rename(moved_journal)
+                    with self.assertRaises(ContractError):
+                        plan_followup(**retirement)
+                    moved_journal.rename(completion)
                 with self.subTest("installed signed lineage"):
                     before = snapshot(base)
-                    followup = plan_followup()
+                    if codex_registration:
+                        from onboard import main as onboard_main
+
+                        argv = [
+                            str(SCRIPTS / "onboard.py"), "migration", "--phase", "plan", "--json",
+                            "--projects-root", ",".join(map(str, built["roots"])),
+                            "--backup-root", str(vault), "--custodian", "fixture-custodian",
+                            "--deployment-mode", "init", "--deployment-platform", "omp",
+                            "--followup-manifest", str(copied_manifest),
+                            "--followup-apply-receipt", str(built["apply_path"]),
+                            "--followup-deployment-evidence", str(copied_deployment),
+                            "--followup-verification", str(checked_path),
+                            "--followup-cleanup-receipt", str(cleanup_path),
+                            "--followup-retirement-plan", str(plan_path),
+                            "--followup-retirement-receipt", str(receipt_path),
+                        ]
+                        with mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as stdout:
+                            code = onboard_main()
+                        envelope = json.loads(stdout.getvalue())
+                        self.assertEqual((code, envelope["status"]), (0, "planned"), envelope)
+                        followup = envelope["migration"]["manifest"]
+                    else:
+                        followup = plan_followup()
                     self.assertEqual(snapshot(base), before)
                     self.assertFalse(legacy_graft_operations(followup["payload"]))
-                    output_dir = base / "followup"
-                    output_dir.mkdir(mode=0o700)
+                    if codex_registration:
+                        binding = followup["payload"]["followup"]["retirement"]
+                        self.assertEqual(binding["plan_id"], retirement_plan["plan_id"])
+                        self.assertEqual(binding["receipt_id"], retired["cleanup_legacy"]["receipt"]["receipt_id"])
+                        self.assertFalse(any(op["target"] == str(config) for op in contracts._manifest_operations(followup["payload"])))
                     path = output_dir / "manifest.json"
                     path.write_bytes(canonical_json_bytes(followup))
+                    if codex_registration:
+                        config.write_bytes(built["foreign_config"] + b"# unrelated edit\n")
+                        edited = snapshot(base)
+                        with self.assertRaises(ContractError):
+                            apply_migration(path, confirmed=True, no_routing_approvals=True)
+                        self.assertEqual(snapshot(base), edited)
+                        config.write_bytes(built["foreign_config"])
+                        if os.name == "posix":
+                            mode = stat.S_IMODE(config.stat().st_mode)
+                            config.chmod(mode ^ stat.S_IXUSR)
+                            with self.assertRaises(ContractError):
+                                apply_migration(path, confirmed=True, no_routing_approvals=True)
+                            self.assertEqual(config.read_bytes(), built["foreign_config"])
+                            config.chmod(mode)
                     applied, code = apply_migration(path, confirmed=True, no_routing_approvals=True)
                     self.assertEqual(code, 0, applied)
                     apply_id = applied["migration"]["apply_receipt"]["apply_id"]
@@ -1033,10 +1289,57 @@ class HistoricalFollowupTests(unittest.TestCase):
                         path, apply_path, deployment, previous_path=None,
                         mode="init", roots=built["roots"], hooks_authorized=False,
                     )
+                    if codex_registration:
+                        original_receipt = receipt_path.read_bytes()
+                        receipt_path.write_bytes(original_receipt + b"\n")
+                        changed_proof = snapshot(base)
+                        with self.assertRaises(ContractError):
+                            execute_migration_deployment(context)
+                        self.assertEqual(snapshot(base), changed_proof)
+                        receipt_path.write_bytes(original_receipt)
                     deployed, code = execute_migration_deployment(context)
                     self.assertEqual(code, 0, deployed)
                     verdict, code = verify_migration(path, apply_path, deployment)
                     self.assertEqual(code, 0, verdict)
+                    if codex_registration:
+                        import sbtd_migration_verify as migration_verify
+                        import sbtd_recovery as recovery
+
+                        planned, code = recovery.plan_recovery(
+                            path, apply_receipt_path=apply_path, deployment_evidence_path=deployment,
+                        )
+                        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                        recovery_plan = planned["recovery"]["plan"]
+                        recovery_path = output_dir / "recovery-plan.json"
+                        recovery_path.write_bytes(canonical_json_bytes(recovery_plan))
+                        stable = snapshot(base)
+                        changed_receipt = original_receipt + b"\n"
+                        cases = (
+                            (migration_verify, "validate_deployment_reports",
+                             lambda: verify_migration(path, apply_path, deployment)),
+                            (recovery, "_validate_context", lambda: recovery.apply_recovery(
+                                recovery_path, confirm_recovery=recovery_plan["plan_id"],
+                            )),
+                        )
+                        for module, seam, attempt in cases:
+                            with self.subTest(late_retirement_drift=seam):
+                                original_check = getattr(module, seam)
+
+                                def drift_after_check(*args, check=original_check, **kwargs):
+                                    result = check(*args, **kwargs)
+                                    receipt_path.write_bytes(changed_receipt)
+                                    return result
+
+                                try:
+                                    with (
+                                        mock.patch.object(module, seam, side_effect=drift_after_check),
+                                        self.assertRaises(ContractError),
+                                    ):
+                                        attempt()
+                                    self.assertEqual(receipt_path.read_bytes(), changed_receipt)
+                                finally:
+                                    receipt_path.write_bytes(original_receipt)
+                                self.assertEqual(snapshot(base), stable)
 
                     (built["roots"][0] / "graft" / "INDEX.md").unlink()
                     drifted_state = snapshot(base)
@@ -1048,6 +1351,20 @@ class HistoricalFollowupTests(unittest.TestCase):
                     )
                     self.assertIn("retained predecessor resource", result["projects"][0]["reason"])
                     self.assertEqual(snapshot(base), drifted_state)
+                    if codex_registration:
+                        self.assertEqual(config.read_bytes(), built["foreign_config"])
+                        self.assertFalse(built["launcher"].exists())
+                        restored, code = rollback_cleanup_legacy(
+                            plan_path, confirm_cleanup=retirement_plan["plan_id"],
+                            cleanup_receipt_path=receipt_path, environ=built["environment"],
+                        )
+                        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+                        self.assertEqual(config.read_bytes(), wired)
+                        # A later user edit cannot revive a rolled-back proof.
+                        config.write_bytes(built["foreign_config"])
+                        with self.assertRaises(ContractError) as closed:
+                            plan_followup(**retirement)
+                        self.assertEqual(closed.exception.code, "cleanup-plan-closed")
 
 
 class PublicVerifyTests(unittest.TestCase):
@@ -1258,6 +1575,37 @@ class PublicVerifyTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o000)
             finally:
                 target.chmod(0o700)
+
+    def test_unsupported_children_do_not_hide_stable_outer_type_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_completed_historical(Path(directory).resolve(), drift=False)
+            alpha, beta = built["roots"]
+            target, graph = alpha / "AGENTS.md", alpha / "graft"
+            preserved = beta / "AGENTS.md"
+            original = preserved.read_bytes()
+            target.unlink()
+            target.mkdir()
+            links = [path / "linked-child" for path in (target, graph)]
+            try:
+                for link in links:
+                    link.symlink_to(preserved)
+            except OSError as error:
+                self.skipTest(f"file symlinks are unavailable: {error}")
+
+            envelope, code = _verify({**built, "attestation": None})
+            self.assertEqual((code, envelope["status"]), (3, "failed"), envelope)
+            payload = envelope["migration"]["verification"]["payload"]
+            rows = {row["target"]: row for row in payload["legacy_resources"]}
+            row = rows[str(target)]
+            self.assertEqual((row["bytes"], row["mode"], row["status"]), ("differ", "absent", "drifted"))
+            self.assertIn("bytes could not be read", row["reason"])
+            same_type = rows[str(graph)]
+            self.assertEqual((same_type["bytes"], same_type["status"]), ("unreadable", "not-verified"))
+            self.assertEqual(rows[str(preserved)]["bytes"], "match")
+            project = next(p for p in payload["projects"] if p["root"] == str(alpha))
+            self.assertNotIn(str(target), {asset["path"] for asset in project["retained_assets"]})
+            self.assertEqual(preserved.read_bytes(), original)
+            self.assertTrue(all(link.is_symlink() for link in links))
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX permission bits")
     def test_graph_root_mode_match_does_not_prove_nested_permissions(self):

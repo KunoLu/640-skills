@@ -382,6 +382,17 @@ def bound_retained_tree(root: Path, manifest_path: Path, apply_path: Path) -> di
     )[0]
 
 
+def require_retained_batch_trees(payload: Mapping[str, Any]) -> None:
+    """Recheck every sealed retained tree before publishing batch evidence."""
+    from sbtd_migration_files import snapshot
+
+    followup = payload.get("followup") is not None
+    for project in payload["projects"]:
+        retained = _ABSENT if followup else project["sources"][0]["state"]
+        if snapshot(Path(project["root"]) / ".trellis") != retained:
+            _fail("state-conflict", "the retained tree changed before evidence publication")
+
+
 def run_project_smoke(
     root: Path,
     evidence_dir: Path,

@@ -1303,21 +1303,21 @@ def _deployment_protected_paths(
         for reference in contracts._manifest_input_references(payload)
     }
     protected.update(Path(project["root"]) for project in payload["projects"])
-    codex_homes = {default_codex_home()} | {
+    codex_homes = {
         Path(record["path"]) for record in payload["shared_roots"] if record["kind"] == "codex-home"
     }
-    protected.update(home / name for home in codex_homes for name in ("config.toml", "hooks.json"))
     declaration = payload["deployment"]
-    if declaration is not None and (
-        declaration["mode"] == "init-projects" or declaration["platform"] == "omp"
-    ):
-        from onboard import user_home
-        from sbtd_omp_sources import active_omp_paths
+    if declaration is not None and declaration["mode"] == "init":
+        codex_homes.add(default_codex_home())
+        if declaration["platform"] == "omp":
+            from onboard import user_home
+            from sbtd_omp_sources import active_omp_paths
 
-        # Reserve both active registration paths without reading host configuration.
-        target = active_omp_paths(home=user_home(), environ=os.environ)["target"]
-        assert isinstance(target, Path)
-        protected.update((target, target.with_name(".mcp.json")))
+            # Reserve both active registration paths without reading host configuration.
+            target = active_omp_paths(home=user_home(), environ=os.environ)["target"]
+            assert isinstance(target, Path)
+            protected.update((target, target.with_name(".mcp.json")))
+    protected.update(home / name for home in codex_homes for name in ("config.toml", "hooks.json"))
     routing = payload["routing_approvals"]
     if routing is not None:
         protected.add(Path(routing["path"]))
@@ -1350,6 +1350,15 @@ def _deployment_protected_paths(
 def _require_disjoint_evidence_path(path: Path, reserved: Iterable[Path]) -> None:
     if any(contracts._publication_paths_overlap(str(path), str(other)) for other in reserved):
         _fail("private-scope", "a deployment evidence path overlaps a declared or reserved object")
+
+
+def _require_project_only_evidence_name(path: Path, private: Path) -> None:
+    # Reserve host registration names without resolving any unselected host paths.
+    if any(
+        part.casefold() in {"config.toml", "hooks.json", "mcp.json", ".mcp.json"}
+        for part in path.relative_to(private).parts
+    ):
+        _fail("private-scope", "a deployment evidence path overlaps a reserved host registration name")
 
 
 def _check_smoke_directories(paths: Iterable[Path]) -> None:
@@ -1399,7 +1408,7 @@ def load_deployment_context(
             "scope-conflict",
             "migration deployment is supported only by init and init-projects",
         )
-    manifest, manifest_raw = _private_document(manifest_path, "manifest")
+    manifest, manifest_raw = _private_document(manifest_path, "manifest", for_execution=True)
     applied, apply_raw = _private_document(apply_path, "apply_receipt")
     previous = None
     documents = {"apply_receipt": applied}
@@ -1470,6 +1479,8 @@ def load_deployment_context(
         operation["selector"] == "graft-hooks" for operation in operations
     ):
         _fail(*_UNSUPPORTED)
+    if mode == "init-projects":
+        _require_project_only_evidence_name(output_path, private)
     managed = _deployment_protected_paths(manifest, applied, previous)
     protected = _protected_followup_ancestry(manifest)
     evidence_inputs = {manifest_path, apply_path}
@@ -1744,6 +1755,7 @@ def save_deployment_evidence(
     result = contracts.validate_deployment_result(
         {"path": str(context.output_path), "evidence": evidence}
     )
+    from sbtd_deployment_smoke import require_retained_batch_trees
     from sbtd_migration import (
         _check_reference,
         _check_source_backups,
@@ -1752,6 +1764,7 @@ def save_deployment_evidence(
         _require_reconciliation_provenance,
         _result_index,
     )
+    from sbtd_migration_plan import _refresh_followup_retirement
 
     provenance = _require_reconciliation_provenance(context.manifest, evidence)
     if provenance:
@@ -1767,8 +1780,10 @@ def save_deployment_evidence(
         for project in evidence["payload"]["projects"]:
             for reference in project["report_refs"]:
                 _check_reference(reference)
+    _refresh_followup_retirement(context.manifest)
     for reference in (*provenance, *context.no_touch_refs):
         _check_reference(reference)
+    require_retained_batch_trees(context.manifest["payload"])
     save_document(
         context.output_path, evidence, private_root=context.manifest_path.parent
     )
@@ -1917,9 +1932,11 @@ def _require_followup_launcher_dependencies_clear(
     if not replacement_roots:
         return
     from onboard import user_home
+    from sbtd_cleanup_legacy import _omp_launch_environment
     from sbtd_omp_sources import active_omp_paths
     from sbtd_retirement import _points_at_retiring, inspect_retirement
-    from sbtd_upgrade_hosts import _registration_observations
+    from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
+    from sbtd_upgrade_hosts import _has_live_launcher, _registration_observations
 
     # Only the prior batch's sealed Codex registrations and the selected OMP
     # domain and projects are in scope. Observation grants no retirement authority.
@@ -1931,7 +1948,7 @@ def _require_followup_launcher_dependencies_clear(
         {
             "path": operation["target"],
             "role": roles[operation["selector"]],
-            **({"codex_cwds": roots} if operation["selector"] == "graft-hooks" else {}),
+            "codex_cwds": roots,
         }
         for operation in predecessor["payload"]["shared_operations"]
         if operation["phase"] == "deploy" and operation["selector"] in roles
@@ -1941,20 +1958,28 @@ def _require_followup_launcher_dependencies_clear(
     assert isinstance(target, Path)
     observed, _paths = _registration_observations(
         "omp", target, [Path(root) for root in roots], home=home, environ=os.environ,
+        replacing_launcher=_has_live_launcher([
+            str(root / LEGACY_LAUNCHER_RELATIVE) for root in replacement_roots
+        ]),
     )
-    report = inspect_retirement(selections={
-        "configs": [*configs, {"path": str(target), "role": "omp-mcp", "omp_cwds": roots}, *observed],
-        "omp_environ": {"HOME": str(home), "USERPROFILE": str(home)},
-        "replacement_roots": list(map(str, replacement_roots)),
-    })
-    exact: set[str] = set()
-    if report["status"] == "blocked" or any(
-        item["at_risk"] if item["launcher"] is None else _points_at_retiring(
-            item["launcher"]["path"], exact, replacement_roots=replacement_roots,
-        )
-        for item in report["items"]
+    # Codex and OMP can consume the same TOML file with different launch semantics.
+    for selections in (
+        {"host": "codex", "configs": configs},
+        {
+            "configs": [{"path": str(target), "role": "omp-mcp", "omp_cwds": roots}, *observed],
+            "omp_environ": _omp_launch_environment(home, os.environ),
+        },
     ):
-        _fail(*_LAUNCHER_DEPENDENCY)
+        report = inspect_retirement(selections={
+            **selections, "replacement_roots": list(map(str, replacement_roots)),
+        })
+        if report["status"] == "blocked" or any(
+            item["at_risk"] if item["launcher"] is None else _points_at_retiring(
+                item["launcher"]["path"], set(), replacement_roots=replacement_roots,
+            )
+            for item in report["items"]
+        ):
+            _fail(*_LAUNCHER_DEPENDENCY)
 
 
 def execute_migration_deployment(
@@ -2046,6 +2071,9 @@ def execute_migration_deployment(
         )
     for project in projects:
         _project_agents_present(Path(project["root"]) / "AGENTS.md")
+    from sbtd_migration_plan import _refresh_followup_retirement
+
+    _refresh_followup_retirement(manifest)
     vault = Path(manifest["payload"]["backup_root"])
     stopped = False
     for operation in operations:
@@ -2156,14 +2184,14 @@ def run_migration_init(mode: str, args: Any) -> int:
                 "scope-conflict",
                 "deployment cannot omit a declared project instruction resource",
             )
-        canonical_scopes = {
-            "global_agents_path": default_codex_home() / "AGENTS.md",
-            "global_skills_dir": resolve_global_skills_dir()[0],
-        }
-        for name, expected in canonical_scopes.items():
+        for name in ("global_agents_path", "global_skills_dir"):
             provided = getattr(args, name, None)
-            if provided is not None and (
-                mode == "init-projects" or expand_path(provided) != expected
+            if provided is None:
+                continue
+            if mode == "init-projects" or expand_path(provided) != (
+                default_codex_home() / "AGENTS.md"
+                if name == "global_agents_path"
+                else resolve_global_skills_dir()[0]
             ):
                 _fail(
                     "scope-conflict",
@@ -2205,7 +2233,7 @@ def run_migration_init(mode: str, args: Any) -> int:
                 code=error.code,
                 nextStep=(
                     "Use separately confirmed cleanup-legacy with trusted evidence and a private vault. "
-                    "Then regenerate the migration plan."
+                    "Then regenerate the migration plan with --followup-retirement-plan and --followup-retirement-receipt."
                 ),
             )
     except (OSError, RuntimeError, ValueError, ImportError):

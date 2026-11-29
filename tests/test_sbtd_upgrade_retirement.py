@@ -557,6 +557,36 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     marker.unlink()
                     graph.rmdir()
 
+    @unittest.skipUnless(os.name == "posix", "symlink fixture")
+    def test_upgrade_applies_and_verifies_disjoint_write_with_historical_graph_link(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            project = base / "project"
+            project.mkdir()
+            retained = base / "retained"
+            retained.mkdir()
+            marker = retained / "history"
+            marker.write_bytes(b"unchanged\n")
+            graph = project / ".graft"
+            graph.symlink_to(retained, target_is_directory=True)
+            target = base / "global" / "AGENTS.md"
+            host = {**_host(base, base / ".codex/config.toml"), "project_roots": [str(project)]}
+            scope = {"schema_version": 1, "agents_targets": [str(target)], "hosts": [host]}
+            vault = require_private_directory(base / "vault", create=True)
+
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertEqual(sbtd_upgrade.verify_upgrade(plan, receipt=receipt)["status"], "aligned")
+            self.assertTrue(target.is_file())
+            self.assertEqual(graph.readlink(), retained)
+            self.assertEqual(marker.read_bytes(), b"unchanged\n")
+            with self.assertRaises(ContractError) as denied:
+                sbtd_upgrade._preflight_read_only_targets(
+                    [{"kind": "skill", "target": str(project), "decision": "replace"}], scope, (),
+                )
+            self.assertEqual(denied.exception.code, "resource-overlap")
+
     def test_upgrade_protects_distinct_case_selected_configuration_paths(self) -> None:
         from tests.test_sbtd_upgrade_inventory import build_package, skill_md
 
@@ -758,6 +788,55 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                         self.assertEqual(claude.read_bytes(), claude_bytes)
                         self.assertEqual(launcher.read_bytes(), b"# inert legacy launcher fixture\n")
                         self.assertEqual(list(vault.iterdir()), [Path(scope["retirement_evidence"][0]["path"])])
+
+    def test_nested_omp_upgrade_binds_current_effective_home_without_guessing_other_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "home"
+            config_home = home / "nested/omp"
+            active = config_home / "profiles/work/agent/mcp.json"
+            active.parent.mkdir(parents=True)
+            active.with_name("config.yml").write_text("enabledProviders: [codex]\n", encoding="utf-8")
+            launcher = home / "skills/sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# inert launcher fixture\n")
+            codex = home / ".codex/config.toml"
+            codex.parent.mkdir()
+            original = (
+                f'[mcp_servers.inherited]\ncommand = "python"\nargs = [{json.dumps(str(launcher))}]\n'
+            ).encode()
+            codex.write_bytes(original)
+            wrong = config_home.parent / ".codex/config.toml"
+            wrong.parent.mkdir()
+            wrong.write_bytes(b"inert unselected domain")
+            host = {**_host(base, active), "platform": "omp", "config_home": str(config_home),
+                    "onboard_root": str(launcher.parent.parent)}
+            scope = {"hosts": [host]}
+            environment = {"HOME": str(home), "USERPROFILE": str(home)}
+            retirement = {"retiring_launchers": [str(launcher)]}
+            with mock.patch.dict(os.environ, {
+                **environment, "PI_CONFIG_DIR": "nested/omp", "OMP_PROFILE": "work",
+            }, clear=True):
+                planned = hosts.plan_retirement(scope, **retirement)
+                (item,) = planned["disclosure"]["blocked"]
+                self.assertEqual(item["path"], str(codex))
+                self.assertFalse(item["write_authority"])
+                self.assertEqual(planned["disclosure"]["candidates"], [])
+                (resource,) = planned["resources"]
+                self.assertEqual(
+                    (resource["kind"], resource["target"], resource["decision"], resource["desired"]),
+                    ("retirement", str(codex), "blocked", None),
+                )
+                self.assertEqual(resource["details"]["action"], "block")
+                self.assertNotIn(str(wrong), planned["config_paths"])
+            with mock.patch.dict(os.environ, environment, clear=True):
+                with self.assertRaises(ContractError) as denied:
+                    hosts.plan_retirement(scope, **retirement)
+                self.assertEqual(denied.exception.code, "scope-conflict")
+                self.assertFalse(hosts.plan_retirement(scope)["disclosure"]["stop"])
+            self.assertEqual(codex.read_bytes(), original)
+            self.assertEqual(wrong.read_bytes(), b"inert unselected domain")
+            self.assertTrue(launcher.exists())
 
     def test_omp_project_overrides_are_applied_to_selected_session_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

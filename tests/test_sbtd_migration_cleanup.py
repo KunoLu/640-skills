@@ -203,6 +203,7 @@ class VerifiedMigration:
             versions = reconciliation["runtime_versions"]
         version = versions["onboard"]
         context_paths = (self.manifest_path, self.apply_path)
+        context_bytes = (self.manifest_path.read_bytes(), self.apply_path.read_bytes())
         projects = []
         for index, root in enumerate(self.roots):
             stem = self.evidence / f"{self.deployment_path.stem}-check-projects-{index}"
@@ -229,7 +230,9 @@ class VerifiedMigration:
                 "projectionSha256": hashlib.sha256(canonical_json_bytes(projection)).hexdigest(),
                 "manifestId": manifest_id,
                 "applyId": apply_id,
-                "producer": onboard_cli_smoke_producer(command, version, manifest_id, apply_id),
+                "producer": onboard_cli_smoke_producer(
+                    command, version, manifest_id, apply_id, context_bytes=context_bytes,
+                ),
             }
             report = save_document(report_path, document, private_root=self.evidence)
             summary.write_text("合成 cleanup 夹具；不证明真实部署。\n", encoding="utf-8")

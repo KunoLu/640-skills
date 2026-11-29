@@ -518,6 +518,16 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertNotEqual(json.loads(checked.stdout)["projects"][0]["sbtd"]["status"], "success")
             self.assertEqual(outside.read_bytes(), b"/graft\n")
 
+            subprocess.run(native_git_argv(root, "config", "--unset", "core.excludesFile"), check=True)
+            info_exclude = root / ".git/info/exclude"
+            info_exclude.unlink(missing_ok=True)
+            info_exclude.symlink_to(outside)
+            linked = _run_cli(root, home, _migration_arguments(manifest, applied))
+            self.assertEqual(linked.returncode, 2, linked)
+            self.assertNotEqual(json.loads(linked.stdout)["projects"][0]["sbtd"]["status"], "success")
+            self.assertTrue(info_exclude.is_symlink())
+            self.assertEqual(outside.read_bytes(), b"/graft\n")
+
     def test_bound_smoke_reads_split_index_without_refreshing_live_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

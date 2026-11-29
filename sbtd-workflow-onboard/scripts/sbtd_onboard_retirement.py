@@ -25,49 +25,93 @@ def _private_path(value: str | None) -> Path | None:
     return path
 
 
-def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpose="reset"):
-    from sbtd_cleanup_legacy import _home, _inspect_graft, _retirement
+def _observe_registrations(selections, *, home, environ, replacing_launcher):
     from sbtd_upgrade_hosts import _registration_observations, _same_file_entry
 
-    home = _home(environ) if home is None else home
-    context = {"HOME": str(home), "USERPROFILE": str(home)}
+    host = selections["host"]
+    if host not in {"codex", "omp"}:
+        return [], set()
+    primary = next((Path(row["path"]) for row in selections["configs"]
+                    if row["role"] == "omp-mcp"), None)
+    configs, paths = _registration_observations(
+        host, primary, [Path(root) for root in selections["projects"]], home=home, environ=environ,
+        replacing_launcher=replacing_launcher,
+    )
+    explicit = [Path(row["path"]) for row in selections["configs"]]
+    return [row for row in configs if not any(
+        _same_file_entry(Path(row["path"]), path) for path in explicit
+    )], paths
+
+
+def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpose="reset"):
+    from sbtd_cleanup_legacy import _home, _inspect_graft, _omp_launch_environment, _retirement
+    from sbtd_upgrade_hosts import _has_live_launcher
+
+    host = selections["host"]
     selected = selections
-    if selections["host"] == "omp":
-        selected = {**selections, "omp_environ": context, "configs": [
-            {**row, "omp_cwds": list(selections["projects"])} for row in selections["configs"]
-        ]}
-    elif selections["host"] == "codex":
-        selected = {**selections, "configs": [
-            {**row, "codex_cwds": list(selections["projects"])} if row["role"] == "codex-hooks" else row
-            for row in selections["configs"]
-        ]}
+    if host == "omp":
+        home = _home(environ) if home is None else home
+        selected = {**selections, "omp_environ": _omp_launch_environment(home, environ)}
     report = _inspect_graft(selected, evidence, allow_observer_overlap=purpose != "reset")
     module = _retirement()
     if not isinstance(report, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
-    host = selections["host"]
-    paths: set[str] = set()
-    if host in {"codex", "omp"}:
-        primary = next((Path(row["path"]) for row in selections["configs"]
-                        if row["role"] == "omp-mcp"), None)
-        configs, paths = _registration_observations(
-            host, primary, [Path(root) for root in selections["projects"]], home=home, environ=environ,
+    configs, paths = _observe_registrations(
+        selections, home=home, environ=environ,
+        replacing_launcher=(
+            host == "omp" and purpose == "reset" and _has_live_launcher(selections["retiring_launchers"])
+        ),
+    )
+    if configs:
+        observation = module.inspect_retirement(
+            selections={**selected, "host": None, "configs": configs, "projects": []},
+            evidence=[],
         )
-        explicit_configs = [Path(row["path"]) for row in selections["configs"]]
-        configs = [row for row in configs if not any(
-            _same_file_entry(Path(row["path"]), primary_path) for primary_path in explicit_configs
-        )]
-        if configs:
-            observation = module.inspect_retirement(
-                selections={**selected, "host": None, "configs": configs, "projects": []},
-                evidence=[],
-            )
-            if observation.get("items") or observation.get("errors"):
-                report = module.merge_reports([report, observation])
+        if observation.get("items") or observation.get("errors"):
+            report = module.merge_reports([report, observation])
     view = module.render_candidates(report, purpose=purpose)
     if not isinstance(view, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
     return report, view, paths
+
+
+def require_reset_launcher_dependencies_clear(target: Path, *, selections, home: Path, environ) -> None:
+    """Observe only selected registrations, for one live withdrawal. Not a cross-process CAS."""
+    from sbtd_cleanup_legacy import _omp_launch_environment, _retirement
+    from sbtd_upgrade_hosts import _has_live_launcher
+
+    if not target.is_dir():
+        return
+    host = selections["host"]
+    live_launcher = _has_live_launcher([str(target / LEGACY_LAUNCHER_RELATIVE)])
+    if host is None:
+        if live_launcher:
+            raise ContractError("scope-conflict", "select the affected Codex or OMP domain before replacing a live legacy launcher")
+        return
+    configs, watched = _observe_registrations(
+        selections, home=home, environ=environ, replacing_launcher=host == "omp" and live_launcher,
+    )
+    explicit = [{f"{host}_cwds": selections["projects"], **row} for row in selections["configs"]]
+    watched.update(row["path"] for row in explicit)
+    if any(path_contains(Path(name), target) for name in watched):
+        raise ContractError("scope-conflict", "the Skill contains a selected host configuration")
+
+    # No evidence or project rules: this read cannot grant new write authority.
+    roots = (target,)
+    module = _retirement()
+    report = module.inspect_retirement(selections={
+        "configs": [*explicit, *configs],
+        "replacement_roots": [str(target)],
+        **({"omp_environ": _omp_launch_environment(home, environ)} if host == "omp" else {}),
+    })
+    if report["status"] == "blocked":
+        raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")
+    if any(
+        item["at_risk"] if item["launcher"] is None else
+        module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots)
+        for item in report["items"]
+    ):
+        raise ContractError("launcher-dependency", "a selected registration still depends on a legacy launcher in this Skill; preview reset again")
 
 
 def preview(
@@ -173,11 +217,11 @@ def preview(
             stop, reason = True, "Select an existing private --retirement-backup-root before confirming retirement."
         if host is None and any(os.path.lexists(launcher) for launcher in replaced):
             stop, reason = True, "Select the affected Codex or OMP domain explicitly before replacing an existing legacy launcher."
-        execution = None
-        plan_id = None
+        plan_id = retirement_id = None
         confirmed_effects = []
         if candidates and not stop and not baseline:
             stop, reason = True, "The selected installation baseline is unavailable. Preserve the targets and recheck the package."
+        inputs = dict(selections=selections, evidence=evidence, vault=vault, report=report, environ=environ)
         if candidates and not stop:
             from sbtd_cleanup_legacy import plan_reset_retirement
             from onboard import check_skill_replacement_targets
@@ -191,12 +235,11 @@ def preview(
                     effect = "skip-absent"
                 confirmed_effects.append({"target": str(path), "effect": effect, "before": before})
 
-            inputs = dict(selections=selections, evidence=evidence, vault=vault, report=report, environ=environ)
             preview_plan = plan_reset_retirement(**inputs)
             if preview_plan["status"] == "blocked":
                 stop, reason = True, "The retirement-only plan is blocked. No reset writes are authorized."
             else:
-                execution = (inputs, preview_plan["plan_id"])
+                retirement_id = preview_plan["plan_id"]
                 binding = {
                     "retirementPlan": preview_plan["plan_id"],
                     "installation": [row for index, row in enumerate(plan_entries) if index not in suppressed],
@@ -218,6 +261,7 @@ def preview(
                 "Keep the original files. Review the selected scope and overlap first; for unproven "
                 "retirement provide the matching trusted write receipt in a private vault, then preview again."
             )
+        execution = (inputs, retirement_id) if action == "reset" and not stop else None
         return public, execution, suppressed
     except (ContractError, ValueError, OSError, RuntimeError) as error:
         return {"status": "blocked", "blocked": True, "items": [], "reason": getattr(error, "code", "unsafe-retirement-input"),
@@ -226,7 +270,7 @@ def preview(
 
 def apply_reset(public, execution, confirmation):
     """Recompute the sealed retirement-only plan before ordinary writes."""
-    if public["blocked"] or execution is None or confirmation != public["confirmationId"]:
+    if public["blocked"] or execution is None or execution[1] is None or confirmation != public["confirmationId"]:
         return {"status": "blocked", "writes": False,
                 "reason": "Supply the exact displayed --confirm-retirement with --yes."}, 2
     from sbtd_cleanup_legacy import plan_reset_retirement

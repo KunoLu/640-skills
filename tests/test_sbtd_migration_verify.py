@@ -794,6 +794,7 @@ class MigrationVerifyPathTests(unittest.TestCase):
 
     def test_malformed_bound_smoke_paths_fail_only_their_project(self):
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
+        from sbtd_migration_verify import _onboard_cli_stamp
         from tests.test_sbtd_migration_rc3_deploy import _Batch
 
         with tempfile.TemporaryDirectory() as directory:
@@ -822,13 +823,33 @@ class MigrationVerifyPathTests(unittest.TestCase):
                 reference = next(ref for ref in project["report_refs"] if ref["path"].endswith(".json"))
                 report_path = Path(reference["path"])
                 report = json.loads(report_path.read_bytes())
+                context_paths = (manifest_path, apply_path)
+                context_bytes = (manifest_path.read_bytes(), apply_path.read_bytes())
+                stamp_args = (report["command"], report["onboardVersion"], report["manifestId"], report["applyId"])
+                variants = {
+                    "malformed commit": {"sourceCommit": []},
+                    "no producer digests": {"producer": _onboard_cli_stamp(*stamp_args, {})},
+                    "partial producer digests": {"producer": _onboard_cli_stamp(
+                        *stamp_args, {"manifestSha256": report["producer"]["manifestSha256"]},
+                    )},
+                    "malformed producer digest": {"producer": {
+                        **report["producer"], "applySha256": None,
+                    }},
+                }
                 for malformed in (12, None, "relative.json", "\x00", str(base / "sub/../forged.json")):
-                    with self.subTest(path=malformed):
-                        argv = list(report["command"])
-                        argv[-3] = malformed
-                        report_path.write_bytes(canonical_json_bytes({**report, "command": argv}))
+                    argv = list(report["command"])
+                    argv[-3] = malformed
+                    variants[f"malformed path {malformed!r}"] = {"command": argv}
+                for case, mutation in variants.items():
+                    with self.subTest(case=case):
+                        report_path.write_bytes(canonical_json_bytes({**report, **mutation}))
                         reference["state"] = snapshot(report_path)
                         output.write_bytes(canonical_json_bytes(seal_document("deployment_evidence", payload)))
+                        with self.assertRaises(ContractError) as fresh:
+                            validate_deployment_reports(
+                                payload, project, context_paths=context_paths, context_bytes=context_bytes,
+                            )
+                        self.assertEqual(fresh.exception.code, "report-acceptance")
                         before = snapshot(base)
                         verified, code = verify_migration(manifest_path, apply_path, output)
                         self.assertEqual((code, verified["status"]), (3, "failed"), verified)
@@ -1000,7 +1021,8 @@ class OnboardCliSmokeTests(unittest.TestCase):
             base = Path(directory).resolve()
             root, evidence, manifest_path, apply_path = _applied_retained_project(base)
             context_paths = (manifest_path, apply_path)
-            manifest = load_document(manifest_path.read_bytes(), "manifest")
+            context_bytes = (manifest_path.read_bytes(), apply_path.read_bytes())
+            manifest = load_document(context_bytes[0], "manifest")
             declared = manifest["payload"]["projects"][0]
             producer_env = base / "historical-producer"
             venv.EnvBuilder(system_site_packages=True, symlinks=True).create(producer_env)
@@ -1031,7 +1053,7 @@ class OnboardCliSmokeTests(unittest.TestCase):
             self.assertNotEqual(report["command"][0], sys.executable)
             payload = {
                 "manifest_id": manifest["manifest_id"],
-                "apply_id": load_document(apply_path.read_bytes(), "apply_receipt")["apply_id"],
+                "apply_id": load_document(context_bytes[1], "apply_receipt")["apply_id"],
                 "started_at": report["startedAt"],
                 "finished_at": report["finishedAt"],
                 "previous_deployment_id": None,
@@ -1041,14 +1063,15 @@ class OnboardCliSmokeTests(unittest.TestCase):
             producer.unlink()
             # A genuine sealed capture survives removal of its original launcher.
             validate_deployment_reports(
-                payload, record, context_paths=context_paths, verified_manifest=manifest,
+                payload, record, context_paths=context_paths, context_bytes=context_bytes,
+                verified_manifest=manifest,
             )
 
             def accept(document, *, historical=True):
                 report_path.write_bytes(canonical_json_bytes(document))
                 record["report_refs"] = [{"path": str(report_path), "state": snapshot(report_path)}, refs[1]]
                 validate_deployment_reports(
-                    payload, record, context_paths=context_paths,
+                    payload, record, context_paths=context_paths, context_bytes=context_bytes,
                     verified_manifest=manifest if historical else None,
                 )
 
@@ -1064,6 +1087,7 @@ class OnboardCliSmokeTests(unittest.TestCase):
                 "command": legacy_argv,
                 "producer": onboard_cli_smoke_producer(
                     legacy_argv, report["onboardVersion"], report["manifestId"], report["applyId"],
+                    context_bytes=context_bytes,
                 ),
             }
             bad_reports = (

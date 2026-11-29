@@ -2763,7 +2763,7 @@ def ensure_file_contains(source: Path, target: Path) -> str:
     return "updated"
 
 
-def copy_operation(operation: Operation, *, sealed_states: _SealedSkillStates | None = None) -> str:
+def copy_operation(operation: Operation, *, reset: _ResetSkillCommit | None = None) -> str:
     if operation.same_location:
         return "skipped-same-location"
     if (
@@ -2780,11 +2780,14 @@ def copy_operation(operation: Operation, *, sealed_states: _SealedSkillStates | 
     if operation.kind == "file":
         shutil.copy2(operation.source, operation.target)
         return "copied"
+    sealed_states = reset.sealed_states if reset is not None else None
     exists = (
         _require_reset_skill_state(operation.target, sealed_states)["type"] != "absent"
         if sealed_states is not None else operation.target.exists()
     )
     if exists:
+        if reset is not None:
+            reset.require_clear(operation.target)
         remove_existing_target(operation.target)
         action = "overwritten-without-backup"
     else:
@@ -2903,6 +2906,28 @@ def gitignore_verdicts(
     if smoke:
         # This is evidence about the selected checkout. Do not follow arbitrary
         # includes or let a user file outside the checkout establish protection.
+        # In a linked worktree the administrative root may differ from the
+        # checkout. Its info/exclude must still be the real repository file,
+        # not an operator's external file reached through a link.
+        roots = run_project_command(
+            ("git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+             "--git-path", "info/exclude"),
+            project_root, timeout=60, env=env, smoke=True,
+        )
+        if roots is None or roots.returncode:
+            return GITIGNORE_PROBE_ERROR
+        locations = roots.stdout.removesuffix("\n").split("\n")
+        if len(locations) != 3:
+            return GITIGNORE_PROBE_ERROR
+        top, common, local_excludes = map(Path, locations)
+        from onboard_contracts import ContractError
+        from sbtd_migration_files import _canonical
+        try:
+            if not top.samefile(project_root) or str(local_excludes) != str(common / "info/exclude"):
+                return GITIGNORE_PROBE_ERROR
+            _canonical(local_excludes)
+        except (ContractError, OSError, RuntimeError):
+            return GITIGNORE_PROBE_ERROR
         config = run_project_command(
             ("git", "config", "--no-includes", "--null", "--get-regexp",
              r"^(include\.path|includeif\..*\.path|core\.excludesfile)$"),
@@ -3940,6 +3965,21 @@ class _ResetSkillStateChanged(RuntimeError):
     pass
 
 
+@dataclass(frozen=True)
+class _ResetSkillCommit:
+    check_registrations: Callable[[Path], None]
+    sealed_states: _SealedSkillStates | None
+
+    def require_clear(self, target: Path) -> None:
+        from onboard_contracts import ContractError
+
+        try:
+            self.check_registrations(target)
+        except (ContractError, OSError, RuntimeError, ValueError) as exc:
+            reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
+            raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
+
+
 def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
     from onboard_contracts import ContractError
     from sbtd_migration_files import snapshot
@@ -3959,7 +3999,7 @@ def commit_external_skill_transaction(
     target_dir: Path,
     staging: Path,
     *,
-    sealed_states: _SealedSkillStates | None = None,
+    reset: _ResetSkillCommit | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     from sbtd_migration_files import directory_snapshot
 
@@ -3995,7 +4035,7 @@ def commit_external_skill_transaction(
         raise
     try:
         results, transaction = _commit_external_skills(
-            selected, resolved, target_dir, staging, rollback, published, sealed_states,
+            selected, resolved, target_dir, staging, rollback, published, reset,
         )
     except Exception as exc:  # noqa: BLE001 - do not claim an unknown transaction was unwritten.
         retained = [str(path) for path in (staging, rollback) if filesystem_entry_exists(path)]
@@ -4022,10 +4062,12 @@ def commit_external_skill_transaction(
 def _commit_external_skills(
     selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, staging: Path,
     rollback: Path, published: set[str],
-    sealed_states: _SealedSkillStates | None,
+    reset: _ResetSkillCommit | None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     from onboard_contracts import ContractError
     from sbtd_migration_files import _lstat, _require_same_observation, rename_directory_exclusive, snapshot
+
+    sealed_states = reset.sealed_states if reset is not None else None
 
     legacy_names = external_transaction_aliases(selected)
     targets = [target_dir / name for name in (*selected, *legacy_names)]
@@ -4077,7 +4119,9 @@ def _commit_external_skills(
                 if sealed_states is not None else snapshot(target)
             )
             absent = before["type"] == "absent"
-            if sealed_states is not None:
+            if reset is not None and identity is not None and not absent:
+                reset.require_clear(target)
+            if reset is not None:
                 if (identity is None) != absent:
                     raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
                 try:
@@ -4214,8 +4258,9 @@ def remove_legacy_external_targets(
     selected: list[str],
     extra_legacy_names: list[str] | None = None,
     *,
-    sealed_states: _SealedSkillStates | None = None,
+    reset: _ResetSkillCommit | None = None,
 ) -> list[dict[str, object]]:
+    sealed_states = reset.sealed_states if reset is not None else None
     results: list[dict[str, object]] = []
     legacy_names: list[str] = []
     for name in selected:
@@ -4246,6 +4291,8 @@ def remove_legacy_external_targets(
         try:
             if sealed_states is not None:
                 _require_reset_skill_state(target, sealed_states)
+            if reset is not None:
+                reset.require_clear(target)
             remove_existing_target(target)
             results.append(
                 {
@@ -4347,7 +4394,7 @@ def backup_skill_target(target: Path, backup_dir: Path) -> str | None:
 
 
 def run_external_migration(
-    plan: dict[str, object], *, sealed_states: _SealedSkillStates | None = None,
+    plan: dict[str, object], *, reset: _ResetSkillCommit | None = None,
 ) -> list[dict[str, object]]:
     if plan["status"] != "planned":
         return [
@@ -4357,6 +4404,7 @@ def run_external_migration(
             }
         ]
 
+    sealed_states = reset.sealed_states if reset is not None else None
     target_dir = Path(str(plan["targetDir"]))
     remove_legacy = plan.get("removeLegacy")
     if not isinstance(remove_legacy, list):
@@ -4432,7 +4480,7 @@ def run_external_migration(
     if any(item["status"] == "failed" for item in results):
         return results
 
-    legacy_removals = remove_legacy_external_targets(target_dir, [], legacy, sealed_states=sealed_states)
+    legacy_removals = remove_legacy_external_targets(target_dir, [], legacy, reset=reset)
     results.extend(legacy_removals)
     return results
 
@@ -4460,7 +4508,7 @@ def check_skill_replacement_targets(targets: list[Path]) -> None:
 
 def execute_external_skill_install(
     args: argparse.Namespace, selected: list[str], target_dir: Path,
-    *, sealed_states: _SealedSkillStates | None = None,
+    *, reset: _ResetSkillCommit | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     workspace: tempfile.TemporaryDirectory[str] | None = None
     transaction: dict[str, object]
@@ -4473,7 +4521,7 @@ def execute_external_skill_install(
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
         staging = stage_external_skills(selected, resolved, target_dir)
         results, transaction = commit_external_skill_transaction(
-            selected, resolved, target_dir, staging, sealed_states=sealed_states,
+            selected, resolved, target_dir, staging, reset=reset,
         )
     except Exception as exc:  # noqa: BLE001 - commit handles its own mutation failures.
         results = [
@@ -4624,10 +4672,10 @@ def perform_external_skill_install(
     target_dir: Path,
     plan: dict[str, object],
     *,
-    sealed_states: _SealedSkillStates | None = None,
+    reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object]:
     """Install one transaction and return its report without printing."""
-    results, transaction = execute_external_skill_install(args, selected, target_dir, sealed_states=sealed_states)
+    results, transaction = execute_external_skill_install(args, selected, target_dir, reset=reset)
     post_check = build_check_results(args)
     return {
         "mode": "install-external-skills",
@@ -5031,7 +5079,7 @@ def missing_required_external_skills(args: argparse.Namespace) -> list[str]:
 
 def install_required_external_skills(
     args: argparse.Namespace, *, overwrite: bool = False,
-    target_dir: Path | None = None, sealed_states: _SealedSkillStates | None = None,
+    target_dir: Path | None = None, reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object] | None:
     if overwrite:
         selected = list(EXTERNAL_SKILL_SOURCES)
@@ -5066,7 +5114,7 @@ def install_required_external_skills(
     plan = external_install_plan(install_args, selected, target_dir)
     if not args.json:
         print_external_install_plan(plan, False)
-    payload = perform_external_skill_install(install_args, selected, target_dir, plan, sealed_states=sealed_states)
+    payload = perform_external_skill_install(install_args, selected, target_dir, plan, reset=reset)
     if not args.json:
         print_external_skill_install_result(payload, False)
     return payload
@@ -5664,7 +5712,7 @@ def _require_reset_caveman_states(
 
 
 def install_caveman_payload(
-    global_skills_dir: Path, *, sealed_states: _SealedSkillStates | None = None,
+    global_skills_dir: Path, *, reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object]:
     result = caveman_maintenance_plan(global_skills_dir)
     result["status"] = "pending"
@@ -5693,10 +5741,11 @@ def install_caveman_payload(
 
     try:
         target_family = caveman_family_dirs(global_skills_dir)
+        sealed_states = reset.sealed_states if reset is not None else None
         if sealed_states is not None:
             _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
         check_skill_replacement_targets(target_family)
-        return _install_caveman_payload_staged(global_skills_dir, result, sealed_states)
+        return _install_caveman_payload_staged(global_skills_dir, result, reset)
     except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
         # Staging-directory creation/cleanup, staged reads and the source scan
         # sit outside the transactional backup/replace block; keep the
@@ -5707,8 +5756,9 @@ def install_caveman_payload(
 
 
 def _install_caveman_payload_staged(
-    global_skills_dir: Path, result: dict[str, object], sealed_states: _SealedSkillStates | None,
+    global_skills_dir: Path, result: dict[str, object], reset: _ResetSkillCommit | None,
 ) -> dict[str, object]:
+    sealed_states = reset.sealed_states if reset is not None else None
     with tempfile.TemporaryDirectory(prefix="sbtd-caveman-stage-") as temp_dir:
         stage_root = Path(temp_dir)
         repository = stage_root / "repository"
@@ -5821,6 +5871,8 @@ def _install_caveman_payload_staged(
             for target in target_family:
                 if sealed_states is not None:
                     _require_reset_skill_state(target, sealed_states)
+                if reset is not None:
+                    reset.require_clear(target)
                 mutation_started = True
                 remove_caveman_entry(target)
             for source in source_family:
@@ -5833,7 +5885,7 @@ def _install_caveman_payload_staged(
             restore_error = None
             if mutation_started:
                 restore_error = (
-                    restore_caveman_family(global_skills_dir, backup_dir) if sealed_states is None
+                    restore_caveman_family(global_skills_dir, backup_dir) if reset is None
                     else "Automatic restore could overwrite concurrent changes; preserve the backup."
                 )
             result["status"] = "failed"
@@ -5847,7 +5899,7 @@ def _install_caveman_payload_staged(
         after_state = classify_caveman_state(global_skills_dir)
         if after_state != "current":
             restore_error = (
-                restore_caveman_family(global_skills_dir, backup_dir) if sealed_states is None
+                restore_caveman_family(global_skills_dir, backup_dir) if reset is None
                 else "Automatic restore could overwrite concurrent changes; preserve the backup."
             )
             result["status"] = "failed"
@@ -5868,7 +5920,7 @@ def _install_caveman_payload_staged(
 
 
 def maintain_caveman_payload(
-    global_skills_dir: Path, *, sealed_states: _SealedSkillStates | None = None,
+    global_skills_dir: Path, *, reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object]:
     plan = caveman_maintenance_plan(global_skills_dir)
     if plan["state"] == "unknown-drift":
@@ -5887,7 +5939,7 @@ def maintain_caveman_payload(
         }
     if plan["plannedAction"] == "none":
         return {**plan, "status": "skipped"}
-    return install_caveman_payload(global_skills_dir, sealed_states=sealed_states)
+    return install_caveman_payload(global_skills_dir, reset=reset)
 
 
 def print_caveman_maintenance_details(maintenance: dict[str, object]) -> None:
@@ -7023,11 +7075,12 @@ def build_bundled_skill_migration_plan(
 
 
 def run_bundled_skill_migration(
-    plan: dict[str, object], *, sealed_states: _SealedSkillStates | None = None,
+    plan: dict[str, object], *, reset: _ResetSkillCommit | None = None,
 ) -> list[dict[str, object]]:
     if plan.get("status") == "skipped":
         return []
 
+    sealed_states = reset.sealed_states if reset is not None else None
     results: list[dict[str, object]] = []
     for raw_item in cast(list[dict[str, object]], plan.get("migrations") or []):
         canonical_name = str(raw_item["canonicalName"])
@@ -7050,6 +7103,8 @@ def run_bundled_skill_migration(
             try:
                 if sealed_states is not None:
                     _require_reset_skill_state(legacy_target, sealed_states)
+                if reset is not None:
+                    reset.require_clear(legacy_target)
                 remove_existing_target(legacy_target)
             except (OSError, _ResetSkillStateChanged) as exc:
                 results.append(
@@ -7355,6 +7410,11 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
         target = Path(menu_target).absolute()
     if args.action != "reset":
         return 0
+    from sbtd_upgrade_paths import path_contains
+    if any(path_contains(target, project) for project in resolve_project_roots(args)):
+        print("The MCP destination overlaps a selected reset project. No configuration was written.",
+              file=sys.stderr)
+        return 2
 
     from sbtd_onboard_retirement import preview, print_report
 
@@ -7533,6 +7593,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if mode == "plan":
         plan_payload["plannedAction"] = planned_action
     retirement = execution = None
+    reset: _ResetSkillCommit | None = None
     sealed_states: _SealedSkillStates | None = None
     developer_plan = build_developer_plan(args)
     if mode in {"plan", "reset"}:
@@ -7544,9 +7605,10 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 cast(dict[str, object], plan_payload["cavemanMaintenance"]),
             ) if planned_action == "reset" else None
         )
+        retirement_home = user_home()
         retirement, execution, suppressed = preview(
             args, action=planned_action, operations=operations, skills_root=global_skills_dir,
-            home=user_home(), environ=os.environ, plan_entries=plan_payload["operations"],
+            home=retirement_home, environ=os.environ, plan_entries=plan_payload["operations"],
             directory_effects=directory_effects, baseline=plan_payload["contentAlignment"].get("baseline"),
             developer_plan=developer_plan,
         )
@@ -7648,11 +7710,14 @@ def run(mode: str, args: argparse.Namespace) -> int:
             )
             emit_plan_json()
             return 4
-        if mode == "reset" and retirement is not None:
-            confirmation = getattr(args, "confirm_retirement", None)
-            if execution is not None or confirmation is not None:
-                from sbtd_onboard_retirement import apply_reset
+        if mode == "reset":
+            from functools import partial
+            from sbtd_onboard_retirement import apply_reset, require_reset_launcher_dependencies_clear
 
+            assert retirement is not None and execution is not None
+            inputs, retirement_id = execution
+            confirmation = getattr(args, "confirm_retirement", None)
+            if retirement_id is not None or confirmation is not None:
                 result, code = apply_reset(retirement, execution, confirmation)
                 plan_payload["retirementResult"] = result
                 if not args.json:
@@ -7664,9 +7729,13 @@ def run(mode: str, args: argparse.Namespace) -> int:
                     str(row["target"]): cast(dict[str, object], row["before"])
                     for row in cast(list[dict[str, object]], retirement["extraDirectoryEffects"])
                 }
+            reset = _ResetSkillCommit(partial(
+                require_reset_launcher_dependencies_clear,
+                selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
+            ), sealed_states)
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
-            target_dir=global_skills_dir if sealed_states is not None else None, sealed_states=sealed_states,
+            target_dir=global_skills_dir if sealed_states is not None else None, reset=reset,
         )
         plan_payload["requiredExternalInstall"] = external_install
 
@@ -7723,7 +7792,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     operation_results: list[dict[str, object]] = []
     for op in active_operations:
         try:
-            action = copy_operation(op, sealed_states=sealed_states)
+            action = copy_operation(op, reset=reset)
             failures = verify_operation(op)
             if failures:
                 operation_results.append(
@@ -7809,7 +7878,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             emit_plan_json()
             return developer_exit
 
-    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, sealed_states=sealed_states)
+    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, reset=reset)
     failed_bundled_migrations = [
         item for item in bundled_migration_results if item["status"] == "failed"
     ]
@@ -7825,7 +7894,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
         emit_plan_json()
         return 4
 
-    migration_results = run_external_migration(external_migration_plan, sealed_states=sealed_states)
+    migration_results = run_external_migration(external_migration_plan, reset=reset)
     failed_migrations = [
         item for item in migration_results if item["status"] == "failed"
     ]
@@ -7845,7 +7914,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     }
     if mode in {"init", "reset"}:
         try:
-            caveman_maintenance = maintain_caveman_payload(global_skills_dir, sealed_states=sealed_states)
+            caveman_maintenance = maintain_caveman_payload(global_skills_dir, reset=reset)
         except Exception as exc:  # noqa: BLE001 - optional payload maintenance must not abort init/reset.
             caveman_maintenance = {
                 "state": "abnormal",

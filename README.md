@@ -107,6 +107,8 @@ For a combined reset and retirement, review `graftRetirement.extraDirectoryEffec
 
 Retirement runs before Skill installation. Keep `retirementResult` and its private plan, receipt and backups even if a later installation step fails.
 
+For a signed rc.2 migration followed by separately confirmed retirement, the new OMP followup can bind the private retirement plan and completed receipt. Current bytes alone cannot explain the change. See the [migration command and evidence requirements](sbtd-workflow-onboard/REFERENCE.md).
+
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
 
 On Windows, a file with a named data stream is not a retirement candidate: the ordinary byte backup cannot restore that stream. A source that is too old to support explicit retirement confirmation is refused before onboarding.

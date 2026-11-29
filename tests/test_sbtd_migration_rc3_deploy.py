@@ -24,11 +24,18 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard" / "scrip
 sys.path.insert(0, str(SCRIPTS))
 
 from onboard import main as onboard_main
-from onboard_contracts import ContractError, load_document, seal_document, validate_declared_bindings
+from onboard_contracts import (
+    ContractError,
+    canonical_json_bytes,
+    load_document,
+    seal_document,
+    validate_declared_bindings,
+)
 from sbtd_deployment import (
     approved_agents_selector,
     execute_migration_deployment,
     execute_resource,
+    legacy_graft_operations,
     load_deployment_context,
 )
 from sbtd_migration import _result_index, apply_migration, cleanup_migration, runtime_versions
@@ -149,6 +156,55 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertEqual(result["reason"], "a sealed plan still contains Graft operations; regenerate the plan")
             self.assertIsNone(result["deploymentEvidence"])
             self.assertIn("Regenerate the plan with migration --phase plan.", text.getvalue())
+            self.assertEqual(snapshot(base), before)
+
+    def test_v2_1_0_policy_is_rejected_with_replan_guidance_without_archive_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False)
+            path = built["manifest_path"]
+            manifest = load_document(path.read_bytes(), "manifest")
+            payload = manifest["payload"]
+            payload["tool_versions"]["graft"] = "0.28.0"
+            # Exact v2.1.0 policy bytes' digest, only as refusal input.
+            digest = "19e1d44d233e44014133699f9edbc5b0f8301f6a9a953f5524b1608a913ab6b4"
+            for operation in legacy_graft_operations(payload):
+                operation["change"]["source_ref"]["state"]["checksum"] = digest
+                operation["ownership"]["reference"]["state"]["checksum"] = digest
+            manifest["manifest_id"] = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+            raw = canonical_json_bytes(manifest)
+            path.write_bytes(raw)
+            before = snapshot(base)
+            with self.assertRaises(ContractError) as archive:
+                load_document(raw, "manifest")
+            self.assertEqual(archive.exception.code, "semantic-violation")
+            with self.assertRaises(ContractError) as unsealed:
+                load_document(
+                    canonical_json_bytes({**manifest, "manifest_id": "0" * 64}),
+                    "manifest", for_execution=True,
+                )
+            self.assertEqual(unsealed.exception.code, "id-mismatch")
+            with self.assertRaises(ContractError) as apply:
+                apply_migration(path, confirmed=True, no_routing_approvals=True)
+            self.assertEqual(apply.exception.code, "unsupported-in-rc.3")
+
+            argv = [
+                str(SCRIPTS / "onboard.py"), "init-projects", "--yes", "--json",
+                "--projects-root", ",".join(map(str, built["roots"])),
+                "--migration-manifest", str(path),
+                "--migration-apply-receipt", str(built["apply_path"]),
+                "--deployment-evidence-out", str(built["evidence"] / "replacement.json"),
+            ]
+            with (
+                mock.patch.dict(os.environ, built["environment"]),
+                mock.patch.object(sys, "argv", argv),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                self.assertEqual(onboard_main(), 2)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual((result["status"], result["code"]), ("blocked", "unsupported-in-rc.3"))
+            self.assertIn("Regenerate the plan", result["nextStep"])
+            self.assertIsNone(result["deploymentEvidence"])
             self.assertEqual(snapshot(base), before)
 
     def test_resource_writer_refuses_selector_only_graft_operation(self):
@@ -638,6 +694,93 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 verified, code = verify_migration(manifest_path, apply_path, output)
                 self.assertEqual(code, 0, verified)
                 self.assertEqual({path: snapshot(path) for path in before}, before)
+
+    def test_project_only_deploy_and_reconcile_ignore_unselected_host_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest_path, apply_path = batch.apply(batch.plan(deployment_mode=mode), "plan")
+            unselected = base / "unselected"
+            environment = {
+                **batch.environment,
+                "OMP_PROFILE": "../invalid-profile",
+                "PI_CODING_AGENT_DIR": str(unselected / "omp"),
+                "CODEX_HOME": str(unselected / "codex"),
+                "AGENT_SKILLS_DIR": str(unselected / "skills"),
+            }
+            resolve = Path.resolve
+
+            def resolve_selected(path, *args, **kwargs):
+                self.assertFalse(path.is_relative_to(unselected), path)
+                return resolve(path, *args, **kwargs)
+
+            output = batch.evidence / "deployment.json"
+            current = batch.evidence / "reconciled.json"
+            argv = [
+                str(SCRIPTS / "onboard.py"), mode, "--yes", "--json",
+                "--projects-root", str(batch.root),
+                "--migration-manifest", str(manifest_path),
+                "--migration-apply-receipt", str(apply_path),
+                "--deployment-evidence-out", str(output),
+            ]
+            before = {path: snapshot(path) for path in (batch.root, batch.home, batch.vault)}
+            with (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(Path, "resolve", new=resolve_selected),
+                mock.patch.object(sys, "argv", argv),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                self.assertEqual(onboard_main(), 0, stdout.getvalue())
+                self.assertEqual(json.loads(stdout.getvalue())["operationResults"], [])
+                output.unlink()
+                reconciled = reconcile_deployment(manifest_path, apply_path, output, current, confirmed=True)
+            self.assertEqual(reconciled["evidence"]["payload"]["status"], "succeeded")
+            self.assertFalse(output.exists())
+            self.assertFalse(unselected.exists())
+            self.assertEqual({path: snapshot(path) for path in before}, before)
+
+    def test_deploy_rechecks_earlier_retained_tree_after_later_probe(self):
+        from sbtd_deployment_smoke import run_project_smoke
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            sibling = legacy_project(base, "sibling")
+            roots = [batch.root, sibling]
+            journal = batch.root / ".trellis/workspace/dev01/journal-1.md"
+            changed = b"Operator edit during the second project probe.\n"
+            seen = []
+
+            def edit_during_second_probe(root, *args, **kwargs):
+                if root == sibling:
+                    journal.write_bytes(changed)
+                refs = run_project_smoke(root, *args, **kwargs)
+                seen.append(root)
+                return refs
+
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = plan_migration(
+                    roots, batch.vault, "fixture", None,
+                    tool_versions=runtime_versions(), deployment_mode=mode,
+                )
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                output = batch.evidence / "deployment.json"
+                context = load_deployment_context(
+                    manifest_path, apply_path, output, previous_path=None,
+                    mode=mode, roots=roots, hooks_authorized=False,
+                )
+                before = {path: snapshot(path) for path in (batch.home, batch.vault, sibling)}
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=edit_during_second_probe):
+                    deployed, code = execute_migration_deployment(context)
+            self.assertEqual(seen, roots)
+            self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+            self.assertIsNone(deployed["deploymentEvidence"])
+            self.assertFalse(output.exists())
+            self.assertEqual(journal.read_bytes(), changed)
+            self.assertEqual({path: snapshot(path) for path in before}, before)
 
     def _assert_reconcile_refuses_late_tree_drift(self, manifest_path, apply_path, missing, output, drift):
         from sbtd_migration import _require_reconciliation_provenance

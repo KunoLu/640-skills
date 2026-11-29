@@ -1233,6 +1233,33 @@
         },
         "cleanup_receipt_ref": {
           "$ref": "#/$defs/object_ref"
+        },
+        "retirement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["plan_id", "receipt_id", "plan_ref", "receipt_ref", "evidence_refs"],
+          "properties": {
+            "plan_id": {
+              "$ref": "#/$defs/digest"
+            },
+            "receipt_id": {
+              "$ref": "#/$defs/digest"
+            },
+            "plan_ref": {
+              "$ref": "#/$defs/file_ref"
+            },
+            "receipt_ref": {
+              "$ref": "#/$defs/file_ref"
+            },
+            "evidence_refs": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/file_ref"
+              }
+            }
+          }
         }
       }
     },

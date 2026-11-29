@@ -375,6 +375,40 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                         self.assertEqual((load["status"], load["reason"]), ("failed", "unsafe-registered-server"))
                 self.assertEqual(alias.readlink(), target)
 
+    def test_host_probe_refuses_native_npm_graft_entry_without_launching(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _codex_host(base, _runtime(base))
+            project = base / "project"
+            project.mkdir()
+            host["project_roots"] = [str(project)]
+            entry = base / "node_modules/@nanonets/graft/dist/bin/graft.js"
+            entry.parent.mkdir(parents=True)
+            entry.write_bytes(b"// inert test fixture; never execute\n")
+            targets = [entry]
+            if os.name == "posix":
+                alias = base / "host-alias"
+                alias.symlink_to(entry)
+                targets.append(alias)
+            with mock.patch.object(hosts.subprocess, "Popen") as popen:
+                for target in targets:
+                    with self.subTest(target=target):
+                        host["executable"] = str(target)
+                        report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                        check = report["hosts"][0]["host"]["checks"]["host_load"]
+                        self.assertEqual((check["status"], check["reason"]), ("failed", "unsafe-registered-server"))
+                with self.assertRaises(hosts._ProbeError):
+                    hosts._spawn([str(entry), "app-server"], env={}, cwd=str(base))
+            popen.assert_not_called()
+
+            unrelated = base / "graft.js"
+            unrelated.write_bytes(b"// inert unrelated fixture\n")
+            host["executable"] = str(unrelated)
+            with mock.patch.object(hosts, "_spawn", side_effect=OSError("fixture; never execute")) as spawn:
+                report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+            self.assertEqual(spawn.call_args.args[0][0], str(unrelated))
+            self.assertEqual(report["hosts"][0]["host"]["checks"]["host_load"]["reason"], "host-cli-unavailable")
+
     @unittest.skipIf(os.name == "nt", "fixture uses a POSIX directory symlink")
     def test_probe_does_not_read_through_selected_project_config_parent_link(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

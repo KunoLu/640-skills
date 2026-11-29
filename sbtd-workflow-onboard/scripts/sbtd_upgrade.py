@@ -903,7 +903,8 @@ def _preflight_read_only_targets(
     projects = {root for host in scope.get("hosts", []) for root in host.get("project_roots", [])}
     history = [Path(root) / name for root in projects for name in HISTORY_DIRS]
     paths = [_canonical(Path(path)) for path in sorted(protected)]
-    paths.extend(_canonical(path) for path in history if _lstat(path) is not None)
+    # A historical link is protected as a directory entry, not as its target.
+    paths.extend(path for path in history if _lstat(path) is not None)
     # Exact retirement edits have a separate ownership and preserve gate.
     for target in targets:
         if any(paths_overlap(target, path) for path in paths):

@@ -88,6 +88,34 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(self.launcher.read_bytes(), before)
                 self.assertFalse((self.codex / "AGENTS.md").exists())
 
+    def test_codex_reset_uses_selected_session_cwd_for_relative_mcp_launcher(self):
+        project = self.root / "selected"
+        project.mkdir()
+        relative = os.path.relpath(self.launcher, project)
+        raw = (
+            f"[mcp_servers.custom]\ncommand = {json.dumps(sys.executable)}\n"
+            f"args = [{json.dumps(relative)}]\n"
+        ).encode()
+        local = project / ".codex" / "config.toml"
+        local.parent.mkdir()
+        for config in (self.config, local):
+            with self.subTest(config=config):
+                config.write_bytes(raw)
+                code, document = self.cli(
+                    "reset", "--yes", "--platform", "codex", "--projects-root", str(project),
+                )
+                view = document["graftRetirement"]
+                self.assertEqual(code, 2, view)
+                (item,) = view["items"]
+                self.assertEqual((item["path"], item["entry"]), (str(config), "custom"))
+                self.assertTrue(item["at_risk"])
+                self.assertEqual(Path(os.path.normpath(item["launcher"]["path"])), self.launcher)
+                self.assertFalse(item["write_authority"])
+                self.assertEqual(config.read_bytes(), raw)
+                self.assertTrue(self.launcher.exists())
+                self.assertFalse((project / "AGENTS.md").exists())
+                config.unlink()
+
     def test_reset_approval_cannot_authorize_another_developer(self):
         original = self.set_server()
         project = self.root / "project"
@@ -358,6 +386,68 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertFalse(result["graftRetirement"]["blocked"])
                 self.assertEqual(config.read_bytes(), original)
                 self.assertFalse((project / ".gitignore").exists())
+
+    def test_omp_reset_blocks_dynamic_sources_only_when_replacing_a_live_launcher(self):
+        self.env.update(PI_CONFIG_DIR="nested/omp", OMP_PROFILE="work")
+        config_root = self.home / "nested/omp"
+        active = config_root / "profiles/work"
+        agent = active / "agent"
+        agent.mkdir(parents=True)
+        project = self.root / "project"
+        project.mkdir()
+        plan_args = ("--action", "reset", "--platform", "omp", "--projects-root", str(project))
+        for source in (
+            self.home / ".env", config_root / ".env", active / ".env", agent / ".env", project / ".env.local",
+            active / "plugins/installed_plugins.json",
+        ):
+            with self.subTest(source=source):
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(b"inert fixture; do not parse\n")
+                code, document = self.cli("plan", *plan_args)
+                view = document["graftRetirement"]
+                self.assertEqual((code, view["blocked"], view["reason"]), (2, True, "invalid-config"))
+                self.assertIsNone(view.get("confirmationId"))
+                self.assertTrue(self.launcher.exists())
+                self.assertFalse((agent / "mcp.json").exists())
+                self.assertFalse((project / ".gitignore").exists())
+                source.unlink()
+        self.launcher.unlink()
+        (self.home / ".env").touch()
+        registry = active / "plugins/installed_plugins.json"
+        registry.touch()
+        code, document = self.cli("plan", *plan_args)
+        self.assertEqual(code, 0, document)
+        self.assertFalse(document["graftRetirement"]["blocked"])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows HOME precedence")
+    def test_omp_reset_confirmation_uses_userprofile_for_both_preview_and_apply(self):
+        different_home = self.root / "different-home"
+        different_home.mkdir()
+        self.env["HOME"] = str(different_home)
+        target = self.home / ".omp/agent/mcp.json"
+        target.parent.mkdir(parents=True)
+        original = canonical_json_bytes({"mcpServers": {"sbtd-graft": {
+            "type": "stdio", "command": sys.executable,
+            "args": ["-E", "-s", str(self.launcher), "mcp", "--node", str(self.root / "node"),
+                     "--entry", str(self.root / "cli.js")],
+            "env": {"DO_NOT_TRACK": "1", "DNT": "1"},
+        }}})
+        target.write_bytes(original)
+        other = different_home / ".omp/agent/mcp.json"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b'{"mcpServers": {}}\n')
+        args = self.retirement_args(self.historical_result(target, "json", "graft-omp-mcp"), platform="omp")
+        code, plan = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, plan)
+        view = plan["graftRetirement"]
+        self.assertEqual(view["targetsToRetire"], [str(target)])
+        self.assertIsNotNone(view["confirmationId"])
+        code, reset = self.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *args)
+        self.assertEqual(code, 0, reset)
+        self.assertEqual(reset["retirementResult"]["status"], "cleaned")
+        self.assertFalse(target.exists())
+        self.assertFalse(self.launcher.exists())
+        self.assertEqual(other.read_bytes(), b'{"mcpServers": {}}\n')
 
     def test_omp_reset_checks_the_alternate_config_only_in_the_selected_agent(self):
         default = self.home / ".omp/agent/.mcp.json"

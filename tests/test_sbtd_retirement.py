@@ -2081,6 +2081,50 @@ class RetirementProofTests(unittest.TestCase):
         self.assertFalse(item["write_authority"])
         self.assertEqual(config.read_bytes(), raw)
 
+    def test_codex_mcp_relative_args_use_only_selected_session_cwds(self):
+        config = self.home / "config.toml"
+        project = self.launcher.parent
+        other = self.home / "other"
+        other.mkdir()
+        (other / self.launcher.name).write_bytes(b"unrelated installation")
+        raw = (
+            '[mcp_servers.sbtd-graft]\ncommand = "fixture-only"\n'
+            f'args = [{json.dumps(self.launcher.name)}]\n'
+        ).encode()
+        config.write_bytes(raw)
+        evidence = self._evidence(_result(
+            str(config), "toml", "graft-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+        ))
+        row = {"role": "codex-mcp", "path": str(config)}
+        selections = {
+            **self._select(config, host="codex"), "configs": [row], "projects": [str(other), str(project)],
+        }
+        for selected, at_risk in (
+            (selections, True),
+            ({**selections, "projects": [], "configs": [{**row, "codex_cwds": [str(project)]}]}, True),
+            ({**selections, "projects": [str(other)]}, False),
+        ):
+            with self.subTest(selected=selected):
+                report = inspect_retirement(selections=selected, evidence=evidence)
+                view = render_candidates(report, purpose="reset")
+                self.assertEqual(view["errors"], [])
+                self.assertEqual(view["stop"], at_risk)
+                self.assertEqual(view["candidates"], [])
+                if at_risk:
+                    (item,) = view["blocked"]
+                    self.assertEqual(item["launcher"]["path"], str(self.launcher))
+                    self.assertFalse(item["recognized"])
+                    self.assertFalse(item["write_authority"])
+                else:
+                    self.assertEqual(view["preserved"], [])
+                self.assertEqual(config.read_bytes(), raw)
+
+        explicit = raw + f"cwd = {json.dumps(str(other))}\n".encode()
+        config.write_bytes(explicit)
+        report = inspect_retirement(selections=selections)
+        self.assertFalse(render_candidates(report, purpose="reset")["stop"])
+        self.assertEqual(config.read_bytes(), explicit)
+
     def test_omp_expansion_and_relative_cwd_are_observation_only(self):
         config = self.home / "mcp.json"
         project = self.home / "projects" / "active"
@@ -2112,6 +2156,68 @@ class RetirementProofTests(unittest.TestCase):
                 self.assertNotIn("UNPROVEN_LAUNCHER", json.dumps(report))
                 self.assertNotIn("omp_environ", report)
                 self.assertEqual(config.read_bytes(), raw)
+
+    def test_omp_scalar_options_do_not_hide_real_launcher_operands(self):
+        config = self.home / "mcp.json"
+        selections = {
+            **self._select(config),
+            "omp_environ": {"HOME": str(self.home)},
+            "retiring_launchers": [],
+            "replacement_roots": [str(self.launcher.parent.parent)],
+        }
+        selections["configs"][0]["omp_cwds"] = [str(self.launcher.parent)]
+        harmless = {
+            "command": str(self.home / "third-party-fixture"),
+            "args": ["--port=${MCP_PORT:-3000}", "--inspect-port", "${MCP_INSPECT_PORT:-9229}", "--verbose"],
+            "cwd": "${UNRESOLVED_CWD}",
+            "env": {"FIXTURE_MODE": "${MCP_MODE:-local}"},
+        }
+        raw = self._write(config, {"mcpServers": {"unrelated": harmless}})
+        report = inspect_retirement(selections=selections)
+        view = render_candidates(report, purpose="reset")
+        self.assertFalse(view["stop"])
+        self.assertEqual(view["preserved"], [])
+        self.assertEqual(view["candidates"], [])
+        self.assertEqual(config.read_bytes(), raw)
+        launcher = "${HOME}/" + self.launcher.relative_to(self.home).as_posix()
+        for entry, expected in (
+            ({"command": "${UNRESOLVED_BIN}"}, None),
+            ({"command": "python", "args": ["${UNRESOLVED_LAUNCHER}"]}, None),
+            ({"command": "python", "args": ["--entry=${UNRESOLVED_LAUNCHER}"]}, None),
+            ({"command": "python", "args": ["--entry=" + launcher]}, self.launcher),
+        ):
+            with self.subTest(entry=entry):
+                raw = self._write(config, {"mcpServers": {"unrelated": harmless, "dependent": entry}})
+                report = inspect_retirement(selections=selections)
+                view = render_candidates(report, purpose="reset")
+                (item,) = view["blocked"]
+                self.assertTrue(view["stop"])
+                self.assertEqual(view["candidates"], [])
+                self.assertEqual(item["entry"], "dependent")
+                self.assertEqual(Path(item["launcher"]["path"]) if item["launcher"] else None, expected)
+                self.assertFalse(item["write_authority"])
+                self.assertNotIn("UNRESOLVED", json.dumps(report))
+                self.assertEqual(config.read_bytes(), raw)
+
+    def test_cleanup_observes_existing_unlisted_omp_launcher_without_ownership(self):
+        config = self.home / "mcp.json"
+        selections = {**self._select(config), "omp_environ": {"HOME": str(self.home)}, "retiring_launchers": []}
+        launcher = "${HOME}/" + self.launcher.relative_to(self.home).as_posix()
+        raw = self._write(config, {"mcpServers": {"gitnexus": {"command": "python", "args": [launcher]}}})
+        evidence = self._evidence(_result(
+            str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+        ))
+        report = inspect_retirement(selections=selections, evidence=evidence)
+        view = render_candidates(report, purpose="cleanup")
+        (item,) = view["preserved"]
+        self.assertEqual((item["entry"], item["verification"]), ("gitnexus", "unproven"))
+        self.assertEqual(Path(item["launcher"]["path"]), self.launcher)
+        self.assertTrue(item["launcher"]["present"])
+        self.assertFalse(item["recognized"])
+        self.assertFalse(item["write_authority"])
+        self.assertFalse(view["stop"])
+        self.assertEqual(view["candidates"], [])
+        self.assertEqual(config.read_bytes(), raw)
 
     def test_omp_inherited_codex_bases_explicit_cwd_at_the_config(self):
         config = self.home / ".codex" / "config.toml"
@@ -2382,6 +2488,70 @@ class RetirementProofTests(unittest.TestCase):
         self.assertEqual(len(candidate["entries"]), 1)
         self.assertEqual(config.read_bytes(), raw)
         self.assertEqual(backup.read_bytes(), old)
+
+    def test_rc2_hook_timeout_normalization_needs_sealed_exact_change_and_keeps_foreign_slots(self):
+        config = self.home / "hooks.json"
+        backup = self.vault / "hooks-original.json"
+        manifest_path = self.vault / "manifest.json"
+        deployment_path = self.vault / "deployment.json"
+        join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+        handler = {"type": "command", "command": join([
+            sys.executable, "-E", "-s", str(self.launcher), "hook", "--root", str(self.home),
+            "--node", str(self.node), "--entry", str(self.cli), "--event", "session-start",
+        ])}
+        matcher = "startup|resume|clear|compact"
+        foreign = {"matcher": "startup", "hooks": [
+            {"type": "mcp_tool", "server": "fixture", "tool": "record"},
+            {"type": "command", "command": "foreign-fixture", "timeout": 20},
+        ]}
+        old = self._write(backup, {"hooks": {"SessionStart": [
+            {"matcher": "resume", "hooks": [dict(handler, timeout=11)]}, foreign,
+        ]}})
+        state = snapshot(backup)
+        selections = {
+            **self._select(config, host="codex"), "configs": [{"role": "codex-hooks", "path": str(config)}],
+        }
+        evidence = [{"kind": "manifest-deployment", "manifest": str(manifest_path), "deployment": str(deployment_path)}]
+        for timeout, live_matcher, live_foreign, expected in (
+            (10, matcher, foreign, True),
+            (10.0, matcher, foreign, False),
+            (12, matcher, foreign, False),
+            (10, "startup", foreign, False),
+            (10, matcher, {**foreign, "matcher": "resume"}, False),
+        ):
+            with self.subTest(timeout=timeout, matcher=live_matcher, foreign=live_foreign):
+                raw = self._write(config, {"hooks": {"SessionStart": [
+                    {"matcher": live_matcher, "hooks": [dict(handler, timeout=timeout)]}, live_foreign,
+                ]}})
+                result = _result(
+                    str(config), "json", "graft-hooks", state, snapshot(config), {"path": str(backup), "state": state},
+                )
+                manifest = _seal({"shared_operations": [
+                    _configure_operation(config, "json", "graft-hooks", result),
+                ]}, "manifest_id")
+                deployment = _seal({"manifest_id": manifest["manifest_id"], "shared_results": [result]}, "deployment_id")
+                manifest_path.write_bytes(canonical_json_bytes(manifest))
+                deployment_path.write_bytes(canonical_json_bytes(deployment))
+                report = inspect_retirement(selections=selections, evidence=evidence)
+                view = render_candidates(report, purpose="reset")
+                self.assertEqual(view["stop"], not expected)
+                if expected:
+                    (candidate,) = view["candidates"]
+                    self.assertEqual(json.loads(render_candidate_bytes(raw, candidate)), {
+                        "hooks": {"SessionStart": [{"matcher": matcher, "hooks": []}, foreign]},
+                    })
+                    unbound = render_candidates(inspect_retirement(selections=selections), purpose="reset")
+                    self.assertTrue(unbound["stop"])
+                    self.assertEqual(unbound["candidates"], [])
+                    config.write_bytes(raw + b"\n")
+                    drifted = inspect_retirement(selections=selections, evidence=evidence)
+                    self.assertEqual(drifted["items"][0]["verification"], "drifted")
+                    self.assertEqual(render_candidates(drifted, purpose="reset")["candidates"], [])
+                    self.assertEqual(config.read_bytes(), raw + b"\n")
+                else:
+                    self.assertEqual(view["candidates"], [])
+                    self.assertEqual(config.read_bytes(), raw)
+                self.assertEqual(backup.read_bytes(), old)
 
     def test_retirement_blocks_removal_that_would_shift_a_foreign_hook_trust_slot(self):
         config = self.home / "hooks.json"
