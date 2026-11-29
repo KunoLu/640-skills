@@ -225,9 +225,11 @@ def _check_reference(reference: Mapping[str, Any], exit_code: int = 2) -> None:
         )
 
 
-def _private_document(path: Path, kind: str) -> tuple[dict[str, Any], bytes]:
+def _private_document(
+    path: Path, kind: str, *, state: Mapping[str, Any] | None = None
+) -> tuple[dict[str, Any], bytes]:
     require_private_directory(path.parent)
-    raw = read_file(path)
+    raw = read_file(path, state)
     return contracts.load_document(raw, kind), raw
 
 
@@ -1035,6 +1037,7 @@ def _validate_context(
     cleanup_only: bool = False,
     previous_package: Path | None = None,
     readonly_legacy: bool = False,
+    followup_issues: dict[str, str] | None = None,
 ) -> tuple[Mapping[str, Any], ...]:
     """Validate stage context and return live no-touch references for refresh."""
     if previous_package is not None and not cleanup_only:
@@ -1092,24 +1095,12 @@ def _validate_context(
         source_ref, head = _project_revision(root)
         if (source_ref, head) != (project["source_ref"], project["head"]):
             _fail("revision-conflict", "a project revision changed after planning")
-    operations = _operations(manifest)
-    diagnostic_targets = historical_targets | {
-        Path(operation["target"])
-        for operation in operations
-        if legacy_operations and operation["selector"] == "approved-routing-replacement"
-    }
-    for operation in operations:
+    # D7 observes historical targets individually. Their live inode state
+    # cannot invalidate authenticated evidence or hide unrelated observations.
+    for operation in _operations(manifest) if archived_package is None else ():
         target = Path(operation["target"])
-        if target in diagnostic_targets:
-            # Read-only history can report an unavailable live target. Still
-            # reject any observable physical alias; never follow a link.
-            try:
-                metadata = _lstat(_canonical(target))
-            except contracts.ContractError:
-                continue
-        else:
-            state = snapshot(target)
-            metadata = target.lstat() if state["type"] != "absent" else None
+        state = snapshot(target)
+        metadata = target.lstat() if state["type"] != "absent" else None
         if metadata is not None:
             identity = metadata.st_dev, metadata.st_ino
             if (
@@ -1158,6 +1149,7 @@ def _validate_context(
         readonly_legacy=readonly_legacy,
         archived_package=archived_package,
         no_touch_references=no_touch_references,
+        followup_issues=followup_issues,
     )
     return tuple(no_touch_references)
 

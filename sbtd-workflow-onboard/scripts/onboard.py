@@ -50,7 +50,7 @@ from onboard_arguments import (
 )
 from onboard_contracts import canonical_json_bytes
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
-from sbtd_project import StateInspection, TaskDataError, inspect_project_state
+from sbtd_project import StateInspection, TaskDataError, inspect_project_state, open_regular_file
 from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -665,13 +665,27 @@ def resolve_project_roots(
     return roots
 
 
-def project_git_environment(environment: dict[str, str] | None = None) -> dict[str, str]:
-    """Keep the caller's active index and ignore rules, but not repository redirection."""
+def project_git_environment(
+    environment: dict[str, str] | None = None, *, smoke: bool = False
+) -> dict[str, str]:
+    """Keep the ordinary caller's index and config, but not repository redirection."""
     source = os.environ if environment is None else environment
+    if smoke:
+        return {
+            **{key: value for key, value in source.items() if not key.upper().startswith("GIT_")},
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_ALLOW_PROTOCOL": "",
+        }
     return {
         key: value for key, value in source.items()
         if not key.upper().startswith("GIT_")
-        or key.upper() in {"GIT_INDEX_FILE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"}
+        or key.upper() in {
+            "GIT_INDEX_FILE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+        }
+        or key.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
 
 
@@ -1327,8 +1341,21 @@ def is_react_project(project_root: Path | None) -> bool:
     return any(marker in dependencies for marker in REACT_PROJECT_DEPENDENCY_MARKERS)
 
 
+def _project_metadata_path(project_root: Path | None, relative: str) -> Path | None:
+    """Treat absent or out-of-project optional markers as unavailable."""
+    if project_root is None:
+        return None
+    try:
+        root = project_root.resolve(strict=True)
+        marker = (root / relative).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return marker if marker.is_relative_to(root) else None
+
+
 def has_shadcn_components_config(project_root: Path | None) -> bool:
-    return bool(project_root and (project_root / "components.json").is_file())
+    marker = _project_metadata_path(project_root, "components.json")
+    return marker is not None and marker.is_file()
 
 
 def should_check_react_bits_tier(project_root: Path | None) -> bool:
@@ -1470,14 +1497,14 @@ def check_maestro_cli(java_check: dict[str, object]) -> dict[str, object]:
 
 
 def project_package_json(project_root: Path | None) -> dict[str, object] | None:
-    if not project_root:
-        return None
-    package_json = project_root / "package.json"
-    if not package_json.is_file():
+    package_json = _project_metadata_path(project_root, "package.json")
+    if package_json is None:
         return None
     try:
-        return json.loads(package_json.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        with open_regular_file(package_json, "project package metadata") as handle:
+            data = json.loads(handle.read().decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (TaskDataError, UnicodeError, json.JSONDecodeError):
         return None
 
 
@@ -1492,13 +1519,12 @@ def check_playwright_project(project_root: Path | None) -> dict[str, object]:
             "playwright.config.mts",
             "playwright.config.cts",
         ):
-            candidate = project_root / name
-            if candidate.is_file():
-                config_paths.append(str(candidate))
+            marker = _project_metadata_path(project_root, name)
+            if marker is not None and marker.is_file():
+                config_paths.append(str(project_root / name))
         for name in ("tests/e2e", "e2e", "playwright-report", "test-results"):
-            candidate = project_root / name
-            if candidate.exists():
-                e2e_paths.append(str(candidate))
+            if _project_metadata_path(project_root, name) is not None:
+                e2e_paths.append(str(project_root / name))
 
     dependencies: dict[str, object] = {}
     scripts: dict[str, object] = {}
@@ -2850,6 +2876,7 @@ def gitignore_verdicts(
     *,
     env: dict[str, str] | None = None,
     native_git: bool = False,
+    smoke: bool = False,
 ) -> dict[str, GitignoreVerdict] | str:
     """Resolve every probe in one `git check-ignore` pass.
 
@@ -2882,6 +2909,7 @@ def gitignore_verdicts(
         stdin_text="".join(f"{probe}\0" for probe in probes),
         env=env,
         native_git=native_git,
+        smoke=smoke,
     )
     if result is None or result.returncode == 128:
         return GITIGNORE_PROBE_UNAVAILABLE
@@ -4432,6 +4460,14 @@ def migrate_external_skills(args: argparse.Namespace) -> int:
         return 0
 
     identity_failures = external_migration_identity_failures(plan)
+    if not identity_failures:
+        target = Path(str(plan["targetDir"]))
+        canonical = list(plan["requiredCanonical"])
+        names = dict.fromkeys([*canonical, *external_transaction_aliases(canonical), *plan["removeLegacy"]])
+        try:
+            check_skill_replacement_targets([target / str(name) for name in names])
+        except OSError as exc:
+            identity_failures.append({"status": "failed", "phase": "preflight", "error": str(exc)})
     if identity_failures:
         payload["status"] = "failed"
         payload["results"] = identity_failures
@@ -6217,11 +6253,12 @@ def run_project_command(
     env: dict[str, str] | None = None,
     *,
     native_git: bool = False,
+    smoke: bool = False,
 ) -> subprocess.CompletedProcess[str] | None:
     try:
-        if native_git:
-            env = project_git_environment(env)
-            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""), prefer_path=True)
+        if native_git or smoke:
+            env = project_git_environment(env, smoke=smoke)
+            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""), prefer_path=not smoke)
             cwd = Path(argv[0]).parent
             env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
         else:
@@ -6232,6 +6269,7 @@ def run_project_command(
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8" if native_git or smoke else None,
             errors="replace",
             timeout=timeout,
             input=stdin_text,
@@ -6264,7 +6302,69 @@ def project_status_exit_code(status: object) -> int:
     return 0
 
 
-def project_scaffold_conflict(project_root: Path, skip_agents: bool) -> str | None:
+def _smoke_tracked_files(
+    project_root: Path, paths: list[str], scratch: Path
+) -> subprocess.CompletedProcess[str] | None:
+    """Use the real worktree's tracked state without letting Git touch its index."""
+    from onboard_contracts import ContractError, _path_contains
+    from sbtd_migration_files import require_private_directory
+
+    discovered = run_project_command(
+        ("git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+         "--absolute-git-dir", "--git-common-dir"),
+        project_root, timeout=60, smoke=True,
+    )
+    if discovered is None or discovered.returncode != 0:
+        return None
+    discovered_paths = discovered.stdout.removesuffix("\n").split("\n")
+    if len(discovered_paths) != 3 or not scratch.is_absolute():
+        return None
+    top, git_dir, common = map(Path, discovered_paths)
+    if not all(path.is_absolute() for path in (top, git_dir, common)) or not top.samefile(project_root):
+        return None
+    scratch = scratch.resolve(strict=True)
+    git_dir = git_dir.resolve(strict=True)
+    if any(_path_contains(str(path), str(scratch)) for path in (top, git_dir, common)):
+        return None
+    try:
+        require_private_directory(scratch)
+    except ContractError:
+        return None
+
+    # GIT_INDEX_FILE alone still lets Git freshen split-index bases in $GIT_DIR.
+    # Keep both index layers private; common config and objects are only read.
+    with tempfile.TemporaryDirectory(prefix="sbtd-smoke-index-", dir=scratch) as temporary:
+        shadow = Path(temporary)
+        (shadow / "commondir").write_text(common.as_posix() + "\n", encoding="utf-8")
+
+        def copy_index_input(relative: str) -> None:
+            source = git_dir / relative
+            try:
+                source.lstat()
+            except FileNotFoundError:
+                return
+            if not source.parent.resolve(strict=True).is_relative_to(git_dir):
+                raise OSError("Git index input escapes the worktree Git directory")
+            target = shadow / relative
+            target.parent.mkdir(exist_ok=True)
+            with open_regular_file(source, "Git smoke index input") as raw, target.open("xb") as copy:
+                shutil.copyfileobj(raw, copy)
+
+        for relative in ("HEAD", "index", "config.worktree", "info/sparse-checkout"):
+            copy_index_input(relative)
+        if (shadow / "index").exists():
+            for source in git_dir.iterdir():
+                if re.fullmatch(r"sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})", source.name):
+                    copy_index_input(source.name)
+        return run_project_command(
+            ("git", f"--git-dir={shadow}", f"--work-tree={project_root}", "ls-files", "-z", "--", *paths),
+            project_root, timeout=60, smoke=True,
+        )
+
+
+def project_scaffold_conflict(
+    project_root: Path, skip_agents: bool, *, smoke_scratch: Path | None = None
+) -> str | None:
     """Reject unsafe destinations and newly hiding existing reserved data."""
     names = (".gitignore",) if skip_agents else (".gitignore", "AGENTS.md")
     try:
@@ -6302,17 +6402,22 @@ def project_scaffold_conflict(project_root: Path, skip_agents: bool) -> str | No
             existing.append(relative)
         if not existing:
             return None
-        verdicts = gitignore_verdicts(project_root, tuple(existing), native_git=True)
+        verdicts = gitignore_verdicts(
+            project_root, tuple(existing), native_git=True, smoke=smoke_scratch is not None
+        )
         if isinstance(verdicts, str) or any(
             not verdicts[path].ignored for path in existing
         ):
             return "Adding ignore rules would newly hide existing reserved data or its protection is unverified."
-        tracked = run_project_command(
-            ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60, native_git=True
-        )
+        if smoke_scratch is not None:
+            tracked = _smoke_tracked_files(project_root, existing, smoke_scratch)
+        else:
+            tracked = run_project_command(
+                ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60, native_git=True
+            )
         if tracked is None or tracked.returncode != 0 or tracked.stdout:
             return "Existing reserved data is tracked or its tracked state could not be verified."
-    except (OSError, UnicodeError):
+    except (OSError, RuntimeError, TaskDataError, UnicodeError):
         return "Project installation targets could not be safely inspected."
     return None
 
@@ -6322,7 +6427,12 @@ def inspect_project_setup(
 ) -> StateInspection:
     inspection = inspect_project_state(project_root, migration_context=migration_context)
     if inspection["status"] == "success":
-        conflict = project_scaffold_conflict(project_root, skip_agents)
+        scratch = None
+        if os.environ.get("SBTD_PROJECT_SMOKE") == "1":
+            scratch = Path(os.environ.get("TMPDIR", ""))
+        elif migration_context is not None:
+            scratch = migration_context[0].parent
+        conflict = project_scaffold_conflict(project_root, skip_agents, smoke_scratch=scratch)
         if conflict:
             inspection.update(
                 status="needs-user",
@@ -7238,22 +7348,24 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if mode in {"plan", "reset"}:
         from sbtd_onboard_retirement import preview
 
-        other_directory_targets: set[Path] = set()
+        directory_effects: dict[Path, str] = {}
         if planned_action == "reset":
-            other_directory_targets.update(
-                global_skills_dir / name
-                for name in external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
-            )
-            other_directory_targets.update(global_skills_dir / name for name in external_migration_plan["removeLegacy"])
+            required = external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
+            directory_effects.update((global_skills_dir / name, "remove") for name in (
+                *external_transaction_aliases(required), *external_migration_plan["removeLegacy"],
+            ))
+            directory_effects.update((global_skills_dir / name, "install") for name in required)
             for item in bundled_migration_plan.get("migrations", ()):
-                other_directory_targets.update(Path(path) for path in item["legacyTargets"])
+                directory_effects.update((Path(path), "remove") for path in item["legacyTargets"])
             if plan_payload["cavemanMaintenance"]["plannedAction"] in {"repair", "upgrade"}:
-                other_directory_targets.update(caveman_family_dirs(global_skills_dir))
-                other_directory_targets.update(global_skills_dir / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
+                directory_effects.update((path, "remove") for path in caveman_family_dirs(global_skills_dir))
+                directory_effects.update((global_skills_dir / name, "install")
+                                         for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
         retirement, execution, suppressed = preview(
             args, action=planned_action, operations=operations, skills_root=global_skills_dir,
             home=user_home(), environ=os.environ, plan_entries=plan_payload["operations"],
-            other_directory_targets=other_directory_targets, developer_plan=developer_plan,
+            directory_effects=directory_effects, baseline=plan_payload["contentAlignment"].get("baseline"),
+            developer_plan=developer_plan,
         )
         plan_payload["graftRetirement"] = retirement
         if suppressed:

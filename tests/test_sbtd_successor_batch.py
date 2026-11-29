@@ -73,9 +73,12 @@ def _apply_environment(home):
     }
 
 
-def _completed_batch(base, pins=None):
+def _completed_batch(base, pins=None, *, protect_ignore=False):
     """Plan and apply one deployment-less batch with an approved replacement."""
     project = legacy_project(base, "project")
+    if protect_ignore:
+        ignore = project / ".gitignore"
+        ignore.write_bytes(ignore.read_bytes() + sbtd_migration_plan._IGNORE_ASSET.read_bytes())
     home, vault, evidence = (base / name for name in ("home", "vault", "evidence"))
     for path in (home, vault, evidence):
         path.mkdir(mode=0o700, exist_ok=True)
@@ -150,7 +153,7 @@ def _completed_batch(base, pins=None):
     }
 
 
-def _plan_successor_batch(batch):
+def _plan_successor_batch(batch, *, mode="init"):
     with mock.patch.dict(os.environ, batch["environment"]):
         return plan_migration(
             [batch["project"]],
@@ -158,7 +161,7 @@ def _plan_successor_batch(batch):
             "fixture",
             None,
             tool_versions=dict(_TOOL_VERSIONS),
-            deployment_mode="init",
+            deployment_mode=mode,
             successor_manifest=batch["manifest_path"],
             successor_apply_receipt=batch["receipt_path"],
         )
@@ -649,6 +652,31 @@ class SuccessorPredecessorVerificationTests(unittest.TestCase):
                         / ("apply-" + receipt["apply_id"] + ".json"),
                     )
             self.assertEqual(error.exception.code, "successor-conflict")
+
+    def test_full_successor_rechecks_unsealed_initial_ignore_protection_at_apply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _completed_batch(base, protect_ignore=True)
+            full = batch["evidence"] / "full.json"
+            project_only = batch["evidence"] / "project-only.json"
+            full.write_bytes(canonical_json_bytes(_plan_successor_batch(batch)))
+            project_only.write_bytes(canonical_json_bytes(_plan_successor_batch(batch, mode="init-projects")))
+            ignore = batch["project"] / ".gitignore"
+            unprotected = ignore.read_bytes().replace(b"/.sbtd\n", b"")
+            self.assertNotEqual(unprotected, ignore.read_bytes())
+            ignore.write_bytes(unprotected)
+            before = snapshot(base)
+            with (
+                mock.patch.dict(os.environ, batch["environment"]),
+                mock.patch("sbtd_migration.runtime_versions", return_value=dict(_TOOL_VERSIONS)),
+            ):
+                with self.assertRaises(ContractError) as blocked:
+                    apply_migration(full, confirmed=True, no_routing_approvals=True)
+                self.assertEqual(blocked.exception.code, "successor-conflict")
+                self.assertEqual(snapshot(base), before)
+                applied, code = apply_migration(project_only, confirmed=True, no_routing_approvals=True)
+                self.assertEqual(code, 0, applied)
+                self.assertEqual(ignore.read_bytes(), unprotected)
 
     def test_successor_of_successor_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

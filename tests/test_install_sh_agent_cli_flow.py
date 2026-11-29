@@ -1174,6 +1174,23 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 self.assertFalse(self.log_path.exists())
                 self.assertFalse(self.args_log_path.exists())
 
+    def test_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
+        (self.state_dir / "npm").touch()
+        (self.state_dir / "agent").touch()
+        shim = self.fake_onboard_python_body().replace(
+            '#!/bin/sh', '#!/bin/sh\n'
+            'if [ "$1" = "-B" ] && [ "$2" = "-" ]; then exec "$REAL_PYTHON" -S "$@"; fi',
+            1,
+        )
+        self.write_executable(self.bin_dir / "python3", shim)
+        marker = self.root / "host-command"
+        self.env["FAKE_CODEX_LOG"] = str(marker)
+        self.write_executable(self.bin_dir / "codex", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_CODEX_LOG"\n')
+        result = self.run_installer(no_mcp=False, user_input="1\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Codex MCP configuration was not changed", result.stderr)
+        self.assertFalse(marker.exists())
+
     def test_no_mcp_skips_menu_and_is_not_forwarded(self) -> None:
         (self.state_dir / "npm").touch()
         (self.state_dir / "agent").touch()

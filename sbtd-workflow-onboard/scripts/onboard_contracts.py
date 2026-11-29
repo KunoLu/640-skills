@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
@@ -130,6 +131,30 @@ def _archived_skill_source(package: Path, name: str) -> Path:
     return package if name == "sbtd-workflow-onboard" else package / "templates" / "skills" / name
 
 
+def _archived_same_location(target: Path, source: Path) -> bool:
+    """Recognize the direct alias between a sealed target and catalog source."""
+    from sbtd_migration_files import _canonical
+
+    try:
+        _canonical(target.parent)
+        # Read the directory entry, never the archive referent.
+        link = target.readlink()
+    except (ContractError, OSError, RuntimeError, ValueError):
+        return False
+    if link.is_absolute():
+        if os.name == "nt":
+            text = str(link)
+            if text.startswith("\\\\?\\UNC\\"):
+                link = Path("\\\\" + text[8:])
+            elif text.startswith("\\\\?\\"):
+                link = Path(text[4:])
+        return link == source
+    try:
+        return link == Path(os.path.relpath(source, target.parent))
+    except ValueError:  # Windows volumes can differ.
+        return False
+
+
 def archived_installation_references(
     payload: Mapping[str, Any], package: Path
 ) -> Iterator[Mapping[str, Any]]:
@@ -170,22 +195,27 @@ def archived_installation_references(
     declaration = payload["deployment"]
     if declaration is None or declaration["mode"] != "init":
         return
-    parents = {target.parent for target in skill_targets}
-    if len(parents) != 1:
-        _fail("semantic-violation", "the archived installation needs one complete Skills root")
-    root = next(iter(parents))
-    sealed_roots = {
+    logical_roots = {
         Path(scope["path"] if scope["kind"] == "skills" else scope["skills_root"])
         for scope in payload["shared_roots"]
         if scope["kind"] == "skills" or "skills_root" in scope
     }
-    expected_targets = {
-        root / name for name in _ARCHIVED_SKILL_TREES
-        # rc.2 omitted copies whose targets were already their own sources.
-        if root / name != _archived_skill_source(package, name)
-    }
-    if (sealed_roots and root not in sealed_roots) or skill_targets != expected_targets:
-        _fail("semantic-violation", "the complete archived Skill installation set was changed")
+    parents = {target.parent for target in skill_targets}
+    roots = logical_roots or parents
+    if len(roots) != 1 or not parents <= roots:
+        _fail("semantic-violation", "the archived installation needs one complete Skills root")
+    root = next(iter(roots))
+    for name in _ARCHIVED_SKILL_TREES:
+        target = root / name
+        source = _archived_skill_source(package, name)
+        # Copied sources already bind the exact archived tree above. For an
+        # omitted row, rc.2's same-location filter is the only exemption.
+        if target in skill_targets:
+            matches = target != source
+        else:
+            matches = target == source or _archived_same_location(target, source)
+        if not matches:
+            _fail("semantic-violation", "the complete archived Skill installation set was changed")
 
 # kind -> (schema $def name, payload digest key or None)
 _DOCUMENT_KINDS: dict[str, tuple[str, str | None]] = {
@@ -587,7 +617,7 @@ def _fail(code: str, message: str, *, exit_code: int = 2) -> NoReturn:
     raise ContractError(code, message, exit_code=exit_code)
 
 
-def _path_contains(parent: str, child: str) -> bool:
+def _path_contains(parent: str, child: str, *, distinct_hardlinks: bool = False) -> bool:
     """Return whether child is inside parent, resolving only provable live aliases."""
     parent_path = Path(parent)
     child_path = Path(child)
@@ -615,6 +645,8 @@ def _path_contains(parent: str, child: str) -> bool:
         for parent_ancestor, parent_identity in parent_ancestors:
             if not os.path.samestat(parent_identity, child_identity):
                 continue
+            if distinct_hardlinks and stat.S_ISREG(parent_identity.st_mode) and parent_identity.st_nlink > 1:
+                continue
             parent_tail = parent_path.relative_to(parent_ancestor).parts
             if child_tail[: len(parent_tail)] == parent_tail:
                 return True
@@ -635,19 +667,21 @@ def _publication_paths_overlap(left: str, right: str) -> bool:
     return left_parts[:length] == right_parts[:length]
 
 
-def _paths_overlap(paths: Iterable[str]) -> bool:
+def _paths_overlap(paths: Iterable[str], *, distinct_hardlinks: bool = False) -> bool:
     values = list(paths)
     return any(
-        _path_contains(path, other) or _path_contains(other, path)
+        _path_contains(path, other, distinct_hardlinks=distinct_hardlinks)
+        or _path_contains(other, path, distinct_hardlinks=distinct_hardlinks)
         for index, path in enumerate(values)
         for other in values[index + 1 :]
     )
 
 
-def _paths_identify_same(paths: Iterable[str]) -> bool:
+def _paths_identify_same(paths: Iterable[str], *, distinct_hardlinks: bool = False) -> bool:
     values = list(paths)
     return any(
-        _path_contains(path, other) and _path_contains(other, path)
+        _path_contains(path, other, distinct_hardlinks=distinct_hardlinks)
+        and _path_contains(other, path, distinct_hardlinks=distinct_hardlinks)
         for index, path in enumerate(values)
         for other in values[index + 1 :]
     )
@@ -1138,6 +1172,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
     requirements: dict[tuple[str, str], Mapping[str, Any]] = {}
     operation_groups: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     scope_roots = root_set | {root["path"] for root in payload["shared_roots"]}
+    historical = payload["tool_versions"].get("graft") == ARCHIVED_GRAFT_PIN
 
     def register(operation: Mapping[str, Any], owner: tuple[str, str | None]) -> None:
         _check_operation(operation)
@@ -1218,8 +1253,8 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
             )
         identity = (operation["resource_id"], owner)
         if any(
-            _path_contains(target, owned_target)
-            and _path_contains(owned_target, target)
+            _path_contains(target, owned_target, distinct_hardlinks=historical)
+            and _path_contains(owned_target, target, distinct_hardlinks=historical)
             and existing != identity
             for owned_target, existing in target_owners.items()
         ):
@@ -1279,7 +1314,7 @@ def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
             register(operation, ("private", project["root"]))
     for operation in payload["shared_operations"]:
         register(operation, ("shared", None))
-    if _paths_overlap(target_owners):
+    if _paths_overlap(target_owners, distinct_hardlinks=historical):
         _fail("semantic-violation", "managed resource targets overlap")
     for operations in operation_groups.values():
         _check_operation_group(operations)
@@ -1678,7 +1713,7 @@ def _check_verification_payload(payload: Mapping[str, Any]) -> None:
             "historical Graft verification does not authorize cleanup",
         )
     if len({row["resource_id"] for row in legacy_rows}) != len(legacy_rows) or (
-        _paths_identify_same([row["target"] for row in legacy_rows])
+        _paths_identify_same([row["target"] for row in legacy_rows], distinct_hardlinks=True)
     ):
         _fail("semantic-violation", "duplicate historical Graft resource")
     for row in legacy_rows:
@@ -2541,9 +2576,19 @@ def _bind_resource_states_and_backups(
                         "binding-violation",
                         "backup path has conflicting original states",
                     )
+            operation = operations[(phase, rid)]
+            selector = operation["selector"]
+            if phase == "deploy" and selector.startswith("approved-agents:"):
+                projection = {"type": "file", "checksum": selector.removeprefix("approved-agents:")}
+                after = result["after"]
+                if result["status"] == "succeeded":
+                    valid_projection = after == projection
+                else:
+                    valid_projection = after in (None, result["before"], projection)
+                if not valid_projection:
+                    _fail("binding-violation", "approved project AGENTS result differs from its sealed projection")
             if result["status"] != "succeeded":
                 continue
-            operation = operations[(phase, rid)]
             expected = "directory" if operation["owner_kind"] == "directory" else "file"
             if result["before"]["type"] not in {"absent", expected}:
                 _fail("binding-violation", "successful before-state has the wrong type")
@@ -2768,6 +2813,8 @@ def _bind_legacy_verification(
         target = operation["target"]
         if row["target"] != target:
             _fail("binding-violation", "historical row target differs from its manifest resource")
+        if operation["change"]["kind"] == "build-graft" and row["mode"] == "match":
+            _fail("binding-violation", "a graph root mode does not prove nested permissions")
         for root in operation["dependent_projects"]:
             project = projects[root]
             if row["status"] == "drifted" and project["status"] != "failed":
@@ -2786,7 +2833,15 @@ def _bind_legacy_verification(
                 observed = {"type": "absent", "checksum": None}
             if deploy_results is not None:
                 matches = observed == deploy_results[rid]["after"]
-                if (row["bytes"] == "match") != matches:
+                # A signed project body is an independent byte expectation;
+                # its contradiction may downgrade even a receipt match.
+                signed_projection = operation["selector"] == "graft-agents" and (
+                    manifest_payload["routing_approvals"] is not None
+                    or manifest_payload.get("successor") is not None
+                )
+                if row["bytes"] == "match" and not matches or (
+                    row["bytes"] == "differ" and matches and not signed_projection
+                ):
                     _fail(
                         "binding-violation",
                         "historical byte verdict differs from the retained state and deployment",

@@ -284,6 +284,9 @@ class CiSelectionTests(unittest.TestCase):
         sensitive = "test_sbtd_upgrade_inventory.PhysicalTargetPlanTests.test_case_sensitive_onboard_provider_uses_selected_installation"
         windows = required_native_cases("windows", [powershell])
         linux = required_native_cases("linux", [powershell])
+        macos = required_native_cases("macos", [powershell])
+        alias = "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_omp_directory_alias_edits_once_and_rolls_back"
+        self.assertIn(alias, macos)
         self.assertIn(sensitive, windows)  # The fixture enables NTFS per-directory sensitivity.
         self.assertIn(sensitive, linux)
         self.assertTrue(set(WINDOWS_CASES).issubset(windows))
@@ -293,4 +296,5 @@ class CiSelectionTests(unittest.TestCase):
         ]
         self.assertEqual(unpassed_required(windows, records), [powershell])
         self.assertEqual(unpassed_required(linux, records), [])
-        self.assertEqual(unpassed_required(required_native_cases("macos", [powershell]), records), [])
+        self.assertIn(alias, unpassed_required(macos, records))
+        self.assertNotIn(powershell, unpassed_required(macos, records))

@@ -368,6 +368,7 @@ def build_completed_historical(
     )
     from sbtd_migration_files import backup_reference
     from tests.test_sbtd_migration_apply import legacy_project
+    from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
 
     roots = [legacy_project(base, name) for name in ("alpha", "beta")]
     agents = roots[0] / "AGENTS.md"
@@ -516,8 +517,11 @@ def build_completed_historical(
                     {"path": str(target), "state": before}, destination, private_root=vault,
                 )
             if operation["selector"] == "graft-agents":
-                with target.open("ab") as stream:
-                    stream.write(b"\n<!-- graft:start -->\nhistorical fixture\n<!-- graft:end -->\n")
+                if signed_route:
+                    target.write_bytes(b"Approved body.\n\n" + RC2_GRAFT_FENCE)
+                else:
+                    with target.open("ab") as stream:
+                        stream.write(b"\n<!-- graft:start -->\nhistorical fixture\n<!-- graft:end -->\n")
                 target.chmod(0o640)
             result = _stage_result(
                 operation,
@@ -665,6 +669,12 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 reference for reference in discovery
                 if reference["path"] != str(agent / "config.yaml")
             ]
+            separate_agent = base / "different-mcp-agent"
+            split_discovery = [
+                {"path": str(separate_agent / Path(ref["path"]).name), "state": ref["state"]}
+                if Path(ref["path"]).parent == agent else ref
+                for ref in discovery
+            ]
 
             def scope(kind, path):
                 return {"kind": kind, "path": str(path), "dependent_projects": dependents}
@@ -682,6 +692,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
             other_mcp = configure(other_codex / "config.toml", "toml", "graft-mcp")
             hooks = configure(codex_home / "hooks.json", "json", "graft-hooks")
             omp_mcp = configure(agent / "mcp.json", "json", "graft-omp-mcp")
+            split_mcp = configure(separate_agent / "mcp.json", "json", "graft-omp-mcp")
             wrong_omp = configure(omp_home / "profiles/other/agent/mcp.json", "json", "graft-omp-mcp")
             rules = configure(codex_home / "AGENTS.md", "markdown", "global-rules")
             source = contracts.archived_file_reference(
@@ -692,6 +703,13 @@ class ArchivedDeclarationTests(unittest.TestCase):
             omp_rules = configure(agent / "AGENTS.md", "markdown", "global-rules")
             omp_rules["change"] = rules["change"]
             omp_rules["ownership"] = rules["ownership"]
+            # The rc.2 catalog resolved AGENTS.md before sealing the copy;
+            # a resolved mirror need not be an immediate agent sibling.
+            nested_rules = configure(
+                omp_home / "resolved" / "rules" / "AGENTS.md", "markdown", "global-rules",
+            )
+            nested_rules["change"] = rules["change"]
+            nested_rules["ownership"] = rules["ownership"]
             skills = []
             for name in SKILL_SOURCES:
                 skill = configure(skills_root / name, "directory", "whole-resource")
@@ -746,7 +764,12 @@ class ArchivedDeclarationTests(unittest.TestCase):
                     sealed("codex", (mcp, rules)),
                     sealed("codex", (mcp, hooks, rules)),
                     sealed("codex", (mcp, rules, omp_rules)),
+                    sealed("codex", (mcp, rules, nested_rules)),
                     sealed("omp", (omp_mcp, rules, omp_rules)),
+                    sealed(
+                        "omp", (split_mcp, rules, nested_rules), bindings=split_discovery,
+                        extra_scope=(scope("omp-home", separate_agent),),
+                    ),
                 ):
                     validate_deployment_declarations(valid, readonly_legacy=True)
                 for invalid, error, reason in (
@@ -767,6 +790,13 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         "scope-conflict", "selected MCP siblings",
                     ),
                     (sealed("omp", (omp_mcp, rules, omp_rules), bindings=[]), "scope-conflict", "selected MCP siblings"),
+                    (
+                        sealed(
+                            "omp", (split_mcp, rules, omp_rules), bindings=discovery,
+                            extra_scope=(scope("omp-home", separate_agent),),
+                        ),
+                        "scope-conflict", "selected MCP siblings",
+                    ),
                     (sealed("codex", (mcp, custom_rules)), "ownership-conflict", "unrecognized customized content"),
                     (sealed("codex", (mcp, rules), copies=[]), "semantic-violation", "installation"),
                     (sealed("codex", (mcp, rules), copies=skills[:-1]), "semantic-violation", "installation"),
@@ -782,13 +812,30 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         self.assertEqual(rejected.exception.code, error)
             self.assertEqual(snapshot(base), before)
 
+            if os.name == "posix":
+                # rc.2 removed this target from the copy set because its
+                # directory entry already named the exact bundled source.
+                skipped = skills[-1]
+                alias = Path(skipped["target"])
+                source = Path(skipped["change"]["source_ref"]["path"])
+                skills_root.mkdir()
+                alias.symlink_to(os.path.relpath(source, skills_root), target_is_directory=True)
+                narrow = sealed("codex", (mcp, rules), copies=skills[:-1])
+                validate_deployment_declarations(narrow, readonly_legacy=True)
+                alias.unlink()
+                alias.symlink_to(base / "unsealed-source", target_is_directory=True)
+                with self.assertRaises(ContractError) as unproven:
+                    validate_deployment_declarations(narrow, readonly_legacy=True)
+                self.assertEqual(unproven.exception.code, "semantic-violation")
+
 
 class HistoricalFollowupTests(unittest.TestCase):
-    def test_signed_codex_history_can_plan_omp_followup_but_retained_drift_blocks_verify(self):
+    def test_signed_codex_history_can_plan_omp_followup_and_reports_retained_drift(self):
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from sbtd_migration import _cleanup_projects, _now, _result_index
         from sbtd_migration_plan import plan_migration
         from tests.test_sbtd_followup_batch import _focused_installation_templates
+        from tests.test_sbtd_reconciliation_lineage import _installed, _LineageAuthority
         from tests.test_sbtd_migration_cleanup import (
             _fake_execute_trellis_uninstall,
             _fake_prepare_trellis_uninstall,
@@ -884,14 +931,13 @@ class HistoricalFollowupTests(unittest.TestCase):
                     followup_verification=checked_path, followup_cleanup_receipt=cleanup_path,
                 )
 
-            with mock.patch.dict(os.environ, built["environment"]):
+            authority = _LineageAuthority(base)
+            with mock.patch.dict(os.environ, built["environment"]), _installed(authority):
                 with self.assertRaises(ContractError) as unsigned:
                     plan_followup()
                 self.assertEqual(unsigned.exception.code, "version-conflict")
-                with (
-                    mock.patch("sbtd_migration._LINEAGE_PUBLIC_KEY", built["public"]),
-                    mock.patch("sbtd_migration._LINEAGE_DOCUMENT", built["pair"]),
-                ):
+                authority.install(built["predecessor"], runtime_versions()["onboard"])
+                with self.subTest("installed signed lineage"):
                     before = snapshot(base)
                     followup = plan_followup()
                     self.assertEqual(snapshot(base), before)
@@ -916,9 +962,13 @@ class HistoricalFollowupTests(unittest.TestCase):
 
                     (built["roots"][0] / "graft" / "INDEX.md").unlink()
                     drifted_state = snapshot(base)
-                    with self.assertRaises(ContractError) as drift:
-                        verify_migration(path, apply_path, deployment)
-                    self.assertEqual(drift.exception.code, "state-conflict")
+                    result, drift_code = verify_migration(path, apply_path, deployment)
+                    self.assertEqual((drift_code, result["status"]), (3, "failed"))
+                    self.assertEqual(
+                        {row["root"]: row["status"] for row in result["projects"]},
+                        {str(built["roots"][0]): "failed", str(built["roots"][1]): "verified"},
+                    )
+                    self.assertIn("retained predecessor resource", result["projects"][0]["reason"])
                     self.assertEqual(snapshot(base), drifted_state)
 
 
@@ -1104,19 +1154,84 @@ class PublicVerifyTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), before)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX permission bits")
-    def test_existing_graph_attestation_accepts_setgid(self):
+    def test_graph_root_mode_match_does_not_prove_nested_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             built = build_completed_historical(Path(directory).resolve(), drift=False, graph_mode=0o2750)
             graph = built["roots"][0] / "graft"
             self.assertEqual(stat.S_IMODE(graph.stat().st_mode), 0o2750)
+            nested = graph / "INDEX.md"
+            nested.chmod(stat.S_IMODE(nested.stat().st_mode) ^ 0o040)
             envelope, code = _verify(built)
             self.assertEqual(code, 2, envelope)
             rows = envelope["migration"]["verification"]["payload"]["legacy_resources"]
             observed = next(row for row in rows if row["target"] == str(graph))
             self.assertEqual((observed["bytes"], observed["mode"], observed["status"]), (
-                "match", "match", "verified",
+                "match", "absent", "not-verified",
             ))
+            self.assertIn("nested permissions", observed["reason"])
             self.assertEqual(envelope["status"], "not-verified")
+
+            graph.chmod(0o2700)
+            drifted, code = _verify(built)
+            row = next(
+                item for item in drifted["migration"]["verification"]["payload"]["legacy_resources"]
+                if item["target"] == str(graph)
+            )
+            self.assertEqual((code, row["bytes"], row["mode"], row["status"]), (
+                3, "match", "differ", "drifted",
+            ))
+
+    def test_hardlinked_historical_targets_leave_independent_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=True)
+            alpha, beta = built["roots"]
+            linked, sibling = alpha / "AGENTS.md", beta / "AGENTS.md"
+            linked.unlink()
+            try:
+                os.link(sibling, linked)
+            except OSError as error:
+                self.skipTest(f"hardlinks are unavailable: {error}")
+            envelope, code = _verify(built)
+            rows = {
+                row["target"]: row
+                for row in envelope["migration"]["verification"]["payload"]["legacy_resources"]
+            }
+            self.assertEqual(code, 3, envelope)
+            for target in (linked, sibling):
+                self.assertEqual((rows[str(target)]["status"], rows[str(target)]["bytes"]), (
+                    "not-verified", "unreadable",
+                ))
+            self.assertEqual(rows[str(alpha / "graft")]["bytes"], "match")
+            self.assertEqual(rows[str(beta / "graft")]["status"], "drifted")
+
+    def test_historical_signed_body_is_checked_even_when_the_receipt_agrees(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False, signed_route=True)
+            alpha, beta = built["roots"]
+            target = alpha / "AGENTS.md"
+            initial, code = _verify(built)
+            self.assertEqual((code, initial["status"]), (2, "not-verified"))
+            target.write_bytes(target.read_bytes().replace(b"Approved body.", b"Unexpected body."))
+            path = built["deployment_path"]
+            payload = json.loads(path.read_bytes())["payload"]
+            rid = resource_id("markdown", str(target))
+            for result in payload["projects"][0]["private_results"]:
+                if result["resource_id"] == rid:
+                    result["after"] = snapshot(target)
+            path.write_bytes(canonical_json_bytes(seal_document("deployment_evidence", payload)))
+            before = snapshot(base)
+            envelope, code = _verify(built)
+            self.assertEqual((code, envelope["status"]), (3, "failed"))
+            rows = {
+                row["target"]: row
+                for row in envelope["migration"]["verification"]["payload"]["legacy_resources"]
+            }
+            self.assertEqual(rows[str(target)]["status"], "drifted")
+            self.assertIn("signed body", rows[str(target)]["reason"])
+            self.assertEqual(rows[str(beta / "AGENTS.md")]["bytes"], "match")
+            self.assertEqual(snapshot(base), before)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX permission evidence")
     def test_undated_late_and_wrong_purpose_proofs_do_not_mask_independent_rows(self):

@@ -262,22 +262,43 @@ class MigrationFileTests(unittest.TestCase):
                     other.hardlink_to(target)
                 write_call = "replace" if existing else "link"
                 publish = getattr(os, write_call)
+                original = target.lstat() if existing else root.lstat()
+                owner = (os.geteuid(), original.st_gid)
                 seen = []
 
                 def observe_publication(staged, live):
-                    seen.append((Path(live), stat.S_IMODE(Path(staged).lstat().st_mode)))
+                    info = Path(staged).lstat()
+                    seen.append((Path(live), stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid)))
                     return publish(staged, live)
 
                 with mock.patch.object(os, write_call, side_effect=observe_publication):
                     write_file(target, b"original", file_state(b"edited") if existing else ABSENT,
-                               scope=root, expected_posix_identity=target.lstat() if existing else None,
-                               posix_mode=0o640)
-                self.assertEqual(seen, [(target, 0o640)])
+                               scope=root, expected_posix_identity=original if existing else None,
+                               posix_mode=0o640, posix_owner=owner)
+                self.assertEqual(seen, [(target, 0o640, owner)])
                 self.assertEqual(target.read_bytes(), b"original")
                 self.assertEqual(stat.S_IMODE(target.lstat().st_mode), 0o640)
                 if existing:
                     self.assertEqual(other.read_bytes(), b"edited")
                     self.assertEqual(stat.S_IMODE(other.lstat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file ownership")
+    def test_posix_restore_refuses_unrecorded_or_unreplayable_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "rules"
+            groups = {root.stat().st_gid, os.getegid(), *os.getgroups()}
+            other_group = next(gid for gid in range(len(groups) + 1) if gid not in groups)
+            for owner, code in (
+                (None, "posix-ownership-unrecorded"),
+                ((os.geteuid() + 1, root.stat().st_gid), "posix-ownership-unproven"),
+                ((os.geteuid(), other_group), "posix-ownership-unproven"),
+            ):
+                with self.subTest(owner=owner), self.assertRaises(ContractError) as refused:
+                    write_file(target, b"original", ABSENT, scope=root, posix_mode=0o640, posix_owner=owner)
+                self.assertEqual(refused.exception.code, code)
+                self.assertFalse(target.exists())
+                self.assertEqual(list(root.iterdir()), [])
 
     @unittest.skipUnless(os.name == "posix", "POSIX search-only directory modes")
     def test_historical_snapshot_traverses_search_only_ancestors_without_following_links(self):

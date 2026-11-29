@@ -23,6 +23,10 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_onboard_multi_projects", "test_global_mcp_installation",
     "test_onboard_external_skills",
 )
+MACOS_CASES = (
+    "test_sbtd_migration_files.MigrationFileTests.test_posix_restore_refuses_unrecorded_or_unreplayable_owner",
+    "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_omp_directory_alias_edits_once_and_rolls_back",
+)
 WINDOWS_CASES = (
     "test_sbtd_omp_agents_target.BuildOperationsTargetTests.test_profile_targets_profile_agent_dir",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_junction_is_rejected_before_snapshot_or_copy_reads_target",
@@ -76,7 +80,7 @@ def select_cases(cases, target):
         module = identity.split(".")[0]
         installer = module == "test_install_sh_agent_cli_flow"
         if target == "macos":
-            keep = module in MACOS_MODULES or (
+            keep = module in MACOS_MODULES or identity in MACOS_CASES or (
                 installer and ".BashInstallerAgentCliFlowTests." in identity
             )
         else:
@@ -215,6 +219,8 @@ def required_native_cases(target, identities):
         ))
         required.update(identity for identity in identities
                         if identity.startswith("test_install_sh_agent_cli_flow.") and "powershell" in identity)
+    elif target == "macos":
+        required.update(MACOS_CASES)
     elif target == "linux":
         required.update((
             case_sensitive,

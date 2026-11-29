@@ -1139,6 +1139,10 @@ select_and_configure_mcp() {
   split_csv_numbers "$raw" 4 || die "Invalid MCP selection: $raw"
   selections=(${CSV_SELECTIONS[@]+"${CSV_SELECTIONS[@]}"})
   (( ${#selections[@]} == 0 )) && return 0
+  if [[ "$PLATFORM" == "codex" && "$DRY_RUN" -eq 0 ]]; then
+    printf '%s\n' 'import tomlkit' | "$PYTHON_BIN" -B - ||
+      die "Codex MCP configuration was not changed. Prepare the selected Onboard Python dependencies first."
+  fi
 
   local selected
   for selected in ${selections[@]+"${selections[@]}"}; do

@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from onboard_contracts import ContractError, canonical_json_bytes
-from sbtd_migration_files import require_private_directory
+from sbtd_migration_files import require_private_directory, snapshot
+from sbtd_upgrade_paths import path_contains
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
 
 
@@ -24,11 +25,18 @@ def _private_path(value: str | None) -> Path | None:
     return path
 
 
-def _reset_retirement_view(selections, evidence, *, environ):
-    from sbtd_cleanup_legacy import _inspect_graft, _retirement
+def _reset_retirement_view(selections, evidence, *, environ, home=None):
+    from sbtd_cleanup_legacy import _home, _inspect_graft, _retirement
     from sbtd_upgrade_hosts import _registration_observations
 
-    report = _inspect_graft(selections, evidence, inspect_omp_alternate=True)
+    home = _home(environ) if home is None else home
+    context = {"HOME": str(home), "USERPROFILE": str(home)}
+    selected = selections
+    if selections["host"] == "omp":
+        selected = {**selections, "omp_environ": context, "configs": [
+            {**row, "omp_cwds": list(selections["projects"])} for row in selections["configs"]
+        ]}
+    report = _inspect_graft(selected, evidence)
     module = _retirement()
     if not isinstance(report, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
@@ -38,13 +46,13 @@ def _reset_retirement_view(selections, evidence, *, environ):
         primary = next((Path(row["path"]) for row in selections["configs"]
                         if row["role"] == "omp-mcp"), None)
         configs, paths = _registration_observations(
-            host, primary, [Path(root) for root in selections["projects"]], environ=environ,
+            host, primary, [Path(root) for root in selections["projects"]], home=home, environ=environ,
         )
         explicit_configs = {Path(row["path"]) for row in selections["configs"]}
         configs = [row for row in configs if Path(row["path"]) not in explicit_configs]
         if configs:
             observation = module.inspect_retirement(
-                selections={**selections, "host": None, "configs": configs, "projects": []},
+                selections={**selected, "host": None, "configs": configs, "projects": []},
                 evidence=[],
             )
             if observation.get("items") or observation.get("errors"):
@@ -57,7 +65,7 @@ def _reset_retirement_view(selections, evidence, *, environ):
 
 def preview(
     args, *, action, operations, skills_root: Path, home: Path, environ, plan_entries,
-    other_directory_targets=(), developer_plan=None,
+    directory_effects=None, baseline=None, developer_plan=None,
 ):
     """Return disclosure, execution data, and suppressed operation indexes. No writes."""
     try:
@@ -86,7 +94,8 @@ def preview(
         directories = {
             path for index, path in write_targets.items() if operations[index].kind == "dir"
         }
-        directories.update(path.resolve() for path in other_directory_targets)
+        directory_effects = directory_effects or {}
+        directories.update(path.resolve() for path in directory_effects)
         if vault is not None and any(
             vault.is_relative_to(target) or target.is_relative_to(vault)
             for target in directories.union(write_targets.values())
@@ -106,7 +115,7 @@ def preview(
         evidence = [{"kind": "descriptor", "path": str(descriptor)}] if descriptor else []
         observed_paths: set[Path] = set()
         if action == "reset":
-            report, render, observed_paths = _reset_retirement_view(selections, evidence, environ=environ)
+            report, render, observed_paths = _reset_retirement_view(selections, evidence, environ=environ, home=home)
         else:
             report, render = _retirement_view(
                 selections, evidence, purpose="check" if action == "check" else "plan",
@@ -128,21 +137,23 @@ def preview(
             {"installationTarget": str(target), "retirementPath": str(path)}
             for target in sorted(directories)
             for path in sorted(watched_files)
-            if action == "reset" and path.resolve().is_relative_to(target)
+            if action == "reset" and path_contains(path.resolve(), target)
         ]
         fences = {
-            path.resolve() for candidate in candidates
-            if candidate["role"] == "agents-fence" and (path := Path(candidate["path"])) in project_rules
+            Path(candidate["path"]).resolve() for candidate in candidates
+            if candidate["role"] == "agents-fence"
+            and any(Path(candidate["path"]).samefile(rule) for rule in project_rules if rule.is_file())
         }
         # Bind and omit the same operations, even when deduplication kept a
         # global template spelling for a physical project AGENTS.md target.
         suppressed = {
             index for index, target in write_targets.items()
-            if operations[index].kind == "file" and target in fences
+            if operations[index].kind == "file" and target.is_file()
+            and any(target.samefile(fence) for fence in fences)
         }
         unsafe_overlap = action == "reset" and (
             bool(directory_overlaps) or any(
-                target in watched_targets and index not in suppressed
+                any(path_contains(target, path) for path in watched_targets) and index not in suppressed
                 for index, target in write_targets.items()
             )
         )
@@ -156,8 +167,21 @@ def preview(
             stop, reason = True, "Select the affected Codex or OMP domain explicitly before replacing an existing legacy launcher."
         execution = None
         plan_id = None
+        confirmed_effects = []
+        if candidates and not stop and not baseline:
+            stop, reason = True, "The selected installation baseline is unavailable. Preserve the targets and recheck the package."
         if candidates and not stop:
             from sbtd_cleanup_legacy import plan_reset_retirement
+            from onboard import check_skill_replacement_targets
+
+            check_skill_replacement_targets(list(directory_effects))
+            for path, effect in sorted(directory_effects.items(), key=lambda item: str(item[0])):
+                before = snapshot(path)
+                if effect == "install" and before["type"] != "absent":
+                    effect = "replace"
+                elif effect == "remove" and before["type"] == "absent":
+                    effect = "skip-absent"
+                confirmed_effects.append({"target": str(path), "effect": effect, "before": before})
 
             inputs = dict(selections=selections, evidence=evidence, vault=vault, report=report, environ=environ)
             preview_plan = plan_reset_retirement(**inputs)
@@ -169,6 +193,7 @@ def preview(
                     "retirementPlan": preview_plan["plan_id"],
                     "installation": [row for index, row in enumerate(plan_entries) if index not in suppressed],
                     "directoryInstallation": sorted(map(str, directories)),
+                    "extraDirectoryEffects": confirmed_effects, "baseline": baseline,
                 }
                 if developer_plan is not None:
                     binding["developerPlan"] = developer_plan
@@ -178,6 +203,13 @@ def preview(
                   "directoryOverlaps": directory_overlaps,
                   "skipTemplateWrites": sorted({str(write_targets[index]) for index in suppressed}),
                   "confirmationId": plan_id}
+        if confirmed_effects:
+            public["extraDirectoryEffects"] = confirmed_effects
+        if stop and not public.get("nextStep"):
+            public["nextStep"] = (
+                "Keep the original files. Review the selected scope and overlap first; for unproven "
+                "retirement provide the matching trusted write receipt in a private vault, then preview again."
+            )
         return public, execution, suppressed
     except (ContractError, ValueError, OSError, RuntimeError) as error:
         return {"status": "blocked", "blocked": True, "items": [], "reason": getattr(error, "code", "unsafe-retirement-input"),
@@ -220,6 +252,8 @@ def print_report(payload: Mapping[str, Any]) -> None:
         print(f"- {overlap['retirementPath']!r}: overlaps installation directory {overlap['installationTarget']!r}")
     for path in report.get("skipTemplateWrites", []):
         print(f"- {path}: retire only the proven fence; do not install a replacement template")
+    for row in report.get("extraDirectoryEffects", []):
+        print(f"- {row['target']!r}: {row['effect']} (before: {row['before']['type']})")
     if report.get("globalEffects"):
         print("Global host configuration changes affect other projects using that host domain.")
     for entry in report.get("manual", []):

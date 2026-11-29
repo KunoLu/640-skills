@@ -137,6 +137,7 @@ class DeploymentSmokeTests(unittest.TestCase):
                     self.assertEqual(scratch.parent, evidence)
                     self.assertEqual(kwargs["cwd"], scratch)
                     self.assertEqual(kwargs["env"]["PATH"], str(git.parent))
+                    self.assertEqual(kwargs["env"]["SBTD_PROJECT_SMOKE"], "1")
                     for key in ("TMPDIR", "TMP", "TEMP"):
                         self.assertEqual(kwargs["env"][key], str(scratch))
                 else:
@@ -147,7 +148,7 @@ class DeploymentSmokeTests(unittest.TestCase):
                 return real_run(argv, **kwargs)
 
             with (
-                mock.patch.dict(os.environ, {"PATH": path}),
+                mock.patch.dict(os.environ, {"PATH": path, "SBTD_PROJECT_SMOKE": "0"}),
                 mock.patch.object(subprocess, "run", side_effect=observe_call),
             ):
                 reports = run_project_smoke(project, evidence)
@@ -274,8 +275,17 @@ def _run_cli(root: Path, home: Path, extra: list[str] | None = None):
     )
 
 
-def _applied_retained_project(base: Path, name: str = "project"):
+def _applied_retained_project(base: Path, name: str = "project", *, git_repository: bool = False):
     root = legacy_project(base, name)
+    if git_repository:
+        subprocess.run(native_git_argv(root, "init", "--quiet", "-b", "main"), check=True)
+        subprocess.run(
+            native_git_argv(
+                root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "base",
+            ),
+            check=True,
+        )
     home = _private(base / "home")
     vault = _private(base / "vault")
     evidence = _private(base / "evidence")
@@ -353,7 +363,12 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertEqual(len(refs), 2)
             document = json.loads(Path(refs[0]["path"]).read_bytes())
             self.assertEqual(document["schema"], ONBOARD_CLI_SMOKE_BOUND_SCHEMA)
-            self.assertEqual(set(document["producer"]), {"imageSha256", "invocationSha256"})
+            producer = document["producer"]
+            self.assertEqual(
+                set(producer), {"imageSha256", "invocationSha256", "manifestSha256", "applySha256"}
+            )
+            self.assertEqual(producer["manifestSha256"], hashlib.sha256(manifest_before).hexdigest())
+            self.assertEqual(producer["applySha256"], hashlib.sha256(apply_before).hexdigest())
             self.assertEqual(document["projectRoot"], str(root))
             self.assertEqual(document["status"], "passed")
             self.assertEqual(document["exitCode"], 0)
@@ -443,6 +458,82 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self._assert_bound_smoke_blocked(root, evidence, manifest_path, apply_path)
             self.assertTrue(pointer.is_symlink())
             self.assertEqual(outside.read_bytes(), b"{}\n")
+
+    def test_bound_cli_contains_optional_project_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, _, manifest, applied = _applied_retained_project(base)
+            home = _private(base / "cli-home")
+            arguments = _migration_arguments(manifest, applied)
+            outside = base / "metadata"
+            (outside / "tests/e2e").mkdir(parents=True)
+            package = root / "package.json"
+            data = json.dumps({
+                "dependencies": {"react": "fixture", "@playwright/test": "fixture"},
+                "scripts": {"e2e": "playwright test --fixture-only"},
+            })
+            (outside / package.name).write_text(data, encoding="utf-8")
+            package.symlink_to(outside / package.name)
+            (root / "components.json").write_text("{}", encoding="utf-8")
+            (outside / "playwright.config.ts").touch()
+            (root / "playwright.config.ts").symlink_to(outside / "playwright.config.ts")
+            (root / "tests").symlink_to(outside / "tests", target_is_directory=True)
+            completed = _run_cli(root, home, arguments)
+            self.assertEqual(completed.returncode, 0, completed)
+            project = json.loads(completed.stdout)["projects"][0]
+            self.assertFalse(project["playwright"]["applicable"])
+            self.assertFalse(project["reactBits"]["applicable"])
+            self.assertNotIn("playwright test --fixture-only", completed.stdout)
+
+            package.unlink()
+            (root / "local-package.json").write_text(data, encoding="utf-8")
+            package.symlink_to("local-package.json")
+            completed = _run_cli(root, home, arguments)
+            self.assertEqual(completed.returncode, 0, completed)
+            project = json.loads(completed.stdout)["projects"][0]
+            self.assertTrue(project["playwright"]["installed"])
+            self.assertEqual(project["playwright"]["configPaths"], [])
+            self.assertEqual(project["playwright"]["e2ePaths"], [])
+            self.assertTrue(project["reactBits"]["applicable"])
+
+    def test_bound_smoke_reads_split_index_without_refreshing_live_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, evidence, manifest, applied = _applied_retained_project(base, git_repository=True)
+            home = _private(base / "cli-home")
+            # Use a repository exclude so the missing template rule triggers both checks.
+            ignore = root / ".gitignore"
+            rules = ignore.read_text(encoding="utf-8").splitlines()
+            ignore.write_text("\n".join(rule for rule in rules if rule != "/graft") + "\n", encoding="utf-8")
+            (root / ".git/info/exclude").write_text("/graft\n", encoding="utf-8")
+            entry = root / "graft/example"
+            entry.parent.mkdir()
+            entry.write_text("retained content\n", encoding="utf-8")
+
+            def git(*args):
+                return subprocess.check_output(native_git_argv(root, *args), encoding="utf-8").strip()
+
+            git("add", ".gitignore")
+            git("update-index", "--split-index")
+
+            def live_index_times():
+                shared = Path(git("rev-parse", "--path-format=absolute", "--shared-index-path"))
+                self.assertTrue(shared.is_file(), shared)
+                os.utime(shared, (946684800, 946684800))
+                return {path: path.stat().st_mtime_ns for path in (shared, root / ".git/index")}
+
+            before = live_index_times()
+            refs = run_project_smoke(root, evidence, context_paths=(manifest, applied))
+            self.assertEqual(len(refs), 2)
+            self.assertEqual({path: path.stat().st_mtime_ns for path in before}, before)
+
+            git("add", "-f", "--", "graft/example")
+            before = live_index_times()
+            completed = _run_cli(root, home, _migration_arguments(manifest, applied))
+            self.assertEqual(completed.returncode, 2, completed)
+            state = json.loads(completed.stdout)["projects"][0]["sbtd"]
+            self.assertIn("data is tracked", state["reason"])
+            self.assertEqual({path: path.stat().st_mtime_ns for path in before}, before)
 
 
 if __name__ == "__main__":

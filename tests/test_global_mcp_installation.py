@@ -104,6 +104,24 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), original)
         self.assertFalse((project / ".sbtd/developer").exists())
 
+    def test_reset_confirmation_binds_an_external_skill_appearing_after_preview(self):
+        installed = self.set_server()
+        args = self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp"))
+        code, plan = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, plan)
+        view = plan["graftRetirement"]
+        skill = self.skills / "diagnosing-bugs"
+        row = next(row for row in view["extraDirectoryEffects"] if row["target"] == str(skill))
+        self.assertEqual((row["effect"], row["before"]["type"]), ("install", "absent"))
+        skill.mkdir()
+        note = skill / "operator-note"
+        note.write_bytes(b"keep new work\n")
+        code, refused = self.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *args)
+        self.assertEqual(code, 2, refused)
+        self.assertEqual(self.config.read_bytes(), installed)
+        self.assertEqual(note.read_bytes(), b"keep new work\n")
+        self.assertTrue(self.launcher.exists())
+
     def test_proven_reset_requires_displayed_confirmation_and_supports_rollback(self):
         raw = self.set_server()
         args = self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp"))

@@ -918,6 +918,13 @@ function Select-AndConfigureMcp {
   Write-Host "  4) Custom stdio MCP server"
   $raw = Read-Host "Select comma-separated options, or blank for none"
   if (-not $raw) { return }
+  if ($Platform -eq "codex" -and -not $DryRun) {
+    $probeArgs = $PythonPrefix + @("-B", "-")
+    "import tomlkit" | & $PythonExe @probeArgs
+    if ($LASTEXITCODE -ne 0) {
+      Stop-WithMessage "Codex MCP configuration was not changed. Prepare the selected Onboard Python dependencies first."
+    }
+  }
   $items = $raw -replace "\s", "" -split ","
   foreach ($item in $items) {
     switch ($item) {

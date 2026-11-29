@@ -24,9 +24,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +69,7 @@ _UPGRADE_ROW_KEYS = frozenset({
 _UPGRADE_BIND = ("kind", "target", "before", "desired", "decision")
 _ROW_OPTIONAL = frozenset({
     "mode_before", "mode_after", "windows_acl_digest", "windows_acl_digest_after",
+    "posix_owner", "posix_owner_after",
 })
 _FENCE_BODY_SHA = "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9"
 # v2.2.0-rc.2 AGENTS.project.md plus the producer's separating newline.
@@ -76,6 +80,8 @@ _GLOBAL_KEY = "sbtd-graft"
 _LAUNCHER_NAME = Path(LEGACY_LAUNCHER_RELATIVE).name
 _ENV = {"DO_NOT_TRACK": "1", "DNT": "1"}
 _FLAGS = ("-E", "-s")
+_OMP_PATH_VARS = frozenset({"HOME", "USERPROFILE"})
+_OMP_VAR = re.compile(r"\$\{([^}:]+)(?::-([^}]*))?\}")
 _HOOK_OPERATORS = "();<>|&"
 _HOOK_EVENTS = {
     "session-start": "SessionStart",
@@ -102,6 +108,15 @@ __all__ = [
 ]
 
 
+@dataclass(frozen=True)
+class _OmpObservation:
+    environ: Mapping[str, str]
+    cwds: tuple[Path, ...]
+    config_dir: Path
+    ignore_cwd: bool
+    native_codex: bool
+
+
 def _fail(code: str, message: str) -> None:
     raise ContractError(code, message, exit_code=2)
 
@@ -115,6 +130,7 @@ def _files():
         from sbtd_migration_files import (
             assert_private_file,
             backup_reference,
+            preflight_posix_permissions,
             read_file,
             remove_reference,
             require_private_directory,
@@ -128,6 +144,7 @@ def _files():
     return {
         "assert_private_file": assert_private_file,
         "backup_reference": backup_reference,
+        "preflight_posix_permissions": preflight_posix_permissions,
         "read_file": read_file,
         "remove_reference": remove_reference,
         "require_private_directory": require_private_directory,
@@ -308,12 +325,19 @@ def _snapshot(path: Path) -> dict[str, Any]:
 def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         _fail("invalid-argument", "selections must be a mapping")
-    unknown = set(value) - {"host", "configs", "projects", "vault", "retiring_launchers"}
+    unknown = set(value) - {"host", "configs", "projects", "vault", "retiring_launchers", "omp_environ"}
     if unknown:
         _fail("invalid-argument", "selections contain an unknown field")
     host = value.get("host")
     if host not in {None, "codex", "omp"}:
         _fail("invalid-argument", "retirement host must be codex, omp, or absent")
+    omp_environ = value.get("omp_environ")
+    if omp_environ is not None and (
+        not isinstance(omp_environ, Mapping)
+        or set(omp_environ) - _OMP_PATH_VARS
+        or any(not _abs(item) or "\x00" in item for item in omp_environ.values())
+    ):
+        _fail("invalid-argument", "OMP observation accepts only selected home paths")
     configs = value.get("configs", [])
     projects = value.get("projects", [])
     launchers = value.get("retiring_launchers", [])
@@ -325,7 +349,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         if (
             not isinstance(item, Mapping)
             or not {"role", "path"} <= set(item)
-            or set(item) - {"role", "path", "aliases", "project_local"}
+            or set(item) - {"role", "path", "aliases", "project_local", "omp_cwds", "omp_ignore_cwd"}
         ):
             _fail("invalid-argument", "a selected config must name its role and path")
         role = item.get("role")
@@ -335,6 +359,18 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         project_local = item.get("project_local", False)
         if type(project_local) is not bool:
             _fail("invalid-argument", "project_local must be a boolean")
+        observation = None
+        if omp_environ is not None and (role == "omp-mcp" or role == "codex-mcp" and "omp_cwds" in item):
+            cwds = item.get("omp_cwds", ())
+            ignore_cwd = item.get("omp_ignore_cwd", False)
+            if isinstance(cwds, (str, bytes)) or not isinstance(cwds, Sequence) or type(ignore_cwd) is not bool:
+                _fail("invalid-argument", "OMP observation needs absolute session directories")
+            observation = _OmpObservation(
+                omp_environ, tuple(_as_path(cwd, "OMP session cwd") for cwd in cwds),
+                path.parent, ignore_cwd, host == "codex",
+            )
+        elif "omp_cwds" in item or "omp_ignore_cwd" in item:
+            _fail("invalid-argument", "OMP observation needs a selected environment")
         aliases = item.get("aliases", ())
         if isinstance(aliases, (str, bytes)) or not isinstance(aliases, Sequence):
             _fail("invalid-argument", "selected config aliases must be a list")
@@ -351,7 +387,10 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
             ):
                 _fail("scope-conflict", "a selected config alias does not name the same file")
             parsed_aliases.append(alias)
-        parsed_configs.append({"role": role, "path": path, "aliases": parsed_aliases, "project_local": project_local})
+        parsed_configs.append({
+            "role": role, "path": path, "aliases": parsed_aliases,
+            "project_local": project_local, "omp_observation": observation,
+        })
         seen.append(path)
     parsed_projects = []
     for item in projects:
@@ -407,12 +446,15 @@ def _private_parents(path: Path, vault: Path) -> None:
         require(parent)
 
 
-def _evidence_document(path: Path, vault: Path) -> Any:
+def _evidence_document(path: Path, vault: Path, expected: Mapping[str, Any] | None = None) -> Any:
     _contained(path, vault)
     if os.name == "nt":
         _private_parents(path, vault)
         _files()["assert_private_file"](path)
-    return _strict_json(_read_bytes(path))
+    raw = _read_bytes(path)
+    if expected is not None and expected != {"type": "file", "checksum": _sha(raw)}:
+        _fail("binding-violation", "retirement evidence bytes differ from their bound reference")
+    return _strict_json(raw)
 
 
 def _private_permissions_path(path: Path, private_root: Path) -> Path:
@@ -740,7 +782,7 @@ def _bind_results(
         if declared is not None and operation is None:
             continue
         before, after, backup = (result[key] for key in ("before", "after", "backup_ref"))
-        if before == after or after["type"] != "file":
+        if after["type"] != "file":
             continue
         if backup is not None and isinstance(backup["path"], str) and backup["path"] in known_sources:
             if operation is not None or any(
@@ -754,6 +796,8 @@ def _bind_results(
         if operation is not None and (operation["target"] != spelling or operation["selector"] != selector):
             _fail("binding-violation", "deployment evidence does not match its manifest operation")
         if result["operation_ids"] != [operation_id("deploy", identity, selector)]:
+            continue
+        if before == after:
             continue
         proofs.append({
             "kind": kind,
@@ -910,6 +954,13 @@ def _upgrade_proofs(
         launcher_path = launcher.get("path")
         if isinstance(launcher_path, str) and (not _abs(launcher_path) or ".." in Path(launcher_path).parts):
             launcher_path = None
+        prior_digest, managed_digest = details.get("before_managed_digest"), details.get("managed_digest")
+        replacement = (
+            row["kind"] == "mcp" and row["decision"] == "replace"
+            and row["id"] == resource_id("upgrade-host", spelling)
+            and launcher_path and resource.get("source") == launcher_path
+            and _is_sha256(prior_digest) and _is_sha256(managed_digest)
+        )
         proofs.append({
             "kind": "upgrade-plan-apply",
             "paths": (*paths, *ancestry),
@@ -921,6 +972,7 @@ def _upgrade_proofs(
             "operation": row["decision"],
             "backup_ref": backup,
             "launcher": launcher_path if isinstance(launcher_path, str) else None,
+            **({"mcp_replacement": [launcher_path, prior_digest, managed_digest]} if replacement else {}),
         })
     return proofs
 
@@ -972,7 +1024,8 @@ def _proofs_from_binding(
         results = _operation_results(_evidence_document(Path(paths[0]), vault))
         proofs = _bind_results(results, selections, kind, paths, known_sources, sources)
     elif kind == "manifest-deployment":
-        manifest = _sealed(_evidence_document(Path(paths[0]), vault), "manifest_id")
+        manifest_doc = _evidence_document(Path(paths[0]), vault)
+        manifest = _sealed(manifest_doc, "manifest_id")
         deployment = _sealed(_evidence_document(Path(paths[1]), vault), "deployment_id")
         if deployment.get("manifest_id") != _digest(manifest):
             _fail("binding-violation", "deployment evidence is not bound to its manifest")
@@ -980,6 +1033,10 @@ def _proofs_from_binding(
         proofs = _bind_results(
             _deployment_results(deployment, declared), selections, kind, paths, known_sources, sources, declared,
         )
+        for proof in proofs:
+            if proof["role"] == "agents-fence":
+                proof["fence_manifest"] = manifest_doc
+                proof["fence_vault"] = vault
     else:
         receipt_path = Path(paths[1])
         receipt_document = _evidence_document(receipt_path, vault)
@@ -1053,6 +1110,13 @@ def _abs(value: object) -> bool:
     return isinstance(value, str) and os.path.isabs(value)
 
 
+def _producer_payload(launcher: str, node: str, cli: str) -> bool:
+    return (
+        all(_abs(path) and "\x00" not in path and ".." not in Path(path).parts for path in (launcher, node, cli))
+        and Path(launcher).name == _LAUNCHER_NAME and Path(cli).name == "cli.js"
+    )
+
+
 def _mcp_launcher(key: str, entry: Mapping[str, Any], *, omp: bool) -> str | None:
     """Return the launcher only for the producer argv, never a name-only key."""
     if key != _GLOBAL_KEY and not key.startswith(f"{_GLOBAL_KEY}-"):
@@ -1066,18 +1130,20 @@ def _mcp_launcher(key: str, entry: Mapping[str, Any], *, omp: bool) -> str | Non
     base = {"type", "command", "args", "env"} if omp else {"command", "args", "env"}
     if omp and entry.get("type") != "stdio":
         return None
-    if set(entry) == base and list(args) == [
-        *_FLAGS, args[2] if len(args) > 2 else "", "mcp", "--node", args[5] if len(args) > 5 else "", "--entry", args[7] if len(args) > 7 else "",
-    ] and len(args) == 8 and args[3] == "mcp" and all(_abs(args[index]) for index in (2, 5, 7)):
-        if key == _GLOBAL_KEY:
-            return args[2]
+    if omp and any(_OMP_VAR.search(value) for value in (command, *args)):
         return None
+    if (
+        set(entry) == base and key == _GLOBAL_KEY
+        and len(args) == 8 and args[:2] == list(_FLAGS) and args[3] == "mcp"
+        and args[4::2] == ["--node", "--entry"] and _producer_payload(args[2], args[5], args[7])
+    ):
+        return args[2]
     if set(entry) != base | {"cwd"} or len(args) != 10 or args[:2] != list(_FLAGS) or args[3] != "mcp":
         return None
     if args[4::2] != ["--root", "--node", "--entry"]:
         return None
     root, launcher, node, cli = args[5], args[2], args[7], args[9]
-    if key == _fixed_key(root) and entry.get("cwd") == root and all(_abs(item) for item in (root, launcher, node, cli)):
+    if _abs(root) and entry.get("cwd") == root and key == _fixed_key(root) and _producer_payload(launcher, node, cli):
         return launcher
     return None
 
@@ -1150,7 +1216,10 @@ def _hook_identity(command: str) -> tuple[str, str] | None:
     if flags[0::2] != ["--root", "--node", "--entry", "--event"]:
         return None
     event = flags[7]
-    if event not in _HOOK_EVENTS or not all(_abs(item) for item in (launcher, flags[1], flags[3], flags[5])):
+    if (
+        event not in _HOOK_EVENTS or not _abs(argv[0]) or not _abs(flags[1])
+        or not _producer_payload(launcher, flags[3], flags[5])
+    ):
         return None
     if _hook_dependency_tokens(command) != argv:
         return None
@@ -1318,8 +1387,6 @@ def _strict_groups(groups: Any) -> list[str] | None:
         if hooks is None:
             return None
         commands.extend(hook["command"] for hook in hooks)
-    if len(commands) != len(set(commands)):
-        return None
     return commands
 
 
@@ -1346,7 +1413,7 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
         owned = []
         for event, groups in hooks.items():
             commands = _strict_groups(groups)
-            if not commands or any(not group.get("hooks") for group in groups):
+            if not commands or len(commands) != len(set(commands)) or any(not group.get("hooks") for group in groups):
                 return None
             for command in commands:
                 identity = _hook_identity(command)
@@ -1373,7 +1440,14 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
         current_commands = _strict_groups(current)
         if previous_commands is None or current_commands is None or previous_commands == current_commands:
             return None
-        shared = set(previous_commands).intersection(current_commands)
+        previous_counts, current_counts = Counter(previous_commands), Counter(current_commands)
+        shared = previous_counts.keys() & current_counts.keys()
+        if (
+            any(previous_counts[command] != current_counts[command] for command in shared)
+            or any(count != 1 for counts in (previous_counts, current_counts)
+                   for command, count in counts.items() if command not in shared)
+        ):
+            return None
         if not _same_value(_retained_hook_groups(previous, shared), _retained_hook_groups(current, shared)):
             return None
         for command in current_commands:
@@ -1435,7 +1509,7 @@ def _archived_fence_prefix(raw: bytes) -> bytes | None:
     return prefix if _sha(prefix) == _RC2_FENCE_PREFIX_SHA else None
 
 
-def _attribute_fence(before: bytes | None, after: bytes) -> tuple[list[tuple[str, str]], bool] | None:
+def _retire_fence(before: bytes | None, after: bytes) -> tuple[bytes, bool] | None:
     try:
         text = after.decode("utf-8")
     except UnicodeDecodeError:
@@ -1445,7 +1519,7 @@ def _attribute_fence(before: bytes | None, after: bytes) -> tuple[list[tuple[str
         return None
     start, end = span
     if before is None:
-        return ([("graft-fence", "")], True) if start == 0 and text[end:] == "\n" else None
+        return (b"", True) if start == 0 and text[end:] == "\n" else None
     try:
         original = before.decode("utf-8")
     except UnicodeDecodeError:
@@ -1454,14 +1528,101 @@ def _attribute_fence(before: bytes | None, after: bytes) -> tuple[list[tuple[str
     if before_span is not None:
         left, right = before_span
         if left == start and original[:left] == text[:start] and original[right:] == text[end:]:
-            return [("graft-fence", "")], False
+            return (text[:start] + text[end:]).encode(), False
         return None
     if _FENCE_START in original or _FENCE_END in original:
         return None
     prefix = _producer_prefix(original)
     if start != len(prefix) or text[end:] != "\n" or not text.startswith(prefix):
         return None
-    return [("graft-fence", "")], False
+    return before, False
+
+
+def _pause_stripped_body(original: bytes) -> bytes | None:
+    from sbtd_migration_plan import _PAUSE_ASSET
+
+    pause = _read_bytes(_PAUSE_ASSET)
+    return original[len(pause):].removeprefix(b"\n") if original.startswith(pause) else None
+
+
+def _signed_fence_source(
+    manifest: Mapping[str, Any], target: str, before: Mapping[str, Any], vault: Path,
+) -> dict[str, Any] | None:
+    from sbtd_migration_plan import _verify_successor_predecessor
+
+    payload = manifest["payload"]
+    successor = payload.get("successor")
+    if successor is not None:
+        try:
+            for key in ("manifest_ref", "apply_receipt_ref"):
+                ref = successor[key]
+                path = _as_path(ref["path"], "predecessor evidence")
+                _evidence_document(path, vault, ref["state"])
+            origin, _receipt = _verify_successor_predecessor(manifest)
+            payload = origin["payload"]
+        except (ContractError, KeyError, TypeError):
+            return None
+    approval = payload.get("routing_approvals")
+    if not isinstance(approval, dict) or set(approval) != {"path", "state"} or _state(approval["state"]) is None:
+        return None
+    rows = [
+        operation for root, operation in _stage_rows(payload, "operations")
+        if root == str(Path(target).parent) and isinstance(operation, dict) and operation.get("target") == target
+        and operation.get("phase") == "apply" and operation.get("selector") == "approved-routing-replacement"
+    ]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    resource = resource_id("markdown", target)
+    change = row.get("change")
+    candidate = change.get("source_ref") if isinstance(change, dict) else None
+    requirement = row.get("before_requirement")
+    prior = _state(requirement.get("state")) if isinstance(requirement, dict) else None
+    if (
+        row.get("owner_kind") != "markdown" or row.get("resource_id") != resource
+        or row.get("operation_id") != operation_id("apply", resource, "approved-routing-replacement")
+        or not isinstance(candidate, dict) or set(candidate) != {"path", "state"}
+        or candidate["state"] != before
+        or prior is None or prior["type"] != "file" or requirement != {"kind": "state", "state": prior}
+        or change != {"kind": "copy-file", "source_ref": candidate}
+        or row.get("ownership") != {
+            "kind": "approved-candidate", "reference": candidate, "approval_ref": approval, "role": "demo-project",
+        }
+    ):
+        return None
+    return {"approval": approval, "candidate": candidate, "prior": prior, "vault": str(vault)}
+
+
+def _signed_fence_body(
+    original: bytes, target: str, source: Mapping[str, Any], *, vault: Path | None = None,
+) -> bytes | None:
+    from sbtd_migration_plan import _verify_routing_approval_signature
+
+    approval = source["approval"]
+    root = _as_path(source["vault"], "approval vault")
+    if vault is not None and root != vault:
+        _fail("scope-conflict", "the routing approval is not in the selected vault")
+    root = _files()["require_private_directory"](root)
+    document = _evidence_document(_as_path(approval["path"], "routing approval"), root, approval["state"])
+    if (
+        not isinstance(document, dict) or set(document) != {"schema_version", "items", "signature"}
+        or type(document["schema_version"]) is not int or document["schema_version"] != 1
+        or not isinstance(document["items"], list)
+    ):
+        return None
+    _verify_routing_approval_signature(document)
+    rows = [row for row in document["items"] if isinstance(row, dict) and row.get("target_path") == target]
+    candidate = source["candidate"]
+    if (
+        len(rows) != 1 or set(rows[0]) != {"role", "target_path", "before", "candidate_ref", "basis"}
+        or rows[0]["role"] != "demo-project" or rows[0]["candidate_ref"] != candidate
+        or rows[0]["before"] != source["prior"]
+        or not isinstance(rows[0]["basis"], str) or not rows[0]["basis"].strip()
+        or candidate["state"] != {"type": "file", "checksum": _sha(original)}
+    ):
+        return None
+    # The retained original already proves the candidate bytes; never open the archival candidate pathname.
+    return _pause_stripped_body(original)
 
 
 def _item(
@@ -1493,7 +1654,7 @@ def _item(
     if presence == "absent":
         status = "dangling"
     writable = write and ownership == "proven" and isinstance(mode, str)
-    at_risk = bool(launcher) and not writable and (points or presence == "absent")
+    at_risk = not writable and (points or presence == "absent")
     return {
         "id": _digest([role, path, entry]),
         "role": role,
@@ -1517,6 +1678,8 @@ def _item(
         "backup_ref": backup_ref if writable else None,
         **({"backup_copy": evidence["backup_copy"]}
            if writable and evidence and "backup_copy" in evidence else {}),
+        **({key: evidence[key] for key in ("mcp_replacement", "fence_approval") if key in evidence}
+           if writable and evidence else {}),
         "evidence_kind": None if evidence is None else evidence["kind"],
         "evidence_paths": [] if evidence is None else list(evidence["paths"]),
         "body_policy": body,
@@ -1525,34 +1688,72 @@ def _item(
     }
 
 
-def _proof_for(proofs: Sequence[Mapping[str, Any]], target: str) -> Mapping[str, Any] | None:
-    matched = [item for item in proofs if item["target"] == target]
-    if not matched:
-        return None
-    first = matched[0]
-    if any(any(proof[key] != first[key] for key in ("role", "before", "after", "operation")) for proof in matched[1:]):
-        return {"conflict": True}
+def _equivalent_proof(matched: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     if len({proof["launcher"] for proof in matched if proof.get("launcher")}) > 1:
-        return {"conflict": True}
+        return None
+    if len({tuple(proof["mcp_replacement"]) for proof in matched if proof.get("mcp_replacement")}) > 1:
+        return None
     if any(proof.get("backup_copy") for proof in matched) and len({
         proof["backup_copy"]["source_id"] if "backup_copy" in proof else _digest(proof["backup_ref"]["path"])
         for proof in matched
     }) > 1:
+        return None
+    # Use the stricter binding when equivalent evidence omits a launcher or record digest.
+    return min(matched, key=lambda proof: (
+        not proof.get("mcp_replacement"), not proof.get("launcher"), proof["kind"], proof["paths"],
+    ))
+
+
+def _proof_for(proofs: Sequence[Mapping[str, Any]], target: str) -> Mapping[str, Any] | None:
+    transitions: dict[tuple, list[Mapping[str, Any]]] = {}
+    for proof in proofs:
+        if proof["target"] == target:
+            key = (proof["role"], proof["operation"], proof["before"]["checksum"], proof["after"]["checksum"])
+            transitions.setdefault(key, []).append(proof)
+    if not transitions:
+        return None
+    steps = []
+    for group in transitions.values():
+        step = _equivalent_proof(group)
+        if step is None:
+            return {"conflict": True}
+        steps.append(step)
+    if len(steps) == 1:
+        return steps[0]
+    # Multiple hook runs may extend one file. Consume every edge of one unique,
+    # acyclic chain; a fork, merge, disconnected edge or cycle proves nothing.
+    before = {step["before"]["checksum"]: step for step in steps}
+    after = {step["after"]["checksum"] for step in steps}
+    starts = before.keys() - after
+    if (
+        any(step["role"] != "codex-hooks" for step in steps)
+        or len(before) != len(steps) or len(after) != len(steps) or len(starts) != 1
+    ):
         return {"conflict": True}
-    # Use the stricter binding when equivalent evidence omits a launcher.
-    return min(matched, key=lambda proof: (not proof.get("launcher"), proof["kind"], proof["paths"]))
+    chain = []
+    current = starts.pop()
+    while current in before:
+        step = before.pop(current)
+        chain.append(step)
+        current = step["after"]["checksum"]
+    if before:
+        return {"conflict": True}
+    return {
+        **chain[0],
+        "after": chain[-1]["after"],
+        "paths": tuple(dict.fromkeys(path for step in chain for path in step["paths"])),
+        "chain": chain,
+    }
 
 
 def _launcher_paths(launcher: str) -> set[str]:
     """Alternate spellings for dependency reporting only; never a file authority."""
     if not _abs(launcher) or "\x00" in launcher:
         return set()
-    paths = {os.path.normpath(launcher)}
     try:
-        paths.add(os.path.realpath(launcher))
+        return {os.path.realpath(launcher)}
     except (OSError, ValueError, RuntimeError):
-        pass
-    return paths
+        return {os.path.normpath(launcher)}
 
 
 def _retiring_paths(launchers: Sequence[str]) -> set[str]:
@@ -1564,8 +1765,11 @@ def _matching_launcher_path(paths: set[str], retiring: set[str]) -> bool:
         return True
     for path in paths:
         for target in retiring:
+            if path.casefold() != target.casefold():
+                continue
             try:
-                if os.path.samefile(path, target):
+                left, right = os.stat(path), os.stat(target)
+                if left.st_nlink == right.st_nlink == 1 and left.st_ino and os.path.samestat(left, right):
                     return True
             except (OSError, ValueError):
                 continue
@@ -1592,10 +1796,64 @@ def _points_at_retiring(launcher: str, retiring: set[str]) -> bool:
     return bool(retiring) and _matching_launcher_path(_launcher_paths(launcher), retiring)
 
 
-def _watch(raw: bytes, role: str, retiring: set[str]) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
+    if not isinstance(value, str):
+        return None
+
+    def substitute(match: re.Match[str]) -> str:
+        name, fallback = match.groups()
+        if name not in _OMP_PATH_VARS or (name not in environ and fallback is None):
+            raise ValueError
+        return environ.get(name, fallback) if fallback is not None else environ[name]
+
+    try:
+        return _OMP_VAR.sub(substitute, value)
+    except ValueError:
+        return None
+
+
+def _omp_dependency(
+    entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *, inherited_codex: bool,
+) -> tuple[str | None, bool]:
+    """Resolve only launch tokens, using no ambient environment or shell."""
+    if entry.get("type") in ("http", "sse") or (inherited_codex and entry.get("url")):
+        return None, False
+    args = entry.get("args")
+    command = entry.get("command")
+    values = [command, *(args if isinstance(args, list) else ())]
+    cwd = None if observation.ignore_cwd else entry.get("cwd")
+    unresolved = False
+    if inherited_codex:
+        # This provider roots relative cwd and ./ commands at the TOML file,
+        # but passes args through to the actual session cwd.
+        if isinstance(cwd, str):
+            cwd = os.path.normpath(observation.config_dir / cwd)
+        if isinstance(command, str) and command.startswith(("./", "../", ".\\", "..\\")):
+            values[0] = os.path.normpath(Path(cwd or observation.config_dir) / command)
+    else:
+        expanded = [_omp_path(value, observation.environ) for value in values]
+        unresolved = any(value is None and isinstance(raw, str) for value, raw in zip(expanded, values, strict=True))
+        values = expanded
+        if isinstance(cwd, str):
+            cwd = _omp_path(cwd, observation.environ)
+            unresolved |= cwd is None and any(isinstance(value, str) and not _abs(value) for value in values)
+
+    launcher = _launcher_token(values, retiring, cwd=cwd)
+    if launcher is None and not _abs(cwd):
+        for root in observation.cwds:
+            base = os.path.normpath(root / (cwd if isinstance(cwd, str) else ""))
+            launcher = _launcher_token(values, retiring, cwd=base)
+            if launcher is not None:
+                break
+    return launcher, unresolved
+
+
+def _watch(
+    raw: bytes, role: str, retiring: set[str], *, observation: _OmpObservation | None = None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     """Split producer-shaped launchers from token hits. A name is not ownership."""
     recognized: list[tuple[str, str]] = []
-    pointed: list[tuple[str, str]] = []
+    pointed: list[tuple[str, str | None]] = []
     if role == "agents-fence":
         return recognized, pointed
     if role == "codex-hooks":
@@ -1620,6 +1878,12 @@ def _watch(raw: bytes, role: str, retiring: set[str]) -> tuple[list[tuple[str, s
         if launcher:
             recognized.append((key, launcher))
             continue
+        if observation is not None:
+            launcher, unresolved = _omp_dependency(plain, retiring, observation, inherited_codex=not omp)
+            if launcher is not None or unresolved:
+                pointed.append((key, launcher))
+            if launcher is not None or unresolved or not observation.native_codex:
+                continue
         values = [plain.get("command")]
         args = plain.get("args")
         if isinstance(args, list):
@@ -1649,6 +1913,10 @@ def _json_drop(raw: bytes, table: str, keys: Sequence[str]) -> bytes | None:
     servers = {key: value for key, value in document[table].items() if key not in set(keys)}
     if servers:
         edited[table] = servers
+    return _json_like(raw, document, edited)
+
+
+def _json_like(raw: bytes, document: Mapping[str, Any], edited: Mapping[str, Any]) -> bytes | None:
     if canonical_json_bytes(document) == raw:
         return canonical_json_bytes(edited)
     text = json.dumps(document, indent=2, ensure_ascii=False)
@@ -1689,6 +1957,23 @@ def _toml_drop(raw: bytes, table: str, keys: Sequence[str]) -> bytes | None:
     return rendered
 
 
+def _drop_hooks(raw: bytes, keys: Sequence[str]) -> bytes | None:
+    document = _json_document(raw)
+    hooks = document["hooks"]
+    removed = set(keys)
+    edited = dict(document)
+    edited["hooks"] = {}
+    for event, groups in hooks.items():
+        commands = _strict_groups(groups)
+        if commands is None:
+            return None
+        kept = {command for command in commands if _hook_entry(event, command) not in removed}
+        remaining = _retained_hook_groups(groups, kept)
+        if remaining or not groups:
+            edited["hooks"][event] = remaining
+    return _json_like(raw, document, edited)
+
+
 def _selective_remove(live: bytes, role: str, keys: Sequence[str]) -> bytes | None:
     if role == "omp-mcp":
         return _json_drop(live, "mcpServers", keys)
@@ -1699,11 +1984,8 @@ def _selective_remove(live: bytes, role: str, keys: Sequence[str]) -> bytes | No
 
 def _safe_retired(
     original: bytes, live: bytes, role: str, keys: Sequence[str], retiring: set[str],
+    *, replacement: Any = None,
 ) -> bytes | None:
-    if role == "agents-fence":
-        if _FENCE_START.encode() in original or _FENCE_END.encode() in original:
-            return None
-        return original
     recognized_live, _ = _watch(live, role, retiring)
     live_entries = set(recognized_live)
 
@@ -1714,15 +1996,56 @@ def _safe_retired(
             for entry, launcher in recognized
         ))
 
-    if safe(original):
+    replace_key = False
+    if role in {"omp-mcp", "codex-mcp"}:
+        omp = role == "omp-mcp"
+        parse = _json_document if omp else _toml_document
+        previous_document = parse(original)
+        previous = _servers(previous_document, omp=omp)
+        replace_key = bool(previous.keys() & set(keys))
+        if replace_key:
+            # Only the rc.2 upgrade producer could replace a proven global key.
+            # Its two record digests identify the exact old and new records.
+            if (
+                not isinstance(replacement, list) or len(replacement) != 3 or set(keys) != {_GLOBAL_KEY}
+                or any(key.startswith(f"{_GLOBAL_KEY}-") for key in previous)
+            ):
+                return None
+            old = previous[_GLOBAL_KEY]
+            new = _servers(parse(live), omp=omp)[_GLOBAL_KEY]
+            launcher = _mcp_launcher(_GLOBAL_KEY, new, omp=omp)
+            if not isinstance(old, dict) or not launcher or replacement != [launcher, _digest(old), _digest(new)]:
+                return None
+            if omp:
+                # Match rc.2's prior-record constraints before ignoring fields
+                # it already replaced. These fields never confer live ownership.
+                enabled = old.get("enabled")
+                if isinstance(enabled, str):
+                    enabled = {"true": True, "1": True, "false": False, "0": False}.get(enabled.lower(), enabled)
+                disabled = previous_document.get("disabledServers") or []
+                forced = previous_document.get("enabledServers") or []
+                if (
+                    any(old.get(field) is not None for field in ("cwd", "auth", "oauth", "envPolicy"))
+                    or old.get("requestIdFormat", "number") != "number" or old.get("envLiteralKeys", []) != []
+                    or (enabled is not None and type(enabled) is not bool)
+                    or not isinstance(disabled, list) or _GLOBAL_KEY in disabled
+                    or not isinstance(forced, list) or (enabled is False and _GLOBAL_KEY not in forced)
+                ):
+                    return None
+                old = {
+                    "type": old.get("type", "stdio"),
+                    **{field: old.get(field) for field in ("command", "args", "env")},
+                }
+            old_launcher = _mcp_launcher(_GLOBAL_KEY, old, omp=omp)
+            if not old_launcher or (not omp and (
+                Path(launcher).parent.name != "scripts"
+                or not Path(old_launcher).is_relative_to(Path(launcher).parent.parent)
+            )):
+                return None
+
+    if not replace_key and safe(original):
         return original
-    if role not in {"omp-mcp", "codex-mcp"}:
-        return None
-    document = _json_document(original) if role == "omp-mcp" else _toml_document(original)
-    if any(key in _servers(document, omp=role == "omp-mcp") for key in keys):
-        # Removing a replacement would discard a prior entry, not just the owned addition.
-        return None
-    rendered = _selective_remove(live, role, keys)
+    rendered = _drop_hooks(live, keys) if role == "codex-hooks" else _selective_remove(live, role, keys)
     return rendered if rendered is not None and rendered != live and safe(rendered) else None
 
 
@@ -1730,8 +2053,6 @@ def _retired_from_candidate(original: bytes, live: bytes, candidate: Mapping[str
     role = _host_role(candidate)
     if role == "codex-hooks":
         attributed = _attribute_hooks(original, live)
-    elif role == "agents-fence":
-        attributed = _attribute_fence(original, live)
     else:
         attributed = _attribute_mcp(original, live, omp=role == "omp-mcp", toml=role == "codex-mcp")
     if not attributed or attributed[1]:
@@ -1740,7 +2061,8 @@ def _retired_from_candidate(original: bytes, live: bytes, candidate: Mapping[str
     if set(keys) != {entry for entry, _launcher in attributed[0]}:
         _fail("binding-violation", "retirement candidate entries differ from the proved changes")
     retiring = _retiring_paths(candidate.get("retiring_launchers", []))
-    rendered = _safe_retired(original, live, role, keys, retiring)
+    replacement = candidate.get("mcp_replacement") if candidate.get("evidence_kind") == "upgrade-plan-apply" else None
+    rendered = _safe_retired(original, live, role, keys, retiring, replacement=replacement)
     if rendered is None:
         _fail("unsupported-operation", "retirement would leave or restore obsolete Graft instructions or a launcher dependency")
     return rendered
@@ -1755,28 +2077,50 @@ def _classify_file(
     errors: list[dict[str, str]],
     *,
     project_local: bool = False,
+    observation: _OmpObservation | None = None,
 ) -> list[dict[str, Any]]:
     mode = _mode(path)
     live = {"type": "file", "checksum": _sha(raw)}
     toml = role == "codex-mcp"
     omp = role == "omp-mcp"
     original = None
-    archived_prefix = None
+    fence = None
     if proof and proof.get("backup_ref"):
         original = _read_bytes(_proof_backup_path(proof, path))
         if _sha(original) != proof["before"]["checksum"] or proof["backup_ref"]["state"] != proof["before"]:
             proof = {"conflict": True}
     if role == "codex-hooks":
         attributed = _attribute_hooks(original, raw)
+        if proof and proof.get("chain") and proof["after"] == live:
+            previous = original
+            for step in proof["chain"][1:]:
+                intermediate = _read_proof_backup(step, path)
+                if _attribute_hooks(previous, intermediate) is None:
+                    proof = {"conflict": True}
+                    break
+                previous = intermediate
+            if not proof.get("conflict") and _attribute_hooks(previous, raw) is None:
+                proof = {"conflict": True}
     elif role == "agents-fence":
-        attributed = _attribute_fence(original, raw)
-        if (
-            attributed is None and proof and not proof.get("conflict")
-            and proof["kind"] == "manifest-deployment" and proof["before"]["type"] == "absent"
-        ):
-            archived_prefix = _archived_fence_prefix(raw)
-            if archived_prefix is not None:
-                attributed = [("graft-fence", "")], False
+        fence = _retire_fence(original, raw)
+        if fence is None and proof and proof.get("fence_manifest") and proof["after"] == live:
+            manifest = proof["fence_manifest"]
+            if manifest["payload"].get("followup") is None:
+                template = _archived_fence_prefix(raw)
+                if template is not None:
+                    fence = template, False
+                elif original is not None:
+                    body = _pause_stripped_body(original)
+                    projected = None if body is None else _retire_fence(body, raw)
+                    if projected is not None:
+                        try:
+                            source = _signed_fence_source(manifest, str(path), proof["before"], proof["fence_vault"])
+                            if source is not None and _signed_fence_body(original, str(path), source) == body:
+                                fence = projected
+                                proof = {**proof, "fence_approval": source}
+                        except ContractError:
+                            proof = {"conflict": True}
+        attributed = None if fence is None else ([("graft-fence", "")], fence[1])
     else:
         attributed = _attribute_mcp(original, raw, omp=omp, toml=toml)
     entries = attributed[0] if attributed else []
@@ -1788,16 +2132,19 @@ def _classify_file(
         and entries
         and (proof["before"]["type"] == "absent" or original is not None)
     )
-    if original is None and not created_only and archived_prefix is None:
+    if original is None and not created_only and fence is None:
         proven = False
-    file_safe = archived_prefix
+    file_safe = None if fence is None else fence[0]
     replay_blocked = False
-    if proven and original is not None and not created_only:
-        file_safe = _safe_retired(original, raw, role, [entry for entry, _launcher in entries], retiring)
+    if proven and original is not None and not created_only and role != "agents-fence":
+        file_safe = _safe_retired(
+            original, raw, role, [entry for entry, _launcher in entries], retiring,
+            replacement=proof.get("mcp_replacement"),
+        )
         if file_safe is None:
             replay_blocked = True
             proven = False
-    recognized_live, pointed = _watch(raw, role, retiring)
+    recognized_live, pointed = _watch(raw, role, retiring, observation=observation)
     shown = {entry: launcher for entry, launcher in recognized_live}
     shown.update({entry: launcher for entry, launcher in pointed})
     recognized_names = {entry for entry, _launcher in entries}
@@ -1813,9 +2160,13 @@ def _classify_file(
         entry for entry, launcher in entries
         if proven and (not upgrade_launcher or not launcher or upgrade_launcher == launcher)
     }
-    # A file is only retired as a unit. No entry can be retired if a sibling
-    # prevents the file edit, even when this entry's ownership was proven.
-    whole_file_writable = writable == shown.keys()
+    unresolved = {entry for entry, launcher in pointed if launcher is None}
+    risks = (unresolved if retiring else set()) | {
+        entry for entry, launcher in shown.items()
+        if launcher and (_points_at_retiring(launcher, retiring) or _presence(launcher) == "absent")
+    }
+    # One atomic edit may preserve safe unowned siblings, never a live unsafe dependency.
+    whole_file_writable = not (risks - writable)
     acl_digest = None
     if os.name == "nt" and writable and whole_file_writable:
         try:
@@ -1839,14 +2190,13 @@ def _classify_file(
             status, reason = "not-verified", "retirement evidence disagrees or does not match the retained original"
         elif replay_blocked:
             status = "unproven"
-            reason = (
-                "retirement would restore obsolete Graft fence instructions" if role == "agents-fence" else
-                "retirement would leave or restore an older launcher dependency"
-            )
+            reason = "retirement would leave or restore an older launcher dependency"
+        elif entry in unresolved:
+            status, reason = "unproven", "an OMP launch path could not be resolved safely"
         else:
             status, reason = "unproven", "no attributable managed change was proven"
         if this_write and not whole_file_writable:
-            reason = "another entry in this file is not attributable"
+            reason = "another entry in this file has an unproven launcher dependency"
         if this_write and whole_file_writable and os.name == "nt" and acl_digest is None:
             reason = "the Windows permissions could not be verified"
         action = "remove-file" if this_write and created_only else "edit" if this_write else None
@@ -1863,7 +2213,7 @@ def _classify_file(
             evidence=None if not this_write or not proof or proof.get("conflict") else proof,
             recognized=entry in recognized_names,
             body="remove" if action == "remove-file" else "preserve",
-            points=_points_at_retiring(launcher, retiring),
+            points=entry in risks,
             backup_ref=None if not this_write or not proof or proof.get("conflict") else proof.get("backup_ref"),
         ))
     return items
@@ -1942,7 +2292,7 @@ def inspect_retirement(
             items.extend(_classify_file(
                 config["path"], config["role"], raw,
                 None if config["project_local"] else _proof_for(proofs, str(config["path"])),
-                retiring, errors, project_local=config["project_local"],
+                retiring, errors, project_local=config["project_local"], observation=config["omp_observation"],
             ))
         except ContractError as error:
             if error.code != "invalid-config":
@@ -2016,12 +2366,14 @@ def _candidate(group: Sequence[Mapping[str, Any]], launchers: Sequence[str]) -> 
         "mode": first.get("mode"),
         "identity_before": identity,
         **({"windows_acl_digest": acl_digest} if os.name == "nt" else {}),
+        **({"posix_owner": [observed.st_uid, observed.st_gid]} if os.name == "posix" else {}),
         **({"retiring_launchers": list(launchers)} if launchers else {}),
         "before": first.get("before"),
         "desired": first.get("desired"),
         "recorded_after": first.get("recorded_after"),
         "backup_ref": first.get("backup_ref"),
         **({"backup_copy": first["backup_copy"]} if "backup_copy" in first else {}),
+        **({key: first[key] for key in ("mcp_replacement", "fence_approval") if key in first}),
         "evidence_kind": first.get("evidence_kind"),
         "evidence_paths": list(first.get("evidence_paths") or []),
         "reason": first.get("reason"),
@@ -2045,14 +2397,19 @@ def render_candidates(report: Mapping[str, Any], *, purpose: str) -> dict[str, A
     drifted = False
     drifted_items: list[Mapping[str, Any]] = []
     for group in grouped.values():
-        if not all(item.get("write_authority") is True for item in group):
+        writable = [item for item in group if item.get("write_authority") is True]
+        unchanged = [item for item in group if item.get("write_authority") is not True]
+        if not writable or (unchanged and (
+            writable[0].get("action") == "remove-file" or any(item.get("at_risk") for item in unchanged)
+        )):
             preserved.extend(group)
             continue
-        candidate = _candidate(group, report.get("retiring_launchers") or [])
+        preserved.extend(unchanged)
+        candidate = _candidate(writable, report.get("retiring_launchers") or [])
         if candidate is None:
             drifted = True
-            preserved.extend(group)
-            drifted_items.extend(group)
+            preserved.extend(writable)
+            drifted_items.extend(writable)
             continue
         candidates.append(candidate)
     errors = list(report.get("errors") or [])
@@ -2118,18 +2475,28 @@ def render_candidate_bytes(
         _fail("unsupported-operation", "a created file is removed, not rewritten empty")
     if (candidate.get("before") or {}).get("checksum") != _sha(bytes(raw)):
         _fail("state-conflict", "live bytes differ from the captured candidate")
-    if candidate.get("backup_ref") is None:
-        rendered = None
-        if (
-            candidate.get("evidence_kind") == "manifest-deployment"
-            and candidate.get("entries") == [{"role": "agents-fence", "entry": "graft-fence"}]
-        ):
-            rendered = _archived_fence_prefix(bytes(raw))
-        if rendered is None:
-            _fail("ownership-conflict", "retirement has no attributable fence or retained original")
-    else:
+    raw = bytes(raw)
+    original = None
+    if candidate.get("backup_ref") is not None:
         original = _read_proof_backup(candidate, Path(candidate["path"]), vault)
-        rendered = _retired_from_candidate(original, bytes(raw), candidate)
+    if _host_role(candidate) == "agents-fence":
+        source = candidate.get("fence_approval")
+        base = original if source is None or original is None else _signed_fence_body(
+            original, candidate["path"], source, vault=vault,
+        )
+        edit = _retire_fence(base, raw)
+        rendered = None if edit is None or edit[1] else edit[0]
+        if rendered is None and source is None and candidate.get("evidence_kind") == "manifest-deployment":
+            rendered = _archived_fence_prefix(raw)
+        if (
+            rendered is None
+            or candidate.get("entries") != [{"role": "agents-fence", "entry": "graft-fence"}]
+        ):
+            _fail("ownership-conflict", "retirement has no attributable fence")
+    elif original is None:
+        _fail("ownership-conflict", "retirement requires a retained original")
+    else:
+        rendered = _retired_from_candidate(original, raw, candidate)
     if (candidate.get("desired") or {}).get("checksum") != _sha(rendered):
         _fail("unsupported-operation", "removal would not preserve the retained original bytes")
     return rendered
@@ -2146,8 +2513,7 @@ def retirement_file_bytes(*, report: Mapping[str, Any], purpose: str, target: st
         _fail("invalid-argument", "retirement rendering requires live bytes")
     view = render_candidates(report, purpose=purpose)
     candidate = next((item for item in view["candidates"] if item.get("path") == target), None)
-    items = [item for item in report.get("items", []) if isinstance(item, Mapping) and item.get("path") == target]
-    if candidate is None or not items or any(not item.get("write_authority") for item in items):
+    if candidate is None:
         _fail("ownership-conflict", "a target has an entry without write authority")
     return render_candidate_bytes(before, candidate)
 
@@ -2170,6 +2536,16 @@ def _same_file(left: Path, right: Path) -> bool:
         return False
 
 
+def _is_posix_owner(value: Any) -> bool:
+    return isinstance(value, list) and len(value) == 2 and all(type(item) is int and item >= 0 for item in value)
+
+
+def _require_posix_owner(value: Any) -> list[int]:
+    if not _is_posix_owner(value):
+        _fail("posix-ownership-unrecorded", "retirement requires the original POSIX owner and group")
+    return value
+
+
 def backup_candidate(
     candidate: Mapping[str, Any], *, destination: Path, vault: Path,
 ) -> dict[str, Any]:
@@ -2185,6 +2561,11 @@ def backup_candidate(
     if os.name == "nt":
         destination = _private_permissions_path(destination, vault)
         raw = capture_windows_permissions(target, candidate.get("windows_acl_digest"))
+    elif os.name == "posix":
+        owner = _require_posix_owner(candidate.get("posix_owner"))
+        if owner != [observed.st_uid, observed.st_gid]:
+            _fail("state-conflict", "captured owner or group changed since planning")
+        files["preflight_posix_permissions"](target, tuple(owner), int(mode, 8))
     _candidate_stat(candidate, target)
     backup = files["backup_reference"]({"path": str(target), "state": state}, destination, private_root=vault)
     _assert_backup(backup, state, mode, vault, target)
@@ -2223,6 +2604,11 @@ def _candidate_binding(
         _require_windows_digest(acl_digest)
         if candidate.get("windows_acl_digest") != acl_digest:
             _fail("state-conflict", "expected Windows ACL does not match the captured candidate")
+    owner = None
+    if os.name == "posix":
+        owner = _require_posix_owner(candidate.get("posix_owner"))
+        if "posix_owner" in expected and not _same_value(expected["posix_owner"], owner):
+            _fail("state-conflict", "expected POSIX owner or group does not match the candidate")
     action = candidate.get("action")
     if action not in {"remove-file", "edit"}:
         _fail("unsupported-operation", "retirement candidate action is not recognized")
@@ -2254,6 +2640,10 @@ def _candidate_binding(
             "windows_acl_digest": acl_digest,
             "windows_acl_digest_after": None if action == "remove-file" else acl_digest,
         } if os.name == "nt" else {}),
+        **({
+            "posix_owner": owner,
+            "posix_owner_after": None if action == "remove-file" else owner,
+        } if owner is not None else {}),
         "backup_ref": {"path": str(backup_path), "state": state},
         "action": action,
     }
@@ -2385,9 +2775,12 @@ def _journal(
 
 def _original_matches(target: Path, binding: Mapping[str, Any], identity: list[int] | None) -> bool:
     try:
-        if identity is None or _file_identity(target) != identity:
+        observed = _file_stat(target)
+        if observed is None or identity != _stat_identity(observed):
             return False
-        if _snapshot(target) != binding["before"] or _mode(target) != binding["mode_before"]:
+        if _snapshot(target) != binding["before"] or f"{stat.S_IMODE(observed.st_mode):04o}" != binding["mode_before"]:
+            return False
+        if os.name == "posix" and not _same_value(binding.get("posix_owner"), [observed.st_uid, observed.st_gid]):
             return False
         if os.name == "nt":
             capture_windows_permissions(target, binding["windows_acl_digest"])
@@ -2483,6 +2876,8 @@ def apply_candidate(
         _fail("state-conflict", "captured bytes or mode changed since planning")
     if intent is None and backup_path is None:
         backup_candidate(candidate, destination=Path(binding["backup_ref"]["path"]), vault=vault)
+    elif os.name == "posix" and binding["action"] == "remove-file":
+        files["preflight_posix_permissions"](target, tuple(binding["posix_owner"]), int(binding["mode_before"], 8))
     retained = _verified_backup(binding, vault, target)
     action, state, mode = (binding[key] for key in ("action", "before", "mode_before"))
     rendered = None if action == "remove-file" else render_candidate_bytes(files["read_file"](target, state), candidate, vault=vault)
@@ -2502,6 +2897,8 @@ def apply_candidate(
         native_options = _publication_guard(target, observed, mode, binding.get("windows_acl_digest"))
         if os.name == "nt" and action == "edit":
             native_options.update(windows_permissions=retained, windows_mode=int(mode, 8))
+        elif os.name == "posix" and action == "edit":
+            native_options["posix_owner"] = tuple(binding["posix_owner"])
         if action == "remove-file":
             files["remove_reference"](target, state, scope=scope, **native_options)
         else:
@@ -2570,14 +2967,24 @@ def _matches_after(target: Path, payload: Mapping[str, Any]) -> bool:
         or payload.get("mode_after") != (None if after["type"] == "absent" else payload.get("mode_before"))
     ):
         return False
+    if os.name == "posix" and (
+        not _is_posix_owner(payload.get("posix_owner"))
+        or "posix_owner_after" not in payload
+        or not _same_value(payload["posix_owner_after"], None if after["type"] == "absent" else payload["posix_owner"])
+    ):
+        return False
     if after["type"] == "absent":
         return _walk(target) == "absent" and not _alias(target) and payload.get("mode_after") is None
-    identity = _file_identity(target)
-    if identity is None or _snapshot(target) != after or _mode(target) != payload.get("mode_after"):
+    observed = _file_stat(target)
+    if (
+        observed is None or _snapshot(target) != after
+        or f"{stat.S_IMODE(observed.st_mode):04o}" != payload.get("mode_after")
+        or (os.name == "posix" and payload["posix_owner_after"] != [observed.st_uid, observed.st_gid])
+    ):
         return False
     if os.name == "nt":
         capture_windows_permissions(target, acl_digest)
-    return identity == _file_identity(target)
+    return _stat_identity(observed) == _file_identity(target)
 
 
 def _apply_row(
@@ -2595,6 +3002,7 @@ def _apply_row(
         "mode_before": payload.get("mode_before"),
         "mode_after": payload.get("mode_after"),
         **({key: payload[key] for key in ("windows_acl_digest", "windows_acl_digest_after")} if os.name == "nt" else {}),
+        **({key: payload[key] for key in ("posix_owner", "posix_owner_after")} if os.name == "posix" else {}),
         "backup_ref": payload.get("backup_ref"),
         "historical_mode": "unknown",
         "mode_scope": "lstat-imode",
@@ -2636,6 +3044,7 @@ def restore_candidate(
         _fail("binding-violation", "retirement receipt is not bound to the allowed resource")
     if not isinstance(payload.get("mode_before"), str):
         _fail("state-conflict", "retirement recovery has no recorded mode")
+    owner = _require_posix_owner(payload.get("posix_owner")) if os.name == "posix" else None
     after = payload.get("after")
     if (
         not isinstance(after, dict)
@@ -2644,6 +3053,7 @@ def restore_candidate(
         or expected.get("checksum") != after.get("checksum")
         or expected.get("mode") != payload.get("mode_after")
         or (os.name == "nt" and expected.get("windows_acl_digest") != payload.get("windows_acl_digest_after"))
+        or (owner is not None and "posix_owner" in expected and not _same_value(expected["posix_owner"], owner))
     ):
         _fail("state-conflict", "restore expected state does not match the receipt")
     native_options = {}
@@ -2657,14 +3067,18 @@ def restore_candidate(
     mode = int(payload["mode_before"], 8)
     if os.name == "nt":
         native_options.update(windows_permissions=retained, windows_mode=mode)
-    else:
-        native_options["posix_mode"] = mode
+    elif owner is not None:
+        native_options.update(posix_mode=mode, posix_owner=tuple(owner))
     original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"])
     files["write_file"](allowed, original, after, scope=scope, **native_options)
     if os.name == "nt":
         capture_windows_permissions(allowed, payload["windows_acl_digest"])
     restored = _snapshot(allowed)
     restored_mode = _mode(allowed)
+    if owner is not None:
+        observed = _file_stat(allowed)
+        if observed is None or [observed.st_uid, observed.st_gid] != owner:
+            _fail("state-conflict", "restored owner or group differs from the retained original")
     if restored != payload["before"] or restored_mode != payload["mode_before"]:
         _fail("state-conflict", "restored bytes or mode differ from the retained original")
     return {
@@ -2676,6 +3090,7 @@ def restore_candidate(
         "mode_after": restored_mode,
         **({"windows_acl_digest": payload["windows_acl_digest_after"],
             "windows_acl_digest_after": payload["windows_acl_digest"]} if os.name == "nt" else {}),
+        **({"posix_owner": payload["posix_owner_after"], "posix_owner_after": owner} if owner is not None else {}),
         "historical_mode": "unknown",
         "mode_scope": "lstat-imode",
     }

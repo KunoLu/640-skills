@@ -37,6 +37,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Mapping
 from datetime import datetime
@@ -131,10 +132,32 @@ def onboard_cli_smoke_command(
     return command
 
 
+_SMOKE_INPUT_DIGESTS = ("manifestSha256", "applySha256")
+
+
+def _smoke_input_digests(context_bytes: tuple[bytes, bytes] | None) -> dict[str, str]:
+    if context_bytes is None:
+        return {}
+    return {
+        key: hashlib.sha256(raw).hexdigest()
+        for key, raw in zip(_SMOKE_INPUT_DIGESTS, context_bytes)
+    }
+
+
 def onboard_cli_smoke_producer(
-    command: list[str], onboard_version: str, manifest_id: str, apply_id: str
+    command: list[str], onboard_version: str, manifest_id: str, apply_id: str,
+    *, context_bytes: tuple[bytes, bytes] | None = None,
 ) -> dict[str, str]:
     """Bind an invocation to the trusted Python image and its migration evidence."""
+    return _onboard_cli_stamp(
+        command, onboard_version, manifest_id, apply_id, _smoke_input_digests(context_bytes)
+    )
+
+
+def _onboard_cli_stamp(
+    command: list[str], onboard_version: str, manifest_id: str, apply_id: str,
+    input_digests: Mapping[str, str],
+) -> dict[str, str]:
     try:
         interpreter = Path(sys.executable)
         if not interpreter.is_absolute():
@@ -149,9 +172,11 @@ def onboard_cli_smoke_producer(
         "manifestId": manifest_id,
         "applyId": apply_id,
         "imageSha256": image,
+        **input_digests,
     }
     return {
         "imageSha256": image,
+        **input_digests,
         "invocationSha256": hashlib.sha256(contracts.canonical_json_bytes(binding)).hexdigest(),
     }
 
@@ -232,10 +257,18 @@ def _historical_mode_issuer() -> Any:
     return key
 
 
+def _historical_target(path: Path) -> Path:
+    info = migration._lstat(_canonical(path))
+    if info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        _fail("physical-alias", "a historical file has ambiguous physical ownership")
+    return path
+
+
 def _observe_legacy_resource(
     operation: Mapping[str, Any],
     result: Mapping[str, Any] | None,
     proof: Mapping[str, Any] | None,
+    approved_body: bytes | None = None,
 ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
     """Compare recorded bytes and a signed post-write mode. No writes."""
     record: dict[str, Any] = {
@@ -250,21 +283,35 @@ def _observe_legacy_resource(
     after = result["after"] if result is not None and result.get("status") == "succeeded" else None
     if after is None or os.name != "posix" or (proof is not None and proof["after"] != after):
         proof = None
+    target = Path(operation["target"])
     try:
+        if os.name != "posix":
+            _historical_target(target)
         state, live = snapshot_with_mode(
-            Path(operation["target"]),
+            target,
             mode_only_for=after["type"] if after is not None and proof is not None else None,
         )
     except contracts.ContractError as error:
         if error.code == "state-conflict":
             record["reason"] = "the live resource changed during observation; this is not proven drift"
+        elif error.code in {"physical-alias", "unsafe-path"}:
+            record["reason"] = "the live resource has an unsafe or ambiguous identity"
         return None, record
     except (OSError, RuntimeError):
         return None, record
     if after is None:
         return state, record
+    signed_body_drift = False
+    if approved_body is not None and state == after and after["type"] == "file":
+        from sbtd_retirement import _retire_fence
+
+        try:
+            signed_body_drift = _retire_fence(approved_body, read_file(target, state)) is None
+        except (contracts.ContractError, OSError, RuntimeError):
+            state = None
+            record["reason"] = "the signed project body could not be checked against the live file"
     if state is not None:
-        record["bytes"] = "match" if state == after else "differ"
+        record["bytes"] = "match" if state == after and not signed_body_drift else "differ"
         if state["type"] != "absent" and os.name != "posix":
             record["reason"] = (
                 "recorded bytes were observed, but no trusted POSIX mode or DACL evidence exists on this platform"
@@ -273,17 +320,19 @@ def _observe_legacy_resource(
         proof is not None
         and live is not None
         and (state is None or state["type"] == after["type"])
-        and (state is not None or live != proof["mode"])
+        and (live != proof["mode"] or state is not None and after["type"] != "directory")
     ):
         record["mode"] = "match" if live == proof["mode"] else "differ"
         record["mode_source"] = {"kind": "signed-attestation", "purpose": "post-write-mode"}
     if record["bytes"] == "differ" or record["mode"] == "differ":
         record["status"] = "drifted"
-        record["reason"] = (
-            "recorded bytes differ from the live resource"
-            if record["bytes"] == "differ"
-            else "the trusted post-write mode differs from the live POSIX mode"
-        )
+        if signed_body_drift:
+            record["reason"] = "the live project rules differ from the signed body rendered by rc.2"
+        elif record["bytes"] == "differ":
+            record["reason"] = "recorded bytes differ from the live resource"
+        else:
+            scope = "root directory" if after["type"] == "directory" else "resource"
+            record["reason"] = f"the trusted post-write mode differs from the live {scope} mode"
         if state is None:
             record["reason"] += "; live bytes could not be read"
     elif record["mode"] == "match":
@@ -291,6 +340,8 @@ def _observe_legacy_resource(
         record["reason"] = "recorded bytes and the trusted post-write mode match"
     elif state is not None and state["type"] == "absent":
         record["reason"] = "the resource is still absent; no live permission mode exists"
+    elif record["bytes"] == "match" and after["type"] == "directory" and proof is not None:
+        record["reason"] = "recorded bytes and root mode match, but nested permissions lack trusted evidence"
     elif record["bytes"] == "match" and proof is None and os.name == "posix":
         record["reason"] = (
             "recorded bytes match, but no trusted post-write permission evidence exists"
@@ -737,27 +788,59 @@ def _matches_onboard_cli_command(
     *,
     context_paths: tuple[Path, Path] | None,
     historical: bool,
+    context_digests: Mapping[str, str],
+    reconciliation: Mapping[str, Any] | None,
 ) -> bool:
     command = document["command"]
     if document["schema"] == ONBOARD_CLI_SMOKE_SCHEMA:
         # V1 did not record the image. An unknown interpreter cannot be
         # authenticated retroactively by walking a path from its report.
         return command == onboard_cli_smoke_command(root, context_paths=context_paths)
+    producer = document["producer"]
+    if not isinstance(producer, Mapping):
+        return False
+    input_digests = {key: producer[key] for key in _SMOKE_INPUT_DIGESTS if key in producer}
+    if input_digests and (
+        input_digests.keys() != set(_SMOKE_INPUT_DIGESTS)
+        or any(not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+               for value in input_digests.values())
+        or context_digests and context_digests != input_digests
+    ):
+        return False
     if (
         not isinstance(command, list) or not command
         or not isinstance(command[0], str) or "\x00" in command[0]
         or not Path(command[0]).is_absolute()
         or os.path.normpath(command[0]) != command[0]
         or not historical and command[0] != sys.executable
-        or command != onboard_cli_smoke_command(
-            root, context_paths=context_paths, executable=command[0]
-        )
     ):
         return False
-    # The original raw report reference seals the producer's captured stamp.
-    # Never read or execute an executable or package located by that report.
-    return document["producer"] == onboard_cli_smoke_producer(
-        command, document["onboardVersion"], document["manifestId"], document["applyId"]
+    if historical and context_paths is not None and context_digests:
+        # Reconciliation already seals its original raw-byte digests.
+        if reconciliation is not None and not input_digests:
+            try:
+                sealed_digests = {
+                    key: reconciliation[reference]["state"]["checksum"]
+                    for key, reference in zip(_SMOKE_INPUT_DIGESTS, ("manifest_ref", "apply_receipt_ref"))
+                }
+            except (KeyError, TypeError):
+                return False
+        else:
+            sealed_digests = input_digests
+        if sealed_digests == context_digests and len(command) >= 4:
+            recorded_paths = (command[-3], command[-1])
+            if not all(contracts._is_normalized_absolute_path(path) for path in recorded_paths):
+                return False
+            context_paths = (Path(recorded_paths[0]), Path(recorded_paths[1]))
+            if context_paths[0] == context_paths[1]:
+                return False
+    if command != onboard_cli_smoke_command(root, context_paths=context_paths, executable=command[0]):
+        return False
+    # The checksum-bound report retains the original invocation. No path
+    # found in that invocation is opened, even when the caller uses copies.
+    return producer == _onboard_cli_stamp(
+        command, document["onboardVersion"], document["manifestId"], document["applyId"],
+        input_digests,
     )
 
 
@@ -772,6 +855,7 @@ def _accept_onboard_cli_smoke(
     deployment_payload: Mapping[str, Any],
     verified_manifest: Mapping[str, Any] | None,
     context_paths: tuple[Path, Path] | None,
+    context_digests: Mapping[str, str],
 ) -> None:
     """Trusted local check-projects capture. Not a business API pass."""
     schema = document.get("schema")
@@ -846,6 +930,8 @@ def _accept_onboard_cli_smoke(
         root,
         context_paths=context_paths,
         historical=verified_manifest is not None,
+        context_digests=context_digests,
+        reconciliation=deployment_payload.get("reconciliation"),
     ):
         _fail(
             "report-acceptance",
@@ -876,6 +962,7 @@ def validate_deployment_reports(
     *,
     epoch_started: Any = None,
     context_paths: tuple[Path, Path] | None = None,
+    context_bytes: tuple[bytes, bytes] | None = None,
     verified_manifest: Mapping[str, Any] | None = None,
 ) -> None:
     """Re-validate one project's bound deployment reports against the attempt.
@@ -895,9 +982,10 @@ def validate_deployment_reports(
     Extra references must be explained by a validated envelope or the CLI
     capture and its same-stem Markdown summary.
     When ``context_paths`` is supplied, the CLI record must also carry this
-    payload's manifest/apply IDs and the exact argv for those paths. V1
-    requires the installed command; V2 also binds its captured invocation
-    to a trusted Python image. No interpreter path from a report is opened.
+    payload's manifest/apply IDs and exact argv. A completed V2 report may
+    cite different input paths only when the caller's raw bytes match the
+    recorded digests. Fresh acceptance matches the caller paths exactly.
+    No interpreter or input path from a report is opened.
     Fresh acceptance requires the installed runtime, which must also match
     the reconciliation observer when present. Pass ``verified_manifest`` only
     after checking the completed evidence's bindings, runtime and provenance.
@@ -962,6 +1050,7 @@ def validate_deployment_reports(
             deployment_payload=deployment_payload,
             verified_manifest=verified_manifest,
             context_paths=context_paths,
+            context_digests=_smoke_input_digests(context_bytes),
         )
         report = Path(path)
         summary = str(report.with_suffix(".md"))
@@ -1018,8 +1107,8 @@ def validate_deployment_reports(
         )
 
 def _check_approved_routing(
-    manifest: Mapping[str, Any], *, collect: bool = False
-) -> tuple[set[str], set[str]]:
+    manifest: Mapping[str, Any], *, collect: bool = False,
+) -> tuple[set[str], set[str], dict[str, bytes]]:
     """Re-derive approved project AGENTS bytes. A copy digest is not success.
 
     Selector ``approved-agents:<sha256>`` must name the signed paused
@@ -1080,6 +1169,8 @@ def _check_approved_routing(
             continue
         candidate = operation["change"]["source_ref"]
         try:
+            if collect:
+                _historical_target(Path(target))
             expected_state = snapshot(Path(candidate["path"]))
             live_state = snapshot(Path(target))
         except (contracts.ContractError, OSError, RuntimeError):
@@ -1087,7 +1178,7 @@ def _check_approved_routing(
             continue
         if expected_state != candidate["state"] or live_state != expected_state:
             note(operation, "an approved routing file no longer matches its candidate")
-    return drifted, unavailable
+    return drifted, unavailable, bodies
 
 
 
@@ -1189,12 +1280,14 @@ def verify_migration(
     contracts._bind_success_gate(deployment, {"succeeded"})
     legacy_by_id = {operation["resource_id"]: operation for operation in legacy_ops}
     legacy_observations: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any]]] = {}
+    followup_issues: dict[str, str] = {}
     no_touch_refs = migration._validate_context(
         manifest_path,
         manifest,
         previous=apply_document,
         deployment=deployment,
         readonly_legacy=True,
+        followup_issues=followup_issues,
     )
     migration._check_source_backups(manifest)
     stage_results = {
@@ -1202,7 +1295,14 @@ def verify_migration(
         "deploy": migration._result_index(deployment),
     }
     migration._check_stage_backups(stage_results)
-    failed_roots, blocked_roots = _check_approved_routing(manifest, collect=bool(legacy_ops))
+    failed_roots, blocked_roots, approved_bodies = _check_approved_routing(
+        manifest, collect=bool(legacy_ops),
+    )
+    failed_roots.update(root for root, status in followup_issues.items() if status == "failed")
+    blocked_roots.update(root for root, status in followup_issues.items() if status == "blocked")
+
+    def observe_target(path: Path) -> dict[str, Any]:
+        return snapshot(_historical_target(path) if legacy_ops else path)
 
     epoch_started = None
     if deployment["payload"].get("previous_deployment_id") is not None:
@@ -1233,6 +1333,7 @@ def verify_migration(
                 project,
                 epoch_started=epoch_started,
                 context_paths=(manifest_path, Path(apply_receipt_path)),
+                context_bytes=(manifest_raw, apply_raw),
                 verified_manifest=manifest,
             )
         except contracts.ContractError as error:
@@ -1256,7 +1357,7 @@ def verify_migration(
         owner_kind, target = identity[rid]
         expected_type = "directory" if owner_kind == "directory" else "file"
         try:
-            state = snapshot(Path(target))
+            state = observe_target(Path(target))
             expected = contracts._expected_before(
                 requirements[("cleanup", rid)], stage_results
             )
@@ -1309,12 +1410,13 @@ def verify_migration(
                 state, record = legacy_observations[rid]
             elif rid in legacy_by_id:
                 state, record = _observe_legacy_resource(
-                    legacy_by_id[rid], stage_results["deploy"].get(rid), proofs.get(rid)
+                    legacy_by_id[rid], stage_results["deploy"].get(rid), proofs.get(rid),
+                    approved_bodies.get(target),
                 )
                 legacy_observations[rid] = (state, record)
             else:
                 try:
-                    state = snapshot(Path(target))
+                    state = observe_target(Path(target))
                 except (contracts.ContractError, OSError, RuntimeError):
                     state = None
             if state is not None:
@@ -1353,7 +1455,7 @@ def verify_migration(
             owner_kind, target = identity[rid]
             expected_type = "directory" if owner_kind == "directory" else "file"
             try:
-                state = snapshot(Path(target))
+                state = observe_target(Path(target))
                 expected = contracts._expected_before(
                     requirements[("cleanup", rid)], stage_results
                 )
@@ -1397,6 +1499,12 @@ def verify_migration(
             next_step = _NO_WRITE
         else:
             reason, next_step = _PROJECT_OUTCOME[status]
+        if root in followup_issues:
+            reason += (
+                " A retained predecessor resource differs from its recorded outcome."
+                if followup_issues[root] == "failed"
+                else " A retained predecessor resource could not be safely observed."
+            )
         projects.append(
             {
                 "root": root,

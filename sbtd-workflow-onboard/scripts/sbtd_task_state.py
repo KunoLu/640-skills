@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-from onboard import gitignore_verdicts, native_git_argv
+from onboard import gitignore_verdicts, native_git_argv, project_git_environment
 from sbtd_project import (
     TaskDataError,
     open_regular_file,
@@ -112,13 +112,28 @@ class TaskStore:
 
     def _git(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         try:
-            environment = self._git_environment()
-            argv = native_git_argv(self.root, *arguments, path=environment.get("PATH", ""))
+            transport = arguments and arguments[0] in {"fetch", "ls-remote"}
+            if transport:
+                # Explicit TaskSync remote checks use the caller's Git authentication.
+                environment = project_git_environment()
+                environment.update(
+                    (key, value) for key, value in os.environ.items()
+                    if key.upper() in {
+                        "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_PROXY_COMMAND",
+                        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_TERMINAL_PROMPT",
+                    }
+                    or key.upper().startswith(("GIT_HTTP_", "GIT_SSL_"))
+                )
+                environment["LC_ALL"] = "C"
+            else:
+                environment = self._git_environment()
+                environment["GIT_TERMINAL_PROMPT"] = "0"
+            argv = native_git_argv(
+                self.root, *arguments, path=environment.get("PATH", ""), prefer_path=True
+            )
             cwd = Path(argv[0]).parent
-            search = [str(cwd)]
-            if arguments and arguments[0] in {"fetch", "ls-remote"}:
-                # Remote inspection opts into user-installed transport helpers.
-                # Local introspection and deployment smoke do not.
+            search = []
+            if transport:
                 for entry in environment.get("PATH", "").split(os.pathsep):
                     folder = Path(entry)
                     if folder.is_absolute():
@@ -128,7 +143,8 @@ class TaskStore:
                             continue  # Unresolvable PATH entries are not transport helpers.
                         if not folder.is_relative_to(self.root):
                             search.append(str(folder))
-            environment.update(PATH=os.pathsep.join(dict.fromkeys(search)), GIT_TERMINAL_PROMPT="0")
+            search.append(str(cwd))
+            environment["PATH"] = os.pathsep.join(dict.fromkeys(search))
             result = subprocess.run(
                 argv,
                 cwd=cwd,

@@ -1237,6 +1237,39 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertEqual(data.read_bytes(), b"private\n")
         self.assertFalse((project / ".gitignore").exists())
 
+    def test_ignore_protection_honors_command_scoped_git_config(self) -> None:
+        project = self.project_one
+        subprocess.run(["git", "init", "--quiet", str(project)], check=True)
+        data = project / "graft" / "retained"
+        data.parent.mkdir()
+        data.write_text("user-owned\n", encoding="utf-8")
+        ignored = self.home / "excluded"
+        ignored.write_text("/graft\n", encoding="utf-8")
+        visible = self.home / "visible"
+        visible.touch()
+        config = self.home / ".gitconfig"
+        config.write_text(f'[core]\n\texcludesFile = "{ignored.as_posix()}"\n', encoding="utf-8")
+        self.env.pop("GIT_CONFIG_COUNT", None)
+        self.env.pop("GIT_CONFIG_PARAMETERS", None)
+        self.env.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1")
+        args = ("check-projects", "--projects-root", str(project), "--json")
+        baseline = self.run_onboard(*args)
+        self.assertEqual(baseline.returncode, 0, baseline.stdout or baseline.stderr)
+        ordinary = self.env.copy()
+        for override in (
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile",
+             "GIT_CONFIG_VALUE_0": visible.as_posix()},
+            {"GIT_CONFIG_PARAMETERS": f"'core.excludesFile'='{visible.as_posix()}'"},
+        ):
+            with self.subTest(override=override):
+                self.env = {**ordinary, **override}
+                result = self.run_onboard(*args)
+                self.assertEqual(result.returncode, 2, result.stdout or result.stderr)
+                state = json.loads(result.stdout)["projects"][0]["sbtd"]
+                self.assertIn("newly hide", state["reason"])
+                self.assertEqual(data.read_text(encoding="utf-8"), "user-owned\n")
+                self.assertFalse((project / ".gitignore").exists())
+
     def test_ignore_symlink_cannot_modify_an_external_file(self) -> None:
         external = self.root / "external-ignore"
         external.write_bytes(b"private-pattern\n")

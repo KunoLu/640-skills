@@ -16,6 +16,8 @@
   ],
   "$defs": {
     "hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "posixOwner": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer", "minimum": 0 } },
+    "optionalPosixOwner": { "anyOf": [{ "$ref": "#/$defs/posixOwner" }, { "type": "null" }] },
     "fileIdentity": {
       "oneOf": [
         { "type": "array", "minItems": 2, "maxItems": 2,
@@ -82,6 +84,7 @@
           "type": "object",
           "properties": {
             "identity_before": { "$ref": "#/$defs/fileIdentity" },
+            "posix_owner": { "$ref": "#/$defs/posixOwner" },
             "windows_acl_digest": { "$ref": "#/$defs/hex" }
           }
         },
@@ -203,6 +206,8 @@
         "reason": { "type": ["string", "null"] },
         "mode_before": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
         "mode_after": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
+        "posix_owner": { "$ref": "#/$defs/posixOwner" },
+        "posix_owner_after": { "$ref": "#/$defs/optionalPosixOwner" },
         "windows_acl_digest": { "$ref": "#/$defs/hex" },
         "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" }
       }
@@ -367,6 +372,8 @@
         "reason": { "type": ["string", "null"] },
         "mode_before": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
         "mode_after": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
+        "posix_owner": { "$ref": "#/$defs/posixOwner" },
+        "posix_owner_after": { "$ref": "#/$defs/optionalPosixOwner" },
         "windows_acl_digest": { "$ref": "#/$defs/hex" },
         "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" }
       }
@@ -432,6 +439,8 @@
                   "after": { "anyOf": [{ "$ref": "#/$defs/state" }, { "type": "null" }] },
                   "mechanical_after": { "anyOf": [{ "$ref": "#/$defs/state" }, { "type": "null" }] },
                   "mode_after": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
+                  "posix_owner": { "$ref": "#/$defs/posixOwner" },
+                  "posix_owner_after": { "$ref": "#/$defs/optionalPosixOwner" },
                   "windows_acl_digest": { "$ref": "#/$defs/hex" },
                   "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" },
                   "reason": { "type": ["string", "null"] }

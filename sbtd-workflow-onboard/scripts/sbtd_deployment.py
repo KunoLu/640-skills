@@ -43,6 +43,10 @@ _UNSUPPORTED = (
     "unsupported-in-rc.3",
     "a sealed plan still contains Graft operations; regenerate the plan",
 )
+_LAUNCHER_DEPENDENCY = (
+    "retirement-required",
+    "replacing the installed Onboard would strand a bound Graft registration",
+)
 APPROVED_AGENTS = "approved-agents"
 
 
@@ -190,34 +194,35 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
         Path(operation["target"]) for operation in shared
         if operation["selector"] == "global-rules"
     }
+    omp_homes = {
+        Path(record["path"]) for record in payload["shared_roots"]
+        if record["kind"] == "omp-home"
+    }
+    # rc.2 resolved the rules path before sealing the copy, so a contained
+    # redirect need not preserve the usual agent/AGENTS.md directory depth.
+    omp_rules = {
+        path for path in declared_rules - required_rules
+        if any(path.is_relative_to(home) for home in omp_homes)
+    }
     if codex:
         if mcp[0] != str(codex_home / "config.toml"):
             _fail("scope-conflict", "the MCP resource must bind one sealed Codex HOME")
         if len(hooks) > 1 or (hooks and hooks[0] != str(codex_home / "hooks.json")):
             _fail("scope-conflict", "at most one hook resource may bind the sealed Codex HOME")
-        omp_homes = {
-            Path(record["path"]) for record in payload["shared_roots"]
-            if record["kind"] == "omp-home"
-        }
-        if omp_homes:
-            omp_rules = {path for path in declared_rules if path.parent.parent in omp_homes}
-            if len(omp_rules) != 1:
-                _fail("semantic-violation", "the archived OMP global rules role is missing or altered")
-            required_rules.update(omp_rules)
+        if omp_homes and len(omp_rules) != 1:
+            _fail("semantic-violation", "the archived OMP global rules role is missing or altered")
     else:
-        # Project .omp directories also contribute inputs. Only the selected
-        # MCP target's siblings prove the archived agent directory.
+        # MCP discovery uses its own agent directory. The rc.2 installer
+        # could resolve the rule mirror under a separately recorded OMP HOME.
         target = Path(mcp[0])
-        if target.name != "mcp.json" or not any(
-            record["kind"] == "omp-home"
-            and target.parent.is_relative_to(Path(record["path"]))
-            for record in payload["shared_roots"]
-        ):
+        if target.name != "mcp.json" or not any(target.parent.is_relative_to(home) for home in omp_homes):
             _fail("scope-conflict", "the MCP resource leaves the sealed OMP agent directory")
         inputs = {Path(reference["path"]) for reference in declaration["inputs"]}
         if not all(target.with_name(name) in inputs for name in ("config.yml", "config.yaml", ".mcp.json")):
             _fail("scope-conflict", "the archived OMP inputs must bind the selected MCP siblings")
-        required_rules.add(target.with_name("AGENTS.md"))
+        if len(omp_rules) != 1:
+            _fail("semantic-violation", "the complete archived global rules set is missing or altered")
+    required_rules.update(omp_rules)
     if declared_rules != required_rules:
         _fail("semantic-violation", "the complete archived global rules set is missing or altered")
 
@@ -335,6 +340,49 @@ def _declare_approved_agents(
         )
 
 
+def _declare_project_agents(
+    payload: Mapping[str, Any],
+    private: dict[str, list[dict[str, Any]]],
+    *,
+    check_live: bool,
+) -> None:
+    _declare_approved_agents(payload, private, check_live=check_live)
+    if payload["deployment"]["mode"] != "init-projects":
+        return
+    from sbtd_migration_plan import _operation, _project_template_reference, _state_requirement
+
+    inherited = {
+        result["resource_id"] for result in (payload.get("successor") or {}).get("apply_results", ())
+    }
+    source = None
+    for project in payload["projects"]:
+        root = project["root"]
+        if private[root] or project.get("agents_no_touch") is not None:
+            continue
+        target = Path(root) / "AGENTS.md"
+        operations = [op for op in project["private_operations"] if op["target"] == str(target)]
+        if (
+            contracts.resource_id("markdown", str(target)) in inherited
+            or any(op["phase"] != "deploy" for op in operations)
+        ):
+            continue
+        # An existing declaration seals absence; later phases may see its
+        # installed output. A missing declaration needs a live absence check.
+        if (
+            (check_live or not operations)
+            and _lstat(_canonical(target.parent) / target.name) is not None
+        ):
+            continue
+        if source is None:
+            source = _project_template_reference(None)
+        private[root].append(_operation(
+            "deploy", "markdown", target, "project-rules",
+            {"kind": "copy-file", "source_ref": source},
+            {"kind": "template-source", "reference": source},
+            _state_requirement(_ABSENT), [root],
+        ))
+
+
 def _approved_agents_body(operation: Mapping[str, Any]) -> bytes:
     from sbtd_migration_plan import project_approved_body
 
@@ -345,6 +393,11 @@ def _approved_agents_body(operation: Mapping[str, Any]) -> bytes:
             "the sealed projection digest does not match the signed candidate",
         )
     return body
+
+
+def _approved_agents_after(operation: Mapping[str, Any]) -> dict[str, str]:
+    """Expected file state from the authenticated projection digest."""
+    return {"type": "file", "checksum": operation["selector"].removeprefix(APPROVED_AGENTS + ":")}
 
 
 def execute_resource(
@@ -371,6 +424,8 @@ def execute_resource(
     }
     target = Path(operation["target"])
     started = False
+    approved = _is_approved_agents(operation)
+    approved_after = None
     try:
         before = snapshot(target)
         result.update(before=before, after=before)
@@ -378,8 +433,9 @@ def execute_resource(
             _fail("state-conflict", "the deployment resource changed before execution")
         kind = operation["change"]["kind"]
         body = None
-        if _is_approved_agents(operation):
+        if approved:
             body = _approved_agents_body(operation)
+            approved_after = _approved_agents_after(operation)
             live = b"" if before["type"] == "absent" else read_file(target, before)
         elif kind not in {"copy-file", "copy-directory"}:
             _fail("unsupported-operation", "the deployment operation is not supported")
@@ -406,7 +462,7 @@ def execute_resource(
             )
         started = True
         if body is not None:
-            if live != body:
+            if before["type"] == "absent" or live != body:
                 _prepare_target_parents(target, root)
                 write_file(target, body, before, scope=root)
         else:
@@ -418,7 +474,10 @@ def execute_resource(
                 scope=root,
                 backup_ref=result.get("backup_ref"),
             )
-        result.update(status="succeeded", after=snapshot(target), error=None)
+        after = snapshot(target)
+        if approved_after is not None and after != approved_after:
+            _fail("state-conflict", "the written project AGENTS differs from its signed body")
+        result.update(status="succeeded", after=after, error=None)
     except (contracts.ContractError, OSError, RuntimeError):
         result["status"] = "failed" if started else "blocked"
         result["error"] = (
@@ -427,7 +486,12 @@ def execute_resource(
             else "deployment resource precondition failed"
         )
         try:
-            result["after"] = snapshot(target)
+            after = snapshot(target)
+            # Recovery must not use another writer's bytes as a restore baseline.
+            result["after"] = (
+                None if approved and after not in (result["before"], approved_after)
+                else after
+            )
         except (contracts.ContractError, OSError, RuntimeError):
             result["after"] = None
     return result
@@ -526,12 +590,12 @@ def attach_deployment(
         project["root"]: [] for project in payload["projects"]
     }
     shared: list[dict[str, Any]] = []
-    _declare_approved_agents(payload, private, check_live=True)
     payload["deployment"] = {
         "mode": "init-projects" if project_only else "init",
         "platform": platform,
         "inputs": list(discovery["inputs"]) if discovery is not None else [],
     }
+    _declare_project_agents(payload, private, check_live=True)
     for project in payload["projects"]:
         operations = project["private_operations"]
         operations.extend(private[project["root"]])
@@ -971,11 +1035,11 @@ def _cleanup_safe_input_drift(
     return ignored
 
 
-def _check_approved_agents_declarations(payload: Mapping[str, Any]) -> None:
+def _check_project_agents_declarations(payload: Mapping[str, Any]) -> None:
     expected: dict[str, list[dict[str, Any]]] = {
         project["root"]: [] for project in payload["projects"]
     }
-    _declare_approved_agents(payload, expected, check_live=False)
+    _declare_project_agents(payload, expected, check_live=False)
     for project in payload["projects"]:
         actual = [
             operation
@@ -985,7 +1049,7 @@ def _check_approved_agents_declarations(payload: Mapping[str, Any]) -> None:
         if actual != expected[project["root"]]:
             _fail(
                 "semantic-violation",
-                "the approved project AGENTS deployment set was changed",
+                "the project AGENTS deployment set was changed",
             )
 
 
@@ -1104,9 +1168,8 @@ def validate_deployment_declarations(
     platform = _deployment_platform(declaration, shared=bool(shared_deploy))
     if legacy:
         reject_legacy_execution(payload)
-    # Empty project deployments must still prove no signed writes were dropped.
-    # They do not grant authority over unsigned project rules.
-    _check_approved_agents_declarations(payload)
+    # Even a zero-write deployment cannot omit a signed or required template install.
+    _check_project_agents_declarations(payload)
     shared = shared_deploy
     if not shared:
         if payload["shared_operations"]:
@@ -1238,10 +1301,13 @@ def _deployment_protected_paths(
     }
     protected.update(home / name for home in codex_homes for name in ("config.toml", "hooks.json"))
     declaration = payload["deployment"]
-    if declaration is not None and declaration["mode"] == "init" and declaration["platform"] == "omp":
+    if declaration is not None and (
+        declaration["mode"] == "init-projects" or declaration["platform"] == "omp"
+    ):
         from onboard import user_home
         from sbtd_omp_sources import active_omp_paths
 
+        # Reserve the active pathname without reading the host configuration.
         target = active_omp_paths(home=user_home(), environ=os.environ)["target"]
         assert isinstance(target, Path)
         protected.add(target)
@@ -1320,7 +1386,6 @@ def load_deployment_context(
         _result_index,
         _validate_context,
     )
-    from sbtd_deployment_smoke import _require_canonical_input
 
     if mode not in {"init", "init-projects"}:
         _fail(
@@ -1398,8 +1463,6 @@ def load_deployment_context(
         operation["selector"] == "graft-hooks" for operation in operations
     ):
         _fail(*_UNSUPPORTED)
-    _require_canonical_input("manifest", manifest, manifest_raw)
-    _require_canonical_input("apply_receipt", applied, apply_raw)
     managed = _deployment_protected_paths(manifest, applied, previous)
     protected = _protected_followup_ancestry(manifest)
     evidence_inputs = {manifest_path, apply_path}
@@ -1609,6 +1672,7 @@ def _assemble_deployment_evidence(
                     if context.previous
                     else None,
                     context_paths=context.context_paths,
+                    context_bytes=(context.manifest_raw, context.apply_raw),
                     verified_manifest=(
                         manifest
                         if project["report_refs"] == prior_reports.get(root)
@@ -1772,7 +1836,7 @@ def _completed_roots(
 
 
 def _drifted_roots(
-    operations: Sequence[Mapping[str, Any]],
+    operations: Iterable[Mapping[str, Any]],
     results: Mapping[str, Mapping[str, Any]],
 ) -> set[str]:
     failed: set[str] = set()
@@ -1782,8 +1846,9 @@ def _drifted_roots(
         result = results.get(operation["resource_id"])
         if result is None or result.get("status") != "succeeded":
             continue
+        expected = _approved_agents_after(operation) if _is_approved_agents(operation) else result["after"]
         try:
-            unchanged = snapshot(Path(operation["target"])) == result["after"]
+            unchanged = result["after"] == expected and snapshot(Path(operation["target"])) == expected
         except (contracts.ContractError, OSError, RuntimeError, ValueError):
             unchanged = False
         if not unchanged:
@@ -1808,8 +1873,10 @@ def run_completed_smokes(
         root: [dict(ref) for ref in refs]
         for root, refs in (previous_reports or {}).items()
     }
-    failed: set[str] = set()
+    failed = _drifted_roots((op for op in operations if _is_approved_agents(op)), results)
     for root in _completed_roots(projects, operations, results):
+        if root in failed:
+            continue
         evidence_dir = evidence_dirs[root]
         try:
             require_private_directory(evidence_dir.parent, create=True)
@@ -1823,6 +1890,50 @@ def run_completed_smokes(
         reports[root] = fresh
     failed.update(_drifted_roots(operations, results))
     return reports, failed
+
+
+def _require_followup_launcher_dependencies_clear(
+    payload: Mapping[str, Any],
+    operations: Sequence[Mapping[str, Any]],
+    prior: Mapping[str, Mapping[str, Any]],
+) -> None:
+    relative = Path("scripts") / "sbtd_graft_entry.py"
+    launchers = [
+        str(Path(operation["target"]) / relative)
+        for operation in operations
+        if operation["change"]["kind"] == "copy-directory"
+        and Path(operation["target"]).name == "sbtd-workflow-onboard"
+        and prior.get(operation["resource_id"], {}).get("status") != "succeeded"
+        and _lstat(_canonical(Path(operation["target"]) / relative)) is not None
+        and _lstat(_canonical(Path(operation["change"]["source_ref"]["path"]) / relative)) is None
+    ]
+    if not launchers:
+        return
+    from onboard import user_home
+    from sbtd_omp_sources import active_omp_paths
+    from sbtd_retirement import _points_at_retiring, _retiring_paths, _watch
+
+    # Only the prior batch's sealed Codex registrations and selected OMP
+    # registrations are in scope. Migration never gets retirement authority.
+    reference = payload["followup"]["manifest_ref"]
+    predecessor = contracts.load_document(read_file(Path(reference["path"]), reference["state"]), "manifest")
+    roles = {"graft-mcp": "codex-mcp", "graft-hooks": "codex-hooks"}
+    configs = {
+        Path(operation["target"]): roles[operation["selector"]]
+        for operation in predecessor["payload"]["shared_operations"]
+        if operation["phase"] == "deploy" and operation["selector"] in roles
+    }
+    target = active_omp_paths(home=user_home(), environ=os.environ)["target"]
+    assert isinstance(target, Path)
+    configs[target] = configs[target.with_name(".mcp.json")] = "omp-mcp"
+    retiring = _retiring_paths(launchers)
+    for path, role in configs.items():
+        if _lstat(_canonical(path)) is None:
+            continue
+        recognized, pointed = _watch(read_file(path), role, retiring)
+        if any(_points_at_retiring(launcher, retiring) for _, launcher in (*recognized, *pointed)):
+            _fail(*_LAUNCHER_DEPENDENCY)
+
 
 def execute_migration_deployment(
     context: DeploymentContext,
@@ -1907,6 +2018,8 @@ def execute_migration_deployment(
         from sbtd_deployment_smoke import require_project_smoke_runtime
 
         require_project_smoke_runtime(Path(projects[0]["root"]), context.manifest_path.parent)
+    if manifest["payload"].get("followup") is not None:
+        _require_followup_launcher_dependencies_clear(manifest["payload"], operations, prior)
     vault = Path(manifest["payload"]["backup_root"])
     stopped = False
     for operation in operations:
@@ -2059,6 +2172,16 @@ def run_migration_init(mode: str, args: Any) -> int:
             reason=str(error),
             nextStep="Resolve the migration precondition without modifying preserved originals.",
         )
+        if error.code == _UNSUPPORTED[0]:
+            payload.update(code=error.code, nextStep="Regenerate the plan with migration --phase plan.")
+        elif error.code == _LAUNCHER_DEPENDENCY[0]:
+            payload.update(
+                code=error.code,
+                nextStep=(
+                    "Use separately confirmed cleanup-legacy with trusted evidence and a private vault. "
+                    "Then regenerate the migration plan."
+                ),
+            )
     except (OSError, RuntimeError, ValueError, ImportError):
         code = 5
         payload.update(
@@ -2070,6 +2193,8 @@ def run_migration_init(mode: str, args: Any) -> int:
         print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
     else:
         print("Host deployment: " + str(payload["status"]))
+        if "code" in payload:
+            print(f"Next step: {payload['nextStep']}")
         print(
             "Detailed artifacts remain private; use --json only with authorized private storage."
         )

@@ -563,6 +563,24 @@ class ExternalSkillInstallTests(unittest.TestCase):
             )
         )
 
+    def test_legacy_host_overlap_blocks_before_installing_any_replacement(self) -> None:
+        for name in ("diagnose", "zoom-out"):
+            self.write_valid_skill(self.skills_dir / name, name, "historical content")
+        config = self.skills_dir / "zoom-out" / "domain" / "config.toml"
+        config.parent.mkdir()
+        config.write_bytes(b'keep = "fixture"\n')
+        self.env["CODEX_HOME"] = str(config.parent)
+        completed = self.run_onboard(
+            "migrate-external-skills", "--scope", "global", "--global-skills-dir",
+            str(self.skills_dir), "--source", "stable", "--yes", "--json",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["installationResults"], [])
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        self.assertTrue((self.skills_dir / "diagnose/SKILL.md").is_file())
+        self.assertFalse((self.skills_dir / "diagnosing-bugs").exists())
+
     def test_migrate_external_skills_installs_replacements_for_all_legacy_aliases(
         self,
     ) -> None:

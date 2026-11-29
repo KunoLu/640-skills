@@ -82,9 +82,11 @@ class _Batch:
             **kwargs,
         )
 
-    def apply(self, manifest, name):
+    def apply(self, manifest, name, *, pretty=False):
         manifest_path = self.evidence / f"{name}.json"
         save_document(manifest_path, manifest, private_root=self.evidence)
+        if pretty:
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         applied, code = apply_migration(
             manifest_path, confirmed=True, no_routing_approvals=True
         )
@@ -134,10 +136,18 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as stdout,
             ):
                 self.assertEqual(onboard_main(), 2)
+            with (
+                mock.patch.dict(os.environ, built["environment"]),
+                mock.patch.object(sys, "argv", [arg for arg in argv if arg != "--json"]),
+                contextlib.redirect_stdout(io.StringIO()) as text,
+            ):
+                self.assertEqual(onboard_main(), 2)
             result = json.loads(stdout.getvalue())
             self.assertEqual(result["status"], "blocked")
+            self.assertEqual(result["code"], "unsupported-in-rc.3")
             self.assertEqual(result["reason"], "a sealed plan still contains Graft operations; regenerate the plan")
             self.assertIsNone(result["deploymentEvidence"])
+            self.assertIn("Regenerate the plan with migration --phase plan.", text.getvalue())
             self.assertEqual(snapshot(base), before)
 
     def test_resource_writer_refuses_selector_only_graft_operation(self):
@@ -301,19 +311,22 @@ class Rc3DeployCutoverTests(unittest.TestCase):
 
     def test_deploy_and_reconcile_reserve_the_absent_active_omp_mcp_target(self):
         with tempfile.TemporaryDirectory() as directory:
-            batch = _Batch(Path(directory).resolve())
-            batch.environment["OMP_PROFILE"] = "selected"
-            batch.evidence = batch.home / ".omp/profiles/selected/agent"
-            batch.evidence.mkdir(parents=True, mode=0o700)
-            with mock.patch.dict(os.environ, batch.environment, clear=False):
-                manifest_path, apply_path = batch.apply(
-                    batch.plan(deployment_mode="init", deployment_platform="omp"), "plan",
-                )
-                path = batch.evidence / "mcp.json"
-                self.assertFalse(path.exists())
-                self._assert_reserved_by_deploy_and_reconcile(
-                    batch, manifest_path, apply_path, path, mode="init",
-                )
+            base = Path(directory).resolve()
+            for mode, platform in (("init", "omp"), ("init-projects", "omp"), ("init-projects", "codex")):
+                with self.subTest(mode=mode, platform=platform):
+                    batch = _Batch(base / f"{mode}-{platform}")
+                    batch.environment["OMP_PROFILE"] = "selected"
+                    batch.evidence = batch.home / ".omp/profiles/selected/agent"
+                    batch.evidence.mkdir(parents=True, mode=0o700)
+                    with mock.patch.dict(os.environ, batch.environment):
+                        manifest_path, apply_path = batch.apply(
+                            batch.plan(deployment_mode=mode, deployment_platform=platform), "plan",
+                        )
+                        path = batch.evidence / "mcp.json"
+                        self.assertFalse(path.exists())
+                        self._assert_reserved_by_deploy_and_reconcile(
+                            batch, manifest_path, apply_path, path, mode=mode,
+                        )
 
     def test_deploy_and_reconcile_reserve_absent_codex_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -347,24 +360,33 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     mode="init-projects",
                 )
 
-    def test_pretty_bound_inputs_are_refused_before_deployment_writes(self):
+    def test_pretty_bound_inputs_can_deploy_and_reconcile_without_reformatting(self):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            batch = _Batch(base)
+            batch = _Batch(Path(directory).resolve())
+            mode = "init-projects"
             with mock.patch.dict(os.environ, batch.environment):
-                manifest_path, apply_path = batch.apply(batch.plan(deployment_mode="init"), "plan")
-                output = batch.evidence / "deployment.json"
-                for path in (manifest_path, apply_path):
-                    with self.subTest(path=path.name):
-                        original = path.read_bytes()
-                        path.write_text(json.dumps(json.loads(original), indent=2), encoding="utf-8")
-                        before = snapshot(base)
-                        with self.assertRaises(ContractError) as failure:
-                            execute_migration_deployment(batch.load(manifest_path, apply_path, output))
-                        self.assertEqual(failure.exception.code, "invalid-document")
-                        self.assertEqual(snapshot(base), before)
-                        self.assertFalse((batch.evidence / "deployment-smoke").exists())
-                        path.write_bytes(original)
+                manifest_path, apply_path = batch.apply(batch.plan(deployment_mode=mode), "plan", pretty=True)
+                apply_path.write_text(json.dumps(json.loads(apply_path.read_bytes()), indent=2) + "\n", encoding="utf-8")
+                raw_inputs = {path: path.read_bytes() for path in (manifest_path, apply_path)}
+                missing = batch.evidence / "deployment.json"
+                deployed, code = execute_migration_deployment(
+                    batch.load(manifest_path, apply_path, missing, mode=mode)
+                )
+                self.assertEqual(code, 0, deployed)
+                missing.unlink()
+                output = batch.evidence / "reconciled.json"
+                observed = reconcile_deployment(manifest_path, apply_path, missing, output, confirmed=True)
+                hashes = observed["evidence"]["payload"]["reconciliation"]
+                for path, key in ((manifest_path, "manifest_ref"), (apply_path, "apply_receipt_ref")):
+                    self.assertEqual(path.read_bytes(), raw_inputs[path])
+                    self.assertEqual(hashes[key]["state"]["checksum"], hashlib.sha256(raw_inputs[path]).hexdigest())
+                verified, code = verify_migration(manifest_path, apply_path, output)
+                self.assertEqual(code, 0, verified)
+
+                manifest_path.write_bytes(raw_inputs[manifest_path] + b"\n")
+                with self.assertRaises(ContractError) as drifted:
+                    verify_migration(manifest_path, apply_path, output)
+                self.assertEqual(drifted.exception.code, "binding-violation")
 
     def test_isolated_dependencies_are_required_before_deploy_or_reconcile_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -395,6 +417,42 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                                 )
                     self.assertEqual(refusal.exception.code, "isolated-dependencies-unavailable")
                     self.assertEqual(snapshot(scope), before)
+
+    def test_project_only_deployment_installs_template_only_at_absent_agents(self):
+        from onboard import PROJECT_AGENTS_TEMPLATE
+
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            batch.agents.unlink()
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode=mode)
+                (declared,) = [
+                    op for op in manifest["payload"]["projects"][0]["private_operations"]
+                    if op["phase"] == "deploy"
+                ]
+                self.assertEqual(declared["target"], str(batch.agents))
+                self.assertEqual(declared["before_requirement"]["state"], {"type": "absent", "checksum": None})
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                self.assertFalse(batch.agents.exists())
+                output = batch.evidence / "deployment.json"
+                batch.agents.write_bytes(batch.foreign)
+                with self.assertRaises(ContractError) as drifted:
+                    batch.load(manifest_path, apply_path, output, mode=mode)
+                self.assertEqual(drifted.exception.code, "state-conflict")
+                self.assertEqual(batch.agents.read_bytes(), batch.foreign)
+                self.assertFalse(output.exists())
+                batch.agents.unlink()
+
+                home_before = snapshot(batch.home)
+                deployed, code = execute_migration_deployment(
+                    batch.load(manifest_path, apply_path, output, mode=mode)
+                )
+                self.assertEqual(code, 0, deployed)
+                self.assertEqual(batch.agents.read_bytes(), PROJECT_AGENTS_TEMPLATE.read_bytes())
+                self.assertEqual(snapshot(batch.home), home_before)
+                verified, code = verify_migration(manifest_path, apply_path, output)
+                self.assertEqual(code, 0, verified)
 
     def test_initial_project_only_zero_write_deployment_smokes_and_verifies(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -574,6 +632,61 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     manifest_path, apply_path, output, fixture.evidence / "observed.json", confirmed=True,
                 )
             self.assertEqual(observed["evidence"]["payload"]["status"], "succeeded")
+            assert_proof_intact(self, proof)
+
+    def test_followup_refuses_to_strand_live_registration_before_any_write(self):
+        from dataclasses import replace
+
+        from sbtd_deployment import _installation_templates
+        from tests.test_sbtd_followup_batch import FollowupMigration, assert_proof_intact
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            fixture = FollowupMigration(base, via_successor=False)
+            fixture.environment.update(PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"))
+            older = base / "earlier-onboard"
+            relative = Path("scripts") / "sbtd_graft_entry.py"
+            (older / relative).parent.mkdir(parents=True)
+            (older / relative).write_bytes(b"# inert historical launcher fixture\n")
+
+            def earlier_catalog(roots, *, omp_agents_target=None):
+                return [
+                    replace(item, source=older) if item.target.name == "sbtd-workflow-onboard" else item
+                    for item in _installation_templates(roots, omp_agents_target=omp_agents_target)
+                ]
+
+            with mock.patch("sbtd_deployment._installation_templates", side_effect=earlier_catalog):
+                fixture.build()
+            proof = fixture.predecessor_proof()
+            launcher = fixture.home / ".agent/skills/sbtd-workflow-onboard" / relative
+            self.assertEqual(launcher.read_bytes(), (older / relative).read_bytes())
+            config = fixture.home / ".omp/agent/mcp.json"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(json.dumps({"mcpServers": {"retained": {"command": str(launcher)}}}))
+            followup = fixture.plan_followup()
+            applied, code, manifest_path = fixture.apply_followup(followup)
+            self.assertEqual(code, 0, applied)
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
+            output = fixture.followup_evidence / "deployment.json"
+            argv = [
+                str(SCRIPTS / "onboard.py"), "init", "--yes", "--json", "--platform", "omp",
+                "--projects-root", str(fixture.root), "--migration-manifest", str(manifest_path),
+                "--migration-apply-receipt", str(apply_path), "--deployment-evidence-out", str(output),
+            ]
+            before = snapshot(base)
+            with (
+                mock.patch.dict(os.environ, fixture.environment),
+                mock.patch.object(sys, "argv", argv),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                self.assertEqual(onboard_main(), 2)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual(result["code"], "retirement-required")
+            self.assertIn("cleanup-legacy", result["nextStep"])
+            self.assertIn("regenerate", result["nextStep"])
+            self.assertIsNone(result["deploymentEvidence"])
+            self.assertEqual(snapshot(base), before)
             assert_proof_intact(self, proof)
 
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):

@@ -63,6 +63,7 @@ __all__ = [
     "directory_snapshot",
     "discard_withdrawn_directory",
     "install_reference",
+    "preflight_posix_permissions",
     "preflight_windows_permissions",
     "read_file",
     "remove_reference",
@@ -190,9 +191,11 @@ def _require_same_observation(
         before is None or after is None
         or not os.path.samestat(before, after)
         or not identity_only and (
-            before.st_mode, before.st_nlink, before.st_size, before.st_mtime_ns, before.st_ctime_ns
+            before.st_mode, before.st_uid, before.st_gid, before.st_nlink,
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns,
         ) != (
-            after.st_mode, after.st_nlink, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+            after.st_mode, after.st_uid, after.st_gid, after.st_nlink,
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns,
         )
     ):
         _fail("state-conflict", "the resource changed during its read-only observation")
@@ -1196,10 +1199,11 @@ def _capture_and_remove_file(
             _require_same_observation(expected_posix_identity, held_info, identity_only=True)
             assert held_info is not None
             unchanged = (
-                held_info.st_mode, held_info.st_nlink, held_info.st_size, held_info.st_mtime_ns
+                held_info.st_mode, held_info.st_uid, held_info.st_gid,
+                held_info.st_nlink, held_info.st_size, held_info.st_mtime_ns,
             ) == (
-                expected_posix_identity.st_mode, expected_posix_identity.st_nlink,
-                expected_posix_identity.st_size, expected_posix_identity.st_mtime_ns,
+                expected_posix_identity.st_mode, expected_posix_identity.st_uid, expected_posix_identity.st_gid,
+                expected_posix_identity.st_nlink, expected_posix_identity.st_size, expected_posix_identity.st_mtime_ns,
             ) and _hash_file(held) == before["checksum"]
             _require_same_observation(held_info, _lstat(held))
     except ContractError:
@@ -1503,18 +1507,48 @@ def _replace_directory(
 # ---------------------------------------------------------------------------
 
 
-def _stage(parent: Path, content: bytes, *, mode: int | None = None) -> str:
+def _verify_posix_permissions(
+    info: os.stat_result | None, owner: tuple[int, int], mode: int,
+) -> None:
+    if (
+        info is None or not stat.S_ISREG(info.st_mode)
+        or (info.st_uid, info.st_gid) != owner or stat.S_IMODE(info.st_mode) != mode
+    ):
+        _fail("preservation-failed", "file owner, group or mode does not match the approved permissions", exit_code=3)
+
+
+def _stage(
+    parent: Path, content: bytes, *, mode: int | None = None, posix_owner: tuple[int, int] | None = None,
+) -> str:
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".sbtd-migration-", dir=parent)
     except OSError:
         _fail("write-failed", "staged write cannot be prepared")
     try:
         with os.fdopen(descriptor, "wb") as handle:
+            fd = handle.fileno()
+            if posix_owner is not None:
+                uid, gid = posix_owner
+                info = os.fstat(fd)
+                if uid != os.geteuid() or info.st_uid != uid:
+                    _fail("posix-ownership-unproven", "the original file owner cannot be replayed without elevation")
+                if info.st_gid != gid:
+                    if gid != os.getegid() and gid not in os.getgroups():
+                        _fail("posix-ownership-unproven", "the original file group cannot be replayed without elevation")
+                    try:
+                        os.fchown(fd, -1, gid)
+                    except OSError:
+                        _fail("posix-ownership-unproven", "the original file group cannot be replayed")
             handle.write(content)
             handle.flush()
             if mode is not None:
-                os.fchmod(handle.fileno(), mode)
-            os.fsync(handle.fileno())
+                os.fchmod(fd, mode)
+                if posix_owner is not None:
+                    _verify_posix_permissions(os.fstat(fd), posix_owner, mode)
+            os.fsync(fd)
+    except ContractError:
+        _unlink_quiet(Path(temporary))
+        raise
     except OSError:
         _unlink_quiet(Path(temporary))
         _fail("write-failed", "staged write cannot be prepared")
@@ -1714,6 +1748,19 @@ def preflight_windows_permissions(target: Path, raw: bytes) -> None:
     _windows_replay_stage(_canonical(target), b"", raw, None)
 
 
+def preflight_posix_permissions(target: Path, owner: tuple[int, int], mode: int) -> None:
+    """Prove an unprivileged replay on the target filesystem before retirement."""
+    if os.name != "posix":
+        _fail("invalid-argument", "POSIX permission preflight requires a POSIX filesystem")
+    parent = _canonical(target).parent
+    holder = _private_sibling(parent, ".sbtd-retirement-proof-")
+    identity = holder.lstat()
+    try:
+        Path(_stage(holder, b"", mode=mode, posix_owner=owner)).unlink()
+    finally:
+        _release_removal_holder(holder, identity)
+
+
 def _remove_windows_file(
     target: Path, checksum: str, expected_digest: str, expected_mode: int, expected_identity: str,
 ) -> None:
@@ -1745,13 +1792,13 @@ def _commit_staged(
     *,
     expected_posix_identity: os.stat_result | None = None,
     staged_mode: int | None = None,
+    staged_owner: tuple[int, int] | None = None,
 ) -> None:
     """Atomic commit of a staged file against an expected before-state.
 
-    Absent targets use a no-overwrite create; existing targets are replaced
-    only while their state still matches ``before``. Any failure before the
-    commit point leaves the known original untouched; the commit is proven
-    by a streamed readback against ``expected_checksum``.
+    An absent target uses a no-overwrite create. For an existing target,
+    verify its expected state before atomic replacement; this is not CAS.
+    Read the committed bytes back against ``expected_checksum``.
     """
     pending: str | None = temporary
     try:
@@ -1764,10 +1811,9 @@ def _commit_staged(
         if snapshot(target) != before:
             _fail("state-conflict", "target changed while the write was staged")
         mode_info = None
-        if staged_mode is not None:
-            info = _lstat(Path(pending))
-            if info is None or stat.S_IMODE(info.st_mode) != staged_mode:
-                _fail("preservation-failed", "staged file mode does not match the approved mode", exit_code=3)
+        if staged_owner is not None:
+            assert staged_mode is not None
+            _verify_posix_permissions(_lstat(Path(pending)), staged_owner, staged_mode)
         elif mode_source is not None:
             mode_info = _lstat(mode_source)
         elif before["type"] == "file":
@@ -1806,6 +1852,9 @@ def _commit_staged(
             "committed content failed readback verification",
             exit_code=3,
         )
+    if staged_owner is not None:
+        assert staged_mode is not None
+        _verify_posix_permissions(_lstat(target), staged_owner, staged_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -1883,6 +1932,7 @@ def write_file(
     path: Path, content: bytes, expected: Mapping[str, Any], *, scope: Path,
     expected_posix_identity: os.stat_result | None = None,
     posix_mode: int | None = None,
+    posix_owner: tuple[int, int] | None = None,
     windows_permissions: bytes | None = None,
     expected_windows_digest: str | None = None,
     expected_windows_identity: str | None = None,
@@ -1893,10 +1943,9 @@ def write_file(
 
     An originally absent target is created without overwrite; an existing
     file is atomically replaced after rechecking its expected state. Scoped
-    retirement can also bind the approved live file identity and mode.
-
-    A restore stages the archived mode before publication. An absent target
-    has no live mode, identity, or Windows ACL to bind.
+    retirement binds the approved live file identity and replays owner, group
+    and mode on POSIX. A POSIX restore to an absent name needs the original
+    owner and group explicitly; the staging directory is not evidence.
     """
     if not isinstance(content, (bytes, bytearray)):
         _fail("invalid-argument", "write content must be bytes")
@@ -1927,20 +1976,33 @@ def write_file(
             expected_identity=expected_windows_identity, expected_mode=expected_windows_mode,
         )
         return
-    if expected_posix_identity is not None or posix_mode is not None:
+    if expected_posix_identity is not None or posix_mode is not None or posix_owner is not None:
         if (
             os.name != "posix" or (before["type"] == "file" and expected_posix_identity is None)
             or (posix_mode is not None and (type(posix_mode) is not int or not 0 <= posix_mode <= 0o7777))
+            or (posix_owner is not None and (
+                not isinstance(posix_owner, tuple) or len(posix_owner) != 2
+                or any(type(value) is not int or value < 0 for value in posix_owner)
+            ))
         ):
-            _fail("invalid-argument", "POSIX mode staging requires an absent or identity-bound POSIX file")
+            _fail("invalid-argument", "POSIX permission staging requires an absent or identity-bound POSIX file")
+        if expected_posix_identity is not None:
+            live_owner = (expected_posix_identity.st_uid, expected_posix_identity.st_gid)
+            if posix_owner is not None and posix_owner != live_owner:
+                _fail("state-conflict", "the live file owner or group differs from the retained owner")
+            posix_owner = live_owner
+        if posix_owner is None:
+            _fail("posix-ownership-unrecorded", "POSIX restore requires a recorded original owner and group")
+        if posix_mode is None and expected_posix_identity is None:
+            _fail("invalid-argument", "POSIX restore requires a recorded original mode")
         mode = posix_mode if posix_mode is not None else stat.S_IMODE(expected_posix_identity.st_mode)
         holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
         identity = holder.lstat()
         try:
-            temporary = _stage(holder, payload, mode=mode)
+            temporary = _stage(holder, payload, mode=mode, posix_owner=posix_owner)
             _commit_staged(
                 target, temporary, before, None, _bytes_checksum(payload),
-                expected_posix_identity=expected_posix_identity, staged_mode=mode,
+                expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
             )
         finally:
             _release_removal_holder(holder, identity)

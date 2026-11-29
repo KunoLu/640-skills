@@ -903,6 +903,19 @@ class FollowupPredecessorGateTests(unittest.TestCase):
                 self.assertEqual(executing.exception.code, "followup-conflict")
             self.assertEqual(snapshot(fixture.base), before)
 
+            ignore.write_bytes(protected)
+            deployed, code, output = fixture.deploy_followup(manifest_path, apply_path)
+            self.assertEqual(code, 0, deployed)
+            ignore.write_bytes(unprotected)
+            before = snapshot(fixture.base)
+            with (
+                mock.patch.dict(os.environ, fixture.environment),
+                self.assertRaises(ContractError) as verify_error,
+            ):
+                verify_migration(manifest_path, apply_path, output)
+            self.assertEqual(verify_error.exception.code, "followup-conflict")
+            self.assertEqual(snapshot(fixture.base), before)
+
     def test_followup_rejects_a_missing_predecessor_document(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())

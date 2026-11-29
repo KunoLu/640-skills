@@ -103,6 +103,8 @@ rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`�
 
 **同意 `reset` 不等于同意清理。** 用相同平台、项目根和选项执行 `plan --action reset`。退役还须提供已显示的 `--confirm-retirement` 摘要、`--yes` 及位于全部安装目标之外的既有私有 `--retirement-backup-root`。`--retirement-evidence` 描述符须在该 vault 内。替换既有启动器前，先选择受影响的 Codex 或 OMP 配置域。项目规则围栏归属已证实时，reset 只退役围栏，跳过模板覆盖。另一项写入会覆盖归属未证实的内容时，reset 停止；排除该目标后重新预览。
 
+在同一次 reset 中退役时，还须审阅 `graftRetirement.extraDirectoryEffects`：它列出安装、替换和移除的目标及执行前状态。预览后出现或改变的外部 Skill 不受旧确认授权。
+
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。
 
 Windows 文件带有命名数据流时不作为退役候选：普通字节备份无法恢复该数据流。安装源版本过旧、不支持显式退役确认时，安装器在初始化之前拒绝执行。

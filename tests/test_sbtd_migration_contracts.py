@@ -150,6 +150,57 @@ class MigrationRetainedContractTests(unittest.TestCase):
         with self.assertRaises(contracts.ContractError):
             contracts.validate_declared_bindings(manifest, evidence(state))
 
+    def test_approved_deploy_result_cannot_authorize_recovery_from_foreign_bytes(self):
+        family = fixtures.build_fixture_family()
+        target = fixtures.ALPHA + "/AGENTS.md"
+        resource = contracts.resource_id("markdown", target)
+        intended = fixtures.file_state(113)
+        selector = f"approved-agents:{intended['checksum']}"
+        operation_id = contracts.operation_id("deploy", resource, selector)
+        candidate = {"path": fixtures.BACKUP_ROOT + "/candidate.md", "state": fixtures.file_state(114)}
+        approval = {"path": fixtures.BACKUP_ROOT + "/approval.json", "state": fixtures.file_state(115)}
+        manifest_payload = copy.deepcopy(family["manifest"]["payload"])
+        manifest_payload["projects"][0]["private_operations"].append({
+            "phase": "deploy", "owner_kind": "markdown", "target": target,
+            "resource_id": resource, "operation_id": operation_id, "selector": selector,
+            "change": {"kind": "ensure-file-block", "source_ref": candidate},
+            "ownership": {
+                "kind": "approved-candidate", "role": "demo-project",
+                "reference": candidate, "approval_ref": approval,
+            },
+            "before_requirement": {"kind": "state", "state": fixtures.ABSENT},
+            "dependent_projects": [fixtures.ALPHA],
+        })
+        manifest = contracts.seal_document("manifest", manifest_payload)
+        applied = fixtures.build_apply_receipt(manifest)
+        foreign = fixtures.file_state(116)
+        for status, after, accepted in (
+            ("succeeded", intended, True), ("succeeded", foreign, False),
+            ("failed", None, True), ("failed", fixtures.ABSENT, True),
+            ("failed", intended, True), ("failed", foreign, False),
+        ):
+            with self.subTest(status=status, after=after):
+                payload = fixtures.build_deployment_evidence_payload(manifest, applied)
+                if status == "failed":
+                    payload["status"] = "failed"
+                    payload["projects"][0].update(
+                        status="failed", reason="Fixture deploy failed.", nextStep="Inspect the fixture."
+                    )
+                payload["projects"][0]["private_results"].append({
+                    "phase": "deploy", "resource_id": resource, "operation_ids": [operation_id],
+                    "dependent_projects": [fixtures.ALPHA], "status": status, "backup_ref": None,
+                    "before": fixtures.ABSENT, "after": after,
+                    "error": None if status == "succeeded" else "Fixture failed.",
+                })
+                deployment = contracts.seal_document("deployment_evidence", payload)
+                documents = {"deployment_evidence": deployment, "apply_receipt": applied}
+                if accepted:
+                    contracts.validate_declared_bindings(manifest, documents)
+                else:
+                    with self.assertRaises(contracts.ContractError) as failure:
+                        contracts.validate_declared_bindings(manifest, documents)
+                    self.assertEqual(failure.exception.code, "binding-violation")
+
 
 class HistoricalVerificationContractTests(unittest.TestCase):
     def setUp(self):
@@ -234,6 +285,13 @@ class HistoricalVerificationContractTests(unittest.TestCase):
             self.bind(self.payload)
         self.payload["projects"][0]["retained_assets"].pop()
         self.bind(self.payload)
+
+    def test_graph_cannot_claim_verified_from_root_mode(self):
+        self.payload["legacy_resources"][0].update(
+            mode="match", mode_source=self.mode_source, status="verified",
+        )
+        with self.assertRaisesRegex(contracts.ContractError, "root mode does not prove nested"):
+            self.bind(self.payload)
 
     def test_drift_requires_failed_owning_project_and_aggregate(self):
         self.payload["legacy_resources"][0].update(

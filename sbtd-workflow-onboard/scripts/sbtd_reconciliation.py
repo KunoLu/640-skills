@@ -240,7 +240,7 @@ def reconcile_deployment(
         _verified_runtime_lineage,
         runtime_versions,
     )
-    from sbtd_deployment_smoke import _require_canonical_input, require_project_smoke_runtime
+    from sbtd_deployment_smoke import require_project_smoke_runtime
 
     if not confirmed:
         _fail(
@@ -265,8 +265,6 @@ def reconcile_deployment(
         {"manifest": manifest_raw, "apply_receipt": apply_raw},
     )
     contracts._bind_success_gate(applied, {"applied", "already-complete"})
-    _require_canonical_input("manifest", manifest, manifest_raw)
-    _require_canonical_input("apply_receipt", applied, apply_raw)
     started_at = datetime.now(timezone.utc).isoformat()
     if contracts._parse_timestamp(
         applied["payload"]["finished_at"]

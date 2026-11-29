@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -910,7 +911,7 @@ def _private_subdirectory(parent: Path, name: str) -> Path:
 
 
 def _measure(
-    resource: Mapping[str, Any], backup: dict[str, Any], path: Path
+    resource: Mapping[str, Any], backup: dict[str, Any], path: Path, *, identify: bool = False,
 ) -> dict[str, Any]:
     record = {
         "resource_id": resource["resource_id"],
@@ -921,6 +922,10 @@ def _measure(
         "backup_ref": backup,
     }
     try:
+        if identify:
+            from sbtd_retirement import _file_identity, _file_stat, _stat_identity
+
+            observed = _file_stat(path)
         after = snapshot(path)
     except contracts.ContractError:
         record["after"] = None
@@ -928,6 +933,13 @@ def _measure(
         return record
     record["after"] = after
     if after == resource["expected_after"]:
+        if identify:
+            if observed is None or _file_identity(path) != _stat_identity(observed):
+                record["status"] = "unknown"
+                return record
+            record["identity_after"] = _stat_identity(observed)
+            record["mode_after"] = f"{stat.S_IMODE(observed.st_mode):04o}"
+            record["posix_owner_after"] = [observed.st_uid, observed.st_gid]
         record["status"] = (
             "scrubbed" if resource["kind"] == "vendor-scrub" else "removed"
         )
@@ -983,6 +995,7 @@ def execute_trellis_uninstall(
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     before_execute: Callable[[], None] | None = None,
+    identity_paths: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Back up every prepared resource, then run the vendor uninstaller.
 
@@ -997,6 +1010,8 @@ def execute_trellis_uninstall(
     raised and never claimed harmless. The full outcome, including
     ANSI-stripped bounded vendor stdout/stderr, is persisted once as the
     private content-addressed outcome evidence document beside the backups.
+    Selected composed scrubs also record the identity and mode measured
+    alongside their expected post-state; an unstable observation is unknown.
     """
     environment = os.environ if environ is None else environ
     checked = _checked_root(root, environment)
@@ -1007,6 +1022,11 @@ def execute_trellis_uninstall(
     prepared_id = document["prepared_id"]
     resources: list[Mapping[str, Any]] = payload["resources"]
     resource_paths = [_bound_resource_path(checked, resource) for resource in resources]
+    if identity_paths and (os.name != "posix" or not identity_paths <= {
+        str(path) for resource, path in zip(resources, resource_paths)
+        if resource["kind"] == "vendor-scrub"
+    }):
+        _fail("scope-conflict", "file identity is only observed for selected vendor scrubs")
     outcome: dict[str, Any] = {
         "status": None,
         "root": str(checked),
@@ -1100,7 +1120,7 @@ def execute_trellis_uninstall(
         start_error = "the vendor uninstall could not complete"
     outcome["exit"] = exit_code
     results = [
-        _measure(resource, backup_refs[index], path)
+        _measure(resource, backup_refs[index], path, identify=str(path) in identity_paths)
         for index, (resource, path) in enumerate(zip(resources, resource_paths))
     ]
     outcome["results"] = results

@@ -1,13 +1,14 @@
 """Compare isolated Codex/OMP check and plan captures at the same fixture paths.
 
 Use 'record' under an isolated HOME with the selected package at a fixed path,
-then 'compare' with both independently measured inventory baselines. The record
-binds the actual invocation and stdout in one document. No host model is run.
+then 'compare' with both independently measured inventory baselines. Preserve
+stdout verbatim beside the invocation and its digest. No host model is run.
 """
 from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import re
 import subprocess
@@ -22,23 +23,38 @@ def record(directory: Path, version: str, cli: Path, project: Path, skills: Path
                     "--projects-root", str(project.resolve()), "--global-skills-dir",
                     str(skills.resolve()), "--json"]
             completed = subprocess.run(argv, stdout=subprocess.PIPE, check=True)
-            document = {"argv": completed.args, "result": json.loads(completed.stdout)}
-            with (directory / f"{version}-{host}-{action}.json").open("x", encoding="utf-8") as stream:
-                json.dump(document, stream, ensure_ascii=False)
+            stem = directory / f"{version}-{host}-{action}"
+            with stem.with_suffix(".json").open("xb") as stream:
+                stream.write(completed.stdout)
+            with stem.with_suffix(".argv.json").open("x", encoding="utf-8") as stream:
+                json.dump({"argv": argv, "sha256": hashlib.sha256(completed.stdout).hexdigest()}, stream)
 
 
 def compare(directory: Path, host: str, action: str, baselines: tuple[str, str]) -> None:
-    records = [
-        json.loads((directory / f"{version}-{host}-{action}.json").read_bytes())
-        for version in ("rc2", "rc3")
-    ]
-    for row in records:
-        argv = row["argv"]
-        if argv[5:8] != [action, "--platform", host] or row["result"]["mode"] != action:
-            raise ValueError(f"{host} {action}: capture does not match its invocation")
-    if records[0]["argv"] != records[1]["argv"]:
-        raise ValueError("captures must use the same fixture paths and options")
-    old, new = (row["result"] for row in records)
+    commands, results, endings = [], [], []
+    for version in ("rc2", "rc3"):
+        stem = directory / f"{version}-{host}-{action}"
+        raw = stem.with_suffix(".json").read_bytes()
+        receipt = json.loads(stem.with_suffix(".argv.json").read_bytes())
+        argv = receipt["argv"]
+        result = json.loads(raw)
+        if hashlib.sha256(raw).hexdigest() != receipt["sha256"] or (
+            argv[5:8] != [action, "--platform", host] or result["mode"] != action
+        ):
+            raise ValueError(f"{version} {host} {action}: stdout does not match the invocation")
+        # The producer uses indent=2, literal UTF-8 and one trailing newline.
+        # Prove the input representation before deleting the allowlisted fields;
+        # parsing alone would discard whitespace, escaping and duplicate keys.
+        encoded = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode()
+        crlf = raw.endswith(b"\r\n")
+        if raw != (encoded.replace(b"\n", b"\r\n") if crlf else encoded):
+            raise ValueError(f"{version} {host} {action}: stdout serialization differs")
+        commands.append(argv)
+        results.append(result)
+        endings.append(crlf)
+    if commands[0] != commands[1] or endings[0] != endings[1]:
+        raise ValueError("captures differ in invocation or line endings")
+    old, new = results
     # §7: the optional Graft tool and its wiring plan disappear. The replacement
     # report is additive and must not claim any targets in this empty fixture.
     tool = old.pop("graft")

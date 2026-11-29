@@ -96,6 +96,7 @@ def _child_environment(home: Path, git: Path) -> dict[str, str]:
         TMPDIR=str(home),
         TMP=str(home),
         TEMP=str(home),
+        SBTD_PROJECT_SMOKE="1",
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
         HOME=str(home),
@@ -178,13 +179,6 @@ def _closed_projection(raw: str, root: Path) -> dict[str, Any]:
     return projected
 
 
-def _require_canonical_input(
-    kind: str, document: Mapping[str, Any], raw: bytes
-) -> None:
-    if raw != canonical_json_bytes(document):
-        _fail("invalid-document", f"migration {kind} is not canonical JSON")
-
-
 def _bound_document(path: Path, kind: str) -> tuple[Path, dict[str, Any], bytes]:
     from sbtd_migration import _private_document
     from sbtd_migration_files import read_file, require_private_directory
@@ -203,7 +197,6 @@ def _bound_document(path: Path, kind: str) -> tuple[Path, dict[str, Any], bytes]
         _fail("unsafe-path", f"migration {kind} must be an existing canonical file")
     require_private_directory(candidate.parent)
     document, raw = _private_document(candidate, kind)
-    _require_canonical_input(kind, document, raw)
     if read_file(candidate) != raw:
         _fail("state-conflict", f"migration {kind} changed while being read")
     return candidate, document, raw
@@ -409,7 +402,7 @@ def run_project_smoke(
         _fail("runtime-unavailable", "the installed check-projects command is not the sealed bootstrap")
     producer = (
         None if bound is None
-        else onboard_cli_smoke_producer(command, identity, bound[1], bound[2])
+        else onboard_cli_smoke_producer(command, identity, bound[1], bound[2], context_bytes=bound[3:])
     )
     timed_out = False
     completed = None
@@ -502,7 +495,9 @@ def run_project_smoke(
         "- 不保存原始 stdout、stderr、stdin、凭证、项目脚本或项目树快照。\n"
         "- 此记录不是宿主事件验收，也不是业务 API 通过证明。\n"
     )
-    if bound is not None and onboard_cli_smoke_producer(command, identity, bound[1], bound[2]) != producer:
+    if bound is not None and onboard_cli_smoke_producer(
+        command, identity, bound[1], bound[2], context_bytes=bound[3:]
+    ) != producer:
         _fail("state-conflict", "the check-projects producer changed during execution", 5)
     if _source_identity(selected) != (source_ref, source_commit):
         _fail("revision-conflict", "the selected project revision changed during check-projects", 5)

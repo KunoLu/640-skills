@@ -1075,18 +1075,16 @@ def _verify_successor_predecessor(
     results must equal the real receipt's results, and the predecessor must
     be a deployment-less original batch. Read-only.
     """
-    from sbtd_migration import _check_reference, _private_document, _result_index
+    from sbtd_migration import _private_document, _result_index
 
     successor = manifest["payload"]["successor"]
     manifest_ref = successor["manifest_ref"]
     receipt_ref = successor["apply_receipt_ref"]
-    _check_reference(manifest_ref)
-    _check_reference(receipt_ref)
     prev_manifest, manifest_raw = _private_document(
-        Path(manifest_ref["path"]), "manifest"
+        Path(manifest_ref["path"]), "manifest", state=manifest_ref["state"]
     )
     prev_receipt, apply_raw = _private_document(
-        Path(receipt_ref["path"]), "apply_receipt"
+        Path(receipt_ref["path"]), "apply_receipt", state=receipt_ref["state"]
     )
     if (
         prev_manifest["manifest_id"] != successor["manifest_id"]
@@ -1163,6 +1161,7 @@ def _bind_followup_predecessor(
             "a followup batch cannot consume an upgrade-backed cleanup",
         )
     from sbtd_migration import (
+        _bind_legacy_d7,
         _check_source_backups,
         _check_stage_backups,
         _require_reconciliation_provenance,
@@ -1188,10 +1187,13 @@ def _bind_followup_predecessor(
             "followup-conflict",
             "a followup batch cannot follow another followup batch",
         )
-    from sbtd_deployment import legacy_graft_operations
+    from sbtd_deployment import legacy_graft_operations, validate_deployment_declarations
 
-    if prev_deployment["payload"].get("reconciliation") is not None and legacy_graft_operations(prev_payload):
-        _fail("followup-conflict", "current-state reconciliation is not a historical Graft write receipt")
+    if "graft" in prev_payload["tool_versions"] or legacy_graft_operations(prev_payload):
+        if prev_deployment["payload"].get("reconciliation") is not None:
+            _fail("followup-conflict", "current-state reconciliation is not a historical Graft write receipt")
+        _bind_legacy_d7(prev_manifest)
+        validate_deployment_declarations(prev_payload, readonly_legacy=True)
     _check_source_backups(prev_manifest)
     _check_stage_backups(
         {
@@ -1229,7 +1231,7 @@ def _verify_followup_predecessor(
     All five documents are re-loaded and fully re-bound on every consumer.
     Read-only.
     """
-    from sbtd_migration import _check_reference, _private_document
+    from sbtd_migration import _private_document
 
     followup = manifest["payload"]["followup"]
     slots = (
@@ -1246,8 +1248,7 @@ def _verify_followup_predecessor(
     documents: dict[str, Any] = {}
     raw_documents: dict[str, Any] = {}
     for kind, reference, id_key in slots:
-        _check_reference(reference)
-        document, raw = _private_document(Path(reference["path"]), kind)
+        document, raw = _private_document(Path(reference["path"]), kind, state=reference["state"])
         if document[id_key] != followup[id_key]:
             _fail(
                 "binding-violation",
@@ -1328,6 +1329,7 @@ def _check_followup_predecessor_outcomes(
     overwritten: Collection[str],
     historical_followup: bool = False,
     historical_deploy: Mapping[str, Any] | None = None,
+    issues: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Require current predecessor outcomes; exempt followup-overwritten targets.
 
@@ -1340,15 +1342,18 @@ def _check_followup_predecessor_outcomes(
     concrete before-requirement and receipts carry the proof. A normal
     followup does not claim new project AGENTS bytes outside retired
     markers. Historical verification proves an overwritten managed fence
-    in the followup original. Archived predecessor declarations are
-    authenticated here regardless of the consuming phase; this does not
-    authorize executing any of their operations.
+    in the followup original. A historical read-only verify can collect
+    live observation failures by dependent project without weakening the
+    structural evidence gates or any writer's freshness check.
     """
-    from sbtd_deployment import (
-        _is_approved_agents,
-        graft_operation,
-        validate_archived_graft_declarations,
-    )
+    from sbtd_deployment import _is_approved_agents, graft_operation
+    from sbtd_migration import _require_archived_runtime_hop
+
+    def report(operation: Mapping[str, Any], status: str) -> None:
+        assert issues is not None
+        for root in operation["dependent_projects"]:
+            if issues.get(root) != "failed":
+                issues[root] = status
 
     project_agents = {
         str(Path(project["root"]) / "AGENTS.md")
@@ -1366,10 +1371,9 @@ def _check_followup_predecessor_outcomes(
             for operation in project["private_operations"]
         ] + list(manifest["payload"]["shared_operations"])
         if any(graft_operation(operation) for operation in operations):
-            from sbtd_migration import _bind_legacy_d7
-
-            _bind_legacy_d7(manifest)
-            validate_archived_graft_declarations(manifest["payload"])
+            # This check also consumes pre-indexed chains. Prove the hop
+            # before interpreting incomplete operations as live drift.
+            _require_archived_runtime_hop(manifest["payload"]["tool_versions"])
         for operation in operations:
             proven = False
             results = stage_results.get(operation["phase"])
@@ -1413,7 +1417,16 @@ def _check_followup_predecessor_outcomes(
                 outcomes[target] = _historical_followup_fence_before(original)
             continue
         path = Path(target)
-        live = snapshot(path)
+        try:
+            metadata = _lstat(_canonical(path))
+            if metadata is not None and stat.S_ISREG(metadata.st_mode) and metadata.st_nlink > 1:
+                _fail("physical-alias", "a completed predecessor target has ambiguous ownership")
+            live = snapshot(path)
+        except (ContractError, OSError, RuntimeError):
+            if issues is None:
+                raise
+            report(operation, "blocked")
+            continue
         if live == result["after"]:
             continue
         ownership = operation.get("ownership", {})
@@ -1435,7 +1448,13 @@ def _check_followup_predecessor_outcomes(
         ):
             from sbtd_cleanup_targets import _marker_events
 
-            raw = read_file(path, live)
+            try:
+                raw = read_file(path, live)
+            except (ContractError, OSError, RuntimeError):
+                if issues is None:
+                    raise
+                report(operation, "blocked")
+                continue
             try:
                 has_retired_marker = any(
                     token.startswith(f"<!-- {_TRELLIS_MARKER}:")
@@ -1445,6 +1464,9 @@ def _check_followup_predecessor_outcomes(
                 has_retired_marker = True
             if not has_retired_marker:
                 continue
+        if issues is not None:
+            report(operation, "failed")
+            continue
         _fail(
             "state-conflict",
             "a completed batch outcome no longer matches the current state",
@@ -1462,6 +1484,7 @@ def validate_legacy_inputs(
     readonly_legacy: bool = False,
     archived_package: Path | None = None,
     no_touch_references: list[Mapping[str, Any]] | None = None,
+    followup_issues: dict[str, str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Re-validate the complete legacy closure of a sealed manifest.
 
@@ -1497,7 +1520,7 @@ def validate_legacy_inputs(
         _fail("ownership-conflict", "archive template identities are read-only")
     payload = manifest["payload"]
     if payload.get("followup") is not None:
-        from sbtd_migration import _result_index
+        from sbtd_migration import _legacy_deploy_operations, _result_index
 
         (
             prev_manifest,
@@ -1592,6 +1615,7 @@ def validate_legacy_inputs(
             overwritten=overwritten,
             historical_followup=archived_package is not None,
             historical_deploy=None if stage_results is None else stage_results.get("deploy"),
+            issues=followup_issues if _legacy_deploy_operations(prev_manifest) else None,
         )
         for operation in followup_operations:
             target = operation["target"]
@@ -1603,7 +1627,7 @@ def validate_legacy_inputs(
                     "ownership-conflict",
                     "a followup before-state differs from its proven predecessor outcome",
                 )
-        if not readonly_legacy:
+        if archived_package is None:
             _require_followup_ignore_protection(Path(root) for root in followup_roots)
         _validate_shared_operations(
             payload, followup_roots, resolve_original, archived_package=archived_package
@@ -1660,6 +1684,8 @@ def validate_legacy_inputs(
         } | {
             operation["resource_id"] for operation in payload["shared_operations"]
         }
+        if payload["deployment"]["mode"] == "init" and archived_package is None:
+            _require_successor_ignore_protection(Path(root) for root in successor_roots)
         prev_operations: dict[str, Mapping[str, Any]] = {}
         for project in payload["projects"]:
             root = Path(project["root"])
@@ -3568,15 +3594,14 @@ def _plan_successor(
         platform=deployment_platform,
         successor_pauses=successor_pauses,
     )
-    for project in payload["projects"]:
-        if any(operation["phase"] == "apply" for operation in project["private_operations"]) or (
-            deployment_mode == "init" and _ignore_operation(Path(project["root"])) is not None
-        ):
-            _fail(
-                "successor-conflict",
-                "the completed batch left required ignore protection unapplied; "
-                "reconcile it before planning a successor batch",
-            )
+    if deployment_mode == "init":
+        _require_successor_ignore_protection(roots)
+    if any(
+        operation["phase"] == "apply"
+        for project in payload["projects"]
+        for operation in project["private_operations"]
+    ):
+        _fail("successor-conflict", "a successor cannot add an apply operation")
     _check_physical_aliases(
         [
             operation
@@ -4679,6 +4704,15 @@ def _require_followup_ignore_protection(roots: Iterable[Path]) -> None:
             "followup-conflict",
             "the completed batch left required ignore protection unapplied; "
             "reconcile it before planning or deploying a followup batch",
+        )
+
+
+def _require_successor_ignore_protection(roots: Iterable[Path]) -> None:
+    if any(_ignore_operation(root) is not None for root in roots):
+        _fail(
+            "successor-conflict",
+            "the completed batch left required ignore protection unapplied; "
+            "reconcile it before continuing a full successor batch",
         )
 
 

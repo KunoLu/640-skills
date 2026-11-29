@@ -382,7 +382,10 @@ class _Rig:
             ) if active.is_dir() else []
             return {
                 **envelope,
-                "data": [{"name": f"skill:{name}"} for name in self.omp_commands_skills],
+                "data": {"commands": [
+                    {"name": f"skill:{name}", "source": "skill"}
+                    for name in self.omp_commands_skills
+                ]},
             }
         return None
 
@@ -563,7 +566,8 @@ class IsolatedProbeProtocolTests(_LinksCase):
         second.mkdir()
         host["project_roots"].append(str(second))
         rig = _Rig(self, ["alpha"]).install()
-        for relative in (".omp/mcp.json", ".omp/.mcp.json", ".claude/.mcp.json", ".claude/mcp.json"):
+        for relative in ("mcp.json", ".mcp.json", ".omp/mcp.json", ".omp/.mcp.json",
+                         ".claude/.mcp.json", ".claude/mcp.json"):
             with self.subTest(source=relative):
                 config = second / relative
                 config.parent.mkdir(exist_ok=True)
@@ -601,6 +605,66 @@ class IsolatedProbeProtocolTests(_LinksCase):
         self.assertEqual(len(rig.spawns), 1)
         self.assertEqual(selected.read_bytes(), document)
         self.assertEqual(unselected.read_bytes(), document)
+
+    def test_omp_probe_observes_only_effective_claude_sources(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        scope = {"hosts": [host], "skills_roots": [str(root)]}
+        settings = Path(host["config"]).with_name("config.yml")
+        settings.parent.mkdir(parents=True)
+        settings.write_text("enabledProviders: [claude]\n", encoding="utf-8")
+        home = Path(host["config_home"]).parent
+        primary = home / ".claude.json"
+        safe = b'{"mcpServers":{"other":{"command":"fixture-only"}}}'
+        obsolete = b'{"mcpServers":{"sbtd-graft":{"command":"fixture-only"}}}'
+        primary.write_bytes(safe)
+        user_fallback = home / ".claude" / "mcp.json"
+        user_fallback.parent.mkdir()
+        user_fallback.write_bytes(obsolete)
+        project_primary = project / ".claude" / ".mcp.json"
+        project_primary.parent.mkdir()
+        project_primary.write_bytes(safe)
+        project_fallback = project_primary.with_name("mcp.json")
+        project_fallback.write_bytes(obsolete)
+        rig = _Rig(self, ["alpha"]).install()
+
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "pass", entry)
+        project_primary.unlink()
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        project_primary.write_bytes(safe)
+        primary.write_bytes(b"{}")
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        self.assertEqual(len(rig.spawns), 1)
+        self.assertEqual(project_fallback.read_bytes(), obsolete)
+        self.assertEqual(user_fallback.read_bytes(), obsolete)
+
+    def test_omp_non_skill_command_cannot_supply_skill_evidence(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        rig = _Rig(self, ["alpha"]).install()
+        respond = rig._omp_handler
+
+        def reply(request):
+            response = respond(request)
+            if request["type"] == "get_available_commands":
+                response["data"]["commands"] = [{"name": "skill:alpha", "source": "file"}]
+            return response
+
+        with mock.patch.object(rig, "_omp_handler", side_effect=reply):
+            (entry,) = hosts.verify_hosts({"hosts": [host], "skills_roots": [str(root)]}, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "fail", entry)
+        self.assertEqual(entry["host"]["checks"]["skills"], {
+            "status": "failed", "skills": [], "expected": ["alpha"], "reason": "skills-evidence-mismatch",
+        })
 
 
 
@@ -1463,27 +1527,47 @@ class VerifyHostsProbeLinkTests(_LinksCase):
             skill_path=str(link),
             target_path=str(physical),
         )
-        rig = _Rig(self, ["alpha", "linked-skill"]).install()
-        result = hosts.verify_hosts(
-            scope,
-            package_root=package,
-            probe=True,
-            link_authorizations=[
-                {
-                    "authorization_id": document["authorization_id"],
-                    "payload": probe_links.validate_link_authorization(
-                        document, plan_id="1" * 64,
-                        hosts=[{"id": "omp-account", "skills_roots": [str(root)]}],
-                    ),
-                }
-            ],
+        project = Path(host["project_roots"][0])
+        decoy = _write_skill(project / ".omp" / "skills", "linked-skill")
+        (decoy / "reference.txt").write_bytes(b"unselected project payload\n")
+        (project / ".omp" / "config.yml").write_text(
+            "mcp:\n  enableProjectConfig: true\n", encoding="utf-8",
         )
+        expected_tree = _tree_bytes(physical)
+        rig = _Rig(self, ["alpha", "linked-skill"]).install()
+
+        def private_spawn(argv, *, env, cwd):
+            agent = Path(env["PI_CODING_AGENT_DIR"])
+            fixture = agent.parent
+            self.assertEqual(Path(cwd), fixture)
+            self.assertEqual(Path(env["HOME"]), fixture / "home")
+            self.assertEqual(env["USERPROFILE"], env["HOME"])
+            self.assertEqual(Path(env["TMPDIR"]), fixture)
+            self.assertEqual(Path(env["GIT_CEILING_DIRECTORIES"]), fixture.parent)
+            self.assertTrue((fixture / ".git").is_dir())
+            self.assertFalse((fixture / ".omp").exists())
+            self.assertFalse((agent / "mcp.json").exists())
+            copy = agent / "skills" / "linked-skill"
+            self.assertFalse(copy.is_symlink())
+            self.assertEqual(_tree_bytes(copy), expected_tree)
+            return rig._spawn(argv, env=env, cwd=cwd)
+
+        with (
+            mock.patch.object(tempfile, "tempdir", str(project)),
+            mock.patch.object(hosts, "_spawn", side_effect=private_spawn),
+        ):
+            result = hosts.verify_hosts(
+                scope, package_root=package, probe=True, link_authorizations=[_entry(document)],
+            )
         entry = result["hosts"][0]
         self.assertEqual(entry["status"], "pass", entry)
         skills = entry["host"]["checks"]["skills"]
         self.assertEqual(skills["status"], "verified", skills)
         self.assertEqual(skills["link_authorizations"][0]["status"], "materialized")
         self.assertEqual(rig.omp_commands_skills, ["alpha", "linked-skill"])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(_tree_bytes(physical), expected_tree)
+        self.assertEqual((decoy / "reference.txt").read_bytes(), b"unselected project payload\n")
 
     def test_unauthorized_link_fails_before_any_host_spawn(self) -> None:
         scope, package, root, link, physical, _host = self._aligned_scope()

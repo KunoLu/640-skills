@@ -27,7 +27,7 @@ from onboard import GLOBAL_AGENTS_TEMPLATE
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_deployment import execute_migration_deployment, load_deployment_context
 from sbtd_migration import apply_migration, cleanup_migration, runtime_versions
-from sbtd_migration_files import read_file, save_document, snapshot
+from sbtd_migration_files import read_file, save_document, snapshot, write_file
 from sbtd_migration_plan import plan_migration
 from sbtd_migration_verify import verify_migration
 from sbtd_reconciliation import reconcile_deployment
@@ -303,6 +303,42 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
 
             with mock.patch.dict(os.environ, batch.environment):
                 _assert_verified(self, manifest_path, apply_path, deployment_path)
+
+    def test_post_write_editor_bytes_do_not_authorize_success_or_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _SignedBatch(Path(directory).resolve())
+            mode = "init-projects"
+            manifest_path = batch.write_manifest(batch.plan(deployment_mode=mode), "manifest.json")
+            _receipt, apply_path = batch.apply(manifest_path, routing_approvals=batch.approval)
+            output = batch.evidence / "deployment.json"
+            edited = b"# User edit immediately after publication\n"
+
+            def edit_after_publish(target, content, expected, *, scope):
+                write_file(target, content, expected, scope=scope)
+                if target == batch.agents:
+                    target.write_bytes(edited)
+
+            with mock.patch.dict(os.environ, batch.environment):
+                context = load_deployment_context(
+                    manifest_path, apply_path, output, previous_path=None,
+                    mode=mode, roots=[batch.root], hooks_authorized=False,
+                )
+                with mock.patch("sbtd_deployment.write_file", side_effect=edit_after_publish):
+                    deployed, code = execute_migration_deployment(context)
+                self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                self.assertEqual(deployed["projects"][0]["report_refs"], [])
+                (outcome,) = deployed["operationResults"]
+                self.assertEqual(outcome["status"], "failed")
+                self.assertIsNone(outcome["after"])
+                original = Path(outcome["backup_ref"]["path"])
+                self.assertEqual(original.read_bytes(), batch.paused)
+
+                recovery, code = plan_recovery(
+                    manifest_path, apply_receipt_path=apply_path, deployment_evidence_path=output,
+                )
+                self.assertEqual((code, recovery["status"]), (2, "blocked"), recovery)
+                self.assertEqual(recovery["recovery"]["plan"]["payload"]["steps"], [])
+                self.assertEqual(batch.agents.read_bytes(), edited)
 
     def test_project_only_omp_rejects_unchecked_host_inputs_with_approved_write(self):
         with tempfile.TemporaryDirectory() as directory:

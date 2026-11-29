@@ -2,9 +2,9 @@ r"""Upgrade host domains without Graft installation or Graft process launch.
 
 Planning is read-only. Codex uses only ``config_home/config.toml`` and the
 explicit sibling ``hooks.json``. OMP uses the selected agent's ``mcp.json``
-and observes its sibling ``.mcp.json`` without write authority. Selected
-project registrations are also read-only dependencies. No HOME, profile, or
-account scan. Shell profiles are validated and not rewritten.
+and observes its sibling ``.mcp.json`` without write authority. Effective
+inherited and project registrations are read-only dependencies, not new
+retirement targets. No account scan. Shell profiles are never rewritten.
 The launcher file is not a required asset.
 
 ``verify_hosts(..., probe=True)`` spawns the selected Codex or OMP CLI in an
@@ -773,32 +773,76 @@ def _directory_or_absent(path: str) -> str:
     return "directory"
 
 
-def _project_registrations(platform: str, project: Path) -> tuple[tuple[Path, str], ...]:
-    codex = (project / ".codex" / "config.toml", "codex-mcp")
-    if platform == "codex":
-        return (
-            codex,
-            (project / ".codex" / "hooks.json", "codex-hooks"),
-            (project / "hooks.json", "codex-hooks"),
+def _omp_settings_file(path: Path, inputs: set[Path]) -> dict[str, Any] | None:
+    from sbtd_omp_sources import _strict_json, _yaml_settings
+
+    if _regular_or_absent(str(path)) == "absent":
+        return None
+    raw = read_file(path)
+    inputs.add(path)
+    if path.suffix != ".json":
+        return _yaml_settings(raw)
+    settings = _strict_json(raw, "OMP settings")
+    if not isinstance(settings, dict):
+        _fail("invalid-config", "OMP settings must be an object")
+    return settings
+
+
+def _omp_provider_policy(*layers: Mapping[str, Any]) -> tuple[dict[str, set[str]], bool]:
+    enabled_projects = True
+    switches = {"enabled": set(), "disabled": set()}
+    for layer in layers:
+        for name, key in (("enabledProviders", "enabled"), ("disabledProviders", "disabled")):
+            if name not in layer:
+                continue
+            values = layer[name]
+            if values is None:
+                values = []
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                _fail("invalid-config", "OMP provider settings cannot be safely analyzed")
+            switches[key] = set(values)
+        mcp = layer.get("mcp", {})
+        if isinstance(mcp, Mapping) and "enableProjectConfig" in mcp:
+            value = mcp["enableProjectConfig"]
+            if value is not None and type(value) is not bool:
+                _fail("invalid-config", "OMP project MCP switch must be a boolean")
+            enabled_projects = value is not False
+    return switches, enabled_projects
+
+
+def _omp_project_policy(
+    base: Mapping[str, Any], project: Path, home: Path, inputs: set[Path],
+) -> tuple[dict[str, set[str]], bool]:
+    # The native settings provider skips its project layer at HOME. Project
+    # config.yml overrides the legacy settings.json, not the agent config.yaml.
+    native = [] if project == home else [
+        _omp_settings_file(project / ".omp" / name, inputs) or {}
+        for name in ("settings.json", "config.yml")
+    ]
+    claude = _omp_settings_file(project / ".claude" / "settings.json", inputs) or {}
+    switches, enabled_projects = _omp_provider_policy(base, *native, claude)
+    disabled = switches["disabled"]
+    if "native" in disabled or "claude" in disabled:
+        # OMP filters disabled settings providers after resolving their switches.
+        switches, enabled_projects = _omp_provider_policy(
+            base, *([] if "native" in disabled else native),
+            {} if "claude" in disabled else claude,
         )
-    return (
-        codex,
-        (project / ".omp" / "mcp.json", "omp-mcp"),
-        (project / ".omp" / ".mcp.json", "omp-mcp"),
-        (project / ".claude" / ".mcp.json", "omp-mcp"),
-        (project / ".claude" / "mcp.json", "omp-mcp"),
-    )
+        switches["disabled"] = disabled
+    return switches, enabled_projects
 
 
 def _claude_registration_paths(primary: Path, fallback: Path) -> list[Path]:
-    """OMP takes the first Claude file with MCP registrations."""
+    """OMP uses the first Claude file with a nonempty server map."""
     paths = []
     for path in (primary, fallback):
-        if _regular_or_absent(str(path)) == "file":
-            paths.append(path)
-            retirement = _retirement()
-            if retirement._servers(retirement._json_document(retirement._read_bytes(path)), omp=True):
-                break
+        if _regular_or_absent(str(path)) == "absent":
+            continue
+        paths.append(path)
+        raw = read_file(path)
+        retirement = _retirement()
+        if retirement._servers(retirement._json_document(raw), omp=True):
+            break
     return paths
 
 
@@ -807,52 +851,89 @@ def _registration_observations(
     omp_target: Path | None,
     projects: Sequence[Path],
     *,
+    home: Path | None,
     environ: Mapping[str, str],
 ) -> tuple[list[dict[str, Any]], set[Path]]:
     """Only selected projects and user providers enabled by the selected OMP agent."""
     paths: set[Path] = set()
-    registrations: list[tuple[Path, str, bool]] = []
-    disabled: set[str] = set()
-    if platform == "omp" and omp_target is not None:
-        from sbtd_omp_sources import _provider_settings, _user_enabled
+    registrations: dict[Path, dict[str, Any]] = {}
 
-        # Do not discover plugins, follow overlays or look in other agents.
-        if environ.get("PI_CONFIG_FILES", "").strip():
-            _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
-        settings_inputs: dict[str, dict[str, Any]] = {}
-        settings = _provider_settings(omp_target.parent, settings_inputs)
-        paths.update(Path(path) for path, row in settings_inputs.items() if row["state"]["type"] == "file")
-        disabled = settings["disabled"]
-        codex = _user_enabled("codex", settings, environ)
-        claude = _user_enabled("claude", settings, environ)
-        if codex or claude:
-            user = (environ.get("USERPROFILE") if os.name == "nt" else None) or environ.get("HOME")
-            home = Path(user).expanduser() if user else Path.home()
-            if codex:
-                registrations.append((home / ".codex" / "config.toml", "codex-mcp", False))
+    def add(path: Path, role: str, cwd: Path | None, *, local: bool = False, claude: bool = False) -> None:
+        row = registrations.setdefault(path, {
+            "role": role, "path": str(path), **({"project_local": True} if local else {}),
+        })
+        if platform == "omp":
+            cwds = row.setdefault("omp_cwds", [])
+            if cwd is not None and str(cwd) not in cwds:
+                cwds.append(str(cwd))
             if claude:
-                override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
-                directory = Path(override).expanduser().absolute() if override else home / ".claude"
-                primary = (directory if override else home) / ".claude.json"
-                registrations.extend(
-                    (path, "omp-mcp", False)
-                    for path in _claude_registration_paths(primary, directory / "mcp.json")
-                )
-    for project in projects:
-        directory = project / ".claude"
-        for path, role in _project_registrations(platform, project):
-            if path.parent == directory or (role == "codex-mcp" and "codex" in disabled):
-                continue
-            registrations.append((path, role, True))
-        if platform == "omp" and "claude" not in disabled:
-            registrations.extend(
-                (path, "omp-mcp", True)
-                for path in _claude_registration_paths(directory / ".mcp.json", directory / "mcp.json")
+                row["omp_ignore_cwd"] = True
+
+    if platform == "codex":
+        for project in projects:
+            add(project / ".codex" / "config.toml", "codex-mcp", project, local=True)
+            add(project / ".codex" / "hooks.json", "codex-hooks", project, local=True)
+    else:
+        from sbtd_omp_sources import _user_enabled
+
+        if home is None or not home.is_absolute() or omp_target is None:
+            _fail("scope-conflict", "OMP observation requires the selected account and agent directory")
+        if environ.get("PI_CONFIG_FILES"):
+            _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
+        base: dict[str, Any] = {}
+        for name in ("config.yml", "config.yaml", "settings.json"):
+            settings = _omp_settings_file(omp_target.with_name(name), paths)
+            if settings is not None:
+                base = settings
+                break
+        claude_sources: dict[tuple[Path, Path], list[Path]] = {}
+
+        def add_claude(primary: Path, fallback: Path, cwd: Path | None, *, local: bool = False) -> None:
+            pair = primary, fallback
+            if pair not in claude_sources:
+                claude_sources[pair] = _claude_registration_paths(*pair)
+            for path in claude_sources[pair]:
+                add(path, "omp-mcp", cwd, local=local, claude=True)
+
+        # Project overrides cannot deactivate the selected agent's global view.
+        for project in (None, *projects):
+            switches, enabled_projects = (
+                _omp_project_policy(base, project, home, paths) if project is not None
+                else _omp_provider_policy(base)
             )
-    configs = [
-        {"role": role, "path": str(path), **({"project_local": True} if project_local else {})}
-        for path, role, project_local in registrations if _regular_or_absent(str(path)) == "file"
-    ]
+            disabled = switches["disabled"]
+            if "native" not in disabled:
+                add(omp_target.with_name(".mcp.json"), "omp-mcp", project)
+            if _user_enabled("codex", switches, environ):
+                add(home / ".codex" / "config.toml", "codex-mcp", project)
+            if _user_enabled("claude", switches, environ):
+                override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+                if override:
+                    directory = Path(override)
+                    if not directory.is_absolute():
+                        if project is None:
+                            if not projects:
+                                _fail("invalid-config", "a relative Claude config override needs a selected project")
+                            continue  # The override is relative to each selected session's cwd.
+                        directory = Path(os.path.normpath(project / directory))
+                    primary = directory / ".claude.json"
+                else:
+                    directory, primary = home / ".claude", home / ".claude.json"
+                add_claude(primary, directory / "mcp.json", project)
+            if project is None or not enabled_projects:
+                continue
+            if "native" not in disabled:
+                for name in ("mcp.json", ".mcp.json"):
+                    add(project / ".omp" / name, "omp-mcp", project, local=True)
+            if "mcp-json" not in disabled:
+                for name in ("mcp.json", ".mcp.json"):
+                    add(project / name, "omp-mcp", project, local=True)
+            if "codex" not in disabled:
+                add(project / ".codex" / "config.toml", "codex-mcp", project, local=True)
+            if "claude" not in disabled:
+                directory = project / ".claude"
+                add_claude(directory / ".mcp.json", directory / "mcp.json", project, local=True)
+    configs = [row for path, row in registrations.items() if _regular_or_absent(str(path)) == "file"]
     paths.update(Path(row["path"]) for row in configs)
     return configs, paths
 
@@ -870,42 +951,49 @@ def _selections(
         _fail("unsafe-path", "a retiring launcher path is not an explicit absolute file path")
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
-    registration_configs: dict[str, dict[str, Any]] = {}
+    configs_by_home: dict[Path | None, dict[str, dict[str, Any]]] = {}
     config_paths: set[Path] = set()
-    for host in _scope_hosts(scope, completed_targets=completed_targets):
-        platform = host["platform"]
-        if platform not in _SUPPORTED:
+    hosts = [
+        host for host in _scope_hosts(scope, completed_targets=completed_targets)
+        if host["platform"] in _SUPPORTED
+    ]
+    for launcher in map(Path, launchers):
+        if any(host["onboard_root"] is None or path_contains(launcher, Path(host["onboard_root"]))
+               for host in hosts):
             continue
+        scripts = _lstat(_canonical(launcher.parent))
+        if scripts is not None and stat.S_ISDIR(scripts.st_mode):
+            info = _lstat(_canonical(launcher))
+            if info is not None and stat.S_ISREG(info.st_mode):
+                _fail("scope-conflict", "select an affected Codex or OMP host before replacing a live legacy launcher")
+    for host in hosts:
+        platform = host["platform"]
+        home = Path(host["config_home"]).parent if platform == "omp" else None
+        context = {} if home is None else {"omp_environ": {"HOME": str(home), "USERPROFILE": str(home)}}
+        projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
         configs: list[dict[str, Any]] = []
         role = f"{platform}-mcp"
         if _regular_or_absent(host["config"]) == "file" or include_absent_configs:
             config = {"role": role, "path": host["config"]}
             if host["config_aliases"]:
                 config["aliases"] = host["config_aliases"]
+            if platform == "omp":
+                config["omp_cwds"] = list(projects)
             configs.append(config)
         if platform == "codex":
             hooks = str(Path(host["config_home"]) / "hooks.json")
             if _regular_or_absent(hooks) == "file" or include_absent_configs:
                 configs.append({"role": "codex-hooks", "path": hooks})
-        else:
-            alternate = Path(host["config"]).with_name(".mcp.json")
-            if _lstat(alternate) is not None:
-                observed.append({
-                    "host": platform,
-                    "configs": [{"role": role, "path": str(alternate)}],
-                    "vault": vault,
-                    "retiring_launchers": launchers,
-                })
-        projects = [
-            root for root in host["project_roots"] if _directory_or_absent(root) == "directory"
-        ]
         registrations, paths = _registration_observations(
             platform, Path(host["config"]) if platform == "omp" else None,
-            [Path(root) for root in projects], environ=os.environ,
+            [Path(root) for root in projects], home=home, environ={},
         )
         config_paths.update(paths)
+        domain = configs_by_home.setdefault(home, {})
         for row in registrations:
-            registration_configs.setdefault(row["path"], row)
+            prior = domain.setdefault(row["path"], row)
+            if prior is not row and home is not None:
+                prior["omp_cwds"] = sorted(set(prior["omp_cwds"]) | set(row["omp_cwds"]))
         if not configs and not projects:
             continue
         selected.append(
@@ -915,21 +1003,37 @@ def _selections(
                 "projects": projects,
                 "vault": vault,
                 "retiring_launchers": launchers,
+                **context,
             }
         )
-    explicit_configs = [Path(row["path"]) for selection in selected for row in selection["configs"]]
-    registrations = [
-        row for row in registration_configs.values()
-        if not any(_same_file_entry(Path(row["path"]), explicit) for explicit in explicit_configs)
-    ]
-    if registrations:
-        observed.append({
-            "configs": registrations,
-            "vault": vault,
-            "retiring_launchers": launchers,
-        })
-    config_paths.update(Path(row["path"]) for observation in observed for row in observation["configs"])
-    config_paths.update(explicit_configs)
+    explicit = [(selection, row) for selection in selected for row in selection["configs"]]
+    for home, domain in configs_by_home.items():
+        context = {} if home is None else {"omp_environ": {"HOME": str(home), "USERPROFILE": str(home)}}
+        registrations = []
+        for row in domain.values():
+            for selection, owner in explicit:
+                if row["role"] != owner["role"] or not _same_file_entry(Path(row["path"]), Path(owner["path"])):
+                    continue
+                if home is not None:
+                    # Observe with the OMP session context; authorization still
+                    # belongs only to this explicitly selected config.
+                    if selection.setdefault("omp_environ", context["omp_environ"]) != context["omp_environ"]:
+                        _fail("scope-conflict", "one selected config has conflicting OMP account contexts")
+                    selection_cwds = owner.get("omp_cwds", [])
+                    owner["omp_cwds"] = sorted(set(selection_cwds) | set(row["omp_cwds"]))
+                    if row.get("omp_ignore_cwd"):
+                        owner["omp_ignore_cwd"] = True
+                break
+            else:
+                registrations.append(row)
+        if registrations:
+            observed.append({
+                "configs": registrations,
+                "vault": vault,
+                "retiring_launchers": launchers,
+                **context,
+            })
+    config_paths.update(Path(row["path"]) for _, row in explicit)
     return selected, observed, config_paths
 
 
@@ -998,8 +1102,8 @@ def _public_rows(rows: Sequence[Any], *, candidates: bool = False) -> list[dict[
             _fail("invalid-inventory", "a retirement row is not an object")
         summary = _item_summary(item)
         # Leave reports that selected no retirement writes compatible with older plans.
-        if candidates and "windows_acl_digest" in item:
-            summary["windows_acl_digest"] = item["windows_acl_digest"]
+        if candidates:
+            summary.update({key: item[key] for key in ("windows_acl_digest", "posix_owner") if key in item})
         public.append(summary)
     return public
 
@@ -1094,6 +1198,7 @@ def _candidate_fields(item: Mapping[str, Any], projects: Sequence[str]) -> dict[
         "mode": item.get("mode"),
         "before": item.get("before"),
         **({"windows_acl_digest": item["windows_acl_digest"]} if "windows_acl_digest" in item else {}),
+        **({"posix_owner": item["posix_owner"]} if "posix_owner" in item else {}),
         "historical_mode": "unknown",
         "global_effect": bool(item.get("global_effect")),
         "write_authority": True,
@@ -1162,6 +1267,11 @@ def _resources(
             if digest(capture(Path(target))) != sealed_acl:
                 _fail("state-conflict", "retirement candidate Windows ACL is not the live ACL")
             details["windows_acl_digest"] = sealed_acl
+        elif os.name == "posix":
+            owner = [observed.st_uid, observed.st_gid]
+            if any(item.get("posix_owner") != owner for item in items):
+                _fail("state-conflict", "retirement candidates do not bind the live POSIX owner and group")
+            details["posix_owner"] = owner
         desired = (
             {"type": "absent", "checksum": None} if action == "remove-file" else
             {"type": "file", "checksum": hashlib.sha256(
@@ -1170,8 +1280,8 @@ def _resources(
         )
         current_identity, current = _retirement_file_identity(path)
         if current_identity != identity or (
-            current.st_mode, current.st_mtime_ns, current.st_ctime_ns
-        ) != (observed.st_mode, observed.st_mtime_ns, observed.st_ctime_ns):
+            current.st_mode, current.st_uid, current.st_gid, current.st_mtime_ns, current.st_ctime_ns
+        ) != (observed.st_mode, observed.st_uid, observed.st_gid, observed.st_mtime_ns, observed.st_ctime_ns):
             _fail("state-conflict", "retirement target changed while sealing its identity")
         resources.append(
             {
@@ -1312,16 +1422,19 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
     """Check effective registration files in the selected host and every selected project."""
     platform = host["platform"]
     config = Path(host["config"])
-    sibling = Path(host["config_home"]) / "hooks.json" if platform == "codex" else config.with_name(".mcp.json")
-    sibling_role = "codex-hooks" if platform == "codex" else "omp-mcp"
-    if _file_registers_removed_server(config, f"{platform}-mcp") or _file_registers_removed_server(sibling, sibling_role):
+    projects = [Path(root) for root in host["project_roots"]]
+    home = Path(host["config_home"]).parent if platform == "omp" else None
+    if _file_registers_removed_server(config, f"{platform}-mcp"):
         return True
-    # The isolated host does not use the original agent's provider settings.
-    return any(
-        _file_registers_removed_server(path, role)
-        for root in host["project_roots"]
-        for path, role in _project_registrations(platform, Path(root))
-    )
+    if platform == "codex" and _file_registers_removed_server(config.with_name("hooks.json"), "codex-hooks"):
+        return True
+    try:
+        configs, _ = _registration_observations(
+            platform, config if platform == "omp" else None, projects, home=home, environ={},
+        )
+    except (ContractError, OSError):
+        return True
+    return any(_file_registers_removed_server(Path(row["path"]), row["role"]) for row in configs)
 
 
 def _proven_project_root(host: Mapping[str, Any]) -> Path | None:
@@ -1369,21 +1482,18 @@ def _parse_skills(payload: Any, copies: Sequence[str]) -> tuple[list[str], int]:
     return sorted(found), errors
 
 
-def _omp_skill_names(payload: Any, expected: Sequence[str]) -> list[str]:
-    entries = payload.get("commands") if isinstance(payload, Mapping) else payload
+def _omp_skill_names(payload: Any) -> list[str]:
+    entries = payload.get("commands") if isinstance(payload, Mapping) else None
     if not isinstance(entries, list):
         raise _ProbeError("failed", "protocol-evidence-invalid")
-    identities: set[str] = set()
-    for entry in entries:
-        if not isinstance(entry, Mapping) or entry.get("enabled") is False:
-            continue
-        for key in ("name", "uri"):
-            identity = entry.get(key)
-            if isinstance(identity, str):
-                identities.add(identity)
-    return sorted(
-        name for name in expected if f"skill:{name}" in identities or f"skill://{name}" in identities
-    )
+    # The host reports command origin, not a path. The private projection
+    # supplies the only Skills available to this process.
+    return sorted({
+        entry["name"].removeprefix("skill:")
+        for entry in entries
+        if isinstance(entry, Mapping) and entry.get("source") == "skill" and entry.get("enabled") is not False
+        and isinstance(entry.get("name"), str) and entry["name"].startswith("skill:")
+    })
 
 
 _CODEX_FIXTURE_CONFIG = """\
@@ -1423,6 +1533,12 @@ startup:
   quiet: true
 mcp:
   enableProjectConfig: false
+  shared: false
+skills:
+  enablePiProject: false
+  enableClaudeProject: false
+  enableAgentsProject: false
+  enableAgentsUser: false
 tools:
   xdev: false
 """
@@ -1498,6 +1614,8 @@ def _probe_selected_host(
             )
             argv = [executable, "app-server", "--listen", "stdio://"]
         else:
+            # Bound OMP's ancestor walk even when TMPDIR is inside a repository.
+            require_private_directory(fixture / ".git", create=True)
             agent = fixture / "agent"
             require_private_directory(agent, create=True)
             (agent / "models.yml").write_text(_OMP_FIXTURE_MODELS, encoding="utf-8")
@@ -1516,12 +1634,15 @@ def _probe_selected_host(
                         target,
                         private_root=fixture,
                     )
-            env = _probe_env(fixture, {"HOME": str(fixture / "home"), "PI_CODING_AGENT_DIR": str(agent)})
+            env = _probe_env(fixture, {
+                "PI_CODING_AGENT_DIR": str(agent),
+                "GIT_CEILING_DIRECTORIES": str(fixture.parent),
+            })
             argv = [executable, "--mode", "rpc", "--no-ui", "--no-extensions", "--no-rules"]
         if _argv_invokes_removed_runtime(argv):
             raise _ProbeError("failed", "unsafe-registered-server")
         try:
-            proc = _spawn(argv, env=env, cwd=str(fixture if platform == "codex" else proven))
+            proc = _spawn(argv, env=env, cwd=str(fixture))
         except OSError:
             raise _ProbeError("unavailable", "host-cli-unavailable") from None
         rpc = _JsonLines(proc, _HOST_TIMEOUT)
@@ -1553,7 +1674,7 @@ def _probe_selected_host(
             else:
                 rpc.call("negotiate_protocol", {"protocolVersion": 2}, key="type")
                 commands = rpc.call("get_available_commands", {}, key="type")
-                found = _omp_skill_names(commands, expected)
+                found = _omp_skill_names(commands)
                 errors = 0
         finally:
             exit_code = rpc.close()

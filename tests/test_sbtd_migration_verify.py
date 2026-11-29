@@ -686,7 +686,7 @@ class MigrationVerifyPathTests(unittest.TestCase):
                     deployment_mode="init-projects",
                 )
                 manifest_path = evidence / "manifest.json"
-                manifest_path.write_bytes(canonical_json_bytes(manifest))
+                manifest_path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
                 applied, apply_code = apply_migration(
                     manifest_path, confirmed=True, no_routing_approvals=True
                 )
@@ -731,6 +731,32 @@ class MigrationVerifyPathTests(unittest.TestCase):
                     ],
                     [str(root / ".trellis")],
                 )
+
+                copies = base / "private-copies"
+                copies.mkdir(mode=0o700)
+                copied_paths = tuple(copies / f"copy-{path.name}" for path in (
+                    manifest_path, apply_path, deployment_path
+                ))
+                for source, destination in zip((manifest_path, apply_path, deployment_path), copied_paths):
+                    destination.write_bytes(source.read_bytes())
+                inputs = (manifest_path, apply_path)
+                input_bytes = tuple(path.read_bytes() for path in inputs)
+                for path in inputs:
+                    path.unlink()
+                before_copies = snapshot(base)
+                try:
+                    copied, copied_code = verify_migration(*copied_paths)
+                    self.assertEqual((copied_code, copied["status"]), (0, "verified"))
+                    self.assertEqual(snapshot(base), before_copies)
+                finally:
+                    for path, raw in zip(inputs, input_bytes):
+                        path.write_bytes(raw)
+
+                # The manifest ID does not change with whitespace; the
+                # captured input digest does.
+                copied_paths[0].write_bytes(copied_paths[0].read_bytes() + b"\n")
+                changed, changed_code = verify_migration(*copied_paths)
+                self.assertEqual((changed_code, changed["status"]), (3, "failed"))
 
                 payload = json.loads(deployment_path.read_bytes())["payload"]
                 project = payload["projects"][0]

@@ -96,6 +96,7 @@ from sbtd_migration_files import (
     backup_reference,
     directory_snapshot,
     install_reference,
+    preflight_posix_permissions,
     read_file,
     remove_reference,
     require_private_directory,
@@ -127,6 +128,8 @@ _HEX = frozenset("0123456789abcdef")
 _ABSENT = {"type": "absent", "checksum": None}
 _STATE_TYPES = ("absent", "file", "directory")
 _RETIREMENT_WRITES = ("succeeded", "skipped-complete")
+_POSIX_OWNER = "posix_owner"
+_POSIX_OWNER_AFTER = "posix_owner_after"
 _WINDOWS_ACL = "windows_acl_digest"
 _WINDOWS_ACL_AFTER = "windows_acl_digest_after"
 _RESOURCE_KINDS = ("skill", "agents", "mcp", "shell", "retirement")
@@ -228,11 +231,19 @@ def _expect_state(value: Any, what: str) -> dict[str, Any]:
     return {"type": kind, "checksum": checksum}
 
 
-def _validate_windows_acl_fields(row: Mapping[str, Any], what: str) -> None:
+def _validate_file_permission_fields(row: Mapping[str, Any], what: str) -> None:
     if _WINDOWS_ACL in row or _WINDOWS_ACL_AFTER in row:
         _expect_hex(row.get(_WINDOWS_ACL), f"{what} Windows ACL digest")
     if row.get(_WINDOWS_ACL_AFTER) is not None:
         _expect_hex(row[_WINDOWS_ACL_AFTER], f"{what} after-state Windows ACL digest")
+    for key in (_POSIX_OWNER, _POSIX_OWNER_AFTER):
+        if key not in row and (key == _POSIX_OWNER_AFTER or _POSIX_OWNER_AFTER not in row):
+            continue
+        owner = row.get(key)
+        if key == _POSIX_OWNER_AFTER and owner is None:
+            continue
+        if not isinstance(owner, list) or len(owner) != 2 or any(type(value) is not int or value < 0 for value in owner):
+            _fail("invalid-document", f"{what} POSIX owner and group must be a pair of IDs")
 
 
 def _expect_file_identity(value: Any) -> list[int] | str:
@@ -343,7 +354,7 @@ def _validate_resource(value: Any, what: str) -> dict[str, Any]:
         _fail("invalid-inventory", f"{what} decision is not recognized")
     if not isinstance(resource["details"], Mapping):
         _fail("invalid-inventory", f"{what} details must be an object")
-    _validate_windows_acl_fields(resource["details"], what)
+    _validate_file_permission_fields(resource["details"], what)
     if decision in _WRITABLE and desired is None:
         _fail(
             "invalid-inventory",
@@ -551,7 +562,7 @@ def _validate_upgrade_receipt(receipt: Any) -> tuple[str, dict[str, Any]]:
             _fail("invalid-document", "receipt mutation attribution must be boolean or unknown")
         if row.get("backup_ref") is not None:
             _expect_reference(row["backup_ref"], "receipt resource backup")
-        _validate_windows_acl_fields(row, "receipt resource")
+        _validate_file_permission_fields(row, "receipt resource")
     return receipt_id, payload
 
 
@@ -564,7 +575,7 @@ def _validate_recovery_receipt(receipt: Any) -> tuple[str, dict[str, Any]]:
     )
     _expect_hex(payload.get("recovery_id"), "receipt recovery_id")
     for row in payload["steps"]:
-        _validate_windows_acl_fields(_expect_mapping(row, "recovery result"), "recovery result")
+        _validate_file_permission_fields(_expect_mapping(row, "recovery result"), "recovery result")
     return receipt_id, payload
 
 
@@ -604,7 +615,7 @@ def _validate_step(step: Any, what: str) -> dict[str, Any]:
             "invalid-document",
             f"{what} expected_current must describe the batch outcome",
         )
-    _validate_windows_acl_fields(row, what)
+    _validate_file_permission_fields(row, what)
     if row.get("kind") == "retirement" and row["status"] == "actionable" and expected["type"] == "file":
         _expect_file_identity(row.get("expected_file_identity"))
     return row
@@ -741,6 +752,7 @@ def _derive_resources(
     host_package_root: Path | None = None,
     vault: Path | None = None,
     required_retirement_targets: Sequence[str] = (),
+    observe_retirement: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any], list[str]]:
     inventory = _inventory_module().build_inventory(
         scope, package_root=package_root, completed_targets=required_retirement_targets,
@@ -773,7 +785,7 @@ def _derive_resources(
         for index, resource in enumerate(host_resources)
     ]
     retirement, disclosure, config_paths = _derive_retirement(
-        scope, resources, vault, required_retirement_targets,
+        scope, resources, vault, required_retirement_targets, observe=observe_retirement,
     )
     return baseline, resources + retirement, domains, disclosure, config_paths
 
@@ -781,6 +793,7 @@ def _derive_resources(
 def _derive_retirement(
     scope: Mapping[str, Any], resources: Sequence[Mapping[str, Any]], vault: Path | None,
     required_targets: Sequence[str] = (),
+    *, observe: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     evidence = scope.get("retirement_evidence", [])
     if not isinstance(evidence, list):
@@ -793,7 +806,8 @@ def _derive_retirement(
         scope,
         vault=None if vault is None else str(vault),
         evidence=evidence,
-        retiring_launchers=_retiring_launchers(resources),
+        # Verification observes current dependencies, not a hypothetical write.
+        retiring_launchers=() if observe else _retiring_launchers(resources),
         required_targets=required_targets,
     )
     if not isinstance(retirement, Mapping):
@@ -851,11 +865,16 @@ def _preflight_set(resources: list[dict[str, Any]], vault: Path) -> None:
 
 def _preflight_read_only_targets(
     resources: Sequence[Mapping[str, Any]], scope: Mapping[str, Any], config_paths: Sequence[str],
+    *disclosures: Mapping[str, Any],
 ) -> None:
     protected = set(config_paths)
     protected.update(host["config"] for host in scope.get("hosts", []))
     protected.update(profile["path"] for profile in scope.get("shell_profiles", []))
     protected.update(path for path, choice in _scope_decisions(scope).items() if choice == "preserve")
+    protected.update(
+        row["path"] for report in disclosures for row in report.get("preserved", [])
+        if row.get("role") == "agents-fence" and isinstance(row.get("path"), str)
+    )
     paths = [_canonical(Path(path)) for path in sorted(protected)]
     for resource in resources:
         # Exact retirement edits have a separate ownership and preserve gate.
@@ -985,7 +1004,7 @@ def _rederive_upgrade(
     )
     remaining = _unfinished_resources(payload, fresh, disclosure, completed)
     _check_plan_fresh(remaining, fresh, payload["baseline"], baseline)
-    _preflight_read_only_targets(remaining, payload["scope"], config_paths)
+    _preflight_read_only_targets(remaining, payload["scope"], config_paths, disclosure, payload.get("graftRetirement", {}))
     return baseline, fresh
 
 
@@ -1535,7 +1554,7 @@ def plan_upgrade(
     if paths_overlap(vault, Path(baseline["source"]["path"])):
         _fail("backup-root-overlap", "the backup root overlaps the package")
     _preflight_set(resources, vault)
-    _preflight_read_only_targets(resources, sealed_scope, config_paths)
+    _preflight_read_only_targets(resources, sealed_scope, config_paths, disclosure)
     blocked = sorted(
         resource["id"] for resource in resources if resource["decision"] == "blocked"
     )
@@ -1784,7 +1803,10 @@ def _apply_upgrade_local(
         if permissions:
             target = Path(resource["target"])
             identity = resource["details"]["identity_before"]
-            _require_retirement_identity(target, identity, permissions["mode_before"])
+            owner = permissions.get(_POSIX_OWNER)
+            _require_retirement_identity(target, identity, permissions["mode_before"], owner)
+            if owner is not None:
+                preflight_posix_permissions(target, tuple(owner), int(permissions["mode_before"], 8))
         if resource["before"]["type"] != "absent":
             destination = _upgrade_original_path(vault, plan_id, resource["id"])
             backup_ref = backup_reference(
@@ -1796,7 +1818,7 @@ def _apply_upgrade_local(
                 private_root=vault,
             )
             if permissions:
-                _require_retirement_identity(target, identity, permissions["mode_before"])
+                _require_retirement_identity(target, identity, permissions["mode_before"], owner)
                 if (
                     action["mechanical_before"] != resource["before"]
                     or _posix_mode(destination) != permissions["mode_before"]
@@ -1937,7 +1959,7 @@ def _apply_upgrade_local(
             permissions = _retirement_binding(resource)
             if permissions and row["result"] == "succeeded" and not _matches_binding(row, permissions):
                 row["result"] = "failed"
-                row["reason"] = "windows-acl-drift" if _WINDOWS_ACL in permissions else "mode-drift"
+                row["reason"] = _retirement_permission_drift(row, permissions)
                 failure = {"resource_id": resource["id"], "code": row["reason"]}
                 stopped = True
             if row["result"] == "failed":
@@ -2063,11 +2085,7 @@ def _result_row(
     }
     if permissions := _retirement_binding(resource):
         row["mode_before"] = permissions["mode_before"]
-        if after is not None:
-            row["mode_after"] = _posix_mode(Path(row["target"]))
-        if _WINDOWS_ACL in permissions:
-            row[_WINDOWS_ACL] = permissions[_WINDOWS_ACL]
-            _record_windows_acl_after(row, after)
+        _record_retirement_access(row, after, permissions)
     return row
 
 
@@ -2152,7 +2170,7 @@ def _reconcile_resource(
         _check_retirement_original(resource, intent["backup_ref"], vault, plan_id, permissions)
     if prior is not None and prior.get("result") in _COMPLETED_TOKENS:
         if permissions and not _retirement_permissions_match(
-            target, live, permissions["mode_after"], permissions.get(_WINDOWS_ACL_AFTER),
+            target, live, permissions, after=True,
         ):
             _fail("state-conflict", "completed retirement permissions changed before retry")
         backup = prior.get("backup_ref")
@@ -2241,10 +2259,15 @@ def _posix_mode(path: Path) -> str | None:
     return format(stat.S_IMODE(info.st_mode), "04o")
 
 
-def _require_retirement_identity(target: Path, expected: Any, mode: str | None) -> os.stat_result:
+def _require_retirement_identity(
+    target: Path, expected: Any, mode: str | None, owner: list[int] | None = None,
+) -> os.stat_result:
     identity, info = _hosts_module()._retirement_file_identity(target)
-    if identity != expected or format(stat.S_IMODE(info.st_mode), "04o") != mode:
-        _fail("state-conflict", "retirement target identity or mode changed since planning")
+    if (
+        identity != expected or format(stat.S_IMODE(info.st_mode), "04o") != mode
+        or (owner is not None and [info.st_uid, info.st_gid] != owner)
+    ):
+        _fail("state-conflict", "retirement target identity or permissions changed since planning")
     return info
 
 
@@ -2252,7 +2275,9 @@ def _matches_binding(record: Mapping[str, Any], binding: Mapping[str, Any]) -> b
     return all(key in record and record[key] == value for key, value in binding.items())
 
 
-def _retirement_binding(resource: Mapping[str, Any]) -> dict[str, Any]:
+def _retirement_binding(
+    resource: Mapping[str, Any], *, allow_unrecorded_posix: bool = False,
+) -> dict[str, Any]:
     if resource["kind"] != "retirement" or resource.get("decision") not in _WRITABLE:
         return {}
     details = resource["details"]
@@ -2270,6 +2295,12 @@ def _retirement_binding(resource: Mapping[str, Any]) -> dict[str, Any]:
             _fail("windows-acl-unrecorded", "Windows retirement requires a new plan with native ACL proof")
         acl = _expect_hex(details[_WINDOWS_ACL], "retirement Windows ACL digest")
         binding.update({_WINDOWS_ACL: acl, _WINDOWS_ACL_AFTER: acl if action == "edit" else None})
+    elif os.name == "posix":
+        if _POSIX_OWNER in details:
+            owner = details[_POSIX_OWNER]
+            binding.update({_POSIX_OWNER: owner, _POSIX_OWNER_AFTER: owner if action == "edit" else None})
+        elif not allow_unrecorded_posix:
+            _fail("posix-ownership-unrecorded", "POSIX retirement requires a new plan recording owner and group")
     return binding
 
 
@@ -2315,16 +2346,19 @@ def _windows_recovery_binding(step: Mapping[str, Any]) -> dict[str, Any]:
 def _recovery_permission_binding(step: Mapping[str, Any]) -> dict[str, Any]:
     if step.get("kind") != "retirement":
         return {}
-    return _windows_recovery_binding(step) or {key: step[key] for key in ("mode_before", "mode_after")}
-
-
-def _windows_restored_outcome(binding: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        _WINDOWS_ACL: binding[_WINDOWS_ACL],
-        _WINDOWS_ACL_AFTER: binding[_WINDOWS_ACL],
-        "mode_after": binding["mode_before"],
+    return _windows_recovery_binding(step) or {
+        key: step[key] for key in ("mode_before", "mode_after", _POSIX_OWNER, _POSIX_OWNER_AFTER)
     }
 
+
+def _restored_retirement_outcome(step: Mapping[str, Any]) -> dict[str, Any]:
+    permissions = _recovery_permission_binding(step)
+    if not permissions:
+        return {}
+    key, after_key = (_WINDOWS_ACL, _WINDOWS_ACL_AFTER) if _WINDOWS_ACL in permissions else (
+        _POSIX_OWNER, _POSIX_OWNER_AFTER,
+    )
+    return {key: permissions[key], after_key: permissions[key], "mode_after": permissions["mode_before"]}
 
 def _live_windows_acl(path: Path, measured: Mapping[str, Any]) -> str | None:
     from sbtd_retirement_permissions import capture, digest
@@ -2337,30 +2371,57 @@ def _live_windows_acl(path: Path, measured: Mapping[str, Any]) -> str | None:
 
 
 def _retirement_permissions_match(
-    path: Path, measured: Mapping[str, Any], mode: str | None, acl: str | None = None,
+    path: Path, measured: Mapping[str, Any], permissions: Mapping[str, Any], *, after: bool = False,
 ) -> bool:
+    mode = permissions["mode_after" if after else "mode_before"]
+    acl = permissions.get(_WINDOWS_ACL_AFTER if after else _WINDOWS_ACL)
+    owner = permissions.get(_POSIX_OWNER_AFTER if after else _POSIX_OWNER)
     try:
         info = _lstat(_canonical(path))
         if measured["type"] == "absent":
-            return info is None and mode is None and acl is None
+            return info is None and mode is None and acl is None and owner is None
         if (
             measured["type"] != "file" or info is None or not stat.S_ISREG(info.st_mode)
             or format(stat.S_IMODE(info.st_mode), "04o") != mode
         ):
             return False
-        return _live_windows_acl(path, measured) == acl if os.name == "nt" else acl is None
+        if os.name == "nt":
+            return _live_windows_acl(path, measured) == acl
+        return acl is None and (owner is None or [info.st_uid, info.st_gid] == owner)
     except (ContractError, OSError):
         return False
 
 
-def _record_windows_acl_after(row: dict[str, Any], after: Mapping[str, Any] | None) -> None:
-    if after is None:
+def _record_retirement_access(
+    row: dict[str, Any], after: Mapping[str, Any] | None, permissions: Mapping[str, Any],
+) -> None:
+    for key in (_WINDOWS_ACL, _POSIX_OWNER):
+        if key in permissions:
+            row[key] = permissions[key]
+    if not permissions or after is None:
         return
+    target = Path(row["target"])
     try:
-        row[_WINDOWS_ACL_AFTER] = _live_windows_acl(Path(row["target"]), after)
+        if _WINDOWS_ACL in permissions:
+            row["mode_after"] = _posix_mode(target)
+            row[_WINDOWS_ACL_AFTER] = _live_windows_acl(target, after)
+        elif _POSIX_OWNER in permissions:
+            info = _lstat(_canonical(target))
+            if after["type"] == "absent" and info is None:
+                row["mode_after"] = None
+                row[_POSIX_OWNER_AFTER] = None
+            elif after["type"] == "file" and info is not None and stat.S_ISREG(info.st_mode):
+                row["mode_after"] = f"{stat.S_IMODE(info.st_mode):04o}"
+                row[_POSIX_OWNER_AFTER] = [info.st_uid, info.st_gid]
     except (ContractError, OSError):
         # Missing means unmeasured; null is proof of absence, not unknown.
         pass
+
+
+def _retirement_permission_drift(row: Mapping[str, Any], permissions: Mapping[str, Any]) -> str:
+    if _WINDOWS_ACL in permissions:
+        return "windows-acl-drift"
+    return "mode-drift" if row.get("mode_after") != permissions["mode_after"] else "posix-ownership-drift"
 
 
 def _upgrade_original_path(vault: Path, plan_id: str, resource_id: str) -> Path:
@@ -2430,9 +2491,12 @@ def _attributed_mutation(
         if row.get("mechanical_after") == intent["mechanical_before"] and (
             row.get("mode_after") == intent["mode_before"]
             and (_WINDOWS_ACL not in intent or row.get(_WINDOWS_ACL_AFTER) == intent[_WINDOWS_ACL])
+            and (_POSIX_OWNER not in intent or row.get(_POSIX_OWNER_AFTER) == intent[_POSIX_OWNER])
         ):
             try:
-                _require_retirement_identity(Path(intent["target"]), intent["identity_before"], intent["mode_before"])
+                _require_retirement_identity(
+                    Path(intent["target"]), intent["identity_before"], intent["mode_before"], intent.get(_POSIX_OWNER),
+                )
             except ContractError:
                 return None
             return False
@@ -2472,10 +2536,11 @@ def _write_resource(
     if sealed["kind"] == "retirement":
         mode_before = sealed["details"].get("mode_before")
         identity = sealed["details"].get("identity_before")
-        observed = _require_retirement_identity(target, identity, mode_before)
+        owner = sealed["details"].get(_POSIX_OWNER)
+        observed = _require_retirement_identity(target, identity, mode_before, owner)
         permissions = _retirement_binding(sealed)
         guard: dict[str, Any] = {"expected_posix_identity": observed}
-        replay: dict[str, Any] = {"posix_mode": int(mode_before, 8)}
+        replay: dict[str, Any]
         if os.name == "nt":
             if _WINDOWS_ACL not in permissions:
                 _fail("windows-acl-unrecorded", "Windows retirement requires a sealed native ACL")
@@ -2490,6 +2555,8 @@ def _write_resource(
                 "windows_permissions": _read_upgrade_acl(backup_ref, mutation["windows_vault"], permissions[_WINDOWS_ACL]),
                 "windows_mode": int(mode_before, 8),
             }
+        else:
+            replay = {"posix_mode": int(mode_before, 8), "posix_owner": tuple(permissions[_POSIX_OWNER])}
         if sealed["details"].get("action") == "remove-file":
             mutation["mutation_started"] = True
             remove_reference(target, expected, scope=scope, **guard)
@@ -2636,22 +2703,32 @@ def verify_upgrade(
         for row in receipt_payload["resources"]:
             if isinstance(row, Mapping) and isinstance(row.get("id"), str):
                 receipt_rows[row["id"]] = dict(row)
-    completed_targets: list[str] = []
-    if saved:
-        completed = _verify_completed_retirements(plan, vault, receipt, receipt_rows)
-        completed_targets = sorted(row["target"] for row in completed.values())
-        fresh, disclosure, _config_paths = _derive_retirement(
-            payload["scope"], payload["resources"], vault, completed_targets,
-        )
-        remaining = [
-            row for row in _unfinished_resources(payload, fresh, disclosure, completed)
-            if row["kind"] == "retirement"
-        ]
-        _check_plan_fresh(remaining, fresh, payload["baseline"], payload["baseline"])
-    else:
-        _rederive_upgrade(payload, None, vault, {})
     if not isinstance(probe, bool):
         _fail("invalid-argument", "probe must be a boolean")
+    completed = _verify_completed_retirements(plan, vault, receipt, receipt_rows) if saved else {}
+    completed_targets = sorted(row["target"] for row in completed.values())
+    if saved:
+        fresh, disclosure, _config_paths = _derive_retirement(
+            payload["scope"], payload["resources"], vault, completed_targets, observe=not probe,
+        )
+        if probe:
+            remaining = [
+                row for row in _unfinished_resources(payload, fresh, disclosure, completed)
+                if row["kind"] == "retirement"
+            ]
+            _check_plan_fresh(remaining, fresh, payload["baseline"], payload["baseline"])
+    elif probe:
+        _rederive_upgrade(payload, None, vault, {})
+        fresh, disclosure = [], {}
+    else:
+        baseline, fresh, _domains, disclosure, _config_paths = _derive_resources(
+            payload["scope"], None, vault=vault, observe_retirement=True,
+        )
+        _check_plan_fresh(
+            [row for row in payload["resources"] if row["kind"] != "retirement"],
+            [row for row in fresh if row["kind"] != "retirement"],
+            payload["baseline"], baseline,
+        )
     sealed_links = _validate_link_authorizations(
         link_authorizations, plan_id=plan_id, payload=payload, probe=probe
     )
@@ -2666,6 +2743,17 @@ def verify_upgrade(
     exceptions: list[str] = []
     drifted = False
     blocked = False
+    unverified: set[str] = set()
+    if not probe:
+        sealed = {row["id"]: row for row in payload["resources"] if row["kind"] == "retirement"}
+        observed = {row["id"]: row for row in fresh if row["kind"] == "retirement"}
+        package = payload["baseline"]["source"]["path"]
+        unverified = {
+            identifier for identifier, row in sealed.items() if identifier not in completed and (
+                identifier not in observed or _identity_view(row, package) != _identity_view(observed[identifier], package)
+            )
+        }
+        blocked = disclosure["stop"] or bool(observed.keys() - sealed.keys())
     if probe:
         normalize_platform = getattr(
             _inventory_module(), "normalize_host_platform", None
@@ -2695,7 +2783,7 @@ def verify_upgrade(
             for row in hosts_report.get("hosts", []) if isinstance(row, Mapping)
         )
     for resource in payload["resources"]:
-        row = _verify_resource(resource, receipt_rows.get(resource["id"]))
+        row = _verify_resource(resource, receipt_rows.get(resource["id"]), proven=resource["id"] not in unverified)
         resources.append(row)
         if row["result"] == "preserved":
             exceptions.append(row["id"])
@@ -2737,8 +2825,10 @@ def verify_upgrade(
         "domains": payload["domains"],
         "hosts": dict(hosts_report),
     }
-    report = payload.get("graftRetirement")
-    if isinstance(report, Mapping):
+    report = payload.get("graftRetirement") if probe else disclosure
+    if isinstance(report, Mapping) and (
+        "graftRetirement" in payload or not probe and (report["stop"] or report.get("candidates"))
+    ):
         verification_payload["graftRetirement"] = dict(report)
     return {
         "schema_version": 1,
@@ -2764,7 +2854,7 @@ def _verify_completed_retirements(
     completed = {}
     for identifier, resource in selected.items():
         row = rows[identifier]
-        binding = _retirement_binding(resource)
+        binding = _retirement_binding(resource, allow_unrecorded_posix=True)
         intent = intents.get(identifier)
         _check_retirement_intent(resource, intent, binding, plan["plan_id"])
         _check_retirement_row(resource, row, intent, binding)
@@ -2774,7 +2864,7 @@ def _verify_completed_retirements(
 
 
 def _verify_resource(
-    resource: Mapping[str, Any], receipt_row: dict[str, Any] | None
+    resource: Mapping[str, Any], receipt_row: dict[str, Any] | None, *, proven: bool = True,
 ) -> dict[str, Any]:
     base = {
         "id": resource["id"],
@@ -2784,6 +2874,8 @@ def _verify_resource(
         "decision": resource["decision"],
         "desired": resource["desired"],
     }
+    if not proven:
+        return {**base, "measured": None, "result": "blocked", "reason": "retirement-unverified"}
     if resource["decision"] == "blocked":
         return {
             **base,
@@ -2813,11 +2905,11 @@ def _verify_resource(
         result = "drift"
         if measured == resource["before"]:
             reason = "not-applied"
-    if result == "aligned" and (permissions := _retirement_binding(resource)):
-        if not _retirement_permissions_match(
-            target, measured, permissions["mode_after"], permissions.get(_WINDOWS_ACL_AFTER),
-        ):
-            reason = "windows-permissions-drift" if _WINDOWS_ACL in permissions else "mode-drift"
+    if result == "aligned" and (permissions := _retirement_binding(resource, allow_unrecorded_posix=True)):
+        if os.name == "posix" and _POSIX_OWNER not in permissions:
+            reason, result = "posix-ownership-unrecorded", "blocked"
+        elif not _retirement_permissions_match(target, measured, permissions, after=True):
+            reason = _retirement_permission_drift({"mode_after": _posix_mode(target)}, permissions)
             result = "drift"
     if (
         receipt_row is not None
@@ -2973,6 +3065,7 @@ def _authorize_recovery_evidence(
                 if item["result"] == "pending" and item["after"] is None:
                     initial_rows.add(_digest([
                         item["id"], item["before"], item["desired"], item.get("backup_ref"), item.get(_WINDOWS_ACL),
+                        item.get(_POSIX_OWNER),
                     ]))
     for row in rows:
         if row.get("mutated") is False and row.get("result") != "pending":
@@ -3008,6 +3101,7 @@ def _authorize_recovery_evidence(
             _fail("receipt-mismatch", "a completed write does not match its intended canonical goal")
         initial = _digest([
             row["id"], resource["before"], resource["desired"], intent.get("backup_ref"), intent.get(_WINDOWS_ACL),
+            intent.get(_POSIX_OWNER),
         ]) in initial_rows
         if not initial:
             _fail("checkpoint-missing", "recovery requires a bound pre-write checkpoint")
@@ -3049,7 +3143,7 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
             continue
         target = Path(step["target"])
         measured = snapshot(target)
-        windows = _windows_recovery_binding(step)
+        permissions = _recovery_permission_binding(step)
         goal = dict(_ABSENT) if step["action"] == "remove" else step["backup_ref"]["state"]
         prior = outcomes.get(step["step_id"])
         intent = intents.get(step["step_id"])
@@ -3066,15 +3160,9 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
         intent_proof = intent is not None and (
             measured == goal or (step["action"] == "restore" and measured["type"] == "absent")
         )
-        if windows:
-            restored = measured == goal and _retirement_permissions_match(
-                target, measured, windows["mode_before"], windows[_WINDOWS_ACL],
-            )
-            receipt_proof = receipt_proof and restored and _matches_binding(prior, _windows_restored_outcome(windows))
-            intent_proof = intent is not None and restored
-        elif step["kind"] == "retirement":
-            restored = measured == goal and _posix_mode(target) == step["mode_before"]
-            receipt_proof = receipt_proof and restored
+        if permissions:
+            restored = measured == goal and _retirement_permissions_match(target, measured, permissions)
+            receipt_proof = receipt_proof and restored and _matches_binding(prior, _restored_retirement_outcome(step))
             intent_proof = intent is not None and restored
         if receipt_proof or intent_proof:
             step["status"] = "actionable"
@@ -3174,9 +3262,7 @@ def _recovery_rows(
                     **permissions,
                 })
             elif measured != intent["mechanical_before"] or (
-                permissions and not _retirement_permissions_match(
-                    target, measured, permissions["mode_before"], permissions.get(_WINDOWS_ACL),
-                )
+                permissions and not _retirement_permissions_match(target, measured, permissions)
             ):
                 row.update({
                     "result": "failed", "after": measured if permissions else _measured(row["target"]),
@@ -3240,9 +3326,7 @@ def _plan_recovery(
         if row["kind"] == "retirement" and row.get("mutated") is True:
             permissions = _retirement_binding(resource)
             base.update(permissions)
-            if not _retirement_permissions_match(
-                Path(target), live, permissions["mode_after"], permissions.get(_WINDOWS_ACL_AFTER),
-            ):
+            if not _retirement_permissions_match(Path(target), live, permissions, after=True):
                 steps.append({
                     **base, "action": "restore" if row["before"]["type"] != "absent" else "remove",
                     "restore_state": row["before"] if row["before"]["type"] != "absent" else None,
@@ -3478,10 +3562,14 @@ def _apply_recovery_local(
             raise ContractError(error.code, error.message, exit_code=2,
                                 details={"retained_evidence_id": evidence_id}) from error
         if action["verb"] == "write":
-            action["mechanical_before"] = snapshot(Path(step["target"]))
             actions.append(action)
         else:
             results.append(action["row"])
+
+    for action in actions:
+        step = action["step"]
+        if _POSIX_OWNER in step:
+            preflight_posix_permissions(Path(step["target"]), tuple(step[_POSIX_OWNER]), int(step["mode_before"], 8))
 
     intents_dir = _ensure_private_subdir(vault, "intents")
     executor = {
@@ -3562,9 +3650,11 @@ def _apply_recovery_local(
                     stopped = True
                 else:
                     row = _step_row(step, "succeeded", after)
-                    if _WINDOWS_ACL in row and not _matches_binding(row, _windows_restored_outcome(step)):
-                        row.update(result="failed", reason="windows-acl-drift")
-                        failure = {"step_id": step["step_id"], "code": "windows-acl-drift"}
+                    restored_permissions = _restored_retirement_outcome(step)
+                    if not _matches_binding(row, restored_permissions):
+                        reason = _retirement_permission_drift(row, restored_permissions)
+                        row.update(result="failed", reason=reason)
+                        failure = {"step_id": step["step_id"], "code": reason}
                         stopped = True
                     _record_result(results, row)
             receipt_payload = _recovery_receipt_payload(
@@ -3662,11 +3752,7 @@ def _step_row(
         "mechanical_after": _mechanical_measured(step["target"]) if after is not None else None,
         "reason": reason,
     }
-    if windows := _windows_recovery_binding(step):
-        row[_WINDOWS_ACL] = windows[_WINDOWS_ACL]
-        _record_windows_acl_after(row, after)
-        if after is not None:
-            row["mode_after"] = _posix_mode(Path(step["target"]))
+    _record_retirement_access(row, after, _recovery_permission_binding(step))
     return row
 
 
@@ -3709,24 +3795,17 @@ def _reconcile_step(
         dict(_ABSENT) if step["action"] == "remove" else step["restore_state"]
     )
     intent = intents.get(step["step_id"])
-    windows = _windows_recovery_binding(step)
+    permissions = _recovery_permission_binding(step)
     restored = live == expected_after
     current = live == step["expected_current"] and mechanical == step["expected_mechanical"]
-    if intent is not None and not _matches_binding(intent, _recovery_permission_binding(step)):
+    if intent is not None and not _matches_binding(intent, permissions):
         _fail("intent-mismatch", "the recovery intent contradicts the sealed retirement permissions")
     if intent is not None and intent.get("expected_file_identity") != step.get("expected_file_identity"):
         _fail("intent-mismatch", "the recovery intent contradicts the sealed retirement file identity")
-    if windows:
-        restored = restored and _retirement_permissions_match(
-            Path(step["target"]), live, windows["mode_before"], windows[_WINDOWS_ACL],
-        )
-        current = current and _retirement_permissions_match(
-            Path(step["target"]), live, windows["mode_after"], windows[_WINDOWS_ACL_AFTER],
-        )
-    elif step.get("kind") == "retirement":
-        mode = _posix_mode(Path(step["target"]))
-        restored = restored and "mode_before" in step and mode == step["mode_before"]
-        current = current and "mode_after" in step and mode == step["mode_after"]
+    if permissions:
+        target = Path(step["target"])
+        restored = restored and _retirement_permissions_match(target, live, permissions)
+        current = current and _retirement_permissions_match(target, live, permissions, after=True)
     if step["expected_mechanical"]["type"] == "directory":
         _check_recovery_cutover(step, intent, live)
         if (live == expected_after and intent is not None and "directory_cutover" not in intent
@@ -3734,7 +3813,7 @@ def _reconcile_step(
             _fail("state-conflict", "legacy directory outcome requires manual cleanup verification")
     if prior is not None and prior.get("result") in _COMPLETED_TOKENS:
         if restored and mechanical == prior.get("mechanical_after") and (
-            not windows or _matches_binding(prior, _windows_restored_outcome(windows))
+            _matches_binding(prior, _restored_retirement_outcome(step))
         ):
             return {"verb": "record", "row": _step_row(step, "skipped-complete", live)}
         _fail(
@@ -3742,8 +3821,8 @@ def _reconcile_step(
             "a completed recovery step no longer matches its receipt outcome",
         )
     if intent is not None:
-        if step.get("kind") != "retirement" and step["action"] == "restore" and live["type"] == "absent":
-            return {"verb": "write", "step": step}
+        if step.get("kind") != "retirement" and step["action"] == "restore" and live == mechanical == _ABSENT:
+            return {"verb": "write", "step": step, "mechanical_before": mechanical}
         if restored and (
             mechanical == (dict(_ABSENT) if step["action"] == "remove" else step["backup_ref"]["state"])
         ):
@@ -3753,7 +3832,7 @@ def _reconcile_step(
                 "state-conflict",
                 "an interrupted recovery left an unknown live state; reconcile manually",
             )
-        return {"verb": "write", "step": step}
+        return {"verb": "write", "step": step, "mechanical_before": mechanical}
     if not current:
         _fail(
             "state-conflict",
@@ -3761,7 +3840,7 @@ def _reconcile_step(
         )
     if restored and step["action"] == "restore":
         return {"verb": "record", "row": _step_row(step, "succeeded", live)}
-    return {"verb": "write", "step": step}
+    return {"verb": "write", "step": step, "mechanical_before": mechanical}
 
 
 def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault: Path | None = None) -> None:
@@ -3774,19 +3853,20 @@ def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault
             "unsupported-in-rc.3",
             "a sealed plan still contains Graft operations; regenerate the plan",
         )
+    permissions = _recovery_permission_binding(step)
     windows = _windows_recovery_binding(step)
-    if windows and (
+    if permissions and (
         expected != step["expected_mechanical"]
-        or not _retirement_permissions_match(target, expected, windows["mode_after"], windows[_WINDOWS_ACL_AFTER])
+        or not _retirement_permissions_match(target, expected, permissions, after=True)
     ):
-        _fail("state-conflict", "retirement bytes or Windows ACL changed before recovery")
+        _fail("state-conflict", "retirement bytes or permissions changed before recovery")
     identity = step.get("expected_file_identity")
     observed = None
     if step.get("kind") == "retirement" or "mode_before" in step or "mode_after" in step:
         if "mode_before" not in step or "mode_after" not in step:
             _fail("state-conflict", "retirement recovery lacks a proven after-state mode")
         if expected["type"] == "file" and step.get("kind") == "retirement":
-            observed = _require_retirement_identity(target, identity, step["mode_after"])
+            observed = _require_retirement_identity(target, identity, step["mode_after"], step.get(_POSIX_OWNER_AFTER))
         elif _posix_mode(target) != step["mode_after"]:
             _fail("state-conflict", "retirement target mode changed before recovery")
     if step["action"] == "remove":
@@ -3821,7 +3901,7 @@ def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault
             expected_windows_identity=identity,
             expected_windows_mode=None if observed is None else int(step["mode_after"], 8),
         )
-        if not _retirement_permissions_match(target, step["restore_state"], windows["mode_before"], windows[_WINDOWS_ACL]):
+        if not _retirement_permissions_match(target, step["restore_state"], permissions):
             _fail("state-conflict", "restored retirement permissions differ from the retained original")
     elif step.get("kind") == "retirement":
         original = read_file(Path(backup_ref["path"]), backup_ref["state"])
@@ -3829,8 +3909,10 @@ def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault
             _fail("preservation-failed", "original retirement mode changed before recovery", exit_code=3)
         write_file(
             target, original, expected, scope=scope, expected_posix_identity=observed,
-            posix_mode=int(step["mode_before"], 8),
+            posix_mode=int(step["mode_before"], 8), posix_owner=tuple(step[_POSIX_OWNER]),
         )
+        if not _retirement_permissions_match(target, step["restore_state"], permissions):
+            _fail("state-conflict", "restored retirement permissions differ from the retained original")
     elif step["restore_state"]["type"] == "file":
         install_reference(backup_ref, target, expected, scope=scope)
     elif expected["type"] == "directory":

@@ -103,6 +103,8 @@ For an rc.2 backup originally stored in a project, bind a custodian-selected pri
 
 **Reset is not cleanup consent.** Preview with `plan --action reset` and the same platform, roots and options. Retirement also requires the displayed `--confirm-retirement` digest, `--yes`, and an existing private `--retirement-backup-root` outside installation targets. Supply the `--retirement-evidence` descriptor from inside that vault. Select the affected Codex or OMP domain before replacing an existing launcher. For a proven project rules fence, reset retires only the fence and skips the template overwrite. If another write would overwrite unproven content, reset stops; exclude the target and preview again.
 
+For a combined reset and retirement, review `graftRetirement.extraDirectoryEffects` too. It lists installation, replacement and removal targets with their pre-reset states. If an external Skill appears or changes after preview, the old confirmation no longer authorizes reset.
+
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
 
 On Windows, a file with a named data stream is not a retirement candidate: the ordinary byte backup cannot restore that stream. A source that is too old to support explicit retirement confirmation is refused before onboarding.
