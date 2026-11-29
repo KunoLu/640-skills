@@ -1315,7 +1315,7 @@ def _historical_followup_fence_before(
     result: Mapping[str, Any] | None,
 ) -> Mapping[str, Any]:
     """Prove the old managed section from this followup's actual pre-write backup."""
-    from sbtd_retirement import _created_fence, _fence_span
+    from sbtd_retirement import _pinned_fence_span
 
     if (
         result is None or result["status"] != "succeeded"
@@ -1328,11 +1328,8 @@ def _historical_followup_fence_before(
         original = read_file(Path(backup["path"]), backup["state"]).decode("utf-8")
     except UnicodeDecodeError:
         _fail("ownership-conflict", "the historical followup AGENTS original is not UTF-8")
-    span = _fence_span(original)
-    if span is not None:
-        start, end = span
-        if _created_fence(original[start:end].removesuffix("\n") + "\n"):
-            return result["before"]
+    if _pinned_fence_span(original) is not None:
+        return result["before"]
     _fail("ownership-conflict", "the historical followup AGENTS original lacks its intact managed fence")
 
 

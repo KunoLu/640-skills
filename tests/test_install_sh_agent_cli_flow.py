@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -20,7 +21,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory(prefix="sbtd-install-sh-test-")
         self.addCleanup(self.temp_dir.cleanup)
-        self.root = Path(self.temp_dir.name)
+        self.root = Path(self.temp_dir.name).resolve()
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
         self.state_dir = self.root / "state"
@@ -41,7 +42,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.env["FAKE_ONBOARD_LOG"] = str(self.log_path)
         self.env["FAKE_ONBOARD_ARGS_LOG"] = str(self.args_log_path)
         self.env["FAKE_ONBOARD_CAPABILITY_LOG"] = str(self.capability_log_path)
-        self.env["FAKE_PROJECT_ROOT"] = str(self.project_root)
+        self.env["FAKE_PROJECT_ROOT_JSON"] = json.dumps(str(self.project_root))
         self.write_fake_python()
         self.write_executable(self.bin_dir / "codex", '#!/bin/sh\n[ "$1 $2" = "mcp list" ]\n')
 
@@ -125,9 +126,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 ;;
               check-projects)
                 if [ -f "$FAKE_STATE_DIR/react-bits-applicable" ]; then
-                  printf '{"mode":"check-projects","projects":[{"projectRoot":"%s","playwright":{"applicable":false,"installed":false},"reactBits":{"applicable":true}}]}\n' "$FAKE_PROJECT_ROOT"
+                  printf '{"mode":"check-projects","projects":[{"projectRoot":%s,"playwright":{"applicable":false,"installed":false},"reactBits":{"applicable":true}}]}\n' "$FAKE_PROJECT_ROOT_JSON"
                 elif [ -f "$FAKE_STATE_DIR/playwright-applicable" ]; then
-                  printf '{"mode":"check-projects","projects":[{"projectRoot":"%s","playwright":{"applicable":true,"installed":false},"reactBits":{"applicable":false}}]}\n' "$FAKE_PROJECT_ROOT"
+                  printf '{"mode":"check-projects","projects":[{"projectRoot":%s,"playwright":{"applicable":true,"installed":false},"reactBits":{"applicable":false}}]}\n' "$FAKE_PROJECT_ROOT_JSON"
                 else
                   printf '{"mode":"check-projects","projects":[]}\n'
                 fi
@@ -1080,7 +1081,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self, completed: subprocess.CompletedProcess[str], config: Path,
     ) -> None:
         self.assertNotEqual(completed.returncode, 0, completed.stdout)
-        self.assertIn("overlaps installation directory", completed.stdout)
+        self.assertIn("overlaps installation directory", completed.stdout, completed.stderr or completed.stdout)
         self.assertEqual(self.modes(), ["check-agent-cli", "check-projects", "plan"])
         self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
         self.assertFalse((self.project_root / ".gitignore").exists())
