@@ -741,7 +741,7 @@ def _derive_resources(
     host_package_root: Path | None = None,
     vault: Path | None = None,
     required_retirement_targets: Sequence[str] = (),
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any], list[str]]:
     inventory = _inventory_module().build_inventory(
         scope, package_root=package_root, completed_targets=required_retirement_targets,
     )
@@ -772,14 +772,16 @@ def _derive_resources(
         _validate_resource(resource, f"host resource {index}")
         for index, resource in enumerate(host_resources)
     ]
-    retirement, disclosure = _derive_retirement(scope, resources, vault, required_retirement_targets)
-    return baseline, resources + retirement, domains, disclosure
+    retirement, disclosure, config_paths = _derive_retirement(
+        scope, resources, vault, required_retirement_targets,
+    )
+    return baseline, resources + retirement, domains, disclosure, config_paths
 
 
 def _derive_retirement(
     scope: Mapping[str, Any], resources: Sequence[Mapping[str, Any]], vault: Path | None,
     required_targets: Sequence[str] = (),
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     evidence = scope.get("retirement_evidence", [])
     if not isinstance(evidence, list):
         _fail("invalid-scope", "retirement evidence must be a list")
@@ -806,7 +808,12 @@ def _derive_retirement(
     disclosure = retirement.get("disclosure")
     if not isinstance(disclosure, Mapping) or type(disclosure.get("stop")) is not bool:
         _fail("invalid-inventory", "retirement disclosure is missing")
-    return rows, dict(disclosure)
+    config_paths = retirement.get("config_paths")
+    if not isinstance(config_paths, list):
+        _fail("invalid-inventory", "retirement config paths must be a list")
+    return rows, dict(disclosure), [
+        _expect_abs_path(path, "selected retirement config path") for path in config_paths
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -840,6 +847,22 @@ def _preflight_set(resources: list[dict[str, Any]], vault: Path) -> None:
                 "backup-root-overlap",
                 "the private backup root and an upgrade source overlap",
             )
+
+
+def _preflight_read_only_targets(
+    resources: Sequence[Mapping[str, Any]], scope: Mapping[str, Any], config_paths: Sequence[str],
+) -> None:
+    protected = set(config_paths)
+    protected.update(host["config"] for host in scope.get("hosts", []))
+    protected.update(profile["path"] for profile in scope.get("shell_profiles", []))
+    protected.update(path for path, choice in _scope_decisions(scope).items() if choice == "preserve")
+    paths = [_canonical(Path(path)) for path in sorted(protected)]
+    for resource in resources:
+        # Exact retirement edits have a separate ownership and preserve gate.
+        if resource["kind"] in ("skill", "agents") and resource["decision"] in _WRITABLE:
+            target = Path(resource["target"])
+            if any(paths_overlap(target, path) for path in paths):
+                _fail("resource-overlap", "an upgrade write overlaps a selected read-only path")
 
 
 def _source_identity(resource: Mapping[str, Any], package_path: str) -> dict[str, Any]:
@@ -956,12 +979,13 @@ def _rederive_upgrade(
     payload: Mapping[str, Any], package: Path | None, vault: Path,
     completed: Mapping[str, Mapping[str, Any]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    baseline, fresh, _domains, disclosure = _derive_resources(
+    baseline, fresh, _domains, disclosure, config_paths = _derive_resources(
         payload["scope"], package, host_package_root=package, vault=vault,
         required_retirement_targets=sorted(row["target"] for row in completed.values()),
     )
     remaining = _unfinished_resources(payload, fresh, disclosure, completed)
     _check_plan_fresh(remaining, fresh, payload["baseline"], baseline)
+    _preflight_read_only_targets(remaining, payload["scope"], config_paths)
     return baseline, fresh
 
 
@@ -1505,12 +1529,13 @@ def plan_upgrade(
     vault = require_private_directory(Path(backup_root))
     _require_isolated_dependencies()
     root = None if package_root is None else Path(package_root)
-    baseline, resources, domains, disclosure = _derive_resources(sealed_scope, root, vault=vault)
+    baseline, resources, domains, disclosure, config_paths = _derive_resources(sealed_scope, root, vault=vault)
     if not resources and not _selects_supported_host(sealed_scope):
         _fail("invalid-scope", "the scope selects no resources")
     if paths_overlap(vault, Path(baseline["source"]["path"])):
         _fail("backup-root-overlap", "the backup root overlaps the package")
     _preflight_set(resources, vault)
+    _preflight_read_only_targets(resources, sealed_scope, config_paths)
     blocked = sorted(
         resource["id"] for resource in resources if resource["decision"] == "blocked"
     )
@@ -2046,7 +2071,7 @@ def _result_row(
     return row
 
 
-def _bound_upgrade_receipt(plan: Mapping[str, Any], receipt: Mapping[str, Any], vault: Path) -> None:
+def _bound_upgrade_receipt(plan: Mapping[str, Any], receipt: Mapping[str, Any], vault: Path) -> str:
     receipt_id, data = _validate_upgrade_receipt(receipt)
     if (
         data["plan_id"] != plan["plan_id"]
@@ -2055,6 +2080,7 @@ def _bound_upgrade_receipt(plan: Mapping[str, Any], receipt: Mapping[str, Any], 
     ):
         _fail("receipt-mismatch", "the receipt belongs to a different upgrade batch")
     _require_saved(vault / f"upgrade-receipt-{receipt_id}.json", receipt)
+    return receipt_id
 
 
 def _upgrade_continuation(
@@ -2614,7 +2640,9 @@ def verify_upgrade(
     if saved:
         completed = _verify_completed_retirements(plan, vault, receipt, receipt_rows)
         completed_targets = sorted(row["target"] for row in completed.values())
-        fresh, disclosure = _derive_retirement(payload["scope"], payload["resources"], vault, completed_targets)
+        fresh, disclosure, _config_paths = _derive_retirement(
+            payload["scope"], payload["resources"], vault, completed_targets,
+        )
         remaining = [
             row for row in _unfinished_resources(payload, fresh, disclosure, completed)
             if row["kind"] == "retirement"
@@ -2904,7 +2932,7 @@ def _authorize_recovery_evidence(
         and all(row.get(key) == resource[key] for key in ("kind", "target", "decision", "before", "desired"))
         and row.get("after") == row.get("mechanical_after") == resource["desired"]
     }
-    baseline, fresh, _domains, disclosure = _derive_resources(
+    baseline, fresh, _domains, disclosure, _config_paths = _derive_resources(
         payload["scope"], trusted, host_package_root=trusted, vault=vault,
         required_retirement_targets=sorted(sealed[identifier]["target"] for identifier in completed_retirements),
     )
@@ -3068,41 +3096,62 @@ def plan_recovery(
     return _plan_recovery(plan, receipt)
 
 
+def _bound_recovery_rows(
+    receipt: Mapping[str, Any], resources: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    rows = {row["id"]: row for row in receipt["payload"]["resources"]}
+    if rows.keys() != resources.keys():
+        _fail("receipt-mismatch", "a cumulative receipt must cover the exact upgrade resource set")
+    for identifier, row in rows.items():
+        resource = resources[identifier]
+        binding = {key: resource[key] for key in ("kind", "target", "decision", "before", "desired")}
+        if not _matches_binding(row, binding):
+            _fail("receipt-mismatch", "a cumulative receipt row differs from its sealed resource")
+        result, mutated = row["result"], row["mutated"]
+        read_only_result = {"keep": "kept", "preserve": "preserved"}.get(resource["decision"])
+        if read_only_result is not None:
+            valid = result == read_only_result and mutated is False
+        else:
+            valid = resource["decision"] in _WRITABLE and (
+                result == "failed"
+                or (result in _COMPLETED_TOKENS and mutated is True)
+                or (result == "pending" and mutated is False
+                    and row.get("after") is None and row.get("mechanical_after") is None)
+            )
+        if not valid:
+            _fail("receipt-mismatch", "a cumulative receipt outcome contradicts its sealed decision")
+    return rows
+
+
 def _recovery_rows(
-    plan: Mapping[str, Any], receipt: Mapping[str, Any], observed_ids: set[str] | None
+    plan: Mapping[str, Any], receipt: Mapping[str, Any], vault: Path, observed_ids: set[str] | None,
 ) -> list[dict[str, Any]]:
     payload = plan["payload"]
-    vault = Path(payload["backup_root"])
     intents = _scan_intents(vault, f"intent-{plan['plan_id'][:16]}-", "resource_id")
     resources = {resource["id"]: resource for resource in payload["resources"]}
     latest = _latest_receipt(
         vault, "upgrade-receipt-", "plan_id", plan["plan_id"],
-        dict(receipt), _validate_upgrade_receipt,
+        None, _validate_upgrade_receipt,
     )
-    if latest is not None and latest != receipt:
+    if latest is None:
+        _fail("evidence-missing", "recovery requires a persisted upgrade checkpoint")
+    original_rows = _bound_recovery_rows(receipt, resources)
+    if latest == receipt:
+        latest_rows = original_rows
+    else:
         _bound_upgrade_receipt(plan, latest, vault)
-    latest_rows = {
-        row["id"]: row for row in latest["payload"]["resources"]
-    } if latest is not None else {}
+        latest_rows = _bound_recovery_rows(latest, resources)
     rows: list[dict[str, Any]] = []
-    for original in receipt["payload"]["resources"]:
-        row = dict(original)
-        resource = resources.get(row["id"])
-        intent = intents.get(row["id"])
-        later = latest_rows.get(row["id"])
-        if (
-            row["result"] == "pending" and later is not None and later["result"] != "pending"
-            and (
-                later.get("mutated") is False or (
-                    resource is not None and resource["kind"] == "retirement"
-                    and later["result"] in _COMPLETED_TOKENS
-                )
-            )
-        ):
-            rows.append(dict(later))
-            continue
+    for identifier, original in original_rows.items():
+        # Later bound outcomes replace failed and pending rows alike. Keep the
+        # original order so a retry without changed effects does not stale recovery.
+        row = dict(latest_rows[identifier])
+        if original["mutated"] is True and row["mutated"] is not True:
+            _fail("receipt-mismatch", "a cumulative receipt omitted a proven write")
+        resource = resources[identifier]
+        intent = intents.get(identifier)
         if row["result"] == "pending" and intent is not None:
-            if resource is None or row["target"] != resource["target"] or any(
+            if any(
                 intent.get(key) != resource.get(key) for key in ("target", "before", "desired")
             ) or intent.get("plan_id") != plan["plan_id"]:
                 _fail("corrupt-evidence", "an interruption intent leaves the sealed resource set")
@@ -3145,20 +3194,15 @@ def _plan_recovery(
     plan: Mapping[str, Any], receipt: Mapping[str, Any], *, observed_ids: set[str] | None = None
 ) -> dict[str, Any]:
     plan_id, plan_payload = _validate_plan(plan)
-    receipt_id, receipt_payload = _validate_upgrade_receipt(receipt)
-    if receipt_payload["plan_id"] != plan_id:
-        _fail("receipt-mismatch", "the receipt belongs to a different plan")
     vault = require_private_directory(Path(plan_payload["backup_root"]))
+    receipt_id = _bound_upgrade_receipt(plan, receipt, vault)
     _require_saved(vault / f"upgrade-plan-{plan_id}.json", plan)
-    _require_saved(vault / f"upgrade-receipt-{receipt_id}.json", receipt)
-    recovery_rows = _recovery_rows(plan, receipt, observed_ids)
+    recovery_rows = _recovery_rows(plan, receipt, vault, observed_ids)
     _authorize_recovery_evidence(plan, recovery_rows, vault)
     allowed = {resource["id"]: resource for resource in plan_payload["resources"]}
     steps: list[dict[str, Any]] = []
     blocked = False
     for row in recovery_rows:
-        if not isinstance(row, Mapping):
-            _fail("corrupt-evidence", "a receipt resource row is malformed")
         if row.get("result") not in ("succeeded", "reconciled", "skipped-complete", "failed"):
             continue
         if row.get("mutated") is False:
@@ -3167,11 +3211,7 @@ def _plan_recovery(
             _fail("unmeasured-outcome", "recovery cannot authorize an unmeasured resource outcome")
         if row.get("mechanical_after") == row.get("mechanical_before"):
             continue
-        resource = allowed.get(row.get("id"))
-        if resource is None or any(
-            row.get(key) != resource.get(key) for key in ("kind", "target", "before", "desired", "decision")
-        ):
-            _fail("receipt-mismatch", "a receipt row is outside the sealed resource set")
+        resource = allowed[row["id"]]
         resource_id = row["id"]
         target = row["target"]
         live = _payload_state(Path(target))

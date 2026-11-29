@@ -774,19 +774,87 @@ def _directory_or_absent(path: str) -> str:
 
 
 def _project_registrations(platform: str, project: Path) -> tuple[tuple[Path, str], ...]:
+    codex = (project / ".codex" / "config.toml", "codex-mcp")
     if platform == "codex":
         return (
-            (project / ".codex" / "config.toml", "codex-mcp"),
+            codex,
             (project / ".codex" / "hooks.json", "codex-hooks"),
             (project / "hooks.json", "codex-hooks"),
         )
     return (
-        (project / ".codex" / "config.toml", "codex-mcp"),
+        codex,
         (project / ".omp" / "mcp.json", "omp-mcp"),
         (project / ".omp" / ".mcp.json", "omp-mcp"),
         (project / ".claude" / ".mcp.json", "omp-mcp"),
         (project / ".claude" / "mcp.json", "omp-mcp"),
     )
+
+
+def _claude_registration_paths(primary: Path, fallback: Path) -> list[Path]:
+    """OMP takes the first Claude file with MCP registrations."""
+    paths = []
+    for path in (primary, fallback):
+        if _regular_or_absent(str(path)) == "file":
+            paths.append(path)
+            retirement = _retirement()
+            if retirement._servers(retirement._json_document(retirement._read_bytes(path)), omp=True):
+                break
+    return paths
+
+
+def _registration_observations(
+    platform: str,
+    omp_target: Path | None,
+    projects: Sequence[Path],
+    *,
+    environ: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], set[Path]]:
+    """Only selected projects and user providers enabled by the selected OMP agent."""
+    paths: set[Path] = set()
+    registrations: list[tuple[Path, str, bool]] = []
+    disabled: set[str] = set()
+    if platform == "omp" and omp_target is not None:
+        from sbtd_omp_sources import _provider_settings, _user_enabled
+
+        # Do not discover plugins, follow overlays or look in other agents.
+        if environ.get("PI_CONFIG_FILES", "").strip():
+            _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
+        settings_inputs: dict[str, dict[str, Any]] = {}
+        settings = _provider_settings(omp_target.parent, settings_inputs)
+        paths.update(Path(path) for path, row in settings_inputs.items() if row["state"]["type"] == "file")
+        disabled = settings["disabled"]
+        codex = _user_enabled("codex", settings, environ)
+        claude = _user_enabled("claude", settings, environ)
+        if codex or claude:
+            user = (environ.get("USERPROFILE") if os.name == "nt" else None) or environ.get("HOME")
+            home = Path(user).expanduser() if user else Path.home()
+            if codex:
+                registrations.append((home / ".codex" / "config.toml", "codex-mcp", False))
+            if claude:
+                override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+                directory = Path(override).expanduser().absolute() if override else home / ".claude"
+                primary = (directory if override else home) / ".claude.json"
+                registrations.extend(
+                    (path, "omp-mcp", False)
+                    for path in _claude_registration_paths(primary, directory / "mcp.json")
+                )
+    for project in projects:
+        directory = project / ".claude"
+        for path, role in _project_registrations(platform, project):
+            if path.parent == directory or (role == "codex-mcp" and "codex" in disabled):
+                continue
+            registrations.append((path, role, True))
+        if platform == "omp" and "claude" not in disabled:
+            registrations.extend(
+                (path, "omp-mcp", True)
+                for path in _claude_registration_paths(directory / ".mcp.json", directory / "mcp.json")
+            )
+    configs = [
+        {"role": role, "path": str(path), **({"project_local": True} if project_local else {})}
+        for path, role, project_local in registrations if _regular_or_absent(str(path)) == "file"
+    ]
+    paths.update(Path(row["path"]) for row in configs)
+    return configs, paths
 
 
 def _selections(
@@ -796,13 +864,14 @@ def _selections(
     *,
     include_absent_configs: bool,
     completed_targets: Sequence[str],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[Path]]:
     launchers = [str(path) for path in retiring_launchers]
     if any(not _is_abs(path) for path in launchers):
         _fail("unsafe-path", "a retiring launcher path is not an explicit absolute file path")
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
-    project_configs: dict[str, str] = {}
+    registration_configs: dict[str, dict[str, Any]] = {}
+    config_paths: set[Path] = set()
     for host in _scope_hosts(scope, completed_targets=completed_targets):
         platform = host["platform"]
         if platform not in _SUPPORTED:
@@ -830,10 +899,13 @@ def _selections(
         projects = [
             root for root in host["project_roots"] if _directory_or_absent(root) == "directory"
         ]
-        for root in projects:
-            for path, role in _project_registrations(platform, Path(root)):
-                if str(path) not in project_configs and _regular_or_absent(str(path)) == "file":
-                    project_configs[str(path)] = role
+        registrations, paths = _registration_observations(
+            platform, Path(host["config"]) if platform == "omp" else None,
+            [Path(root) for root in projects], environ=os.environ,
+        )
+        config_paths.update(paths)
+        for row in registrations:
+            registration_configs.setdefault(row["path"], row)
         if not configs and not projects:
             continue
         selected.append(
@@ -845,16 +917,20 @@ def _selections(
                 "retiring_launchers": launchers,
             }
         )
-    if project_configs:
+    explicit_configs = [Path(row["path"]) for selection in selected for row in selection["configs"]]
+    registrations = [
+        row for row in registration_configs.values()
+        if not any(_same_file_entry(Path(row["path"]), explicit) for explicit in explicit_configs)
+    ]
+    if registrations:
         observed.append({
-            "configs": [
-                {"role": role, "path": path, "project_local": True}
-                for path, role in project_configs.items()
-            ],
+            "configs": registrations,
             "vault": vault,
             "retiring_launchers": launchers,
         })
-    return selected, observed
+    config_paths.update(Path(row["path"]) for observation in observed for row in observation["configs"])
+    config_paths.update(explicit_configs)
+    return selected, observed, config_paths
 
 
 def _empty_disclosure() -> dict[str, Any]:
@@ -943,7 +1019,7 @@ def plan_retirement(
     _scope_shell_profiles(scope)
     bindings = list(evidence or [])
     # Keep evidence scoped to the selected domain after an authorized file removal.
-    selections, observations = _selections(
+    selections, observations, config_paths = _selections(
         scope, vault, retiring_launchers, include_absent_configs=bool(bindings),
         completed_targets=required_targets,
     )
@@ -960,7 +1036,7 @@ def plan_retirement(
     if bindings and not selections:
         _fail("scope-conflict", "retirement evidence requires a selected host config domain")
     if not (selections or observations):
-        return {"disclosure": _empty_disclosure(), "resources": []}
+        return {"disclosure": _empty_disclosure(), "resources": [], "config_paths": sorted(map(str, config_paths))}
     if bindings and vault is None:
         _fail("scope-conflict", "retirement evidence requires the private backup root")
     module = _retirement()
@@ -972,7 +1048,7 @@ def plan_retirement(
             _fail("invalid-inventory", "retirement inspection must return an object")
         reports.append(report)
     for observation in observations:
-        # Alternate and project configs contribute dependency status, never ownership.
+        # Alternate, inherited and project configs contribute dependencies, never ownership.
         report = module.inspect_retirement(selections=observation, evidence=[])
         if not isinstance(report, dict):
             _fail("invalid-inventory", "retirement inspection must return an object")
@@ -993,7 +1069,7 @@ def plan_retirement(
     disclosure["blocked"] = _public_rows(disclosure["blocked"])
     disclosure["preserved"] = _public_rows(disclosure["preserved"])
     resources = _resources(rendered_parts, reports, projects)
-    return {"disclosure": disclosure, "resources": resources}
+    return {"disclosure": disclosure, "resources": resources, "config_paths": sorted(map(str, config_paths))}
 
 
 def _candidate_fields(item: Mapping[str, Any], projects: Sequence[str]) -> dict[str, Any]:
@@ -1240,6 +1316,7 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
     sibling_role = "codex-hooks" if platform == "codex" else "omp-mcp"
     if _file_registers_removed_server(config, f"{platform}-mcp") or _file_registers_removed_server(sibling, sibling_role):
         return True
+    # The isolated host does not use the original agent's provider settings.
     return any(
         _file_registers_removed_server(path, role)
         for root in host["project_roots"]
@@ -1376,7 +1453,16 @@ def _probe_selected_host(
     executable = host.get("executable") or _which(binary)
     if not isinstance(executable, str) or not executable:
         raise _ProbeError("unavailable", "host-cli-not-found")
-    if _argv_invokes_removed_runtime((executable,)):
+    try:
+        path = Path(executable)
+        if _executable_name(executable) in _REMOVED_EXECUTABLES or (
+            path.is_symlink() and _executable_name(str(path.readlink())) in _REMOVED_EXECUTABLES
+        ):
+            raise _ProbeError("failed", "unsafe-registered-server")
+        executable = str(path.resolve())
+    except (OSError, RuntimeError, ValueError):
+        raise _ProbeError("unavailable", "host-cli-unavailable") from None
+    if _executable_name(executable) in _REMOVED_EXECUTABLES:
         raise _ProbeError("failed", "unsafe-registered-server")
     holder, fixture = _probe_fixture("sbtd-upgrade-host-")
     try:

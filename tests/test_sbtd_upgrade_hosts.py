@@ -342,6 +342,39 @@ class HostPlatformNormalizationTests(unittest.TestCase):
             self.assertEqual(load["reason"], "unsafe-registered-server")
             self.assertNotIn("sbtd-graft", json.dumps(result["hosts"][0]["host"]["checks"]))
 
+    @unittest.skipUnless(os.name == "posix", "executable symlink fixture")
+    def test_probe_refuses_direct_and_resolved_retired_executable_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            runtime = _runtime(base)
+            project = base / "project"
+            project.mkdir()
+            retired = base / "graft"
+            retired.write_bytes(b"# inert retired executable fixture\n")
+            retired.chmod(0o755)
+            intermediate = base / "host-link"
+            intermediate.symlink_to(retired)
+            for platform, make_host, target in (
+                ("codex", _codex_host, retired), ("omp", _omp_host, intermediate),
+            ):
+                alias = base / platform
+                alias.symlink_to(target)
+                host = make_host(base, runtime)
+                host["project_roots"] = [str(project)]
+                for explicit in (True, False):
+                    with self.subTest(platform=platform, explicit=explicit):
+                        host["executable"] = str(alias) if explicit else None
+                        with (
+                            mock.patch.object(hosts, "_which", return_value=str(alias)),
+                            mock.patch.object(hosts, "_spawn", side_effect=AssertionError("alias reached spawn")) as spawn,
+                            mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "", "PI_CONFIG_FILES": ""}),
+                        ):
+                            result = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                        spawn.assert_not_called()
+                        load = result["hosts"][0]["host"]["checks"]["host_load"]
+                        self.assertEqual((load["status"], load["reason"]), ("failed", "unsafe-registered-server"))
+                self.assertEqual(alias.readlink(), target)
+
     @unittest.skipIf(os.name == "nt", "fixture uses a POSIX directory symlink")
     def test_probe_does_not_read_through_selected_project_config_parent_link(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -665,6 +665,16 @@ def resolve_project_roots(
     return roots
 
 
+def project_git_environment(environment: dict[str, str] | None = None) -> dict[str, str]:
+    """Keep the caller's active index and ignore rules, but not repository redirection."""
+    source = os.environ if environment is None else environment
+    return {
+        key: value for key, value in source.items()
+        if not key.upper().startswith("GIT_")
+        or key.upper() in {"GIT_INDEX_FILE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"}
+    }
+
+
 def native_git_argv(
     root: Path, *arguments: str, path: str | None = None, prefer_path: bool = False,
 ) -> tuple[str, ...]:
@@ -2994,6 +3004,10 @@ def legacy_external_skill_names_for(canonical_name: str) -> list[str]:
         if replacement_name == canonical_name
     ]
 
+
+def external_transaction_aliases(selected: list[str]) -> list[str]:
+    return list(dict.fromkeys(alias for name in selected for alias in legacy_external_skill_names_for(name)))
+
 def filesystem_entry_exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
@@ -3924,11 +3938,7 @@ def _commit_external_skills(
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     from sbtd_migration_files import rename_directory_exclusive, snapshot
 
-    legacy_names: list[str] = []
-    for name in selected:
-        for legacy_name in legacy_external_skill_names_for(name):
-            if legacy_name not in legacy_names:
-                legacy_names.append(legacy_name)
+    legacy_names = external_transaction_aliases(selected)
     identity_conflicts = [
         {
             "name": legacy_name,
@@ -3962,6 +3972,7 @@ def _commit_external_skills(
     results: list[dict[str, object]] = []
     rollback_errors: list[str] = []
     try:
+        check_skill_replacement_targets([target_dir / name for name in (*selected, *legacy_names)])
         for name in (*selected, *legacy_names):
             target = target_dir / name
             if not filesystem_entry_exists(target):
@@ -4281,6 +4292,11 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
     if results:
         return results
 
+    try:
+        check_skill_replacement_targets([target_dir / name for name in legacy])
+    except OSError as exc:
+        return [{"status": "failed", "phase": "preflight", "error": str(exc)}]
+
     for name in legacy:
         try:
             backup = backup_skill_target(target_dir / name, backup_dir)
@@ -4326,7 +4342,9 @@ def execute_external_skill_install(
     transaction: dict[str, object]
     retained: list[str] = []
     try:
-        check_skill_replacement_targets([target_dir / name for name in selected])
+        check_skill_replacement_targets([
+            target_dir / name for name in (*selected, *external_transaction_aliases(selected))
+        ])
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
         staging = stage_external_skills(selected, resolved, target_dir)
@@ -6202,12 +6220,7 @@ def run_project_command(
 ) -> subprocess.CompletedProcess[str] | None:
     try:
         if native_git:
-            inherited = os.environ if env is None else env
-            env = {
-                key: value for key, value in inherited.items()
-                if not key.upper().startswith("GIT_")
-                or key.upper() in {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"}
-            }
+            env = project_git_environment(env)
             argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""), prefer_path=True)
             cwd = Path(argv[0]).parent
             env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")

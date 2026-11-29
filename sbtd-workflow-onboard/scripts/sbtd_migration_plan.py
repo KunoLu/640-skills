@@ -3843,13 +3843,10 @@ def _git_bytes(
     *,
     environment: Mapping[str, str] | None = None,
 ) -> bytes | None:
-    from onboard import native_git_argv
+    from onboard import native_git_argv, project_git_environment
 
     try:
-        env = {
-            key: value for key, value in os.environ.items()
-            if not key.upper().startswith("GIT_")
-        }
+        env = project_git_environment()
         if environment is not None:
             env.update(environment)
         argv = native_git_argv(root, *args, path=env.get("PATH", ""))

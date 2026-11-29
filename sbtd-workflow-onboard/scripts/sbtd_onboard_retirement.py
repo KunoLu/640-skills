@@ -24,6 +24,37 @@ def _private_path(value: str | None) -> Path | None:
     return path
 
 
+def _reset_retirement_view(selections, evidence, *, environ):
+    from sbtd_cleanup_legacy import _inspect_graft, _retirement
+    from sbtd_upgrade_hosts import _registration_observations
+
+    report = _inspect_graft(selections, evidence, inspect_omp_alternate=True)
+    module = _retirement()
+    if not isinstance(report, dict):
+        raise ContractError("invalid-document", "retirement discovery did not return an object")
+    host = selections["host"]
+    paths: set[Path] = set()
+    if host in {"codex", "omp"}:
+        primary = next((Path(row["path"]) for row in selections["configs"]
+                        if row["role"] == "omp-mcp"), None)
+        configs, paths = _registration_observations(
+            host, primary, [Path(root) for root in selections["projects"]], environ=environ,
+        )
+        explicit_configs = {Path(row["path"]) for row in selections["configs"]}
+        configs = [row for row in configs if Path(row["path"]) not in explicit_configs]
+        if configs:
+            observation = module.inspect_retirement(
+                selections={**selections, "host": None, "configs": configs, "projects": []},
+                evidence=[],
+            )
+            if observation.get("items") or observation.get("errors"):
+                report = module.merge_reports([report, observation])
+    view = module.render_candidates(report, purpose="reset")
+    if not isinstance(view, dict):
+        raise ContractError("invalid-document", "retirement discovery did not return an object")
+    return report, view, paths
+
+
 def preview(
     args, *, action, operations, skills_root: Path, home: Path, environ, plan_entries,
     other_directory_targets=(), developer_plan=None,
@@ -73,9 +104,13 @@ def preview(
         selections = {"host": host, "configs": configs, "projects": [str(p) for p in roots],
                       "vault": str(vault) if vault else None, "retiring_launchers": replaced}
         evidence = [{"kind": "descriptor", "path": str(descriptor)}] if descriptor else []
-        report, render = _retirement_view(
-            selections, evidence, purpose=action if action in ("check", "reset") else "plan",
-        )
+        observed_paths: set[Path] = set()
+        if action == "reset":
+            report, render, observed_paths = _reset_retirement_view(selections, evidence, environ=environ)
+        else:
+            report, render = _retirement_view(
+                selections, evidence, purpose="check" if action == "check" else "plan",
+            )
         candidates = render["candidates"] if action == "reset" else []
         # A proven project fence is a selective write. Installing a whole
         # template afterwards would destroy both the user's rules and rollback.
@@ -86,7 +121,7 @@ def preview(
                 path for config in configs
                 if os.path.lexists(path := Path(config["path"]).with_name(".mcp.json"))
             )
-        watched = config_paths | {Path(item["path"]) for item in report["items"]}
+        watched = config_paths | observed_paths | {Path(item["path"]) for item in report["items"]}
         watched_targets = {path.resolve() for path in watched}
         watched_files = watched | {path for path in project_rules if os.path.lexists(path)}
         directory_overlaps = [

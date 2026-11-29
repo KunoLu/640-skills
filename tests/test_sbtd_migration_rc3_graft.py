@@ -1066,6 +1066,43 @@ class PublicVerifyTests(unittest.TestCase):
             self.assertTrue(rows)
             self.assertTrue(all(row["status"] == "not-verified" and row["mode_source"] is None for row in rows))
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX permission evidence")
+    def test_unreadable_bytes_do_not_hide_attested_mode_drift(self):
+        if os.geteuid() == 0:
+            self.skipTest("mode 0000 does not deny reads by root")
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_completed_historical(Path(directory).resolve(), drift=False)
+            alpha, beta = built["roots"]
+            target = alpha / "AGENTS.md"
+            before = target.read_bytes()
+            initial_mode = stat.S_IMODE(target.stat().st_mode)
+            target.chmod(0o000)
+            try:
+                with self.assertRaises(PermissionError):
+                    target.read_bytes()
+                for attestation, expected in (
+                    (None, (2, "not-verified", "absent", "not-verified")),
+                    (built["attestation"], (3, "failed", "differ", "drifted")),
+                ):
+                    with self.subTest(attested=attestation is not None):
+                        envelope, code = _verify({**built, "attestation": attestation})
+                        payload = envelope["migration"]["verification"]["payload"]
+                        row = next(row for row in payload["legacy_resources"] if row["target"] == str(target))
+                        self.assertEqual((code, envelope["status"], row["mode"], row["status"]), expected)
+                        self.assertEqual(row["bytes"], "unreadable")
+                        self.assertEqual(
+                            row["mode_source"],
+                            {"kind": "signed-attestation", "purpose": "post-write-mode"} if attestation else None,
+                        )
+                        projects = {project["root"]: project for project in payload["projects"]}
+                        self.assertEqual(projects[str(alpha)]["status"], envelope["status"])
+                        self.assertEqual(projects[str(beta)]["status"], "not-verified")
+                        self.assertNotIn(str(target), {asset["path"] for asset in projects[str(alpha)]["retained_assets"]})
+                        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o000)
+            finally:
+                target.chmod(initial_mode)
+            self.assertEqual(target.read_bytes(), before)
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX permission bits")
     def test_existing_graph_attestation_accepts_setgid(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1152,7 +1189,7 @@ class PublicVerifyTests(unittest.TestCase):
                             replacement = base / "replacement"
                             replacement.write_bytes(target.read_bytes())
                             os.replace(replacement, target)
-                        target.chmod(mode)
+                        target.chmod(mode ^ 0o020)
                     return digest
 
                 with mock.patch("sbtd_migration_files._hash_stream", side_effect=replace_after_read):
@@ -1334,15 +1371,15 @@ class PublicVerifyTests(unittest.TestCase):
                     self.assertEqual(rows[str(target)]["bytes"], "unreadable")
                     self.assertEqual(rows[str(target)]["status"], "not-verified")
 
-            def unreadable(path: Path, *, mode: bool = False):
+            def unreadable(path: Path, *, mode: bool = False, mode_only_for: str | None = None):
                 if path in {route, agents}:
                     raise ContractError("read-failed", "fixture unreadable routing")
-                return snapshot_with_mode(path) if mode else snapshot(path)
+                return snapshot_with_mode(path, mode_only_for=mode_only_for) if mode else snapshot(path)
 
             with (
                 mock.patch("sbtd_migration_verify.snapshot", side_effect=unreadable),
                 mock.patch("sbtd_migration_verify.snapshot_with_mode",
-                           side_effect=lambda path: unreadable(path, mode=True)),
+                           side_effect=lambda path, **kwargs: unreadable(path, mode=True, **kwargs)),
             ):
                 check_unavailable()
             if os.name == "posix":

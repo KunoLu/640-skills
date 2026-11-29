@@ -263,6 +263,7 @@ def _canonical_host_scope(scope):
 
 def plan_retirement(scope, *, vault=None, evidence=None, retiring_launchers=(), required_targets=()):
     return {
+        "config_paths": [],
         "disclosure": {
             "schema": "sbtd-retirement/1",
             "purpose": "upgrade",
@@ -1429,6 +1430,33 @@ class UpgradeEngineTests(unittest.TestCase):
             "original bytes\n",
         )
         self.assertFalse(agents_file.exists())
+
+    def test_recovery_plan_stays_valid_when_upgrade_retry_changes_no_effects(self):
+        plan, receipt, replaced, agents_file, _vault = self._recovery_batch()
+        recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+        retry = self._apply_local(plan, receipt=receipt)
+        self.assertTrue(all(row["result"] == "skipped-complete" for row in retry["payload"]["resources"]))
+        self.assertEqual(sbtd_upgrade.plan_recovery(plan, receipt), recovery)
+        self.assertEqual(self._apply_recovery_local(recovery)["status"], "complete")
+        self.assertEqual((replaced / "SKILL.md").read_bytes(), b"original bytes\n")
+        self.assertFalse(agents_file.exists())
+
+    def test_recovery_rejects_incomplete_cumulative_receipt_before_writing(self):
+        plan, receipt, replaced, agents_file, vault = self._recovery_batch()
+        recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+        incomplete = copy.deepcopy(receipt["payload"])
+        incomplete["resources"].pop()
+        incomplete["previous_receipt_id"] = receipt["receipt_id"]
+        incomplete["sequence"] += 1
+        checkpoint = sbtd_upgrade._receipt_document(incomplete, "receipt_id")
+        sbtd_upgrade.save_document(Path(checkpoint["receipt_path"]), checkpoint, private_root=vault)
+        before = snapshot(vault)
+        with self.assertRaises(ContractError) as caught:
+            self._apply_recovery_local(recovery)
+        self.assertEqual(caught.exception.code, "receipt-mismatch")
+        self.assertEqual(snapshot(vault), before)
+        self.assertEqual((replaced / "SKILL.md").read_bytes(), b"new bytes\n")
+        self.assertTrue(agents_file.is_file())
 
     # -- staged isolated execution (self-upgrade) ------------------------------
 

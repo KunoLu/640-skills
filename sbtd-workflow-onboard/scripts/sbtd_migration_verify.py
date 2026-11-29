@@ -245,29 +245,38 @@ def _observe_legacy_resource(
         "mode": "absent",
         "status": "not-verified",
         "mode_source": None,
-        "reason": "the live resource could not be read; an absent or unreadable path is not drift",
+        "reason": "the live resource bytes could not be read; no drift was proven",
     }
+    after = result["after"] if result is not None and result.get("status") == "succeeded" else None
+    if after is None or os.name != "posix" or (proof is not None and proof["after"] != after):
+        proof = None
     try:
-        state, live = snapshot_with_mode(Path(operation["target"]))
+        state, live = snapshot_with_mode(
+            Path(operation["target"]),
+            mode_only_for=after["type"] if after is not None and proof is not None else None,
+        )
     except contracts.ContractError as error:
         if error.code == "state-conflict":
             record["reason"] = "the live resource changed during observation; this is not proven drift"
         return None, record
     except (OSError, RuntimeError):
         return None, record
-    if result is None or result.get("status") != "succeeded":
+    if after is None:
         return state, record
-    after = result["after"]
-    record["bytes"] = "match" if state == after else "differ"
-    has_proof = proof is not None and proof["after"] == after
-    if state["type"] != "absent":
-        if os.name != "posix":
+    if state is not None:
+        record["bytes"] = "match" if state == after else "differ"
+        if state["type"] != "absent" and os.name != "posix":
             record["reason"] = (
                 "recorded bytes were observed, but no trusted POSIX mode or DACL evidence exists on this platform"
             )
-        elif has_proof and state["type"] == after["type"] and live is not None:
-            record["mode"] = "match" if live == proof["mode"] else "differ"
-            record["mode_source"] = {"kind": "signed-attestation", "purpose": "post-write-mode"}
+    if (
+        proof is not None
+        and live is not None
+        and (state is None or state["type"] == after["type"])
+        and (state is not None or live != proof["mode"])
+    ):
+        record["mode"] = "match" if live == proof["mode"] else "differ"
+        record["mode_source"] = {"kind": "signed-attestation", "purpose": "post-write-mode"}
     if record["bytes"] == "differ" or record["mode"] == "differ":
         record["status"] = "drifted"
         record["reason"] = (
@@ -275,12 +284,14 @@ def _observe_legacy_resource(
             if record["bytes"] == "differ"
             else "the trusted post-write mode differs from the live POSIX mode"
         )
+        if state is None:
+            record["reason"] += "; live bytes could not be read"
     elif record["mode"] == "match":
         record["status"] = "verified"
         record["reason"] = "recorded bytes and the trusted post-write mode match"
-    elif state["type"] == "absent":
+    elif state is not None and state["type"] == "absent":
         record["reason"] = "the resource is still absent; no live permission mode exists"
-    elif record["bytes"] == "match" and not has_proof and os.name == "posix":
+    elif record["bytes"] == "match" and proof is None and os.name == "posix":
         record["reason"] = (
             "recorded bytes match, but no trusted post-write permission evidence exists"
         )

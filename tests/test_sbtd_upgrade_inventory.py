@@ -373,6 +373,91 @@ class PhysicalTargetPlanTests(InventoryTests):
         self.assertEqual(preserved["decision"], "preserve")
         self.assertFalse(agents.exists())
 
+    def test_skill_replacement_cannot_overwrite_a_selected_host_config(self):
+        import sbtd_upgrade
+        from sbtd_migration_files import require_private_directory
+
+        install_all(self.pkg, self.skills_root)
+        skill = self.skills_root / "alpha-skill"
+        marker = skill / "SKILL.md"
+        old_skill = skill_md(skill.name, "custom Skill").encode()
+        marker.write_bytes(old_skill)
+        home = skill / "codex-home"
+        home.mkdir()
+        config = home / "config.toml"
+        custom_config = b'model = "custom"\n'
+        config.write_bytes(custom_config)
+        host = {
+            "id": "codex", "platform": "codex", "config_home": str(home),
+            "config": str(config), "skills_roots": [], "project_roots": [],
+            "runtime": {"python": None, "node": None, "cli": None},
+        }
+        decisions = {str(skill): "replace"}
+        scope = self.scope(skills_roots=[str(self.skills_root)], hosts=[host], decisions=decisions)
+        vault = require_private_directory(self.base / "vault", create=True)
+        for preserve in (False, True):
+            if preserve:
+                decisions[str(config)] = "preserve"
+            with self.subTest(preserve=preserve), self.assertRaises(ContractError) as caught:
+                sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+            self.assertEqual(caught.exception.code, "resource-overlap")
+            self.assertEqual(config.read_bytes(), custom_config)
+            self.assertEqual(marker.read_bytes(), old_skill)
+            self.assertEqual(list(vault.iterdir()), [])
+
+        # A disjoint preserve does not prevent the Skill replacement.
+        outside = home.rename(self.base / home.name)
+        del decisions[str(config)]
+        config = outside / config.name
+        host.update(config_home=str(outside), config=str(config))
+        decisions[str(config)] = "preserve"
+        plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+        receipt = sbtd_upgrade._apply_upgrade_local(
+            plan, confirmed=plan["plan_id"], receipt=None, package_root=self.pkg,
+        )
+        self.assertEqual(receipt["status"], "complete")
+        self.assertEqual(marker.read_bytes(), skill_md(skill.name).encode())
+        self.assertEqual(config.read_bytes(), custom_config)
+        verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
+        self.assertEqual(verified["status"], "exceptions")
+        self.assertEqual(verified["payload"]["exceptions"], [str(config)])
+
+    def test_apply_rechecks_observed_project_config_before_staging(self):
+        import sbtd_upgrade
+        from sbtd_migration_files import require_private_directory
+
+        install_all(self.pkg, self.skills_root)
+        skill = self.skills_root / "alpha-skill"
+        marker = skill / "SKILL.md"
+        old_skill = skill_md(skill.name, "custom Skill").encode()
+        marker.write_bytes(old_skill)
+        project = skill / "project"
+        project.mkdir()
+        home = self.base / "codex-home"
+        host = {
+            "id": "codex", "platform": "codex", "config_home": str(home),
+            "config": str(home / "config.toml"), "skills_roots": [], "project_roots": [str(project)],
+            "runtime": {"python": None, "node": None, "cli": None},
+        }
+        scope = self.scope(
+            skills_roots=[str(self.skills_root)], hosts=[host], decisions={str(skill): "replace"},
+        )
+        vault = require_private_directory(self.base / "vault", create=True)
+        plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+        config = project / ".codex" / "config.toml"
+        config.parent.mkdir()
+        custom_config = b'model = "project-only"\n'
+        config.write_bytes(custom_config)
+        with (
+            mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=self.pkg),
+            self.assertRaises(ContractError) as caught,
+        ):
+            sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+        self.assertEqual(caught.exception.code, "resource-overlap")
+        self.assertEqual(config.read_bytes(), custom_config)
+        self.assertEqual(marker.read_bytes(), old_skill)
+        self.assertEqual(list(vault.iterdir()), [])
+
     def test_completed_omp_config_keeps_canonical_decision_through_parent_alias(self):
         from sbtd_upgrade_hosts import _canonical_host_scope
 

@@ -5723,6 +5723,23 @@ class ApprovedRoutingReplacementTests(unittest.TestCase):
 
 
 class IgnoredLegacyNoiseTests(unittest.TestCase):
+    def test_migration_uses_explicit_global_ignore_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "project"
+            root.mkdir()
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            excludes = root.parent / "operator-excludes"
+            excludes.write_text("/.trellis/note.txt\n", encoding="utf-8")
+            config = root.parent / "operator-gitconfig"
+            subprocess.run(["git", "config", "--file", str(config), "core.excludesFile", str(excludes)], check=True)
+            legacy = root / ".trellis"
+            legacy.mkdir()
+            (legacy / "note.txt").write_bytes(b"untracked note")
+            with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)):
+                ignored, tracked = sbtd_migration_plan._legacy_index(root, ["note.txt"])
+            self.assertEqual(ignored, {"note.txt"})
+            self.assertEqual(tracked, set())
+
     def test_gitignore_hides_incidental_files_but_not_task_json(self):
         from sbtd_migration_files import directory_snapshot
 

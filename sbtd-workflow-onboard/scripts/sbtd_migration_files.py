@@ -392,8 +392,14 @@ def snapshot(path: Path) -> dict[str, Any]:
     _fail("unsafe-path", "path is a link or special file, not absent")
 
 
-def snapshot_with_mode(path: Path) -> tuple[dict[str, Any], str | None]:
-    """Observe contract bytes and POSIX mode of the same no-follow object."""
+def snapshot_with_mode(
+    path: Path, *, mode_only_for: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Observe contract bytes and POSIX mode of the same no-follow object.
+
+    If requested, an unreadable object of the specified type may return
+    only its rechecked mode, with no claim about its content.
+    """
     target = _canonical(path)
     if os.name != "posix":
         before = _lstat(target)
@@ -417,16 +423,25 @@ def snapshot_with_mode(path: Path) -> tuple[dict[str, Any], str | None]:
             return dict(_ABSENT), None
         if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
             _fail("unsafe-path", "a historical file has ambiguous physical ownership")
-        with _open_observed_at(parent, target.name, info) as fd:
-            if stat.S_ISDIR(info.st_mode):
-                checksum, _ = _scan_directory(fd)
-                kind = "directory"
-            else:
-                with os.fdopen(fd, "rb", closefd=False) as handle:
-                    checksum = _hash_stream(handle)
-                kind = "file"
-            mode = f"{stat.S_IMODE(os.fstat(fd).st_mode):04o}"
-            return {"type": kind, "checksum": checksum}, mode
+        kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
+        try:
+            with _open_observed_at(parent, target.name, info) as fd:
+                if kind == "directory":
+                    checksum, _ = _scan_directory(fd)
+                else:
+                    with os.fdopen(fd, "rb", closefd=False) as handle:
+                        checksum = _hash_stream(handle)
+        except (OSError, ContractError) as error:
+            if kind != mode_only_for:
+                raise
+            if isinstance(error, ContractError):
+                if error.code != "read-failed":
+                    raise
+            elif error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            _require_same_observation(info, _entry_at(parent, target.name))
+            return None, f"{stat.S_IMODE(info.st_mode):04o}"
+        return {"type": kind, "checksum": checksum}, f"{stat.S_IMODE(info.st_mode):04o}"
 
 
 def directory_snapshot(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -1564,33 +1579,16 @@ def _require_windows_original(handle: int, fd: int, identity: str, mode: int, ra
 
 @contextlib.contextmanager
 def _hold_windows_original(
-    target: Path, held: Path, checksum: str, raw: bytes, mode: int, identity: str, retained: list[Path],
-) -> Iterator[None]:
-    """Hold the verified object until its successor has claimed the vacant name."""
+    target: Path, held: Path, checksum: str, raw: bytes, mode: int, identity: str,
+) -> Iterator[tuple[int, int]]:
+    """Move the verified original aside without releasing its exclusive handle."""
     permissions = _retirement_permissions
     with permissions._file(target, permissions._DELETE | permissions._READ_DATA, share=0) as (live, fd):
         if _windows_handle_checksum(fd) != checksum:
             _fail("state-conflict", "live Windows file bytes changed before publication")
         _require_windows_original(live, fd, identity, mode, raw)
         permissions._rename_handle(live, held)
-        try:
-            yield
-        except BaseException:
-            try:
-                # A concurrent creator owns the public name. Keep both originals
-                # rather than replacing that file in an attempted rollback.
-                permissions._rename_handle(live, target)
-            except OSError:
-                retained.append(held)
-            raise
-        else:
-            try:
-                # Share modes do not block metadata-only access.
-                _require_windows_original(live, fd, identity, mode, raw)
-                permissions._delete_handle(live, read_only=not mode & stat.S_IWUSR)
-            except (ContractError, OSError):
-                retained.append(held)
-                raise
+        yield live, fd
 
 
 def _windows_replay_stage(
@@ -1648,17 +1646,45 @@ def _windows_replay_stage(
                         return
                     if permissions._read_handle(handle) != raw:
                         _fail("state-conflict", "staged Windows file permissions changed before publication")
+                    candidate_identity = permissions._file_identity(handle)
+                    held = holder / "original"
                     if before["type"] == "file":
                         assert expected_identity is not None and expected_mode is not None
                         guard = _hold_windows_original(
-                            target, holder / "original", before["checksum"], raw,
-                            expected_mode, expected_identity, retained,
+                            target, held, before["checksum"], raw, expected_mode, expected_identity,
                         )
                     else:
                         guard = contextlib.nullcontext()
-                    with guard:
-                        permissions._rename_handle(handle, target)
+                    with guard as original:
+                        try:
+                            permissions._rename_handle(handle, target)
+                        except BaseException:
+                            if original is not None:
+                                try:
+                                    # The no-overwrite rename cannot displace a concurrent creator.
+                                    permissions._rename_handle(original[0], target)
+                                except OSError:
+                                    retained.append(held)
+                            raise
                         published = True
+                        if original is not None:
+                            retained.append(held)
+                        retained.append(target)
+                        # Reopen the public name while the staging handle still denies writes and deletes.
+                        with permissions._file(target, permissions._READ_DATA) as (reopened, reopened_fd):
+                            if (
+                                permissions._file_identity(reopened) != candidate_identity
+                                or _windows_handle_checksum(reopened_fd) != checksum
+                                or (mode is not None and stat.S_IMODE(os.fstat(reopened_fd).st_mode) != mode)
+                                or permissions._read_handle(reopened) != raw
+                            ):
+                                _fail("preservation-failed", "published Windows file readback differs", exit_code=3)
+                        if original is not None:
+                            live, live_fd = original
+                            # Share modes do not block metadata-only access.
+                            _require_windows_original(live, live_fd, expected_identity, expected_mode, raw)
+                            permissions._delete_handle(live, read_only=not expected_mode & stat.S_IWUSR)
+                            retained.remove(held)
                 finally:
                     if not published:
                         try:
@@ -1666,6 +1692,7 @@ def _windows_replay_stage(
                         except OSError:
                             retained.append(staged)
                             raise
+            retained.clear()
         except FileExistsError:
             _fail("state-conflict", "target appeared during a no-overwrite Windows create")
         except OSError:
@@ -1678,10 +1705,6 @@ def _windows_replay_stage(
         if retained:
             raise RetainedObjectError(*retained) from None
         _release_removal_holder(holder, identity)
-    with permissions._file(target, permissions._READ_DATA, share=1) as (live, live_fd):
-        intact = _windows_handle_checksum(live_fd) == checksum and permissions._read_handle(live) == raw
-    if not intact or (mode is not None and _windows_mode(target) != mode):
-        _fail("preservation-failed", "published Windows file failed permission or content readback", exit_code=3)
 
 
 def preflight_windows_permissions(target: Path, raw: bytes) -> None:

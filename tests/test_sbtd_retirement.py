@@ -137,6 +137,20 @@ def _result(target: str, owner: str, selector: str, before: dict, after: dict, b
     }
 
 
+def _configure_operation(target: Path, owner: str, selector: str, result: dict):
+    return {
+        "phase": "deploy",
+        "resource_id": result["resource_id"],
+        "operation_id": result["operation_ids"][0],
+        "owner_kind": owner,
+        "target": str(target),
+        "selector": selector,
+        "change": {"kind": "configure-graft"},
+        "before_requirement": {"kind": "state", "state": result["before"]},
+        "dependent_projects": result["dependent_projects"],
+    }
+
+
 class RetirementProofTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -297,6 +311,89 @@ class RetirementProofTests(unittest.TestCase):
                 expected={"type": "absent", "checksum": None, "mode": None}, target=config,
             )
         self.assertFalse(config.exists())
+
+    def test_same_bytes_do_not_authorize_a_replacement_file(self):
+        config = self.home / "mcp.json"
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        evidence = self._evidence(_result(
+            str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+        ))
+        report = inspect_retirement(selections=self._select(config), evidence=evidence)
+        (candidate,) = render_candidates(report, purpose="reset")["candidates"]
+        execution = self._execution(candidate, "stale")
+        replacement = config.with_suffix(".incoming")
+        replacement.write_bytes(raw)
+        replacement.chmod(stat.S_IMODE(config.stat().st_mode))
+        replacement.replace(config)
+
+        with self.assertRaises(ContractError) as backup:
+            backup_candidate(candidate, destination=execution["backup_path"], vault=self.vault)
+        self.assertEqual(backup.exception.code, "state-conflict")
+        with self.assertRaises(ContractError) as apply:
+            apply_candidate(candidate, **execution)
+        self.assertEqual(apply.exception.code, "state-conflict")
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertEqual(set(self.vault.iterdir()), {Path(evidence[0]["path"])})
+
+    def test_reset_and_cleanup_confirmation_do_not_follow_an_equal_replacement(self):
+        from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy, plan_reset_retirement
+
+        environ = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        for purpose in ("reset", "cleanup"):
+            with self.subTest(purpose=purpose):
+                project = self.root / purpose
+                project.mkdir()
+                agents = project / "AGENTS.md"
+                original = self.vault / f"{purpose}-original"
+                original.write_bytes(b"# User rules\n")
+                raw = original.read_bytes() + b"\n" + RC2_GRAFT_FENCE
+                agents.write_bytes(raw)
+                before = snapshot(original)
+                evidence = self._evidence(_result(
+                    str(agents), "markdown", "graft-agents",
+                    before, snapshot(agents), {"path": str(original), "state": before},
+                ), name=f"{purpose}-operations.json")
+                if purpose == "reset":
+                    options = {
+                        "selections": {
+                            "host": None, "configs": [], "projects": [str(project)],
+                            "vault": str(self.vault), "retiring_launchers": [],
+                        },
+                        "evidence": evidence, "vault": self.vault, "environ": environ,
+                    }
+                    planned = plan_reset_retirement(**options)
+                    self.assertEqual(planned, plan_reset_retirement(**options))
+                else:
+                    descriptor = self.vault / "cleanup-evidence.json"
+                    save_document(descriptor, _seal({
+                        "schema": "sbtd-retirement-evidence/1", "items": evidence,
+                    }, "descriptor_id"), private_root=self.vault)
+                    planned, code = plan_cleanup_legacy(
+                        [project], self.vault, skills_root=self.home / "skills",
+                        environ=environ, retirement_evidence=str(descriptor),
+                    )
+                    self.assertEqual(code, 0, planned)
+                self.assertEqual(planned["status"], "planned", planned)
+
+                replacement = project / "incoming"
+                replacement.write_bytes(raw)
+                replacement.chmod(stat.S_IMODE(agents.stat().st_mode))
+                replacement.replace(agents)
+                current = agents.stat()
+                files = set(self.vault.iterdir())
+                if purpose == "reset":
+                    with self.assertRaises(ContractError) as stale:
+                        plan_reset_retirement(**options, confirm=planned["plan_id"])
+                    self.assertEqual(stale.exception.code, "confirmation-required")
+                else:
+                    refused, code = apply_cleanup_legacy(
+                        Path(planned["cleanup_legacy"]["plan_path"]),
+                        confirm_cleanup=planned["plan_id"], environ=environ,
+                    )
+                    self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                self.assertTrue(os.path.samestat(agents.stat(), current))
+                self.assertEqual(agents.read_bytes(), raw)
+                self.assertEqual(set(self.vault.iterdir()), files)
 
     @unittest.skipUnless(os.name == "posix", "POSIX captured file semantics")
     def test_remove_preserves_same_byte_replacement_or_mode_drift_at_capture(self):
@@ -655,10 +752,10 @@ class RetirementProofTests(unittest.TestCase):
         raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
         result = _result(str(config), "json", "graft-omp-mcp",
                          {"type": "absent", "checksum": None}, snapshot(config))
-        manifest = _seal({"shared_operations": [{
-            "resource_id": result["resource_id"], "operation_id": result["operation_ids"][0],
-            "target": str(config), "selector": "graft-omp-mcp", "change": {"kind": "configure-graft"},
-        }], "projects": []}, "manifest_id")
+        manifest = _seal({
+            "shared_operations": [_configure_operation(config, "json", "graft-omp-mcp", result)],
+            "projects": [],
+        }, "manifest_id")
         manifest_file = self.vault / "manifest.json"
         manifest_file.write_bytes(canonical_json_bytes(manifest))
         historical = {"manifest_id": manifest["manifest_id"], "shared_results": [result], "projects": []}
@@ -671,6 +768,95 @@ class RetirementProofTests(unittest.TestCase):
             (item,) = report["items"]
             self.assertEqual(item["write_authority"], phase == "executed")
         self.assertEqual(config.read_bytes(), raw)
+
+    def test_manifest_deployment_requires_one_exact_successful_operation(self):
+        config = self.home / "mcp.json"
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        row = _result(str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config))
+        operation = _configure_operation(config, "json", "graft-omp-mcp", row)
+        other = operation_id("deploy", row["resource_id"], "graft-hooks")
+        manifest_path, deployment_path = self.vault / "manifest.json", self.vault / "deployment.json"
+        evidence = [{"kind": "manifest-deployment", "manifest": str(manifest_path), "deployment": str(deployment_path)}]
+        selections = self._select(config)
+        for name, operations, results in (
+            ("exact", [operation], [row]),
+            ("misdeclared", [{**operation, "operation_id": other}], [
+                {**row, "operation_ids": [other, operation["operation_id"]]},
+            ]),
+            ("extra-operation", [operation], [{**row, "operation_ids": [*row["operation_ids"], other]}]),
+            ("duplicate-declaration", [operation, operation], [row]),
+            ("contradictory-declaration", [operation, {
+                **operation, "operation_id": other, "selector": "graft-hooks", "change": {"kind": "copy-file"},
+            }], [row]),
+            ("contradictory-result", [operation], [row, {**row, "status": "failed", "error": "write failed"}]),
+            ("failed", [operation], [{**row, "status": "failed", "error": "write failed"}]),
+            ("different-before", [{
+                **operation, "before_requirement": {"kind": "state", "state": {"type": "file", "checksum": _sha(b"old")}},
+            }], [row]),
+            ("different-dependents", [operation], [{**row, "dependent_projects": [str(self.root / "other")]}]),
+        ):
+            with self.subTest(name=name):
+                manifest = _seal({"shared_operations": operations, "projects": []}, "manifest_id")
+                deployment = _seal({
+                    "manifest_id": manifest["manifest_id"], "shared_results": results, "projects": [],
+                }, "deployment_id")
+                manifest_path.write_bytes(canonical_json_bytes(manifest))
+                deployment_path.write_bytes(canonical_json_bytes(deployment))
+                if name == "exact":
+                    report = inspect_retirement(selections=selections, evidence=evidence)
+                    (candidate,) = render_candidates(report, purpose="reset")["candidates"]
+                    self.assertEqual(candidate["action"], "remove-file")
+                else:
+                    with self.assertRaises(ContractError) as rejected:
+                        inspect_retirement(selections=selections, evidence=evidence)
+                    self.assertEqual(rejected.exception.code, "binding-violation")
+                self.assertEqual(config.read_bytes(), raw)
+
+    def test_manifest_graft_edit_follows_the_exact_declared_apply_resource(self):
+        project = self.home / "project"
+        project.mkdir()
+        agents = project / "AGENTS.md"
+        original = self.vault / "agents-before.md"
+        body = b"# User rules\n"
+        original.write_bytes(body)
+        agents.write_bytes(body + b"\n" + RC2_GRAFT_FENCE)
+        before = snapshot(original)
+        row = _result(
+            str(agents), "markdown", "graft-agents",
+            before, snapshot(agents), {"path": str(original), "state": before},
+        )
+        configure = _configure_operation(agents, "markdown", "graft-agents", row)
+        resource = row["resource_id"]
+        prior = {
+            **configure, "phase": "apply", "selector": "whole-resource",
+            "operation_id": operation_id("apply", resource, "whole-resource"),
+            "change": {"kind": "copy-file", "source_ref": {"path": str(original), "state": before}},
+            "before_requirement": {"kind": "state", "state": {"type": "absent", "checksum": None}},
+        }
+        configure["before_requirement"] = {"kind": "phase-after", "phase": "apply", "resource_id": resource}
+        manifest_path, deployment_path = self.vault / "manifest.json", self.vault / "deployment.json"
+        evidence = [{"kind": "manifest-deployment", "manifest": str(manifest_path), "deployment": str(deployment_path)}]
+        selections = {"projects": [str(project)], "vault": str(self.vault)}
+        for predecessor in (prior, {**prior, "operation_id": configure["operation_id"]}):
+            with self.subTest(phase_id=predecessor["operation_id"]):
+                manifest = _seal({"projects": [{
+                    "root": str(project), "private_operations": [predecessor, configure],
+                }]}, "manifest_id")
+                deployment = _seal({
+                    "manifest_id": manifest["manifest_id"],
+                    "projects": [{"root": str(project), "private_results": [row]}],
+                }, "deployment_id")
+                manifest_path.write_bytes(canonical_json_bytes(manifest))
+                deployment_path.write_bytes(canonical_json_bytes(deployment))
+                if predecessor is prior:
+                    report = inspect_retirement(selections=selections, evidence=evidence)
+                    self.assertEqual(retirement_file_bytes(
+                        report=report, purpose="cleanup", target=str(agents), before=agents.read_bytes(),
+                    ), body)
+                else:
+                    with self.assertRaises(ContractError) as rejected:
+                        inspect_retirement(selections=selections, evidence=evidence)
+                    self.assertEqual(rejected.exception.code, "binding-violation")
 
     def test_migration_cli_rows_require_bound_deployment_evidence(self):
         config = self.home / "mcp.json"
@@ -1106,10 +1292,9 @@ class RetirementProofTests(unittest.TestCase):
         def evidence(raw):
             agents.write_bytes(raw)
             row = _result(str(agents), "markdown", "graft-agents", {"type": "absent", "checksum": None}, snapshot(agents))
-            manifest = _seal({"projects": [{"root": str(project), "private_operations": [{
-                "resource_id": row["resource_id"], "operation_id": row["operation_ids"][0],
-                "target": str(agents), "selector": "graft-agents", "change": {"kind": "configure-graft"},
-            }]}]}, "manifest_id")
+            manifest = _seal({"projects": [{"root": str(project), "private_operations": [
+                _configure_operation(agents, "markdown", "graft-agents", row),
+            ]}]}, "manifest_id")
             deployment = _seal({"manifest_id": manifest["manifest_id"], "projects": [
                 {"root": str(project), "private_results": [row]},
             ]}, "deployment_id")
@@ -1299,10 +1484,9 @@ class RetirementProofTests(unittest.TestCase):
         ])
         self.assertEqual(conflict["items"][0]["verification"], "not-verified")
         self.assertEqual(render_candidates(conflict, purpose="reset")["candidates"], [])
-        manifest = _seal({"shared_operations": [{
-            "resource_id": result["resource_id"], "operation_id": result["operation_ids"][0],
-            "selector": "graft-omp-mcp", "target": str(config), "change": {"kind": "configure-graft"},
-        }]}, "manifest_id")
+        manifest = _seal({"shared_operations": [
+            _configure_operation(config, "json", "graft-omp-mcp", result),
+        ]}, "manifest_id")
         deployment = _seal({"manifest_id": manifest["manifest_id"], "shared_results": [result]}, "deployment_id")
         manifest_path, deployment_path = self.vault / "manifest.json", self.vault / "deployment.json"
         manifest_path.write_bytes(canonical_json_bytes(manifest))

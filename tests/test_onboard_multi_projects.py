@@ -1221,6 +1221,22 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertFalse((self.project_one / ".gitignore").exists())
         self.assertFalse((self.project_one / "AGENTS.md").exists())
 
+    def test_ignore_protection_honors_alternate_git_index(self) -> None:
+        project = self.project_one
+        subprocess.run(["git", "init", "--quiet", str(project)], check=True)
+        (project / ".git/info/exclude").write_text("graft/\n", encoding="utf-8")
+        data = project / "graft" / "retained"
+        data.parent.mkdir()
+        data.write_bytes(b"private\n")
+        self.env["GIT_INDEX_FILE"] = str(self.root / "selected-index")
+        subprocess.run(["git", "-C", str(project), "add", "-f", "--", "graft/retained"],
+                       env={**os.environ, "GIT_INDEX_FILE": self.env["GIT_INDEX_FILE"]}, check=True)
+        result = self.run_onboard("init-projects", "--projects-root", str(project), "--yes", "--json")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["sbtdProjectSetup"]["status"], "needs-user")
+        self.assertEqual(data.read_bytes(), b"private\n")
+        self.assertFalse((project / ".gitignore").exists())
+
     def test_ignore_symlink_cannot_modify_an_external_file(self) -> None:
         external = self.root / "external-ignore"
         external.write_bytes(b"private-pattern\n")

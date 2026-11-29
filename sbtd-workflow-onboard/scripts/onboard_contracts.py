@@ -1689,11 +1689,11 @@ def _check_verification_payload(payload: Mapping[str, Any]) -> None:
             )
         byte_state, mode_state = row["bytes"], row["mode"]
         if (mode_state == "absent") != (row["mode_source"] is None) or (
-            byte_state == "unreadable" and mode_state != "absent"
+            byte_state == "unreadable" and mode_state == "match"
         ):
             _fail(
                 "semantic-violation",
-                "historical mode requires a readable resource and a trusted source",
+                "historical mode requires a trusted source, and a matching mode requires readable bytes",
             )
         if byte_state == "differ" or mode_state == "differ":
             verdict = "drifted"

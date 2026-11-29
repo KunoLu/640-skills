@@ -188,7 +188,9 @@ def _produce_cross_runtime_observation(case) -> _Produced:
     report_path = _smoke_path(deployment)
     report = json.loads(report_path.read_bytes())
     case.assertEqual(report["onboardVersion"], observer["onboard"])
-    case.assertEqual(report["command"][5], str(authority.entrypoint))
+    command = report["command"]
+    subcommand = command.index("check-projects")
+    case.assertEqual(command[subcommand - 1], str(authority.entrypoint))
     return _Produced(
         batch=batch,
         manifest_path=manifest_path,

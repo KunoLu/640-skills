@@ -210,7 +210,8 @@ class HistoricalVerificationContractTests(unittest.TestCase):
             ("differ", "absent", None, "not-verified"),
             ("match", "match", self.mode_source, "drifted"),
             ("match", "differ", None, "drifted"),
-            ("unreadable", "differ", self.mode_source, "drifted"),
+            ("unreadable", "differ", None, "drifted"),
+            ("unreadable", "match", self.mode_source, "not-verified"),
             ("match", "absent", self.mode_source, "not-verified"),
         )
         for byte_state, mode, source, verdict in cases:
@@ -223,6 +224,16 @@ class HistoricalVerificationContractTests(unittest.TestCase):
                 with self.assertRaises(contracts.ContractError) as error:
                     contracts.seal_document("verification", payload)
                 self.assertEqual(error.exception.code, "semantic-violation")
+
+    def test_trusted_mode_drift_does_not_assert_unreadable_bytes(self):
+        self.payload["status"] = self.payload["projects"][0]["status"] = "failed"
+        self.payload["legacy_resources"][0].update(
+            bytes="unreadable", mode="differ", mode_source=self.mode_source, status="drifted"
+        )
+        with self.assertRaisesRegex(contracts.ContractError, "unreadable historical resource has a retained state"):
+            self.bind(self.payload)
+        self.payload["projects"][0]["retained_assets"].pop()
+        self.bind(self.payload)
 
     def test_drift_requires_failed_owning_project_and_aggregate(self):
         self.payload["legacy_resources"][0].update(

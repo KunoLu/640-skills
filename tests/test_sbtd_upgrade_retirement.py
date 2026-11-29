@@ -521,6 +521,59 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertFalse(active.exists())
             self.assertEqual(list(vault.iterdir()), [])
 
+    def test_omp_upgrade_observes_only_enabled_inherited_user_registrations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "home"
+            skills = base / "skills"
+            onboard = skills / "sbtd-workflow-onboard"
+            scope, vault, codex, launcher, original = _codex_retirement_fixture(
+                home, remove_file=True, onboard=onboard,
+            )
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# inert legacy launcher fixture\n")
+            (onboard / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+            omp = home / ".omp"
+            settings = omp / "profiles" / "selected" / "agent" / "config.yaml"
+            settings.parent.mkdir(parents=True)
+            default_settings = omp / "agent" / "config.yml"
+            default_settings.parent.mkdir()
+            default_settings.write_text("enabledProviders: [all]\n", encoding="utf-8")
+            claude = home / ".claude.json"
+            claude_bytes = json.dumps({"mcpServers": {
+                "retained": {"command": "fixture-only", "args": [str(launcher)]},
+            }}).encode()
+            claude.write_bytes(claude_bytes)
+            host = scope["hosts"][0]
+            host.update(platform="omp", config_home=str(omp), config=str(settings.with_name("mcp.json")))
+            scope.update(skills_roots=[str(skills)], decisions={str(onboard): "replace"})
+            with mock.patch.dict(os.environ, {
+                "HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(base / "unselected"),
+                "CLAUDE_CONFIG_DIR": "", "PI_CONFIG_FILES": "",
+            }):
+                for provider_settings, blocked in (
+                    ("{}\n", []),
+                    ("enabledProviders: [codex]\n", [str(codex)]),
+                    ("enabledProviders: [all]\ndisabledProviders: [codex]\n", [str(claude)]),
+                ):
+                    with self.subTest(settings=provider_settings):
+                        settings.write_text(provider_settings, encoding="utf-8")
+                        plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                        report = plan["payload"]["graftRetirement"]
+                        self.assertEqual(report["stop"], bool(blocked), report)
+                        self.assertEqual([row["path"] for row in report["blocked"]], blocked)
+                        self.assertFalse(any(row["write_authority"] for row in report["blocked"]))
+                        self.assertEqual(report["candidates"], [])
+                        self.assertEqual(plan["payload"]["status"], "blocked" if blocked else "planned")
+                        if blocked:
+                            with self.assertRaises(ContractError) as denied:
+                                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                            self.assertEqual(denied.exception.code, "blocked-resource")
+                        self.assertEqual(codex.read_bytes(), original)
+                        self.assertEqual(claude.read_bytes(), claude_bytes)
+                        self.assertEqual(launcher.read_bytes(), b"# inert legacy launcher fixture\n")
+                        self.assertEqual(list(vault.iterdir()), [Path(scope["retirement_evidence"][0]["path"])])
+
     def test_selected_project_mcp_blocks_launcher_replacement_without_write_authority(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -818,6 +871,70 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertLess(order.index(str(onboard)), order.index(str(config)))
             self.assertEqual(launcher.read_bytes(), original_launcher)
             self.assertEqual(config.read_bytes(), installed)
+
+    def test_recovery_refuses_old_partial_plan_after_launcher_skill_retry(self) -> None:
+        from tests.test_sbtd_upgrade_inventory import build_package, skill_names, skill_md
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            package = build_package(base)
+            onboard = base / "skills" / "sbtd-workflow-onboard"
+            scope, vault, config, launcher, installed = _codex_retirement_fixture(
+                base, remove_file=True, onboard=onboard,
+            )
+            launcher.parent.mkdir(parents=True)
+            original_launcher = b"# Original fixture launcher\n"
+            launcher.write_bytes(original_launcher)
+            (onboard / "SKILL.md").write_text(skill_md(onboard.name, "old"), encoding="utf-8")
+            scope["skills_roots"] = [str(onboard.parent)]
+            scope["decisions"] = {
+                str(onboard.parent / name): "replace" if name == onboard.name else "preserve"
+                for name in skill_names(package)
+            }
+            plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+            real_write = sbtd_upgrade._write_resource
+
+            def halt_before_launcher(resource, *args):
+                if resource["target"] == str(onboard):
+                    raise ContractError("write-failed", "fixture stopped before launcher replacement")
+                return real_write(resource, *args)
+
+            with mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package):
+                with mock.patch.object(sbtd_upgrade, "_write_resource", side_effect=halt_before_launcher):
+                    partial = sbtd_upgrade._apply_upgrade_local(
+                        plan, confirmed=plan["plan_id"], receipt=None, package_root=package,
+                    )
+                self.assertEqual(partial["status"], "partial")
+                failed = next(row for row in partial["payload"]["resources"] if row["target"] == str(onboard))
+                self.assertEqual((failed["result"], failed["mutated"]), ("failed", False))
+                self.assertFalse(config.exists())
+                self.assertEqual(launcher.read_bytes(), original_launcher)
+                old = sbtd_upgrade.plan_recovery(plan, partial)
+                self.assertEqual(old["payload"]["status"], "planned")
+                self.assertEqual([step["target"] for step in old["payload"]["steps"]], [str(config)])
+
+                retried = sbtd_upgrade._apply_upgrade_local(
+                    plan, confirmed=plan["plan_id"], receipt=partial, package_root=package,
+                )
+                self.assertEqual(retried["status"], "complete")
+                before = snapshot(vault)
+                with self.assertRaises(ContractError) as stale:
+                    sbtd_upgrade.apply_recovery(old, confirmed=old["recovery_id"])
+                self.assertEqual(stale.exception.code, "plan-stale")
+                self.assertEqual(snapshot(vault), before)
+                self.assertFalse(config.exists())
+                self.assertFalse(launcher.exists())
+
+                current = sbtd_upgrade.plan_recovery(plan, partial)
+                self.assertEqual(
+                    {step["target"] for step in current["payload"]["steps"]}, {str(onboard), str(config)},
+                )
+                restored = sbtd_upgrade._apply_recovery_local(
+                    current, confirmed=current["recovery_id"], receipt=None, package_root=None,
+                )
+                self.assertEqual(restored["status"], "complete")
+                self.assertEqual(launcher.read_bytes(), original_launcher)
+                self.assertEqual(config.read_bytes(), installed)
 
     def test_partial_apply_retries_only_with_bound_removed_file_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

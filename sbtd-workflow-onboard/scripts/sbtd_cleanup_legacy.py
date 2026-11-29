@@ -19,6 +19,7 @@ from typing import Any, NoReturn
 import onboard_contracts as contracts
 from sbtd_cleanup_targets import (
     RETIRED_SKILL_NAMES,
+    _command_operand,
     detect_mcp_targets,
     detect_project_targets,
     detect_skill_targets,
@@ -59,10 +60,15 @@ _EVIDENCE_KEYS = {
     "upgrade-plan-apply": frozenset({"kind", "plan", "receipt"}),
 }
 _COMPARE_SKIP = {"before", "trellis", "graft", "vendor_modes_before"}
+_GITNEXUS_KEYS = frozenset({"gitnexus", "gitnexus-mcp"})
 _LEGACY_ONLY_NOTICE = "Graft retirement inspection is blocked; only the displayed legacy cleanup is in scope."
 _WINDOWS_VENDOR_OVERLAP = (
     "Windows vendor cleanup would write a retirement file without preserving its ACL. "
     "Retire the Graft entry separately, then generate a fresh cleanup plan."
+)
+_WINDOWS_MIXED_CLEANUP = (
+    "Windows mixed cleanup cannot prove rollback for ordinary targets without native ACL evidence. "
+    "Retire Graft separately, then generate a fresh legacy-only cleanup plan."
 )
 _VENDOR_MODE_UNPROVEN = (
     "Vendor cleanup lacks bound per-target mode evidence. Generate a fresh plan, "
@@ -81,6 +87,7 @@ _PREFLIGHT_REFUSALS = {
     "vendor-mode-unproven": _VENDOR_MODE_UNPROVEN,
     "vendor-overlap-unproven": _VENDOR_OVERLAP_UNPROVEN,
     "windows-retirement-vendor-overlap": _WINDOWS_VENDOR_OVERLAP,
+    "windows-mixed-cleanup-acl-unproven": _WINDOWS_MIXED_CLEANUP,
     "windows-rollback-acl-unproven": _WINDOWS_ROLLBACK_ACL_UNPROVEN,
     "cleanup-plan-closed": _CLOSED_EXECUTION,
 }
@@ -523,6 +530,14 @@ def _graft_candidate(candidate: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return candidate if candidate.get("kind") == "graft-retire" else candidate.get("graft")
 
 
+def _windows_mixed_cleanup(candidates: Sequence[Mapping[str, Any]]) -> bool:
+    return (
+        os.name == "nt"
+        and any(_graft_candidate(item) is not None for item in candidates)
+        and any(_graft_candidate(item) is None for item in candidates)
+    )
+
+
 def _windows_vendor_overlap(plan: Mapping[str, Any]) -> bool:
     if os.name != "nt":
         return False
@@ -561,6 +576,45 @@ def _blocked_graft_paths(view: Mapping[str, Any]) -> set[Path] | None:
     return {Path(path) for path in paths}
 
 
+def _gitnexus_command(server: Any) -> bool:
+    if not isinstance(server, dict) or not isinstance(server.get("command"), str):
+        return False
+    command = server["command"].replace("\\", "/").rsplit("/", 1)[-1]
+    args = server.get("args", [])
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        return False
+    if command.removesuffix(".cmd") in _GITNEXUS_KEYS:
+        return True
+    if command in {"npx", "npx.cmd"}:
+        name, suffix, version = _command_operand(args, node=False).partition("@")
+        return name in _GITNEXUS_KEYS and (
+            not suffix or bool(version) and not any(char in version for char in "/\\:")
+        )
+    if command in {"node", "node.exe"}:
+        script = _command_operand(args, node=True).replace("\\", "/")
+        return "/node_modules/gitnexus/" in script and ".." not in script.split("/")
+    return False
+
+
+def _hardlinked_gitnexus_commands(candidate: Mapping[str, Any], path: Path) -> bool:
+    keys = candidate["keys"]
+    if not keys or not _GITNEXUS_KEYS.issuperset(keys):
+        return False
+    info = _lstat(path)
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
+        return False
+    raw = read_file(path, candidate["before"])
+    if candidate["format"] == "toml":
+        import tomlkit
+
+        servers = tomlkit.parse(raw.decode("utf-8")).unwrap().get("mcp_servers")
+    elif candidate["format"] == "json":
+        servers = strict_json_object(raw).get("mcpServers")
+    else:
+        return False
+    return isinstance(servers, dict) and all(_gitnexus_command(servers.get(key)) for key in keys)
+
+
 def _cleanup_retirement_block(plan: Mapping[str, Any], view: Mapping[str, Any]) -> str | None:
     if not view.get("stop"):
         return None
@@ -591,17 +645,11 @@ def _cleanup_retirement_block(plan: Mapping[str, Any], view: Mapping[str, Any]) 
                     spelling.is_relative_to(blocked_spelling) or blocked_spelling.is_relative_to(spelling)
                 ):
                     continue
-                # A regular hardlink cannot establish Graft ownership. The
-                # existing legacy parser can still authorize an exact named
-                # GitNexus key edit; atomic replacement preserves other keys
-                # and does not change bytes at other linked names.
-                if (
-                    same_entry
-                    and item["keys"] and set(item["keys"]) <= {"gitnexus", "gitnexus-mcp"}
-                ):
-                    info = path.lstat()
-                    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-                        continue
+                # A hardlink cannot establish Graft ownership. Atomic
+                # replacement leaves other names untouched, but the key being
+                # removed still needs independent GitNexus command evidence.
+                if os.name == "posix" and same_entry and _hardlinked_gitnexus_commands(item, path):
+                    continue
                 return reason
     return None
 
@@ -727,9 +775,12 @@ def plan_cleanup_legacy(
     }
     plan = {"schema_version": 1, "payload": payload}
     _check_candidate_paths(plan, vault)
+    candidates = _all_candidates(plan)
     retirement_block = None
     if _windows_vendor_overlap(plan):
         retirement_block = _WINDOWS_VENDOR_OVERLAP
+    elif _windows_mixed_cleanup(candidates):
+        retirement_block = _WINDOWS_MIXED_CLEANUP
     elif _unbound_vendor_overlap(plan):
         retirement_block = _VENDOR_OVERLAP_UNPROVEN
     elif any(item["reason"] == "vendor-mode-unproven" for item in _blocked(payload)):
@@ -741,7 +792,7 @@ def plan_cleanup_legacy(
     status = (
         "blocked"
         if _blocked(payload) or retirement_block is not None
-        else ("planned" if _all_candidates(plan) else "nothing-to-clean")
+        else ("planned" if candidates else "nothing-to-clean")
     )
     plan["plan_id"] = _digest(payload)
     notice = retirement_block or (_LEGACY_ONLY_NOTICE if view.get("stop") and status == "planned" else None)
@@ -797,25 +848,62 @@ def _require_open_execution(vault: Path, plan_id: str) -> None:
         _fail("cleanup-plan-closed", _CLOSED_EXECUTION)
 
 
+def _reset_scope_id(payload: Mapping[str, Any]) -> str:
+    # A restored file can have a new identity. That must not hide an
+    # unfinished rollback, but identity still binds the confirmed plan.
+    graft = payload["graftRetirement"]
+    view = graft["view"]
+
+    def without_identity(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {key: value for key, value in item.items() if key != "identity_before"}
+            for item in candidates
+        ]
+
+    return _digest({
+        **payload,
+        "graftRetirement": {
+            **graft,
+            "candidates": without_identity(graft["candidates"]),
+            "view": {**view, "candidates": without_identity(view["candidates"])},
+        },
+    })
+
+
+def _rollback_key(plan: Mapping[str, Any]) -> str:
+    payload = plan["payload"]
+    return _reset_scope_id(payload) if payload.get("purpose") == "retirement-reset" else plan["plan_id"]
+
+
 def _reset_plan_id(payload: dict[str, Any], vault: Path) -> str:
     # Keep unchanged failed attempts retryable. Only a proven rollback rolls
     # the same sealed scope forward; its earlier confirmations remain closed.
     payload.pop("previous_rollback_id", None)
     while True:
-        plan_id = _digest(payload)
-        intent_path, completion_path = _rollback_paths(vault, plan_id)
+        scope_id = _reset_scope_id(payload)
+        intent_path, completion_path = _rollback_paths(vault, scope_id)
         if _lstat(completion_path) is None:
-            _require_open_execution(vault, plan_id)
-            return plan_id
+            _require_open_execution(vault, scope_id)
+            return _digest(payload)
         intent = _read_document(intent_path, "intent_id", vault=vault)
         completed = _read_document(completion_path, "rollback_id", vault=vault)
         binding = intent["payload"]
+        prior_id = binding.get("plan_id")
         if (
             set(binding) != {"plan_id", "cleanup_receipt_id"}
-            or binding["plan_id"] != plan_id
+            or not isinstance(prior_id, str)
+            or len(prior_id) != 64
+            or any(char not in "0123456789abcdef" for char in prior_id)
             or completed["payload"] != {**binding, "intent_id": intent["intent_id"]}
         ):
             _fail("binding-violation", "rollback completion does not match its plan and intent")
+        prior = _read_document(vault / f"cleanup-legacy-plan-{prior_id}.json", "plan_id", vault=vault)
+        if (
+            prior["plan_id"] != prior_id
+            or prior["payload"].get("purpose") != "retirement-reset"
+            or _reset_scope_id(prior["payload"]) != scope_id
+        ):
+            _fail("binding-violation", "rollback completion does not match its sealed reset scope")
         payload["previous_rollback_id"] = completed["rollback_id"]
 
 
@@ -1142,7 +1230,9 @@ def _recheck_graft(
         if _graft_candidate(item) is not None and path in done:
             _preflight_restore_row(done[path], item, vault, allowed, rehearse_permissions=False)
     if purpose == "reset":
-        _report, view = _retirement_view(selections[0], evidence, purpose="reset")
+        from sbtd_onboard_retirement import _reset_retirement_view
+
+        _report, view, _ = _reset_retirement_view(selections[0], evidence, environ=environ)
         candidates = _actionable_graft(view)
         if view.get("stop"):
             _fail("blocked-target", "retirement inspection is blocked")
@@ -1586,7 +1676,7 @@ def apply_cleanup_legacy(
             )
         if confirm_cleanup != plan["plan_id"]:
             _fail("confirmation-required", "confirm this plan_id before cleanup")
-        _require_open_execution(vault, plan["plan_id"])
+        _require_open_execution(vault, _rollback_key(plan))
         # rc.2 cleanup had byte/state receipts, with no modes and no Graft
         # retirement scope. Resume only that already-sealed, non-Graft work.
         legacy_retry = cleanup_receipt_path is not None and "graftRetirement" not in plan["payload"]
@@ -1594,6 +1684,9 @@ def apply_cleanup_legacy(
             cleanup_receipt_path, plan, vault, environ, legacy_retry=legacy_retry,
         )
         _validate_scope(plan, done, progressed, environ, legacy_retry=legacy_retry)
+        candidates = _all_candidates(plan)
+        if len(done) < len(candidates) and _windows_mixed_cleanup(candidates):
+            _fail("windows-mixed-cleanup-acl-unproven", _WINDOWS_MIXED_CLEANUP)
     except (
         contracts.ContractError,
         TaskDataError,
@@ -1614,7 +1707,6 @@ def apply_cleanup_legacy(
         ))
     from sbtd_migration import _prepare_backup_parent
 
-    candidates = _all_candidates(plan)
     reset = plan["payload"].get("purpose") == "retirement-reset"
     started = _now()
     status = "cleaned"
@@ -1932,10 +2024,13 @@ def plan_reset_retirement(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read-only preview, or recompute, persist, and apply a retirement-only plan."""
+    from sbtd_onboard_retirement import _reset_retirement_view
+
+    environ = os.environ if environ is None else environ
     vault_path = None if vault is None else require_private_directory(_safe_path(Path(vault)))
     bound = _evidence_bindings(evidence, vault_path)
     selected = _inspect_selections(selections, vault_path)
-    fresh, view = _retirement_view(selected, bound, purpose="reset")
+    fresh, view, _ = _reset_retirement_view(selected, bound, environ=environ)
     if report is not None and _canonical_report(report) != _canonical_report(fresh):
         _fail("binding-violation", "retirement report does not match a fresh inspection")
     stop = bool(view.get("stop"))
@@ -2268,7 +2363,8 @@ def rollback_cleanup_legacy(
                 "confirmation-required",
                 "confirm the sealed plan_id; a composed confirmation digest is not a rollback id",
             )
-        _require_open_execution(vault, plan["plan_id"])
+        rollback_key = _rollback_key(plan)
+        _require_open_execution(vault, rollback_key)
         receipt_path = _safe_path(cleanup_receipt_path)
         if not receipt_path.is_relative_to(vault) or receipt_path == plan_path:
             _fail("scope-conflict", "cleanup receipt is outside the plan vault")
@@ -2322,7 +2418,7 @@ def rollback_cleanup_legacy(
             covered.setdefault(parent, []).append((row, target))
         evidence = {"receipt_path": str(receipt_path)}
         if restore:
-            intent_path, completion_path = _rollback_paths(vault, plan["plan_id"])
+            intent_path, completion_path = _rollback_paths(vault, rollback_key)
             binding = {"plan_id": plan["plan_id"], "cleanup_receipt_id": cleanup_receipt_id}
             intent_id = _digest(binding)
             save_document(intent_path, {

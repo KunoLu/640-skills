@@ -507,6 +507,23 @@ class ExternalSkillInstallTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
         self.assertFalse((config.parents[1] / "SKILL.md").exists())
 
+    def test_install_preserves_active_config_inside_a_legacy_alias(self) -> None:
+        alias = self.skills_dir / "writing-great-skills"
+        self.write_valid_skill(alias, alias.name, "legacy payload")
+        config = alias / "private-domain" / "config.toml"
+        config.parent.mkdir()
+        config.write_bytes(b'keep = "fixture"\n')
+        self.env["CODEX_HOME"] = str(config.parent)
+        completed = self.run_onboard(
+            "install-external-skills", "--scope", "global", "--global-skills-dir", str(self.skills_dir),
+            "--skills", "writing-for-agents", "--source", "stable", "--yes", "--json",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(json.loads(completed.stdout)["transaction"]["status"], "aborted-before-commit")
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        self.assertTrue((alias / "SKILL.md").is_file())
+        self.assertFalse((self.skills_dir / "writing-for-agents").exists())
+
     def test_stable_reset_install_replaces_retired_writing_skill(self) -> None:
         self.write_valid_skill(
             self.skills_dir / "writing-great-skills",

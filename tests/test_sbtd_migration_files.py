@@ -301,10 +301,35 @@ class MigrationFileTests(unittest.TestCase):
                 self.assertEqual(snapshot_with_mode(target), (file_state(b"historic"), "0640"))
                 with self.assertRaises(PermissionError):
                     snapshot_with_mode(parent)
+                self.assertEqual(snapshot_with_mode(parent, mode_only_for="directory"), (None, "0100"))
+                with self.assertRaises(PermissionError):
+                    snapshot_with_mode(parent, mode_only_for="file")
                 with self.assertRaises(ContractError):
-                    snapshot_with_mode(alias / target.name)
+                    snapshot_with_mode(alias / target.name, mode_only_for="file")
             finally:
                 parent.chmod(0o700)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX no-follow filesystem observations")
+    def test_historical_mode_fallback_refuses_a_file_replaced_during_a_denied_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target, replacement = root / "rules", root / "replacement"
+            target.write_bytes(b"historic")
+            replacement.write_bytes(b"historic")
+            open_file = os.open
+
+            def replace_then_deny(path, flags, *, dir_fd=None):
+                if path == target.name and dir_fd is not None:
+                    replacement.replace(target)
+                    raise PermissionError
+                return open_file(path, flags, dir_fd=dir_fd)
+
+            with (
+                mock.patch.object(os, "open", side_effect=replace_then_deny),
+                self.assertRaises(ContractError) as raised,
+            ):
+                snapshot_with_mode(target, mode_only_for="file")
+            self.assertEqual(raised.exception.code, "state-conflict")
 
     def test_conflicting_restore_reports_the_retained_object_without_overwriting(self):
         for directory_target in (False, True):
@@ -1562,15 +1587,26 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
 
     def test_retains_held_original_on_acl_only_or_read_only_drift_after_publication(self):
         import ctypes
+        from contextlib import contextmanager
+
         import sbtd_retirement_permissions as permissions
 
-        for drift in ("DACL", "read-only"):
-            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as directory:
+        for affected, drift in (
+            ("held", "DACL"), ("held", "read-only"),
+            ("published", "DACL"), ("published", "read-only"), ("published", "bytes"),
+            ("published", "identity"), ("published", "unreadable"),
+        ):
+            with self.subTest(affected=affected, drift=drift), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 target = root / "rules"
                 target.write_bytes(b"original")
                 descriptor = capture_windows_permissions(target)
                 approved = _approved_windows_file(target, descriptor)
+                lookalike = root / "lookalike"
+                if drift == "identity":
+                    lookalike.write_bytes(b"new")
+                    self.assertEqual(capture_windows_permissions(lookalike), descriptor)
+                    self.assertEqual(stat.S_IMODE(lookalike.stat().st_mode), approved["expected_windows_mode"])
                 attrs = target.lstat().st_file_attributes
                 api = sbtd_migration_files._win32()
                 # Metadata-only access is not denied by the cutover's share=0.
@@ -1579,15 +1615,37 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                 dacl = ctypes.c_void_p()
                 security = ctypes.c_void_p()
                 rename = permissions._rename_handle
+                open_file = permissions._file
+                candidate_fd = None
+                published = False
+
+                @contextmanager
+                def open_for_readback(path, access=0, *, share=7):
+                    nonlocal candidate_fd
+                    if path == target and published:
+                        if drift == "identity":
+                            path = lookalike
+                        elif drift == "unreadable":
+                            raise OSError("published readback unavailable")
+                    with open_file(path, access, share=share) as opened:
+                        if path.name == "candidate" and access & permissions._GENERIC_WRITE:
+                            candidate_fd = opened[1]
+                        yield opened
 
                 def edit_after_publication(handle, destination):
+                    nonlocal published
                     rename(handle, destination)
                     if destination != target:
                         return
+                    published = True
+                    edited = editor if affected == "held" else handle
                     if drift == "DACL":
-                        self.assertEqual(api.SetSecurityInfo(editor, 1, 0x80000004, None, None, dacl, None), 0)
-                    else:
-                        permissions._set_read_only(editor, attrs, enabled=True)
+                        self.assertEqual(api.SetSecurityInfo(edited, 1, 0x80000004, None, None, dacl, None), 0)
+                    elif drift == "read-only":
+                        permissions._set_read_only(edited, attrs, enabled=True)
+                    elif drift == "bytes":
+                        os.lseek(candidate_fd, 0, os.SEEK_SET)
+                        self.assertEqual(os.write(candidate_fd, b"bad"), 3)
 
                 try:
                     self.assertEqual(api.GetSecurityInfo(
@@ -1595,6 +1653,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                     ), 0)
                     with (
                         mock.patch.object(permissions, "_rename_handle", side_effect=edit_after_publication),
+                        mock.patch.object(permissions, "_file", side_effect=open_for_readback),
                         self.assertRaises(RetainedObjectError) as failure,
                     ):
                         write_file(target, b"new", file_state(b"original"), scope=root,
@@ -1604,17 +1663,23 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                     if security.value:
                         api.LocalFree(security)
                     api.CloseHandle(editor)
-                self.assertEqual(target.read_bytes(), b"new")
-                ref, = failure.exception.retained_refs
-                held = Path(ref["path"])
-                self.assertEqual(ref["state"], file_state(b"original"))
+                published_content = b"bad" if drift == "bytes" else b"new"
+                refs = {Path(ref["path"]): ref["state"] for ref in failure.exception.retained_refs}
+                held, = refs.keys() - {target}
+                self.assertEqual(refs, {held: file_state(b"original"), target: file_state(published_content)})
+                self.assertEqual(target.read_bytes(), published_content)
+                require_private_directory(held.parent)
                 self.assertEqual(held.read_bytes(), b"original")
                 self.assertEqual(windows_file_identity(held), approved["expected_windows_identity"])
+                edited = held if affected == "held" else target
                 if drift == "DACL":
-                    self.assertNotEqual(capture_windows_permissions(held), descriptor)
-                else:
-                    self.assertFalse(held.lstat().st_mode & stat.S_IWUSR)
-                    held.chmod(stat.S_IWRITE)
+                    self.assertNotEqual(capture_windows_permissions(edited), descriptor)
+                elif drift == "read-only":
+                    self.assertFalse(edited.lstat().st_mode & stat.S_IWUSR)
+                    edited.chmod(stat.S_IWRITE)
+                if affected == "published":
+                    self.assertEqual(capture_windows_permissions(held), descriptor)
+                    self.assertEqual(stat.S_IMODE(held.stat().st_mode), approved["expected_windows_mode"])
 
     def test_publication_preserves_a_recreated_target_and_held_original(self):
         import sbtd_retirement_permissions as permissions

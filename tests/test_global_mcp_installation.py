@@ -339,6 +339,62 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(named.read_bytes(), dependent)
         self.assertEqual(override.read_bytes(), harmless)
 
+    def test_omp_reset_observes_selected_project_registration_without_authority(self):
+        selected = self.root / "selected"
+        other = self.root / "other"
+        other.mkdir()
+        config = selected / ".omp" / "mcp.json"
+        config.parent.mkdir(parents=True)
+        original_launcher = self.launcher.read_bytes()
+        original = canonical_json_bytes({"mcpServers": {"sbtd-graft": {
+            "type": "stdio", "command": sys.executable,
+            "args": ["-E", "-s", str(self.launcher), "mcp", "--node",
+                     str(self.root / "node"), "--entry", str(self.root / "cli.js")],
+            "env": {"DO_NOT_TRACK": "1", "DNT": "1"},
+        }}})
+        config.write_bytes(original)
+
+        code, omitted = self.cli("plan", "--action", "reset", "--platform", "omp",
+                                 "--projects-root", str(other))
+        self.assertEqual(code, 0, omitted["graftRetirement"])
+        self.assertEqual(omitted["graftRetirement"]["items"], [])
+
+        proof = self.historical_result(config, "json", "graft-omp-mcp")
+        args = (*self.retirement_args(proof, platform="omp"),
+                "--projects-root", str(selected), "--skip-project-agents")
+        for mode, extra in (("plan", ("--action", "reset")), ("reset", ("--yes",))):
+            with self.subTest(mode=mode):
+                code, result = self.cli(mode, *extra, *args)
+                view = result["graftRetirement"]
+                self.assertEqual(code, 2, view)
+                self.assertTrue(view["blocked"])
+                self.assertEqual(view["targetsToRetire"], [])
+                (row,) = view["items"]
+                self.assertEqual(row["path"], str(config))
+                self.assertTrue(row["at_risk"])
+                self.assertFalse(row["write_authority"])
+                self.assertFalse(row["global_effect"])
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual(self.launcher.read_bytes(), original_launcher)
+                self.assertFalse((self.codex / "AGENTS.md").exists())
+                self.assertFalse((selected / ".gitignore").exists())
+
+    def test_claude_check_and_plan_accept_nested_project_selection(self):
+        parent = self.root / "project"
+        child = parent / "nested"
+        child.mkdir(parents=True)
+        for project in (parent, child):
+            (project / "AGENTS.md").write_bytes(b"# Project rules\n")
+        args = ("--platform", "claude", "--projects-root", f"{parent},{child}")
+        for mode in ("check", "plan"):
+            with self.subTest(mode=mode):
+                code, result = self.cli(mode, *args)
+                self.assertEqual(code, 0, result["graftRetirement"])
+                self.assertFalse(result["graftRetirement"]["blocked"])
+        for project in (parent, child):
+            self.assertEqual((project / "AGENTS.md").read_bytes(), b"# Project rules\n")
+            self.assertFalse((project / ".gitignore").exists())
+
     @unittest.skipUnless(os.name == "posix", "symlink fixture")
     def test_duplicate_project_spelling_does_not_hide_a_linked_input(self):
         project = self.root / "project"

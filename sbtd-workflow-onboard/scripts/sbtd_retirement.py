@@ -26,7 +26,7 @@ import json
 import os
 import shlex
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -356,9 +356,10 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
     parsed_projects = []
     for item in projects:
         path = _as_path(item, "project root")
-        for other in [*seen, *parsed_projects]:
-            if path == other or path.is_relative_to(other) or other.is_relative_to(path):
-                _fail("scope-conflict", "selected retirement paths must be distinct and non-nested")
+        target = path / "AGENTS.md"
+        if any(target.is_relative_to(other) or other.is_relative_to(target) for other in seen):
+            _fail("scope-conflict", "selected retirement targets must be distinct and non-nested")
+        seen.append(target)
         parsed_projects.append(path)
     vault = value.get("vault")
     return {
@@ -483,9 +484,9 @@ def _result(value: Any) -> dict[str, Any] | None:
         or after is None
         or not isinstance(operations, list)
         or not operations
-        or any(not isinstance(item, str) or len(item) != 64 for item in operations)
-        or not isinstance(resource, str)
-        or len(resource) != 64
+        or not all(_is_sha256(item) for item in operations)
+        or len(set(operations)) != len(operations)
+        or not _is_sha256(resource)
     ):
         return None
     backup = value.get("backup_ref")
@@ -500,8 +501,8 @@ def _result(value: Any) -> dict[str, Any] | None:
     elif before["type"] != "absent":
         return None
     return {
-        "resource_id": resource.lower(),
-        "operation_ids": [item.lower() for item in operations],
+        "resource_id": resource,
+        "operation_ids": operations,
         "before": before,
         "after": after,
         "backup_ref": parsed_backup,
@@ -526,53 +527,125 @@ def _operation_results(document: Any) -> list[dict[str, Any]]:
     return results
 
 
-def _declared_operations(payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    found: list[Any] = []
-    shared = payload.get("shared_operations")
+def _stage_rows(payload: Mapping[str, Any], suffix: str) -> Iterator[tuple[str | None, Any]]:
+    shared = payload.get(f"shared_{suffix}")
     if isinstance(shared, list):
-        found.extend(shared)
+        yield from ((None, row) for row in shared)
     projects = payload.get("projects")
     if isinstance(projects, list):
         for project in projects:
-            private = project.get("private_operations") if isinstance(project, dict) else None
+            private = project.get(f"private_{suffix}") if isinstance(project, dict) else None
             if isinstance(private, list):
-                found.extend(private)
+                root = project.get("root")
+                root = root if isinstance(root, str) else ""
+                yield from ((root, row) for row in private)
+
+
+def _dependencies(paths: Any) -> set[str] | None:
+    if not isinstance(paths, list) or not paths or not all(_abs(path) for path in paths):
+        return None
+    distinct = set(paths)
+    return distinct if len(distinct) == len(paths) else None
+
+
+def _declared_operations(payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    owners = {selector: owner for owner, selector in _SELECTORS.values()}
     declared = {}
-    for operation in found:
+    other_deploy = set()
+    apply_resources = set()
+    for root, operation in _stage_rows(payload, "operations"):
         if not isinstance(operation, dict):
             continue
+        resource, target, selector, phase = (
+            operation.get(key) for key in ("resource_id", "target", "selector", "phase")
+        )
         change = operation.get("change")
         if not isinstance(change, dict) or change.get("kind") != "configure-graft":
+            if phase == "deploy" and isinstance(resource, str):
+                other_deploy.add(resource)
+            prior_owner = operation.get("owner_kind")
+            if (
+                phase == "apply"
+                and all(isinstance(value, str) and value for value in (resource, target, selector, prior_owner))
+                and resource == resource_id(prior_owner, target)
+                and operation.get("operation_id") == operation_id("apply", resource, selector)
+            ):
+                apply_resources.add((root, resource, target))
             continue
-        resource = operation.get("resource_id")
-        operation_id_value = operation.get("operation_id")
-        target = operation.get("target")
-        selector = operation.get("selector")
-        if not all(isinstance(item, str) for item in (resource, operation_id_value, target, selector)):
-            continue
-        declared[resource.lower()] = {
-            "operation_id": operation_id_value.lower(),
+        owner = owners.get(selector) if isinstance(selector, str) else None
+        dependencies = _dependencies(operation.get("dependent_projects"))
+        if (
+            owner is None or operation.get("owner_kind") != owner or phase != "deploy"
+            or not _abs(target) or os.path.normpath(target) != target
+            or resource != resource_id(owner, target)
+            or operation.get("operation_id") != operation_id("deploy", resource, selector)
+            or dependencies is None
+            or (selector == "graft-agents" and (
+                not _abs(root) or target != str(Path(root) / "AGENTS.md") or dependencies != {root}
+            ))
+            or (selector != "graft-agents" and root is not None)
+        ):
+            _fail("binding-violation", "manifest does not declare an exact Graft deployment operation")
+        if resource in declared:
+            _fail("binding-violation", "manifest declares conflicting Graft deployment operations")
+        declared[resource] = {
+            "operation_id": operation["operation_id"],
             "target": target,
             "selector": selector,
+            "root": root,
+            "dependencies": dependencies,
+            "requirement": operation.get("before_requirement"),
         }
+    if declared.keys() & other_deploy:
+        _fail("binding-violation", "manifest declares conflicting Graft deployment operations")
+    for resource, operation in declared.items():
+        requirement = operation.pop("requirement")
+        before = _state(requirement.get("state")) if isinstance(requirement, dict) else None
+        if before is not None and requirement == {"kind": "state", "state": before}:
+            operation["before"] = before
+        elif requirement == {"kind": "phase-after", "phase": "apply", "resource_id": resource} and (
+            operation["root"], resource, operation["target"]
+        ) in apply_resources:
+            # The deployment and retained original, not this requirement,
+            # must still establish that the Graft write took place.
+            operation["before"] = None
+        else:
+            _fail("binding-violation", "manifest does not bind the Graft deployment before-state")
     return declared
 
 
-def _deployment_results(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _deployment_results(
+    payload: Mapping[str, Any], declared: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     if "reconciliation" in payload:
         # A successful current-state observation does not establish who wrote it.
         return []
-    found: list[Any] = []
-    shared = payload.get("shared_results")
-    if isinstance(shared, list):
-        found.extend(shared)
-    projects = payload.get("projects")
-    if isinstance(projects, list):
-        for project in projects:
-            private = project.get("private_results") if isinstance(project, dict) else None
-            if isinstance(private, list):
-                found.extend(private)
-    results = [item for item in (_result(value) for value in found) if item is not None]
+    declared_ids = {operation["operation_id"] for operation in declared.values()}
+    results = []
+    seen = set()
+    for root, value in _stage_rows(payload, "results"):
+        if not isinstance(value, dict):
+            continue
+        resource = value.get("resource_id")
+        operations = value.get("operation_ids")
+        operation = declared.get(resource) if isinstance(resource, str) else None
+        if operation is not None:
+            if (
+                resource in seen or root != operation["root"] or value.get("phase") != "deploy"
+                or operations != [operation["operation_id"]]
+                or _dependencies(value.get("dependent_projects")) != operation["dependencies"]
+            ):
+                _fail("binding-violation", "deployment evidence does not match its manifest operation")
+            seen.add(resource)
+        elif isinstance(operations, list) and any(
+            isinstance(item, str) and item in declared_ids for item in operations
+        ):
+            _fail("binding-violation", "deployment evidence assigns a Graft operation to the wrong resource")
+        result = _result(value)
+        if result is not None:
+            if operation is not None and operation["before"] is not None and result["before"] != operation["before"]:
+                _fail("binding-violation", "deployment evidence does not match its manifest before-state")
+            results.append(result)
     if not results:
         _fail("binding-violation", "deployment evidence does not contain a bound write result")
     return results
@@ -664,29 +737,23 @@ def _bind_results(
     for result in results:
         identity = result["resource_id"]
         operation = None if declared is None else declared.get(identity)
-        if declared is not None and (operation is None or operation["operation_id"] not in result["operation_ids"]):
+        if declared is not None and operation is None:
             continue
         before, after, backup = (result[key] for key in ("before", "after", "backup_ref"))
         if before == after or after["type"] != "file":
             continue
         if backup is not None and isinstance(backup["path"], str) and backup["path"] in known_sources:
-            for owner, graft_selector in _SELECTORS.values():
-                graft_operation = operation_id("deploy", identity, graft_selector)
-                if graft_operation not in result["operation_ids"]:
-                    continue
-                if operation is not None and (
-                    operation["selector"] != graft_selector or operation["operation_id"] != graft_operation
-                    or resource_id(owner, operation["target"]) != identity
-                ):
-                    continue
+            if operation is not None or any(
+                result["operation_ids"] == [operation_id("deploy", identity, graft_selector)]
+                for _, graft_selector in _SELECTORS.values()
+            ):
                 _bind_copy_source(known_sources, sources, backup, before, identity)
-                break
         if identity not in targets:
             continue
         spelling, role, target, selector = targets[identity]
         if operation is not None and (operation["target"] != spelling or operation["selector"] != selector):
             _fail("binding-violation", "deployment evidence does not match its manifest operation")
-        if operation_id("deploy", identity, selector) not in result["operation_ids"]:
+        if result["operation_ids"] != [operation_id("deploy", identity, selector)]:
             continue
         proofs.append({
             "kind": kind,
@@ -909,9 +976,9 @@ def _proofs_from_binding(
         deployment = _sealed(_evidence_document(Path(paths[1]), vault), "deployment_id")
         if deployment.get("manifest_id") != _digest(manifest):
             _fail("binding-violation", "deployment evidence is not bound to its manifest")
+        declared = _declared_operations(manifest)
         proofs = _bind_results(
-            _deployment_results(deployment), selections, kind, paths, known_sources, sources,
-            _declared_operations(manifest),
+            _deployment_results(deployment, declared), selections, kind, paths, known_sources, sources, declared,
         )
     else:
         receipt_path = Path(paths[1])
@@ -1908,9 +1975,12 @@ def _candidate(group: Sequence[Mapping[str, Any]], launchers: Sequence[str]) -> 
     )) for item in group[1:]):
         return None
     path = Path(str(first["path"]))
-    if not isinstance(first.get("mode"), str) or _mode(path) != first.get("mode"):
+    observed = _file_stat(path)
+    if observed is None:
+        return None
+    if f"{stat.S_IMODE(observed.st_mode):04o}" != first.get("mode"):
         _fail("state-conflict", "captured mode does not match the live file")
-    if _walk(path) != "file" or _snapshot(path) != first.get("before"):
+    if _snapshot(path) != first.get("before"):
         return None
     acl_digest = first.get("windows_acl_digest")
     if os.name == "nt":
@@ -1920,6 +1990,9 @@ def _candidate(group: Sequence[Mapping[str, Any]], launchers: Sequence[str]) -> 
             capture_windows_permissions(path, acl_digest)
         except (ContractError, OSError):
             return None
+    identity = _stat_identity(observed)
+    if _file_identity(path) != identity:
+        return None
     entries = [{"role": item["role"], "entry": item["entry"]} for item in group]
     return {
         "id": _digest([first["path"], entries]),
@@ -1941,6 +2014,7 @@ def _candidate(group: Sequence[Mapping[str, Any]], launchers: Sequence[str]) -> 
         "launcher": first.get("launcher"),
         "historical_mode": "unknown",
         "mode": first.get("mode"),
+        "identity_before": identity,
         **({"windows_acl_digest": acl_digest} if os.name == "nt" else {}),
         **({"retiring_launchers": list(launchers)} if launchers else {}),
         "before": first.get("before"),
@@ -2104,12 +2178,14 @@ def backup_candidate(
     target = _as_path(candidate.get("path"), "target")
     state = candidate["before"]
     mode = candidate["mode"]
-    if _walk(target) != "file" or _snapshot(target) != state or _mode(target) != mode:
+    observed = _candidate_stat(candidate, target)
+    if _snapshot(target) != state or f"{stat.S_IMODE(observed.st_mode):04o}" != mode:
         _fail("state-conflict", "captured bytes or mode changed since planning")
     raw = None
     if os.name == "nt":
         destination = _private_permissions_path(destination, vault)
         raw = capture_windows_permissions(target, candidate.get("windows_acl_digest"))
+    _candidate_stat(candidate, target)
     backup = files["backup_reference"]({"path": str(target), "state": state}, destination, private_root=vault)
     _assert_backup(backup, state, mode, vault, target)
     if raw is not None:
@@ -2225,6 +2301,13 @@ def _stat_identity(info: os.stat_result) -> list[int]:
 def _file_identity(path: Path) -> list[int] | None:
     info = _file_stat(path)
     return None if info is None else _stat_identity(info)
+
+
+def _candidate_stat(candidate: Mapping[str, Any], target: Path) -> os.stat_result:
+    observed = _file_stat(target)
+    if observed is None or not _same_value(candidate.get("identity_before"), _stat_identity(observed)):
+        _fail("state-conflict", "captured file identity changed before retirement")
+    return observed
 
 
 def _publication_guard(
@@ -2381,9 +2464,7 @@ def apply_candidate(
     if outcome is not None and outcome["result"] == "skipped-complete":
         return outcome
 
-    observed = _file_stat(target)
-    if observed is None:
-        _fail("state-conflict", "captured file identity changed before retirement")
+    observed = _candidate_stat(candidate, target)
     identity = _stat_identity(observed)
     if (
         (intent is not None and intent["identity_before"] != identity)
