@@ -33,6 +33,7 @@ _READ_EA = 0x0008
 _SHARE_ALL = 7
 _OPEN_EXISTING = 3
 _OPEN_REPARSE_POINT = 0x00200000
+_BACKUP_SEMANTICS = 0x02000000
 _OWNER_INFORMATION = 1
 _GROUP_INFORMATION = 2
 _DACL_INFORMATION = 4
@@ -220,7 +221,9 @@ def _native_path(path: Path) -> str:
 
 
 @contextlib.contextmanager
-def _file(path: Path, access: int = 0, *, share: int = _SHARE_ALL) -> Iterator[tuple[int, int]]:
+def _file(
+    path: Path, access: int = 0, *, share: int = _SHARE_ALL, directory: bool = False,
+) -> Iterator[tuple[int, int]]:
     if os.name != "nt":
         _unproved("native Windows permissions are unavailable on this platform")
     import msvcrt
@@ -231,8 +234,9 @@ def _file(path: Path, access: int = 0, *, share: int = _SHARE_ALL) -> Iterator[t
     except (OSError, TaskDataError):
         _unproved("Windows file permissions cannot be inspected without following links")
     api = _win32()
+    flags = _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0)
     handle = api.CreateFile(native, _READ_CONTROL | _READ_ATTRIBUTES | _READ_EA | access, share,
-                            None, _OPEN_EXISTING, _OPEN_REPARSE_POINT, None)
+                            None, _OPEN_EXISTING, flags, None)
     if handle in (None, _INVALID_HANDLE):
         _unproved("Windows file access could not be opened for permission proof")
     try:
@@ -246,12 +250,14 @@ def _file(path: Path, access: int = 0, *, share: int = _SHARE_ALL) -> Iterator[t
             info = os.fstat(fd)
         except OSError:
             _unproved("Windows file identity could not be inspected")
+        matches_type = stat.S_ISDIR if directory else stat.S_ISREG
         if (
-            not stat.S_ISREG(info.st_mode)
+            not matches_type(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            or info.st_nlink != 1
+            or not directory and info.st_nlink != 1
         ):
-            _unproved("opened Windows file is not a single-link regular file")
+            _unproved("opened Windows directory has an unsafe type" if directory
+                      else "opened Windows file is not a single-link regular file")
         size = api.FinalName(handle, None, 0, 0)
         if not size:
             _unproved("Windows file path identity could not be verified")
@@ -293,12 +299,8 @@ def _basic_information(handle: int) -> Any:
     return info
 
 
-def _require_preservable_file(handle: int) -> None:
-    """Reject metadata that an ordinary private backup cannot reproduce."""
+def _require_no_extended_attributes(handle: int) -> None:
     api = _win32()
-    info = _basic_information(handle)
-    if info.Attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
-        _unproved("retirement cannot preserve Windows file encryption")
     # FILE_EA_INFORMATION reports total extended-attribute bytes. The status
     # block consists of a pointer-sized status union and ULONG_PTR Information.
     io_status = (ctypes.c_size_t * 2)()
@@ -307,6 +309,13 @@ def _require_preservable_file(handle: int) -> None:
                                   _NT_FILE_EA_INFORMATION)
     if status != 0 or io_status[1] != ctypes.sizeof(size) or size.value:
         _unproved("Windows extended attributes are unverified or cannot be preserved")
+
+
+def _require_preservable_file(handle: int) -> None:
+    """Reject metadata that an ordinary private backup cannot reproduce."""
+    if _basic_information(handle).Attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
+        _unproved("retirement cannot preserve Windows file encryption")
+    _require_no_extended_attributes(handle)
     # FILE_STREAM_INFO: next offset, name byte length, two LARGE_INTEGERs,
     # then a UTF-16 name. A short buffer or missing enumeration is not proof.
     buffer = ctypes.create_string_buffer(512)
@@ -345,6 +354,11 @@ def capture(path: Path) -> bytes:
 def _apply_permissions(handle: int, fd: int, raw: bytes) -> None:
     if os.fstat(fd).st_size:
         _unproved("Windows permission replay requires an empty unpublished file")
+    _replay_descriptor(handle, raw)
+
+
+def _replay_descriptor(handle: int, raw: bytes) -> None:
+    """Replay on an unpublished, operation-owned candidate only."""
     desired = _parts(raw)
     control, owner, group, acl = desired
     current = _read_handle_parts(handle)

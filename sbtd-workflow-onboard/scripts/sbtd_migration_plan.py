@@ -1709,6 +1709,7 @@ def validate_legacy_inputs(
     *,
     archived_no_touch_package: Path | None = None,
     historical_limits: list[str] | None = None,
+    historical_ignore_issues: dict[str, str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Re-validate the complete legacy closure of a sealed manifest.
 
@@ -1737,6 +1738,8 @@ def validate_legacy_inputs(
     a frozen template is an identity, not a current filesystem input.
     Signed apply-only recovery can use that frozen template without enabling
     the broader read-only archive rules for any other input or operation.
+    Only signed historical verification collects live ignore issues per project;
+    sealed ignore operations and their retained originals are still validated.
     """
     def record_no_touch(references: tuple[Mapping[str, Any], ...]) -> None:
         if no_touch_references is not None:
@@ -1915,10 +1918,7 @@ def validate_legacy_inputs(
             operation["resource_id"] for operation in payload["shared_operations"]
         }
         if archived_package is None:
-            full = payload["deployment"]["mode"] == "init"
-            _require_successor_ignore_protection(
-                root for root in map(Path, successor_roots) if full or _retains_historical_graph(root)
-            )
+            _require_successor_ignore_protection(payload)
         prev_operations: dict[str, Mapping[str, Any]] = {}
         for project in payload["projects"]:
             root = Path(project["root"])
@@ -2071,6 +2071,7 @@ def validate_legacy_inputs(
             archived_package=archived_package,
             archived_no_touch_package=no_touch_package,
             deployment_mode=deployment_mode,
+            historical_ignore_issues=historical_ignore_issues,
         )
         _inventory_coverage(
             entries,
@@ -2404,6 +2405,7 @@ def _validate_project_operations(
     archived_package: Path | None = None,
     archived_no_touch_package: Path | None = None,
     deployment_mode: str | None = None,
+    historical_ignore_issues: dict[str, str] | None = None,
 ) -> None:
     sources = project["sources"]
     if (
@@ -2454,6 +2456,22 @@ def _validate_project_operations(
     protection = [
         operation for operation in remaining if operation["owner_kind"] == "gitignore"
     ]
+    if needs_protection and not protection and historical_ignore_issues is not None and archived_package is not None:
+        # The template is a trusted immutable identity; only the live file
+        # can become a per-project observation gap.
+        from onboard import missing_file_lines
+
+        asset = contracts.archived_file_reference(archived_package, "assets/migration-local-ignore.txt")
+        required = read_file(_IGNORE_ASSET, asset["state"]).decode("utf-8")
+        gitignore = root / ".gitignore"
+        try:
+            state = snapshot(gitignore)
+            if state["type"] != "file" or missing_file_lines(required, read_file(gitignore, state).decode("utf-8")):
+                historical_ignore_issues[str(root)] = "failed"
+        except (ContractError, OSError, RuntimeError, UnicodeError):
+            historical_ignore_issues[str(root)] = "blocked"
+    elif needs_protection and not protection and _ignore_operation(root, archived_package=archived_package) is not None:
+        _fail("semantic-violation", "the required ignore protection is missing")
     if protection:
         if len(protection) != 1 or not (needs_protection or project_only):
             _fail("semantic-violation", "the ignore protection scope was altered")
@@ -2463,8 +2481,6 @@ def _validate_project_operations(
             root, protection[0], read_original, archived_package=archived_package
         )
         remaining.remove(protection[0])
-    elif needs_protection and _ignore_operation(root, archived_package=archived_package) is not None:
-        _fail("semantic-violation", "the required ignore protection is missing")
     cleanups = [operation for operation in remaining if operation["phase"] == "cleanup"]
     if len(cleanups) != 1:
         _fail(
@@ -3837,9 +3853,7 @@ def _plan_successor(
         platform=deployment_platform,
         successor_pauses=successor_pauses,
     )
-    _require_successor_ignore_protection(
-        root for root in roots if deployment_mode == "init" or _retains_historical_graph(root)
-    )
+    _require_successor_ignore_protection(payload)
     if any(
         operation["phase"] == "apply"
         for project in payload["projects"]
@@ -4717,7 +4731,7 @@ def _check_context_handoffs(
             "approval-conflict",
             "a handoff requires identified unfinished legacy context",
         )
-    store = HandoffStore(TaskStore(root, read_only=True))
+    store = HandoffStore(TaskStore(root, read_only=True, git_policy="bounded"))
     covered: set[str] = set()
     for item in handoff_items:
         if item["decision"] != "redact" or not item["required"]:
@@ -4823,7 +4837,7 @@ def _check_handoff_ignore(root: Path, targets: Sequence[Path]) -> None:
     planned = _append_blocks(current, [operation]) if operation is not None else current
     with tempfile.TemporaryDirectory(prefix="sbtd-handoff-ignore-") as directory:
         sandbox = Path(directory)
-        git = TaskStore(sandbox)
+        git = TaskStore(sandbox, git_policy="bounded")
         initialized = git._git("init", "--quiet")
         if initialized.returncode:
             _fail("private-scope", "handoff ignore protection cannot be verified")
@@ -4854,7 +4868,7 @@ def _check_handoff_ignore(root: Path, targets: Sequence[Path]) -> None:
 def _identity_operation(root: Path) -> dict[str, Any] | None:
     legacy_path = root / _LEGACY_DIR / _DEVELOPER_NAME
     legacy_state = snapshot(legacy_path)
-    store = DeveloperStore(root, read_only=True)
+    store = DeveloperStore(root, read_only=True, git_policy="bounded")
     resolved = store.resolve()
     if resolved.status == "ready":
         return None
@@ -4957,12 +4971,20 @@ def _require_followup_ignore_protection(roots: Iterable[Path]) -> None:
         )
 
 
-def _require_successor_ignore_protection(roots: Iterable[Path]) -> None:
-    if any(_ignore_operation(root) is not None for root in roots):
+def _require_successor_ignore_protection(payload: Mapping[str, Any]) -> None:
+    full = payload["deployment"]["mode"] == "init"
+    for project in payload["projects"]:
+        root = Path(project["root"])
+        if not (
+            full or _requires_local_protection(project["private_operations"]) or _retains_historical_graph(root)
+        ):
+            continue
+        if _ignore_operation(root) is None:
+            continue
         _fail(
             "successor-conflict",
             "the completed batch left required ignore protection unapplied; "
-            "reconcile it before continuing a full successor batch",
+            "reconcile it before continuing the successor batch",
         )
 
 

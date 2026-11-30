@@ -762,8 +762,20 @@ class MigrationVerifyPathTests(unittest.TestCase):
                 project = payload["projects"][0]
                 cli_refs = project["report_refs"]
                 native_refs = _smoke_refs(evidence, root, payload["started_at"], payload["finished_at"])
+                envelope_path = next(
+                    Path(ref["path"]) for ref in native_refs if ref["path"].endswith(".evidence.json")
+                )
+                native = json.loads(envelope_path.read_bytes())
+                report_path = Path(native["reports"][0]["path"])
+                raw_report = json.loads(report_path.read_bytes())
+                report_path.write_bytes(canonical_json_bytes({**raw_report, "schemaVersion": 1}))
+                report_state = snapshot(report_path)
+                native["reports"][0]["sha256"] = report_state["checksum"]
+                envelope_path.write_bytes(canonical_json_bytes(native))
+                for ref in native_refs:
+                    if ref["path"] in {str(report_path), str(envelope_path)}:
+                        ref["state"] = snapshot(Path(ref["path"]))
                 malformed = evidence / "malformed-native.json"
-                native = json.loads(Path(native_refs[0]["path"]).read_bytes())
                 malformed.write_bytes(canonical_json_bytes({**native, "reports": None}))
                 malformed_ref = {"path": str(malformed), "state": snapshot(malformed)}
                 unreadable = evidence / "unreadable.evidence.json"
@@ -791,6 +803,44 @@ class MigrationVerifyPathTests(unittest.TestCase):
                         result, code = verify_migration(manifest_path, apply_path, candidate)
                         self.assertEqual((code, result["status"]), expected, result)
                         self.assertEqual(snapshot(base), before)
+
+    def test_verify_cli_rejects_historical_proof_flags_on_a_fresh_batch(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from onboard import main
+        from sbtd_deployment import execute_migration_deployment
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest_path, apply_path = batch.apply(batch.plan(deployment_mode=mode), "manifest")
+                output = batch.evidence / "deployment.json"
+                result, code = execute_migration_deployment(batch.load(manifest_path, apply_path, output, mode=mode))
+                self.assertEqual((code, result["status"]), (0, "succeeded"), result)
+                supplied = batch.evidence / "not-an-input.json"
+                argv = [
+                    str(SCRIPTS / "onboard.py"), "migration", "--phase", "verify", "--json",
+                    "--manifest", str(manifest_path), "--apply-receipt", str(apply_path),
+                    "--deployment-evidence", str(output),
+                ]
+                before = snapshot(base)
+                for flag in ("--post-write-attestation", "--previous-deployment-evidence"):
+                    with (
+                        self.subTest(flag=flag),
+                        mock.patch.object(sys, "argv", [*argv, flag, str(supplied)]),
+                        redirect_stdout(StringIO()) as stdout,
+                    ):
+                        self.assertEqual(main(), 2)
+                        response = json.loads(stdout.getvalue())
+                        self.assertEqual(response["status"], "blocked")
+                        self.assertEqual(response["code"], "inapplicable-historical-proof")
+                        self.assertIn("historical proof options", response["reason"])
+                        self.assertNotIn(str(supplied), stdout.getvalue())
+                self.assertEqual(snapshot(base), before)
 
     def test_malformed_bound_smoke_paths_fail_only_their_project(self):
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
@@ -920,8 +970,40 @@ class HistoricalModeProofTests(unittest.TestCase):
                 self.assertEqual((record["bytes"], record["status"]), ("differ", "drifted"))
 
 
-
 class OnboardCliSmokeTests(unittest.TestCase):
+    def test_completed_smoke_verifies_after_byte_identical_producer_relocation(self):
+        from sbtd_deployment import execute_migration_deployment
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+        from tests.test_sbtd_reconciliation_lineage import _installed, _LineageAuthority
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            producer = _LineageAuthority(base)
+            mode = "init-projects"
+            output = batch.evidence / "deployment.json"
+            with mock.patch.dict(os.environ, batch.environment):
+                with _installed(producer):
+                    runtime = runtime_versions()
+                    manifest_path, apply_path = batch.apply(batch.plan(deployment_mode=mode), "manifest")
+                    result, code = execute_migration_deployment(batch.load(manifest_path, apply_path, output, mode=mode))
+                    self.assertEqual((code, result["status"]), (0, "succeeded"), result)
+                    report_ref, = [
+                        ref for ref in result["projects"][0]["report_refs"] if ref["path"].endswith(".json")
+                    ]
+                    self.assertIn(str(producer.entrypoint), json.loads(Path(report_ref["path"]).read_bytes())["command"])
+                old_entrypoint = producer.entrypoint
+                relocated = base / "relocated-runtime"
+                producer.package.rename(relocated)
+                producer.package = relocated
+                self.assertFalse(old_entrypoint.exists())
+                before = snapshot(base)
+                with _installed(producer):
+                    self.assertEqual(runtime_versions(), runtime)
+                    verified, verify_code = verify_migration(manifest_path, apply_path, output)
+                self.assertEqual((verify_code, verified["status"]), (0, "verified"), verified)
+                self.assertEqual(snapshot(base), before)
+
     def test_trusted_check_projects_is_not_business_api(self):
         from sbtd_migration_verify import ONBOARD_CLI_SMOKE_SCHEMA, onboard_cli_smoke_command
 

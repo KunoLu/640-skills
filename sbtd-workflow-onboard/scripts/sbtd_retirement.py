@@ -28,7 +28,7 @@ import re
 import shlex
 import stat
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from codecs import BOM_UTF8
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,6 +88,9 @@ _RC2_FENCE_BODY_SHAS = frozenset({
 })
 _FENCE_START = "<!-- graft:start -->"
 _FENCE_END = "<!-- graft:end -->"
+_FENCE_LINE = rf"^[ \t]*(?:\ufeff)?({re.escape(_FENCE_START)}|{re.escape(_FENCE_END)})[ \t]*\r?$"
+_FENCE_LINES = re.compile(_FENCE_LINE, re.MULTILINE)
+_FENCE_BYTES = re.compile(_FENCE_LINE.replace(r"\ufeff", r"\xef\xbb\xbf").encode("ascii"), re.MULTILINE)
 _GLOBAL_KEY = "sbtd-graft"
 _LAUNCHER_NAME = Path(LEGACY_LAUNCHER_RELATIVE).name
 _PACKAGE_BIN = ("node_modules", "@nanonets", "graft", "dist", "bin", "graft.js")
@@ -108,6 +111,16 @@ _POWERSHELL_WORD = re.compile(
 _POWERSHELL_LITERAL = re.compile(r"""'(?:''|[^'])*'|"[^"]*" """, re.VERBOSE)
 _REDIRECTION = re.compile(r">>|<>|>&|<&|[<>]")
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_COMPOUND = frozenset({
+    "{", "}", "if", "then", "elif", "elseif", "else", "fi", "while", "until", "do", "done", "!",
+})
+_SHELL_OPAQUE = frozenset({
+    "for", "foreach", "case", "switch", "select", "function", "time", "try", "catch", "finally", "[[", "]]",
+    "coproc",
+})
+_CMD_OPAQUE = frozenset({"if", "else", "for", "goto", "shift", "set", "endlocal", "setlocal"})
+_SHELL_CWD_COMMANDS = frozenset({"cd", "chdir", "pushd", "popd", "set-location", "push-location", "pop-location", "sl"})
+_SHELL_DYNAMIC_CONTEXT = frozenset({".", "source", "export", "unset", "readonly", "declare", "typeset"})
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"})
 _INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py|node(?:js)?|bun|deno")
 _HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
@@ -1432,11 +1445,17 @@ def _attribute_mcp(
     return attributable, False
 
 
+def _managed_hook_group(group: Mapping[str, Any]) -> bool:
+    return not (group.keys() - {"matcher", "hooks"})
+
+
 def _group_hooks(group: Any) -> list[dict[str, Any]] | None:
     if (
-        not isinstance(group, dict) or set(group) - {"matcher", "hooks"}
+        not isinstance(group, dict)
         or (group.get("matcher") is not None and not isinstance(group["matcher"], str))
     ):
+        return None
+    if not _managed_hook_group(group) and "hooks" not in group:
         return None
     hooks = group.get("hooks", [])
     if not isinstance(hooks, list):
@@ -1502,6 +1521,8 @@ def _strict_groups(groups: Any) -> list[str] | None:
         hooks = _group_hooks(group)
         if hooks is None:
             return None
+        if not _managed_hook_group(group):
+            continue
         commands.extend(command for hook in hooks if (command := _owned_hook_command(hook)) is not None)
     return commands
 
@@ -1509,6 +1530,9 @@ def _strict_groups(groups: Any) -> list[str] | None:
 def _retained_hook_groups(groups: list, commands: set[str], *, keep_slots: bool = False) -> list[dict[str, Any]]:
     retained = []
     for group in groups:
+        if not _managed_hook_group(group):
+            retained.append(group)
+            continue
         original = group.get("hooks", [])
         hooks = [hook for hook in original if (command := _owned_hook_command(hook)) is None or command in commands]
         if not original:
@@ -1614,6 +1638,8 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
                 old_bindings[binding[2], binding[3], binding[-1]] += count
         compared_previous = list(previous)
         for index, (old_group, new_group) in enumerate(zip(previous, current)):
+            if not (_managed_hook_group(old_group) and _managed_hook_group(new_group)):
+                continue
             old_handlers = old_group.get("hooks", [])
             handlers = new_group.get("hooks", [])
             if len(old_handlers) != 1 or len(handlers) != 1 or _same_value(old_group, new_group):
@@ -1651,13 +1677,17 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
 
 
 def _fence_span(text: str) -> tuple[int, int] | None:
-    if text.count(_FENCE_START) != 1 or text.count(_FENCE_END) != 1:
+    markers = iter(_FENCE_LINES.finditer(text))
+    first, last = next(markers, None), next(markers, None)
+    if first is None or last is None or next(markers, None) is not None:
         return None
-    start = text.index(_FENCE_START)
-    end = text.index(_FENCE_END)
-    if end < start:
+    if first.group(1) != _FENCE_START or last.group(1) != _FENCE_END:
         return None
-    return start, end + len(_FENCE_END)
+    # Detect formatted boundary lines conservatively, but authorize removal
+    # only for the exact marker spelling written by the released producer.
+    if first.span() != first.span(1) or last.span() != last.span(1):
+        return None
+    return first.start(), last.end()
 
 
 def _producer_prefix(text: str) -> str:
@@ -1727,7 +1757,7 @@ def _retire_fence(
         if left == start and original[:left] == text[:start] and original[right:] == text[end:]:
             return (text[:start] + text[end:]).encode(), False
         return None
-    if _FENCE_START in original or _FENCE_END in original:
+    if _FENCE_LINES.search(original):
         return None
     prefix = _producer_prefix(original)
     if start != len(prefix) or text[end:] != "\n" or not text.startswith(prefix):
@@ -2059,6 +2089,27 @@ def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
     except ValueError:
         return None
 
+
+def _mcp_home_paths(server_env: Any, inherited: Mapping[str, str]) -> Mapping[str, str]:
+    """Use only explicitly configured public home paths as launch context."""
+    if not isinstance(server_env, Mapping):
+        return inherited
+    homes = dict(inherited)
+    overridden: set[str] = set()
+    for key, value in server_env.items():
+        name = key.upper() if os.name == "nt" else key
+        if name not in _HOME_PATH_VARS:
+            continue
+        homes.pop(name, None)
+        if (
+            name not in overridden and isinstance(value, str) and Path(value).is_absolute()
+            and not any(ch in value for ch in "\x00\r\n$`%!")
+        ):
+            homes[name] = value
+        overridden.add(name)
+    return homes
+
+
 def _mcp_remote(entry: Mapping[str, Any], *, omp_json: bool) -> bool:
     # The released Codex TOML provider ignores type and derives transport from url.
     return entry.get("type") in ("http", "sse") if omp_json else bool(entry.get("url"))
@@ -2103,6 +2154,7 @@ def _omp_dependency(
     argv = [entry.get("command"), *(args if isinstance(args, list) else ())]
     # Claude passes the actual session cwd rather than consuming entry.cwd.
     cwd = None if ignore_cwd else entry.get("cwd")
+    shell_environ = _mcp_home_paths(entry.get("env"), observation.environ)
     if inherited_codex:
         # The released provider bases relative cwd and commands at config.toml;
         # relative args without an explicit cwd still depend on the session.
@@ -2111,9 +2163,9 @@ def _omp_dependency(
         command = argv[0]
         if isinstance(command, str) and command and not _abs(command):
             argv[0] = os.path.normpath(Path(cwd or observation.config_dir) / command)
-        operands = _launch_operands(argv, wrapper_args=True)
+        operands = _launch_operands(argv, wrapper_args=True, shell_environ=shell_environ)
     else:
-        operands = _omp_launch_operands(argv, observation.environ, wrapper_args=True)
+        operands = _omp_launch_operands(argv, observation.environ, wrapper_args=True, shell_environ=shell_environ)
         if isinstance(cwd, str):
             expanded = _omp_path(cwd, observation.environ)
             if expanded is None:
@@ -2157,6 +2209,7 @@ def _executable_name(command: str) -> str:
 def _shell_operands(
     command: str, *, cmd: bool, powershell: bool = False, wrapper_args: bool = False, depth: int = 0,
     uncertain_cwd: bool = False,
+    shell_environ: Mapping[str, str] | None = None,
 ) -> Iterator[str | None]:
     """Recognize simple shell invocations; opaque syntax is not negative evidence."""
     words = _CMD_SHELL_WORD if cmd else _POWERSHELL_WORD if powershell else _POSIX_SHELL_WORD
@@ -2166,28 +2219,37 @@ def _shell_operands(
     offset = 0
 
     def operands() -> Iterator[str | None]:
-        nonlocal uncertain_cwd
+        nonlocal uncertain_cwd, shell_environ
         if not argv:
             return
-        command = argv[0].casefold() if cmd or powershell else argv[0]
-        name = command
-        if command in {"builtin", "call", "command"} and len(argv) > 1:
-            operand = next((arg for arg in argv[1:] if arg != "--"), "")
-            name = operand.casefold() if cmd or powershell else operand
+        # A leading cmd @ suppresses echo only; it does not change the command.
+        command = argv[0].lstrip("@").casefold() if cmd else argv[0].casefold() if powershell else argv[0]
+        nested = argv[1] if len(argv) >= 2 and command in {"builtin", "command"} else ""
+        if nested == "--" and len(argv) >= 3:
+            nested = argv[2]
         if (
-            name in {"cd", "chdir", "pushd", "popd"}
-            or (cmd and re.fullmatch(r"[a-z]:", name))
-            or (powershell and name in {"set-location", "push-location", "pop-location", "sl"})
+            command in _SHELL_CWD_COMMANDS or nested in _SHELL_CWD_COMMANDS
+            or (cmd and re.fullmatch(r"[a-z]:", command))
         ):
-            # The selected initial cwd no longer proves any subsequent relative file operand.
             uncertain_cwd = True
             return
-        yield from _launch_operands(argv, wrapper_args=wrapper_args, depth=depth, uncertain_cwd=uncertain_cwd)
-        if name in {".", "source"} or (cmd and command == "call"):
+        yield from _launch_operands(
+            argv, wrapper_args=wrapper_args, depth=depth, uncertain_cwd=uncertain_cwd,
+            shell_environ=shell_environ,
+        )
+        if command in _SHELL_DYNAMIC_CONTEXT or (cmd and command == "call"):
             uncertain_cwd = True
+            shell_environ = {} if shell_environ is not None else None
 
+    if len(command) > 65536:
+        yield None
+        return
+    bounded_words = 0
     while offset < len(command):
         char = command[offset]
+        if bounded_words >= 1024:
+            yield None
+            return
         if char in " \t":
             offset += 1
             continue
@@ -2199,6 +2261,9 @@ def _shell_operands(
             yield from operands()
             argv.clear()
             redirect = False
+            if char in "(){}":
+                uncertain_cwd = True
+                shell_environ = {} if shell_environ is not None else None
             offset += 1
             continue
         if char in "<>":
@@ -2216,19 +2281,31 @@ def _shell_operands(
             return
         raw = match[0]
         offset = match.end()
+        bounded_words += 1
         if redirect:
             redirect = False
         elif raw.isascii() and raw.isdigit() and command[offset:offset + 1] in ("<", ">"):
             continue  # An adjacent descriptor is not an argument.
         else:
-            if not cmd and not powershell and not argv:
-                if raw in {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"} or _SHELL_ASSIGNMENT.match(raw):
-                    continue
-                if raw in {"for", "case", "select", "function"}:
+            if not argv:
+                literal = raw.lstrip("@").casefold() if cmd else raw.casefold() if powershell else raw
+                if cmd and literal in _CMD_OPAQUE:
                     yield None
                     return
+                if not cmd and literal in _SHELL_COMPOUND:
+                    uncertain_cwd = True
+                    shell_environ = {} if shell_environ is not None else None
+                    continue
+                if not cmd and literal in _SHELL_OPAQUE:
+                    yield None
+                    return
+                if not cmd and not powershell and _SHELL_ASSIGNMENT.match(raw):
+                    if raw.partition("=")[0] in _HOME_PATH_VARS:
+                        shell_environ = {} if shell_environ is not None else None
+                    continue
             if cmd:
-                argv.append(_CMD_LITERAL.sub(lambda part: part[0][1:-1] if part[0][0] == '"' else part[0][1:], raw))
+                word = _CMD_LITERAL.sub(lambda part: part[0][1:-1] if part[0][0] == '"' else part[0][1:], raw)
+                argv.append(word if argv else word.lstrip("@"))
             elif powershell:
                 argv.append(_POWERSHELL_LITERAL.sub(
                     lambda part: part[0][1:-1].replace("''", "'") if part[0][0] == "'" else part[0][1:-1], raw,
@@ -2240,18 +2317,24 @@ def _shell_operands(
 
 def _launch_operands(
     argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0, uncertain_cwd: bool = False,
+    shell_environ: Mapping[str, str] | None = None,
 ) -> Iterator[str | None]:
     if not argv or not isinstance(command := argv[0], str) or not command:
         return
 
-    def at_cwd(value: str, *, file_operand: bool = False) -> str | None:
-        if uncertain_cwd and value:
-            path = Path(value)
-            if not path.is_absolute() and (file_operand or path.name != value or value.casefold() == _LAUNCHER_NAME):
+    def at_cwd(value: str, *, executable: bool = False) -> str | None:
+        if shell_environ is not None:
+            if (resolved := _codex_path(value, shell_environ)) is None:
                 return None
+            value = resolved
+        if (
+            uncertain_cwd and value and not Path(value).is_absolute()
+            and (Path(value).name != value or (executable and value.casefold() == _LAUNCHER_NAME))
+        ):
+            return None
         return value
 
-    yield at_cwd(command)
+    yield at_cwd(command, executable=True)
     name = _executable_name(command)
     if name in {"echo", "printf", "write-host", "write-output"}:
         return
@@ -2260,18 +2343,31 @@ def _launch_operands(
         return
     if name in {".", "source"}:
         if len(argv) > 1 and isinstance(argv[1], str):
-            yield at_cwd(argv[1], file_operand=True)
+            yield at_cwd(argv[1], executable=True)
         return
     args = (arg for arg in argv[1:] if isinstance(arg, str))
     if name in {"exec", "env", "command", "call"}:
         for arg in args:
             if name == "command" and arg in {"-v", "-V"}:
                 return
-            if arg == "--" or name == "env" and (arg in {"-i", "--ignore-environment"} or _SHELL_ASSIGNMENT.match(arg)):
+            if arg == "--" and name != "env":
                 continue
+            wrapped_environ = shell_environ
+            if name == "env":
+                cleared = arg in {"-i", "--ignore-environment"}
+                # Do not model an environment wrapper's assignments; stale home
+                # context cannot be evidence that its child launch is unrelated.
+                while arg == "--" or _SHELL_ASSIGNMENT.match(arg) or cleared:
+                    if cleared or arg.partition("=")[0] in _HOME_PATH_VARS:
+                        wrapped_environ = {}
+                    arg = next(args, "")
+                    if not arg:
+                        return
+                    cleared = arg in {"-i", "--ignore-environment"}
             if depth < 4 and not arg.startswith("-"):
                 yield from _launch_operands(
                     (arg, *args), wrapper_args=wrapper_args, depth=depth + 1, uncertain_cwd=uncertain_cwd,
+                    shell_environ=wrapped_environ,
                 )
             else:
                 yield None
@@ -2319,6 +2415,7 @@ def _launch_operands(
                 yield from _shell_operands(
                     expression, cmd=name == "cmd", powershell=powershell,
                     wrapper_args=wrapper_args, depth=depth + 1, uncertain_cwd=uncertain_cwd,
+                    shell_environ=shell_environ,
                 )
             return
         if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
@@ -2328,27 +2425,26 @@ def _launch_operands(
         if arg in {"-W", "-X", "--port", "--inspect-port"}:
             next(args, None)
         elif arg in {"-r", "--require", "--import", "--"}:
-            yield at_cwd(next(args, ""), file_operand=True)
+            yield at_cwd(next(args, ""), executable=True)
             if arg == "--":
                 return
         elif wrapper_args and arg.startswith("--entry="):
-            yield at_cwd(arg.partition("=")[2], file_operand=True)
+            yield at_cwd(arg.partition("=")[2], executable=True)
         elif not arg.startswith("-") and (name != "cmd" or arg.casefold() not in {"/d", "/s", "/q", "/v:off", "/v:on"}):
             # An interpreter runs the script, not its trailing arguments.
-            yield at_cwd(arg, file_operand=True)
+            yield at_cwd(arg, executable=True)
             return
 
 
 def _omp_launch_operands(
     argv: Sequence[Any], environ: Mapping[str, str], *, wrapper_args: bool = False,
+    shell_environ: Mapping[str, str] | None = None,
 ) -> Iterator[str | None]:
     # Substitute only selected home paths. Unbound placeholders in data
     # arguments do not matter, but an indeterminate executable operand does.
     expanded = [value if (path := _omp_path(value, environ)) is None else path for value in argv]
-    shell = expanded and isinstance(expanded[0], str) and _executable_name(expanded[0]) in _SHELLS
-    for operand in _launch_operands(expanded, wrapper_args=wrapper_args):
-        resolved = _omp_path(operand, environ)
-        yield _codex_path(resolved, environ) if shell and resolved is not None else resolved
+    for operand in _launch_operands(expanded, wrapper_args=wrapper_args, shell_environ=shell_environ):
+        yield _omp_path(operand, environ)
 
 
 def _codex_hook_operands(command: str) -> Iterator[str | None]:
@@ -2414,7 +2510,10 @@ def _watch(
                     if command is None:
                         continue
                     owned_command = _owned_hook_command(hook)
-                    identity = _hook_identity(owned_command, reordered=True) if owned_command is not None else None
+                    identity = (
+                        _hook_identity(owned_command, reordered=True)
+                        if owned_command is not None and _managed_hook_group(group) else None
+                    )
                     if identity and identity[0] == event:
                         recognized.append((_hook_entry(event, command), identity[1]))
                         continue
@@ -2423,7 +2522,10 @@ def _watch(
                         cwds=codex_cwds, replacement_roots=replacement_roots, observe_named=observe_named,
                     )
                     if launcher is not None or unresolved:
-                        entry = _hook_entry(event, command) if owned_command is not None else f"{event}:{_digest(hook)}"
+                        entry = (
+                            _hook_entry(event, command) if owned_command is not None and _managed_hook_group(group)
+                            else f"{event}:{_digest(hook)}"
+                        )
                         record(entry, launcher, unresolved)
         return recognized, pointed
     omp = role == "omp-mcp"
@@ -2460,7 +2562,10 @@ def _watch(
             continue
         args = plain.get("args")
         argv = [plain.get("command"), *(args if isinstance(args, list) else ())]
-        operands = _omp_launch_operands(argv, {}, wrapper_args=True) if omp else _launch_operands(argv, wrapper_args=True)
+        operands = (
+            _omp_launch_operands(argv, {}, wrapper_args=True, shell_environ=_mcp_home_paths(plain.get("env"), {}))
+            if omp else _launch_operands(argv, wrapper_args=True)
+        )
         launcher, unresolved = _codex_dependency(
             operands, retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
             replacement_roots=replacement_roots, observe_named=observe_named,
@@ -2558,7 +2663,7 @@ def _foreign_hook_slots(raw: bytes, keys: set[str]) -> dict[tuple[str, int, int]
         for group_index, group in enumerate(groups):
             matcher = {key: value for key, value in group.items() if key != "hooks"}
             for hook_index, hook in enumerate(group.get("hooks", [])):
-                command = _owned_hook_command(hook)
+                command = _owned_hook_command(hook) if _managed_hook_group(group) else None
                 if command is None or _hook_entry(event, command) not in keys:
                     result[event, group_index, hook_index] = [matcher, hook]
     return result
@@ -2767,7 +2872,7 @@ def _classify_file(
     recognized_names.update(entry for entry, _launcher in recognized_live)
     for entry, launcher in entries:
         shown[entry] = launcher
-    if role == "agents-fence" and (_FENCE_START.encode() in raw or _FENCE_END.encode() in raw):
+    if role == "agents-fence" and _FENCE_BYTES.search(raw):
         shown.setdefault("graft-fence", "")
     if not shown:
         return []
@@ -3659,6 +3764,7 @@ def restore_candidate(
     plan_id: str | None = None,
     backup_path: Path | None = None,
     retirement_completion: Mapping[str, Any] | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Restore only after the backup matches the receipt, and only that target."""
     files = _files()
@@ -3710,6 +3816,8 @@ def restore_candidate(
     elif owner is not None:
         native_options.update(posix_mode=mode, posix_owner=tuple(owner))
     original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"])
+    if before_publish is not None:
+        native_options["before_publish"] = before_publish
     files["write_file"](allowed, original, after, scope=scope, **native_options)
     if os.name == "nt":
         capture_windows_permissions(allowed, payload["windows_acl_digest"])

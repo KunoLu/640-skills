@@ -101,7 +101,7 @@ def _decision(classification, choice):
     return "blocked"
 
 
-def build_inventory(scope, *, package_root=None, completed_targets=()):
+def build_inventory(scope, *, package_root=None, completed_targets=(), observed_hosts=None):
     root = _root(package_root)
     spec = _spec(root)
     decisions = scope.get("decisions", {})
@@ -261,9 +261,13 @@ def _canonical_host_scope(scope):
     return scope
 
 
+def _read_only_scope_hosts(scope, completed_targets, faults):
+    return scope.get("hosts", [])
+
+
 def plan_retirement(
     scope, *, vault=None, evidence=None, retiring_launchers=(), replacement_roots=(), completed_originals=None,
-    directory_faults=None, domain_faults=None,
+    directory_faults=None, domain_faults=None, observed_hosts=None,
 ):
     return {
         "config_paths": [],
@@ -1712,6 +1716,7 @@ class UpgradeEngineTests(unittest.TestCase):
         target = skills / "skill-a"
         target.mkdir()
         (target / "SKILL.md").write_text("original\n", encoding="utf-8")
+        original_bytes = (target / "SKILL.md").read_bytes()
         package = self._package(
             fixture={"baseline_id": "b1", "resources": [
                 self._skill_fixture(target, "payload/skill-a"),
@@ -1733,14 +1738,14 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertRegex(row["commit_identity"], r"^[0-9a-f]{64}$")
         (retained,) = receipt["payload"]["failure"]["retained_refs"]
         retained_path = Path(retained["path"])
-        self.assertEqual((retained_path / "SKILL.md").read_bytes(), b"original\n")
-        self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "replacement\n")
+        self.assertEqual((retained_path / "SKILL.md").read_bytes(), original_bytes)
+        self.assertEqual((target / "SKILL.md").read_bytes(), (package / "payload/skill-a/SKILL.md").read_bytes())
         recovery = sbtd_upgrade.plan_recovery(plan, receipt)
         self.assertEqual(len(recovery["payload"]["steps"]), 1)
         recovered = self._apply_recovery_local(recovery)
         self.assertEqual(recovered["status"], "complete")
-        self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "original\n")
-        self.assertEqual((retained_path / "SKILL.md").read_bytes(), b"original\n")
+        self.assertEqual((target / "SKILL.md").read_bytes(), original_bytes)
+        self.assertEqual((retained_path / "SKILL.md").read_bytes(), original_bytes)
 
     def test_install_failure_does_not_claim_foreign_matching_bytes(self):
         for published in (False, True):

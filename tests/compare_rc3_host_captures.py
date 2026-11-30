@@ -1,4 +1,4 @@
-"""Compare isolated Codex/OMP check and plan captures at the same fixture paths.
+"""Compare isolated POSIX Codex/OMP check and plan captures at the same fixture paths.
 
 Use 'record' under an isolated HOME with the selected package at a fixed path,
 then 'compare' with both independently measured inventory baselines. Preserve
@@ -40,6 +40,8 @@ def fixture_state(roots: tuple[Path, ...], fixture: Path) -> str:
 
 
 def record(directory: Path, version: str, cli: Path, project: Path, skills: Path) -> None:
+    if os.name != "posix":
+        raise ValueError("read-only host parity captures currently support POSIX only")
     output = directory.resolve(strict=True)
     package = cli.resolve(strict=True).parents[1]
     if any(package.samefile(parent) for parent in (output, *output.parents)):
@@ -53,10 +55,8 @@ def record(directory: Path, version: str, cli: Path, project: Path, skills: Path
     roots = tuple(p for p in roots if not any(parent in roots for parent in p.parents))
     if any(output.is_relative_to(p) or p.is_relative_to(output) for p in roots):
         raise ValueError("capture output must be separate from the measured fixture")
-    environment = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "COMSPEC") if key in os.environ}
-    search = str(Path(os.environ["SYSTEMROOT"]) / "System32") if os.name == "nt" else "/usr/bin:/bin"
-    environment.update(
-        HOME=str(home), USERPROFILE=str(home), PATH=search, TEMP=str(temporary), TMPDIR=str(temporary),
+    environment = dict(
+        HOME=str(home), USERPROFILE=str(home), PATH="/usr/bin:/bin", TEMP=str(temporary), TMPDIR=str(temporary),
         TMP=str(temporary), CODEX_HOME=str(home / ".codex"), XDG_CONFIG_HOME=str(home / ".config"),
         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, DO_NOT_TRACK="1", DNT="1",
         PYTHONDONTWRITEBYTECODE="1", NODE_DISABLE_COMPILE_CACHE="1",
@@ -80,6 +80,8 @@ def record(directory: Path, version: str, cli: Path, project: Path, skills: Path
 
 
 def compare(directory: Path, host: str, action: str, baselines: tuple[str, str]) -> None:
+    if os.name != "posix":
+        raise ValueError("read-only host parity comparison currently supports POSIX only")
     commands, results, endings, states = [], [], [], []
     for version in ("rc2", "rc3"):
         stem = directory / f"{version}-{host}-{action}"
@@ -87,6 +89,8 @@ def compare(directory: Path, host: str, action: str, baselines: tuple[str, str])
         receipt = json.loads(stem.with_suffix(".argv.json").read_bytes())
         argv = receipt["argv"]
         result = json.loads(raw)
+        if result.get("platform") == "Windows":
+            raise ValueError("read-only host parity does not support Windows captures")
         before = receipt.get("fixtureBefore")
         if not isinstance(before, str) or not re.fullmatch(r"[a-f0-9]{64}", before) or receipt.get("fixtureAfter") != before:
             raise ValueError(f"{version} {host} {action}: missing or changed filesystem state")

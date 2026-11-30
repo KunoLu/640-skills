@@ -700,6 +700,10 @@ The preview returns exit code 2 until confirmed. Inspect it in private storage. 
 
 Version 2 can carry separately sealed legacy Skill directory removals and the exact `.trellis` tree removal. A vendor-side effect such as pruning another directory has no independently bound migration resource to restore. If the preview reports such an effect, it supplies no transition ID: preserve the tree and private evidence. This does not change version 1 vendor behavior.
 
+The transition preview binds permissions at cleanup time for the selected tree and its members. A file can have the old bytes but different access permissions since migration apply. Recovery uses the fresh private original from **this cleanup**, not the earlier apply backup. If the current account cannot prove it can restore the recorded permissions without elevation, preserve the live tree. Never grant the original tree's access rights to files in the private evidence store.
+
+On Windows this path is limited to local NTFS trees whose entries and access descriptors can be reproduced by the current account. Case-sensitive directories, reparse points, extra hard links, named streams, extended attributes and unsupported descriptors are not eligible. The check does not elevate privileges or certify audit SACLs or timestamps. On POSIX, matching file modes alone do not establish ownership or the ability to restore an ACL-bearing tree.
+
 Only this transition emits the version 2 cleanup receipt. Its scoped recovery plan takes the original manifest, apply receipt and deployment evidence, the v2 `--cleanup-receipt`, `--verification`, `--cleanup-upgrade-plan` and `--cleanup-upgrade-receipt`. Review the saved recovery plan before `--confirm-recovery`. The inverse restores only proven non-Graft changes made by cleanup, not the old package, deployment, or registrations. Keep every private input. Do not edit an old verification or generate replacement signatures.
 
 
@@ -754,6 +758,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 ```
 
 Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command. Project `graft/` and `.graft`, the user telemetry file, and the global npm package are not deleted. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`.
+
+For a restored MCP entry or hook that previously had a live launcher, rollback checks that dependency before restoring anything and again before publishing the registration. If a later upgrade removed the launcher, leave the registration retired. Its old receipt proves the earlier write, not that restoring it would work now.
 
 POSIX retirement binds the original numeric owner and group as well as the mode. If the invoking user cannot reproduce them on the staged file, the write stops. A private backup's owner or group does not prove the original's. An older retirement receipt lacking this evidence remains readable but does not authorize a new restore. This is not a guarantee about POSIX ACLs or cross-process compare-and-swap.
 For a newly planned POSIX directory removal, the same rule applies to each descendant. The private plan binds the owner, group and mode for the directory and its members. If the restore cannot reproduce that metadata without elevation, preserve the directory instead of deleting it.

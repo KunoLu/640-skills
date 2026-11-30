@@ -1208,6 +1208,9 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             config.write_bytes(retired)
             config.chmod(stat.S_IMODE(original.stat().st_mode))
             self.assertFalse(config.samefile(original))
+            fresh = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual(fresh["payload"]["status"], "blocked")
+            self.assertEqual(fresh["payload"]["steps"][0]["reason"], "live-drift")
             with self.assertRaises(ContractError) as refused:
                 sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
             self.assertEqual(refused.exception.code, "plan-stale")
@@ -1726,7 +1729,9 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             save = sbtd_upgrade._save_once
 
             def interrupt_after_write(path, document, root):
-                if path.name.startswith("upgrade-receipt-") and document["status"] == "complete":
+                if path.name.startswith("commit-intent-") or (
+                    path.name.startswith("upgrade-receipt-") and document["status"] == "complete"
+                ):
                     raise ContractError("write-failed", "fixture receipt publication stopped")
                 return save(path, document, root)
 
@@ -1965,6 +1970,68 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                                          ("blocked", "drift", "missing"))
                         self.assertEqual(marker.read_bytes(), b"leave directory contents alone\n")
 
+    def test_verify_isolates_unreadable_registration_and_vanished_alias(self) -> None:
+        from sbtd_retirement import _read_bytes
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            scope, vault, good_config, _, _ = _codex_retirement_fixture(base / "healthy")
+            bad_config = base / "unreadable/config.toml"
+            bad_config.parent.mkdir()
+            bad_config.write_bytes(b'model = "unreadable"\n')
+            scope["hosts"].append({
+                **scope["hosts"][0], "id": "unreadable", "config": str(bad_config), "config_home": str(bad_config.parent),
+            })
+            alias_config = base / "alias/config.toml"
+            alias_config.parent.mkdir()
+            alias_config.write_bytes(b'model = "alias"\n')
+            alias = alias_config.with_name("CONFIG.TOML")
+            if alias.is_file() and alias.samefile(alias_config):
+                scope["hosts"].append({
+                    **scope["hosts"][0], "id": "alias", "config": str(alias), "config_home": str(alias.parent),
+                })
+            else:
+                alias = None
+            skill = base / "skills/sbtd-workflow-onboard"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+            rules = base / "global/AGENTS.md"
+            scope.update(skills_roots=[str(skill.parent)], agents_targets=[str(rules)],
+                         decisions={str(skill): "replace"})
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            if alias:
+                alias_config.unlink()
+
+            def unreadable(path, *args, **kwargs):
+                if Path(path) == bad_config:
+                    raise ContractError("read-failed", "fixture unreadable registration")
+                return _read_bytes(path, *args, **kwargs)
+
+            for saved in (False, True):
+                if saved:
+                    sbtd_upgrade.save_plan(plan, vault / f"upgrade-plan-{plan['plan_id']}.json")
+                for probe in (False, True):
+                    with (
+                        self.subTest(saved=saved, probe=probe),
+                        mock.patch("sbtd_retirement._read_bytes", side_effect=unreadable),
+                        mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")),
+                    ):
+                        result = sbtd_upgrade.verify_upgrade(plan, probe=probe)
+                        self.assertEqual(result["status"], "blocked")
+                        payload = result["payload"]
+                        by_host = {row["id"]: row for row in payload["hosts"]["hosts"]}
+                        self.assertEqual(by_host["unreadable"]["disk"]["status"], "blocked")
+                        self.assertEqual(by_host["codex"]["disk"]["status"], "not-applicable")
+                        if alias:
+                            self.assertEqual(by_host["alias"]["disk"]["status"], "blocked")
+                            self.assertFalse(alias_config.exists())
+                        report = payload["graftRetirement"]
+                        self.assertEqual([row["path"] for row in report["candidates"]], [str(good_config)])
+                        rows = {row["target"]: row for row in payload["resources"]}
+                        self.assertEqual(rows[str(skill)]["result"], "drift")
+                        self.assertEqual(rows[str(rules)]["result"], "missing")
+            self.assertEqual(bad_config.read_bytes(), b'model = "unreadable"\n')
+
     def test_verify_nonactive_omp_profile_and_isolate_malformed_domain(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -2029,6 +2096,40 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertFalse(rules.exists())
                 self.assertEqual(codex.read_bytes(), installed)
                 self.assertEqual(unselected.with_name("config.yml").read_bytes(), invalid)
+
+    @unittest.skipUnless(os.name == "posix", "symlink fixture")
+    def test_verify_uses_explicit_omp_profile_before_ambient_agent_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "home"
+            scope, vault, codex, _, _ = _codex_retirement_fixture(home)
+            codex.unlink()
+            config_home = home / "nested/omp"
+            selected = config_home / "profiles/work/agent/mcp.json"
+            selected.parent.mkdir(parents=True)
+            selected.with_name("config.yml").write_text("enabledProviders: [codex]\n", encoding="utf-8")
+            project = base / "project"
+            project.mkdir()
+            scope["hosts"].append({
+                **scope["hosts"][0], "id": "work", "platform": "omp", "config": str(selected),
+                "config_home": str(config_home), "project_roots": [str(project)],
+            })
+            ambient = base / "ambient-agent"
+            ambient.symlink_to(ambient, target_is_directory=True)
+            environment = {"HOME": str(home), "USERPROFILE": str(home), "PI_CONFIG_DIR": "nested/omp"}
+            with mock.patch.dict(os.environ, environment, clear=True):
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                with (
+                    mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(ambient)}),
+                    mock.patch.object(hosts, "_which", return_value=None),
+                    mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")),
+                ):
+                    result = sbtd_upgrade.verify_upgrade(plan, probe=True)
+            by_host = {row["id"]: row for row in result["payload"]["hosts"]["hosts"]}
+            self.assertEqual(by_host["work"]["host"]["checks"]["host_load"]["reason"], "host-cli-not-found")
+            self.assertEqual(by_host["codex"]["disk"]["status"], "not-applicable")
+            self.assertFalse(result["payload"]["graftRetirement"]["stop"])
+            self.assertEqual(ambient.readlink(), ambient)
 
     @unittest.skipUnless(os.name == "posix", "POSIX sealed file ownership")
     def test_posix_retirement_refuses_a_mode_only_plan_without_writes(self) -> None:
@@ -2311,6 +2412,58 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "invalid-document")
             self.assertEqual(config.read_bytes(), original)
             self.assertFalse(list(vault.glob("upgrade-*.json")))
+
+    @unittest.skipUnless(os.name == "nt", "native Windows publication witness")
+    def test_windows_upgrade_recovers_verified_edit_when_original_disposal_fails(self) -> None:
+        import sbtd_retirement_permissions as native
+
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            _set_windows_fixture_acl(config)
+            original_identity = native.file_identity(config)
+            original_acl = native.capture(config)
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            remove = native._delete_handle
+            failed_original = []
+
+            def fail_original_disposal(handle, *, read_only):
+                if native._file_identity(handle) == original_identity:
+                    failed_original.append(True)
+                    raise OSError("fixture could not dispose of the held original")
+                return remove(handle, read_only=read_only)
+
+            def execute_upgrade(_runner, _argv):
+                return sbtd_upgrade._apply_upgrade_local(
+                    plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                )
+
+            with (
+                mock.patch.object(sbtd_upgrade, "_run_isolated", execute_upgrade),
+                mock.patch.object(native, "_delete_handle", side_effect=fail_original_disposal),
+            ):
+                receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(len(failed_original), 1)
+            self.assertEqual(receipt["status"], "failed")
+            self.assertEqual(receipt["payload"]["failure"]["code"], "foreign-content-conflict")
+            (row,) = receipt["payload"]["resources"]
+            self.assertTrue(row["mutated"])
+            self.assertRegex(row["commit_identity"], r"^[0-9a-f]{64}$")
+            self.assertNotIn(b"sbtd-graft", config.read_bytes())
+            retained = [
+                Path(ref["path"]) for ref in receipt["payload"]["failure"]["retained_refs"]
+                if Path(ref["path"]).name == "original"
+            ]
+            self.assertEqual([path.read_bytes() for path in retained], [installed])
+            verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
+            self.assertEqual(verified["status"], "blocked")
+            self.assertEqual(verified["payload"]["resources"][0]["reason"], "foreign-content-conflict")
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual(recovery["payload"]["status"], "planned")
+            recovered = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(recovered["status"], "complete")
+            self.assertEqual(config.read_bytes(), installed)
+            self.assertEqual(native.capture(config), original_acl)
+            self.assertEqual([path.read_bytes() for path in retained], [installed])
 
     @unittest.skipUnless(os.name == "nt", "native Windows retirement permissions")
     def test_windows_native_retirement_edit_and_remove_restore_permissions(self) -> None:

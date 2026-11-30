@@ -1525,6 +1525,7 @@ def load_deployment_context(
             raise
         _fail("state-conflict", error.message)
     applied_results, prior_results = _result_index(applied), _result_index(previous)
+    _check_deployment_apply_originals(manifest, applied_results)
     resolution = contracts.resolution_stage_results(
         manifest["payload"], {"apply": applied_results}
     )
@@ -1747,6 +1748,20 @@ def _assemble_deployment_evidence(
     return evidence
 
 
+def _check_deployment_apply_originals(
+    manifest: Mapping[str, Any], applied_results: Mapping[str, Mapping[str, Any]],
+) -> None:
+    from sbtd_migration import _check_source_backups, _check_stage_backups, _result_index
+
+    _check_stage_backups({"apply": applied_results})
+    if manifest["payload"].get("successor") is not None:
+        from sbtd_migration_plan import _verify_successor_predecessor
+
+        predecessor, previous_apply = _verify_successor_predecessor(manifest)
+        _check_source_backups(predecessor)
+        _check_stage_backups({"apply": _result_index(previous_apply)})
+
+
 def _check_deployment_ignore_protection(payload: Mapping[str, Any]) -> None:
     from sbtd_migration_plan import (
         _ignore_operation,
@@ -1758,15 +1773,14 @@ def _check_deployment_ignore_protection(payload: Mapping[str, Any]) -> None:
 
     projects = payload["projects"]
     roots = (Path(project["root"]) for project in projects)
-    full = payload["deployment"]["mode"] == "init"
     if payload.get("followup") is not None:
         _require_followup_ignore_protection(roots)
     elif payload.get("successor") is not None:
-        _require_successor_ignore_protection(root for root in roots if full or _retains_historical_graph(root))
+        _require_successor_ignore_protection(payload)
     else:
         for root, project in zip(roots, projects):
             if (
-                full or _requires_local_protection(project["private_operations"])
+                payload["deployment"]["mode"] == "init" or _requires_local_protection(project["private_operations"])
                 or _retains_historical_graph(root)
             ) and _ignore_operation(root) is not None:
                 _fail("state-conflict", "required project ignore protection is no longer present")
@@ -1847,9 +1861,10 @@ def save_deployment_evidence(
     has_success = any(project["status"] == "succeeded" for project in evidence["payload"]["projects"])
     provenance = _require_reconciliation_provenance(manifest, evidence)
     applied_results = _result_index(context.applied)
-    if provenance:
+    if provenance or has_success:
         _check_source_backups(manifest)
-        _check_stage_backups({"apply": applied_results, "deploy": results})
+        _check_deployment_apply_originals(manifest, applied_results)
+        _check_stage_backups({"deploy": results})
     _refresh_followup_retirement(manifest)
     _check_project_smoke_eligibility(payload)
     if provenance or has_success:
@@ -2146,7 +2161,7 @@ def execute_migration_deployment(
 ) -> tuple[dict[str, Any], int]:
     """Execute only the sealed deploy closure and save truthful cumulative results."""
     from sbtd_deployment_smoke import require_project_smoke_roots
-    from sbtd_migration import _check_reference, _result_index, runtime_versions
+    from sbtd_migration import _check_reference, _check_source_backups, _result_index, runtime_versions
     from sbtd_migration_plan import _refresh_followup_retirement
 
     manifest = context.manifest
@@ -2247,7 +2262,10 @@ def execute_migration_deployment(
         _require_followup_retirement_open(payload)
 
     _check_project_smoke_eligibility(payload)
-    _require_apply_outcomes(manifest, _result_index(context.applied), prior)
+    applied_results = _result_index(context.applied)
+    _check_source_backups(manifest)
+    _check_deployment_apply_originals(manifest, applied_results)
+    _require_apply_outcomes(manifest, applied_results, prior)
     for reference in context.no_touch_refs:
         _check_reference(reference)
     _require_followup_retirement_open(payload)

@@ -37,7 +37,6 @@ import onboard_contracts as contracts
 from onboard_contracts import ContractError
 from sbtd_migration_files import (
     _canonical,
-    _hash_file,
     _is_reparse,
     _lstat,
     backup_reference,
@@ -831,33 +830,27 @@ def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[st
     raw_override = environ.get("PI_CODING_AGENT_DIR", "")
     override = Path(os.path.abspath(raw_override)) / "mcp.json" if raw_override.strip() else None
     parts = relative_to_directory(target, root)
-    # An override is an ambient hint, not authority to inspect an unrelated path.
-    if (
-        parts is not None
-        or (override is not None and alias_spelling(target) == alias_spelling(override))
-    ):
-        try:
-            active = active_omp_paths(home=home, environ=environ)
-        except ContractError:
-            pass
-        else:
-            if _same_file_entry(target, active["target"]):
-                return home, environ
-        # An explicitly selected profile under this exact root has the
-        # same account even when the caller's active profile is different.
-        if parts == ("agent", "mcp.json"):
-            profile = ""
-        elif parts is not None and len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
+    # An explicit native profile must not consult another profile or an ambient override.
+    if parts is not None and len(parts) == 4 and parts[-1] == "mcp.json":
+        expected_dirs = ("profiles", "agent")
+        actual_dirs = (parts[0].casefold(), parts[2].casefold())
+        if actual_dirs == expected_dirs:
             try:
-                profile = _checked_profile(parts[1])
+                profile = _checked_profile(parts[1].lower())
             except ContractError:
                 return None, {}
-            if profile != parts[1]:
-                return None, {}
-        else:
+            if profile is not None and _same_file_entry(target, root / "profiles" / profile / "agent/mcp.json"):
+                return home, {**environ, "OMP_PROFILE": profile, "PI_CODING_AGENT_DIR": ""}
             return None, {}
-        context = {**environ, "OMP_PROFILE": profile, "PI_CODING_AGENT_DIR": ""}
-        return home, context
+    if override is not None and alias_spelling(target) == alias_spelling(override):
+        try:
+            active = active_omp_paths(home=home, environ=environ)
+            if _same_file_entry(target, active["target"]):
+                return home, environ
+        except ContractError:
+            return None, {}
+    if parts == ("agent", "mcp.json"):
+        return home, {**environ, "OMP_PROFILE": "", "PI_CODING_AGENT_DIR": ""}
     # A different explicitly selected account supports the conventional layout
     # only. Never apply caller overrides to it or guess a custom root's HOME.
     parts = relative_to_directory(target, config_home)
@@ -871,6 +864,26 @@ def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[st
             except ContractError:
                 pass
     return None, {}
+
+
+def _read_only_scope_hosts(
+    scope: Mapping[str, Any], completed_targets: Sequence[str],
+    faults: dict[str, tuple[str, str]],
+) -> list[dict[str, Any]]:
+    result = []
+    ids = set()
+    for entry in scope.get("hosts", []):
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("id"), str) or entry["id"] in ids:
+            _fail("scope-conflict", "a scope host entry is malformed or duplicated")
+        ids.add(entry["id"])
+        config = entry.get("config")
+        if not _is_abs(config):
+            _fail("scope-conflict", "a scope host config path is invalid")
+        try:
+            result.extend(_scope_hosts({**scope, "hosts": [entry]}, completed_targets=completed_targets))
+        except (ContractError, OSError) as error:
+            faults[entry["id"]] = (config, error.code if isinstance(error, ContractError) else "read-failed")
+    return result
 
 
 def _omp_plugin_root_for_replacement(
@@ -1095,19 +1108,18 @@ def _selections(
         home: Path | None = None
         environ: Mapping[str, str] = {}
         omp_environ: Mapping[str, str] = {}
-        if platform == "omp":
-            from sbtd_cleanup_legacy import _omp_launch_environment
-
-            home, environ = _omp_scope_context(host)
-            if home is not None:
-                omp_environ = _omp_launch_environment(home, environ)
-        context = {"omp_environ": omp_environ} if platform == "omp" else {}
         observed_path = host["config"]
         projects = []
         configs: list[dict[str, Any]] = []
         registrations: list[dict[str, Any]] = []
         paths: set[str] = set()
         try:
+            if platform == "omp":
+                from sbtd_cleanup_legacy import _omp_launch_environment
+
+                home, environ = _omp_scope_context(host)
+                if home is not None:
+                    omp_environ = _omp_launch_environment(home, environ)
             projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
             role = f"{platform}-mcp"
             kind = _regular_or_absent(observed_path, directory_faults=directory_faults)
@@ -1132,6 +1144,7 @@ def _selections(
                 raise
             reason = error.code if isinstance(error, ContractError) else "read-failed"
             domain_faults[host["id"]] = (observed_path, reason)
+        context = {"omp_environ": omp_environ} if platform == "omp" else {}
         config_paths.update(paths)
         key = tuple(sorted(omp_environ.items())) if platform == "omp" else None
         domain = configs_by_context.setdefault(key, {})
@@ -1307,6 +1320,7 @@ def plan_retirement(
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     directory_faults: set[str] | None = None,
     domain_faults: dict[str, tuple[str, str]] | None = None,
+    observed_hosts: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read-only retirement disclosure and resources for one upgrade scope."""
     if not isinstance(scope, Mapping):
@@ -1318,10 +1332,12 @@ def plan_retirement(
         _fail("unsafe-path", "retirement footprints must be explicit absolute paths")
     completed_originals = completed_originals or {}
     required_targets = sorted(completed_originals)
-    hosts = [
-        host for host in _scope_hosts(scope, completed_targets=required_targets)
-        if host["platform"] in _SUPPORTED
-    ]
+    if observed_hosts is None:
+        observed_hosts = (
+            _scope_hosts(scope, completed_targets=required_targets) if domain_faults is None
+            else _read_only_scope_hosts(scope, required_targets, domain_faults)
+        )
+    hosts = [host for host in observed_hosts if host["platform"] in _SUPPORTED]
     # Keep evidence scoped to the selected domain after an authorized file removal.
     selections, observations, config_paths = _selections(
         hosts, vault, retiring_launchers, replacement_roots, include_absent_configs=bool(bindings),
@@ -1330,14 +1346,14 @@ def plan_retirement(
     projects = [root for selection in selections for root in selection["projects"]]
     if any(_protected_history(launcher, projects) for launcher in retiring_launchers):
         _fail("unsafe-path", "a retiring launcher overlaps a selected project's historical graph")
-    if required_targets:
+    if required_targets and domain_faults is None:
         if not bindings:
             _fail("plan-stale", "a completed retirement lacks its selected ownership evidence")
         selected = {config["path"] for selection in selections for config in selection["configs"]}
         selected.update(str(Path(root) / "AGENTS.md") for selection in selections for root in selection["projects"])
         if not selected.issuperset(required_targets):
             _fail("plan-stale", "a completed retirement is outside the selected host or project paths")
-    if bindings and not selections:
+    if bindings and not selections and not domain_faults:
         _fail("scope-conflict", "retirement evidence requires a selected host config domain")
     if bindings and vault is None:
         _fail("scope-conflict", "retirement evidence requires the private backup root")
@@ -1376,6 +1392,18 @@ def plan_retirement(
     disclosure["blocked"] = _public_rows(disclosure["blocked"])
     disclosure["preserved"] = _public_rows(disclosure["preserved"])
     resources = _resources(rendered_parts, reports, projects, directory_faults=directory_faults)
+    if domain_faults is not None:
+        config_faults = {
+            error["path"]: error["code"]
+            for report in reports for error in report.get("errors", [])
+            if error.get("code") in {"read-failed", "unsafe-path"}
+        }
+        for host in hosts:
+            config = host["config"]
+            direct = (config, str(Path(host["config_home"]) / "hooks.json")) if host["platform"] == "codex" else (config,)
+            for path in direct:
+                if path in config_faults and path not in (directory_faults or ()):
+                    domain_faults.setdefault(host["id"], (path, config_faults[path]))
     for path, reason in (domain_faults or {}).values():
         disclosure["stop"] = True
         disclosure["stop_reason"] = disclosure["stop_reason"] or reason
@@ -1503,7 +1531,7 @@ def _resources(
                 "details": details,
             }
         )
-    if any(part.get("stop") for part in rendered_parts):
+    if directory_faults is None and any(part.get("stop") for part in rendered_parts):
         seen: set[str] = set()
         for rendered in rendered_parts:
             for raw in rendered.get("blocked") or []:
@@ -1515,14 +1543,7 @@ def _resources(
                 seen.add(str(path))
                 if _protected_history(str(path), projects):
                     _fail("scope-conflict", "historical graft data is not an upgrade deletion target")
-                if directory_faults is None:
-                    before = snapshot(Path(path))
-                else:
-                    kind = _regular_or_absent(str(path), directory_faults=directory_faults)
-                    if kind == "directory":
-                        # Do not snapshot the unrelated tree at an expected file path.
-                        continue
-                    before = {"type": kind, "checksum": _hash_file(Path(path)) if kind == "file" else None}
+                before = snapshot(Path(path))
                 resources.append(
                     {
                         "id": contracts.resource_id(_OWNER_KIND, str(path)),
@@ -1543,7 +1564,7 @@ def _resources(
                         "host": {"platform": "retirement", "config": str(path)},
                     }
                 )
-        if not directory_faults and not any(resource["decision"] == "blocked" for resource in resources):
+        if not any(resource["decision"] == "blocked" for resource in resources):
             _fail("blocked-resource", "retirement stop produced no blocked resource")
     return resources
 

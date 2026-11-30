@@ -86,9 +86,13 @@ def require_project_smoke_roots(roots: Iterable[Path]) -> None:
     """Reject a selected HOME project before any smoke or deployment writes."""
     from sbtd_upgrade_paths import same_directory
 
-    home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or Path.home()).resolve()
+    home, profile = os.environ.get("HOME"), os.environ.get("USERPROFILE")
+    homes = [Path(home or profile or Path.home()).resolve()]
+    if os.name == "nt" and home and profile and home != profile:
+        homes.append(Path(profile).resolve())
     for root in roots:
-        if _safe_directory(root, "project root") == home or same_directory(root, home):
+        selected = _safe_directory(root, "project root")
+        if any(str(selected) == str(protected) or same_directory(selected, protected) for protected in homes):
             _fail("unsafe-path", "project root must not be HOME")
 
 

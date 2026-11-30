@@ -37,7 +37,7 @@ from sbtd_task_document import TaskDocument
 # counts as done and never carries a completion time.
 TERMINAL_STATUSES = frozenset(("done", "cancelled"))
 
-GitPolicy = Literal["native", "bounded", "operator"]
+GitPolicy = Literal["bounded", "operator"]
 
 
 class TaskStateError(TaskDataError):
@@ -70,7 +70,7 @@ class TaskTransfer:
 
 
 class TaskStore:
-    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "native") -> None:
+    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "operator") -> None:
         try:
             self.root = root.resolve(strict=True)
         except (OSError, RuntimeError):

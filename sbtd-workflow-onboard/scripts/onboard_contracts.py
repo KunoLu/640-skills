@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -3536,6 +3537,27 @@ def _check_cleanup_transition(transition: Mapping[str, Any]) -> None:
         for row in effects
     ):
         _fail("binding-violation", "cleanup transition does not bind exact non-Graft removals")
+    for row in effects:
+        proof = row["permissions_before"]
+        kind = row["before"]["type"]
+        if kind not in {"directory", "absent"} or (proof is None) != (kind == "absent"):
+            _fail("binding-violation", "a directory cleanup effect needs its exact native permissions")
+        if proof is not None:
+            members = proof["entries"]
+            if any(
+                member != "." and (
+                    "\\" in member or "\x00" in member or ":" in member
+                    or any(part in {"", ".", ".."} for part in member.split("/"))
+                )
+                for member in members
+            ):
+                _fail("binding-violation", "permission evidence contains an unsafe directory member")
+            if proof["kind"] == "posix-mode-owner" and (
+                any(type(value) is not int for entry in members.values() for value in entry)
+                or not stat.S_ISDIR(members["."][2])
+                or any(not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) for _, _, mode in members.values())
+            ):
+                _fail("binding-violation", "POSIX permission evidence must describe an ordinary directory tree")
 
 
 def _bind_cleanup_transition(
@@ -3595,6 +3617,24 @@ def _bind_cleanup_transition(
         effect = effects[result["resource_id"]]
         if result["status"] == "succeeded" and any(result[key] != effect[key] for key in ("before", "after")):
             _fail("binding-violation", "cleanup result differs from its confirmed effect")
+        original_ref = result["backup_ref"]
+        if result["status"] == "succeeded" and (original_ref is None) != (effect["permissions_before"] is None):
+            _fail("binding-violation", "cleanup result lacks its original pre-cleanup directory")
+        if original_ref is not None:
+            if original_ref["state"] != effect["before"]:
+                _fail("binding-violation", "cleanup original bytes differ from the confirmed effect")
+            original = Path(original_ref["path"])
+            base = Path(payload["backup_root"]) / manifest["manifest_id"] / "cleanup" / result["resource_id"]
+            attempt = original.parent.name
+            if (
+                original.name != "original" or original.parent.parent != base
+                or re.fullmatch(r"transition-[0-9a-f]{64}", attempt) is None
+                or (
+                    effect["action"] != "already-complete"
+                    and attempt != f"transition-{cleanup['payload']['cleanup_transition']['transition_id']}"
+                )
+            ):
+                _fail("binding-violation", "cleanup original does not belong to its confirmed pre-cleanup attempt")
 
 
 def _bind_retained_assets(
@@ -4116,6 +4156,15 @@ def validate_cumulative(previous: Any, current: Any, kind: str) -> Any:
             "manifest", "apply_receipt", "deployment_evidence", "verification",
         )):
             _fail("cumulative-violation", "cleanup retry changed its original transition inputs", exit_code=3)
+        completed = {
+            row["resource_id"] for row in _collect_stage_results(previous["payload"]).values()
+            if row["status"] == "succeeded"
+        }
+        carried = {row["resource_id"]: row["permissions_before"] for row in old["effects"] if row["resource_id"] in completed}
+        if carried != {
+            row["resource_id"]: row["permissions_before"] for row in new["effects"] if row["action"] == "already-complete"
+        }:
+            _fail("cumulative-violation", "cleanup retry changed the original permissions of a completed effect", exit_code=3)
     if {project["root"] for project in current["payload"]["projects"]} != {
         project["root"] for project in previous["payload"]["projects"]
     }:

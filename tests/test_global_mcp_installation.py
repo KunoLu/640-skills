@@ -341,6 +341,104 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse(self.launcher.exists())
         self.assertEqual(unselected.read_bytes(), b"inert invalid unselected registration")
 
+    def test_reset_rechecks_explicit_receipt_from_a_second_home(self):
+        self.set_server()
+        codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
+        other_home = self.root / "omp-home"
+        self.env.update(HOME=str(other_home), USERPROFILE=str(other_home))
+        config, original = self.set_omp_server(config=other_home / ".omp/agent/mcp.json")
+        retired = self.retire_separately(config, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault")
+        self.env.update(HOME=str(self.home), USERPROFILE=str(self.home))
+        unselected = self.home / ".omp/agent/mcp.json"
+        unselected.parent.mkdir(parents=True)
+        unselected.write_bytes(b"inert invalid ambient registration")
+        codex_flags = ("--retirement-binding", codex["plan_path"], codex["receipt_path"])
+        code, refused = self.cli("plan", "--action", "reset", *codex_flags)
+        self.assertEqual(code, 2, refused)
+        self.assertEqual(refused["graftRetirement"]["reason"], "launcher-scope-unproven")
+        flags = (*codex_flags, "--retirement-binding", retired["plan_path"], retired["receipt_path"])
+        code, plan = self.cli("plan", "--action", "reset", *flags)
+        self.assertEqual(code, 0, plan)
+        confirmation = plan["graftRetirement"]["confirmationId"]
+        (coverage,) = plan["graftRetirement"]["launcherRetirements"]
+        self.assertEqual({domain["host"]: domain["home"] for domain in coverage["domains"]},
+                         {"codex": str(self.home), "omp": str(other_home)})
+        self.assertIsNotNone(confirmation)
+
+        # The second account is still checked at the final confirmed command.
+        alias = config.with_name(".mcp.json")
+        alias.write_bytes(original)
+        code, refused = self.cli("reset", "--yes", "--confirm-retirement", confirmation, *flags)
+        self.assertEqual(code, 2, refused)
+        self.assertEqual(refused["graftRetirement"]["reason"], "launcher-dependency")
+        self.assertEqual(alias.read_bytes(), original)
+        self.assertTrue(self.launcher.is_file())
+        alias.unlink()
+        code, applied = self.cli("reset", "--yes", "--confirm-retirement", confirmation, *flags)
+        self.assertEqual(code, 0, applied)
+        self.assertFalse(self.launcher.exists())
+        self.assertFalse(config.exists())
+        self.assertEqual(unselected.read_bytes(), b"inert invalid ambient registration")
+
+    def test_upgrade_binds_explicit_nonactive_omp_profile_through_physical_alias(self):
+        from tests.test_sbtd_upgrade_inventory import skill_names
+
+        shell = self.launcher.parent.parent
+        (shell / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+        root = self.home / "native-omp"
+        agent = root / "profiles/work/agent"
+        agent.mkdir(parents=True)
+        alternate = root / "PROFILES/WORK/AGENT"
+        if os.name == "nt":
+            import ctypes
+
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetShortPathNameW(str(agent), buffer, len(buffer))
+            if 0 < length < len(buffer) and buffer.value.casefold() != str(agent).casefold():
+                alternate = Path(buffer.value)
+        if not alternate.is_dir() or not alternate.samefile(agent):
+            self.skipTest("requires physical case or short directory aliases")
+        self.env.update(PI_CONFIG_DIR=root.name, OMP_PROFILE="not-selected")
+        unselected = root / "profiles/not-selected/agent/config.yml"
+        unselected.parent.mkdir(parents=True)
+        unselected.write_bytes(b"inert invalid ambient settings [")
+        vault = require_private_directory(self.root / "upgrade", create=True)
+        scope_path = self.root / "upgrade-scope.json"
+        config = alternate / "mcp.json"
+        scope = {
+            "schema_version": 1, "skills_roots": [str(self.skills)],
+            "decisions": {str(self.skills / name): "replace" if name == shell.name else "preserve"
+                          for name in skill_names(SCRIPTS.parent)},
+            "hosts": [
+                {"id": "codex", "platform": "codex", "config_home": str(self.codex), "config": str(self.config),
+                 "runtime": {"python": None, "node": None, "cli": None},
+                 "onboard_root": str(shell), "skills_roots": [str(self.skills)], "project_roots": []},
+                {"id": "work", "platform": "omp", "config_home": str(root), "config": str(config),
+                 "runtime": {"python": None, "node": None, "cli": None},
+                 "onboard_root": str(shell), "skills_roots": [str(self.skills)], "project_roots": []},
+            ],
+        }
+        scope_path.write_bytes(canonical_json_bytes(scope))
+        flags = ("--phase", "plan", "--scope", str(scope_path), "--backup-root", str(vault))
+        _, raw = self.set_omp_server(config=agent / ".mcp.json")
+        code, refused = self.cli("upgrade", *flags)
+        self.assertEqual(code, 2, refused)
+        (dependency,) = [row for row in refused["plan"]["payload"]["graftRetirement"]["blocked"]
+                         if row["entry"] == "sbtd-graft"]
+        self.assertTrue(Path(dependency["path"]).samefile(agent / ".mcp.json"))
+        self.assertFalse(dependency["write_authority"])
+        self.assertEqual((agent / ".mcp.json").read_bytes(), raw)
+        (agent / ".mcp.json").unlink()
+        code, plan = self.cli("upgrade", *flags)
+        self.assertEqual(code, 0, plan)
+        (coverage,) = plan["plan"]["payload"]["graftRetirement"]["launcher_bindings"]
+        omp = next(domain for domain in coverage["domains"] if domain["host"] == "omp")
+        self.assertEqual(omp["context"]["OMP_PROFILE"], "work")
+        self.assertTrue(Path(omp["configs"][0]["path"]).parent.samefile(agent))
+        self.assertEqual(unselected.read_bytes(), b"inert invalid ambient settings [")
+        self.assertEqual(list(vault.iterdir()), [])
+        self.assertTrue(self.launcher.is_file())
+
     def test_confirmed_init_preserves_legacy_alias_created_during_external_staging(self):
         import onboard
 
@@ -497,6 +595,57 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(agents.read_bytes(), raw)
                 self.assertTrue((target / ".gitignore").is_file())
 
+    def test_project_setup_treats_inline_marker_mentions_as_ordinary_rules(self):
+        self.launcher.unlink()
+        examples = (
+            b"Use `<!-- graft:start -->` in this example.",
+            b"See `<!-- graft:end -->` for details.",
+            b"> `<!-- graft:start -->` and `<!-- graft:end -->` are legacy markers.",
+        )
+        for mode, raw in zip(("init", "init-projects", "reset"), examples):
+            with self.subTest(mode=mode):
+                project = self.root / mode
+                project.mkdir()
+                raw = b"# Local rules\n\n" + raw + b"\n"
+                agents = project / "AGENTS.md"
+                agents.write_bytes(raw)
+                args = ("--projects-root", str(project))
+                code, check = self.cli("check", *args)
+                self.assertEqual(check["graftRetirement"]["items"], [])
+                code, planned = self.cli("plan", "--action", "reset" if mode == "reset" else "init", *args)
+                self.assertEqual(code, 0, planned)
+                self.assertEqual(planned["graftRetirement"]["items"], [])
+                self.assertEqual(agents.read_bytes(), raw)
+                code, result = self.cli(mode, "--yes", *args)
+                self.assertEqual(code, 0, result)
+                point = next(row for row in result["backups"] if row["target"] == str(agents))
+                self.assertEqual(Path(point["backup"]).read_bytes(), raw)
+                self.assertNotEqual(agents.read_bytes(), raw)
+
+    def test_project_setup_preserves_malformed_boundary_lines(self):
+        self.launcher.unlink()
+        variants = (
+            b"\xef\xbb\xbf<!-- graft:start -->\r\nunterminated\r\n",
+            b"<!-- graft:end -->\n<!-- graft:start -->\n",
+            b"  <!-- graft:start -->\nbody\n<!-- graft:end -->\n",
+            b"<!-- graft:start -->\n<!-- graft:start -->\n<!-- graft:end -->\n",
+        )
+        for index, content in enumerate(variants):
+            with self.subTest(index=index):
+                project = self.root / str(index)
+                project.mkdir()
+                agents = project / "AGENTS.md"
+                agents.write_bytes(content)
+                args = ("--projects-root", str(project))
+                code, planned = self.cli("plan", "--action", "init", *args)
+                self.assertEqual(code, 2, planned)
+                self.assertEqual([row["entry"] for row in planned["graftRetirement"]["items"]], ["graft-fence"])
+                code, refused = self.cli("init-projects", "--yes", *args)
+                self.assertEqual(code, 2, refused)
+                self.assertEqual(refused["projectAgentsSafety"]["status"], "blocked")
+                self.assertFalse((project / ".gitignore").exists())
+                self.assertEqual(agents.read_bytes(), content)
+
     def test_present_launcher_and_unproven_binding_stop_reset_before_installation(self):
         raw = self.set_server()
         before = self.launcher.read_bytes()
@@ -609,7 +758,7 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(note.read_bytes(), b"keep new work\n")
         self.assertTrue(self.launcher.exists())
 
-    def test_proven_reset_requires_displayed_confirmation_and_supports_rollback(self):
+    def test_confirmed_reset_preserves_retirement_if_rollback_would_strand_registration(self):
         raw = self.set_server()
         args = (*self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp")),
                 "--retirement-domain", "omp")
@@ -626,7 +775,6 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertTrue(self.launcher.exists())
         self.assertEqual({path.name for path in vault.iterdir()}, {"rc2-output.json", "descriptor.json"})
 
-        mode = self.config.stat().st_mode & 0o777
         code, applied = self.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *args)
         self.assertEqual(code, 0, applied)
         receipt = applied["retirementResult"]
@@ -649,11 +797,11 @@ class GlobalRetirementTests(unittest.TestCase):
             "--cleanup-receipt", receipt["receipt_path"],
             "--confirm-cleanup", receipt["retirement_plan_id"], "--json",
         ], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(rollback.returncode, 0, rollback.stdout)
-        self.assertEqual(json.loads(rollback.stdout)["status"], "rolled-back")
-        self.assertEqual(self.config.read_bytes(), raw)
-        self.assertEqual(self.config.stat().st_mode & 0o777, mode)
-        self.assertFalse(self.launcher.exists())  # Restores configuration, not deleted software.
+        self.assertEqual(rollback.returncode, 2, rollback.stdout)
+        self.assertEqual(json.loads(rollback.stdout)["status"], "blocked")
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.launcher.exists())
+        self.assertEqual(set(vault.rglob("*")), vault_entries)
 
     @unittest.skipUnless(os.name == "posix", "symlink fixture")
     def test_reset_suppresses_global_template_alias_to_retiring_project_rules(self):

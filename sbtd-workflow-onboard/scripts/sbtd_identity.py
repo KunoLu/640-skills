@@ -27,7 +27,7 @@ class IdentityResult:
 
 
 class DeveloperStore:
-    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "native") -> None:
+    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "operator") -> None:
         self.tasks = TaskStore(root, read_only=read_only, git_policy=git_policy)
 
     @staticmethod

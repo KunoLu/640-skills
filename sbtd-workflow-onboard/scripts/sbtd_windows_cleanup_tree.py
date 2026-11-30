@@ -1,0 +1,423 @@
+"""Native tree preservation for explicitly bound v2 migration cleanup only."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import functools
+import hashlib
+import json
+import os
+import stat
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, NoReturn
+
+import sbtd_migration_files as files
+import sbtd_retirement_permissions as win
+from onboard_contracts import ContractError, canonical_json_bytes
+from sbtd_project import _reject_json_duplicates
+
+# Ordinary NTFS attributes that FileBasicInfo can faithfully replay. DIRECTORY
+# is determined by the created object, not assigned as a mutable attribute.
+_SUPPORTED_ATTRIBUTES = 0x000020B7  # NOT_CONTENT_INDEXED, NORMAL, ARCHIVE, DIRECTORY, SYSTEM, HIDDEN, READONLY
+_DIRECTORY = 0x10
+_READONLY = 1
+_WRITE_ATTRIBUTES = 0x100
+_FILE_CASE_SENSITIVE_INFO = 23
+_ROOT = "."
+_EMPTY_HASH = hashlib.sha256(b"").hexdigest()
+
+
+def _fail(message: str, *, code: str = "tree-permissions-unproven") -> NoReturn:
+    raise ContractError(code, message)
+
+
+@functools.cache
+def _tree_win32() -> Any:
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def bind(name: str, result: Any, *arguments: Any) -> Any:
+        function = getattr(kernel, name)
+        function.restype = result
+        function.argtypes = arguments
+        return function
+
+    return SimpleNamespace(
+        drive_type=bind("GetDriveTypeW", w.UINT, w.LPCWSTR),
+        volume_info=bind("GetVolumeInformationByHandleW", w.BOOL, w.HANDLE, w.LPWSTR, w.DWORD,
+                         w.LPDWORD, w.LPDWORD, w.LPDWORD, w.LPWSTR, w.DWORD),
+        first_stream=bind("FindFirstStreamW", w.HANDLE, w.LPCWSTR, ctypes.c_int, ctypes.c_void_p, w.DWORD),
+        close_search=bind("FindClose", w.BOOL, w.HANDLE),
+    )
+
+
+@contextlib.contextmanager
+def _parents(root: Path) -> Iterator[str]:
+    if os.name != "nt" or root == root.parent:
+        _fail("Windows cleanup requires one explicit directory on a local NTFS volume")
+    api = _tree_win32()
+    if api.drive_type(root.anchor) != 3:  # DRIVE_FIXED, not a mapped network path
+        _fail("Windows cleanup requires one explicit directory on a local NTFS volume")
+    with contextlib.ExitStack() as stack:
+        for ancestor in reversed(root.parents):
+            # Allow ordinary reads/writes but not replacement of a selected parent.
+            parent, _ = stack.enter_context(win._file(ancestor, share=3, directory=True))
+        filesystem = ctypes.create_unicode_buffer(16)
+        if not api.volume_info(parent, None, 0, None, None, None, filesystem, len(filesystem)) or filesystem.value != "NTFS":
+            _fail("Windows cleanup requires native NTFS permission proof")
+        yield win._file_identity(parent)[:16]
+
+
+def _ordinary_directory(path: Path, handle: int) -> None:
+    win._require_no_extended_attributes(handle)
+    flags = ctypes.c_uint32()
+    if not win._win32().GetFileInformation(
+        handle, _FILE_CASE_SENSITIVE_INFO, ctypes.byref(flags), ctypes.sizeof(flags),
+    ) or flags.value:
+        _fail("Windows directory case-sensitivity flags cannot be replayed")
+    # NTFS directories have no unnamed $DATA stream, so only EOF proves there
+    # is no named stream. Keep the directory pinned during the path-based query.
+    api = _tree_win32()
+    data = ctypes.create_string_buffer(608)  # WIN32_FIND_STREAM_DATA
+    search = api.first_stream(win._native_path(path), 0, data, 0)
+    if search not in (None, win._INVALID_HANDLE):
+        api.close_search(search)
+        _fail("Windows cleanup cannot preserve directory data streams")
+    if ctypes.get_last_error() != 38:  # ERROR_HANDLE_EOF
+        _fail("Windows directory data streams could not be proved absent")
+
+
+def _stamp(handle: int, fd: int) -> tuple[int, int, int, int, int, int]:
+    info = win._basic_information(handle)
+    entry = os.fstat(fd)
+    return entry.st_mode, entry.st_size, info.Attributes, info.CreationTime, info.LastWriteTime, info.ChangeTime
+
+
+def _member(path: Path, handle: int, fd: int, volume: str) -> dict[str, Any]:
+    start = _stamp(handle, fd)
+    mode, _, attrs, *_ = start
+    identity = win._file_identity(handle)
+    if not identity.startswith(volume) or attrs & ~_SUPPORTED_ATTRIBUTES:
+        _fail("Windows tree has unsupported attributes or crosses its selected volume")
+    descriptor = win._read_handle(handle)
+    if stat.S_ISDIR(mode):
+        _ordinary_directory(path, handle)
+        checksum = None
+    else:
+        win._require_preservable_file(handle)
+        checksum = files._windows_handle_checksum(fd)
+    if _stamp(handle, fd) != start or win._read_handle(handle) != descriptor:
+        _fail("a Windows tree member changed during observation", code="state-conflict")
+    return {"identity": identity, "mode": mode, "attrs": attrs, "descriptor": descriptor.hex(), "checksum": checksum}
+
+
+def _state(members: Mapping[str, Any]) -> dict[str, Any]:
+    entries = [
+        {"path": relative, "type": "directory" if item["checksum"] is None else "file", "checksum": item["checksum"]}
+        for relative, item in sorted(members.items()) if relative != _ROOT
+    ]
+    return {"type": "directory", "checksum": hashlib.sha256(canonical_json_bytes(entries)).hexdigest()}
+
+
+def _digests(members: Mapping[str, Any]) -> dict[str, str]:
+    return {
+        relative: hashlib.sha256(canonical_json_bytes(["sbtd-windows-cleanup-entry-v1", relative, item])).hexdigest()
+        for relative, item in members.items()
+    }
+
+
+def _collect(root: Path, *, private: bool = False) -> dict[str, Any]:
+    root = files._canonical(root)
+    members: dict[str, Any] = {}
+    stamps: dict[str, tuple[int, int, int, int, int, int]] = {}
+    with _parents(root) as volume, contextlib.ExitStack() as stack:
+        user = stack.enter_context(win._current_user_sid()) if private else None
+        trusted = stack.enter_context(files._win32_well_known_sids()) if private else []
+
+        def visit(path: Path, relative: str, *, directory: bool, check: bool) -> None:
+            with win._file(path, win._READ_DATA, share=1, directory=directory) as (handle, fd):
+                stamp = _stamp(handle, fd)
+                if private and not files._win32_acl_private(handle, user, trusted):
+                    _fail("the original or staging entry is not private", code="privacy-unproven")
+                if check:
+                    if (
+                        stamps.pop(relative, None) != stamp
+                        or members[relative]["identity"] != win._file_identity(handle)
+                        or members[relative]["descriptor"] != win._read_handle(handle).hex()
+                    ):
+                        _fail("a Windows tree member changed during observation", code="state-conflict")
+                    # Adding an ADS need not touch the unnamed stream's data times.
+                    if directory:
+                        _ordinary_directory(path, handle)
+                    else:
+                        win._require_preservable_file(handle)
+                else:
+                    stamps[relative] = stamp
+                    members[relative] = _member(path, handle, fd, volume)
+                if directory:
+                    for child in files._list_children(path):
+                        info = child.stat(follow_symlinks=False)
+                        if files._is_reparse(info) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                            _fail("the Windows tree contains a reparse point or special member")
+                        name = child.name if relative == _ROOT else f"{relative}/{child.name}"
+                        visit(Path(child.path), name, directory=stat.S_ISDIR(info.st_mode), check=check)
+                if stamp != _stamp(handle, fd):
+                    _fail("a Windows tree member changed during observation", code="state-conflict")
+
+        try:
+            visit(root, _ROOT, directory=True, check=False)
+            visit(root, _ROOT, directory=True, check=True)
+        except RecursionError:
+            _fail("Windows tree depth exceeds permission proof limits")
+        if stamps:
+            _fail("Windows tree membership changed during observation", code="state-conflict")
+    return members
+
+
+def observe_tree(target: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """Read-only binding of every member's content, native ACL, attributes and identity."""
+    members = _collect(target)
+    return _state(members), _digests(members)
+
+
+def _private_backup_path(path: Path, private_root: Path) -> Path:
+    root = files.require_private_directory(private_root)
+    path = files._canonical(path)
+    # Path's Windows comparison folds case even below a case-sensitive parent.
+    if len(path.parts) <= len(root.parts) or path.parts[:len(root.parts)] != root.parts:
+        _fail("the native cleanup original leaves its private vault", code="scope-conflict")
+    files.require_private_directory(path.parent)
+    return path
+
+
+def _sidecar(path: Path) -> Path:
+    return path.with_name(path.name + ".windows-tree.json")
+
+
+def _verified_original(
+    backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], private_root: Path,
+) -> tuple[Path, dict[str, Any]]:
+    source, state = files._reference(backup_ref)
+    source = _private_backup_path(source, private_root)
+    sidecar = files._canonical(_sidecar(source))
+    try:
+        with (
+            win._file(sidecar, win._READ_DATA, share=1) as (handle, fd),
+            win._current_user_sid() as user,
+            files._win32_well_known_sids() as trusted,
+        ):
+            if not files._win32_acl_private(handle, user, trusted):
+                _fail("the native descriptor evidence is not private", code="privacy-unproven")
+            win._require_preservable_file(handle)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                document = json.load(stream, object_pairs_hook=_reject_json_duplicates)
+            win._require_preservable_file(handle)
+            if not files._win32_acl_private(handle, user, trusted):
+                _fail("the native descriptor evidence changed privacy while reading", code="privacy-unproven")
+    except (ValueError, TypeError, RecursionError):
+        _fail("the private native descriptor evidence is malformed", code="binding-violation")
+    if (
+        not isinstance(document, dict) or set(document) != {"members", "state"}
+        or not isinstance(document["members"], dict) or document["state"] != state
+        or _digests(document["members"]) != expected_permissions
+    ):
+        _fail("the private native descriptor evidence differs from the sealed cleanup", code="binding-violation")
+    members = document["members"]
+    backup_members = _collect(source, private=True)
+    if _state(backup_members) != state or backup_members.keys() != members.keys() or any(
+        item["checksum"] != members[relative]["checksum"] for relative, item in backup_members.items()
+    ):
+        _fail("the private original's bytes differ from the sealed cleanup", code="state-conflict")
+    return source, members
+
+
+def check_original(
+    backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], *, private_root: Path,
+) -> None:
+    _verified_original(backup_ref, expected_permissions, private_root)
+
+
+def _matches_replay(actual: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    return actual.keys() == expected.keys() and all(
+        item == {**expected[relative], "identity": item["identity"]} for relative, item in actual.items()
+    )
+
+
+def check_restored(
+    target: Path, backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], *, private_root: Path,
+) -> None:
+    _, expected = _verified_original(backup_ref, expected_permissions, private_root)
+    if not _matches_replay(_collect(target), expected):
+        _fail("the previously restored Windows tree differs from the retained original", code="state-conflict")
+
+
+def _delete_members(root: Path, members: Mapping[str, Any]) -> None:
+    with _parents(root) as volume:
+        for relative in sorted(members, reverse=True):
+            path = files._canonical(root / relative)
+            item = members[relative]
+            directory = item["checksum"] is None
+            with win._file(path, win._DELETE | win._READ_DATA, share=1, directory=directory) as (handle, fd):
+                if _member(path, handle, fd, volume) != item:
+                    _fail("a Windows tree member changed before removal", code="state-conflict")
+                win._delete_handle(handle, read_only=bool(item["attrs"] & _READONLY))
+            if files._lstat(path) is not None:
+                _fail("a removed Windows tree member still occupies its former name", code="state-conflict")
+
+
+def remove_tree(
+    target: Path, state: Mapping[str, Any], expected_permissions: Mapping[str, str], *,
+    before_withdrawal: Callable[[], None],
+) -> None:
+    target = files._canonical(target)
+    members = _collect(target)
+    if _state(members) != state or _digests(members) != expected_permissions:
+        _fail("the live Windows tree differs from the sealed cleanup", code="state-conflict")
+    before_withdrawal()
+    _delete_members(target, members)
+
+
+def _replay(staged: Path, initial: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
+    for relative, item in sorted(expected.items(), key=lambda pair: (pair[0] != _ROOT, pair[0])):
+        path = staged / relative
+        access = win._WRITE_DAC | win._WRITE_OWNER | _WRITE_ATTRIBUTES
+        with win._file(path, access, share=1, directory=item["checksum"] is None) as (handle, _):
+            if win._file_identity(handle) != initial[relative]["identity"]:
+                _fail("the staged Windows member changed identity", code="state-conflict")
+            win._replay_descriptor(handle, bytes.fromhex(item["descriptor"]))
+            if win._basic_information(handle).Attributes != item["attrs"]:
+                basic = win._win32().BasicInformation()
+                basic.Attributes = (item["attrs"] & ~_DIRECTORY) or stat.FILE_ATTRIBUTE_NORMAL
+                if not win._win32().SetFileInformation(handle, win._FILE_INFORMATION_BASIC, ctypes.byref(basic), ctypes.sizeof(basic)):
+                    _fail("Windows tree attributes could not be replayed")
+
+
+def _stage_and_publish(
+    target: Path, expected: Mapping[str, Any], *, source: Path | None, before_publish: Callable[[], None] | None = None,
+) -> None:
+    with _parents(target) as volume, contextlib.ExitStack() as held:
+        holder = files._private_sibling(target.parent, ".sbtd-cleanup-windows-")
+        holder_identity = holder.lstat()
+        stage = holder / "tree"
+        destination = target
+        published = False
+        owned: dict[str, Any] | None = None
+        try:
+            _, holder_fd = held.enter_context(win._file(holder, share=3, directory=True))
+            if not os.path.samestat(holder_identity, os.fstat(holder_fd)):
+                raise files.RetainedObjectError(holder)
+            stage.mkdir()
+            if source is None:
+                # Rehearse the real cross-parent move and permissioned disposal
+                # without publishing any original file contents under a trial name.
+                expected = {
+                    relative: {**item, "checksum": _EMPTY_HASH if item["checksum"] is not None else None}
+                    for relative, item in expected.items()
+                }
+                for relative in sorted(expected.keys() - {_ROOT}):
+                    member = stage / relative
+                    if expected[relative]["checksum"] is None:
+                        member.mkdir()
+                    else:
+                        with member.open("xb"):
+                            pass
+                destination = files._fresh_sibling(target.parent, ".sbtd-cleanup-proof-")
+            else:
+                files._populate_tree(source, stage, [])
+            # Capture operation-owned content before touching its permissions.
+            initial = _collect(stage, private=True)
+            if _state(initial) != _state(expected):
+                _fail("staged Windows tree differs from the sealed original", code="state-conflict")
+            owned = initial
+            _replay(stage, initial, expected)
+            staged = _collect(stage)
+            if not _matches_replay(staged, expected) or any(
+                item["identity"] != initial[relative]["identity"] for relative, item in staged.items()
+            ):
+                _fail("Windows tree bytes or permissions changed during staged replay")
+            owned = staged
+            if before_publish is not None:
+                before_publish()
+                if _collect(stage) != owned:
+                    _fail("staged Windows tree changed before publication", code="state-conflict")
+            if files._lstat(files._canonical(destination)) is not None:
+                raise FileExistsError("the Windows tree publication name is occupied")
+            with win._file(stage, win._DELETE | win._READ_DATA, share=1, directory=True) as (handle, fd):
+                if _member(stage, handle, fd, volume) != owned[_ROOT]:
+                    _fail("staged Windows tree root changed before publication", code="state-conflict")
+                try:
+                    win._rename_handle(handle, destination)
+                except OSError:
+                    if files._lstat(destination) is not None:
+                        raise FileExistsError("the Windows tree publication name appeared") from None
+                    raise
+                published = True
+            if _collect(destination) != owned:
+                _fail("published Windows tree failed native identity and permission readback")
+            if source is None:
+                _delete_members(destination, owned)
+        except (ContractError, OSError, RuntimeError) as error:
+            if published:
+                raise files.RetainedObjectError(destination) from error
+            try:
+                if owned is not None:
+                    _delete_members(stage, owned)
+                held.close()
+                files._release_removal_holder(holder, holder_identity)
+            except (ContractError, OSError):
+                raise files.RetainedObjectError(holder) from error
+            raise
+        else:
+            held.close()
+            files._release_removal_holder(holder, holder_identity)
+
+
+def create_original(
+    target: Path, destination: Path, state: Mapping[str, Any], expected_permissions: Mapping[str, str], *,
+    private_root: Path,
+) -> dict[str, Any]:
+    """Verify replay before acquiring a fresh, separately private original."""
+    target = files._canonical(target)
+    destination = _private_backup_path(destination, private_root)
+    if destination.is_relative_to(target) or target.is_relative_to(destination):
+        _fail("the native cleanup original overlaps the live target", code="scope-conflict")
+    members = _collect(target)
+    if _state(members) != state or _digests(members) != expected_permissions:
+        _fail("the live Windows tree differs from the sealed preview", code="state-conflict")
+    if files._lstat(destination) is not None or files._lstat(files._canonical(_sidecar(destination))) is not None:
+        _fail("the native cleanup original must use a fresh private path", code="state-conflict")
+    _stage_and_publish(target, members, source=None)
+    with _parents(destination):
+        destination.mkdir()  # Never reuse an earlier byte-identical backup.
+        if not files._windows_make_private(destination):
+            _fail("the fresh Windows cleanup original cannot be made private", code="privacy-unproven")
+        files.require_private_directory(destination)
+        files._populate_tree(target, destination, [])
+        files.save_document(_sidecar(destination), {"state": state, "members": members}, private_root=private_root)
+    backup_ref = {"path": str(destination), "state": dict(state)}
+    check_original(backup_ref, expected_permissions, private_root=private_root)
+    if _collect(target) != members:
+        _fail("the live Windows tree changed while its private original was prepared", code="state-conflict")
+    return backup_ref
+
+
+def restore_tree(
+    backup_ref: Mapping[str, Any], target: Path, expected_permissions: Mapping[str, str], *,
+    private_root: Path, before_publish: Callable[[], None],
+) -> None:
+    target = files._canonical(target)
+    source, members = _verified_original(backup_ref, expected_permissions, private_root)
+    if target.is_relative_to(source) or source.is_relative_to(target):
+        _fail("the Windows cleanup target overlaps its original", code="scope-conflict")
+    if files._lstat(target) is not None:
+        raise FileExistsError("the Windows restoration target is occupied")
+
+    def check() -> None:
+        before_publish()
+        check_original(backup_ref, expected_permissions, private_root=private_root)
+
+    _stage_and_publish(target, members, source=source, before_publish=check)

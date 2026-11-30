@@ -2013,16 +2013,37 @@
         }
       }
     },
+    "cleanup_tree_permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "entries"],
+      "properties": {
+        "kind": {"enum": ["posix-mode-owner", "windows-dacl"]},
+        "entries": {"type": "object", "required": ["."]}
+      },
+      "if": {"properties": {"kind": {"const": "posix-mode-owner"}}},
+      "then": {"properties": {"entries": {"additionalProperties": {
+        "type": "array", "minItems": 3, "maxItems": 3,
+        "prefixItems": [
+          {"type": "integer", "minimum": 0, "maximum": 4294967294},
+          {"type": "integer", "minimum": 0, "maximum": 4294967294},
+          {"type": "integer", "minimum": 0, "maximum": 65535}
+        ],
+        "items": false
+      }}}},
+      "else": {"properties": {"entries": {"additionalProperties": {"$ref": "#/$defs/digest"}}}}
+    },
     "cleanup_transition_effect": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["resource_id", "target", "operation_ids", "before", "after", "action", "vendor_digest"],
+      "required": ["resource_id", "target", "operation_ids", "before", "after", "action", "vendor_digest", "permissions_before"],
       "properties": {
         "resource_id": {"$ref": "#/$defs/digest"},
         "target": {"$ref": "#/$defs/absolute_path"},
         "operation_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/digest"}},
         "before": {"$ref": "#/$defs/state"},
         "after": {"$ref": "#/$defs/state"},
+        "permissions_before": {"anyOf": [{"$ref": "#/$defs/cleanup_tree_permissions"}, {"type": "null"}]},
         "action": {"enum": ["remove", "vendor-uninstall", "already-complete"]},
         "vendor_digest": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]}
       }

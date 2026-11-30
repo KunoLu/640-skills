@@ -1060,7 +1060,9 @@ def _validate_retirement_bindings(value: object) -> list[list[str]]:
     return [[str(_resolved(path, "retirement binding")) for path in pair] for pair in value]
 
 
-def _validate_scope(scope: object) -> dict[str, Any]:
+def _validate_scope(
+    scope: object, *, observed_hosts: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     if not isinstance(scope, Mapping):
         _fail("invalid-config", "the upgrade scope must be a JSON object")
     unknown = set(scope) - _SCOPE_KEYS
@@ -1107,7 +1109,15 @@ def _validate_scope(scope: object) -> dict[str, Any]:
         if info is not None and not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
             _fail("unsafe-path", "an AGENTS target is a special file")
 
-    hosts = _validate_hosts(scope.get("hosts", []), skills_roots, root_identities)
+    hosts = (
+        _validate_hosts(scope.get("hosts", []), skills_roots, root_identities)
+        if observed_hosts is None else [
+            {**host, "config_home": Path(host["config_home"]), "config": Path(host["config"]),
+             "skills_roots": list(map(Path, host["skills_roots"])), "project_roots": list(map(Path, host["project_roots"])),
+             "onboard_root": Path(host["onboard_root"]) if host["onboard_root"] is not None else None}
+            for host in observed_hosts
+        ]
+    )
     shell_profiles = _validate_shells(scope.get("shell_profiles", []), root_identities)
 
     root_norms = frozenset(_norm(root) for root in skills_roots)
@@ -1129,7 +1139,18 @@ def _validate_scope(scope: object) -> dict[str, Any]:
     decisions: dict[str, str] = {}
     if not isinstance(raw_decisions, Mapping):
         _fail("invalid-config", "decisions must be an object keyed by absolute targets")
+    config_decisions = set()
+    if observed_hosts is not None:
+        for entry in scope["hosts"]:
+            config = Path(entry["config"])
+            if normalize_host_platform(entry["platform"]) == "codex":
+                canonical = Path(entry["config_home"]) / "config.toml"
+            else:
+                canonical = config.with_name("mcp.json")
+            config_decisions.update((str(config), str(canonical)))
     for raw_target, raw_value in raw_decisions.items():
+        if raw_target in config_decisions:
+            continue  # Registration decisions are never replayed by the verifier.
         target = _resolved(raw_target, "a decision target")
         if str(target) not in non_skill_targets:
             target = next((config for config in config_targets.values() if same_file_entry(target, config)), target)
@@ -1150,7 +1171,9 @@ def _validate_scope(scope: object) -> dict[str, Any]:
             continue
         decisions[key] = raw_value
 
-    if not (skills_roots or agents_targets or hosts or shell_profiles):
+    if not (skills_roots or agents_targets or hosts or shell_profiles or (
+        observed_hosts is not None and scope.get("hosts")
+    )):
         _fail("invalid-config", "the upgrade scope selects no resources")
 
     return {
@@ -1576,6 +1599,7 @@ def _build_domains(
 
 def build_inventory(
     scope: object, *, package_root: Path | str | None = None, completed_targets: Sequence[str] = (),
+    observed_hosts: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Inventory every selected target against the fixed catalog baseline.
 
@@ -1592,7 +1616,9 @@ def build_inventory(
     if info is None or not stat.S_ISDIR(info.st_mode):
         _fail("invalid-config", "the package root is not a directory")
 
-    sealed = normalize_scope(scope)
+    sealed = normalize_scope(scope) if observed_hosts is None else _seal_scope(
+        _validate_scope(scope, observed_hosts=observed_hosts)
+    )
     validated = _scope_paths(sealed)
     cache = _PayloadCache()
     baseline, entries, stable, agents_pin = _build_baseline(root, cache)
@@ -1607,7 +1633,7 @@ def build_inventory(
     # mcp/shell resources are owned by sbtd_upgrade_hosts; their selected
     # targets legitimately appear in decisions and pass through for it.
     selected_targets.update(str(host["config"]) for host in validated["hosts"])
-    if completed_targets:
+    if completed_targets and observed_hosts is None:
         from sbtd_upgrade_hosts import _scope_hosts
 
         # A completed retirement can leave both proved config spellings absent.
@@ -1621,7 +1647,7 @@ def build_inventory(
                 # through an existing, physically equivalent home directory.
                 selected_targets.add(str(host["config"].with_name(Path(target).name)))
     selected_targets.update(str(profile["path"]) for profile in validated["shell_profiles"])
-    for decision_target in validated["decisions"]:
+    for decision_target in validated["decisions"] if observed_hosts is None else ():
         if decision_target not in selected_targets:
             _fail("decision-conflict", "a decision targets an unselected resource")
 

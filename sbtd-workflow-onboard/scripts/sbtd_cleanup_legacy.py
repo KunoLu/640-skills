@@ -123,6 +123,10 @@ _RETIREMENT_JOURNAL_PENDING = (
     "Retirement was measured but its per-target journal was not saved. "
     "Preserve the private receipt and retry this confirmed plan with --cleanup-receipt."
 )
+_ROLLBACK_LAUNCHER_CONFLICT = (
+    "A registration's previously available Graft launcher is no longer available. "
+    "Keep the registration retired and preserve its private original."
+)
 _PREFLIGHT_REFUSALS = {
     "vendor-mode-unproven": _VENDOR_MODE_UNPROVEN,
     "vendor-overlap-unproven": _VENDOR_OVERLAP_UNPROVEN,
@@ -135,6 +139,7 @@ _PREFLIGHT_REFUSALS = {
     "retirement-cleanup-overlap": _PRESERVED_MCP_OVERLAP,
     "registration-cleanup-overlap": _PRESERVED_REGISTRATION_OVERLAP,
     "cleanup-receipt-stale": _REFRESH_CLEANUP_RECEIPT,
+    "launcher-dependency-conflict": _ROLLBACK_LAUNCHER_CONFLICT,
     "posix-ownership-unproven": "POSIX owner, group or mode cannot be replayed without elevation.",
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
     "posix-tree-permissions-unproven": _POSIX_TREE_UNPROVEN,
@@ -738,7 +743,8 @@ def _registration_footprint_overlap(
     if override := environ.get("CLAUDE_CONFIG_DIR", "").strip():
         directory = Path(override).expanduser()
         for base in (Path.cwd(), *roots):
-            resolved = Path(os.path.normpath(base / directory))
+            # rc.2 resolves links before walking '..' in an inherited provider path.
+            resolved = _resolved(base / directory)
             paths.update(str(resolved / name) for name in (".claude.json", "mcp.json"))
     else:
         paths.update(str(path) for path in (home / ".claude.json", home / ".claude/mcp.json"))
@@ -3381,7 +3387,63 @@ def _preflight_restore_row(
             preflight_windows_permissions(path, retained)
 
 
-def _restore_retired(row: Mapping[str, Any], vault: Path, target: Path, *, native: bool) -> None:
+def _rollback_launchers(
+    plan: Mapping[str, Any], candidate: Mapping[str, Any], row: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Bind availability to each restored publisher entry, not a file-wide status."""
+    graft = _graft_candidate(candidate)
+    if graft is None:
+        return ()
+    module = _retirement()
+    role = module._host_role(graft)
+    if role == "agents-fence":
+        return ()
+    report = plan["payload"]["graftRetirement"]["report"]
+    if plan["payload"].get("purpose") == "cleanup-legacy":
+        report = report["merged"]
+    entries = {(entry["role"], entry["entry"]) for entry in graft["entries"]}
+    backup = row["backup_ref"]
+    raw = read_file(Path(backup["path"]), backup["state"])
+    recognized, _ = module._watch(raw, role, set())
+    launchers = dict(recognized)
+    matching = {}
+    for item in report["items"]:
+        if item["path"] != graft["path"] or item["write_authority"] is not True:
+            continue
+        entry = (item["role"], item["entry"])
+        if entry in entries:
+            if entry in matching:
+                _fail("binding-violation", "the retirement report repeats a restored registration")
+            matching[entry] = item
+    if not entries or matching.keys() != entries:
+        _fail("binding-violation", "restore registrations do not match the sealed retirement report")
+    required = set()
+    for (_, key), item in matching.items():
+        published = item["launcher"]
+        if (
+            item["before"] != row["before"] or not isinstance(published, Mapping)
+            or published.get("presence") not in {"absent", "present", "unknown"}
+            or published.get("present") is not (published["presence"] == "present")
+            or (item["status"] == "dangling") != (published["presence"] == "absent")
+            or key not in launchers or published["path"] != launchers[key]
+        ):
+            _fail("binding-violation", "the retired registration does not bind the publisher's launcher")
+        if published["presence"] == "absent":
+            continue
+        required.add(published["path"])
+    return tuple(sorted(required))
+
+
+def _require_rollback_launchers(launchers: Sequence[str]) -> None:
+    module = _retirement()
+    if any(module._presence(path) != "present" for path in launchers):
+        _fail("launcher-dependency-conflict", _ROLLBACK_LAUNCHER_CONFLICT)
+
+
+def _restore_retired(
+    row: Mapping[str, Any], vault: Path, target: Path, *, native: bool,
+    before_publish: Callable[[], None] | None = None,
+) -> None:
     path = _safe_path(target)
     if str(path) != row["path"]:
         _fail("binding-violation", "restore target is not the sealed plan path")
@@ -3407,6 +3469,7 @@ def _restore_retired(row: Mapping[str, Any], vault: Path, target: Path, *, nativ
                 **({"posix_owner": row["posix_owner"]} if os.name == "posix" else {}),
             },
             target=path,
+            **({"before_publish": before_publish} if before_publish is not None else {}),
             **intent_options,
         )
         return
@@ -3484,6 +3547,7 @@ def _rollback_cleanup_locked(
         )
         allowed = _bound_graft_paths(plan, environ, vault, targets=done)
         rows = []
+        launchers_by_target = {}
         for candidate in _all_candidates(plan):
             row = done.get(candidate["path"])
             if row is None:
@@ -3492,6 +3556,9 @@ def _rollback_cleanup_locked(
             if str(sealed_target) != row["path"]:
                 _fail("binding-violation", "receipt path is not the sealed plan target")
             _preflight_restore_row(row, candidate, vault, allowed)
+            if launchers := _rollback_launchers(plan, candidate, row):
+                _require_rollback_launchers(launchers)
+                launchers_by_target[sealed_target] = launchers
             native = os.name == "nt" and _graft_candidate(candidate) is not None
             if row["kind"] == "trellis-uninstall":
                 tree_permissions = vendor_rows[row["path"]][row["path"]].get("posix_tree_permissions_before")
@@ -3561,6 +3628,8 @@ def _rollback_cleanup_locked(
             _preflight_backup({
                 **row, "backup_ref": {"path": str(original), "state": row["before"]},
             }, vault, target)
+            if target in launchers_by_target:
+                _fail("scope-conflict", "the restore directory overlaps a retirement registration")
             covered.setdefault(parent, []).append((row, target))
         affected = {str(target) for _, target, _ in restore}
         _require_no_unfinished_rollback(vault, affected)
@@ -3585,7 +3654,11 @@ def _rollback_cleanup_locked(
         return envelope, code
     try:
         for row, sealed_target, native in restore:
-            _restore_retired(row, vault, sealed_target, native=native)
+            launchers = launchers_by_target.get(sealed_target)
+            _restore_retired(
+                row, vault, sealed_target, native=native,
+                **({"before_publish": lambda paths=launchers: _require_rollback_launchers(paths)} if launchers else {}),
+            )
             for nested, path in covered.get(sealed_target, ()):
                 _restored_matches(nested, path)
         completion = {**binding, "intent_id": intent_id}
@@ -3596,7 +3669,9 @@ def _rollback_cleanup_locked(
         evidence.update(rollback_receipt_path=str(completion_path), rollback_receipt_id=rollback_id)
     except (contracts.ContractError, TaskDataError, OSError, ValueError) as error:
         envelope, code = _rejection(
-            "rollback", "rollback completion is unproven; preserve the private backups", 3,
+            "rollback", _ROLLBACK_LAUNCHER_CONFLICT
+            if getattr(error, "code", None) == "launcher-dependency-conflict"
+            else "rollback completion is unproven; preserve the private backups", 3,
         )
         envelope["plan_id"] = plan["plan_id"]
         if retained := getattr(error, "retained_refs", None):

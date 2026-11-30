@@ -184,6 +184,38 @@ class MigrationFileTests(unittest.TestCase):
             if (destination / "b.txt").exists():
                 self.assertEqual((destination / "b.txt").read_bytes(), b"approved-b")
 
+    def test_fresh_directory_reports_verified_publication_before_stage_disposal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, target = root / "candidate", root / "installed"
+            source.mkdir()
+            (source / "SKILL.md").write_bytes(b"approved")
+            state = snapshot(source)
+            committed, at_disposal = [], []
+
+            def refuse_disposal(*args, **kwargs):
+                at_disposal.extend(committed)
+                raise OSError("fixture stage disposal failed")
+
+            with (
+                mock.patch.object(sbtd_migration_files, "discard_withdrawn_directory", side_effect=refuse_disposal),
+                self.assertRaises(RetainedObjectError) as caught,
+            ):
+                install_reference(
+                    {"path": str(source), "state": state}, target, ABSENT, scope=root,
+                    on_commit=committed.append,
+                )
+            self.assertEqual(at_disposal, committed)
+            witness, = committed
+            self.assertTrue(os.path.samestat(witness, target.lstat()))
+            self.assertEqual(snapshot(target), state)
+            retained, = caught.exception.retained_refs
+            stage = Path(retained["path"])
+            self.assertEqual(stage.parent, root)
+            self.assertNotEqual(stage, target)
+            self.assertEqual(retained["state"], state)
+            self.assertEqual((stage / "SKILL.md").read_bytes(), b"approved")
+
     def test_rejected_directory_readback_keeps_a_concurrent_user_edit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -196,6 +228,7 @@ class MigrationFileTests(unittest.TestCase):
             destination = project / "published"
             actual_snapshot = snapshot
             changed = False
+            committed = []
 
             def edit_after_copy(path):
                 nonlocal changed
@@ -210,9 +243,10 @@ class MigrationFileTests(unittest.TestCase):
                 ),
                 self.assertRaises(ContractError),
             ):
-                install_reference(reference, destination, ABSENT, scope=project)
+                install_reference(reference, destination, ABSENT, scope=project, on_commit=committed.append)
 
             self.assertTrue(changed)
+            self.assertEqual(committed, [])
             self.assertEqual((destination / "owned.txt").read_bytes(), b"user-edit")
 
     def test_unapproved_file_bytes_are_never_published_from_a_changed_candidate(self):
@@ -1902,6 +1936,47 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     self.assertEqual(path.read_bytes(), b"original")
                     self.assertEqual(capture_windows_permissions(path), descriptor)
 
+    def test_native_edit_reports_verified_publication_before_held_original_disposal(self):
+        import sbtd_retirement_permissions as permissions
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "selected.txt"
+            target.write_bytes(b"original")
+            before = snapshot(target)
+            raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
+            original_id = approved["expected_windows_identity"]
+            committed, at_disposal = [], []
+            delete = permissions._delete_handle
+
+            def refuse_original_disposal(handle, *, read_only):
+                if permissions._file_identity(handle) == original_id:
+                    at_disposal.extend(committed)
+                    raise OSError("fixture held-original disposal failed")
+                delete(handle, read_only=read_only)
+
+            with (
+                mock.patch.object(permissions, "_delete_handle", side_effect=refuse_original_disposal),
+                self.assertRaises(RetainedObjectError) as caught,
+            ):
+                write_file(
+                    target, b"published", before, scope=root, on_commit=committed.append,
+                    windows_permissions=raw, windows_mode=approved["expected_windows_mode"], **approved,
+                )
+            published_id = windows_file_identity(target)
+            self.assertNotEqual(published_id, original_id)
+            self.assertEqual(committed, [published_id])
+            self.assertEqual(at_disposal, committed)
+            self.assertEqual(target.read_bytes(), b"published")
+            self.assertEqual(capture_windows_permissions(target), raw)
+            retained, = caught.exception.retained_refs
+            held = Path(retained["path"])
+            self.assertNotEqual(held, target)
+            self.assertEqual(held.read_bytes(), b"original")
+            self.assertEqual(windows_file_identity(held), original_id)
+            self.assertEqual(retained["state"], before)
+
     def test_retains_held_original_on_acl_only_or_read_only_drift_after_publication(self):
         import ctypes
         from contextlib import contextmanager
@@ -1935,6 +2010,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 open_file = permissions._file
                 candidate_fd = None
                 published = False
+                committed = []
 
                 @contextmanager
                 def open_for_readback(path, access=0, *, share=7):
@@ -1977,7 +2053,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     ):
                         write_file(target, b"new", file_state(b"original"), scope=root,
                                    windows_permissions=descriptor, windows_mode=approved["expected_windows_mode"],
-                                   **approved)
+                                   on_commit=committed.append, **approved)
                 finally:
                     if security.value:
                         api.LocalFree(security)
@@ -1985,7 +2061,11 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 published_content = b"bad" if drift == "bytes" else b"new"
                 refs = {Path(ref["path"]): ref["state"] for ref in failure.exception.retained_refs}
                 held, = refs.keys() - {target}
-                self.assertEqual(refs, {held: file_state(b"original"), target: file_state(published_content)})
+                expected = {held: file_state(b"original")}
+                if affected == "published":
+                    expected[target] = file_state(published_content)
+                self.assertEqual(refs, expected)
+                self.assertEqual(committed, [windows_file_identity(target)] if affected == "held" else [])
                 self.assertEqual(target.read_bytes(), published_content)
                 require_private_directory(held.parent)
                 self.assertEqual(held.read_bytes(), b"original")

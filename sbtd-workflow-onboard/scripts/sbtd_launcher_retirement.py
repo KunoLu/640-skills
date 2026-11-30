@@ -9,7 +9,7 @@ from typing import Any, Collection, Mapping, Sequence
 from onboard_contracts import ContractError
 from sbtd_migration_files import _canonical, _is_reparse, read_file, require_private_directory, snapshot_with_mode
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
-from sbtd_upgrade_paths import path_contains, paths_overlap, same_file_entry
+from sbtd_upgrade_paths import path_contains, paths_overlap, relative_to_directory, same_file_entry
 
 _HOSTS = frozenset({"codex", "omp"})
 _HOME_SELECTORS = ("HOME", "USERPROFILE")
@@ -105,7 +105,6 @@ def launcher_domain_context(scope: Mapping[str, Any], environ: Mapping[str, str]
     from sbtd_cleanup_legacy import _domain_paths, _home
     from sbtd_omp_sources import _checked_profile, omp_config_root
 
-    home = _home(environ)
     host = scope["host"]
     configs = scope["configs"]
     role = f"{host}-mcp"
@@ -120,28 +119,51 @@ def launcher_domain_context(scope: Mapping[str, Any], environ: Mapping[str, str]
             not isinstance(sealed, dict) or set(sealed) - allowed
             or any(not isinstance(value, str) or "\0" in value for value in sealed.values())
             or not (sealed.get("HOME") or (os.name == "nt" and sealed.get("USERPROFILE")))
+            or (host == "codex" and not Path(sealed.get("CODEX_HOME", "")).is_absolute())
             or ("PI_CODING_AGENT_DIR" in sealed and not Path(sealed["PI_CODING_AGENT_DIR"]).is_absolute())
-            or _home(sealed) != home
+            or any(name in sealed and not Path(sealed[name]).is_absolute() for name in _HOME_SELECTORS)
         ):
             raise ContractError("launcher-scope-unproven", "the sealed launcher account or source context is invalid")
+        for name in _HOME_SELECTORS:
+            if name in sealed:
+                _canonical(Path(sealed[name]))
         context = sealed
+        home = _home(context)
     else:
+        home = _home(environ)
         context = {key: environ[key] for key in allowed if key in environ}
         if host == "codex":
             context["CODEX_HOME"] = str(primary.parent)
-        else:
-            # An explicitly selected named profile may differ from the ambient
-            # one. Resolve its exact path without searching profile directories.
+        elif host == "omp":
+            # Normalize the selected entry only. An unrelated ambient override
+            # cannot displace a physically identified native profile.
+            physical = _canonical(primary).resolve()
             config_root = omp_config_root(home, context)
-            if primary.is_relative_to(config_root):
-                parts = primary.relative_to(config_root).parts
-                profile = "" if parts == ("agent", "mcp.json") else (
-                    _checked_profile(parts[1])
-                    if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json") else None
-                )
-                if profile is not None:
-                    context["OMP_PROFILE"] = profile
-                    context.pop("PI_CODING_AGENT_DIR", None)
+            for candidate in (physical, primary):
+                parts = relative_to_directory(candidate, config_root)
+                if not parts or parts[-1] != "mcp.json":
+                    continue
+                parent = tuple(part.casefold() for part in parts[:-1])
+                if parent == ("agent",):
+                    profile = ""
+                elif len(parent) == 3 and parent[0] == "profiles" and parent[2] == "agent":
+                    try:
+                        profile = _checked_profile(parent[1])
+                    except ContractError:
+                        continue
+                    if not profile:
+                        continue
+                else:
+                    continue
+                native = {**context, "OMP_PROFILE": profile, "PI_CODING_AGENT_DIR": ""}
+                selected = Path(_domain_paths(host, home, native)[0]["path"])
+                if same_file_entry(primary, selected):
+                    context = native
+                    break
+            else:
+                if (override := context.get("PI_CODING_AGENT_DIR", "")).strip():
+                    if Path(override).expanduser().absolute() != primary.parent:
+                        raise ContractError("launcher-scope-unproven", "the selected OMP override is not proven")
     expected = _domain_paths(host, home, context)
     if len(configs) != len(expected) or any(
         not any(row["role"] == value["role"] and same_file_entry(Path(row["path"]), Path(value["path"]))

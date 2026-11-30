@@ -141,6 +141,28 @@ class SyncGitTests(unittest.TestCase):
             self.assertEqual(TaskSync(self.store).check("sync").method, "B")
         self.assertEqual(set(selected), {preferred})
 
+    @unittest.skipUnless(os.name == "posix", "POSIX operator Git shim")
+    def test_ordinary_task_sync_honors_shim_but_bounded_store_uses_native_git(self):
+        self.git("init", "-b", "main")
+        self.store.create("sync", body="任务", mode="lite", confirmed=True)
+        self.git("add", ".")
+        self.git("commit", "-m", "任务")
+        with tempfile.TemporaryDirectory() as raw:
+            tools = Path(raw).resolve()
+            shim = tools / "git"
+            witness = tools / "calls"
+            native = shlex.quote(native_git_argv(self.store.root)[0])
+            shim.write_text(f'#!/bin/sh\nprintf "call\\n" >> "$TEST_GIT_WITNESS"\nexec {native} "$@"\n', encoding="utf-8")
+            shim.chmod(0o700)
+            with mock.patch.dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                                 TEST_GIT_WITNESS=str(witness)):
+                self.assertEqual(TaskSync(self.store).check("sync").method, "B")
+                self.assertTrue(witness.is_file())
+                before = witness.read_bytes()
+                sealed = TaskStore(self.store.root, read_only=True, git_policy="bounded")
+                self.assertEqual(sealed.current_binding(), "main")
+                self.assertEqual(witness.read_bytes(), before)
+
     @unittest.skipUnless(os.name == "posix", "POSIX local SSH transport fixture")
     def test_task_sync_retains_explicit_transport_authentication(self):
         self.git("init", "-b", "main")

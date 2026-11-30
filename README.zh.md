@@ -153,6 +153,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` 只在 plan 可选，且必须位于所选 vault 内。apply 重试还可传入此前的 `--cleanup-receipt`。rollback 只在当前字节和权限仍与记录的退役后状态一致时恢复该资源。没有 `restore-retirement` 命令。
 
+如果注册退役前指向当时存在的启动器，回退还会复核该启动器。升级已将其移除时，保留退役状态和私有凭证；回退不会重装启动器。
+
 回退成功后保留回退回执。同一资源再次退役，须重新计划并确认新的计划 ID。未完成的回退或上次确认都不能授权再次写入。
 
 在 Windows 上，如果现有证据不足以回退本次选中的退役和普通清理两类操作，混合计划会在写入前停止。保留原文件；另选计划前请先阅读[限定范围的退役与单独清理](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)。

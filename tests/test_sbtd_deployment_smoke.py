@@ -36,6 +36,61 @@ def _private(path: Path) -> Path:
 
 
 class DeploymentSmokeTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows HOME and USERPROFILE semantics")
+    def test_windows_smoke_rejects_both_configured_home_roots(self):
+        from sbtd_deployment_smoke import require_project_smoke_roots
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home, profile, project, evidence = (
+                base / name for name in ("home", "profile", "project", "evidence")
+            )
+            for path in (home, profile, project, evidence):
+                path.mkdir()
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(profile)}):
+                require_project_smoke_roots((project,))
+                for root in (home, profile):
+                    with self.subTest(root=root.name):
+                        with self.assertRaises(ContractError) as caught:
+                            run_project_smoke(root, evidence)
+                        self.assertEqual(caught.exception.code, "unsafe-path")
+                        self.assertIn("must not be HOME", caught.exception.message)
+            self.assertEqual(list(evidence.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows case-sensitive directories")
+    def test_windows_smoke_refuses_case_distinct_excludes_file(self):
+        from onboard import GITIGNORE_PROBE_ERROR, gitignore_verdicts, project_git_environment
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            subprocess.run(
+                ["fsutil", "file", "setCaseSensitiveInfo", str(base), "enable"],
+                check=True, capture_output=True, timeout=30,
+            )
+            project, outside, home = base / "Project", base / "project", base / "home"
+            for path in (project, outside, home):
+                path.mkdir()
+            self.assertFalse(project.samefile(outside))
+            source = outside / "fixture-excludes"
+            local = project / source.name
+            for path in (source, local):
+                path.write_text("/probe-only\n", encoding="utf-8")
+            self.assertTrue(source.resolve().is_relative_to(project.resolve()))
+            env = project_git_environment(smoke=True)
+            env.update(HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(home))
+            with mock.patch.dict(os.environ, env, clear=True):
+                def git(*args):
+                    subprocess.run(native_git_argv(project, *args), env=env, check=True, timeout=10)
+
+                git("init", "--quiet", "--template=")
+                git("config", "core.excludesFile", str(source))
+                self.assertEqual(gitignore_verdicts(project, ("probe-only",), smoke=True), GITIGNORE_PROBE_ERROR)
+                git("config", "core.excludesFile", str(local))
+                verdicts = gitignore_verdicts(project, ("probe-only",), smoke=True)
+                self.assertIsInstance(verdicts, dict)
+                self.assertTrue(verdicts["probe-only"].ignored)
+            self.assertEqual(source.read_text(encoding="utf-8"), "/probe-only\n")
+
     def test_isolated_check_projects_seals_closed_projection(self):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw).resolve()
@@ -572,6 +627,20 @@ class BoundMigrationSmokeTests(unittest.TestCase):
                     run_project_smoke(root, evidence, context_paths=(manifest, applied))
             self.assertEqual(refused.exception.code, "unsafe-path")
             self.assertEqual(list(ancestor_git.iterdir()), [])
+
+    def test_directory_form_git_rejects_external_common_dir_before_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, evidence, manifest, applied = _applied_retained_project(base, git_repository=True)
+            external = base / "unselected-admin"
+            external.mkdir()
+            pointer = root / ".git/commondir"
+            pointer.write_text(str(external) + "\n", encoding="utf-8")
+            with mock.patch("sbtd_migration._project_revision", side_effect=AssertionError("unexpected Git query")):
+                with self.assertRaises(ContractError) as refused:
+                    run_project_smoke(root, evidence, context_paths=(manifest, applied))
+            self.assertEqual(refused.exception.code, "unsafe-path")
+            self.assertEqual(list(external.iterdir()), [])
 
     def test_bound_smoke_refuses_symlinked_repository_config(self):
         with tempfile.TemporaryDirectory() as directory:

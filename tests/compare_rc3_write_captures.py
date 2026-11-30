@@ -5,6 +5,11 @@ The only program put on the fixture PATH is native local Git. No host CLI, Graft
 npm, upstream fetch, deployment, or runtime probe is requested. For kernel-level
 network isolation, run the command inside an offline sandbox.
 
+Selected-host upgrade preserves existing Codex MCP bytes and writes only rules.
+Migration covers Codex-owned project routing removal, not deployment. Released
+rc.2 requires verified_runtime() before migration deployment; that path cannot
+run in this Graft-free fixture.
+
 Each version receives the same absolute paths and starting user tree. Retain raw
 commands, stdout, stderr, and measured path/byte/owner/mode inventories. Compare
 confirmed write responses, authorization inputs, user trees, and private originals.
@@ -35,11 +40,48 @@ RC2 = "d8b2191204e368035fd69544aa74c6600961a2f6"
 GLOBAL_RULES = "templates/agents/AGENTS.global.md"
 PROJECT_RULES = "templates/agents/AGENTS.project.md"
 PROJECT_IGNORE = "templates/project/.gitignore"
+TASK_RULES = "templates/skills/sbtd-task/SKILL.md"
+TASK_TOOLING = "templates/skills/sbtd-task/references/tooling.md"
+CODEX_CONFIG = ".codex/config.toml"
+CODEX_LEGACY_AGENT = ".codex/agents/trellis-implement.toml"
+CODEX_LEGACY_BYTES = b'name = "trellis-implement"\n'
+MANUAL_RETIREMENT = [
+    {"kind": "npm", "path": "<npm root -g>/@nanonets/graft", "command": "npm uninstall -g @nanonets/graft"},
+    {"kind": "telemetry", "path": "~/.graft/telemetry.json", "command": 'rm -i -- "$HOME/.graft/telemetry.json"'},
+]
 USER_RULES = b"# Existing operator rules\n"
 LEGACY_IDENTITY = b"name=dev01\ninitialized_at=2026-09-01T12:00:00\n"
 CASES = [(host, action) for host in ("codex", "omp") for action in ("init", "reset")] + [
-    (None, "upgrade"), (None, "migration"),
+    (None, "upgrade"), ("codex", "upgrade"), (None, "migration"), ("codex", "migration"),
 ]
+
+# Exact Graft-to-structural-evidence hunks: v2.2.0-rc.2 to
+# 116787985d24e706e6e653b491de23c88b5c2ee4 (after the DNT wording repair).
+# Entries are (zero-based start, line count, digest) for rc.2 and rc.3.
+TEMPLATE_EDITS = {
+    GLOBAL_RULES: (
+        ((32, 1, "2d8d0867a23cf89635dddb7c5da602e33fbf1991e2f01d7cead688b800a98c91"),
+         (32, 1, "a4d28a46c9e4f32ef6abdc6a1ae8f4b90fd25356fab224a2e45b88b5facc4c75")),
+    ),
+    PROJECT_RULES: (
+        ((48, 1, "d6d1ebd6cf6f742c28eb2cc60393ddc7ea23d391e801d2759c53e6a5b0b1c134"),
+         (48, 1, "2e57025e5de5faf7608031430cc5cde4b00ffa389a52a31f7d0d95da3b2db71d")),
+    ),
+    PROJECT_IGNORE: (
+        ((61, 1, "899effa6d3c9c24ec8385903973a3129d7e89e6214cb10dc5949b66bcaa0c254"),
+         (61, 1, "e50f33fbcf1bb60fa2f4df6dadd602114b5a500660da56c37bfeca73563e8631")),
+    ),
+    TASK_RULES: (
+        ((45, 1, "e763acc07baabd0e4cb3bef109d174be93c352c9612adc0ea0b3cbd02f1b7c97"),
+         (45, 1, "07267b76f5f3bfa08a83dddd43fa938caa7d5db346ce1305dfff7860e18acb4e")),
+    ),
+    TASK_TOOLING: (
+        ((22, 13, "bc8676d9ba96c83311f8fde851c344c21970cbf75d0192ed261cfe3721237f53"),
+         (22, 11, "d000f7350fa56446f7f0c349925c769a396b5298faa6213e8460362e9f053245")),
+        ((65, 1, "ac4ed771b21f37a93179ce5a5debe5b8f1676effc8378c69e6ab1fa1cfd4945a"),
+         (63, 1, "3806eb415cd3e017e9ed69dd5cf37a02a83303f09773de9ab1524990cd37938b")),
+    ),
+}
 
 
 def encode(value, *, canonical=False, indent=None):
@@ -122,7 +164,7 @@ def write(path, raw):
     return path
 
 
-def seed(work, action, released_ignore, git, env):
+def seed(work, host, action, released_ignore, git, env):
     for name in ("home", "project", "skills", "tmp", "vault", "evidence"):
         (work / name).mkdir(mode=0o700, parents=True)
     write(work / "home/.codex/config.toml", b'[mcp_servers.foreign]\ncommand = "inert-parity-tool"\n')
@@ -143,6 +185,8 @@ def seed(work, action, released_ignore, git, env):
             ".trellis/scripts/task.py": b"# inert generated legacy entrypoint\n",
             ".trellis/agents/implement.md": b"# generated agent\n",
         }
+        if host == "codex":
+            generated[CODEX_LEGACY_AGENT] = CODEX_LEGACY_BYTES
         for path, raw in generated.items():
             write(work / "project" / path, raw)
         write(legacy / ".template-hashes.json", encode({"__version": 2, "hashes": {
@@ -169,9 +213,22 @@ def absent_graft(document, cli, *, check=False):
         document["tools"].remove(tool)
 
 
-def normalize_copy(row, source, label):
-    require(row[3] == digest(source.read_bytes()), f"{label} does not match its versioned template")
-    row[3] = f"<measured {label}>"
+def rule_body(raw, relative, version):
+    """Return the non-allowlisted bytes after checking the exact versioned hunks."""
+    lines = raw.splitlines(keepends=True)
+    side = ("rc2", "rc3").index(version)
+    for pair in reversed(TEMPLATE_EDITS[relative]):
+        start, count, expected = pair[side]
+        require(digest(b"".join(lines[start:start + count])) == expected,
+                f"{version} {relative}: reviewed Graft rule hunk differs")
+        del lines[start:start + count]
+    return b"".join(lines)
+
+
+def normalize_copy(row, source, relative, version):
+    raw = source.read_bytes()
+    require(row[3] == digest(raw), f"{relative} does not match its versioned template")
+    row[3] = digest(rule_body(raw, relative, version))
 
 
 def setup_write(run, work, package, measured, version, host, action, before, released_ignore):
@@ -199,10 +256,7 @@ def setup_write(run, work, package, measured, version, host, action, before, rel
         names.update(("diagnose", "write-a-skill", "writing-great-skills", "to-prd", "to-issues"))
         expected = {
             "schema": "sbtd-retirement/1", "status": "reported", "items": [], "errors": [],
-            "manual": [
-                {"kind": "npm", "path": "<npm root -g>/@nanonets/graft", "command": "npm uninstall -g @nanonets/graft"},
-                {"kind": "telemetry", "path": "~/.graft/telemetry.json", "command": 'rm -i -- "$HOME/.graft/telemetry.json"'},
-            ],
+            "manual": MANUAL_RETIREMENT,
             "proof_gap": None, "evidence_descriptor": None,
             "retiring_launchers": [str(skills / PACKAGE / "scripts/sbtd_graft_entry.py")], "mode_scope": "lstat-imode",
             "replacement_roots": [str(skills / name) for name in sorted(names)],
@@ -219,7 +273,7 @@ def setup_write(run, work, package, measured, version, host, action, before, rel
         ("home", ".codex/AGENTS.md", GLOBAL_RULES), ("home", ".omp/agent/AGENTS.md", GLOBAL_RULES),
         ("project", "AGENTS.md", PROJECT_RULES),
     ):
-        normalize_copy(after[domain][relative], package / template, template)
+        normalize_copy(after[domain][relative], package / template, template, version)
         target = work / domain / relative
         backup = Path(next(row["backup"] for row in body["backups"] if row["target"] == str(target)))
         require(backup in {target.with_name(f"{target.name}.{date.date()}-1") for date in window},
@@ -241,18 +295,14 @@ def setup_write(run, work, package, measured, version, host, action, before, rel
         require((work / "project/.gitignore").read_bytes() == released_ignore and
                 after["project"][".gitignore"] == before["project"][".gitignore"], "reset rewrote an aligned rc.2 ignore file")
     else:
-        template = (package / PROJECT_IGNORE).read_bytes()
-        require(template == (released_ignore if version == "rc2" else released_ignore.replace(
-            b"# ---------- Graft ----------\n", "# ---------- 历史 Graft 数据 ----------\n".encode(), 1)),
-            "fresh ignore template differs beyond its historical Graft heading")
-        normalize_copy(after["project"][".gitignore"], package / PROJECT_IGNORE, PROJECT_IGNORE)
+        normalize_copy(after["project"][".gitignore"], package / PROJECT_IGNORE, PROJECT_IGNORE, version)
         require(after["skills"]["seo-geo/SKILL.md"] == before["skills"]["seo-geo/SKILL.md"], "init replaced a valid custom Skill")
     if action == "reset":
         require(after["skills"]["seo-geo/SKILL.md"] == file_row(package / "templates/skills/seo-geo/SKILL.md"),
                 "reset did not replace the valid custom Skill")
-    for relative in ("SKILL.md", "references/tooling.md"):
-        source = f"templates/skills/sbtd-task/{relative}"
-        normalize_copy(after["skills"][f"sbtd-task/{relative}"], package / source, source)
+    for relative in (TASK_RULES, TASK_TOOLING):
+        installed_name = relative.removeprefix("templates/skills/")
+        normalize_copy(after["skills"][installed_name], package / relative, relative, version)
     # Every installed Onboard entry must equal that version's staged package,
     # including directories, mode and owner; only then compare as versioned output.
     installed = {key: value for key, value in after["skills"].items()
@@ -265,14 +315,59 @@ def setup_write(run, work, package, measured, version, host, action, before, rel
     return body, after, raw_after, {}
 
 
-def upgrade_write(run, work, package, measured, version, before):
+def selected_codex_upgrade_scope(work, package):
+    config = work / "home" / CODEX_CONFIG
+    # The tag's renderer accepts absolute paths without running a runtime.
+    # Preserve the existing config; don't authorize the rendered Graft bytes.
+    runtime = {name: str(work / "unavailable-runtime" / name) for name in ("python", "node", "cli")}
+    return {
+        "id": "fixture-codex", "platform": "codex", "config_home": str(config.parent), "config": str(config),
+        "skills_roots": [], "runtime": runtime, "project_roots": [str(work / "project")],
+        # rc.2 needs exact package and launcher identity when no Skills root changes.
+        "onboard_root": str(package),
+    }
+
+
+def rc2_preserved_mcp(resources, package, host, baseline, before):
+    index = next(index for index, row in enumerate(resources) if row["target"] == host["config"])
+    resource = resources.pop(index)
+    state = {"type": "file", "checksum": before["home"][CODEX_CONFIG][3]}
+    launcher = str(package / "scripts/sbtd_graft_entry.py")
+    launcher_state = {"type": "file", "checksum": digest(Path(launcher).read_bytes())}
+    runtime = host["runtime"]
+    managed = {
+        "command": runtime["python"], "args": ["-E", "-s", launcher, "mcp", "--node", runtime["node"], "--entry", runtime["cli"]],
+        "env": {"DO_NOT_TRACK": "1", "DNT": "1"},
+    }
+    resource_id = digest(encode(["upgrade-host", host["config"]], canonical=True))
+    expected = {
+        "id": resource_id, "kind": "mcp", "target": host["config"],
+        "source": {"path": launcher, "state": None},
+        "host": {key: host[key] for key in ("id", "platform", "config_home", "config", "project_roots", "onboard_root")},
+        "before": state, "desired": None, "classification": "unknown-drift", "decision": "preserve",
+        "details": {
+            "package_root": str(package), "launcher": {"path": launcher, "state": launcher_state, "desired": launcher_state},
+            "launcher_source": {"path": launcher, "state": launcher_state}, "runtime": runtime,
+            "onboard_payload_digest": baseline["source"]["state"]["checksum"],
+            "managed_digest": digest(encode(managed, canonical=True)), "before_managed_digest": None,
+            "legacy": [], "legacy_discovered": True, "effective_inputs": [],
+        },
+    }
+    require(encode(resource, canonical=True) == encode(expected, canonical=True),
+            "released Codex preserve plan differs from the exact retired MCP renderer row")
+    return resource_id, state
+
+
+def upgrade_write(run, work, package, measured, version, host, before):
     vault = work / "vault"
     target = work / "home/.codex/AGENTS.md"
     plan_path = vault / "confirmation.json"
-    scope = write(work / "scope.json", encode({
-        # No host selection: this authorizes replacement of one ordinary rules file only.
-        "schema_version": 1, "agents_targets": [str(target)], "decisions": {str(target): "replace"},
-    }, canonical=True))
+    scope_data = {"schema_version": 1, "agents_targets": [str(target)], "decisions": {str(target): "replace"}}
+    codex = selected_codex_upgrade_scope(work, package) if host == "codex" else None
+    if codex is not None:
+        scope_data["hosts"] = [codex]
+        scope_data["decisions"][codex["config"]] = "preserve"
+    scope = write(work / "scope.json", encode(scope_data, canonical=True))
     envelope, _ = run("plan", ["upgrade", "--phase", "plan", "--scope", str(scope), "--backup-root", str(vault),
                                "--output", str(plan_path), "--json"])
     plan = envelope["plan"]
@@ -282,7 +377,9 @@ def upgrade_write(run, work, package, measured, version, before):
     require(payload["baseline"] == binding and payload["status"] == "planned" and payload["backup_root"] == str(vault)
             and envelope["plan_path"] == str(plan_path) and plan_path.read_bytes() == encode(plan, canonical=True),
             "upgrade confirmation is not bound to the measured package and saved plan")
-    resource, = payload["resources"]
+    resources = payload["resources"][:]
+    preserved_mcp = rc2_preserved_mcp(resources, package, codex, binding, before) if codex and version == "rc2" else None
+    resource, = resources
     desired = {"type": "file", "checksum": digest((package / GLOBAL_RULES).read_bytes())}
     require((resource["kind"], resource["target"], resource["decision"], resource["desired"]) ==
             ("agents", str(target), "replace", desired), "upgrade plan did not select the sole approved AGENTS write")
@@ -295,6 +392,17 @@ def upgrade_write(run, work, package, measured, version, before):
     require(body["receipt_path"] == str(saved) and saved.read_bytes() == encode(body, canonical=True)
             and receipt["plan_id"] == plan_id and receipt["baseline_id"] == binding["baseline_id"]
             and body["status"] == receipt["status"] == "complete", "upgrade returned an unbound completion receipt")
+    if preserved_mcp is not None:
+        resource_id, state = preserved_mcp
+        index = next(i for i, row in enumerate(receipt["resources"]) if row["id"] == resource_id)
+        same(receipt["resources"].pop(index), {
+            "id": resource_id, "kind": "mcp", "target": codex["config"], "decision": "preserve",
+            # The isolated executor reads before from canonical plan JSON;
+            # after and mechanical_after are fresh, ordered snapshots.
+            "result": "preserved", "before": {"checksum": state["checksum"], "type": "file"}, "desired": None, "after": state,
+            "mechanical_after": state, "mechanical_before": {"type": "absent", "checksum": None},
+            "backup_ref": None, "created_parents": [], "reason": None, "mutated": False,
+        }, "released Codex preserve receipt")
     row, = receipt["resources"]
     require((vault / f"upgrade-plan-{plan_id}.json").read_bytes() == plan_path.read_bytes(),
             "the executor did not save the exact confirmed plan")
@@ -314,10 +422,10 @@ def upgrade_write(run, work, package, measured, version, before):
         expected = {"schema": "sbtd-retirement/1", "purpose": "upgrade", "stop": False,
                     "stop_reason": None, "global_effects": [], "proof_gap": None,
                     "disclosure": "Removing a host configuration entry affects every project that uses this host account. The displayed plan is the confirmation for that global effect. Entries without write authority are not deleted by name.",
-                    "candidates": [], "blocked": [], "preserved": [], "manual": []}
+                    "candidates": [], "blocked": [], "preserved": [], "manual": MANUAL_RETIREMENT if codex else []}
         require(receipt.pop("graftRetirement") == payload["graftRetirement"] == expected,
-                "hostless upgrade reported a retirement effect")
-        require(payload["scope"].pop("retirement_evidence") == [], "hostless upgrade selected retirement evidence")
+                "fixture upgrade reported a retirement effect")
+        require(payload["scope"].pop("retirement_evidence") == [], "fixture upgrade selected retirement evidence")
         attempt = row.pop("attempt_id")
         require(re.fullmatch(r"[a-f0-9]{64}", attempt) is not None, "invalid upgrade write attempt binding")
         intent = intent.with_name(f"{intent.stem}-{attempt}.json")
@@ -343,14 +451,15 @@ def upgrade_write(run, work, package, measured, version, before):
     after = user_tree(work)
     require({key for key in before["home"] | after["home"] if before["home"].get(key) != after["home"].get(key)} ==
             {".codex/AGENTS.md"} and all(before[key] == after[key] for key in ("project", "skills", "tmp")),
-            "hostless upgrade changed more than its sole confirmed user target")
+            "upgrade changed more than its sole confirmed user target")
     raw_after = encode(after, indent=2)
-    normalize_copy(after["home"][".codex/AGENTS.md"], package / GLOBAL_RULES, GLOBAL_RULES)
+    normalize_copy(after["home"][".codex/AGENTS.md"], package / GLOBAL_RULES, GLOBAL_RULES, version)
     # The full baseline is compared to this build's independent inventory above.
     # Compare everything else in the plan, including its resource, scope and domains.
     payload["baseline"] = "<measured package inventory>"
     payload.pop("graftRetirement", None)
     plan["plan_id"] = "<confirmed plan>"
+    payload["resources"] = resources
     resource["source"]["state"] = resource["desired"] = row["desired"]
     changed, = resource["details"]["changed"]
     require(changed["desired_sha256"] == desired["checksum"] and
@@ -360,7 +469,7 @@ def upgrade_write(run, work, package, measured, version, before):
                                   "receiptMode": stat.S_IMODE(saved.stat().st_mode)}
 
 
-def migration_write(run, work, measured, version, before):
+def migration_write(run, work, measured, version, host, before):
     project, vault, evidence = (work / name for name in ("project", "vault", "evidence"))
     envelope, planned = run("plan", ["migration", "--phase", "plan", "--projects-root", str(project),
                                      "--backup-root", str(vault), "--custodian", "fixture-custodian", "--json"], canonical=True)
@@ -371,13 +480,16 @@ def migration_write(run, work, measured, version, before):
     record, = payload["projects"]
     operations = {row["resource_id"]: row for row in record["private_operations"] if row["phase"] == "apply"}
     expected_targets = {str(project / name) for name in (".gitignore", ".sbtd/developer")}
+    expected_platforms = ["codex"] if host == "codex" else []
+    if host == "codex":
+        expected_targets.add(str(project / CODEX_LEGACY_AGENT))
     require(envelope["manifest_id"] == manifest_id and envelope["status"] == "planned" and
             encode(payload["tool_versions"], canonical=True) == encode(measured["migrationRuntime"], canonical=True)
             and payload["backup_root"] == str(vault) and
             payload["deployment"] is None and not payload["shared_operations"] and record["root"] == str(project) and
-            record["platforms"] == [] and {row["target"] for row in operations.values()} == expected_targets
+            record["platforms"] == expected_platforms and {row["target"] for row in operations.values()} == expected_targets
             and not any(row["phase"] == "deploy" for row in record["private_operations"]),
-            "expected a deployment-less migration with only two local writes")
+            "expected a deployment-less migration with only its selected local writes")
     require((payload["tool_versions"].get("graft") == "0.29.0") if version == "rc2" else
             ("graft" not in payload["tool_versions"]), "unexpected migration runtime contract")
     require(re.fullmatch(r"runtime-sha256:[a-f0-9]{64}", payload["tool_versions"]["onboard"]) is not None,
@@ -402,24 +514,32 @@ def migration_write(run, work, measured, version, before):
             set(row["resource_id"] for row in rows) == set(operations) and not result["shared_results"],
             "wrong migration resource set")
     backups = {}
+    expected_originals = {".gitignore"}
+    if host == "codex":
+        expected_originals.add(CODEX_LEGACY_AGENT)
     for row in rows:
         operation = operations[row["resource_id"]]
         target = Path(operation["target"])
-        require(row["status"] == "succeeded" and row["operation_ids"] == [operation["operation_id"]] and
-                row["after"] == {"type": "file", "checksum": digest(target.read_bytes())},
-                "migration result is not bound to the written file")
+        relative = target.relative_to(project).as_posix()
+        if relative == CODEX_LEGACY_AGENT:
+            require(operation["change"] == {"kind": "remove"} and not target.exists(),
+                    "migration did not remove the hash-claimed Codex routing file")
+            live_state = {"type": "absent", "checksum": None}
+        else:
+            live_state = {"type": "file", "checksum": digest(target.read_bytes())}
+        require(row["status"] == "succeeded" and row["operation_ids"] == [operation["operation_id"]]
+                and row["after"] == live_state, "migration result is not bound to the actual file state")
         if (ref := row["backup_ref"]) is not None:
             original = vault / manifest_id / "apply" / row["resource_id"]
             require(ref["path"] == str(original) and ref["state"] == row["before"] and
-                    file_row(original) == before["project"][target.name],
-                    "migration original bytes or mode changed")
-            backups[target.name] = file_row(original)
+                    file_row(original) == before["project"][relative], "migration original bytes or mode changed")
+            backups[relative] = file_row(original)
             ref["path"] = str(vault / "<bound-manifest>" / "apply" / original.name)
     legacy = project / ".trellis"
     original = vault / manifest_id / "originals" / digest(str(legacy).encode())
     preserved = tree(original)
     require(preserved == tree(legacy), "retained migration tree differs from its live original")
-    require(set(backups) == {".gitignore"}, "migration did not retain the existing ignore file")
+    require(set(backups) == expected_originals, "migration did not retain every existing confirmed file")
     require((project / ".sbtd/developer").read_bytes() == b"name=dev01\n", "migration did not write the selected identity")
     for row in (result, body):
         row["manifest_id"] = "<sealed manifest>"
@@ -430,7 +550,8 @@ def migration_write(run, work, measured, version, before):
     after = user_tree(work)
     require({key for key in before["project"] | after["project"]
              if before["project"].get(key) != after["project"].get(key)} ==
-            {".gitignore", ".sbtd", ".sbtd/developer"} and all(before[key] == after[key] for key in ("home", "skills", "tmp")),
+            ({".gitignore", ".sbtd", ".sbtd/developer"} | (expected_originals - {".gitignore"}))
+            and all(before[key] == after[key] for key in ("home", "skills", "tmp")),
             "migration changed something outside the declared project writes")
     payload["created_at"] = "<measured plan time>"
     payload["tool_versions"] = {"onboard": "<measured runtime>"}
@@ -461,6 +582,7 @@ def snapshot_worktree(git, package):
     for raw in sorted(set(files.split(b"\0")) - {b""}):
         relative = Path(os.fsdecode(raw)).relative_to(PACKAGE)
         source = ROOT / PACKAGE / relative
+        require(source.resolve() == source, f"candidate source passes through a link: {relative}")
         try:
             info = source.lstat()
         except FileNotFoundError:
@@ -479,7 +601,7 @@ def write_parity(output, candidate_ref):
     require(git is not None, "native Git must be available in the system search path")
     require(local_git(git, "rev-parse", "v2.2.0-rc.2^{commit}").decode().strip() == RC2,
             "local v2.2.0-rc.2 tag must identify the released commit")
-    commit = local_git(git, "rev-parse", "--verify", f"{candidate_ref or 'HEAD'}^{{commit}}").decode().strip()
+    commit = local_git(git, "rev-parse", "--verify", "--end-of-options", f"{candidate_ref or 'HEAD'}^{{commit}}").decode().strip()
     released_ignore = local_git(git, "show", f"{RC2}:{PACKAGE}/{PROJECT_IGNORE}")
     (output / "sources.json").write_bytes(encode({"rc2": RC2, "candidateCommit": commit,
         "candidateSource": "git archive" if candidate_ref else "tracked and unignored worktree files",
@@ -509,7 +631,7 @@ def write_parity(output, candidate_ref):
                 label = f"{host}-{action}" if host is not None else action
                 folder = out / label
                 folder.mkdir()
-                seed(work, action, released_ignore, search / "git", env)
+                seed(work, host, action, released_ignore, search / "git", env)
                 before = user_tree(work)
                 (folder / "before-tree.json").write_bytes(encode(before, indent=2))
                 if (host, action) == CASES[0]:
@@ -528,12 +650,12 @@ def write_parity(output, candidate_ref):
                     return capture(folder, name, [*cli, *arguments], work=work, env=env, **formatting)
 
                 try:
-                    if host is not None:
+                    if action in ("init", "reset"):
                         stdout, after, raw, retained = setup_write(run, work, package, measured, version, host, action, before, released_ignore)
                     elif action == "upgrade":
-                        stdout, after, raw, retained = upgrade_write(run, work, package, measured, version, before)
+                        stdout, after, raw, retained = upgrade_write(run, work, package, measured, version, host, before)
                     else:
-                        stdout, after, raw, retained = migration_write(run, work, measured, version, before)
+                        stdout, after, raw, retained = migration_write(run, work, measured, version, host, before)
                 finally:
                     # Keep actual post-state even if a decoder or comparison rejects it.
                     (folder / "after-tree.json").write_bytes(encode(user_tree(work), indent=2))

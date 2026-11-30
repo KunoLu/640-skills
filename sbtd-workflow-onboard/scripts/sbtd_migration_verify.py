@@ -75,6 +75,7 @@ _GENUINE_MODES = frozenset({"full-stack", "smoke-only", "backend-only"})
 ONBOARD_CLI_SMOKE_SCHEMA = "sbtd-onboard-cli-smoke-1"
 ONBOARD_CLI_SMOKE_BOUND_SCHEMA = "sbtd-onboard-cli-smoke-2"
 _ONBOARD_CLI_PYTHON_FLAGS = ("-I", "-B", "-X", "utf8")
+_ONBOARD_CLI_ENTRYPOINT = len(_ONBOARD_CLI_PYTHON_FLAGS) + 3
 ONBOARD_CLI_BOOTSTRAP = (
     "import os,runpy,sys;sys.argv=sys.argv[1:];"
     "sys.path.insert(0,os.path.dirname(sys.argv[0]));"
@@ -828,17 +829,22 @@ def _matches_onboard_cli_command(
         or not historical and command[0] != sys.executable
     ):
         return False
-    if historical and context_paths is not None and len(command) >= 4:
+    expected = onboard_cli_smoke_command(root, context_paths=context_paths, executable=command[0])
+    if len(command) != len(expected):
+        return False
+    if historical and context_paths is not None:
         recorded_paths = (command[-3], command[-1])
+        script = command[_ONBOARD_CLI_ENTRYPOINT]
         try:
-            for path in recorded_paths:
+            for path in (*recorded_paths, script):
                 contracts._is_normalized_absolute_path(path)
         except ValueError:
             return False
-        context_paths = (Path(recorded_paths[0]), Path(recorded_paths[1]))
-        if context_paths[0] == context_paths[1]:
+        if Path(recorded_paths[0]) == Path(recorded_paths[1]) or Path(script).parts[-2:] != ("scripts", "onboard.py"):
             return False
-    if command != onboard_cli_smoke_command(root, context_paths=context_paths, executable=command[0]):
+        expected[-3], expected[-1] = recorded_paths
+        expected[_ONBOARD_CLI_ENTRYPOINT] = script
+    if command != expected:
         return False
     # The checksum-bound report retains the original invocation. No path
     # found in that invocation is opened, even when the caller uses copies.
@@ -1036,6 +1042,7 @@ def validate_deployment_reports(
         for path, value in decoded.items()
         if isinstance(value, dict)
         and value.get("schemaVersion") in (1, 2)
+        and {"repository", "reports"} <= value.keys()
     }
     claimed: set[str] = set()
     if cli_smoke:
@@ -1346,11 +1353,14 @@ def verify_migration(
     }
     contracts.validate_declared_bindings(manifest, documents, raw_documents)
     legacy_ops = migration._legacy_deploy_operations(manifest)
+    if not legacy_ops and (post_write_attestation is not None or previous_deployment_evidence):
+        _fail("inapplicable-historical-proof", "historical proof options only apply to an archived Graft deployment")
     contracts._bind_success_gate(deployment, {"succeeded"})
     legacy_by_id = {operation["resource_id"]: operation for operation in legacy_ops}
     legacy_observations: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any]]] = {}
     followup_issues: dict[str, str] = {}
     archive_limits: list[str] = []
+    historical_ignore_issues: dict[str, str] = {}
     no_touch_refs = migration._validate_context(
         manifest_path,
         manifest,
@@ -1359,6 +1369,7 @@ def verify_migration(
         readonly_legacy=True,
         followup_issues=followup_issues,
         historical_limits=archive_limits,
+        historical_ignore_issues=historical_ignore_issues,
     )
     migration._check_source_backups(manifest)
     stage_results = {
@@ -1371,6 +1382,8 @@ def verify_migration(
     )
     failed_roots.update(root for root, status in followup_issues.items() if status == "failed")
     blocked_roots.update(root for root, status in followup_issues.items() if status == "blocked")
+    failed_roots.update(root for root, status in historical_ignore_issues.items() if status == "failed")
+    blocked_roots.update(root for root, status in historical_ignore_issues.items() if status == "blocked")
 
     def observe_target(path: Path) -> dict[str, Any]:
         return snapshot(_historical_target(path) if legacy_ops else path)
@@ -1420,6 +1433,18 @@ def verify_migration(
             failed_roots.add(project["root"])
         except OSError:
             failed_roots.add(project["root"])
+
+    profile_issue = None
+    if (payload.get("followup") or {}).get("retirement") is not None:
+        from sbtd_deployment import _require_published_followup_profile_clear
+
+        try:
+            _require_published_followup_profile_clear(payload, stage_results["deploy"])
+        except contracts.ContractError as error:
+            if error.code != "retirement-required":
+                raise
+            profile_issue = " The bound OMP profile has a launcher dependency or could not be safely observed."
+            failed_roots.update(project["root"] for project in payload["projects"])
 
     cleanup_dependents: dict[str, set[str]] = {}
     for operation in payload["shared_operations"]:
@@ -1582,6 +1607,14 @@ def verify_migration(
             next_step = _NO_WRITE
         else:
             reason, next_step = _PROJECT_OUTCOME[status]
+        if root in historical_ignore_issues:
+            reason += (
+                " Required historical ignore protection is missing."
+                if historical_ignore_issues[root] == "failed"
+                else " Historical ignore protection could not be safely observed."
+            )
+        if profile_issue is not None:
+            reason += profile_issue
         if root in followup_issues:
             reason += (
                 " A retained predecessor resource differs from its recorded outcome."
@@ -1656,6 +1689,7 @@ def verify_migration(
     provenance = migration._require_reconciliation_provenance(manifest, deployment)
     if status == "verified" and track_freshness:
         from sbtd_migration_plan import _refresh_followup_retirement
+        from sbtd_deployment import _require_followup_retirement_open, _require_published_followup_profile_clear
 
         _refresh_followup_retirement(manifest)
         provenance += no_touch_refs
@@ -1665,9 +1699,12 @@ def verify_migration(
         migration._check_stage_backups(stage_results)
         for target, state in observed_states.items():
             migration._check_reference({"path": target, "state": state})
+        _require_published_followup_profile_clear(payload, stage_results["deploy"])
         for project in deployment["payload"]["projects"]:
             for reference in project["report_refs"]:
                 migration._check_reference(reference)
     for reference in provenance:
         migration._check_reference(reference)
+    if status == "verified" and track_freshness:
+        _require_followup_retirement_open(payload)
     return envelope, _VERIFY_EXIT[status]

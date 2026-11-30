@@ -153,6 +153,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` is optional on plan and must stay inside the selected vault. Apply may also pass the previous `--cleanup-receipt` for a retry. Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command.
 
+If a retired registration originally pointed to an existing launcher, rollback also checks that launcher. When an upgrade has removed it, leave the registration retired and keep the private evidence. Rollback does not reinstall the launcher.
+
 After a successful rollback, retain the rollback receipt. Start a new plan and confirm its new ID before retiring the same resource again. An unfinished rollback or an old confirmation does not authorize another write.
 
 Windows blocks a mixed cleanup before writing if the selected retirement and ordinary cleanup cannot both be rolled back from the available evidence. Keep the original files; see [scoped retirement and separate cleanup](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment) before choosing a different plan.

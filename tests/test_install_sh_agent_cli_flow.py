@@ -709,6 +709,35 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def test_bash_required_setup_inputs_precede_cli_or_mcp_writes(self) -> None:
         self.assert_required_setup_inputs_before_optional_writes(self.run_installer)
 
+    def assert_legacy_external_identity_precedes_optional_writes(self, run) -> None:
+        skills = self.root / "selected-skills"
+        original = b"---\nname: user-owned\n---\nPreserve this different Skill.\n"
+        legacy = skills / "diagnose" / "SKILL.md"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(original)
+        (self.state_dir / "playwright-applicable").touch()
+        for action in ("init", "reset"):
+            with self.subTest(action=action):
+                self.log_path.unlink(missing_ok=True)
+                completed = run(action=action, global_skills_dir=skills, no_mcp=False, user_input="1\n")
+                self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                self.assertIn("legacy Skill identity conflict: expected diagnose, found user-owned", completed.stderr)
+                self.assertEqual(self.modes(), ["check-agent-cli", "check-projects"])
+                self.assertFalse((self.state_dir / "agent").exists())
+                self.assertFalse((self.state_dir / "npm").exists())
+                self.assertNotIn("mcp add", completed.stdout)
+                self.assertEqual(legacy.read_bytes(), original)
+                self.assertFalse((skills / "diagnosing-bugs").exists())
+
+        self.log_path.unlink()
+        project_only = run(projects_only=True, global_skills_dir=skills)
+        self.assertEqual(project_only.returncode, 0, project_only.stderr or project_only.stdout)
+        self.assertIn("install-playwright-cli", self.modes())
+        self.assertEqual(legacy.read_bytes(), original)
+
+    def test_bash_legacy_external_identity_precedes_optional_writes(self) -> None:
+        self.assert_legacy_external_identity_precedes_optional_writes(self.run_installer)
+
     def assert_caveman_overlap_before_optional_writes(self, run) -> None:
         skills = self.root / "skills"
         rules = skills / "caveman" / "AGENTS.md"
@@ -1309,12 +1338,14 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         )
         self.assert_reset_overlap_blocked(completed, config)
 
-    def menu_overlap_fixture(self, environment: dict[str, str]) -> tuple[Path, Path]:
+    def menu_overlap_fixture(
+        self, environment: dict[str, str], name: str = "diagnosing-bugs",
+    ) -> tuple[Path, Path]:
         skills = self.root / "menu-skills"
-        home = skills / "diagnosing-bugs" / "fixture-home"
+        home = skills / name / "fixture-home"
         home.mkdir(parents=True)
         active = self.root / "selected-omp" / "agent"
-        active.mkdir(parents=True)
+        active.mkdir(parents=True, exist_ok=True)
         for name in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_FILES"):
             environment.pop(name, None)
         environment.update(
@@ -1377,29 +1408,71 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         self.assertFalse(config.parent.exists())
 
+    def assert_init_menu_respects_skill_write_set(self, run, environment) -> None:
+        for name, rootless in (("diagnosing-bugs", True), ("project-validation", False)):
+            skills, config = self.menu_overlap_fixture(environment, name)
+            installed = skills / name / "SKILL.md"
+            for valid in (False, True):
+                with self.subTest(name=name, rootless=rootless, valid=valid):
+                    body = f"---\nname: {name if valid else 'wrong-name'}\n---\nLocal payload.\n".encode()
+                    installed.write_bytes(body)
+                    self.log_path.unlink(missing_ok=True)
+                    completed = run(skills, rootless)
+                    if not valid:
+                        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                        self.assertIn("overlaps installation target", completed.stderr)
+                        self.assertIn(repr(str(config)), completed.stderr)
+                        self.assertFalse(config.parent.exists())
+                        self.assertNotIn("init", self.modes())
+                    else:
+                        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                        self.assertEqual(json.loads(config.read_bytes())["mcpServers"]["chrome-devtools"]["command"], "npx")
+                        self.assertIn("init", self.modes())
+                    self.assertEqual(installed.read_bytes(), body)
+
+    def test_bash_init_menu_respects_skill_write_set(self) -> None:
+        self.assert_init_menu_respects_skill_write_set(
+            lambda skills, rootless: self.run_installer(
+                platform="oh-my-pi", global_skills_dir=skills, rootless=rootless,
+                no_mcp=False, user_input="1\n",
+            ),
+            self.env,
+        )
+
+    def run_powershell_omp_menu(self, runtime, environment, skills, rootless=False, *, action="init"):
+        # Windows PowerShell may initialize $HOME from a native profile lookup.
+        return subprocess.run(
+            [runtime, "-NoProfile", "-Command", """
+$ErrorActionPreference = 'Stop'
+Set-Variable -Name HOME -Value $env:HOME -Force
+$scope = @{}
+if ($env:FIXTURE_PROJECT) { $scope.ProjectsRoot = $env:FIXTURE_PROJECT }
+& $env:FIXTURE_INSTALL_PS1 -SourceRoot $env:FIXTURE_SOURCE_ROOT -Platform 'oh-my-pi' @scope `
+  -GlobalSkillsDir $env:FIXTURE_SKILLS -Action $env:FIXTURE_ACTION -SkipProjectAgents -Yes -NoColor
+exit $LASTEXITCODE
+"""],
+            input="1\n", env={
+                **environment,
+                "FIXTURE_INSTALL_PS1": str(INSTALL_PS1), "FIXTURE_SOURCE_ROOT": str(SOURCE_ROOT),
+                "FIXTURE_PROJECT": "" if rootless else str(self.project_root),
+                "FIXTURE_SKILLS": str(skills), "FIXTURE_ACTION": action,
+            },
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+        )
+
+    def test_powershell_init_menu_respects_skill_write_set(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_init_menu_respects_skill_write_set(
+            lambda skills, rootless: self.run_powershell_omp_menu(runtime, environment, skills, rootless),
+            environment,
+        )
+
     def test_powershell_reset_rejects_absent_menu_destination_and_writes_bom_free_json(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
         skills, config = self.menu_overlap_fixture(environment)
-        environment.update(
-            FIXTURE_INSTALL_PS1=str(INSTALL_PS1), FIXTURE_SOURCE_ROOT=str(SOURCE_ROOT),
-            FIXTURE_PROJECT=str(self.project_root),
-        )
         for skill_root in (skills, self.root / "safe-skills"):
             with self.subTest(skill_root=skill_root):
-                environment["FIXTURE_SKILLS"] = str(skill_root)
-                # Windows PowerShell may initialize $HOME from a native profile lookup.
-                completed = subprocess.run(
-                    [runtime, "-NoProfile", "-Command", """
-$ErrorActionPreference = 'Stop'
-Set-Variable -Name HOME -Value $env:HOME -Force
-& $env:FIXTURE_INSTALL_PS1 -SourceRoot $env:FIXTURE_SOURCE_ROOT -Platform 'oh-my-pi' `
-  -ProjectsRoot $env:FIXTURE_PROJECT -GlobalSkillsDir $env:FIXTURE_SKILLS `
-  -Action reset -SkipProjectAgents -Yes -NoColor
-exit $LASTEXITCODE
-"""],
-                    input="1\n", env=environment, capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=60, check=False,
-                )
+                completed = self.run_powershell_omp_menu(runtime, environment, skill_root, action="reset")
                 if skill_root == skills:
                     self.assertNotEqual(completed.returncode, 0, completed.stdout)
                     self.assertIn(repr(str(config)), completed.stdout)
@@ -2005,6 +2078,12 @@ exit $LASTEXITCODE
     def test_powershell_required_setup_inputs_precede_cli_or_mcp_writes(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
         self.assert_required_setup_inputs_before_optional_writes(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+        )
+
+    def test_powershell_legacy_external_identity_precedes_optional_writes(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_legacy_external_identity_precedes_optional_writes(
             lambda **options: self.run_powershell_installer(runtime, environment, **options),
         )
 

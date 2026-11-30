@@ -2886,12 +2886,26 @@ def _smoke_git_config_scope(root: Path) -> bool:
     """Reject linked config files before Git loads repository settings for smoke."""
     from onboard_contracts import ContractError
     from sbtd_migration_files import _canonical, _lstat, read_file
+    from sbtd_upgrade_paths import path_contains
 
     def pointer(path: Path, prefix: str = "") -> str:
         line = read_file(path).decode("utf-8").rstrip("\r\n")
         if not line.startswith(prefix) or not line[len(prefix):] or any(c in line for c in "\r\n\0"):
             raise ValueError("invalid Git administration pointer")
         return line[len(prefix):]
+
+    def destination(base: Path, value: str) -> Path:
+        # Standard gitfiles can ascend from a verified directory. Never collapse
+        # a name followed by "..": a link there could change Git's destination.
+        path = Path(value)
+        entered = False
+        for part in path.parts:
+            if part == "..":
+                if entered:
+                    raise ValueError("ambiguous Git administration pointer")
+            elif part != path.anchor:
+                entered = True
+        return _canonical(Path(os.path.abspath(base / path)))
 
     try:
         dotgit = _canonical(root / ".git")
@@ -2900,20 +2914,23 @@ def _smoke_git_config_scope(root: Path) -> bool:
             # A non-Git fixture must not become an implicit child of another checkout.
             return all(_lstat(parent / ".git") is None for parent in root.parents)
         if stat.S_ISDIR(info.st_mode):
-            admin = common = dotgit
+            admin = dotgit
         elif stat.S_ISREG(info.st_mode):
-            admin = _canonical(Path(os.path.abspath(root / pointer(dotgit, "gitdir: "))))
-            common = admin
-            if not admin.is_relative_to(root):
-                back = pointer(_canonical(admin / "gitdir"))
-                if not (admin / back).samefile(dotgit):
-                    return False
-            if _lstat(_canonical(admin / "commondir")) is not None:
-                common = _canonical(Path(os.path.abspath(admin / pointer(admin / "commondir"))))
-                if admin.parent.name != "worktrees" or not common.samefile(admin.parent.parent):
+            admin = destination(root, pointer(dotgit, "gitdir: "))
+            if not path_contains(admin, root):
+                registered = destination(admin, pointer(_canonical(admin / "gitdir")))
+                if not registered.samefile(dotgit):
                     return False
         else:
             return False
+        common = admin
+        if _lstat(_canonical(admin / "commondir")) is not None:
+            common = destination(admin, pointer(admin / "commondir"))
+            if not path_contains(common, root) and (
+                stat.S_ISDIR(info.st_mode) or admin.parent.name != "worktrees"
+                or not common.samefile(admin.parent.parent)
+            ):
+                return False
         git = Path(native_git_argv(root)[0])
         # Linked-worktree identity verification also queries its main checkout.
         for path in dict.fromkeys((common / "config", common / "config.worktree",
@@ -2984,6 +3001,7 @@ def gitignore_verdicts(
         top, common, local_excludes = map(Path, locations)
         from onboard_contracts import ContractError
         from sbtd_migration_files import _canonical
+        from sbtd_upgrade_paths import path_contains
         try:
             if not top.samefile(project_root) or str(local_excludes) != str(common / "info/exclude"):
                 return GITIGNORE_PROBE_ERROR
@@ -3009,9 +3027,11 @@ def gitignore_verdicts(
                 return GITIGNORE_PROBE_ERROR
             try:
                 physical = candidate.resolve()
-            except (OSError, RuntimeError):
-                return GITIGNORE_PROBE_ERROR
-            if not physical.is_relative_to(project_root):
+                if not physical.is_relative_to(project_root) or (
+                    os.name == "nt" and not path_contains(physical, project_root)
+                ):
+                    return GITIGNORE_PROBE_ERROR
+            except (ContractError, OSError, RuntimeError):
                 return GITIGNORE_PROBE_ERROR
             excludes = str(physical)
         config_args = ("-c", f"core.excludesFile={excludes}")
@@ -7650,6 +7670,12 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
         _check_installer_caveman_overlap(skills_root, [
             op.target for op in operations if not op.same_location
         ])
+        failures = external_migration_identity_failures(build_external_migration_plan(args))
+        if failures:
+            print("External mattpocock migration blocked before installation:", file=sys.stderr)
+            for item in failures:
+                print(f"- {item['target']}: {item['error']}", file=sys.stderr)
+            return 2
         selected = (
             external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
             if action == "reset" else missing_required_external_skills(args)
@@ -7666,6 +7692,7 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
 def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
     from onboard_contracts import ContractError
+    from sbtd_upgrade_paths import path_contains, paths_overlap
 
     args = build_parser().parse_args(["plan", *argv])
     if args.platform == "codex":
@@ -7690,28 +7717,45 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
     except (ContractError, OSError, RuntimeError, ValueError) as error:
         print(f"{error} No configuration was written.", file=sys.stderr)
         return 2
-    if args.action != "reset":
-        return 0
-    from sbtd_upgrade_paths import path_contains
+    action = args.action or "init"
     try:
         physical_target = target.resolve()
     except (OSError, RuntimeError):
         print("The MCP destination cannot be resolved safely. No configuration was written.", file=sys.stderr)
         return 2
-    if any(path_contains(target, project) or path_contains(physical_target, project)
-           for project in resolve_project_roots(args)):
+    if action == "reset" and any(
+        path_contains(target, project) or path_contains(physical_target, project)
+        for project in resolve_project_roots(args)
+    ):
         print("The MCP destination overlaps a selected reset project. No configuration was written.",
               file=sys.stderr)
         return 2
 
+    operations = build_operations(action, args)
+    directory_effects = _setup_directory_effects(
+        skills_root, operations, build_bundled_skill_migration_plan(action, args),
+        build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
+        overwrite=action == "reset",
+    )
+    if action == "init":
+        writes = (
+            op.target for op in operations
+            if not op.same_location and (
+                op.kind != "dir" or operation_plan_entry(op)["plannedActionOnInit"] != "skipped-already-valid"
+            )
+        )
+        for path in (*directory_effects, *writes):
+            if paths_overlap(target, path) or paths_overlap(physical_target, path):
+                print(
+                    f"The MCP destination {str(target)!r} overlaps installation target {str(path)!r}. "
+                    "No configuration was written.",
+                    file=sys.stderr,
+                )
+                return 2
+        return 0
+
     from sbtd_onboard_retirement import preview, print_report
 
-    operations = build_operations("reset", args)
-    directory_effects = _setup_directory_effects(
-        skills_root, operations, build_bundled_skill_migration_plan("reset", args),
-        build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
-        overwrite=True,
-    )
     view, _, _ = preview(
         args, action="reset", operations=operations, skills_root=skills_root,
         home=user_home(), environ=os.environ, plan_entries=(), directory_effects=directory_effects,

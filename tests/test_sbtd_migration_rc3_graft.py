@@ -44,7 +44,7 @@ from sbtd_migration import (
     apply_migration,
     runtime_versions,
 )
-from sbtd_migration_files import require_private_directory, snapshot, snapshot_with_mode
+from sbtd_migration_files import require_private_directory, save_document, snapshot, snapshot_with_mode
 from sbtd_migration_verify import validate_deployment_reports, verify_migration
 
 # Measured from the rc.2 tag with declared dependencies. Not an allowlist.
@@ -455,6 +455,7 @@ def build_completed_historical(
     coalesced_home: bool = False,
     released_fence: bool = False,
     omp_inherited_package: Path | None = None,
+    complete_ignore: bool = False,
 ) -> dict:
     """Model a completed rc.2 deployment without running Graft."""
     import sbtd_migration_plan as migration_plan
@@ -481,6 +482,10 @@ def build_completed_historical(
     old_ignore = old_package / "assets/migration-local-ignore.txt"
     old_ignore.parent.mkdir(parents=True)
     old_ignore.write_bytes((SCRIPTS.parent / "assets/migration-local-ignore.txt").read_bytes())
+    if complete_ignore:
+        for root in roots:
+            ignore = root / ".gitignore"
+            ignore.write_bytes(ignore.read_bytes() + old_ignore.read_bytes())
     archive_digests = {}
     if untouched_template:
         relative = "templates/agents/AGENTS.project.md"
@@ -1314,7 +1319,7 @@ class HistoricalFollowupTests(unittest.TestCase):
         self, *, codex_registration, drift_during_deploy=False, drift_during_file_restore=False,
         watch_bound_omp=False,
     ):
-        from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy, rollback_cleanup_legacy
+        from sbtd_cleanup_legacy import _rollback_paths, apply_cleanup_legacy, plan_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from sbtd_migration import _cleanup_projects, _now, _result_index
         from sbtd_migration_plan import plan_migration
@@ -1733,20 +1738,28 @@ class HistoricalFollowupTests(unittest.TestCase):
                             recovery_path, recovery_plan, graph, moved_graph,
                         )
 
-                        def roll_back_retirement():
-                            restored, code = rollback_cleanup_legacy(
-                                plan_path, confirm_cleanup=retirement_plan["plan_id"],
-                                cleanup_receipt_path=receipt_path, environ=built["environment"],
-                            )
-                            self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+                        rollback_intent, _ = _rollback_paths(vault, retirement_plan["plan_id"])
+                        rollback_binding = {
+                            "plan_id": retirement_plan["plan_id"],
+                            "cleanup_receipt_id": retired["cleanup_legacy"]["receipt"]["receipt_id"],
+                            "targets": [str(config)],
+                        }
+
+                        def close_retirement():
+                            # Isolate the consumer's late closure check. Real
+                            # standalone rollback cannot restore a dangling launcher.
+                            save_document(rollback_intent, {
+                                "schema_version": 1, "payload": rollback_binding,
+                                "intent_id": hashlib.sha256(canonical_json_bytes(rollback_binding)).hexdigest(),
+                            }, private_root=vault)
 
                         self._assert_partial_shared_recovery(
-                            recovery_path, recovery_plan, built["launcher"].parents[1], roll_back_retirement,
+                            recovery_path, recovery_plan, built["launcher"].parents[1], close_retirement,
                             previous=interrupted,
                         )
-                        self.assertEqual(config.read_bytes(), wired)
-                        # A later user edit cannot revive a rolled-back proof.
-                        config.write_bytes(built["foreign_config"])
+                        self.assertEqual(config.read_bytes(), built["foreign_config"])
+                        self.assertTrue(rollback_intent.exists())
+                        # Matching retired bytes cannot reopen a closed proof.
                         with self.assertRaises(ContractError) as closed:
                             plan_followup(**retirement)
                         self.assertEqual(closed.exception.code, "cleanup-plan-closed")
@@ -1787,10 +1800,27 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertEqual(alternate.read_bytes(), registration)
         self.assertEqual(partial["deploymentEvidence"]["path"], str(context.output_path))
         alternate.unlink()
+        completed = load_deployment_context(
+            *context.context_paths, context.output_path.with_name("completed-profile.json"),
+            previous_path=context.output_path, mode="init", roots=roots, hooks_authorized=False,
+        )
+        deployed, code = execute_migration_deployment(completed)
+        self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+        verified, code = verify_migration(*context.context_paths, completed.output_path)
+        self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+        for registration_path in (primary, alternate):
+            with self.subTest(recreated=registration_path):
+                registration_path.write_bytes(registration)
+                unchanged = snapshot(agent.parent)
+                observed, code = verify_migration(*context.context_paths, completed.output_path)
+                self.assertEqual((code, observed["status"]), (3, "failed"), observed)
+                self.assertTrue(all(row["status"] == "failed" for row in observed["projects"]))
+                self.assertEqual(snapshot(agent.parent), unchanged)
+                registration_path.unlink()
 
         retry = load_deployment_context(
             *context.context_paths, context.output_path.with_name("retry-profile.json"),
-            previous_path=context.output_path, mode="init", roots=roots, hooks_authorized=False,
+            previous_path=completed.output_path, mode="init", roots=roots, hooks_authorized=False,
         )
 
         smoke_completed = False
@@ -1986,6 +2016,31 @@ class HistoricalFollowupTests(unittest.TestCase):
 
 
 class PublicVerifyTests(unittest.TestCase):
+    def test_historical_ignore_drift_does_not_mask_other_graft_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False, complete_ignore=True)
+            alpha, beta = built["roots"]
+            ignore = alpha / ".gitignore"
+            document = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
+            self.assertFalse(any(
+                op["target"] == str(ignore) for op in document["payload"]["projects"][0]["private_operations"]
+            ))
+            original = ignore.read_bytes()
+            self.assertIn(b"/.sbtd", original.splitlines())
+            ignore.write_bytes(original.replace(b"/.sbtd", b"# protection removed"))
+            before = snapshot(base)
+            observed, code = _verify(built)
+            self.assertEqual((code, observed["status"]), (3, "failed"), observed)
+            payload = observed["migration"]["verification"]["payload"]
+            self.assertEqual({row["root"]: row["status"] for row in payload["projects"]}, {
+                str(alpha): "failed", str(beta): "not-verified",
+            })
+            self.assertEqual({row["target"]: row["bytes"] for row in payload["legacy_resources"]}, {
+                str(root / name): "match" for root in (alpha, beta) for name in ("AGENTS.md", "graft")
+            })
+            self.assertEqual(snapshot(base), before)
+
     def test_signed_verify_accepts_coalesced_archived_omp_home(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

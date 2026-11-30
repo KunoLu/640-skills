@@ -284,6 +284,7 @@ def _scan_into(
     prefix: str,
     entries: list[dict[str, Any]] | None,
     observed: dict[str, tuple[os.stat_result, int | None]] | None = None,
+    member: Callable[[int, str, os.stat_result], None] | None = None,
 ) -> None:
     for child in _list_children(directory):
         name = child.name
@@ -322,7 +323,9 @@ def _scan_into(
                 entries.append({"path": relative, "type": "directory", "checksum": None})
             if isinstance(directory, int):
                 with _open_observed_at(directory, name, info) as fd:
-                    _scan_into(fd, relative, entries, observed)
+                    if member is not None and entries is not None:
+                        member(fd, relative, info)
+                    _scan_into(fd, relative, entries, observed, member)
             else:
                 _scan_into(Path(child.path), relative, entries, observed)
         else:
@@ -330,6 +333,8 @@ def _scan_into(
                 continue
             if isinstance(directory, int):
                 with _open_observed_at(directory, name, info) as fd:
+                    if member is not None:
+                        member(fd, relative, info)
                     with os.fdopen(fd, "rb", closefd=False) as handle:
                         checksum = _hash_stream(handle)
             elif observed is None:
@@ -344,7 +349,10 @@ def _scan_into(
             )
 
 
-def _scan_directory(root: Path | int, *, recheck_windows: bool = False) -> tuple[str, list[dict[str, Any]]]:
+def _scan_directory(
+    root: Path | int, *, recheck_windows: bool = False,
+    member: Callable[[int, str, os.stat_result], None] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
     """One walk producing the PRD flat wire digest and every canonical entry.
 
     The directory checksum is the SHA-256 of the canonical JSON of the
@@ -356,7 +364,7 @@ def _scan_directory(root: Path | int, *, recheck_windows: bool = False) -> tuple
     entries: list[dict[str, Any]] = []
     try:
         observed = {} if isinstance(root, int) or recheck_windows else None
-        _scan_into(root, "", entries, observed)
+        _scan_into(root, "", entries, observed, member)
         if observed is not None:
             # Recheck earlier entries after measuring later ones, without rehashing.
             _scan_into(root, "", None, observed)
@@ -1062,6 +1070,68 @@ def _posix_tree_permissions(root: Path) -> dict[str, list[int]]:
     return observed
 
 
+@functools.cache
+def _darwin_acl_reader() -> tuple[Any, Any]:
+    native = ctypes.CDLL(None, use_errno=True)
+    get_acl, free = native.acl_get_fd, native.acl_free
+    get_acl.argtypes, get_acl.restype = [ctypes.c_int], ctypes.c_void_p
+    free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_int
+    return get_acl, free
+
+
+def _require_plain_posix_permissions(fd: int, info: os.stat_result) -> None:
+    """Fail closed when UID/GID/mode cannot describe these native permissions."""
+    if getattr(info, "st_flags", 0):
+        _fail("tree-permissions-unproven", "directory file flags cannot be replayed by cleanup recovery")
+    try:
+        if sys.platform == "darwin":
+            get_acl, free = _darwin_acl_reader()
+            ctypes.set_errno(0)
+            acl = get_acl(fd)
+            if not acl and ctypes.get_errno() == errno.ENOENT:
+                return  # Darwin's filesec reports ENOENT for a missing ACL.
+            if acl:
+                free(acl)
+        elif sys.platform.startswith("linux") and not any(
+            name.startswith(("system.", "security.", "trusted.")) for name in os.listxattr(fd)
+        ):
+            return
+    except (AttributeError, OSError, TypeError):
+        pass
+    _fail("tree-permissions-unproven", "native access metadata cannot be proved or faithfully replayed; preserve the directory")
+
+
+def _snapshot_posix_tree_permissions(path: Path) -> tuple[dict[str, Any], dict[str, list[int]]]:
+    """Bind tree bytes and plain POSIX permissions to the same opened members."""
+    if os.name != "posix":
+        _fail("tree-permissions-unproven", "native directory ACL replay is not proven on this platform; preserve the directory")
+    target = _canonical(path)
+    permissions: dict[str, list[int]] = {}
+    with contextlib.ExitStack() as stack:
+        parent = os.open(target.anchor, _search_directory_flags())
+        stack.callback(os.close, parent)
+        for name in target.parts[1:-1]:
+            entry = _entry_at(parent, name)
+            if entry is None or not stat.S_ISDIR(entry.st_mode):
+                _fail("unsafe-path", "the cleanup directory parent is not a real directory")
+            parent = stack.enter_context(_open_observed_at(parent, name, entry, ancestor=True))
+        info = _entry_at(parent, target.name)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            _fail("state-conflict", "the cleanup directory is absent or no longer a real directory")
+        device = os.fstat(parent).st_dev
+
+        def record(fd: int, relative: str, entry: os.stat_result) -> None:
+            if entry.st_dev != device or stat.S_ISREG(entry.st_mode) and entry.st_nlink != 1:
+                _fail("tree-permissions-unproven", "mounted or hardlinked members cannot be faithfully restored")
+            _require_plain_posix_permissions(fd, entry)
+            permissions[relative] = _posix_metadata(entry)
+
+        with _open_observed_at(parent, target.name, info) as fd:
+            record(fd, ".", info)
+            checksum, _ = _scan_directory(fd, member=record)
+    return {"type": "directory", "checksum": checksum}, permissions
+
+
 def _copy_tree_fresh(
     source: Path, target: Path, created: list[CreatedEntry], *, observe_root: bool = False,
 ) -> os.stat_result | None:
@@ -1661,7 +1731,7 @@ def _replace_directory(
     if on_commit is not None:
         try:
             _report_publication(destination, staged_identity, on_commit)
-        except (ContractError, OSError) as error:
+        except (ContractError, OSError, RuntimeError) as error:
             raise RetainedObjectError(retired, destination) from error
     # Recheck and remove only the captured old entries. A changed set-aside
     # tree is retained and reported; recursive deletion would erase new work.
@@ -1819,6 +1889,7 @@ def _windows_replay_stage(
     expected_identity: str | None = None,
     expected_mode: int | None = None,
     before_publish: Callable[[], None] | None = None,
+    on_commit: Callable[[str], None] | None = None,
 ) -> None:
     if before is None and content:
         _fail("invalid-argument", "Windows permission probes must be empty")
@@ -1904,14 +1975,20 @@ def _windows_replay_stage(
                             retained.append(destination)
                         # Reopen the public name while the staging handle still denies writes and deletes.
                         with permissions._file(destination, permissions._READ_DATA) as (reopened, reopened_fd):
+                            published_identity = permissions._file_identity(reopened)
                             if (
-                                permissions._file_identity(reopened) != candidate_identity
+                                published_identity != candidate_identity
                                 or _windows_handle_checksum(reopened_fd) != checksum
                                 or (mode is not None and stat.S_IMODE(os.fstat(reopened_fd).st_mode) != mode)
                                 or permissions._read_handle(reopened) != raw
                             ):
                                 _fail("preservation-failed", "published Windows file readback differs", exit_code=3)
                             permissions._require_preservable_file(reopened)
+                        if published:
+                            if on_commit is not None:
+                                on_commit(published_identity)
+                            # Subsequent errors concern retained originals, not the verified publication.
+                            retained.remove(destination)
                         if original is not None:
                             live, live_fd = original
                             # Share modes do not block metadata-only access.
@@ -1977,7 +2054,9 @@ def preflight_posix_permissions(target: Path, owner: tuple[int, int], mode: int)
         _release_removal_holder(holder, identity)
 
 
-def _preflight_posix_tree_permissions(target: Path, expected: Mapping[str, list[int]]) -> None:
+def _preflight_posix_tree_permissions(
+    target: Path, expected: Mapping[str, list[int]], *, plain_permissions: bool = False,
+) -> None:
     """Rehearse permission replay and the actual rollback publication move."""
     parent = _canonical(target).parent
     holder = _private_sibling(parent, ".sbtd-retirement-proof-")
@@ -1995,6 +2074,8 @@ def _preflight_posix_tree_permissions(target: Path, expected: Mapping[str, list[
                 fd = os.open(probe, flags | os.O_NOFOLLOW, 0o600)
                 try:
                     _replay_posix_metadata(fd, permissions)
+                    if plain_permissions:
+                        _require_plain_posix_permissions(fd, os.fstat(fd))
                     if permissions == expected["."]:
                         # Rollback moves the fully permissioned root from
                         # inside its private holder into the target parent.
@@ -2021,14 +2102,34 @@ def _preflight_posix_tree_permissions(target: Path, expected: Mapping[str, list[
         _release_removal_holder(holder, identity)
 
 
+def _replay_posix_tree_permissions(target: Path, expected: Mapping[str, list[int]]) -> None:
+    entries = [(".", "directory", target), *_tree_entries(target)]
+    if {relative for relative, _, _ in entries} != expected.keys():
+        _fail("state-conflict", "directory permission evidence differs from the staged footprint")
+    # Children before parents; a restored root may permit less traversal.
+    for relative, kind, member in reversed(entries):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if kind == "directory":
+            flags |= os.O_DIRECTORY
+        fd = os.open(member, flags)
+        try:
+            _replay_posix_metadata(fd, expected[relative])
+        finally:
+            os.close(fd)
+
+
 def _restore_posix_directory(
     backup_ref: Mapping[str, Any], target: Path, expected: Mapping[str, list[int]],
+    *, before_publish: Callable[[], None] | None = None,
 ) -> None:
     """Publish an absent cleanup directory only after private replay and readback."""
     source_path, state = _reference(backup_ref)
     source, target = _canonical(source_path), _canonical(target)
     require_private_directory(source.parent)
-    if os.name != "posix" or state["type"] != "directory" or _lstat(target) is not None:
+    occupied = _lstat(target) is not None
+    if before_publish is not None and occupied:
+        raise FileExistsError("the cleanup recovery destination is occupied")
+    if os.name != "posix" or state["type"] != "directory" or occupied:
         _fail("state-conflict", "directory permission replay requires an absent POSIX target")
     holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
     identity = holder.lstat()
@@ -2036,24 +2137,26 @@ def _restore_posix_directory(
     try:
         staged, created = _stage_tree(source, state, holder)
         try:
-            entries = [(".", "directory", staged), *_tree_entries(staged)]
-            if {relative for relative, _, _ in entries} != expected.keys():
-                _fail("state-conflict", "directory permission evidence differs from the staged footprint")
-            # Keep the complete stage private until its root and descendants match.
             _apply_metadata(source, staged)
-            for relative, kind, member in reversed(entries):
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                if kind == "directory":
-                    flags |= os.O_DIRECTORY
-                fd = os.open(member, flags)
-                try:
-                    _replay_posix_metadata(fd, expected[relative])
-                finally:
-                    os.close(fd)
+            _replay_posix_tree_permissions(staged, expected)
+            if before_publish is not None:
+                before_publish()
+                staged_info = staged.lstat()
+                if _snapshot_posix_tree_permissions(staged) != (state, expected):
+                    _fail("preservation-failed", "staged directory bytes or permissions differ from the pre-cleanup original", exit_code=3)
+                _require_same_observation(staged_info, _lstat(staged))
             rename_directory_exclusive(staged, target)
         except BaseException:
             _remove_staging(staged, created)
             raise
+        if before_publish is not None:
+            try:
+                published = target.lstat()
+                if not os.path.samestat(staged_info, published) or _snapshot_posix_tree_permissions(target) != (state, expected):
+                    _fail("state-conflict", "published directory differs from the verified stage")
+                _require_same_observation(published, _lstat(target))
+            except (ContractError, OSError, RuntimeError) as error:
+                raise RetainedObjectError(target, holder) from error
     except RetainedObjectError:
         retained = True
         raise
@@ -2176,13 +2279,13 @@ def _commit_staged(
 
 
 def backup_reference(
-    source_ref: Mapping[str, Any], destination: Path, *, private_root: Path
+    source_ref: Mapping[str, Any], destination: Path, *, private_root: Path, require_absent: bool = False,
 ) -> dict[str, Any]:
     """Preserve one complete original inside a verified private root.
 
     The source must still match its recorded state. A present destination is
-    reused only when it is already the same complete original (state and
-    private containment proven); any other existing content is a conflict
+    reused only when reuse is allowed and it is already the same complete
+    original (state and private containment proven); any other existing content is a conflict
     and is preserved, never overwritten. Fresh copies stream, preserve
     metadata inside the private ancestor and read back against the source
     state; originals and empty directories survive intact.
@@ -2202,11 +2305,12 @@ def backup_reference(
         _fail("write-failed", "backup destination parent is not an existing directory")
     existing = snapshot(target)
     if existing["type"] != "absent":
-        if existing == source_state:
+        if not require_absent and existing == source_state:
             return {"path": str(target), "state": existing}
         _fail(
             "state-conflict",
-            "backup destination already holds different content and was preserved",
+            "fresh backup destination is occupied and was preserved" if require_absent
+            else "backup destination already holds different content and was preserved",
         )
     created: list[CreatedEntry] = []
     try:
@@ -2252,6 +2356,7 @@ def write_file(
     expected_windows_mode: int | None = None,
     windows_mode: int | None = None,
     before_publish: Callable[[], None] | None = None,
+    on_commit: Callable[[os.stat_result | str], None] | None = None,
 ) -> None:
     """Write one file inside ``scope`` against its expected before-state.
 
@@ -2262,6 +2367,8 @@ def write_file(
     owner and group explicitly; the staging directory is not evidence.
     A read-only ``before_publish`` guard runs after staging and before the
     final target checks and publication.
+    ``on_commit`` receives the verified published object's stat, or its
+    native file ID for Windows permission replay, before original disposal.
     """
     if not isinstance(content, (bytes, bytearray)):
         _fail("invalid-argument", "write content must be bytes")
@@ -2291,7 +2398,7 @@ def write_file(
         _windows_replay_stage(
             target, payload, windows_permissions, windows_mode, before=before,
             expected_identity=expected_windows_identity, expected_mode=expected_windows_mode,
-            before_publish=before_publish,
+            before_publish=before_publish, on_commit=on_commit,
         )
         return
     if expected_posix_identity is not None or posix_mode is not None or posix_owner is not None:
@@ -2321,13 +2428,16 @@ def write_file(
             _commit_staged(
                 target, temporary, before, None, _bytes_checksum(payload),
                 expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
-                before_publish=before_publish,
+                before_publish=before_publish, on_commit=on_commit,
             )
         finally:
             _release_removal_holder(holder, identity)
         return
     temporary = _stage(target.parent, payload)
-    _commit_staged(target, temporary, before, None, _bytes_checksum(payload), before_publish=before_publish)
+    _commit_staged(
+        target, temporary, before, None, _bytes_checksum(payload), before_publish=before_publish,
+        on_commit=on_commit,
+    )
 
 
 def restore_directory_reference(
@@ -2379,8 +2489,8 @@ def install_reference(
     deleting unrelated paths. The read-only ``before_withdrawal`` guard runs
     only for replacement, after staging and immediately before withdrawing
     the original directory. Multi-resource transactions are not claimed.
-    ``on_commit`` receives the verified published object's stat after its
-    write and readback, even if later disposal of the set-aside original fails.
+    ``on_commit`` receives the verified published object's stat after
+    readback, before disposal of any directory stage or set-aside original.
     """
     source_path, source_state = _reference(source_ref)
     source = _canonical(source_path)
@@ -2416,7 +2526,6 @@ def install_reference(
     staging, staged_entries = _stage_tree(source, source_state, destination.parent)
     created: list[CreatedEntry] = []
     failure: ContractError | OSError | RuntimeError | None = None
-    identity = None
     try:
         if before_publish is not None:
             before_publish()
@@ -2434,6 +2543,12 @@ def install_reference(
             )
     except (ContractError, OSError, RuntimeError) as error:
         failure = error
+    else:
+        if on_commit is not None:
+            try:
+                _report_publication(destination, identity, on_commit)
+            except (ContractError, OSError, RuntimeError) as error:
+                raise RetainedObjectError(staging, destination) from error
     retained: list[Path] = []
     if failure is not None:
         try:
@@ -2449,8 +2564,6 @@ def install_reference(
         raise RetainedObjectError(retained[0], *retained[1:])
     if failure is not None:
         raise failure
-    if on_commit is not None:
-        _report_publication(destination, identity, on_commit)
 
 
 def save_document(

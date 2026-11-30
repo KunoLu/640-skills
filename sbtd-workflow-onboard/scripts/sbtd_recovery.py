@@ -174,24 +174,31 @@ def _transition_recovery_proof(
     raw_documents: dict[str, Any],
     *,
     explicit: tuple[Path | None, Path | None, Path | None] | None = None,
-) -> tuple[Path, Callable[[], None]] | None:
+) -> tuple[Path, Callable[[], None], dict[str, Any]] | None:
     """Re-prove the exact native hop and all independent retained inputs."""
     cleanup = documents.get("cleanup_receipt")
     if cleanup is None or cleanup["schema_version"] != 2:
         if explicit is not None and any(path is not None for path in explicit):
             _fail("upgrade-lineage-conflict", "cleanup recovery upgrade inputs require a version 2 cleanup receipt")
         return None
-    from sbtd_cleanup_upgrade import cleanup_transition_state, validate_cleanup_upgrade
+    from sbtd_cleanup_upgrade import check_cleanup_original, cleanup_transition_state, validate_cleanup_upgrade
     from sbtd_migration import _PACKAGE
 
     # Only the original private batch checkpoint can cite new evidence
     # paths. Never follow references from a merely resealed receipt.
-    _, _, saved = cleanup_transition_state(Path(manifest["payload"]["backup_root"]), manifest["manifest_id"])
+    vault = Path(manifest["payload"]["backup_root"])
+    _, _, saved = cleanup_transition_state(vault, manifest["manifest_id"])
     cleanup_hash = contracts._raw_digest(raw_documents["cleanup_receipt"])
     if saved is None or saved.get("status") not in {"ready", "recovery"} or saved.get("cleanup_hash") != cleanup_hash:
         _fail("cleanup-transition-closed", "the supplied cleanup receipt is not the latest proven transition")
 
     transition = cleanup["payload"]["cleanup_transition"]["payload"]
+    permissions = {row["resource_id"]: row["permissions_before"] for row in transition["effects"]}
+    originals = [
+        (result["backup_ref"], permissions[rid])
+        for rid, result in _result_index(cleanup).items()
+        if result["status"] == "succeeded" and result["before"] != result["after"]
+    ]
     refs = transition["evidence"]
     native = transition["upgrade_context"]
     verification_ref = refs["verification"]
@@ -231,9 +238,11 @@ def _transition_recovery_proof(
             root = _canonical(Path(project["root"]))
             if not root.is_dir() or _project_revision(root) != (project["source_ref"], project["head"]):
                 _fail("revision-conflict", "a project revision changed during transition recovery")
+        for original, proof in originals:
+            check_cleanup_original(original, proof, private_root=vault)
 
     refresh()
-    return context.previous_package, refresh
+    return context.previous_package, refresh, permissions
 
 
 def plan_recovery(
@@ -508,9 +517,13 @@ def _execute_step(
     step: Mapping[str, Any],
     *,
     before_transition_restore: Callable[[], None] | None = None,
+    transition_permissions: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     target = Path(operation["target"])
     before = snapshot(target)
+    if before_transition_restore is not None and before != step["expected_current"]:
+        # This is not the attempt's before-state: no write was attempted.
+        _fail("state-conflict", "a cleanup recovery destination changed before execution")
     result = {
         "step_id": step["step_id"],
         "resource_id": step["resource_id"],
@@ -546,14 +559,26 @@ def _execute_step(
         )
         if step["restore_to"]["type"] == "absent":
             remove_reference(target, before, scope=scope, before_withdrawal=refresh)
+        elif before_transition_restore is not None:
+            from sbtd_cleanup_upgrade import restore_cleanup_tree
+
+            assert transition_permissions is not None
+
+            def before_publish() -> None:
+                before_transition_restore()
+                if snapshot(target) != step["expected_current"]:
+                    raise FileExistsError("the cleanup recovery destination is occupied")
+
+            restore_cleanup_tree(
+                step["backup_ref"], target, transition_permissions,
+                scope=scope, private_root=Path(manifest["payload"]["backup_root"]), before_publish=before_publish,
+            )
         else:
             guard = (
                 {"before_publish": refresh}
                 if refresh is not None and step["restore_to"]["type"] == "file"
                 else {"before_withdrawal": refresh}
             )
-            if before_transition_restore is not None:
-                guard = {"before_publish": before_transition_restore}
             install_reference(
                 step["backup_ref"],
                 target,
@@ -570,6 +595,10 @@ def _execute_step(
             )
         result["status"] = "succeeded"
     except (contracts.ContractError, TaskDataError, OSError, RuntimeError) as error:
+        if before_transition_restore is not None and isinstance(error, FileExistsError):
+            # Exclusive publication refused. A foreign tree is not our write
+            # state and must not become the baseline for a cumulative retry.
+            _fail("state-conflict", "a cleanup recovery destination became occupied before publication")
         try:
             result["after"] = snapshot(target)
         except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
@@ -789,7 +818,7 @@ def _apply_recovery(
     for step in plan["payload"]["steps"]:
         old = previous_results.get(step["step_id"])
         if old is not None and old["status"] == "succeeded":
-            if step["step_id"] not in latest_succeeded:
+            if transition is not None or step["step_id"] not in latest_succeeded:
                 continue
             if (
                 old["after"] is None
@@ -815,6 +844,7 @@ def _apply_recovery(
                     "a partial or unknown recovery write requires manual reconciliation",
                 )
     refresh = None
+    transition_permissions: dict[str, Any] = {}
     if transition is None:
         _require_reconciliation_provenance(
             manifest, stage_documents.get("deployment_evidence")
@@ -822,12 +852,14 @@ def _apply_recovery(
         _refresh_followup_retirement(manifest)
     else:
         from sbtd_cleanup_upgrade import (
+            check_restored_cleanup_tree,
             cleanup_transition_gate,
             cleanup_transition_state,
             set_cleanup_transition_state,
         )
 
         vault = Path(manifest["payload"]["backup_root"])
+        transition_permissions = transition[2]
         manifest_id = manifest["manifest_id"]
         cleanup_hash = contracts._raw_digest(raw_documents["cleanup_receipt"])
         gates.enter_context(cleanup_transition_gate(vault, manifest_id))
@@ -844,6 +876,27 @@ def _apply_recovery(
             "path": str(plan_path), "state": {"type": "file", "checksum": contracts._raw_digest(plan_raw)},
         }
         _check_reference(plan_ref)
+        previous_ref = None if previous_raw is None else {
+            "path": str(previous_receipt_path), "state": {"type": "file", "checksum": contracts._raw_digest(previous_raw)},
+        }
+        if previous_ref is not None:
+            _check_reference(previous_ref)
+
+        def check_targets(*, check_pending: bool = False) -> None:
+            for step in plan["payload"]["steps"]:
+                row = results.get(step["step_id"])
+                rid = step["resource_id"]
+                target = Path(operations[rid]["target"])
+                if row is not None and row["status"] == "succeeded":
+                    check_restored_cleanup_tree(target, step["backup_ref"], transition_permissions[rid], private_root=vault)
+                elif check_pending:
+                    if row is not None and row["before"] != step["expected_current"]:
+                        _fail("unsafe-retry", "a prior recovery attempt did not preserve the planned before-state")
+                    _check_reference({"path": str(target), "state": step["expected_current"]})
+
+        # Reject every changed pending target under the lock, without closing
+        # the checkpoint or recording a foreign tree as this attempt's state.
+        check_targets(check_pending=True)
         state = set_cleanup_transition_state(
             journal, journal_state, manifest_id, status="recovery-pending",
             cleanup_hash=cleanup_hash, plan_id=plan["plan_id"],
@@ -853,6 +906,9 @@ def _apply_recovery(
             transition[1]()
             _check_reference(plan_ref)
             _check_reference({"path": str(journal), "state": state})
+            if previous_ref is not None:
+                _check_reference(previous_ref)
+            check_targets()
     started = _now()
     global_error = None
     first_step = True
@@ -871,7 +927,10 @@ def _apply_recovery(
                 operations[step["resource_id"]],
                 plan_path,
                 step,
-                **({"before_transition_restore": refresh} if refresh is not None else {}),
+                **({
+                    "before_transition_restore": refresh,
+                    "transition_permissions": transition_permissions[step["resource_id"]],
+                } if refresh is not None else {}),
             )
             results[step["step_id"]] = result
             if result["status"] != "succeeded":
@@ -958,11 +1017,9 @@ def _apply_recovery(
             _refresh_followup_retirement(manifest)
         else:
             refresh()
-            for step in plan["payload"]["steps"]:
-                outcome = results.get(step["step_id"])
-                if outcome is not None and outcome["status"] == "succeeded":
-                    _check_reference({"path": operations[step["resource_id"]]["target"], "state": step["restore_to"]})
-    except contracts.ContractError:
+    except (contracts.ContractError, TaskDataError, OSError, RuntimeError) as error:
+        if transition is None and not isinstance(error, contracts.ContractError):
+            raise
         # Restoration has already happened. Preserve completed steps and
         # protections, but do not accept a result against stale provenance.
         provenance_error = "migration provenance changed before recovery receipt publication"

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -30,7 +31,7 @@ from onboard_contracts import (
     seal_document,
     validate_declared_bindings,
 )
-from sbtd_migration_files import require_private_directory, snapshot
+from sbtd_migration_files import assert_private_file, require_private_directory, save_document, snapshot
 from sbtd_migration_verify import verify_migration
 from sbtd_upgrade import apply_upgrade, plan_upgrade
 from sbtd_upgrade_inventory import build_inventory
@@ -331,7 +332,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             deployment = load_document(deployment_raw, "deployment_evidence")
             historical = released_verification(manifest, apply, deployment, deployment_raw, verified_at=migration._now())
             checked_path = built["evidence"] / "rc2-verified.json"
-            checked_path.write_bytes(canonical_json_bytes(historical))
+            save_document(checked_path, historical, private_root=built["evidence"])
             home = Path(built["environment"]["HOME"])
             built["environment"].update(CLAUDE_CONFIG_DIR=str(home / ".claude"), AGENT_SKILLS_DIR=str(skills))
             hosts = [
@@ -377,6 +378,16 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             self.assertEqual(receipt["payload"]["status"], "complete", receipt)
             plan_path = vault / f"upgrade-plan-{plan['plan_id']}.json"
             receipt_path = vault / f"upgrade-receipt-{receipt['receipt_id']}.json"
+            if os.name == "nt":
+                for path in (
+                    built["manifest_path"], built["apply_path"], built["deployment_path"],
+                    built["pair"], built["public"], built["attestation"],
+                    checked_path, plan_path, receipt_path,
+                    *((built["codex_proof"],) if retained_package else ()),
+                ):
+                    assert_private_file(path)
+                for directory in (built["evidence"], Path(manifest["payload"]["backup_root"]), vault):
+                    self.assertEqual(require_private_directory(directory), directory)
             arguments = [
                 str(PACKAGE / "scripts/onboard.py"), "migration", "--phase", "cleanup", "--json",
                 "--manifest", str(built["manifest_path"]), "--apply-receipt", str(built["apply_path"]),
@@ -408,7 +419,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertEqual((code, observed["status"]), (3, "failed") if retained_package else (2, "not-verified"), observed)
                 d7 = observed["migration"]["verification"]
                 d7_path = built["evidence"] / "d7-observation.json"
-                d7_path.write_bytes(canonical_json_bytes(d7))
+                save_document(d7_path, d7, private_root=built["evidence"])
                 before = snapshot(base)
                 for path, confirmation, have_hop, reason in (
                     (checked_path, historical["verification_id"], False, "unsupported-in-rc.3"),
@@ -467,7 +478,40 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertEqual(declared["before"], {"path": str(installed), "state": old_package})
                     self.assertEqual(declared["after"], {"path": str(installed), "state": installed_after})
                     self.assertEqual({row["target"] for row in declared["effects"]}, {str(root / ".trellis") for root in built["roots"]})
+                    if os.name == "nt":
+                        self.assertEqual({row["permissions_before"]["kind"] for row in declared["effects"]}, {"windows-dacl"})
                     self.assertEqual(snapshot(base), before)
+                    first_root, second_root = built["roots"]
+                    first_tree = first_root / ".trellis"
+                    old_original = migration._source_backup_paths(manifest)[str(first_tree)]
+                    modes = {}
+                    if os.name == "posix":
+                        journal = "workspace/dev01/journal-1.md"
+                        for relative, mode in ((".", 0o750), (journal, 0o640)):
+                            member = first_tree / relative
+                            if stat.S_IMODE(member.stat().st_mode) == mode:
+                                mode ^= 0o010 if relative == "." else 0o040
+                            member.chmod(mode)
+                            modes[relative] = mode
+                            self.assertNotEqual(stat.S_IMODE((old_original / relative).stat().st_mode), mode)
+                        # Byte-only historical evidence cannot see this change.
+                        self.assertEqual(snapshot(base), before)
+                        code, stale_mode = cleanup(
+                            checked_path, historical["verification_id"], *hop, "--confirm-cleanup-transition", proof["transition_id"],
+                        )
+                        self.assertEqual((code, stale_mode["status"], stale_mode["migration"]), (2, "blocked", {}), stale_mode)
+                        self.assertEqual(snapshot(base), before)
+                        code, preview = cleanup(checked_path, None, *hop)
+                        self.assertEqual(code, 2, preview)
+                        fresh_proof = preview["migration"]["cleanup_transition"]
+                        self.assertNotEqual(fresh_proof["transition_id"], proof["transition_id"])
+                        proof = fresh_proof
+                        first_effect = next(row for row in proof["payload"]["effects"] if row["target"] == str(first_tree))
+                        self.assertEqual(first_effect["permissions_before"]["kind"], "posix-mode-owner")
+                        self.assertEqual(
+                            {name: stat.S_IMODE(first_effect["permissions_before"]["entries"][name][2]) for name in modes},
+                            modes,
+                        )
                     drift = built["roots"][0] / "AGENTS.md"
                     original = drift.read_bytes()
                     drift.write_bytes(original + b"\nUnrelated edit.\n")
@@ -477,7 +521,6 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertEqual(snapshot(base), changed)
                     drift.write_bytes(original)
                     extra = [*hop, "--confirm-cleanup-transition", proof["transition_id"]]
-                    first_root, second_root = built["roots"]
 
                     def interrupt_second(root, prepared, backup_root):
                         if root == second_root:
@@ -518,6 +561,15 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     result, = project["private_results"]
                     self.assertEqual(result["phase"], "cleanup")
                     self.assertEqual(snapshot(Path(result["backup_ref"]["path"])), result["before"])
+                    if retained_package and Path(project["root"]) == first_root:
+                        fresh_original = Path(result["backup_ref"]["path"])
+                        self.assertNotEqual(fresh_original, old_original)
+                        if os.name == "nt":
+                            self.assertEqual(require_private_directory(fresh_original), fresh_original)
+                        self.assertEqual(
+                            {name: stat.S_IMODE((fresh_original / name).stat().st_mode) for name in modes},
+                            modes,
+                        )
                 self.assertEqual({path: snapshot(path) for path in retained}, retained)
                 self.assertEqual(built["deployment_path"].read_bytes(), deployment_raw)
                 self.assertEqual(checked_path.read_bytes(), canonical_json_bytes(historical))
@@ -557,20 +609,62 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertEqual(inverse["payload"]["target"], "pre-cleanup")
                 self.assertEqual({step["phase"] for step in inverse["payload"]["steps"]}, {"cleanup"})
                 inverse_path = built["evidence"] / "cleanup-recovery.json"
-                inverse_path.write_bytes(canonical_json_bytes(inverse))
-                from sbtd_migration_files import _stage_tree
+                save_document(inverse_path, inverse, private_root=built["evidence"])
+                from sbtd_cleanup_upgrade import cleanup_transition_state, restore_cleanup_tree
 
-                target = built["roots"][0] / ".trellis"
-                first = inverse["payload"]["steps"][0]
+                first, later = inverse["payload"]["steps"]
+                targets = {row["resource_id"]: Path(row["target"]) for row in retry["payload"]["effects"]}
+                target, occupied = targets[first["resource_id"]], targets[later["resource_id"]]
+                transition_vault = Path(manifest["payload"]["backup_root"])
 
-                def stage_then_lose_receipt(source, expected, parent):
-                    staged = _stage_tree(source, expected, parent)
-                    if source == Path(first["backup_ref"]["path"]) and parent == target.parent:
-                        receipt_path.write_bytes(hop_raw + b"\n")
-                    return staged
+                def checkpoint():
+                    return cleanup_transition_state(transition_vault, manifest["manifest_id"])[1:]
 
-                with mock.patch("sbtd_migration_files._stage_tree", side_effect=stage_then_lose_receipt):
-                    refused, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                unchanged = checkpoint()
+                shutil.copytree(later["backup_ref"]["path"], occupied)
+                self.assertEqual(snapshot(occupied), later["restore_to"])
+                occupied_before = snapshot(base)
+                with self.assertRaises(ContractError) as conflict:
+                    apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                self.assertEqual(conflict.exception.code, "state-conflict")
+                self.assertFalse(target.exists())
+                self.assertEqual(checkpoint(), unchanged)
+                self.assertEqual(snapshot(base), occupied_before)
+                occupied.rename(base / "concurrent-original")
+
+                if modes:
+                    member = fresh_original / journal
+                    member.chmod(modes[journal] ^ 0o040)
+                    with self.assertRaises(ContractError) as altered_original:
+                        apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                    self.assertEqual(altered_original.exception.code, "preservation-failed")
+                    self.assertEqual(checkpoint(), unchanged)
+                    self.assertFalse(any(path.exists() for path in targets.values()))
+                    member.chmod(modes[journal])
+
+                def after_staging(action):
+                    def restore(backup_ref, destination, permissions, *, before_publish, **kwargs):
+                        def guard():
+                            if backup_ref == first["backup_ref"]:
+                                action()
+                            before_publish()
+                        return restore_cleanup_tree(backup_ref, destination, permissions, before_publish=guard, **kwargs)
+                    return mock.patch("sbtd_cleanup_upgrade.restore_cleanup_tree", side_effect=restore)
+
+                with after_staging(lambda: shutil.copytree(first["backup_ref"]["path"], target)):
+                    raced, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                self.assertEqual((code, raced["status"]), (2, "blocked"), raced)
+                unwritten = raced["recovery"]["receipt"]
+                self.assertEqual(unwritten["payload"]["results"], [])
+                self.assertEqual(snapshot(target), first["restore_to"])
+                self.assertFalse(occupied.exists())
+                target.rename(base / "late-concurrent-original")
+
+                with after_staging(lambda: receipt_path.write_bytes(hop_raw + b"\n")):
+                    refused, code = apply_recovery(
+                        inverse_path, confirm_recovery=inverse["plan_id"],
+                        previous_receipt_path=built["evidence"] / f"recovery-{unwritten['receipt_id']}.json",
+                    )
                 self.assertEqual((code, refused["status"]), (5, "failed"), refused)
                 self.assertFalse(target.exists())
                 failure = refused["recovery"]["receipt"]
@@ -585,6 +679,20 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual((code, restored["status"]), (0, "restored"), restored)
                 self.assertTrue(all((root / ".trellis").is_dir() for root in built["roots"]))
+                self.assertEqual({name: stat.S_IMODE((first_tree / name).stat().st_mode) for name in modes}, modes)
+                if modes:
+                    latest_recovery = restored["recovery"]["receipt"]
+                    latest_recovery_path = built["evidence"] / f"recovery-{latest_recovery['receipt_id']}.json"
+                    member = first_tree / journal
+                    member.chmod(modes[journal] ^ 0o040)
+                    unchanged = checkpoint()
+                    with self.assertRaises(ContractError) as altered_target:
+                        apply_recovery(
+                            inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=latest_recovery_path,
+                        )
+                    self.assertEqual(altered_target.exception.code, "state-conflict")
+                    self.assertEqual(checkpoint(), unchanged)
+                    member.chmod(modes[journal])
                 self.assertEqual(snapshot(installed), installed_after)
                 self.assertEqual({path: snapshot(path) for path in retained}, retained)
                 before = snapshot(base)

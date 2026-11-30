@@ -780,10 +780,12 @@ def _derive_resources(
     observe_retirement: bool = False,
     directory_faults: set[str] | None = None,
     domain_faults: dict[str, tuple[str, str]] | None = None,
+    observed_hosts: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any], list[str]]:
     completed_targets = sorted(completed_originals or ())
     inventory = _inventory_module().build_inventory(
         scope, package_root=package_root, completed_targets=completed_targets,
+        **({"observed_hosts": observed_hosts} if observed_hosts is not None else {}),
     )
     result = _expect_mapping(inventory, "inventory result")
     baseline = _validate_baseline(result.get("baseline"))
@@ -795,10 +797,8 @@ def _derive_resources(
         _fail("invalid-inventory", "inventory domains must be a list")
     host_root = host_package_root if host_package_root is not None else package_root
     host_resources = (
-        _hosts_module().build_host_resources(
-            scope, package_root=host_root, completed_targets=completed_targets,
-        )
-        if scope.get("hosts") or scope.get("shell_profiles") else []
+        _hosts_module().build_host_resources(scope, package_root=host_root, completed_targets=completed_targets)
+        if observed_hosts is None and (scope.get("hosts") or scope.get("shell_profiles")) else []
     )
     if not isinstance(host_resources, list):
         _fail("invalid-inventory", "host resources must be a list")
@@ -814,7 +814,7 @@ def _derive_resources(
     ]
     retirement, disclosure, config_paths = _derive_retirement(
         scope, resources, vault, completed_originals, observe=observe_retirement, directory_faults=directory_faults,
-        domain_faults=domain_faults,
+        domain_faults=domain_faults, observed_hosts=observed_hosts,
     )
     return baseline, resources + retirement, domains, disclosure, config_paths
 
@@ -824,6 +824,7 @@ def _derive_retirement(
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     *, observe: bool = False, directory_faults: set[str] | None = None,
     domain_faults: dict[str, tuple[str, str]] | None = None,
+    observed_hosts: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     evidence = scope.get("retirement_evidence", [])
     if not isinstance(evidence, list):
@@ -844,6 +845,7 @@ def _derive_retirement(
             completed_originals=completed_originals,
             directory_faults=directory_faults,
             **({"domain_faults": domain_faults} if domain_faults is not None else {}),
+            **({"observed_hosts": observed_hosts} if observed_hosts is not None else {}),
         )
     except (ContractError, OSError) as error:
         reason = error.code if isinstance(error, ContractError) else "read-failed"
@@ -1295,7 +1297,7 @@ def _upgrade_object_identity(info: os.stat_result | None) -> str | None:
 def _read_upgrade_commit(
     vault: Path, plan_id: str, row: Mapping[str, Any], intent: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    if row["kind"] == "retirement" or "attempt_id" not in row:
+    if "attempt_id" not in row:
         return None
     path = _upgrade_commit_path(_upgrade_intent_path(vault, plan_id, row))
     if _lstat(path) is None:
@@ -1303,12 +1305,40 @@ def _read_upgrade_commit(
     proof = _load_document_file(path)
     if proof.get("schema_version") != 1 or proof.get("intent_id") != _digest(intent):
         _fail("intent-mismatch", "a write completion proof does not match its attempt")
+    if row["kind"] == "retirement" and (
+        row["mutated"] is not True or row.get("mechanical_after") != intent["mechanical_desired"]
+    ):
+        return None
     identity = _expect_hex(proof.get("identity"), "committed object identity")
     return {
-        **row, "result": "reconciled", "after": intent["desired"], "mutated": True,
+        **row, "result": "reconciled",
+        "after": intent["desired"], "mutated": True,
         "mechanical_after": intent["mechanical_desired"], "reason": None,
         "commit_identity": identity, "created_parents": proof["created_parents"],
     }
+
+
+def _observed_commit_identity(
+    target: Path, witness: os.stat_result | str, state: Mapping[str, Any], permissions: Mapping[str, Any],
+) -> str | None:
+    try:
+        if permissions:
+            measured, access, identity = _observe_retirement_file(target)
+            if measured != state or not _matches_binding(access, _expected_retirement_access(permissions, after=True)):
+                return None
+            if not isinstance(witness, str):
+                # Check the whole observation during commit, but keep the
+                # recorded file identity stable across later in-place edits.
+                _require_same_observation(witness, _lstat(_canonical(target)))
+            expected = witness if isinstance(witness, str) else [witness.st_dev, witness.st_ino]
+            return _digest(identity) if identity is not None and identity == expected else None
+        if isinstance(witness, str):
+            return None
+        observed = _lstat(_canonical(target))
+        _require_same_observation(witness, observed)
+        return _upgrade_object_identity(observed)
+    except (ContractError, OSError):
+        return None
 
 
 def _latest_receipt(
@@ -2125,8 +2155,6 @@ def _apply_upgrade_local(
                     action,
                     before_withdrawal,
                 )
-                if resource["kind"] in ("mcp", "shell"):
-                    action["published"] = _lstat(_canonical(Path(resource["target"])))
                 after = (
                     _retirement_file_state(Path(resource["target"]))
                     if resource["kind"] == "retirement" else _payload_state(Path(resource["target"]))
@@ -2192,21 +2220,20 @@ def _apply_upgrade_local(
                 row["reason"] = _retirement_permission_drift(row, permissions)
                 failure = {"resource_id": resource["id"], "code": row["reason"]}
                 stopped = True
-            if not permissions and (observed := action.get("published")) is not None and (
-                row["after"] == intent["desired"] and row["mechanical_after"] == intent["mechanical_desired"]
+            witness = action.get("published")
+            if witness is not None and row["after"] == intent["desired"] and (
+                row["mechanical_after"] == intent["mechanical_desired"]
+            ) and _matches_binding(row, permissions):
+                identity = _observed_commit_identity(Path(resource["target"]), witness, intent["mechanical_desired"], permissions)
+                if identity is not None:
+                    _save_once(_upgrade_commit_path(intent_path), {
+                        "schema_version": 1, "intent_id": _digest(intent), "identity": identity,
+                        "created_parents": action["created_parents"],
+                    }, vault)
+                    row["commit_identity"] = identity
+            if row["result"] == "succeeded" and intent["mechanical_desired"]["type"] != "absent" and (
+                "commit_identity" not in row
             ):
-                try:
-                    _require_same_observation(observed, _lstat(_canonical(Path(resource["target"]))))
-                except (ContractError, OSError):
-                    pass  # The publication witness no longer describes the live object.
-                else:
-                    if identity := _upgrade_object_identity(observed):
-                        _save_once(_upgrade_commit_path(intent_path), {
-                            "schema_version": 1, "intent_id": _digest(intent), "identity": identity,
-                            "created_parents": action["created_parents"],
-                        }, vault)
-                        row["commit_identity"] = identity
-            if row["result"] == "succeeded" and not permissions and "commit_identity" not in row:
                 row.update(result="failed", reason="state-conflict")
                 failure = {"resource_id": resource["id"], "code": "state-conflict"}
                 stopped = True
@@ -2770,6 +2797,8 @@ def _attributed_mutation(
     if "mode_before" in intent:
         if not action.get("mutation_started"):
             return False
+        if action.get("published") is not None:
+            return True if "commit_identity" in row else None
         if row.get("mechanical_after") == intent["mechanical_before"] and (
             row.get("mode_after") == intent["mode_before"]
             and (_WINDOWS_ACL not in intent or row.get(_WINDOWS_ACL_AFTER) == intent[_WINDOWS_ACL])
@@ -2847,8 +2876,8 @@ def _write_resource(
         if _bytes_digest(bytes(content)) != sealed["desired"]["checksum"]:
             _fail("render-drift", "freshly rendered retirement content differs from the sealed desired state")
         mutation["mutation_started"] = True
-        write_file(target, bytes(content), expected, scope=scope, **guard, **replay)
-        mutation["mutation_committed"] = True
+        write_file(target, bytes(content), expected, scope=scope, **guard, **replay,
+                   on_commit=lambda observation: mutation.update(published=observation))
         return
     if _removed_graft_operation(sealed):
         _fail(
@@ -2866,9 +2895,9 @@ def _write_resource(
             )
         mutation["mutation_started"] = True
         write_file(
-            target, bytes(content), expected, scope=scope
+            target, bytes(content), expected, scope=scope,
+            on_commit=lambda observation: mutation.update(published=observation),
         )
-        mutation["mutation_committed"] = True
         return
     source_path = Path(fresh["source"]["path"])
     overlay = _fresh_notices(fresh, package_root)
@@ -2992,18 +3021,22 @@ def verify_upgrade(
     completed_targets = sorted(row["target"] for row in completed.values())
     directory_faults: set[str] = set()
     domain_faults: dict[str, tuple[str, str]] = {}
+    observed_hosts = (
+        _hosts_module()._read_only_scope_hosts(payload["scope"], completed_targets, domain_faults)
+        if payload["scope"].get("hosts") else None
+    )
     if saved:
         # Verification observes registrations, not a hypothetical write footprint.
         fresh, disclosure, _config_paths = _derive_retirement(
             payload["scope"], payload["resources"], vault,
             {row["target"]: row["backup_ref"] for row in completed.values()},
             observe=True, directory_faults=directory_faults,
-            domain_faults=domain_faults,
+            domain_faults=domain_faults, observed_hosts=observed_hosts,
         )
     else:
         baseline, fresh, _domains, disclosure, _config_paths = _derive_resources(
             payload["scope"], None, vault=vault, observe_retirement=True,
-            directory_faults=directory_faults, domain_faults=domain_faults,
+            directory_faults=directory_faults, domain_faults=domain_faults, observed_hosts=observed_hosts,
         )
     disclosure = _observe_upgrade_receipt_domains(payload, disclosure)
     returned_registrations = _observe_recreated_retirements(payload["resources"], completed, disclosure)
@@ -3271,7 +3304,9 @@ def _verify_completed_retirements(
     selected = {
         resource["id"]: resource for resource in plan["payload"]["resources"]
         if resource["kind"] == "retirement" and resource["decision"] in _WRITABLE
-        and rows.get(resource["id"], {}).get("result") in _COMPLETED_TOKENS
+        and (row := rows.get(resource["id"])) is not None and (
+            row["result"] in _RETIREMENT_WRITES or row["mutated"] is True and "commit_identity" in row
+        )
     }
     if receipt is None or not selected:
         return {}
@@ -3284,6 +3319,13 @@ def _verify_completed_retirements(
         intent = intents.get(identifier)
         _check_retirement_intent(resource, intent, binding, plan["plan_id"])
         _check_retirement_row(resource, row, intent, binding)
+        if "commit_identity" in row:
+            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent)
+            if proof is None or not _matches_binding(row, {
+                "commit_identity": proof["commit_identity"], "after": resource["desired"],
+                "mechanical_after": resource["desired"], **binding,
+            }):
+                _fail("receipt-mismatch", "retirement outcome does not bind its verified publication")
         _check_retirement_original(resource, intent["backup_ref"], vault, plan["plan_id"], binding)
         completed[identifier] = row
     return completed
@@ -3346,6 +3388,12 @@ def _verify_resource(
             reason = ("windows-permissions-drift" if _WINDOWS_ACL in permissions
                       else _retirement_permission_drift(access, permissions))
             result = "drift"
+    if (
+        result == "aligned" and permissions and receipt_row is not None
+        and receipt_row.get("result") == "failed" and receipt_row.get("commit_identity") is not None
+    ):
+        # A measured live write does not discharge a failed retained-object disposal.
+        reason, result = receipt_row["reason"], "blocked"
     if (
         receipt_row is not None
         and receipt_row.get("result") in _COMPLETED_TOKENS
@@ -3454,7 +3502,7 @@ def _authorize_recovery_evidence(
         and resource["decision"] in _WRITABLE
         and resource["before"]["type"] == "file"
         and resource["desired"]["type"] in {"file", "absent"}
-        and row.get("result") in _RETIREMENT_WRITES
+        and (row.get("result") in _RETIREMENT_WRITES or "commit_identity" in row)
         and row.get("mutated") is True
         and all(row.get(key) == resource[key] for key in ("kind", "target", "decision", "before", "desired"))
         and row.get("after") == row.get("mechanical_after") == resource["desired"]
@@ -3792,9 +3840,16 @@ def _plan_recovery(
             blocked = True
             continue
         identity = row.get("commit_identity")
+        if identity is not None:
+            if row["kind"] == "retirement":
+                current_identity = _digest(observed_identity) if observed_identity is not None else None
+            else:
+                current_identity = _upgrade_object_identity(_lstat(_canonical(Path(target))))
+        else:
+            current_identity = None
         if live != row["after"] or (
             row["kind"] != "retirement" and snapshot(Path(target)) != row["mechanical_after"]
-        ) or (identity is not None and identity != _upgrade_object_identity(_lstat(_canonical(Path(target))))):
+        ) or identity != current_identity:
             steps.append(
                 {
                     **base,

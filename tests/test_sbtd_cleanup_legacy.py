@@ -877,7 +877,8 @@ class CleanupLegacyTests(unittest.TestCase):
         fixture = self.fixture
         skill = fixture.skills / "trellis-workflow"
         domain = skill / "selected-claude"
-        domain.mkdir()
+        link_target = domain / "inner"
+        link_target.mkdir(parents=True)
         config = domain / ".claude.json"
         original = canonical_json_bytes({"mcpServers": {"neighbor": {"command": "fixture-only"}}})
         config.write_bytes(original)
@@ -886,8 +887,11 @@ class CleanupLegacyTests(unittest.TestCase):
         # selection changes, so the target digest cannot catch this overlap.
         prior_plan, prior_id = fixture.prepare()
         alias = fixture.base / "selected-provider"
-        alias.symlink_to(domain, target_is_directory=True)
-        fixture.environ["CLAUDE_CONFIG_DIR"] = str(alias)
+        alias.symlink_to(link_target, target_is_directory=True)
+        override = alias / ".."
+        self.assertEqual(override.resolve(), domain)
+        self.assertNotEqual(Path(os.path.normpath(override)).resolve(), domain)
+        fixture.environ["CLAUDE_CONFIG_DIR"] = str(override)
         planned, code = fixture.plan()
         self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
         self.assertIn("overlaps a preserved registration file", planned["reason"])
@@ -900,7 +904,7 @@ class CleanupLegacyTests(unittest.TestCase):
                 self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
                 self.assertEqual(snapshot(fixture.home), before)
                 self.assertEqual(config.read_bytes(), original)
-                self.assertEqual(alias.readlink(), domain)
+                self.assertEqual(alias.readlink(), link_target)
 
     def test_gitnexus_cleanup_distinguishes_launch_operands_from_data(self):
         fixture = self.fixture
@@ -2636,6 +2640,168 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), original)
         self.assertTrue(link.is_symlink())
 
+    def test_reset_rollback_refuses_missing_previously_present_launcher_before_any_restore(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+
+        fixture = self.fixture
+        config, registration = self._created_codex_config()
+        launcher = fixture.home / "sbtd_graft_entry.py"
+        original_config = config.read_bytes()
+        original_launcher = launcher.read_bytes()
+        agents = fixture.project / "AGENTS.md"
+        original_agents = agents.read_bytes()
+        options = self._reset_options(registration, self._fence_result(), with_project=True)
+        preview = plan_reset_retirement(**options, standalone=True)
+        applied = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
+        self.assertEqual((applied["status"], applied["writes"]), ("cleaned", True), applied)
+        launcher.unlink()
+        plan_path = Path(applied["plan_path"])
+        receipt_path = Path(applied["receipt_path"])
+
+        def rollback():
+            return rollback_cleanup_legacy(
+                plan_path, confirm_cleanup=preview["plan_id"], cleanup_receipt_path=receipt_path,
+                environ=fixture.environ,
+            )
+
+        before = snapshot(fixture.base)
+        refused, code = rollback()
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertIn("previously available Graft launcher", refused["reason"])
+        self.assertEqual(snapshot(fixture.base), before)
+        self.assertFalse(config.exists())
+        self.assertNotEqual(agents.read_bytes(), original_agents)
+        self.assertFalse(list(fixture.vault.glob("cleanup-legacy-rollback-*")))
+        launcher.write_bytes(original_launcher)
+        restored, code = rollback()
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(config.read_bytes(), original_config)
+        self.assertEqual(agents.read_bytes(), original_agents)
+
+    def test_reset_rollback_rechecks_launcher_after_registration_staging(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+        from sbtd_migration_files import _stage
+
+        fixture = self.fixture
+        config, result = self._created_codex_config()
+        original = config.read_bytes()
+        launcher = fixture.home / "sbtd_graft_entry.py"
+        options = self._reset_options(result)
+        preview = plan_reset_retirement(**options, standalone=True)
+        applied = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
+        self.assertEqual(applied["status"], "cleaned", applied)
+        receipt = Path(applied["receipt_path"])
+        evidence_before = receipt.read_bytes()
+
+        def rollback():
+            return rollback_cleanup_legacy(
+                Path(applied["plan_path"]), confirm_cleanup=preview["plan_id"],
+                cleanup_receipt_path=receipt, environ=fixture.environ,
+            )
+
+        if os.name == "nt":
+            from sbtd_migration_files import _windows_replay_stage
+            from sbtd_retirement_permissions import _verify_staged
+
+            armed = False
+
+            def verify_and_withdraw(path, raw):
+                _verify_staged(path, raw)
+                if armed:
+                    launcher.unlink()
+
+            def stage(*args, **kwargs):
+                nonlocal armed
+                armed = kwargs.get("before") is not None
+                try:
+                    return _windows_replay_stage(*args, **kwargs)
+                finally:
+                    armed = False
+
+            with (
+                mock.patch("sbtd_migration_files._windows_replay_stage", side_effect=stage),
+                mock.patch("sbtd_retirement_permissions._verify_staged", side_effect=verify_and_withdraw),
+            ):
+                refused, code = rollback()
+        else:
+            def stage_and_withdraw(path, content, **kwargs):
+                temporary = _stage(path, content, **kwargs)
+                if path.name.startswith(".sbtd-retirement-stage-") and content == original:
+                    launcher.unlink()
+                return temporary
+
+            with mock.patch("sbtd_migration_files._stage", side_effect=stage_and_withdraw):
+                refused, code = rollback()
+
+        self.assertEqual((code, refused["status"]), (3, "failed"), refused)
+        self.assertIn("previously available Graft launcher", refused["reason"])
+        self.assertFalse(config.exists())
+        self.assertFalse(launcher.exists())
+        self.assertEqual(receipt.read_bytes(), evidence_before)
+        self.assertTrue(Path(refused["cleanup_legacy"]["rollback_intent_path"]).is_file())
+        self.assertNotIn("rollback_receipt_path", refused["cleanup_legacy"])
+
+    def test_reset_rollback_does_not_require_an_originally_dangling_launcher(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+
+        fixture = self.fixture
+        config, result = self._created_codex_config()
+        raw = config.read_bytes()
+        launcher = fixture.home / "sbtd_graft_entry.py"
+        launcher.unlink()
+        options = self._reset_options(result)
+        preview = plan_reset_retirement(**options, standalone=True)
+        (candidate,) = preview["graftRetirement"]["candidates"]
+        self.assertEqual(candidate["status"], "dangling", candidate)
+        applied = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
+        self.assertEqual(applied["status"], "cleaned", applied)
+        restored, code = rollback_cleanup_legacy(
+            Path(applied["plan_path"]), confirm_cleanup=preview["plan_id"],
+            cleanup_receipt_path=Path(applied["receipt_path"]), environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertFalse(launcher.exists())
+
+    def test_grouped_rollback_requires_each_originally_present_fixed_root_launcher(self):
+        import tomlkit
+
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+
+        fixture = self.fixture
+        config, result = self._created_codex_config()
+        document = tomlkit.parse(config.read_text(encoding="utf-8"))
+        global_record = document["mcp_servers"]["sbtd-graft"].unwrap()
+        paths = []
+        for name in ("a-dangling", "z-live"):
+            root = fixture.base / name
+            launcher = root / "sbtd_graft_entry.py"
+            root.mkdir()
+            paths.append(launcher)
+            key = "sbtd-graft-" + hashlib.sha256(str(root).encode()).hexdigest()[:16]
+            args = list(global_record["args"])
+            args[2] = str(launcher)
+            args[4:4] = ["--root", str(root)]
+            document["mcp_servers"][key] = {**global_record, "args": args, "cwd": str(root)}
+        paths[1].write_bytes(b"fixture launcher; never execute")
+        config.write_bytes(tomlkit.dumps(document).encode())
+        options = self._reset_options({**result, "after": snapshot(config)})
+        preview = plan_reset_retirement(**options, standalone=True)
+        (candidate,) = preview["graftRetirement"]["candidates"]
+        self.assertEqual((candidate["status"], len(candidate["entries"])), ("dangling", 3), candidate)
+        applied = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
+        self.assertEqual(applied["status"], "cleaned", applied)
+        paths[1].unlink()
+        before = snapshot(fixture.base)
+        refused, code = rollback_cleanup_legacy(
+            Path(applied["plan_path"]), confirm_cleanup=preview["plan_id"],
+            cleanup_receipt_path=Path(applied["receipt_path"]), environ=fixture.environ,
+        )
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertIn("previously available Graft launcher", refused["reason"])
+        self.assertEqual(snapshot(fixture.base), before)
+        self.assertFalse(config.exists())
+
     def test_reset_retries_an_unchanged_plan_only_when_saved_bytes_match(self):
         from onboard_contracts import ContractError
         from sbtd_cleanup_legacy import plan_reset_retirement
@@ -2761,10 +2927,10 @@ class RetirementArtifactTests(unittest.TestCase):
         real_restore = cleanup._restore_retired
         restored_targets = []
 
-        def restore_only_first(row, vault, target, *, native):
+        def restore_only_first(row, vault, target, **kwargs):
             if restored_targets:
                 raise OSError("second rollback target denied")
-            real_restore(row, vault, target, native=native)
+            real_restore(row, vault, target, **kwargs)
             restored_targets.append(target)
 
         with mock.patch.object(cleanup, "_restore_retired", side_effect=restore_only_first):

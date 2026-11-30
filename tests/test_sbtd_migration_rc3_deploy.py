@@ -752,6 +752,38 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(code, 0, verified)
                 self.assertEqual({path: snapshot(path) for path in before}, before)
 
+    def test_deploy_refuses_a_missing_apply_original_before_any_write(self):
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode="init")
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                output = batch.evidence / "deployment.json"
+                context = batch.load(manifest_path, apply_path, output)
+                operation = next(
+                    op for op in manifest["payload"]["projects"][0]["private_operations"]
+                    if op["owner_kind"] == "gitignore"
+                )
+                applied = _result_index(context.applied)[operation["resource_id"]]
+                original = Path(applied["backup_ref"]["path"])
+                retained = original.read_bytes()
+                original.unlink()
+                before = snapshot(base)
+                for attempt in (
+                    lambda: batch.load(manifest_path, apply_path, output),
+                    lambda: execute_migration_deployment(context),
+                ):
+                    with self.assertRaises(ContractError):
+                        attempt()
+                    self.assertEqual(snapshot(base), before)
+                original.write_bytes(retained)
+                result, code = execute_migration_deployment(context)
+                self.assertEqual((code, result["status"]), (0, "succeeded"), result)
+
     def test_zero_write_deploy_rechecks_apply_created_identity_before_and_after_smoke(self):
         from sbtd_deployment_smoke import run_project_smoke
 
@@ -1104,6 +1136,62 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(deployed["operationResults"], [])
                 verified, code = verify_migration(manifest_path, apply_path, output)
                 self.assertEqual(code, 0, verified)
+
+    def test_project_rules_successor_requires_live_ignore_protection(self):
+        from sbtd_deployment_smoke import run_project_smoke
+
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            batch.agents.unlink()
+            (batch.root / ".trellis/.developer").unlink()
+            ignore = batch.root / ".gitignore"
+            incomplete = ignore.read_bytes()
+            protected = incomplete + (SCRIPTS.parent / "assets/migration-local-ignore.txt").read_bytes()
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                original_path, original_apply = batch.apply(batch.plan(), "original")
+
+                def plan_successor():
+                    return batch.plan(
+                        deployment_mode=mode, successor_manifest=original_path,
+                        successor_apply_receipt=original_apply,
+                    )
+
+                with self.assertRaises(ContractError) as planning:
+                    plan_successor()
+                self.assertEqual(planning.exception.code, "successor-conflict")
+                ignore.write_bytes(protected)
+                successor = plan_successor()
+                project, = successor["payload"]["projects"]
+                self.assertEqual([op["selector"] for op in project["private_operations"] if op["phase"] == "deploy"],
+                                 ["project-rules"])
+                manifest_path, apply_path = batch.apply(successor, "successor")
+                output = batch.evidence / "deployment.json"
+                context = batch.load(manifest_path, apply_path, output, mode=mode)
+                ignore.write_bytes(incomplete)
+                for attempt in (
+                    lambda: batch.load(manifest_path, apply_path, output, mode=mode),
+                    lambda: execute_migration_deployment(context),
+                ):
+                    with self.assertRaises(ContractError) as drift:
+                        attempt()
+                    self.assertEqual(drift.exception.code, "successor-conflict")
+                    self.assertFalse(batch.agents.exists())
+                    self.assertFalse(output.exists())
+                ignore.write_bytes(protected)
+
+                def lose_protection(*args, **kwargs):
+                    refs = run_project_smoke(*args, **kwargs)
+                    ignore.write_bytes(incomplete)
+                    return refs
+
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=lose_protection):
+                    refused, code = execute_migration_deployment(context)
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertIsNone(refused["deploymentEvidence"])
+                self.assertFalse(output.exists())
+                self.assertTrue(batch.agents.is_file())
+                self.assertEqual(ignore.read_bytes(), incomplete)
 
     def test_unsigned_zero_write_successor_smokes_verifies_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as directory:

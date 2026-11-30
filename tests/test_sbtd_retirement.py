@@ -2519,13 +2519,20 @@ class RetirementProofTests(unittest.TestCase):
         change = f'{cd} "{self.launcher.parent}" && '
         missing = self.home / "unrelated-missing" / self.launcher.name
         unknown = 'python "${UNBOUND_LAUNCHER}"'
+        cases = [
+            ("relative-after-cd", change + f'python "{self.launcher.name}"', True, None),
+            ("missing-plus-unknown", f'python "{missing}" {separator} {unknown}', True, None),
+            ("known-plus-unknown", f'python "{self.launcher}" {separator} {unknown}', True, self.launcher),
+            ("literal-after-cd", change + f'echo "{self.launcher.name}"', False, None),
+        ]
+        if os.name == "posix":
+            cases.extend((
+                ("relative-in-brace-group", "{ " + change + f'python "{self.launcher.name}"; ' + "}", True, None),
+                ("literal-in-brace-group", "{ echo " + f'"{self.launcher.name}"; ' + "}", False, None),
+                ("ordinary-relative-argument", "{ echo ./ordinary.txt; }", False, None),
+            ))
         with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
-            for label, command, blocked, launcher in (
-                ("relative-after-cd", change + f'python "{self.launcher.name}"', True, None),
-                ("missing-plus-unknown", f'python "{missing}" {separator} {unknown}', True, None),
-                ("known-plus-unknown", f'python "{self.launcher}" {separator} {unknown}', True, self.launcher),
-                ("literal-after-cd", change + f'echo "{self.launcher.name}"', False, None),
-            ):
+            for label, command, blocked, launcher in cases:
                 with self.subTest(label=label):
                     raw = self._write(config, {"mcpServers": {"wrapper": {
                         "command": shell, "args": [*flags, command],
@@ -2548,6 +2555,73 @@ class RetirementProofTests(unittest.TestCase):
                         self.assertEqual(denied.exception.code, "launcher-dependency")
                     else:
                         require_reset_launcher_dependencies_clear(target, selections=selections, home=self.home, environ=environ)
+                    self.assertEqual(config.read_bytes(), raw)
+                    self.assertEqual(self.launcher.read_bytes(), b"launcher")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell control syntax")
+    def test_omp_unsupported_shell_control_preserves_only_plausible_launcher_operands(self):
+        config = self.home / "mcp.json"
+        project = self.home / "project"
+        project.mkdir()
+        selections = {**self._select(config), "omp_environ": {"HOME": str(self.home)}}
+        selections["configs"][0]["omp_cwds"] = [str(project)]
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
+            for command, blocked in (
+                (f'if true; then python "{self.launcher.name}"; fi', True),
+                (f'if true; then echo "{self.launcher.name}"; fi', False),
+                ("if true; then python ordinary.py; fi", False),
+            ):
+                with self.subTest(command=command):
+                    raw = self._write(config, {"mcpServers": {"wrapper": {"command": "sh", "args": ["-c", command]}}})
+                    report = inspect_retirement(selections=selections)
+                    view = render_candidates(report, purpose="reset")
+                    self.assertEqual(view["stop"], blocked)
+                    self.assertEqual(view["candidates"], [])
+                    if blocked:
+                        (item,) = view["blocked"]
+                        self.assertIsNone(item["launcher"])
+                        self.assertFalse(item["write_authority"])
+                    else:
+                        self.assertEqual(report["items"], [])
+                    self.assertEqual(config.read_bytes(), raw)
+
+    def test_omp_shell_uses_only_selected_server_home_for_dependency_observation(self):
+        from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
+
+        config = self.home / ".omp" / "agent" / "mcp.json"
+        skills = self.launcher.parent.parent
+        path_var = "%USERPROFILE%" if os.name == "nt" else "$HOME"
+        shell, flags = ("cmd.exe", ["/c"]) if os.name == "nt" else ("sh", ["-c"])
+        home_key = "USERPROFILE" if os.name == "nt" else "HOME"
+        account = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        operand = f"{path_var}/{self.launcher.relative_to(skills).as_posix()}"
+        selections = self._select(config)
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
+            for server_home, command, blocked, launcher in (
+                (str(skills), f'python "{operand}"', True, self.launcher),
+                ("${PRIVATE_PATH}", f'python "{operand}"', True, None),
+                (str(skills), f'echo "{operand}"', False, None),
+            ):
+                with self.subTest(server_home=server_home, blocked=blocked):
+                    raw = self._write(config, {"mcpServers": {"wrapper": {
+                        "command": shell, "args": [*flags, command],
+                        "env": {home_key: server_home, "UNRELATED_ENV": "never-in-report"},
+                    }}})
+                    report = inspect_retirement(selections={**selections, "omp_environ": account})
+                    view = render_candidates(report, purpose="upgrade")
+                    self.assertEqual(view["stop"], blocked)
+                    self.assertEqual(view["candidates"], [])
+                    if blocked:
+                        (item,) = view["blocked"]
+                        self.assertFalse(item["write_authority"])
+                        self.assertEqual(Path(item["launcher"]["path"]) if item["launcher"] else None, launcher)
+                        with self.assertRaises(ContractError) as denied:
+                            require_reset_launcher_dependencies_clear(skills, selections=selections, home=self.home, environ=account)
+                        self.assertEqual(denied.exception.code, "launcher-dependency")
+                    else:
+                        require_reset_launcher_dependencies_clear(skills, selections=selections, home=self.home, environ=account)
+                    self.assertNotIn("PRIVATE_PATH", json.dumps(report))
+                    self.assertNotIn("never-in-report", json.dumps(report))
                     self.assertEqual(config.read_bytes(), raw)
                     self.assertEqual(self.launcher.read_bytes(), b"launcher")
 
@@ -2965,7 +3039,7 @@ class RetirementProofTests(unittest.TestCase):
             "--root", str(self.home), "--entry", str(self.cli),
         ])}
         matcher = "startup|resume|clear|compact"
-        foreign = {"matcher": "startup", "hooks": [
+        foreign = {"matcher": "startup", "retainedMetadata": {"flag": True}, "hooks": [
             {"type": "mcp_tool", "server": "fixture", "tool": "record"},
             {"type": "command", "command": "foreign-fixture", "timeout": 20},
         ]}
@@ -2983,6 +3057,7 @@ class RetirementProofTests(unittest.TestCase):
             (12, matcher, foreign, False),
             (10, "startup", foreign, False),
             (10, matcher, {**foreign, "matcher": "resume"}, False),
+            (10, matcher, {**foreign, "retainedMetadata": {"flag": 1}}, False),
         ):
             with self.subTest(timeout=timeout, matcher=live_matcher, foreign=live_foreign):
                 raw = self._write(config, {"hooks": {"SessionStart": [
