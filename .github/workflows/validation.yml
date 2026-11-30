@@ -157,7 +157,7 @@ jobs:
 
   macos-bash-installer:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
