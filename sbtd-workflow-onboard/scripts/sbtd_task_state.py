@@ -130,11 +130,17 @@ class TaskStore:
                 raise TaskStateError("Git binding cannot be inspected safely") from error
         return self._git_image
 
+    def _operator_git(self, environment: dict[str, str]) -> str | None:
+        if self.git_policy == "bounded":
+            return None
+        return shutil.which("git", path=environment.get("PATH", os.defpath))
+
     def _ignore_verdicts(self, paths: tuple[str, ...]):
-        if self.git_policy != "bounded":
-            return gitignore_verdicts(self.root, paths, env=self._git_environment())
+        environment = self._git_environment()
+        if self._operator_git(environment):
+            return gitignore_verdicts(self.root, paths, env=environment)
         return gitignore_verdicts(
-            self.root, paths, env=self._git_environment(), native_git=True, git=self._ensure_git(),
+            self.root, paths, env=environment, native_git=True, git=self._ensure_git(),
         )
 
     def _git(self, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -155,20 +161,17 @@ class TaskStore:
             else:
                 environment = self._git_environment()
                 environment["GIT_TERMINAL_PROMPT"] = "0"
-            if self.git_policy == "operator":
-                image = shutil.which("git", path=environment.get("PATH", os.defpath))
-                if not image:
-                    raise FileNotFoundError("git")
+            if image := self._operator_git(environment):
                 argv = (image, "-C", str(self.root), *arguments)
                 cwd = None
             else:
                 argv = native_git_argv(
-                    self.root, *arguments, path=environment.get("PATH", ""), git=self._git_image,
+                    self.root, *arguments, path=environment.get("PATH", ""), git=self._ensure_git(),
                 )
                 cwd = Path(argv[0]).parent
-                # Do not discover or load an ancestor's repository settings.
-                environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
-                self._git_image = Path(argv[0])
+                if self.git_policy == "bounded":
+                    # Do not discover or load an ancestor's repository settings.
+                    environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
                 environment["PATH"] = str(cwd)
             result = subprocess.run(
                 argv,

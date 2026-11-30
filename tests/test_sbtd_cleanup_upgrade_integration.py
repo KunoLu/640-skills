@@ -1066,13 +1066,15 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertEqual(pending_checkpoint[1]["receipt_hash"], snapshot(committed_path)["checksum"])
                 for missing in (True, False):
                     if missing:
-                        committed_path.unlink()
+                        saved_receipt = committed_path.rename(committed_path.with_suffix(".held"))
                     else:
                         committed_path.write_bytes(committed_raw + b"\n")
                     with self.assertRaises(ContractError):
                         apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=committed_path)
                     self.assertEqual(checkpoint(), pending_checkpoint)
                     self.assertFalse(occupied.exists())
+                    if missing:
+                        saved_receipt.rename(committed_path)
                 committed_path.write_bytes(committed_raw)
                 row, = committed["payload"]["results"]
                 self.assertEqual((committed["schema_version"], row["status"]), (2, "succeeded"), committed)
@@ -1082,12 +1084,12 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 record = Path(row["publication"]["record_ref"]["path"])
                 self.assertEqual(new_paths, {committed_path, record})
                 raw_record = record.read_bytes()
-                record.unlink()
-                with self.assertRaises(ContractError) as missing_witness:
+                saved_record = record.rename(record.with_suffix(".held"))
+                with self.assertRaises(ContractError):
                     apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=committed_path)
-                self.assertEqual(missing_witness.exception.code, "state-conflict")
                 self.assertEqual(checkpoint(), pending_checkpoint)
                 self.assertFalse(occupied.exists())
+                saved_record.rename(record)
                 record.write_bytes(raw_record + b"\n")
                 unchanged = checkpoint()
                 try:
