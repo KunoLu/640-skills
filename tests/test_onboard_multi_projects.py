@@ -1180,7 +1180,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                 self.assertEqual(list(self.project_one.iterdir()), [])
                 self.assertEqual(list(self.home.iterdir()), [])
 
-    def test_plan_and_reset_refuse_a_linked_project_root(self) -> None:
+    def test_plan_and_ordinary_reset_use_the_selected_project_alias(self) -> None:
         linked_project = self.root / "project-link"
         linked_project.symlink_to(self.project_one, target_is_directory=True)
         skills = self.root / "global-skills"
@@ -1197,15 +1197,18 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                     str(agents),
                     "--json",
                 )
-                self.assertEqual(completed.returncode, 2, completed.stderr or completed.stdout)
-                report = json.loads(completed.stdout)["graftRetirement"]
-                self.assertTrue(report["blocked"], report)
-                self.assertEqual(report["reason"], "invalid-path")
-                self.assertEqual(report["items"], [])
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
                 self.assertTrue(linked_project.is_symlink())
-                self.assertEqual(list(self.project_one.iterdir()), [])
-                self.assertFalse(skills.exists())
-                self.assertFalse(agents.exists())
+                self.assertEqual(linked_project.resolve(), self.project_one.resolve())
+                if command[0] == "plan":
+                    self.assertEqual(json.loads(completed.stdout)["graftRetirement"]["targetsToRetire"], [])
+                    self.assertEqual(list(self.project_one.iterdir()), [])
+                    self.assertFalse(skills.exists())
+                    self.assertFalse(agents.exists())
+                else:
+                    self.assertTrue((self.project_one / ".gitignore").is_file())
+                    self.assertTrue(skills.is_dir())
+                    self.assertTrue(agents.is_file())
 
     def test_new_ignore_protection_does_not_hide_existing_reserved_data(self) -> None:
         private = self.project_one / "graft" / "user-content.txt"
