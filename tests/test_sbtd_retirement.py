@@ -1799,6 +1799,29 @@ class RetirementProofTests(unittest.TestCase):
                 self.assertEqual(render_candidate_bytes(raw, candidate), prefix)
                 self.assertEqual(agents.read_bytes(), raw)
 
+        # The published pre-release uses v2.0.2's body with the newer template,
+        # not the older template that originally shipped that same body.
+        template = Path(__file__).with_name("fixtures") / "retirement-v2.1.0-rc.2-agents.txt"
+        released_prefix = template.read_bytes().replace(b"\r\n", b"\n") + b"\n"
+        for label, raw, permitted in (
+            ("published", released_prefix + V202_GRAFT_FENCE, True),
+            ("different-release-body", released_prefix + V200_GRAFT_FENCE, False),
+            ("edited-template", released_prefix + b"\n" + V202_GRAFT_FENCE, False),
+        ):
+            with self.subTest(label=label):
+                loose = evidence(raw)
+                report = inspect_retirement(selections=selections, evidence=loose)
+                self.assertEqual(render_candidates(report, purpose="cleanup")["candidates"], [])
+                report = inspect_retirement(selections=selections, evidence=[binding])
+                view = render_candidates(report, purpose="cleanup")
+                if permitted:
+                    (candidate,) = view["candidates"]
+                    self.assertEqual(candidate["action"], "edit")
+                    self.assertEqual(render_candidate_bytes(raw, candidate), released_prefix)
+                else:
+                    self.assertEqual(view["candidates"], [])
+                self.assertEqual(agents.read_bytes(), raw)
+
     def test_migration_fence_authenticates_the_signed_pause_stripped_body(self):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -2233,6 +2256,7 @@ class RetirementProofTests(unittest.TestCase):
         self.assertNotIn("sbtd-graft", restored["mcpServers"])
         self.assertEqual(restored["mcpServers"]["other"], {"command": "keep"})
 
+    @patch.dict(sys.modules, {"tomllib": None})
     def test_codex_fixed_root_retirement_serializes_toml_and_preserves_neighbors(self):
         config = self.home / "config.toml"
         root = self.home / "project"
@@ -2242,12 +2266,15 @@ class RetirementProofTests(unittest.TestCase):
             '# Retain this user comment.\nmodel = "selected"  # retain inline trivia\n\n'
             '[mcp_servers.context7]\ncommand = "keep"\nargs = ["one", "two"]\n'
         )
+        features = '[features]\nshell_tool = false # preserve this choice\n'
+        sibling = '[mcp_servers.second]\ncommand = "another-tool" # keep this table\n'
 
         def table(key, argv, cwd=None):
             return (
                 f"\n[mcp_servers.{key}]\ncommand = {json.dumps(str(self.home / 'python'))}\n"
-                f"args = {json.dumps(argv)}\nenv = {{ DO_NOT_TRACK = '1', DNT = '1' }}\n"
+                f"args = {json.dumps(argv)}\n"
                 + (f"cwd = {json.dumps(str(cwd))}\n" if cwd is not None else "")
+                + f"\n{features}\n[mcp_servers.{key}.env]\nDO_NOT_TRACK = '1'\nDNT = '1'\n\n{sibling}"
             )
 
         backup = self.vault / "fixed.toml"
@@ -2271,8 +2298,9 @@ class RetirementProofTests(unittest.TestCase):
             receipt_path=self.vault / "toml-retirement.json",
             plan_id=_sha(b"toml retirement plan"),
         )
-        retired = config.read_text()
-        self.assertIn(neighbors, retired)
+        retired = config.read_text(encoding="utf-8")
+        for retained in (neighbors, features, sibling):
+            self.assertIn(retained, retired)
         self.assertNotIn("sbtd-graft", retired)
 
     def test_renamed_mcp_key_is_watched_but_never_owned(self):
@@ -2474,6 +2502,54 @@ class RetirementProofTests(unittest.TestCase):
                 else:
                     self.assertEqual(report["items"], [])
                 self.assertEqual(config.read_bytes(), raw)
+
+    def test_omp_shell_cwd_and_unknown_operands_block_launcher_withdrawal(self):
+        from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
+
+        config = self.home / ".omp" / "agent" / "mcp.json"
+        project = self.home / "selected-project"
+        project.mkdir()
+        environ = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        selections = {**self._select(config), "projects": [str(project)]}
+        target = self.launcher.parent.parent
+        shell, flags, cd, separator = (
+            ("cmd.exe", ["/d", "/s", "/c"], "cd /d", "&")
+            if os.name == "nt" else ("sh", ["-c"], "cd", ";")
+        )
+        change = f'{cd} "{self.launcher.parent}" && '
+        missing = self.home / "unrelated-missing" / self.launcher.name
+        unknown = 'python "${UNBOUND_LAUNCHER}"'
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
+            for label, command, blocked, launcher in (
+                ("relative-after-cd", change + f'python "{self.launcher.name}"', True, None),
+                ("missing-plus-unknown", f'python "{missing}" {separator} {unknown}', True, None),
+                ("known-plus-unknown", f'python "{self.launcher}" {separator} {unknown}', True, self.launcher),
+                ("literal-after-cd", change + f'echo "{self.launcher.name}"', False, None),
+            ):
+                with self.subTest(label=label):
+                    raw = self._write(config, {"mcpServers": {"wrapper": {
+                        "command": shell, "args": [*flags, command],
+                    }}})
+                    report = inspect_retirement(selections={
+                        **selections, "omp_environ": environ,
+                        "configs": [{**selections["configs"][0], "omp_cwds": [str(project)]}],
+                    })
+                    view = render_candidates(report, purpose="reset")
+                    self.assertEqual(view["stop"], blocked)
+                    self.assertEqual(view["candidates"], [])
+                    if blocked:
+                        (item,) = view["blocked"]
+                        self.assertEqual(item["entry"], "wrapper")
+                        self.assertEqual(item["verification"], "unproven")
+                        self.assertFalse(item["write_authority"])
+                        self.assertEqual(Path(item["launcher"]["path"]) if item["launcher"] else None, launcher)
+                        with self.assertRaises(ContractError) as denied:
+                            require_reset_launcher_dependencies_clear(target, selections=selections, home=self.home, environ=environ)
+                        self.assertEqual(denied.exception.code, "launcher-dependency")
+                    else:
+                        require_reset_launcher_dependencies_clear(target, selections=selections, home=self.home, environ=environ)
+                    self.assertEqual(config.read_bytes(), raw)
+                    self.assertEqual(self.launcher.read_bytes(), b"launcher")
 
     def test_omp_inherited_codex_bases_explicit_cwd_at_the_config(self):
         config = self.home / ".codex" / "config.toml"
@@ -2894,7 +2970,7 @@ class RetirementProofTests(unittest.TestCase):
             {"type": "command", "command": "foreign-fixture", "timeout": 20},
         ]}
         old = self._write(backup, {"hooks": {"SessionStart": [
-            {"matcher": "resume", "hooks": [dict(previous, timeout=11)]}, foreign,
+            {"matcher": "resume", "hooks": [dict(previous, timeout=11, statusMessage="custom prior status")]}, foreign,
         ]}})
         state = snapshot(backup)
         selections = {

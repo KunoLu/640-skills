@@ -1062,14 +1062,18 @@ def _posix_tree_permissions(root: Path) -> dict[str, list[int]]:
     return observed
 
 
-def _copy_tree_fresh(source: Path, target: Path, created: list[CreatedEntry]) -> None:
+def _copy_tree_fresh(
+    source: Path, target: Path, created: list[CreatedEntry], *, observe_root: bool = False,
+) -> os.stat_result | None:
     """Entry-by-entry tree copy into a fresh target; not atomic and never so claimed."""
     try:
         os.mkdir(target, 0o700)
     except OSError:
         _fail("write-failed", "directory copy target cannot be created")
     created.append((target, "directory", None))
+    identity = _lstat(target) if observe_root else None
     _populate_tree(source, target, created)
+    return identity
 
 
 def _populate_tree(
@@ -1540,6 +1544,16 @@ def remove_reference(
         )
 
 
+
+def _report_publication(
+    target: Path, identity: os.stat_result | None, on_commit: Callable[[os.stat_result], None],
+) -> None:
+    observed = _lstat(_canonical(target))
+    if identity is None or observed is None or not observed.st_ino or not os.path.samestat(identity, observed):
+        _fail("preservation-failed", "the published object's identity cannot be proved", exit_code=3)
+    on_commit(observed)
+
+
 def _replace_directory(
     source: Path,
     source_state: dict[str, Any],
@@ -1549,6 +1563,7 @@ def _replace_directory(
     restore_root_mode: bool = False,
     retired_path: Path | None = None,
     before_withdrawal: Callable[[], None] | None = None,
+    on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
     """Controlled directory replacement behind an already verified backup.
 
@@ -1643,6 +1658,11 @@ def _replace_directory(
                 os.close(fd)
         except OSError as exc:
             raise RetainedObjectError(retired, destination) from exc
+    if on_commit is not None:
+        try:
+            _report_publication(destination, staged_identity, on_commit)
+        except (ContractError, OSError) as error:
+            raise RetainedObjectError(retired, destination) from error
     # Recheck and remove only the captured old entries. A changed set-aside
     # tree is retained and reported; recursive deletion would erase new work.
     try:
@@ -2078,6 +2098,7 @@ def _commit_staged(
     staged_mode: int | None = None,
     staged_owner: tuple[int, int] | None = None,
     before_publish: Callable[[], None] | None = None,
+    on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
     """Atomic commit of a staged file against an expected before-state.
 
@@ -2115,6 +2136,7 @@ def _commit_staged(
             before_publish()
             if snapshot(target) != before:
                 _fail("state-conflict", "target changed before file publication")
+        staged_identity = _lstat(Path(pending)) if on_commit is not None else None
         try:
             if before["type"] == "absent":
                 os.link(pending, target)
@@ -2144,6 +2166,8 @@ def _commit_staged(
     if staged_owner is not None:
         assert staged_mode is not None
         _verify_posix_permissions(_lstat(target), staged_owner, staged_mode)
+    if on_commit is not None:
+        _report_publication(target, staged_identity, on_commit)
 
 
 # ---------------------------------------------------------------------------
@@ -2339,13 +2363,14 @@ def install_reference(
     backup_ref: Mapping[str, Any] | None = None,
     before_withdrawal: Callable[[], None] | None = None,
     before_publish: Callable[[], None] | None = None,
+    on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
     """Install one verified source file or directory at ``target``.
 
     The complete source is re-verified against its reference first. File
     targets stage a streamed copy and commit atomically against
     ``expected`` after the optional ``before_publish`` guard. Directory
-    targets are created entry-by-entry (partial
+    targets are created entry-by-entry after the same guard (partial
     failure is reported honestly, never as atomic). An existing directory
     identical to the source is already installed; a differing one is
     replaced only behind ``backup_ref`` — a caller-taken complete backup
@@ -2354,6 +2379,8 @@ def install_reference(
     deleting unrelated paths. The read-only ``before_withdrawal`` guard runs
     only for replacement, after staging and immediately before withdrawing
     the original directory. Multi-resource transactions are not claimed.
+    ``on_commit`` receives the verified published object's stat after its
+    write and readback, even if later disposal of the set-aside original fails.
     """
     source_path, source_state = _reference(source_ref)
     source = _canonical(source_path)
@@ -2369,6 +2396,7 @@ def install_reference(
         temporary = _stage_copy(source, destination.parent)
         _commit_staged(
             destination, temporary, before, source, source_state["checksum"], before_publish=before_publish,
+            on_commit=on_commit,
         )
         return
     if before["type"] == "file":
@@ -2379,19 +2407,24 @@ def install_reference(
         if destination.is_relative_to(source):
             _fail("invalid-argument", "install destination lies inside its source")
         _verified_replacement_backup(backup_ref, before, destination)
-        _replace_directory(source, source_state, destination, before, before_withdrawal=before_withdrawal)
+        _replace_directory(
+            source, source_state, destination, before, before_withdrawal=before_withdrawal, on_commit=on_commit,
+        )
         return
     if destination.is_relative_to(source):
         _fail("invalid-argument", "install destination lies inside its source")
     staging, staged_entries = _stage_tree(source, source_state, destination.parent)
     created: list[CreatedEntry] = []
-    failure: ContractError | None = None
+    failure: ContractError | OSError | RuntimeError | None = None
+    identity = None
     try:
+        if before_publish is not None:
+            before_publish()
         if snapshot(destination) != before:
             _fail("state-conflict", "directory target changed before publication")
         # Reserve an absent name, then copy only from our complete verified
         # private stage. Rename could overwrite a competing empty directory.
-        _copy_tree_fresh(staging, destination, created)
+        identity = _copy_tree_fresh(staging, destination, created, observe_root=on_commit is not None)
         _apply_metadata(source, destination)
         if snapshot(destination) != source_state:
             _fail(
@@ -2399,7 +2432,7 @@ def install_reference(
                 "installed directory changed during readback",
                 exit_code=3,
             )
-    except ContractError as error:
+    except (ContractError, OSError, RuntimeError) as error:
         failure = error
     retained: list[Path] = []
     if failure is not None:
@@ -2416,6 +2449,8 @@ def install_reference(
         raise RetainedObjectError(retained[0], *retained[1:])
     if failure is not None:
         raise failure
+    if on_commit is not None:
+        _report_publication(destination, identity, on_commit)
 
 
 def save_document(

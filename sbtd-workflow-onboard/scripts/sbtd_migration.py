@@ -7,6 +7,7 @@ import json
 import re
 import stat
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -247,7 +248,7 @@ def _private_document(
 
 def _project_revision(root: Path) -> tuple[str | None, str | None]:
     try:
-        identity = DeveloperStore(root, read_only=True)
+        identity = DeveloperStore(root, read_only=True, git_policy="bounded")
         topology, _ = identity._topology()
         if topology == "non-git":
             return None, None
@@ -805,6 +806,8 @@ def _require_runtime_lineage(
             _lstat(previous_package / name) is not None
             for name in _CURRENT_RUNTIME_FILES
             if name not in _HISTORICAL_RUNTIME_FILES
+            # rc.2 shipped this module but did not fingerprint it.
+            and name != "scripts/sbtd_language_tooling.py"
         )
         historical = any(
             _lstat(previous_package / name) is not None
@@ -1984,6 +1987,7 @@ def _cleanup_vendor_legacy_tree(
     target: Path,
     backup_ref: Mapping[str, Any] | None,
     before_mutation: Callable[[], None] | None = None,
+    vendor_digest: str | None = None,
 ) -> Mapping[str, Any]:
     """Retire the legacy project tree through the vendor CLI, never manually.
 
@@ -2008,6 +2012,8 @@ def _cleanup_vendor_legacy_tree(
             f"({reason}); the legacy tree is preserved",
         )
     _vendor_footprint_gate(manifest, target, payload["resources"])
+    if vendor_digest is not None and _transition_vendor_digest(manifest, target, prepared) != vendor_digest:
+        _fail("state-conflict", "the vendor cleanup footprint differs from the confirmed transition")
     vault = Path(manifest["payload"]["backup_root"])
     backup_base = vault / manifest["manifest_id"] / "cleanup" / first["resource_id"]
     if before_mutation is not None:
@@ -2079,6 +2085,7 @@ def _cleanup_resource(
     backup_ref: Mapping[str, Any] | None,
     *,
     before_mutation: Callable[[], None] | None = None,
+    transition_effect: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     first = operations[0]
     target = Path(first["target"])
@@ -2112,7 +2119,8 @@ def _cleanup_resource(
                 # the engine never deletes it directly. The adapter scopes,
                 # backs up and evidences every vendor side effect.
                 backup_ref = _cleanup_vendor_legacy_tree(
-                    manifest, first, target, backup_ref, before_mutation=before_mutation
+                    manifest, first, target, backup_ref, before_mutation=before_mutation,
+                    vendor_digest=None if transition_effect is None else transition_effect["vendor_digest"],
                 )
                 result["backup_ref"] = backup_ref
                 _check_reference(backup_ref, 3)
@@ -2156,7 +2164,10 @@ def _cleanup_resource(
                 if before_mutation is not None:
                     before_mutation()
                 if action == "remove":
-                    remove_reference(target, before, scope=scope)
+                    if transition_effect is None:
+                        remove_reference(target, before, scope=scope)
+                    else:
+                        remove_reference(target, before, scope=scope, before_withdrawal=before_mutation)
                 else:
                     if not isinstance(value, bytes):
                         _fail(
@@ -2277,6 +2288,110 @@ def _cleanup_projects(
     return projects
 
 
+def _transition_vendor_digest(
+    manifest: Mapping[str, Any], target: Path, prepared: Mapping[str, Any],
+) -> str:
+    payload = prepared["payload"]
+    if payload["status"] != "ready":
+        _fail("vendor-unavailable", "no verified vendor uninstall footprint is available for the transition")
+    resources = payload["resources"]
+    _vendor_footprint_gate(manifest, target, resources)
+    # V2 recovery reverses only effects represented by migration results.
+    if len(resources) != 1 or resources[0]["path"] != str(target):
+        kinds = ", ".join(sorted({
+            row["kind"] for row in resources if row["path"] != str(target)
+        }))
+        _fail(
+            "scope-conflict",
+            f"additional vendor effects ({kinds}) lack bound originals and per-effect outcomes "
+            "in the migration receipt; preserve the legacy tree and existing private evidence",
+        )
+    return contracts._digest({
+        key: payload.get(key) for key in ("resources", "tool", "scope", "skipped_missing")
+    })
+
+
+def _cleanup_package_transition(
+    manifest: Mapping[str, Any], verification: Mapping[str, Any], upgrade: Any,
+) -> dict[str, Any] | None:
+    """Admit exactly the replaced shared package, never an alias or descendant."""
+    path = str(upgrade.current_package)
+    recorded = contracts._retained_states(verification["payload"]).get(path)
+    if recorded is None or snapshot(upgrade.current_package) == recorded:
+        return None
+    native = upgrade.provenance
+    rid = contracts.resource_id("directory", path)
+    if (
+        recorded != native["previous_package"]["state"]
+        or not any(
+            op["phase"] == "deploy" and op["resource_id"] == rid and op["target"] == path
+            and op["change"]["kind"] == "copy-directory" and op["selector"] == "whole-resource"
+            and op["change"]["source_ref"]["state"] == recorded
+            for op in manifest["payload"]["shared_operations"]
+        )
+    ):
+        _fail("upgrade-hop-binding", "the native original does not prove the exact historical retained package")
+    after = {"path": path, "state": dict(upgrade.mechanical_after)}
+    _check_reference(after)
+    return {"resource_id": rid, "before": {"path": path, "state": recorded}, "after": after}
+
+
+def _check_cleanup_retained_assets(
+    verification: Mapping[str, Any], transition_after: Mapping[str, Any] | None,
+) -> None:
+    for path, state in contracts._retained_states(verification["payload"]).items():
+        expected = transition_after["state"] if transition_after is not None and path == transition_after["path"] else state
+        _check_reference({"path": path, "state": expected})
+
+
+def _cleanup_transition_effects(
+    manifest: Mapping[str, Any],
+    groups: Sequence[Sequence[Mapping[str, Any]]],
+    candidates: Mapping[str, Any],
+    results: Mapping[str, Any],
+    protected_paths: Collection[str],
+) -> list[dict[str, Any]]:
+    from sbtd_trellis_uninstall import prepare_trellis_uninstall
+
+    effects = []
+    for group in groups:
+        first = group[0]
+        rid, target = first["resource_id"], first["target"]
+        if any(
+            op["change"] != {"kind": "remove"} or op["owner_kind"] != "directory" or op["selector"] != "whole-resource"
+            for op in group
+        ) or any(contracts._publication_paths_overlap(target, path) for path in protected_paths):
+            _fail("scope-conflict", "the cleanup transition would exceed its non-Graft removal scope")
+        before = candidates[rid]["state"]
+        action = "remove"
+        vendor_digest = None
+        if results.get(rid, {}).get("status") == "succeeded":
+            action = "already-complete"
+        elif before["type"] != "absent" and _is_vendor_legacy_retirement(manifest, first):
+            path = Path(target)
+            vendor_digest = _transition_vendor_digest(manifest, path, prepare_trellis_uninstall(path.parent))
+            if snapshot(path) != before:
+                _fail("state-conflict", "a vendor cleanup target changed during the transition preview")
+            action = "vendor-uninstall"
+        effects.append({
+            "resource_id": rid, "target": target, "operation_ids": sorted(op["operation_id"] for op in group),
+            "before": before, "after": _ABSENT, "action": action, "vendor_digest": vendor_digest,
+        })
+    return effects
+
+
+def _cleanup_transition_preview(transition: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    payload = transition["payload"]
+    return contracts.validate_document({
+        "mode": "migration", "phase": "cleanup", "status": "blocked",
+        "manifest_id": payload["manifest_id"], "verification_id": payload["verification_id"],
+        "projects": [],
+        "reason": "The retained package transition requires independent confirmation.",
+        "nextStep": "Review the private JSON effects and supply both --confirm-cleanup and --confirm-cleanup-transition.",
+        "migration": {"cleanup_transition": transition},
+    }, "migration_envelope"), 2
+
+
 def cleanup_migration(
     manifest_path: Path,
     apply_receipt_path: Path,
@@ -2287,6 +2402,29 @@ def cleanup_migration(
     confirm_cleanup: str | None = None,
     upgrade_plan_path: Path | None = None,
     upgrade_receipt_path: Path | None = None,
+    confirm_cleanup_transition: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    with ExitStack() as gates:
+        return _cleanup_migration(
+            manifest_path, apply_receipt_path, deployment_evidence_path, verification_path,
+            previous_receipt_path=previous_receipt_path, confirm_cleanup=confirm_cleanup,
+            upgrade_plan_path=upgrade_plan_path, upgrade_receipt_path=upgrade_receipt_path,
+            confirm_cleanup_transition=confirm_cleanup_transition, gates=gates,
+        )
+
+
+def _cleanup_migration(
+    manifest_path: Path,
+    apply_receipt_path: Path,
+    deployment_evidence_path: Path,
+    verification_path: Path,
+    *,
+    previous_receipt_path: Path | None,
+    confirm_cleanup: str | None,
+    upgrade_plan_path: Path | None,
+    upgrade_receipt_path: Path | None,
+    confirm_cleanup_transition: str | None,
+    gates: ExitStack,
 ) -> tuple[dict[str, Any], int]:
     manifest_path = Path(manifest_path)
     manifest, manifest_raw = _private_document(manifest_path, "manifest", for_execution=True)
@@ -2328,7 +2466,16 @@ def cleanup_migration(
         documents["cleanup_receipt"] = previous
         raw_documents["cleanup_receipt"] = previous_raw
     contracts.validate_declared_bindings(manifest, documents, raw_documents)
-    if confirm_cleanup != verification["verification_id"]:
+    preview_requested = (
+        confirm_cleanup_transition is None and upgrade_plan_path is not None and confirm_cleanup is None
+        and upgrade_receipt_path is not None and bool(_legacy_deploy_operations(manifest))
+        and any(
+            asset["path"] == str(_PACKAGE)
+            for project in verification["payload"]["projects"]
+            for asset in project["retained_assets"]
+        )
+    )
+    if confirm_cleanup != verification["verification_id"] and not preview_requested:
         _fail(
             "confirmation-required",
             "migration cleanup requires this verification's explicit confirmation",
@@ -2442,11 +2589,47 @@ def cleanup_migration(
         (operation["phase"], operation["resource_id"]): operation["before_requirement"]
         for operation in _operations(manifest)
     }
+    package_transition = (
+        _cleanup_package_transition(manifest, verification, upgrade_context)
+        if legacy and upgrade_context is not None else None
+    )
+    if package_transition is None and (preview_requested or confirm_cleanup_transition is not None):
+        _fail("confirmation-required", "no retained package transition is available; confirm the exact verification for ordinary cleanup")
+    if previous is not None and (previous["schema_version"] == 2) != (package_transition is not None):
+        _fail("upgrade-lineage-conflict", "cleanup retry cannot change its retained transition contract")
+    transition_after = None if package_transition is None else package_transition["after"]
+    if package_transition is not None:
+        from sbtd_cleanup_upgrade import cleanup_transition_gate, cleanup_transition_state, set_cleanup_transition_state
+
+        vault = Path(manifest["payload"]["backup_root"])
+        manifest_id = manifest["manifest_id"]
+        if confirm_cleanup_transition is not None:
+            gates.enter_context(cleanup_transition_gate(vault, manifest_id))
+        journal, journal_state, saved = cleanup_transition_state(vault, manifest_id)
+        expected = None if previous_raw is None else {
+            "manifest_id": manifest_id, "status": "ready", "cleanup_hash": contracts._raw_digest(previous_raw),
+        }
+        if saved != expected:
+            _fail("cleanup-transition-closed", "the last cleanup receipt is missing, changed, or closed by recovery")
+        if previous is not None:
+            original_evidence = previous["payload"]["cleanup_transition"]["payload"]["evidence"]
+            if any(
+                original_evidence[kind]["path"] != str(path)
+                for kind, path in (
+                    ("manifest", manifest_path), ("apply_receipt", apply_receipt_path),
+                    ("deployment_evidence", deployment_evidence_path), ("verification", verification_path),
+                )
+            ):
+                _fail("binding-violation", "cleanup retry changed its original transition paths")
+
     def check_retained_project_state() -> None:
-        for project in verification["payload"]["projects"]:
-            for asset in project["retained_assets"]:
-                if snapshot(Path(asset["path"])) != asset["state"]:
-                    _fail("state-conflict", "a retained asset changed after verification")
+        if package_transition is not None:
+            _check_cleanup_retained_assets(verification, transition_after)
+        else:
+            for project in verification["payload"]["projects"]:
+                for asset in project["retained_assets"]:
+                    if snapshot(Path(asset["path"])) != asset["state"]:
+                        _fail("state-conflict", "a retained asset changed after verification")
         for project in manifest["payload"]["projects"]:
             root = _canonical(Path(project["root"]))
             if not root.is_dir() or _project_revision(root) != (
@@ -2492,6 +2675,10 @@ def cleanup_migration(
                     "unsafe-retry",
                     "a partial or unknown cleanup requires explicit recovery or manual reconciliation",
                 )
+    transition = None
+    transition_effects: dict[str, Mapping[str, Any]] = {}
+    checkpoint = None
+
     def last_cleanup_gate() -> None:
         nonlocal deployment_only_inputs
         _require_reconciliation_provenance(
@@ -2499,6 +2686,13 @@ def cleanup_migration(
         )
         if upgrade_context is not None:
             upgrade_context.revalidate()
+        if checkpoint is not None:
+            _check_reference(checkpoint)
+            for group in groups:
+                operation = group[0]
+                outcome = results.get(operation["resource_id"])
+                if outcome is not None and outcome["status"] == "succeeded":
+                    _check_reference({"path": operation["target"], "state": outcome["after"]})
         if legacy:
             # Recheck the independently confirmed documents, not a new D7
             # observation. Neither the original deployment nor its verifier runs.
@@ -2520,6 +2714,45 @@ def cleanup_migration(
         _refresh_followup_retirement(manifest)
 
     last_cleanup_gate()
+    if package_transition is not None:
+        from sbtd_retirement_paths import HISTORY_DIRS
+
+        assert upgrade_context is not None
+        paths = {
+            "manifest": manifest_path, "apply_receipt": Path(apply_receipt_path),
+            "deployment_evidence": Path(deployment_evidence_path), "verification": Path(verification_path),
+            "cleanup_receipt": previous_receipt_path,
+        }
+        evidence = {
+            kind: None if path is None else {
+                "path": str(path), "state": {"type": "file", "checksum": hashlib.sha256(raw_documents[kind]).hexdigest()},
+            }
+            for kind, path in paths.items()
+        }
+        protected = {
+            *contracts._retained_states(verification["payload"]), str(upgrade_context.backup_root), str(vault),
+            *(str(path) for path in paths.values() if path is not None),
+            *(str(Path(project["root"]) / name) for project in manifest["payload"]["projects"] for name in HISTORY_DIRS),
+        }
+        effects = _cleanup_transition_effects(manifest, groups, candidates, results, protected)
+        transition_effects = {effect["resource_id"]: effect for effect in effects}
+        transition = contracts.seal_document("cleanup_transition", {
+            "manifest_id": manifest_id, "apply_id": apply_document["apply_id"],
+            "verification_id": verification["verification_id"],
+            "previous_receipt_id": None if previous is None else previous["cleanup_id"],
+            "evidence": evidence, "upgrade_context": upgrade_context.provenance,
+            **package_transition, "effects": effects,
+        })
+        last_cleanup_gate()
+        _check_reference({"path": str(journal), "state": journal_state})
+        if confirm_cleanup_transition is None:
+            return _cleanup_transition_preview(transition)
+        if confirm_cleanup_transition != transition["transition_id"]:
+            _fail("confirmation-required", "the cleanup transition confirmation does not match the current preview")
+        state = set_cleanup_transition_state(
+            journal, journal_state, manifest_id, status="pending", transition_id=transition["transition_id"],
+        )
+        checkpoint = {"path": str(journal), "state": state}
     started = _now()
     global_error = None
     failure_exit = 5
@@ -2542,6 +2775,7 @@ def cleanup_migration(
             results[rid], failure_exit = _cleanup_resource(
                 manifest, group, candidates[rid], backup_ref,
                 before_mutation=last_cleanup_gate,
+                **({"transition_effect": transition_effects[rid]} if transition is not None else {}),
             )
             if results[rid]["status"] != "succeeded":
                 global_error = (
@@ -2562,10 +2796,12 @@ def cleanup_migration(
     status = contracts._aggregate(
         statuses, ("failed", "blocked"), "cleaned", "already-complete"
     )
-    retained: dict[str, Mapping[str, Any]] = {}
-    for project in verification["payload"]["projects"]:
-        for asset in project["retained_assets"]:
-            retained[asset["path"]] = asset
+    if transition_after is not None:
+        for project in projects:
+            for asset in project["retained_assets"]:
+                if asset["path"] == transition_after["path"]:
+                    asset["state"] = transition_after["state"]
+    retained = {asset["path"]: asset for project in projects for asset in project["retained_assets"]}
     shared_ids = {
         operation["resource_id"]
         for operation in manifest["payload"]["shared_operations"]
@@ -2588,11 +2824,13 @@ def cleanup_migration(
     }
     if upgrade_context is not None:
         payload["upgrade_context"] = upgrade_context.provenance
+    if transition is not None:
+        payload["cleanup_transition"] = transition
     if deployment_only_inputs:
         payload["deployment_only_inputs"] = deployment_only_inputs
 
     def seal_receipt() -> dict[str, Any]:
-        document = contracts.seal_document("cleanup_receipt", payload)
+        document = contracts.seal_document("cleanup_receipt", payload, schema_version=2 if transition is not None else 1)
         contracts.validate_cumulative(previous, document, "cleanup_receipt")
         contracts.validate_declared_bindings(
             manifest,
@@ -2630,10 +2868,19 @@ def cleanup_migration(
             "already-complete",
         )
         payload.update(status=status, finished_at=_now())
+        if transition is not None:
+            payload["retained_assets"] = []
+            for project in projects:
+                project["retained_assets"] = []
         receipt = seal_receipt()
     destination = manifest_path.parent / f"cleanup-{receipt['cleanup_id']}.json"
     try:
-        save_document(destination, receipt, private_root=manifest_path.parent)
+        saved_receipt = save_document(destination, receipt, private_root=manifest_path.parent)
+        if checkpoint is not None:
+            set_cleanup_transition_state(
+                journal, checkpoint["state"], manifest_id,
+                status="ready", cleanup_hash=saved_receipt["state"]["checksum"],
+            )
     except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
         summaries = []
         for project in projects:
@@ -2875,6 +3122,7 @@ def run_migration(args: Any) -> int:
                 if args.cleanup_receipt
                 else None,
                 confirm_cleanup=args.confirm_cleanup,
+                confirm_cleanup_transition=getattr(args, "confirm_cleanup_transition", None),
                 upgrade_plan_path=(
                     _argument_path(args.upgrade_plan)
                     if getattr(args, "upgrade_plan", None) is not None else None
@@ -2936,6 +3184,8 @@ def run_migration(args: Any) -> int:
         print(f"Migration {args.phase}: {envelope['status']}")
         if refusal_code:
             print(f"{refusal_code}: {envelope['nextStep']}")
+        if "cleanup_transition" in envelope["migration"]:
+            print(envelope["nextStep"])
         for number, project in enumerate(envelope["projects"], 1):
             print(f"Project {number}: {project['status']}")
         print(

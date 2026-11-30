@@ -281,18 +281,29 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         self._run_transition(reconciled=True)
 
     def test_released_batch_cleanup_after_native_hop_uses_existing_verification_only(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=False)
+
+    def test_versioned_retained_package_transition_requires_preview_and_supports_limited_recovery(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True)
+
+    def _released_batch_cleanup_after_native_hop(self, *, retained_package: bool) -> None:
+        import onboard_contracts as contracts
+        from contextlib import nullcontext
         from onboard import main as onboard_main
+        from sbtd_cleanup_legacy import plan_reset_retirement
+        from sbtd_recovery import apply_recovery, plan_recovery
         from onboard_contracts import load_document
         from tests.test_sbtd_migration_rc3_graft import build_completed_historical, released_verification, _verify
 
         with tempfile.TemporaryDirectory(prefix="rc2-cleanup-hop-") as raw:
             base = Path(raw).resolve()
             skills = base / "skills"
-            installed = skills / "sbtd-workflow-onboard"
+            installed = base / "released-source" if retained_package else skills / "sbtd-workflow-onboard"
             # The measured old layout is inert. Keep the released policy bytes
             # and receipt shape; never import or execute the old Graft scripts.
             for relative in (
                 *migration._HISTORICAL_RUNTIME_FILES, "SKILL.md", "upgrade.schema.json",
+                "scripts/sbtd_language_tooling.py",  # Shipped but not fingerprinted in rc.2.
                 "scripts/sbtd_cleanup_upgrade.py", "scripts/sbtd_upgrade.py",
                 "scripts/sbtd_upgrade_inventory.py", "scripts/sbtd_upgrade_paths.py",
             ):
@@ -307,7 +318,13 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 b'"llm":false,"cloud":false}\n'
             )
             prior = migration._runtime_versions_at(installed, cleanup_upgrade=True, historical=True)
-            built = build_completed_historical(base, predecessor=prior["onboard"], drift=False)
+            built = build_completed_historical(
+                base, predecessor=prior["onboard"], drift=False,
+                codex_registration=retained_package, omp_inherited_package=installed if retained_package else None,
+            )
+            if retained_package:
+                installed = built["installed"]
+                skills = installed.parent
             manifest = load_document(built["manifest_path"].read_bytes(), "manifest")
             apply = load_document(built["apply_path"].read_bytes(), "apply_receipt")
             deployment_raw = built["deployment_path"].read_bytes()
@@ -328,6 +345,29 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             ]
             vault = require_private_directory(base / "native-upgrade-vault", create=True)
             scope = {"schema_version": 1, "skills_roots": [str(skills)], "hosts": hosts}
+            if retained_package:
+                # The inherited provider was retired by its own confirmed
+                # operation, never by migration cleanup or by this upgrade.
+                config = built["config"]
+                retirement_vault = Path(manifest["payload"]["backup_root"])
+                options = {
+                    "selections": {
+                        "host": "codex", "projects": [], "vault": str(retirement_vault),
+                        "configs": [
+                            {"role": "codex-mcp", "path": str(config)},
+                            {"role": "codex-hooks", "path": str(config.with_name("hooks.json"))},
+                        ],
+                        "retiring_launchers": [],
+                    },
+                    "evidence": [{"kind": "operation-results", "path": str(built["codex_proof"])}],
+                    "environ": built["environment"], "vault": retirement_vault, "standalone": True,
+                }
+                proposed = plan_reset_retirement(**options)
+                self.assertEqual(proposed["status"], "planned", proposed)
+                retired = plan_reset_retirement(**options, confirm=proposed["plan_id"])
+                self.assertEqual(retired["status"], "cleaned", retired)
+                self.assertEqual(config.read_bytes(), built["foreign_config"])
+                scope["retirement_bindings"] = [[retired["plan_path"], retired["receipt_path"]]]
             with mock.patch.dict(os.environ, built["environment"]):
                 inventory = build_inventory(scope, package_root=PACKAGE)
                 scope["decisions"] = {row["target"]: "preserve" for row in inventory["resources"]}
@@ -345,9 +385,10 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             hop = ["--upgrade-plan", str(plan_path), "--upgrade-receipt", str(receipt_path)]
 
             def cleanup(path, confirmation, *extra):
+                consent = [] if confirmation is None else ["--confirm-cleanup", confirmation]
                 with (
                     mock.patch.object(sys, "argv", [
-                        *arguments, "--verification", str(path), "--confirm-cleanup", confirmation, *extra,
+                        *arguments, "--verification", str(path), *consent, *extra,
                     ]),
                     redirect_stdout(io.StringIO()) as output,
                 ):
@@ -359,9 +400,12 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 mock.patch.object(onboard, "PROJECT_AGENTS_TEMPLATE", installed / "templates/agents/AGENTS.project.md"),
                 mock.patch.dict(os.environ, built["environment"]),
                 _fake_vendor_adapter(),
+                mock.patch.dict(contracts._ARCHIVED_FILES, built["archive_digests"]),
+                mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True)
+                if retained_package else nullcontext(),
             ):
                 observed, code = _verify(built)
-                self.assertEqual((code, observed["status"]), (2, "not-verified"), observed)
+                self.assertEqual((code, observed["status"]), (3, "failed") if retained_package else (2, "not-verified"), observed)
                 d7 = observed["migration"]["verification"]
                 d7_path = built["evidence"] / "d7-observation.json"
                 d7_path.write_bytes(canonical_json_bytes(d7))
@@ -384,9 +428,90 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     path: snapshot(path) for root in built["roots"]
                     for path in (root / "AGENTS.md", root / "graft")
                 }
-                code, cleaned = cleanup(checked_path, historical["verification_id"], *hop)
+                old_package = next(
+                    asset["state"] for asset in historical["payload"]["projects"][0]["retained_assets"]
+                    if asset["path"] == str(installed)
+                ) if retained_package else None
+                installed_after = snapshot(installed)
+                hop_raw = receipt_path.read_bytes()
+                if retained_package:
+                    code, refused = cleanup(checked_path, historical["verification_id"], *hop, "--confirm-cleanup-transition", "0" * 64)
+                    self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                    self.assertEqual(snapshot(base), before)
+                    receipt_path.write_bytes(hop_raw + b"\n")
+                    tampered = snapshot(base)
+                    code, invalid = cleanup(checked_path, None, *hop)
+                    self.assertEqual((code, invalid["status"], invalid["migration"]), (2, "blocked", {}), invalid)
+                    self.assertEqual(snapshot(base), tampered)
+                    receipt_path.write_bytes(hop_raw)
+                    from test_sbtd_migration_cleanup import _fake_prepare_trellis_uninstall
+
+                    def with_extra_prune(root):
+                        prepared = _fake_prepare_trellis_uninstall(root)
+                        parent = root / ".codex/agents"
+                        prepared["payload"]["resources"].append({
+                            "kind": "vendor-prune-dir", "path": str(parent),
+                            "before": snapshot(parent), "expected_after": {"type": "absent", "checksum": None},
+                        })
+                        return prepared
+
+                    with _fake_vendor_adapter(prepare=with_extra_prune):
+                        code, unsupported = cleanup(checked_path, None, *hop)
+                    self.assertEqual((code, unsupported["status"], unsupported["migration"]), (2, "blocked", {}), unsupported)
+                    self.assertIn("vendor-prune-dir", unsupported["reason"])
+                    self.assertEqual(snapshot(base), before)
+                    code, preview = cleanup(checked_path, None, *hop)
+                    self.assertEqual((code, preview["status"]), (2, "blocked"), preview)
+                    proof = preview["migration"]["cleanup_transition"]
+                    declared = proof["payload"]
+                    self.assertEqual(declared["before"], {"path": str(installed), "state": old_package})
+                    self.assertEqual(declared["after"], {"path": str(installed), "state": installed_after})
+                    self.assertEqual({row["target"] for row in declared["effects"]}, {str(root / ".trellis") for root in built["roots"]})
+                    self.assertEqual(snapshot(base), before)
+                    drift = built["roots"][0] / "AGENTS.md"
+                    original = drift.read_bytes()
+                    drift.write_bytes(original + b"\nUnrelated edit.\n")
+                    changed = snapshot(base)
+                    code, blocked = cleanup(checked_path, None, *hop)
+                    self.assertEqual((code, blocked["status"], blocked["migration"]), (2, "blocked", {}), blocked)
+                    self.assertEqual(snapshot(base), changed)
+                    drift.write_bytes(original)
+                    extra = [*hop, "--confirm-cleanup-transition", proof["transition_id"]]
+                    first_root, second_root = built["roots"]
+
+                    def interrupt_second(root, prepared, backup_root):
+                        if root == second_root:
+                            raise ContractError("write-failed", "fixture interruption before the second vendor write")
+                        return _fake_execute_trellis_uninstall(root, prepared, backup_root)
+
+                    with _fake_vendor_adapter(execute=interrupt_second):
+                        code, partial = cleanup(checked_path, historical["verification_id"], *extra)
+                    self.assertEqual((code, partial["status"]), (5, "failed"), partial)
+                    first_receipt = partial["migration"]["cleanup_receipt"]
+                    self.assertEqual(first_receipt["payload"]["cleanup_transition"], proof)
+                    self.assertFalse((first_root / ".trellis").exists())
+                    self.assertTrue((second_root / ".trellis").is_dir())
+                    first_path = built["evidence"] / f"cleanup-{first_receipt['cleanup_id']}.json"
+                    interrupted = snapshot(base)
+                    code, duplicate = cleanup(checked_path, historical["verification_id"], *extra)
+                    self.assertEqual((code, duplicate["status"], duplicate["migration"]), (2, "blocked", {}), duplicate)
+                    self.assertEqual(snapshot(base), interrupted)
+                    resume = [*hop, "--cleanup-receipt", str(first_path)]
+                    code, preview = cleanup(checked_path, None, *resume)
+                    self.assertEqual(code, 2, preview)
+                    proof = preview["migration"]["cleanup_transition"]
+                    self.assertEqual(
+                        {row["target"]: row["action"] for row in proof["payload"]["effects"]},
+                        {str(first_root / ".trellis"): "already-complete", str(second_root / ".trellis"): "vendor-uninstall"},
+                    )
+                    self.assertEqual(snapshot(base), interrupted)
+                    extra = [*resume, "--confirm-cleanup-transition", proof["transition_id"]]
+                else:
+                    extra = hop
+                code, cleaned = cleanup(checked_path, historical["verification_id"], *extra)
                 self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
                 cleanup_receipt = cleaned["migration"]["cleanup_receipt"]
+                self.assertEqual(cleanup_receipt["schema_version"], 2 if retained_package else 1)
                 self.assertEqual(cleanup_receipt["payload"]["upgrade_context"]["receipt_id"], receipt["receipt_id"])
                 for project in cleanup_receipt["payload"]["projects"]:
                     self.assertFalse((Path(project["root"]) / ".trellis").exists())
@@ -396,6 +521,76 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertEqual({path: snapshot(path) for path in retained}, retained)
                 self.assertEqual(built["deployment_path"].read_bytes(), deployment_raw)
                 self.assertEqual(checked_path.read_bytes(), canonical_json_bytes(historical))
+                if not retained_package:
+                    self.assertNotIn("cleanup_transition", cleanup_receipt["payload"])
+                    return
+
+                self.assertEqual(cleanup_receipt["payload"]["cleanup_transition"], proof)
+                retained_asset = next(
+                    ref for ref in cleanup_receipt["payload"]["retained_assets"] if ref["path"] == str(installed)
+                )
+                self.assertEqual(retained_asset["state"], installed_after)
+                cleanup_path = built["evidence"] / f"cleanup-{cleanup_receipt['cleanup_id']}.json"
+                retry_args = [*hop, "--cleanup-receipt", str(cleanup_path)]
+                code, retry_preview = cleanup(checked_path, None, *retry_args)
+                self.assertEqual(code, 2, retry_preview)
+                retry = retry_preview["migration"]["cleanup_transition"]
+                self.assertNotEqual(retry["transition_id"], proof["transition_id"])
+                self.assertTrue(all(row["action"] == "already-complete" for row in retry["payload"]["effects"]))
+                code, repeated = cleanup(
+                    checked_path, historical["verification_id"], *retry_args, "--confirm-cleanup-transition", retry["transition_id"],
+                )
+                self.assertEqual((code, repeated["status"]), (0, "already-complete"), repeated)
+                latest = repeated["migration"]["cleanup_receipt"]
+                latest_path = built["evidence"] / f"cleanup-{latest['cleanup_id']}.json"
+                recovery = {
+                    "apply_receipt_path": built["apply_path"], "deployment_evidence_path": built["deployment_path"],
+                    "verification_path": checked_path, "cleanup_upgrade_plan_path": plan_path,
+                    "cleanup_upgrade_receipt_path": receipt_path,
+                }
+                with self.assertRaises(ContractError) as stale:
+                    plan_recovery(built["manifest_path"], cleanup_receipt_path=cleanup_path, **recovery)
+                self.assertEqual(stale.exception.code, "cleanup-transition-closed")
+                planned, code = plan_recovery(built["manifest_path"], cleanup_receipt_path=latest_path, **recovery)
+                self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                inverse = planned["recovery"]["plan"]
+                self.assertEqual(inverse["payload"]["target"], "pre-cleanup")
+                self.assertEqual({step["phase"] for step in inverse["payload"]["steps"]}, {"cleanup"})
+                inverse_path = built["evidence"] / "cleanup-recovery.json"
+                inverse_path.write_bytes(canonical_json_bytes(inverse))
+                from sbtd_migration_files import _stage_tree
+
+                target = built["roots"][0] / ".trellis"
+                first = inverse["payload"]["steps"][0]
+
+                def stage_then_lose_receipt(source, expected, parent):
+                    staged = _stage_tree(source, expected, parent)
+                    if source == Path(first["backup_ref"]["path"]) and parent == target.parent:
+                        receipt_path.write_bytes(hop_raw + b"\n")
+                    return staged
+
+                with mock.patch("sbtd_migration_files._stage_tree", side_effect=stage_then_lose_receipt):
+                    refused, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertFalse(target.exists())
+                failure = refused["recovery"]["receipt"]
+                row, = failure["payload"]["results"]
+                self.assertEqual((row["step_id"], row["error"], row["before"], row["after"]), (
+                    first["step_id"], "evidence-mismatch", first["expected_current"], first["expected_current"],
+                ))
+                receipt_path.write_bytes(hop_raw)
+                restored, code = apply_recovery(
+                    inverse_path, confirm_recovery=inverse["plan_id"],
+                    previous_receipt_path=built["evidence"] / f"recovery-{failure['receipt_id']}.json",
+                )
+                self.assertEqual((code, restored["status"]), (0, "restored"), restored)
+                self.assertTrue(all((root / ".trellis").is_dir() for root in built["roots"]))
+                self.assertEqual(snapshot(installed), installed_after)
+                self.assertEqual({path: snapshot(path) for path in retained}, retained)
+                before = snapshot(base)
+                code, closed = cleanup(checked_path, historical["verification_id"], *extra)
+                self.assertEqual((code, closed["status"], closed["migration"]), (2, "blocked", {}), closed)
+                self.assertEqual(snapshot(base), before)
 
     def test_archived_package_cleanup_binds_measured_runtime_and_exact_lineage(self) -> None:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey

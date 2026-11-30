@@ -363,6 +363,9 @@ def _codex_retirement_fixture(
             private_root=vault,
         )
     launcher = (onboard or base / "old-onboard") / "scripts" / "sbtd_graft_entry.py"
+    if onboard is None:
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"# Inert fixture launcher\n")
     arguments = [
         "-E", "-s", str(launcher), "mcp", "--node",
         str(base / "old-node"), "--entry", str(base / "old-runtime" / "cli.js"),
@@ -1494,6 +1497,35 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(launcher.read_bytes(), original_launcher)
             self.assertEqual(config.read_bytes(), installed)
 
+    def test_recovery_rechecks_launcher_without_skill_restore_step(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, launcher, installed = _codex_retirement_fixture(
+                Path(directory).resolve(), remove_file=True,
+            )
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual([step["target"] for step in recovery["payload"]["steps"]], [str(config)])
+            retained = launcher.with_suffix(".held")
+            launcher.rename(retained)
+
+            denied = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual(denied["payload"]["status"], "blocked")
+            self.assertEqual(denied["payload"]["steps"][0]["reason"], "launcher-dependency-conflict")
+            before = snapshot(vault)
+            with self.assertRaises(ContractError) as caught:
+                sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(caught.exception.code, "plan-stale")
+            self.assertEqual(snapshot(vault), before)
+            self.assertFalse(config.exists())
+            self.assertFalse(launcher.exists())
+
+            retained.rename(launcher)
+            restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            self.assertEqual(config.read_bytes(), installed)
+
     @unittest.skipUnless(os.name == "posix", "POSIX retirement staging")
     def test_recovery_rechecks_restored_skill_at_config_publication(self) -> None:
         from sbtd_migration_files import _stage
@@ -1932,6 +1964,71 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                         self.assertEqual((rows[str(config)], rows[str(skill)], rows[str(rules)]),
                                          ("blocked", "drift", "missing"))
                         self.assertEqual(marker.read_bytes(), b"leave directory contents alone\n")
+
+    def test_verify_nonactive_omp_profile_and_isolate_malformed_domain(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home = base / "home"
+            scope, vault, codex, _, installed = _codex_retirement_fixture(home)
+            project = base / "project"
+            project.mkdir()
+            scope["hosts"][0]["project_roots"] = [str(project)]
+            config_home = home / "nested/omp"
+            selected = config_home / "profiles/work/agent/mcp.json"
+            malformed = config_home / "profiles/bad/agent/mcp.json"
+            unselected = config_home / "profiles/ambient/agent/mcp.json"
+            for name, config in (("work", selected), ("bad", malformed), ("ambient", unselected)):
+                config.parent.mkdir(parents=True)
+                if name != "ambient":
+                    scope["hosts"].append({
+                        **scope["hosts"][0], "id": name, "platform": "omp",
+                        "config_home": str(config_home), "config": str(config),
+                    })
+            selected.with_name("config.yml").write_text("enabledProviders: [codex]\n", encoding="utf-8")
+            invalid = b"invalid: [\n"
+            unselected.with_name("config.yml").write_bytes(invalid)
+            rules = base / "global/AGENTS.md"
+            skill = base / "skills/sbtd-workflow-onboard"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+            scope.update(agents_targets=[str(rules)], skills_roots=[str(skill.parent)],
+                         decisions={str(skill): "replace"})
+            with mock.patch.dict(os.environ, {
+                "HOME": str(home), "USERPROFILE": str(home), "PI_CONFIG_DIR": "nested/omp",
+                "OMP_PROFILE": "ambient",
+                **{key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP") if key in os.environ},
+            }, clear=True):
+                codex.unlink()
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                malformed.with_name("config.yml").write_bytes(invalid)
+                with (
+                    mock.patch.object(hosts, "_which", return_value=None),
+                    mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")),
+                ):
+                    result = sbtd_upgrade.verify_upgrade(plan, probe=True)
+                    self.assertEqual(result["status"], "blocked")
+                    report = result["payload"]
+                    entries = {host["id"]: host for host in report["hosts"]["hosts"]}
+                    self.assertEqual(entries["bad"]["disk"]["status"], "blocked")
+                    for host_id in ("codex", "work"):
+                        check = entries[host_id]["host"]["checks"]["host_load"]
+                        self.assertEqual(check["reason"], "host-cli-not-found")
+                    rows = {row["target"]: row for row in report["resources"]}
+                    self.assertEqual(rows[str(rules)]["result"], "missing")
+                    self.assertEqual(rows[str(skill)]["result"], "drift")
+                    codex.write_bytes(installed)
+                    observed = sbtd_upgrade.verify_upgrade(plan, probe=True)
+                report = observed["payload"]
+                entries = {host["id"]: host for host in report["hosts"]["hosts"]}
+                self.assertEqual(entries["work"]["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                retirement = report["graftRetirement"]
+                self.assertIn(str(codex), {row["path"] for row in retirement["candidates"] + retirement["preserved"]})
+                rows = {row["target"]: row for row in report["resources"]}
+                self.assertEqual(rows[str(rules)]["result"], "missing")
+                self.assertEqual(rows[str(skill)]["result"], "drift")
+                self.assertFalse(rules.exists())
+                self.assertEqual(codex.read_bytes(), installed)
+                self.assertEqual(unselected.with_name("config.yml").read_bytes(), invalid)
 
     @unittest.skipUnless(os.name == "posix", "POSIX sealed file ownership")
     def test_posix_retirement_refuses_a_mode_only_plan_without_writes(self) -> None:

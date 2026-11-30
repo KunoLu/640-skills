@@ -1,7 +1,7 @@
 """Real Onboard CLI checks at the shared-launcher overwrite boundary."""
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -55,12 +55,13 @@ class GlobalRetirementTests(unittest.TestCase):
         self.config.write_bytes(raw)
         return raw
 
-    def set_omp_server(self, *, launcher=None):
-        profile = self.env.get("OMP_PROFILE", "")
-        agent = self.home / ".omp"
-        if profile and profile != "default":
-            agent /= Path("profiles") / profile
-        config = agent / "agent/mcp.json"
+    def set_omp_server(self, *, launcher=None, config=None):
+        if config is None:
+            profile = self.env.get("OMP_PROFILE", "")
+            agent = self.home / ".omp"
+            if profile and profile != "default":
+                agent /= Path("profiles") / profile
+            config = agent / "agent/mcp.json"
         config.parent.mkdir(parents=True, exist_ok=True)
         raw = canonical_json_bytes({"mcpServers": {"sbtd-graft": {
             "type": "stdio", "command": sys.executable,
@@ -135,12 +136,6 @@ class GlobalRetirementTests(unittest.TestCase):
                 str(self.skills / name): "replace" if name == onboard.name else "preserve"
                 for name in skill_names(SCRIPTS.parent)
             },
-            # OMP enters scope only through its explicit retirement receipt.
-            "hosts": [{
-                "id": "codex", "platform": "codex", "config_home": str(self.codex), "config": str(self.config),
-                "skills_roots": [str(self.skills)], "runtime": {"python": None, "node": None, "cli": None},
-                "project_roots": [],
-            }],
         }
         codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
         scope["retirement_bindings"] = [[codex["plan_path"], codex["receipt_path"]]]
@@ -181,6 +176,24 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse(self.launcher.exists())
         self.assertFalse(self.config.exists())
         self.assertFalse(omp.exists())
+        omp.write_bytes(omp_raw)
+        before = snapshot(vault)
+        verify_args = ("--phase", "verify", "--plan", str(plan_file),
+                       "--receipt", applied["receipt_path"], "--probe", "--yes")
+        code, verification = self.cli("upgrade", *verify_args)
+        self.assertEqual(code, 2, verification)
+        self.assertEqual(verification["status"], "blocked")
+        self.assertEqual(verification["payload"]["hosts"]["hosts"], [])
+        self.assertEqual(verification["payload"]["hosts"]["probe_refusal"],
+                         {"status": "blocked", "reason": "receipt-scope-observation-only"})
+        report = verification["payload"]["graftRetirement"]
+        rows = [row for row in report["blocked"] if row["path"] == str(omp)]
+        self.assertEqual(len(rows), 1, report["blocked"])
+        (observed,) = rows
+        self.assertEqual(observed["classification"], "dangling")
+        self.assertFalse(observed["write_authority"])
+        self.assertEqual(omp.read_bytes(), omp_raw)
+        self.assertEqual(snapshot(vault), before)
 
     def test_shared_launcher_needs_exact_independently_completed_reset_receipts(self):
         codex_raw = self.set_server()
@@ -234,6 +247,165 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse(shared_profile.exists())
         self.assertFalse(self.config.exists())
         self.assertEqual(independent.read_bytes(), b"intentionally invalid unselected input")
+
+    def test_reset_checks_final_project_in_receipt_only_omp_domain_at_preview_and_commit(self):
+        import onboard
+
+        self.set_server()
+        omp, _ = self.set_omp_server()
+        codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
+        retired = self.retire_separately(omp, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault")
+        project = self.root / "selected"
+        local = project / ".omp/mcp.json"
+        local.parent.mkdir(parents=True)
+        _, raw = self.set_omp_server(config=local)
+        flags = ("--projects-root", str(project), "--skip-project-agents",
+                 "--retirement-binding", codex["plan_path"], codex["receipt_path"],
+                 "--retirement-binding", retired["plan_path"], retired["receipt_path"])
+
+        code, refused = self.cli("plan", "--action", "reset", *flags)
+        self.assertEqual(code, 2, refused)
+        self.assertEqual(refused["graftRetirement"]["reason"], "launcher-dependency")
+        self.assertIsNone(refused["graftRetirement"]["confirmationId"])
+        self.assertEqual(local.read_bytes(), raw)
+        self.assertFalse((project / ".gitignore").exists())
+        self.assertTrue(self.launcher.is_file())
+        local.unlink()
+        code, plan = self.cli("plan", "--action", "reset", *flags)
+        self.assertEqual(code, 0, plan)
+        view = plan["graftRetirement"]
+        domains = view["launcherRetirements"][0]["domains"]
+        self.assertEqual({tuple(row["projects"]) for row in domains}, {(str(project),)})
+        original = onboard.copy_operation
+
+        def register_before_withdrawal(operation, **options):
+            if operation.target == self.launcher.parent.parent:
+                local.write_bytes(raw)
+            return original(operation, **options)
+
+        argv = ["onboard.py", "reset", "--yes", "--json", "--global-skills-dir", str(self.skills),
+                "--confirm-retirement", view["confirmationId"], *flags]
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", argv),
+            patch.object(onboard, "copy_operation", side_effect=register_before_withdrawal),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            code = onboard.main()
+        result = json.loads(out.getvalue())
+        self.assertEqual(code, 3, result)
+        (failed,) = [row for row in result["operationResults"] if row["status"] == "failed"]
+        self.assertEqual(failed["target"], str(self.launcher.parent.parent))
+        self.assertIn("Bind each affected domain", failed["reason"])
+        self.assertTrue(self.launcher.is_file())
+        self.assertEqual(local.read_bytes(), raw)
+        self.assertFalse(omp.exists())
+        self.assertFalse(self.config.exists())
+
+    def test_reset_binds_two_exact_explicit_omp_overrides_without_ambient_profile(self):
+        self.set_server()
+        codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
+        flags = ["--retirement-binding", codex["plan_path"], codex["receipt_path"]]
+        agents = {}
+        for name in ("work", "secondary"):
+            with self.subTest(name=name):
+                agent = self.root / "overrides" / name
+                self.env.update(PI_CODING_AGENT_DIR=str(agent), PI_CONFIG_DIR=f"omp-{name}")
+                config, raw = self.set_omp_server(config=agent / "mcp.json")
+                receipt = self.retire_separately(config, "json", "graft-omp-mcp", host="omp", vault_name=f"{name}-vault")
+                flags.extend(("--retirement-binding", receipt["plan_path"], receipt["receipt_path"]))
+                agents[name] = (agent, raw)
+        del self.env["PI_CODING_AGENT_DIR"]
+        del self.env["PI_CONFIG_DIR"]
+        unselected = self.home / ".omp/profiles/unselected/agent/mcp.json"
+        unselected.parent.mkdir(parents=True)
+        unselected.write_bytes(b"inert invalid unselected registration")
+        alternate = agents["secondary"][0] / ".mcp.json"
+        alternate.write_bytes(agents["secondary"][1])
+        code, refused = self.cli("plan", "--action", "reset", *flags)
+        self.assertEqual(code, 2, refused)
+        self.assertEqual(refused["graftRetirement"]["reason"], "launcher-dependency")
+        self.assertEqual(alternate.read_bytes(), agents["secondary"][1])
+        alternate.unlink()
+        code, plan = self.cli("plan", "--action", "reset", *flags)
+        self.assertEqual(code, 0, plan)
+        (coverage,) = plan["graftRetirement"]["launcherRetirements"]
+        self.assertEqual(
+            {row["context"]["PI_CONFIG_DIR"]: row["context"]["PI_CODING_AGENT_DIR"]
+             for row in coverage["domains"] if row["host"] == "omp"},
+            {f"omp-{name}": str(agent) for name, (agent, _) in agents.items()},
+        )
+        code, applied = self.cli("reset", "--yes", *flags, "--confirm-retirement",
+                                 plan["graftRetirement"]["confirmationId"])
+        self.assertEqual(code, 0, applied)
+        self.assertFalse(self.launcher.exists())
+        self.assertEqual(unselected.read_bytes(), b"inert invalid unselected registration")
+
+    def test_confirmed_init_preserves_legacy_alias_created_during_external_staging(self):
+        import onboard
+
+        self.set_server()
+        omp, _ = self.set_omp_server()
+        codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
+        retired = self.retire_separately(omp, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault")
+        flags = ("--retirement-binding", codex["plan_path"], codex["receipt_path"],
+                 "--retirement-binding", retired["plan_path"], retired["receipt_path"])
+        alias = self.skills / "diagnose"
+        code, plan = self.cli("plan", "--action", "init", *flags)
+        self.assertEqual(code, 0, plan)
+        view = plan["graftRetirement"]
+        (legacy,) = [row for row in view["extraDirectoryEffects"] if row["target"] == str(alias)]
+        self.assertEqual((legacy["effect"], legacy["before"]["type"]), ("skip-absent", "absent"))
+        stage = onboard.stage_external_skills
+        raw = b"---\nname: diagnose\n---\nNew user content.\n"
+
+        def create_alias_after_staging(*args, **kwargs):
+            result = stage(*args, **kwargs)
+            alias.mkdir()
+            (alias / "SKILL.md").write_bytes(raw)
+            return result
+
+        argv = ["onboard.py", "init", "--yes", "--json", "--global-skills-dir", str(self.skills),
+                "--confirm-retirement", view["confirmationId"], *flags]
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", argv),
+            patch.object(onboard, "stage_external_skills", side_effect=create_alias_after_staging),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            code = onboard.main()
+        result = json.loads(out.getvalue())
+        self.assertEqual(code, 4, result)
+        self.assertEqual(result["requiredExternalInstall"]["transaction"]["status"], "aborted-before-commit")
+        self.assertEqual((alias / "SKILL.md").read_bytes(), raw)
+        self.assertFalse((self.skills / "diagnosing-bugs").exists())
+        self.assertTrue(self.launcher.is_file())
+        self.assertFalse((self.codex / "AGENTS.md").exists())
+
+    def test_standalone_retirement_refuses_invalid_project_scope_without_private_writes(self):
+        original = self.set_server()
+        args = ("--retirement-only", *self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp")))
+        project = self.root / "scope"
+        project.mkdir()
+        code, plan = self.cli("plan", "--action", "reset", "--projects-root", str(project), *args)
+        self.assertEqual(code, 0, plan)
+        confirmation = plan["graftRetirement"]["confirmationId"]
+        self.assertIsNotNone(confirmation)
+        project.rmdir()
+        file = self.root / "not-a-project"
+        file.write_bytes(b"ordinary file")
+        vault = self.root / "vault"
+        initial = snapshot(vault)
+        for root in (project, file, self.home, vault):
+            with self.subTest(root=root):
+                for command in (("plan", "--action", "reset"), ("reset", "--yes", "--confirm-retirement", confirmation)):
+                    code, refused = self.cli(*command, "--projects-root", str(root), *args)
+                    self.assertEqual(code, 2, refused)
+                    self.assertTrue(refused["graftRetirement"]["blocked"])
+                    self.assertIsNone(refused["graftRetirement"].get("confirmationId"))
+                    self.assertEqual(snapshot(vault), initial)
+                    self.assertEqual(self.config.read_bytes(), original)
+                    self.assertTrue(self.launcher.is_file())
 
     def test_bound_init_rejects_rollback_and_rechecks_at_withdrawal(self):
         import onboard
@@ -948,6 +1120,46 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertTrue(result["graftRetirement"]["blocked"])
                 self.assertEqual(rules.read_bytes(), original)
                 self.assertFalse((project / ".gitignore").exists())
+
+    def test_reset_rechecks_project_fence_before_required_external_skills(self):
+        import onboard
+
+        self.launcher.unlink()
+        project = self.root / "project"
+        project.mkdir()
+        rules = project / "AGENTS.md"
+        original = b"User project rules.\n"
+        rules.write_bytes(original)
+        during_preflight = original + b"\n" + RC2_GRAFT_FENCE
+        skills_before = snapshot(self.skills)
+        detect_provider = onboard.detect_ponytail_provider
+
+        def detect_with_concurrent_edit(skills_root):
+            result = detect_provider(skills_root)
+            rules.write_bytes(during_preflight)
+            return result
+
+        argv = ["onboard.py", "reset", "--yes", "--json", "--platform", "codex",
+                "--global-skills-dir", str(self.skills), "--projects-root", str(project)]
+        stdout = io.StringIO()
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", argv),
+            patch.object(onboard, "detect_ponytail_provider", side_effect=detect_with_concurrent_edit),
+            redirect_stdout(stdout),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.main()
+
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(code, 2, result)
+        self.assertFalse(result["graftRetirement"]["blocked"])
+        self.assertEqual(result["projectAgentsSafety"]["status"], "blocked")
+        self.assertIsNone(result["requiredExternalInstall"])
+        self.assertEqual(snapshot(self.skills), skills_before)
+        self.assertFalse((self.codex / "AGENTS.md").exists())
+        self.assertEqual(list(project.iterdir()), [rules])
+        self.assertEqual(rules.read_bytes(), during_preflight)
 
     def test_rootless_host_install_preserves_existing_configs_and_never_creates_missing_ones(self):
         omp = self.home / ".omp/agent/mcp.json"

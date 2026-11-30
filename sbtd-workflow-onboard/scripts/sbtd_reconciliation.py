@@ -173,42 +173,6 @@ def _observe_resource(
     }
 
 
-def _require_apply_outcomes(
-    operations: Sequence[Mapping[str, Any]],
-    applied_results: Mapping[str, Any],
-    observed: Mapping[str, Mapping[str, Any]],
-) -> None:
-    """Apply-only drift gate: receipt outcomes must still hold live.
-
-    Every successful apply target not superseded by a fresh deploy
-    observation is compared with its receipt after-state, regardless of
-    runtime version equality; deploy-observed resources are proven by their
-    own current-state observation instead. Runs before smoke and again
-    before publication so a mutating native check fails closed.
-    """
-    for operation in operations:
-        if operation.get("phase") != "apply":
-            continue
-        resource_id = operation["resource_id"]
-        if resource_id in observed:
-            continue
-        result = applied_results.get(resource_id)
-        if (
-            result is None
-            or result.get("status") != "succeeded"
-            or result.get("after") is None
-        ):
-            _fail(
-                "state-conflict",
-                "a declared apply resource lacks a complete successful receipt outcome",
-            )
-        if snapshot(Path(operation["target"])) != result["after"]:
-            _fail(
-                "state-conflict",
-                "an applied resource no longer matches its receipt outcome",
-            )
-
-
 def reconcile_deployment(
     manifest_path: Path,
     apply_path: Path,
@@ -231,7 +195,6 @@ def reconcile_deployment(
         _check_reference,
         _check_source_backups,
         _check_stage_backups,
-        _operations,
         _private_document,
         _protected_followup_ancestry,
         _require_reconciliation_provenance,
@@ -240,7 +203,11 @@ def reconcile_deployment(
         _verified_runtime_lineage,
         runtime_versions,
     )
-    from sbtd_deployment_smoke import require_project_smoke_runtime
+    from sbtd_deployment_smoke import (
+        require_project_git_scopes,
+        require_project_smoke_roots,
+        require_project_smoke_runtime,
+    )
 
     if not confirmed:
         _fail(
@@ -295,8 +262,9 @@ def reconcile_deployment(
     deployment._deployment_platform(
         declaration, shared=any(op["phase"] == "deploy" for op in payload["shared_operations"]),
     )
-    from sbtd_deployment_smoke import require_project_git_scopes
-    require_project_git_scopes(Path(project["root"]) for project in payload["projects"])
+    roots = [Path(project["root"]) for project in payload["projects"]]
+    require_project_smoke_roots(roots)
+    require_project_git_scopes(roots)
     vault = Path(payload["backup_root"])
     applied_results = _result_index(applied)
     reserved = deployment._deployment_protected_paths(manifest, applied) | {
@@ -311,7 +279,6 @@ def reconcile_deployment(
         if declaration["mode"] == "init-projects":
             deployment._require_project_only_evidence_name(candidate, private)
 
-    roots = [Path(project["root"]) for project in payload["projects"]]
     smoke_dirs = deployment._preflight_smoke_evidence_paths(
         private,
         manifest["manifest_id"],
@@ -338,9 +305,6 @@ def reconcile_deployment(
     resolution = contracts.resolution_stage_results(
         payload, {"apply": applied_results}
     )
-    apply_operations = _operations(manifest)
-    if origin is not manifest:
-        apply_operations.extend(_operations(origin))
     _check_source_backups(manifest)
     results: dict[str, Mapping[str, Any]] = {}
     expected_before: dict[str, Mapping[str, Any]] = {}
@@ -377,7 +341,7 @@ def reconcile_deployment(
                 {"apply": applied_results, "deploy": results},
             )
 
-    _require_apply_outcomes(apply_operations, resolution["apply"], results)
+    deployment._require_apply_outcomes(manifest, applied_results, results, origin=origin)
     _refresh_followup_retirement(manifest)
     require_project_smoke_runtime(roots[0], private)
     reports, failed_smokes = deployment.run_completed_smokes(
@@ -455,9 +419,8 @@ def reconcile_deployment(
     if origin is not manifest:
         _check_source_backups(origin)
     _check_stage_backups({"apply": resolution["apply"], "deploy": _result_index(evidence)})
-    # Apply-only drift gate before publication: the native check window must
-    # not have mutated any receipt-proven apply target either.
-    _require_apply_outcomes(apply_operations, resolution["apply"], results)
+    deployment._check_project_smoke_eligibility(payload)
+    # These are sequential readbacks, not a transaction across the observed files.
     for operation in operations:
         if snapshot(Path(operation["target"])) != results[operation["resource_id"]]["after"]:
             _fail(
@@ -468,6 +431,8 @@ def reconcile_deployment(
             vault / manifest["manifest_id"] / "deploy" / operation["resource_id"],
             expected_before[operation["resource_id"]],
         )
+    deployment._require_apply_outcomes(manifest, applied_results, results, origin=origin)
+    deployment._require_published_followup_profile_clear(payload, results)
     for project in evidence["payload"]["projects"]:
         for reference in project["report_refs"]:
             if snapshot(Path(reference["path"])) != reference["state"]:
@@ -475,7 +440,6 @@ def reconcile_deployment(
                     "state-conflict",
                     "a fresh report changed before evidence publication",
                 )
-    deployment._check_publication_declarations(payload)
     # The provenance set includes the cited absence of historical evidence.
     for reference in (*provenance, *no_touch_refs):
         _check_reference(reference)
@@ -484,5 +448,6 @@ def reconcile_deployment(
             "state-conflict",
             "the reconciliation evidence target appeared before publication",
         )
+    deployment._require_followup_retirement_open(payload)
     save_document(output_path, evidence, private_root=manifest_path.parent)
     return result

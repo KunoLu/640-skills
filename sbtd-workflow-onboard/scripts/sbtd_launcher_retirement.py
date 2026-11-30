@@ -12,6 +12,11 @@ from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
 from sbtd_upgrade_paths import path_contains, paths_overlap, same_file_entry
 
 _HOSTS = frozenset({"codex", "omp"})
+_HOME_SELECTORS = ("HOME", "USERPROFILE")
+_OMP_SOURCE_SELECTORS = frozenset({
+    "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR",
+    "CLAUDE_CONFIG_DIR", "NODE_ENV", "XDG_DATA_HOME", "PI_CONFIG_FILES",
+})
 _HINT = "Keep the Skill. Bind each affected domain's completed retirement with --retirement-binding PLAN RECEIPT; explicitly select other known domains for observation."
 
 
@@ -59,35 +64,85 @@ def _stamps(launchers: Sequence[Path]) -> list[dict[str, Any]]:
     return rows
 
 
-def _domain_context(scope: Mapping[str, Any], environ: Mapping[str, str]) -> tuple[Path, Mapping[str, str]]:
+def retirement_source_context(host: str | None, home: Path, environ: Mapping[str, str]) -> dict[str, str]:
+    """Project the selected domain's source settings, not its process environment."""
+    from sbtd_cleanup_legacy import _domain_paths
+    from sbtd_omp_sources import active_omp_paths
+
+    context = {key: value for key in _HOME_SELECTORS if (value := environ.get(key))}
+    if any(not Path(value).is_absolute() or "\0" in value for value in context.values()):
+        raise ContractError("launcher-scope-unproven", "launcher observation requires absolute account paths")
+    if os.name == "posix":
+        context.setdefault("HOME", str(home))
+    elif not context:
+        context["USERPROFILE"] = str(home)
+    if host == "codex":
+        context["CODEX_HOME"] = str(Path(_domain_paths(host, home, environ)[0]["path"]).parent)
+    elif host == "omp":
+        active = active_omp_paths(home=home, environ=environ)
+        context.update({
+            key: value for key in ("CLAUDE_CONFIG_DIR", "NODE_ENV", "XDG_DATA_HOME")
+            if (value := environ.get(key))
+        })
+        context["PI_CONFIG_DIR"] = environ.get("PI_CONFIG_DIR") or ".omp"
+        profile, config_root = active["profile"], active["config_root"]
+        assert isinstance(config_root, Path)
+        context["OMP_PROFILE"] = profile if isinstance(profile, str) else ""
+        if profile is None and active["target"] != config_root / "agent" / "mcp.json":
+            context["PI_CODING_AGENT_DIR"] = str(active["agent_dir"])
+            if value := environ.get("PI_PROFILE"):
+                context["PI_PROFILE"] = value
+        if environ.get("PI_CONFIG_FILES"):
+            # Only the presence of an uninterpretable overlay is relevant.
+            context["PI_CONFIG_FILES"] = "1"
+    if any("\0" in value for value in context.values()):
+        raise ContractError("launcher-scope-unproven", "the selected launcher context is invalid")
+    return context
+
+
+def launcher_domain_context(scope: Mapping[str, Any], environ: Mapping[str, str]) -> tuple[Path, Mapping[str, str]]:
+    """Use a sealed context for receipt scopes; resolve explicit current selections separately."""
     from sbtd_cleanup_legacy import _domain_paths, _home
     from sbtd_omp_sources import _checked_profile, omp_config_root
 
     home = _home(environ)
     host = scope["host"]
+    configs = scope["configs"]
     role = f"{host}-mcp"
-    primary_name = next((row["path"] for row in scope["configs"] if row["role"] == role), None)
+    primary_name = next((row["path"] for row in configs if row["role"] == role), None)
     if primary_name is None:
         raise ContractError("launcher-scope-unproven", "a selected launcher domain lacks its primary configuration")
     primary = Path(primary_name)
-    context = dict(environ)
-    if host == "codex":
-        context["CODEX_HOME"] = str(primary.parent)
+    allowed = set(_HOME_SELECTORS) | ({"CODEX_HOME"} if host == "codex" else _OMP_SOURCE_SELECTORS)
+    sealed = scope.get("context")
+    if sealed is not None:
+        if (
+            not isinstance(sealed, dict) or set(sealed) - allowed
+            or any(not isinstance(value, str) or "\0" in value for value in sealed.values())
+            or not (sealed.get("HOME") or (os.name == "nt" and sealed.get("USERPROFILE")))
+            or ("PI_CODING_AGENT_DIR" in sealed and not Path(sealed["PI_CODING_AGENT_DIR"]).is_absolute())
+            or _home(sealed) != home
+        ):
+            raise ContractError("launcher-scope-unproven", "the sealed launcher account or source context is invalid")
+        context = sealed
     else:
-        # A named, explicitly supplied receipt can select a different profile
-        # under the same bounded root. Never list or search profile directories.
-        config_root = omp_config_root(home, environ)
-        if primary.is_relative_to(config_root):
-            parts = primary.relative_to(config_root).parts
-            profile = "" if parts == ("agent", "mcp.json") else (
-                _checked_profile(parts[1])
-                if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json") else None
-            )
-            if profile is not None:
-                context["OMP_PROFILE"] = profile
-                context.pop("PI_CODING_AGENT_DIR", None)
+        context = {key: environ[key] for key in allowed if key in environ}
+        if host == "codex":
+            context["CODEX_HOME"] = str(primary.parent)
+        else:
+            # An explicitly selected named profile may differ from the ambient
+            # one. Resolve its exact path without searching profile directories.
+            config_root = omp_config_root(home, context)
+            if primary.is_relative_to(config_root):
+                parts = primary.relative_to(config_root).parts
+                profile = "" if parts == ("agent", "mcp.json") else (
+                    _checked_profile(parts[1])
+                    if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json") else None
+                )
+                if profile is not None:
+                    context["OMP_PROFILE"] = profile
+                    context.pop("PI_CODING_AGENT_DIR", None)
     expected = _domain_paths(host, home, context)
-    configs = scope["configs"]
     if len(configs) != len(expected) or any(
         not any(row["role"] == value["role"] and same_file_entry(Path(row["path"]), Path(value["path"]))
                 for row in configs)
@@ -97,12 +152,11 @@ def _domain_context(scope: Mapping[str, Any], environ: Mapping[str, str]) -> tup
     return home, context
 
 
-def _completed_pair(pair: Sequence[str], environ: Mapping[str, str]) -> dict[str, Any]:
+def _read_pair(pair: Sequence[str], environ: Mapping[str, str]) -> tuple[dict[str, Any], ...]:
     from sbtd_cleanup_legacy import (
         _actionable_graft, _all_candidates, _allowed_graft_paths, _blocked, _bound_cleanup_artifact,
-        _bound_reset_selections, _completed_cleanup_transitions, _safe_path,
+        _bound_reset_selections, _recorded_cleanup_rows, _safe_path,
     )
-    from sbtd_retirement import _watch
 
     try:
         if not isinstance(pair, (list, tuple)) or len(pair) != 2 or any(not isinstance(p, str) for p in pair):
@@ -122,6 +176,7 @@ def _completed_pair(pair: Sequence[str], environ: Mapping[str, str]) -> dict[str
             or payload["projects"] or payload.get("stop") or _blocked(payload)
             or view["purpose"] != "reset" or view["stop"] is not False
             or not isinstance(payload.get("retirement_home"), str)
+            or not isinstance(payload.get("retirement_context"), dict)
             or selection["host"] not in _HOSTS or selection["retiring_launchers"] or selection.get("replacement_roots")
             or not candidates or candidates != _actionable_graft(view)
             or any(candidate["kind"] != "graft-retire" for candidate in candidates)
@@ -129,9 +184,25 @@ def _completed_pair(pair: Sequence[str], environ: Mapping[str, str]) -> dict[str
         ):
             raise ContractError("binding-violation", "bind a separately confirmed single-domain retirement-only plan")
         scope = {key: selection[key] for key in ("host", "configs", "projects")}
-        _, context = _domain_context(scope, environ)
+        scope["context"] = payload["retirement_context"]
+        _, context = launcher_domain_context(scope, environ)
         _bound_reset_selections(plan, context, vault)
-        completed = _completed_cleanup_transitions(plan, receipt, receipt_path, vault)
+        if receipt["payload"].get("status") != "cleaned":
+            raise ContractError("binding-violation", "bind a completed receipt for the selected retirement plan")
+        _recorded_cleanup_rows(plan, receipt, candidates)
+        return scope, plan, receipt, plan_ref, receipt_ref
+    except (AttributeError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError) as error:
+        raise ContractError("binding-violation", "the selected retirement pair cannot be inspected safely") from error
+
+
+def _completed_pair(pair: Sequence[str], environ: Mapping[str, str]) -> dict[str, Any]:
+    from sbtd_cleanup_legacy import _completed_cleanup_transitions
+    from sbtd_retirement import _watch
+
+    try:
+        scope, plan, receipt, plan_ref, receipt_ref = _read_pair(pair, environ)
+        receipt_path = Path(receipt_ref["path"])
+        completed = _completed_cleanup_transitions(plan, receipt, receipt_path, receipt_path.parent)
         config_roles = {row["path"]: row["role"] for row in scope["configs"]}
         proved = set()
         for target, transition in completed["transitions"].items():
@@ -154,29 +225,65 @@ def _scope_key(scope: Mapping[str, Any]) -> tuple[str, tuple[tuple[str, str], ..
     return scope["host"], tuple(sorted((row["role"], row["path"]) for row in scope["configs"]))
 
 
+def _observe_domain(
+    scope: Mapping[str, Any], environ: Mapping[str, str], *,
+    launchers: Sequence[str], replacement_roots: Sequence[str],
+) -> tuple[dict[str, Any], set[str], Path]:
+    from sbtd_onboard_retirement import _launch_context, _observe_registrations
+    from sbtd_retirement import inspect_retirement
+
+    home, context = launcher_domain_context(scope, environ)
+    if scope.get("home", str(home)) != str(home):
+        raise ContractError("launcher-scope-unproven", "the selected launcher account changed")
+    explicit, observed, watched = _observe_registrations(
+        scope, home=home, environ=context, replacing_launcher=scope["host"] == "omp" and bool(replacement_roots),
+    )
+    watched.update(row["path"] for row in explicit)
+    watched.update(row["path"] for row in observed)
+    report = inspect_retirement(selections={
+        "configs": [*explicit, *observed], "retiring_launchers": list(launchers),
+        "replacement_roots": list(replacement_roots), **_launch_context(scope["host"], home, context),
+    })
+    return report, watched, home
+
+
+def _match_domain_pair(domain: Mapping[str, Any], proof: Mapping[str, Any]) -> None:
+    retirement = domain["retirement"]
+    if (
+        _scope_key(proof) != _scope_key(domain) or proof["context"] != domain.get("context")
+        or not set(proof["projects"]) <= set(domain["projects"])
+        or any(proof[key] != retirement[key] for key in ("plan_ref", "receipt_ref"))
+    ):
+        raise ContractError("binding-violation", "the approved launcher retirement no longer matches its scope")
+
+
+def observe_launcher_domain(
+    domain: Mapping[str, Any], *, environ: Mapping[str, str],
+    launchers: Sequence[str] = (), replacement_roots: Sequence[str] = (),
+) -> tuple[dict[str, Any], set[str]]:
+    """Observe the sealed domain, including drifted registrations, without write or probe authority."""
+    if (retirement := domain.get("retirement")) is not None:
+        proof, _, _, plan_ref, receipt_ref = _read_pair(
+            [retirement[key]["path"] for key in ("plan_ref", "receipt_ref")], environ,
+        )
+        _match_domain_pair(domain, {**proof, "plan_ref": plan_ref, "receipt_ref": receipt_ref})
+    report, paths, _ = _observe_domain(domain, environ, launchers=launchers, replacement_roots=replacement_roots)
+    return report, paths
+
+
 def _inspect_scope(
     scope: Mapping[str, Any], target: Path, paths: tuple[Path, ...], environ: Mapping[str, str],
     *, allowed_paths: Collection[str] = (),
 ) -> tuple[set[str], list[str], str]:
-    from sbtd_onboard_retirement import _launch_context, _observe_registrations
-    from sbtd_retirement import _points_at_retiring, _retiring_paths, inspect_retirement
+    from sbtd_retirement import _points_at_retiring, _retiring_paths
 
-    home, context = _domain_context(scope, environ)
-    if scope.get("home", str(home)) != str(home):
-        raise ContractError("launcher-scope-unproven", "the selected launcher account changed")
-    explicit, observed, watched = _observe_registrations(
-        scope, home=home, environ=context, replacing_launcher=scope["host"] == "omp",
-    )
-    watched.update(row["path"] for row in explicit)
+    launchers = list(map(str, paths))
+    report, watched, home = _observe_domain(scope, environ, launchers=launchers, replacement_roots=(str(target),))
     if any(path_contains(Path(name), target) for name in watched):
         raise ContractError("scope-conflict", "the Skill contains a bound host configuration")
-    report = inspect_retirement(selections={
-        "configs": [*explicit, *observed], "retiring_launchers": list(map(str, paths)),
-        "replacement_roots": [str(target)], **_launch_context(scope["host"], home, context),
-    })
     if report["status"] == "blocked":
         raise ContractError("launcher-scope-unproven", "a bound launcher domain cannot be inspected safely")
-    retiring = _retiring_paths(list(map(str, paths)))
+    retiring = _retiring_paths(launchers)
     inline: set[str] = set()
     for item in report["items"]:
         launcher = item["launcher"]
@@ -193,13 +300,25 @@ def _inspect_scope(
 def bind_launcher_retirements(
     pairs: Sequence[Sequence[str]], *, targets: Sequence[Path], environ: Mapping[str, str],
     selected: Sequence[Mapping[str, Any]] = (), allowed_paths: Collection[str] = (),
+    projects: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """Seal exact selected scopes, live launchers, and independently completed receipts."""
     targets = tuple(dict.fromkeys(targets))
     live = [(target, paths) for target in targets if (paths := live_launchers(target))]
     if not live and not pairs:
         return []
-    scopes = {_scope_key(scope): dict(scope) for scope in selected if scope["host"] in _HOSTS}
+    scopes = {}
+    for scope in selected:
+        if scope["host"] not in _HOSTS:
+            continue
+        home, context = launcher_domain_context(scope, environ)
+        active = retirement_source_context(scope["host"], home, context)
+        key = _scope_key(scope)
+        prior = scopes.get(key)
+        if prior is not None and prior["context"] != active:
+            raise ContractError("launcher-scope-unproven", "a selected launcher domain has conflicting contexts")
+        roots = set(prior["projects"] if prior is not None else ()) | set(scope["projects"])
+        scopes[key] = {**scope, "context": active, "projects": sorted(roots)}
     receipts = {}
     for pair in pairs:
         proof = _completed_pair(pair, environ)
@@ -207,10 +326,14 @@ def bind_launcher_retirements(
         if key in receipts:
             raise ContractError("binding-violation", "bind one completed retirement pair per exact domain")
         receipts[key] = proof
-        if key not in scopes:
-            scopes[key] = {key: proof[key] for key in ("host", "configs", "projects")}
-        else:
-            scopes[key]["projects"] = sorted(set(scopes[key]["projects"]) | set(proof["projects"]))
+        prior = scopes.get(key)
+        if prior is not None and prior["context"] != proof["context"]:
+            raise ContractError("launcher-scope-unproven", "the selected live domain differs from its retirement context")
+        roots = set(prior["projects"] if prior is not None else ()) | set(proof["projects"])
+        scopes[key] = {name: proof[name] for name in ("host", "configs", "context")}
+        scopes[key]["projects"] = sorted(roots)
+    for scope in scopes.values():
+        scope["projects"] = sorted(set(scope["projects"]) | set(projects))
     # Either released onboarding writer could have used any selected Skills tree.
     # Neither an installation location nor an omitted host is negative evidence.
     if not _HOSTS <= {scope["host"] for scope in scopes.values()}:
@@ -270,10 +393,11 @@ def require_launcher_retirements(
     for domain in expected["domains"]:
         if (retirement := domain["retirement"]) is not None:
             proof = _completed_pair([retirement[key]["path"] for key in ("plan_ref", "receipt_ref")], environ)
-            if _scope_key(proof) != _scope_key(domain) or any(
-                proof[key] != retirement[key] for key in ("plan_ref", "receipt_ref", "retired_paths")
-            ) or any(not any(same_file_entry(Path(path), Path(previous)) for previous in proof["proved"])
-                     for path in retirement["launchers"]):
+            _match_domain_pair(domain, proof)
+            if proof["retired_paths"] != retirement["retired_paths"] or any(
+                not any(same_file_entry(Path(path), Path(previous)) for previous in proof["proved"])
+                for path in retirement["launchers"]
+            ):
                 raise ContractError("binding-violation", "the approved launcher retirement no longer matches its scope")
         _inspect_scope(domain, target, paths, environ)
     if _stamps(live_launchers(target)) != expected["launchers"]:

@@ -561,6 +561,18 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertEqual(project["playwright"]["e2ePaths"], [])
             self.assertTrue(project["reactBits"]["applicable"])
 
+    def test_bound_smoke_refuses_new_ancestor_before_querying_its_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, evidence, manifest, applied = _applied_retained_project(base)
+            ancestor_git = base / ".git"
+            ancestor_git.mkdir()
+            with mock.patch("sbtd_migration._project_revision", side_effect=AssertionError("unexpected Git query")):
+                with self.assertRaises(ContractError) as refused:
+                    run_project_smoke(root, evidence, context_paths=(manifest, applied))
+            self.assertEqual(refused.exception.code, "unsafe-path")
+            self.assertEqual(list(ancestor_git.iterdir()), [])
+
     def test_bound_smoke_refuses_symlinked_repository_config(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

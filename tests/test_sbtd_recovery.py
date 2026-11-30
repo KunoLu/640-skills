@@ -21,7 +21,7 @@ for import_path in (str(SCRIPTS), str(TESTS)):
         sys.path.insert(0, import_path)
 
 from onboard_contracts import ContractError, seal_document
-from sbtd_migration_files import save_document, snapshot
+from sbtd_migration_files import require_private_directory, save_document, snapshot
 from sbtd_recovery import apply_recovery, plan_recovery, run_recovery
 from test_sbtd_migration_cleanup import VerifiedMigration
 from test_sbtd_migration_verify import _tree_bytes
@@ -435,7 +435,7 @@ class RecoveryApplyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             evidence = base / "evidence"
-            evidence.mkdir(mode=0o700)
+            require_private_directory(evidence, create=True)
             project = base / "project"
             project.mkdir()
             target = base / "live.txt"
@@ -609,6 +609,7 @@ class RecoveryApplyTests(unittest.TestCase):
                 if kind == "manifest":
                     return loaded_manifest, b"{}\n"
                 return {
+                    "schema_version": 1,
                     "payload": {"projects": [], "shared_results": []}
                 }, b"{}\n"
 
@@ -1189,47 +1190,30 @@ class RecoveryCliTests(unittest.TestCase):
             self.assertEqual(response["recovery"], {})
             self.assertEqual(list(base.iterdir()), [])
 
-    def test_run_recovery_dispatches_the_plan_phase(self):
+    def test_recovery_cli_plans_the_saved_migration_without_writing(self):
+        from onboard import main as onboard_main
+
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            envelope = {
-                "mode": "recovery",
-                "phase": "plan",
-                "status": "blocked",
-                "manifest_id": "0" * 64,
-                "plan_id": None,
-                "receipt_id": None,
-                "projects": [],
-                "reason": "closure missing",
-                "nextStep": "Select the full shared dependency closure.",
-                "recovery": {},
-            }
-            args = SimpleNamespace(
-                phase="plan",
-                manifest=str(base / "manifest.json"),
-                apply_receipt=None,
-                deployment_evidence=None,
-                cleanup_receipt=None,
-                projects_root=None,
-                json=True,
-            )
+            fixture = RestoredMigration(Path(directory).resolve())
+            batch = fixture.fixture
+            argv = [
+                str(SCRIPTS / "onboard.py"), "recovery", "--phase", "plan", "--json",
+                "--manifest", str(batch.manifest_path),
+                "--apply-receipt", str(batch.apply_path),
+                "--deployment-evidence", str(batch.deployment_path),
+                "--cleanup-receipt", str(fixture.cleanup_path),
+            ]
+            before = snapshot(fixture.base)
             output = io.StringIO()
-            with (
-                mock.patch(
-                    "sbtd_recovery.plan_recovery", return_value=(envelope, 2)
-                ) as plan,
-                redirect_stdout(output),
-            ):
-                code = run_recovery(args)
-            self.assertEqual(code, 2)
-            self.assertEqual(json.loads(output.getvalue())["phase"], "plan")
-            plan.assert_called_once_with(
-                base / "manifest.json",
-                apply_receipt_path=None,
-                deployment_evidence_path=None,
-                cleanup_receipt_path=None,
-                projects_root=None,
-            )
+            with mock.patch.object(sys, "argv", argv), redirect_stdout(output):
+                code = onboard_main()
+            response = json.loads(output.getvalue())
+            self.assertEqual((code, response["phase"], response["status"]), (0, "plan", "planned"), response)
+            plan = response["recovery"]["plan"]
+            self.assertEqual(plan["schema_version"], 1)
+            self.assertEqual(plan["payload"]["target"], "pre-apply")
+            self.assertIn("cleanup", {step["phase"] for step in plan["payload"]["steps"]})
+            self.assertEqual(snapshot(fixture.base), before)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,9 @@
       "$ref": "#/$defs/cleanup_receipt"
     },
     {
+      "$ref": "#/$defs/cleanup_transition"
+    },
+    {
       "$ref": "#/$defs/deployment_evidence"
     },
     {
@@ -2010,6 +2013,58 @@
         }
       }
     },
+    "cleanup_transition_effect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource_id", "target", "operation_ids", "before", "after", "action", "vendor_digest"],
+      "properties": {
+        "resource_id": {"$ref": "#/$defs/digest"},
+        "target": {"$ref": "#/$defs/absolute_path"},
+        "operation_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/digest"}},
+        "before": {"$ref": "#/$defs/state"},
+        "after": {"$ref": "#/$defs/state"},
+        "action": {"enum": ["remove", "vendor-uninstall", "already-complete"]},
+        "vendor_digest": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]}
+      }
+    },
+    "cleanup_transition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "transition_id", "payload"],
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "transition_id": {"$ref": "#/$defs/digest"},
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["manifest_id", "apply_id", "verification_id", "previous_receipt_id", "evidence",
+                       "upgrade_context", "resource_id", "before", "after", "effects"],
+          "properties": {
+            "manifest_id": {"$ref": "#/$defs/digest"},
+            "apply_id": {"$ref": "#/$defs/digest"},
+            "verification_id": {"$ref": "#/$defs/digest"},
+            "previous_receipt_id": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+            "evidence": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["manifest", "apply_receipt", "deployment_evidence", "verification", "cleanup_receipt"],
+              "properties": {
+                "manifest": {"$ref": "#/$defs/file_ref"},
+                "apply_receipt": {"$ref": "#/$defs/file_ref"},
+                "deployment_evidence": {"$ref": "#/$defs/file_ref"},
+                "verification": {"$ref": "#/$defs/file_ref"},
+                "cleanup_receipt": {"anyOf": [{"$ref": "#/$defs/file_ref"}, {"type": "null"}]}
+              }
+            },
+            "upgrade_context": {"$ref": "#/$defs/cleanup_upgrade_context"},
+            "resource_id": {"$ref": "#/$defs/digest"},
+            "before": {"$ref": "#/$defs/directory_ref"},
+            "after": {"$ref": "#/$defs/directory_ref"},
+            "effects": {"type": "array", "items": {"$ref": "#/$defs/cleanup_transition_effect"}}
+          }
+        }
+      }
+    },
     "cleanup_receipt_payload": {
       "type": "object",
       "additionalProperties": false,
@@ -2027,6 +2082,7 @@
         "finished_at"
       ],
       "properties": {
+        "cleanup_transition": {"$ref": "#/$defs/cleanup_transition"},
         "deployment_only_inputs": {
           "type": "array",
           "items": {
@@ -2328,7 +2384,7 @@
           "minItems": 0
         },
         "target": {
-          "const": "pre-apply"
+          "enum": ["pre-apply", "pre-cleanup"]
         },
         "created_at": {
           "$ref": "#/$defs/timestamp"
@@ -2739,7 +2795,7 @@
       "properties": {
         "schema_version": {
           "type": "integer",
-          "const": 1
+          "enum": [1, 2]
         },
         "payload": {
           "$ref": "#/$defs/cleanup_receipt_payload"
@@ -2747,7 +2803,14 @@
         "cleanup_id": {
           "$ref": "#/$defs/digest"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"schema_version": {"const": 1}}},
+          "then": {"properties": {"payload": {"not": {"required": ["cleanup_transition"]}}}},
+          "else": {"properties": {"payload": {"required": ["cleanup_transition", "upgrade_context"]}}}
+        }
+      ]
     },
     "deployment_evidence": {
       "type": "object",
@@ -2781,7 +2844,7 @@
       "properties": {
         "schema_version": {
           "type": "integer",
-          "const": 1
+          "enum": [1, 2]
         },
         "payload": {
           "$ref": "#/$defs/recovery_plan_payload"
@@ -2789,7 +2852,14 @@
         "plan_id": {
           "$ref": "#/$defs/digest"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"schema_version": {"const": 1}}},
+          "then": {"properties": {"payload": {"properties": {"target": {"const": "pre-apply"}}}}},
+          "else": {"properties": {"payload": {"properties": {"target": {"const": "pre-cleanup"}}}}}
+        }
+      ]
     },
     "recovery_receipt": {
       "type": "object",
@@ -3207,6 +3277,12 @@
                     "additionalProperties": false,
                     "required": [],
                     "properties": {}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["cleanup_transition"],
+                    "properties": {"cleanup_transition": {"$ref": "#/$defs/cleanup_transition"}}
                   },
                   {
                     "type": "object",

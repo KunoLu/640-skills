@@ -143,6 +143,26 @@ def _archived_skills_root(payload: Mapping[str, Any], targets: set[Path]) -> Pat
     return next(iter(roots), None)
 
 
+def archived_codex_home(payload: Mapping[str, Any]) -> Path:
+    """Recover the Codex rules root from the sealed rc.2 installation set."""
+    homes = [Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "codex-home"]
+    if not homes and (payload["deployment"] or {}).get("platform") == "omp":
+        # Existing OMP scope could already occupy the effective Codex HOME.
+        # Select only an exact unambiguous recorded rules copy, never live paths.
+        rules = {
+            op["target"] for op in payload["shared_operations"]
+            if op["phase"] == "deploy" and op["change"]["kind"] == "copy-file"
+            and op["selector"] == "global-rules" and op["owner_kind"] == "markdown"
+        }
+        homes = [
+            Path(scope["path"]) for scope in payload["shared_roots"]
+            if scope["kind"] == "omp-home" and str(Path(scope["path"]) / "AGENTS.md") in rules
+        ]
+    if len(homes) != 1:
+        _fail("scope-conflict", "shared deployment must bind one sealed Codex HOME")
+    return homes[0]
+
+
 def archived_installation_references(
     payload: Mapping[str, Any], package: Path
 ) -> Iterator[Mapping[str, Any]]:
@@ -155,12 +175,7 @@ def archived_installation_references(
     declaration = payload["deployment"]
     if declaration is None or declaration["mode"] != "init":
         _fail("scope-conflict", "shared archived installations require an init deployment")
-    codex_homes = [
-        Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "codex-home"
-    ]
-    if len(codex_homes) != 1:
-        _fail("scope-conflict", "shared deployment must bind one sealed Codex HOME")
-    codex_home = codex_homes[0]
+    codex_home = archived_codex_home(payload)
     codex_rules = str(codex_home / "AGENTS.md")
     omp_homes = {
         scope["path"] for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
@@ -246,6 +261,7 @@ _DOCUMENT_KINDS: dict[str, tuple[str, str | None]] = {
     "apply_receipt": ("apply_receipt", "apply_id"),
     "verification": ("verification", "verification_id"),
     "cleanup_receipt": ("cleanup_receipt", "cleanup_id"),
+    "cleanup_transition": ("cleanup_transition", "transition_id"),
     "deployment_evidence": ("deployment_evidence", "deployment_id"),
     "recovery_plan": ("recovery_plan", "plan_id"),
     "recovery_receipt": ("recovery_receipt", "receipt_id"),
@@ -2154,6 +2170,15 @@ def _check_envelope(value: Mapping[str, Any], kind: str) -> None:
 
     holder, artifact_key, doc_kind = _ENVELOPE_ARTIFACT[(mode, phase)]
     artifact = value[holder]
+    if (mode, phase) == ("migration", "cleanup") and "cleanup_transition" in artifact:
+        transition = validate_document(artifact["cleanup_transition"], "cleanup_transition")["payload"]
+        if (
+            value["status"] != "blocked" or value["manifest_id"] != transition["manifest_id"]
+            or value["verification_id"] != transition["verification_id"]
+            or value["projects"] or not value["reason"].strip() or not value["nextStep"].strip()
+        ):
+            _fail("semantic-violation", "cleanup transition is read-only and must match the preview identifiers")
+        return
     _, generated_id = _kind_info(doc_kind)
     if (
         not artifact
@@ -2335,6 +2360,14 @@ def validate_document(value: Any, kind: str, *, for_execution: bool = False) -> 
         _check_manifest_payload(value["payload"])
     elif kind in _STAGE_RECEIPT_PHASES:
         _check_stage_payload(kind, value["payload"])
+        if kind == "cleanup_receipt" and value["schema_version"] == 2:
+            transition = validate_document(record["cleanup_transition"], "cleanup_transition")["payload"]
+            if any(record[key] != transition[key] for key in (
+                "manifest_id", "apply_id", "verification_id", "previous_receipt_id", "upgrade_context",
+            )) or record["deployment_evidence_hash"] != transition["evidence"]["deployment_evidence"]["state"]["checksum"]:
+                _fail("binding-violation", "cleanup receipt does not match its confirmed transition")
+    elif kind == "cleanup_transition":
+        _check_cleanup_transition(record)
     elif kind == "verification":
         _check_verification_payload(value["payload"])
     elif kind == "recovery_plan":
@@ -2355,13 +2388,13 @@ def load_document(
     return validate_document(_decode_strict(raw), kind, for_execution=for_execution)
 
 
-def seal_document(kind: str, payload: Any) -> dict[str, Any]:
+def seal_document(kind: str, payload: Any, *, schema_version: int = SCHEMA_VERSION) -> dict[str, Any]:
     """Wrap a payload as {schema_version, payload, <id>} and validate the result."""
     _, id_key = _kind_info(kind)
     if id_key is None:
         _fail("unknown-kind", f"{kind} documents are not sealed with a payload digest")
     document = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": schema_version,
         "payload": payload,
         id_key: _digest(payload),
     }
@@ -3229,14 +3262,20 @@ def _bind_recovery_plan(
     document: Mapping[str, Any],
     stage_results: Mapping[str, Mapping[str, Any]],
     resource_observations: Mapping[str, Mapping[str, Any]],
+    cleanup: Mapping[str, Any] | None = None,
 ) -> None:
     private, shared, dependents, identity = _declared_resources(manifest_payload)
     for root, resources in private.items():
         for resource in resources:
             dependents[resource] = {root}
     payload = document["payload"]
+    cleanup_only = payload["target"] == "pre-cleanup"
+    if cleanup_only != (cleanup is not None and cleanup["schema_version"] == 2):
+        _fail("binding-violation", "pre-cleanup recovery requires its version 2 cleanup receipt")
     manifest_roots = {project["root"] for project in manifest_payload["projects"]}
     selected = {project["root"] for project in payload["projects"]}
+    if cleanup_only and selected != manifest_roots:
+        _fail("binding-violation", "transition recovery must select the complete cleanup batch")
     if not selected <= manifest_roots:
         _fail(
             "binding-violation",
@@ -3281,6 +3320,8 @@ def _bind_recovery_plan(
             )
     for step in payload["steps"]:
         rid = step["resource_id"]
+        if cleanup_only and step["phase"] != "cleanup":
+            _fail("binding-violation", "transition recovery can only reverse non-Graft cleanup")
         declared = all_ops.get(rid, {}).get(step["phase"])
         if declared is None or set(step["operation_ids"]) != declared:
             _fail(
@@ -3293,6 +3334,8 @@ def _bind_recovery_plan(
                 "recovery step dependencies differ from its phase operations",
             )
         result = stage_results.get(step["phase"], {}).get(rid)
+        if cleanup_only and result is not None and result["status"] != "succeeded":
+            _fail("binding-violation", "transition recovery cannot reverse an unproven outcome")
         if (
             result is None
             or result["before"] is None
@@ -3314,6 +3357,30 @@ def _bind_recovery_plan(
     if set(payload["shared_operation_ids"]) != expected_shared:
         _fail("binding-violation", "recovery plan lost declared shared ownership")
     if payload["status"] == "planned":
+        if cleanup_only:
+            required = {
+                rid: row for rid, row in stage_results["cleanup"].items()
+                if set(row["dependent_projects"]) & selected
+            }
+            if any(
+                row["before"] is None or row["after"] is None
+                or row["status"] != "succeeded" and row["before"] != row["after"]
+                for row in required.values()
+            ):
+                _fail("binding-violation", "transition recovery cannot reverse unknown or partial changes")
+            changed = {
+                rid: row for rid, row in required.items()
+                if row["status"] == "succeeded" and row["before"] != row["after"]
+            }
+            resources = {entry["resource_id"]: entry for entry in payload["resources"]}
+            if set(resources) != changed.keys() or {step["resource_id"] for step in payload["steps"]} != changed.keys():
+                _fail("binding-violation", "transition recovery must cover exactly the proven cleanup changes")
+            if any(
+                resources[rid]["state"] != row["after"] or not set(row["dependent_projects"]) <= selected
+                for rid, row in changed.items()
+            ):
+                _fail("binding-violation", "transition recovery changes the proven cleanup state or scope")
+            return
         _check_recovery_goal(
             manifest_payload, payload, stage_results, dependents, resource_observations
         )
@@ -3447,6 +3514,89 @@ def _bind_recovery_receipt(
         )
 
 
+def _check_cleanup_transition(transition: Mapping[str, Any]) -> None:
+    context = transition["upgrade_context"]
+    before, after = transition["before"], transition["after"]
+    evidence = transition["evidence"]
+    if (
+        before["path"] != after["path"] or before["state"] == after["state"]
+        or before["path"] != context["current_package"]["path"]
+        or context["resource_id"] != f"skill:sbtd-workflow-onboard@{before['path']}"
+        or before["state"] != context["previous_package"]["state"]
+        or transition["resource_id"] != resource_id("directory", before["path"])
+        or (transition["previous_receipt_id"] is None) != (evidence["cleanup_receipt"] is None)
+        or _paths_overlap(ref["path"] for ref in evidence.values() if ref is not None)
+    ):
+        _fail("binding-violation", "cleanup transition does not describe one exact package replacement")
+    effects = transition["effects"]
+    if len({row["resource_id"] for row in effects}) != len(effects) or any(
+        row["after"] != {"type": "absent", "checksum": None}
+        or (row["vendor_digest"] is not None) != (row["action"] == "vendor-uninstall")
+        or row["action"] == "already-complete" and transition["previous_receipt_id"] is None
+        for row in effects
+    ):
+        _fail("binding-violation", "cleanup transition does not bind exact non-Graft removals")
+
+
+def _bind_cleanup_transition(
+    manifest: Mapping[str, Any],
+    cleanup: Mapping[str, Any],
+    documents: Mapping[str, Any],
+    raw: Mapping[str, Any],
+) -> None:
+    transition = cleanup["payload"]["cleanup_transition"]["payload"]
+    payload = manifest["payload"]
+    evidence = {key: ref for key, ref in transition["evidence"].items() if key != "cleanup_receipt"}
+    if evidence.keys() - raw.keys() or "verification" not in documents or (
+        payload.get("successor") or payload.get("followup")
+        or payload["tool_versions"].get("graft") != ARCHIVED_GRAFT_PIN
+        or documents["verification"]["payload"].get("legacy_resources")
+    ):
+        _fail("binding-violation", "transition receipt requires the exact original batch evidence")
+    for field, ref in evidence.items():
+        _check_raw_hash(field, ref["state"]["checksum"], raw)
+    operations = tuple(_manifest_operations(payload))
+    before = transition["before"]
+    rid = transition["resource_id"]
+    if not any(
+        op["phase"] == "deploy" and op["resource_id"] == rid and op["target"] == before["path"]
+        and op["change"]["kind"] == "copy-directory" and op["selector"] == "whole-resource"
+        and op["change"]["source_ref"]["state"] == before["state"]
+        for op in payload["shared_operations"]
+    ):
+        _fail("binding-violation", "transition package is not a historically deployed retained resource")
+    declared: dict[str, list[Mapping[str, Any]]] = {}
+    for op in operations:
+        if op["phase"] != "cleanup":
+            continue
+        if op["change"] != {"kind": "remove"} or op["owner_kind"] != "directory" or op["selector"] != "whole-resource":
+            _fail("binding-violation", "transition receipt includes a non-removal cleanup operation")
+        declared.setdefault(op["resource_id"], []).append(op)
+    effects = {row["resource_id"]: row for row in transition["effects"]}
+    if effects.keys() != declared.keys():
+        _fail("binding-violation", "cleanup transition effect set differs from its manifest")
+    candidates = {
+        row["resource_id"]: row
+        for row in chain(documents["verification"]["payload"]["shared_cleanup_candidates"], (
+            row for project in documents["verification"]["payload"]["projects"]
+            for row in project["cleanup_candidates"]
+        ))
+    }
+    for rid, effect in effects.items():
+        ops = declared[rid]
+        candidate = candidates.get(rid)
+        if (
+            candidate is None or effect["target"] != ops[0]["target"] or effect["before"] != candidate["state"]
+            or set(effect["operation_ids"]) != {op["operation_id"] for op in ops}
+            or _publication_paths_overlap(effect["target"], before["path"])
+        ):
+            _fail("binding-violation", "cleanup effect differs from its independently verified candidate")
+    for result in _collect_stage_results(cleanup["payload"]).values():
+        effect = effects[result["resource_id"]]
+        if result["status"] == "succeeded" and any(result[key] != effect[key] for key in ("before", "after")):
+            _fail("binding-violation", "cleanup result differs from its confirmed effect")
+
+
 def _bind_retained_assets(
     manifest_payload: Mapping[str, Any],
     verification: Mapping[str, Any] | None,
@@ -3476,6 +3626,16 @@ def _bind_retained_assets(
         if verification is not None
         else None
     )
+    transition = cleanup["payload"].get("cleanup_transition")
+    if transition is not None and verified is not None:
+        before, after = (transition["payload"][key] for key in ("before", "after"))
+        if not any(assets.get(before["path"]) == before["state"] for assets in verified.values()):
+            _fail("binding-violation", "cleanup transition has no matching historically verified package")
+        for assets in verified.values():
+            if before["path"] in assets:
+                if assets[before["path"]] != before["state"]:
+                    _fail("binding-violation", "cleanup transition conflicts with the verified package")
+                assets[before["path"]] = after["state"]
     targets = {
         op["resource_id"]: op["target"] for op in _manifest_operations(manifest_payload)
     }
@@ -3727,6 +3887,8 @@ def validate_declared_bindings(
         )
         _bind_stage_receipt(manifest_payload, cleanup, "cleanup")
         _bind_retained_assets(manifest_payload, verification, cleanup)
+        if cleanup["schema_version"] == 2:
+            _bind_cleanup_transition(manifest, cleanup, supplied, raw)
     _bind_stage_states(
         requirements,
         stage_results,
@@ -3739,7 +3901,7 @@ def validate_declared_bindings(
     plan = supplied.get("recovery_plan")
     if plan is not None:
         _bind_recovery_plan(
-            manifest_payload, plan, stage_results, resource_observations
+            manifest_payload, plan, stage_results, resource_observations, cleanup,
         )
         _bind_input_evidence(plan["payload"]["input_evidence"], raw, evidence_documents)
     receipt = supplied.get("recovery_receipt")
@@ -3939,6 +4101,21 @@ def validate_cumulative(previous: Any, current: Any, kind: str) -> Any:
             "retry changed its cleanup upgrade provenance",
             exit_code=3,
         )
+    if kind == "cleanup_receipt" and (
+        previous["schema_version"] != current["schema_version"]
+        or previous["schema_version"] == 2 and any(
+            previous["payload"]["cleanup_transition"]["payload"][key]
+            != current["payload"]["cleanup_transition"]["payload"][key]
+            for key in ("resource_id", "before", "after")
+        )
+    ):
+        _fail("cumulative-violation", "cleanup retry changed its receipt version or retained transition", exit_code=3)
+    if kind == "cleanup_receipt" and previous["schema_version"] == 2:
+        old, new = (item["payload"]["cleanup_transition"]["payload"] for item in (previous, current))
+        if any(old["evidence"][key] != new["evidence"][key] for key in (
+            "manifest", "apply_receipt", "deployment_evidence", "verification",
+        )):
+            _fail("cumulative-violation", "cleanup retry changed its original transition inputs", exit_code=3)
     if {project["root"] for project in current["payload"]["projects"]} != {
         project["root"] for project in previous["payload"]["projects"]
     }:

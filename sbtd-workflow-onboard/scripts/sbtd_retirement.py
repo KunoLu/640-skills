@@ -75,12 +75,14 @@ _ROW_OPTIONAL = frozenset({
 })
 # Exact released bodies and their producer templates plus the separating newline.
 _V20_FENCE_PREFIX_SHA = "67fe66b275abfd881352487d1d974a9a507ad1a5839beef756e103b240547964"
+_V202_FENCE_BODY_SHA = "965b809409260a285d7c4b1083ba72a60e65db02a1707599632925ed2fcf968c"
 _V20_FENCE_BODY_SHAS = frozenset({
     "bb248f94f87e023fb399137cc44d55eca9b330c8020d5f0c465fdf03ca7d6e34",  # v2.0.0
-    "965b809409260a285d7c4b1083ba72a60e65db02a1707599632925ed2fcf968c",  # v2.0.2
+    _V202_FENCE_BODY_SHA,
 })
 _RC2_FENCE_PREFIX_SHA = "aad02ce66a32aa03dbaa793615ca0c34fd3730e67cd2adeb98b58dadec453f92"
 _RC2_FENCE_BODY_SHAS = frozenset({
+    _V202_FENCE_BODY_SHA,  # v2.1.0-rc.2 reused the v2.0.2 body with the newer template.
     "8fae5c5517be8fd263af5443ac16918e9c9993c1af205cedfd4a4421a6ff12dd",  # v2.1.0
     "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9",  # v2.2.0-rc.2
 })
@@ -1523,9 +1525,11 @@ def _rc2_normalized_hook(
     previous = old_handler.get("command")
     if (
         event not in _RC2_HOOK_METADATA or old_handler.get("type") != "command"
-        or not isinstance(previous, str) or old_handler.keys() - {"type", "command", "commandWindows", "timeout"}
+        or not isinstance(previous, str)
     ):
         return False
+    # The released producer replaced the exact prior singleton wholesale,
+    # including extras. This does not allow extras on a live owned handler.
     binding = _hook_binding(command)
     if (
         binding is None or not binding[0] or _HOOK_EVENTS[binding[-1]] != event
@@ -1674,13 +1678,15 @@ def _pinned_fence_span(text: str, *, archived_template: bool = False) -> tuple[i
     if not inner.startswith("\n") or not inner.endswith("\n"):
         return None
     body = _sha(inner[1:-1].encode())
-    if body in _V20_FENCE_BODY_SHAS:
-        prefix = _V20_FENCE_PREFIX_SHA
-    elif body in _RC2_FENCE_BODY_SHAS:
-        prefix = _RC2_FENCE_PREFIX_SHA
-    else:
-        return None
-    return span if not archived_template or _sha(text[:start].encode()) == prefix else None
+    if not archived_template:
+        return span if body in _V20_FENCE_BODY_SHAS or body in _RC2_FENCE_BODY_SHAS else None
+    prefix = _sha(text[:start].encode())
+    if (
+        (prefix == _V20_FENCE_PREFIX_SHA and body in _V20_FENCE_BODY_SHAS)
+        or (prefix == _RC2_FENCE_PREFIX_SHA and body in _RC2_FENCE_BODY_SHAS)
+    ):
+        return span
+    return None
 
 
 def _archived_fence_prefix(raw: bytes, before: bytes | None) -> bytes | None:
@@ -2150,6 +2156,7 @@ def _executable_name(command: str) -> str:
 
 def _shell_operands(
     command: str, *, cmd: bool, powershell: bool = False, wrapper_args: bool = False, depth: int = 0,
+    uncertain_cwd: bool = False,
 ) -> Iterator[str | None]:
     """Recognize simple shell invocations; opaque syntax is not negative evidence."""
     words = _CMD_SHELL_WORD if cmd else _POWERSHELL_WORD if powershell else _POSIX_SHELL_WORD
@@ -2157,6 +2164,28 @@ def _shell_operands(
     argv: list[str] = []
     redirect = False
     offset = 0
+
+    def operands() -> Iterator[str | None]:
+        nonlocal uncertain_cwd
+        if not argv:
+            return
+        command = argv[0].casefold() if cmd or powershell else argv[0]
+        name = command
+        if command in {"builtin", "call", "command"} and len(argv) > 1:
+            operand = next((arg for arg in argv[1:] if arg != "--"), "")
+            name = operand.casefold() if cmd or powershell else operand
+        if (
+            name in {"cd", "chdir", "pushd", "popd"}
+            or (cmd and re.fullmatch(r"[a-z]:", name))
+            or (powershell and name in {"set-location", "push-location", "pop-location", "sl"})
+        ):
+            # The selected initial cwd no longer proves any subsequent relative file operand.
+            uncertain_cwd = True
+            return
+        yield from _launch_operands(argv, wrapper_args=wrapper_args, depth=depth, uncertain_cwd=uncertain_cwd)
+        if name in {".", "source"} or (cmd and command == "call"):
+            uncertain_cwd = True
+
     while offset < len(command):
         char = command[offset]
         if char in " \t":
@@ -2167,7 +2196,7 @@ def _shell_operands(
             offset = len(command) if end < 0 else end
             continue
         if char in separators:
-            yield from _launch_operands(argv, wrapper_args=wrapper_args, depth=depth)
+            yield from operands()
             argv.clear()
             redirect = False
             offset += 1
@@ -2206,15 +2235,23 @@ def _shell_operands(
                 ))
             else:
                 argv.extend(shlex.split(raw))
-    yield from _launch_operands(argv, wrapper_args=wrapper_args, depth=depth)
+    yield from operands()
 
 
 def _launch_operands(
-    argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0,
+    argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0, uncertain_cwd: bool = False,
 ) -> Iterator[str | None]:
     if not argv or not isinstance(command := argv[0], str) or not command:
         return
-    yield command
+
+    def at_cwd(value: str, *, file_operand: bool = False) -> str | None:
+        if uncertain_cwd and value:
+            path = Path(value)
+            if not path.is_absolute() and (file_operand or path.name != value or value.casefold() == _LAUNCHER_NAME):
+                return None
+        return value
+
+    yield at_cwd(command)
     name = _executable_name(command)
     if name in {"echo", "printf", "write-host", "write-output"}:
         return
@@ -2223,7 +2260,7 @@ def _launch_operands(
         return
     if name in {".", "source"}:
         if len(argv) > 1 and isinstance(argv[1], str):
-            yield argv[1]
+            yield at_cwd(argv[1], file_operand=True)
         return
     args = (arg for arg in argv[1:] if isinstance(arg, str))
     if name in {"exec", "env", "command", "call"}:
@@ -2233,7 +2270,9 @@ def _launch_operands(
             if arg == "--" or name == "env" and (arg in {"-i", "--ignore-environment"} or _SHELL_ASSIGNMENT.match(arg)):
                 continue
             if depth < 4 and not arg.startswith("-"):
-                yield from _launch_operands((arg, *args), wrapper_args=wrapper_args, depth=depth + 1)
+                yield from _launch_operands(
+                    (arg, *args), wrapper_args=wrapper_args, depth=depth + 1, uncertain_cwd=uncertain_cwd,
+                )
             else:
                 yield None
             return
@@ -2258,7 +2297,7 @@ def _launch_operands(
     )
     if not shell and not produced and not _INTERPRETER.fullmatch(name):
         if wrapper_args:
-            yield from _omp_launch_args(tuple(args))
+            yield from (at_cwd(arg) for arg in _omp_launch_args(tuple(args)))
         return
     for arg in args:
         powershell = name in {"powershell", "pwsh"}
@@ -2279,7 +2318,7 @@ def _launch_operands(
                         expression += " " + list2cmdline(remainder)
                 yield from _shell_operands(
                     expression, cmd=name == "cmd", powershell=powershell,
-                    wrapper_args=wrapper_args, depth=depth + 1,
+                    wrapper_args=wrapper_args, depth=depth + 1, uncertain_cwd=uncertain_cwd,
                 )
             return
         if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
@@ -2289,14 +2328,14 @@ def _launch_operands(
         if arg in {"-W", "-X", "--port", "--inspect-port"}:
             next(args, None)
         elif arg in {"-r", "--require", "--import", "--"}:
-            yield next(args, "")
+            yield at_cwd(next(args, ""), file_operand=True)
             if arg == "--":
                 return
         elif wrapper_args and arg.startswith("--entry="):
-            yield arg.partition("=")[2]
+            yield at_cwd(arg.partition("=")[2], file_operand=True)
         elif not arg.startswith("-") and (name != "cmd" or arg.casefold() not in {"/d", "/s", "/q", "/v:off", "/v:on"}):
             # An interpreter runs the script, not its trailing arguments.
-            yield arg
+            yield at_cwd(arg, file_operand=True)
             return
 
 
@@ -2354,10 +2393,17 @@ def _watch(
     codex_environ: Mapping[str, str] | None = None,
     observe_named: bool = False,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
-    """Split producer-shaped launchers from token hits. A name is not ownership."""
+    """Separate producer shapes from dependency observations; keep unknowns alongside path hits."""
     recognized: list[tuple[str, str]] = []
     pointed: list[tuple[str, str | None]] = []
     context = {} if codex_environ is None else codex_environ
+
+    def record(entry: str, launcher: str | None, unresolved: bool) -> None:
+        if unresolved:
+            pointed.append((entry, None))
+        if launcher is not None:
+            pointed.append((entry, launcher))
+
     if role == "agents-fence":
         return recognized, pointed
     if role == "codex-hooks":
@@ -2378,7 +2424,7 @@ def _watch(
                     )
                     if launcher is not None or unresolved:
                         entry = _hook_entry(event, command) if owned_command is not None else f"{event}:{_digest(hook)}"
-                        pointed.append((entry, launcher))
+                        record(entry, launcher, unresolved)
         return recognized, pointed
     omp = role == "omp-mcp"
     document = _toml_document(raw) if role == "codex-mcp" else _json_document(raw, omp=omp)
@@ -2407,7 +2453,7 @@ def _watch(
                 if candidate and (launcher is None or _presence(candidate) == "absent"):
                     launcher = candidate
             if launcher is not None or unresolved:
-                pointed.append((key, launcher))
+                record(key, launcher, unresolved)
             if launcher is not None or unresolved or not observation.native_codex:
                 continue
         if omp and _mcp_remote(plain, omp_json=True):
@@ -2419,8 +2465,7 @@ def _watch(
             operands, retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
             replacement_roots=replacement_roots, observe_named=observe_named,
         )
-        if launcher is not None or unresolved:
-            pointed.append((key, launcher))
+        record(key, launcher, unresolved)
     return recognized, pointed
 
 
@@ -2777,6 +2822,11 @@ def _classify_file(
         desired = {"type": "absent", "checksum": None} if action == "remove-file" else (
             {"type": "file", "checksum": _sha(file_safe)} if action == "edit" and file_safe is not None else None
         )
+        if live_replacement and entry in unresolved and launcher is not None and not _points_at_retiring(
+            launcher, retiring, replacement_roots=replacement_roots,
+        ):
+            # The withdrawal guard reads either a confirmed target or an unresolved risk, not an unrelated hit.
+            launcher = None
         item = _item(
             role="fixed-root-mcp" if entry in recognized_names and entry.startswith(f"{_GLOBAL_KEY}-") else role,
             path=str(path), entry=entry, status=status, reason=reason, write=this_write and whole_file_writable,

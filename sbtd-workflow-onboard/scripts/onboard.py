@@ -2712,6 +2712,9 @@ def missing_file_lines(source_text: str, target_text: str) -> list[str]:
     if target_lines:
         target_lines[0] = target_lines[0].removeprefix("\ufeff")
     existing_lines = set(target_lines)
+    if "# ---------- Graft ----------" in existing_lines:
+        # The rc.2 heading describes the same rules. Never rewrite it just for the label.
+        existing_lines.add("# ---------- 历史 Graft 数据 ----------")
     missing_lines: list[str] = []
     pending_separator = False
 
@@ -2760,19 +2763,25 @@ def copy_operation(
 ) -> str:
     if operation.same_location:
         return "skipped-same-location"
+    sealed_states = reset.sealed_states if reset is not None else None
     if (
         operation.kind == "dir"
         and operation.skip_when_valid
+        and (sealed_states is None or str(operation.target) not in sealed_states)
         and external_skill_target_is_valid(
             operation.target.parent, operation.target.name
         )
     ):
         return "skipped-already-valid"
+    sealed_before = (
+        _require_reset_skill_state(operation.target, sealed_states)
+        if operation.kind == "dir" and sealed_states is not None else None
+    )
     operation.target.parent.mkdir(parents=True, exist_ok=True)
     if operation.kind == "ensure-file-block":
         return ensure_file_contains(operation.source, operation.target)
     if operation.kind == "file":
-        if reset is not None and reset.require_project_agents_clear(operation.target):
+        if reset is not None and _require_project_agents_clear(operation.target, reset.project_rules):
             from sbtd_migration_files import _copy_file_fresh
 
             # The backup vacated this name. Never overwrite a new occupant.
@@ -2780,11 +2789,7 @@ def copy_operation(
         else:
             shutil.copy2(operation.source, operation.target)
         return "copied"
-    sealed_states = reset.sealed_states if reset is not None else None
-    exists = (
-        _require_reset_skill_state(operation.target, sealed_states)["type"] != "absent"
-        if sealed_states is not None else operation.target.exists()
-    )
+    exists = sealed_before["type"] != "absent" if sealed_before is not None else operation.target.exists()
     if exists:
         _require_skill_withdrawal_clear(operation.target, reset=reset)
         remove_existing_target(operation.target)
@@ -2892,7 +2897,8 @@ def _smoke_git_config_scope(root: Path) -> bool:
         dotgit = _canonical(root / ".git")
         info = _lstat(dotgit)
         if info is None:
-            return True
+            # A non-Git fixture must not become an implicit child of another checkout.
+            return all(_lstat(parent / ".git") is None for parent in root.parents)
         if stat.S_ISDIR(info.st_mode):
             admin = common = dotgit
         elif stat.S_ISREG(info.st_mode):
@@ -4036,30 +4042,37 @@ class _ResetSkillCommit:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
 
-    def require_project_agents_clear(self, target: Path) -> bool:
-        if not self.project_rules:
-            return False
-        from onboard_contracts import ContractError
-        from sbtd_retirement import inspect_retirement
-        from sbtd_upgrade_paths import path_contains
 
-        try:
-            physical = target.resolve()
-            projects = [
-                str(rule.parent) for rule in self.project_rules
-                if str(target) == str(rule) or path_contains(physical, rule)
-            ]
-            if not projects:
-                return False
-            report = inspect_retirement(selections={"projects": projects})
-        except (ContractError, OSError, RuntimeError, ValueError) as exc:
-            raise _ResetSkillStateChanged(f"Could not recheck project AGENTS.md at {target}") from exc
-        if report["status"] == "blocked" or report["items"]:
-            raise _ResetSkillStateChanged(
-                f"Refusing to replace project AGENTS.md at {target}: the rules are unsafe or contain a Graft fence. "
-                "Use --skip-project-agents or preview and confirm retirement separately."
-            )
-        return True
+def _require_project_agents_clear(target: Path, project_rules: tuple[Path, ...]) -> bool:
+    if not project_rules:
+        return False
+    from onboard_contracts import ContractError
+    from sbtd_retirement import inspect_retirement
+    from sbtd_upgrade_paths import path_contains
+
+    try:
+        physical = target.resolve()
+        projects = [
+            str(rule.parent) for rule in project_rules
+            if str(target) == str(rule) or path_contains(physical, rule)
+        ]
+        if not projects:
+            return False
+        report = inspect_retirement(selections={"projects": projects})
+    except (ContractError, OSError, RuntimeError, ValueError) as exc:
+        raise _ResetSkillStateChanged(f"Could not recheck project AGENTS.md at {target}") from exc
+    if report["status"] == "blocked" or report["items"]:
+        raise _ResetSkillStateChanged(
+            f"Refusing to replace project AGENTS.md at {target}: the rules are unsafe or contain a Graft fence. "
+            "Use --skip-project-agents or preview and confirm retirement separately."
+        )
+    return True
+
+
+def _preflight_project_agents(operations: list[Operation], project_rules: tuple[Path, ...]) -> None:
+    for op in operations:
+        if op.kind == "file" and not op.same_location:
+            _require_project_agents_clear(op.target, project_rules)
 
 
 def _require_skill_withdrawal_clear(
@@ -6876,7 +6889,7 @@ def _developer_result(
     from sbtd_identity import DeveloperStore, IdentityResult
 
     try:
-        store = DeveloperStore(root, read_only=not create)
+        store = DeveloperStore(root, read_only=not create, git_policy="operator")
         if create:
             return store.ensure(requested, confirmed=True, protect=protect)
         return store.plan(requested)
@@ -7625,11 +7638,15 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
             source = SKILL_DIR / "scripts" / f"{name}.py"
             if not source.is_file() or not callable(getattr(import_module(name), required, None)):
                 raise RuntimeError(f"the selected package lacks a usable {source.name}")
+        operations = build_operations(action, args)
+        if action != "reset":
+            # The wrapper's reset plan checks the write set after retirement suppression.
+            project_rules = tuple(root / "AGENTS.md" for root in resolve_project_roots(args))
+            _preflight_project_agents(operations, project_rules)
         if project_only:
             return 0
 
         skills_root = scoped_skills_root(args)
-        operations = build_operations(action, args)
         _check_installer_caveman_overlap(skills_root, [
             op.target for op in operations if not op.same_location
         ])
@@ -7892,6 +7909,11 @@ def run(mode: str, args: argparse.Namespace) -> int:
             developer_plan=developer_plan,
         )
         plan_payload["graftRetirement"] = retirement
+        if retirement.get("confirmationId") is not None:
+            sealed_states = {
+                str(row["target"]): cast(dict[str, object], row["before"])
+                for row in cast(list[dict[str, object]], retirement.get("extraDirectoryEffects", []))
+            }
         if suppressed:
             operations = [op for index, op in enumerate(operations) if index not in suppressed]
             plan_payload["operations"] = [
@@ -7900,23 +7922,27 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if developer_plan is not None:
         plan_payload["developerPlan"] = developer_plan
 
-    preflight_error = None
+    project_rules = tuple(root / "AGENTS.md" for root in resolve_project_roots(args))
+
+    def project_agents_error() -> str | None:
+        try:
+            _preflight_project_agents(operations, project_rules)
+        except _ResetSkillStateChanged as exc:
+            reason = str(exc)
+            plan_payload["projectAgentsSafety"] = {"status": "blocked", "reason": reason}
+            print(reason, file=sys.stderr)
+            return reason
+        return None
+
+    preflight_error = project_agents_error() if mode != "reset" else None
     bindings = retirement.get("launcherRetirements", []) if retirement else []
     if planned_action in {"init", "init-projects"}:
         from sbtd_launcher_retirement import require_launcher_retirements
 
         reset = _ResetSkillCommit(
-            lambda target: require_launcher_retirements(bindings, target=target, environ=os.environ), None,
-            tuple(root / "AGENTS.md" for root in resolve_project_roots(args)),
+            lambda target: require_launcher_retirements(bindings, target=target, environ=os.environ), sealed_states,
+            project_rules,
         )
-        try:
-            for op in operations:
-                if op.kind == "file" and not op.same_location:
-                    reset.require_project_agents_clear(op.target)
-        except _ResetSkillStateChanged as exc:
-            preflight_error = str(exc)
-            plan_payload["projectAgentsSafety"] = {"status": "blocked", "reason": preflight_error}
-            print(preflight_error, file=sys.stderr)
         if preflight_error is None and planned_action == "init" and not (retirement and retirement["blocked"]):
             try:
                 for row in cast(list[dict[str, object]], plan_payload["operations"]):
@@ -8030,6 +8056,12 @@ def run(mode: str, args: argparse.Namespace) -> int:
             from functools import partial
             from sbtd_onboard_retirement import apply_reset, require_reset_launcher_dependencies_clear
 
+            # Preview omitted any selectively retired fence from the template
+            # writes. Recheck the remaining files before retirement or install.
+            if project_agents_error() is not None:
+                emit_plan_json()
+                return 2
+
             assert retirement is not None and execution is not None
             inputs, retirement_id = execution
             if retirement_id is not None:
@@ -8040,11 +8072,6 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 if code:
                     emit_plan_json()
                     return code
-            if confirmation is not None:
-                sealed_states = {
-                    str(row["target"]): cast(dict[str, object], row["before"])
-                    for row in cast(list[dict[str, object]], retirement["extraDirectoryEffects"])
-                }
             reset = _ResetSkillCommit(partial(
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
@@ -8067,11 +8094,12 @@ def run(mode: str, args: argparse.Namespace) -> int:
             )
             emit_plan_json()
             return 4
-        if sealed_states is not None:
-            # A committed external install already handled all its aliases.
-            # The legacy pass may not remove a new occupant at one of those names.
-            for name in external_transaction_aliases(list(EXTERNAL_SKILL_SOURCES)):
-                sealed_states[str(global_skills_dir / name)] = {"type": "absent", "checksum": None}
+        if sealed_states is not None and external_install is not None:
+            # Only this transaction's proven removals may advance an alias from
+            # its original state to absent for the later legacy pass.
+            for row in cast(list[dict[str, object]], external_install["results"]):
+                if row["phase"] == "remove-legacy-after-commit" and row["status"] == "removed":
+                    sealed_states[str(row["target"])] = {"type": "absent", "checksum": None}
 
     active_operations = [op for op in operations if not op.same_location]
     conflicts = [
@@ -8093,7 +8121,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             backup = backup_path(op.target)
             op.target.parent.mkdir(parents=True, exist_ok=True)
             if reset is not None:
-                reset.require_project_agents_clear(op.target)
+                _require_project_agents_clear(op.target, reset.project_rules)
             shutil.move(str(op.target), str(backup))
         except (OSError, RuntimeError) as exc:
             if sealed_states is None and not isinstance(exc, _ResetSkillStateChanged):

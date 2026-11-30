@@ -2079,6 +2079,33 @@ class CurrentStateFinalSnapshotTests(unittest.TestCase):
         self.assertEqual(missing_path.read_bytes(), appeared)
         self.assertFalse(output.exists())
 
+    def test_reconcile_rechecks_report_after_retained_tree_inspection(self):
+        from sbtd_deployment_smoke import require_retained_batch_trees
+
+        batch, manifest, manifest_path, apply_path, missing_path = _interrupted_deployment(self)
+        output = batch.evidence / "current-state-evidence.json"
+        smoke_dir = batch.evidence / "deployment-smoke"
+        historical = set(smoke_dir.glob("*/*.json"))
+        changed = b"operator replaced the current observation\n"
+        report = None
+
+        def edit_report_after_tree_check(payload):
+            nonlocal report
+            require_retained_batch_trees(payload)
+            report, = set(smoke_dir.glob("*/*.json")) - historical
+            report.write_bytes(changed)
+
+        with (
+            mock.patch("sbtd_deployment_smoke.require_retained_batch_trees", side_effect=edit_report_after_tree_check),
+            self.assertRaises(contracts.ContractError) as refusal,
+        ):
+            _reconcile(batch, manifest, manifest_path, apply_path, missing_path, output)
+        self.assertEqual(refusal.exception.code, "state-conflict")
+        self.assertIsNotNone(report)
+        self.assertEqual(report.read_bytes(), changed)
+        self.assertFalse(missing_path.exists())
+        self.assertFalse(output.exists())
+
     def test_verify_rechecks_artifacts_after_provenance_validation(self):
         for artifact in ("target", "original", "installation", "report"):
             with self.subTest(artifact=artifact):

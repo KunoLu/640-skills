@@ -752,6 +752,100 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(code, 0, verified)
                 self.assertEqual({path: snapshot(path) for path in before}, before)
 
+    def test_zero_write_deploy_rechecks_apply_created_identity_before_and_after_smoke(self):
+        from sbtd_deployment_smoke import run_project_smoke
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            identity = batch.root / ".sbtd/developer"
+            edited = b"name=another\n"
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode=mode)
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                output = batch.evidence / "deployment.json"
+                context = batch.load(manifest_path, apply_path, output, mode=mode)
+                self.assertEqual(context.expected_before, {})
+                original = identity.read_bytes()
+                identity.write_bytes(edited)
+                before = snapshot(base)
+                with self.assertRaises(ContractError) as drift:
+                    execute_migration_deployment(context)
+                self.assertEqual(drift.exception.code, "state-conflict")
+                self.assertEqual(snapshot(base), before)
+                identity.write_bytes(original)
+
+                def drift_after_smoke(*args, **kwargs):
+                    refs = run_project_smoke(*args, **kwargs)
+                    identity.write_bytes(edited)
+                    return refs
+
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=drift_after_smoke):
+                    rejected, code = execute_migration_deployment(context)
+                self.assertEqual((code, rejected["status"]), (5, "failed"), rejected)
+                self.assertIsNone(rejected["deploymentEvidence"])
+                self.assertEqual(rejected["operationResults"], [])
+                self.assertEqual(identity.read_bytes(), edited)
+                self.assertFalse(output.exists())
+
+    def test_full_deploy_refuses_missing_undeclared_rules_or_drifted_tree_before_writes(self):
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode="init")
+                self.assertFalse(any(
+                    op["phase"] == "deploy" for op in manifest["payload"]["projects"][0]["private_operations"]
+                ))
+                self.assertTrue(manifest["payload"]["shared_operations"])
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                output = batch.evidence / "deployment.json"
+                context = batch.load(manifest_path, apply_path, output)
+                for target in (batch.agents, batch.root / ".trellis/workspace/dev01/journal-1.md"):
+                    with self.subTest(target=target):
+                        original = target.read_bytes()
+                        target.unlink()
+                        before = snapshot(base)
+                        with self.assertRaises(ContractError):
+                            execute_migration_deployment(context)
+                        self.assertEqual(snapshot(base), before)
+                        target.write_bytes(original)
+
+    def test_deploy_rejects_home_project_in_confirmed_batch_before_writes(self):
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            roots = [batch.root, legacy_project(base, "second")]
+            output = batch.evidence / "deployment.json"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = plan_migration(
+                    roots, batch.vault, "fixture", None, tool_versions=runtime_versions(),
+                    deployment_mode="init", deployment_platform="codex",
+                )
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+
+                def load():
+                    return load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None, mode="init",
+                        roots=roots, hooks_authorized=False,
+                    )
+
+                context = load()
+                before = snapshot(base)
+                with mock.patch.dict(os.environ, HOME=str(roots[1]), USERPROFILE=str(roots[1])):
+                    for attempt in (load, lambda: execute_migration_deployment(context)):
+                        with self.subTest(phase=attempt.__name__), self.assertRaises(ContractError) as home:
+                            attempt()
+                        self.assertEqual(home.exception.code, "unsafe-path")
+                        self.assertEqual(snapshot(base), before)
+
     def test_zero_write_deploy_refuses_unsigned_agents_disappearance_after_smoke(self):
         from sbtd_deployment_smoke import run_project_smoke
 
@@ -1148,6 +1242,9 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             base = Path(directory).resolve()
             fixture = FollowupMigration(base, via_successor=False)
             fixture.environment.update(PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"))
+            ignore = fixture.root / ".gitignore"
+            unprotected = ignore.read_bytes()
+            ignore.write_bytes(unprotected + (SCRIPTS.parent / "assets" / "migration-local-ignore.txt").read_bytes())
             older = base / "earlier-onboard"
             relative = Path("scripts") / "sbtd_graft_entry.py"
             (older / relative).parent.mkdir(parents=True)
@@ -1270,6 +1367,17 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     self.assertEqual({row["resource_id"]: row for row in partial["operationResults"]}, rows)
                     config.unlink()
                     previous = output
+            config, registration = ignore, unprotected
+            with mock.patch("sbtd_migration_files._stage_tree", side_effect=register_during_staging):
+                rejected, code, output = fixture.deploy_followup(
+                    manifest_path, apply_path, previous_path=previous, output_name="ignore-drift.json",
+                )
+            self.assertEqual((code, rejected["status"]), (5, "failed"), rejected)
+            failed = next(row for row in rejected["operationResults"] if row["resource_id"] == replacement["resource_id"])
+            self.assertEqual((failed["status"], failed["before"], failed["after"]), ("failed", original, original))
+            self.assertEqual(snapshot(launcher.parents[1]), original)
+            self.assertEqual(ignore.read_bytes(), unprotected)
+            self.assertFalse(output.exists())
             assert_proof_intact(self, proof)
 
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):

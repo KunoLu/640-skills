@@ -52,9 +52,18 @@ def project_metadata_path(root: Path | None, relative: str, *, contained: bool) 
     try:
         root = root.resolve(strict=True)
         marker = (root / relative).resolve(strict=True)
+        if contained:
+            if not marker.is_relative_to(root):
+                return None
+            if os.name == "nt":
+                # pathlib folds case even when the filesystem distinguishes these directories.
+                ancestor = Path(*marker.parts[:len(root.parts)])
+                selected = root.stat()
+                if not selected.st_ino or not os.path.samestat(selected, ancestor.stat()):
+                    return None
     except (OSError, RuntimeError):
         return None
-    return marker if not contained or marker.is_relative_to(root) else None
+    return marker
 
 
 class TaskSummary(TypedDict):

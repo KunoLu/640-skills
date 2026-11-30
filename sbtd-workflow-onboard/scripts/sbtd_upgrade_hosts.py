@@ -824,28 +824,40 @@ def _has_live_launcher(paths: Sequence[str]) -> bool:
 def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[str, str]]:
     from sbtd_cleanup_legacy import _home
     from sbtd_omp_sources import _checked_profile, active_omp_paths, omp_config_root
-
     config_home, target = Path(host["config_home"]), Path(host["config"])
     environ = os.environ
     home = _home(environ)
     root = omp_config_root(home, environ)
     raw_override = environ.get("PI_CODING_AGENT_DIR", "")
     override = Path(os.path.abspath(raw_override)) / "mcp.json" if raw_override.strip() else None
+    parts = relative_to_directory(target, root)
+    # An override is an ambient hint, not authority to inspect an unrelated path.
     if (
-        target.parts[:len(root.parts)] == root.parts
-        or (alias_spelling(config_home) == alias_spelling(root) and same_directory(config_home, root))
+        parts is not None
         or (override is not None and alias_spelling(target) == alias_spelling(override))
     ):
         try:
             active = active_omp_paths(home=home, environ=environ)
         except ContractError:
+            pass
+        else:
+            if _same_file_entry(target, active["target"]):
+                return home, environ
+        # An explicitly selected profile under this exact root has the
+        # same account even when the caller's active profile is different.
+        if parts == ("agent", "mcp.json"):
+            profile = ""
+        elif parts is not None and len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
+            try:
+                profile = _checked_profile(parts[1])
+            except ContractError:
+                return None, {}
+            if profile != parts[1]:
+                return None, {}
+        else:
             return None, {}
-        active_target = active["target"]
-        assert isinstance(active_target, Path)
-        if _same_file_entry(target, active_target):
-            return home, environ
-        if str(root) != str(home / ".omp"):
-            return None, {}
+        context = {**environ, "OMP_PROFILE": profile, "PI_CODING_AGENT_DIR": ""}
+        return home, context
     # A different explicitly selected account supports the conventional layout
     # only. Never apply caller overrides to it or guess a custom root's HOME.
     parts = relative_to_directory(target, config_home)
@@ -1067,6 +1079,7 @@ def _selections(
     *,
     include_absent_configs: bool,
     directory_faults: set[str] | None,
+    domain_faults: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
@@ -1089,25 +1102,36 @@ def _selections(
             if home is not None:
                 omp_environ = _omp_launch_environment(home, environ)
         context = {"omp_environ": omp_environ} if platform == "omp" else {}
-        projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
+        observed_path = host["config"]
+        projects = []
         configs: list[dict[str, Any]] = []
-        role = f"{platform}-mcp"
-        kind = _regular_or_absent(host["config"], directory_faults=directory_faults)
-        if kind != "absent" or include_absent_configs:
-            cwd_key = "omp_cwds" if platform == "omp" else "codex_cwds"
-            config = {"role": role, "path": host["config"], cwd_key: list(projects)}
-            if kind == "file" and host["config_aliases"]:
-                config["aliases"] = host["config_aliases"]
-            configs.append(config)
-        if platform == "codex":
-            hooks = str(Path(host["config_home"]) / "hooks.json")
-            if _regular_or_absent(hooks, directory_faults=directory_faults) != "absent" or include_absent_configs:
-                configs.append({"role": "codex-hooks", "path": hooks, "codex_cwds": list(projects)})
-        registrations, paths = _registration_observations(
-            platform, Path(host["config"]) if platform == "omp" else None,
-            [Path(root) for root in projects], home=home, environ=environ, replacing_launcher=replacing_launcher,
-            directory_faults=directory_faults,
-        )
+        registrations: list[dict[str, Any]] = []
+        paths: set[str] = set()
+        try:
+            projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
+            role = f"{platform}-mcp"
+            kind = _regular_or_absent(observed_path, directory_faults=directory_faults)
+            if kind != "absent" or include_absent_configs:
+                cwd_key = "omp_cwds" if platform == "omp" else "codex_cwds"
+                config = {"role": role, "path": observed_path, cwd_key: list(projects)}
+                if kind == "file" and host["config_aliases"]:
+                    config["aliases"] = host["config_aliases"]
+                configs.append(config)
+            if platform == "codex":
+                observed_path = str(Path(host["config_home"]) / "hooks.json")
+                if _regular_or_absent(observed_path, directory_faults=directory_faults) != "absent" or include_absent_configs:
+                    configs.append({"role": "codex-hooks", "path": observed_path, "codex_cwds": list(projects)})
+            observed_path = host["config"]
+            registrations, paths = _registration_observations(
+                platform, Path(host["config"]) if platform == "omp" else None,
+                [Path(root) for root in projects], home=home, environ=environ, replacing_launcher=replacing_launcher,
+                directory_faults=directory_faults,
+            )
+        except (ContractError, OSError) as error:
+            if domain_faults is None:
+                raise
+            reason = error.code if isinstance(error, ContractError) else "read-failed"
+            domain_faults[host["id"]] = (observed_path, reason)
         config_paths.update(paths)
         key = tuple(sorted(omp_environ.items())) if platform == "omp" else None
         domain = configs_by_context.setdefault(key, {})
@@ -1282,6 +1306,7 @@ def plan_retirement(
     replacement_roots: Sequence[str] = (),
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     directory_faults: set[str] | None = None,
+    domain_faults: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Read-only retirement disclosure and resources for one upgrade scope."""
     if not isinstance(scope, Mapping):
@@ -1300,7 +1325,7 @@ def plan_retirement(
     # Keep evidence scoped to the selected domain after an authorized file removal.
     selections, observations, config_paths = _selections(
         hosts, vault, retiring_launchers, replacement_roots, include_absent_configs=bool(bindings),
-        directory_faults=directory_faults,
+        directory_faults=directory_faults, domain_faults=domain_faults,
     )
     projects = [root for selection in selections for root in selection["projects"]]
     if any(_protected_history(launcher, projects) for launcher in retiring_launchers):
@@ -1330,8 +1355,10 @@ def plan_retirement(
         if not isinstance(report, dict):
             _fail("invalid-inventory", "retirement inspection must return an object")
         reports.append({**report, "manual": []} if reports else report)
-    if not directory_faults:
-        # A directory at a registration path already makes verification incomplete.
+    if directory_faults is None and not scope.get("retirement_bindings"):
+        # Explicit pairs go through the shared receipt gate instead of requiring
+        # a duplicate selected-host installation path. The engine must bind them
+        # before granting any planned withdrawal.
         _require_launcher_bindings(hosts, retiring_launchers, selections, reports, completed_originals)
     for report in reports:
         rendered = module.render_candidates(report, purpose="upgrade")
@@ -1349,6 +1376,13 @@ def plan_retirement(
     disclosure["blocked"] = _public_rows(disclosure["blocked"])
     disclosure["preserved"] = _public_rows(disclosure["preserved"])
     resources = _resources(rendered_parts, reports, projects, directory_faults=directory_faults)
+    for path, reason in (domain_faults or {}).values():
+        disclosure["stop"] = True
+        disclosure["stop_reason"] = disclosure["stop_reason"] or reason
+        disclosure["blocked"].append({
+            "path": path, "classification": "blocked", "verification": "unproven",
+            "write_authority": False, "global_effect": False, "reason": reason,
+        })
     return {"disclosure": disclosure, "resources": resources, "config_paths": sorted(config_paths)}
 
 

@@ -266,6 +266,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         global_skills_dir: Path | None = None,
         global_agents_path: Path | None = None,
         rootless: bool = False,
+        skip_project_agents: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         if projects_only:
             project_args = ("--init-projects", str(self.project_root))
@@ -293,7 +294,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 "--source-root",
                 str(source_root),
                 *project_args,
-                "--skip-project-agents",
+                *(("--skip-project-agents",) if skip_project_agents else ()),
                 *optional_args,
                 "--no-color",
             ),
@@ -723,6 +724,47 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
 
     def test_bash_caveman_overlap_precedes_cli_or_mcp_writes(self) -> None:
         self.assert_caveman_overlap_before_optional_writes(self.run_installer)
+
+    def assert_project_fence_precedes_optional_writes(self, run, environment) -> None:
+        from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
+
+        rules = self.project_root / "AGENTS.md"
+        original = b"Keep these project rules.\n\n" + RC2_GRAFT_FENCE
+        rules.write_bytes(original)
+        (self.state_dir / "playwright-applicable").touch()
+        environment["FAKE_RESET_REAL_PLAN"] = "1"
+        mcp_log = self.root / "unexpected-mcp-add"
+        environment["FAKE_CODEX_LOG"] = str(mcp_log)
+        self.write_executable(
+            self.bin_dir / "codex",
+            '#!/bin/sh\nif [ "$1 $2" = "mcp add" ]; then printf "%s\\n" "$*" >> "$FAKE_CODEX_LOG"; fi\n',
+        )
+
+        for mode in ("init", "init-projects", "reset"):
+            with self.subTest(mode=mode):
+                self.log_path.unlink(missing_ok=True)
+                completed = run(
+                    action="reset" if mode == "reset" else "init", projects_only=mode == "init-projects",
+                    skip_project_agents=False, no_mcp=False, user_input="1\n",
+                )
+                self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                self.assertIn("Refusing to replace project AGENTS.md", completed.stderr)
+                self.assertTrue(set(self.modes()) <= {"check-agent-cli", "check-projects", "plan"})
+                self.assertFalse(mcp_log.exists())
+                self.assertFalse((self.state_dir / "agent").exists())
+                self.assertFalse((self.state_dir / "npm").exists())
+                self.assertEqual(list(self.project_root.iterdir()), [rules])
+                self.assertEqual(rules.read_bytes(), original)
+
+        self.log_path.unlink()
+        skipped = run(action="reset", skip_project_agents=True)
+        self.assertEqual(skipped.returncode, 0, skipped.stderr or skipped.stdout)
+        self.assertIn("install-playwright-cli", self.modes())
+        self.assertIn("reset", self.modes())
+        self.assertEqual(rules.read_bytes(), original)
+
+    def test_bash_project_fence_precedes_optional_writes(self) -> None:
+        self.assert_project_fence_precedes_optional_writes(self.run_installer, self.env)
 
     def test_agent_platform_is_forwarded_to_onboarding_operations(
         self,
@@ -1807,6 +1849,7 @@ exit $LASTEXITCODE
         user_input: str = "",
         global_agents_path: Path | None = None,
         rootless: bool = False,
+        skip_project_agents: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         if projects_only:
             scope = ["-InitProjects", str(self.project_root)]
@@ -1830,7 +1873,7 @@ exit $LASTEXITCODE
                 "-Platform",
                 "codex",
                 *scope,
-                "-SkipProjectAgents",
+                *(["-SkipProjectAgents"] if skip_project_agents else []),
                 *(["-NoMcp"] if no_mcp else []),
                 "-NoColor",
                 "-Yes",
@@ -1969,6 +2012,13 @@ exit $LASTEXITCODE
         runtime, environment = self.powershell_fake_onboard_environment()
         self.assert_caveman_overlap_before_optional_writes(
             lambda **options: self.run_powershell_installer(runtime, environment, **options),
+        )
+
+    def test_powershell_project_fence_precedes_optional_writes(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_project_fence_precedes_optional_writes(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+            environment,
         )
 
     def test_powershell_rootless_codex_needs_no_toml_reader_without_mcp_write(self) -> None:

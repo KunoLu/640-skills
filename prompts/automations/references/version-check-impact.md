@@ -71,7 +71,7 @@
 ## 迁移、现态调和、清理与保留
 - 上述只读源清单另包含 `sbtd-workflow-onboard/scripts/sbtd_cleanup_targets.py`、`sbtd-workflow-onboard/scripts/sbtd_cleanup_legacy.py`、`sbtd-workflow-onboard/scripts/sbtd_trellis_uninstall.py`：只读评估清理候选检测、身份识别（非固定校验值钉）、标记块精确配对、完整 vendor 足迹封存与备份先于执行、部分失败按实测逐项记录、fail-stop 与确认绑定契约；版本检查不得执行真实 `cleanup-legacy`、`tl uninstall` 或迁移 cleanup，不得触碰真实 HOME/项目配置，也不得把批次证据缺失以外的情况（陈旧/冲突/失败）当作新鲜兜底理由。
 
-- `sbtd-workflow-onboard/scripts/sbtd_cleanup_upgrade.py` 同属只读影响扫描范围。核对 cleanup 成对消费原生 `--upgrade-plan`／`--upgrade-receipt`：只接受一个完整 canonical Onboard 替换、精确规范字节与摘要命名的 vault 文档、当前 after 和旧包 before／完整原件；只读验旧公钥与指纹，不执行旧代码、不补签。清理回执保留 `upgrade_context`，重试不得丢弃或换链，followup／部署／迁移恢复不得借此消费。只对与实际 vendor 足迹及清理依赖无关、且发现路径集合和 profile／工具绑定不变的 file／absent 变化采用 cleanup-only 判定；其他阶段仍严格拒绝。核对最后写前和发布前的保留资产／revision 复验，以及晚期漂移下实测结果仍可保存；无人值守检查不得执行真实清理或升级。
+- `sbtd-workflow-onboard/scripts/sbtd_cleanup_upgrade.py` 同属只读影响扫描范围。核对 cleanup 成对消费原生 `--upgrade-plan`／`--upgrade-receipt`：只接受一次完整 canonical Onboard 替换、精确规范字节与摘要命名的 vault 文档、当前 after 和旧包 before／完整原件；只读验旧公钥与指纹，不执行旧代码、不补签。v1 的保留资产须与 verification 相同。若被替换的包本身是保留资产，v2 须展示转换和完整清理清单、另行确认；恢复只消费该凭证实际完成的非 Graft 清理，不恢复旧部署、接线或包。重试不得换链，followup 和部署不得借此扩权。只对与实际 vendor 足迹及清理依赖无关、且发现路径集合和 profile／工具绑定不变的 file／absent 变化采用 cleanup-only 判定；其他阶段仍严格拒绝。核对最后写前和发布前的保留资产／revision 复验，以及晚期漂移下实测结果仍可保存；无人值守检查不得执行真实清理或升级。
 
 - 评估迁移／部署变更时区分 successor 与 cleanup 闭合后的 OMP followup：五项 `--followup-*` 原始输入绑定前批 manifest、apply、deployment、已验证记录与迁移 cleanup。若独立退役改变了前驱结果，另须成对提供 `--followup-retirement-plan` 和 `--followup-retirement-receipt`，核对同一范围、精确转换和未回退的完成凭据；二者不取代五项原始输入，不赋予新的写权。仅允许显式 init/omp、完整部署闭包与本批恢复；无人值守自动化只检查契约，不执行 followup 部署、sync 或备份处置。
 

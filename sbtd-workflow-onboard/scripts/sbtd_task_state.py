@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from onboard import gitignore_verdicts, native_git_argv
@@ -36,6 +36,8 @@ from sbtd_task_document import TaskDocument
 # Terminal states finish a task without success semantics; cancelled never
 # counts as done and never carries a completion time.
 TERMINAL_STATUSES = frozenset(("done", "cancelled"))
+
+GitPolicy = Literal["native", "bounded", "operator"]
 
 
 class TaskStateError(TaskDataError):
@@ -68,7 +70,7 @@ class TaskTransfer:
 
 
 class TaskStore:
-    def __init__(self, root: Path, *, read_only: bool = False) -> None:
+    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "native") -> None:
         try:
             self.root = root.resolve(strict=True)
         except (OSError, RuntimeError):
@@ -76,6 +78,7 @@ class TaskStore:
         if not self.root.is_dir():
             raise TaskStateError("project root is not a directory")
         self.read_only = read_only
+        self.git_policy = git_policy
 
     def _path(self, relative: str) -> Path:
         parts = PurePosixPath(relative).parts
@@ -128,12 +131,8 @@ class TaskStore:
             else:
                 environment = self._git_environment()
                 environment["GIT_TERMINAL_PROMPT"] = "0"
-            argv = native_git_argv(
-                self.root, *arguments, path=environment.get("PATH", "")
-            )
-            cwd = Path(argv[0]).parent
             search = []
-            if transport:
+            if transport or self.git_policy == "operator":
                 for entry in environment.get("PATH", "").split(os.pathsep):
                     folder = Path(entry)
                     if folder.is_absolute():
@@ -143,6 +142,16 @@ class TaskStore:
                             continue  # Unresolvable PATH entries are not transport helpers.
                         if not folder.is_relative_to(self.root):
                             search.append(str(folder))
+            image = shutil.which("git", path=os.pathsep.join(search)) if self.git_policy == "operator" and search else None
+            if image and not Path(image).resolve().is_relative_to(self.root):
+                # Honor an operator's external wrapper; otherwise retain native Git discovery.
+                argv = (image, "-C", str(self.root), *arguments)
+            else:
+                argv = native_git_argv(self.root, *arguments, path=environment.get("PATH", ""))
+                if self.git_policy == "bounded":
+                    # Do not discover or load an ancestor's repository settings.
+                    environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
+            cwd = Path(argv[0]).parent
             search.append(str(cwd))
             environment["PATH"] = os.pathsep.join(dict.fromkeys(search))
             result = subprocess.run(

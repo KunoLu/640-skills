@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -95,6 +97,25 @@ class OnboardDeveloperTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX operator Git wrapper")
+    def test_developer_plan_uses_operator_git_outside_project(self) -> None:
+        directory = self.root / "tooling"
+        directory.mkdir()
+        shim = directory / "git"
+        native = shutil.which("git")
+        self.assertIsNotNone(native)
+        witness = self.root / "git-called"
+        shim.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$SBTD_TEST_GIT_LOG"\n'
+            f'exec {shlex.quote(native)} "$@"\n', encoding="utf-8",
+        )
+        shim.chmod(0o700)
+        self.env.update(PATH=str(directory) + os.pathsep + self.env["PATH"], SBTD_TEST_GIT_LOG=str(witness))
+        planned = self.run_onboard("plan", "--projects-root", str(self.project), "--developer", "dev01", "--json")
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertIn("--show-toplevel", witness.read_text(encoding="utf-8"))
+        self.assertFalse((self.project / ".sbtd/developer").exists())
 
     def test_text_initialization_reports_created_identity_not_only_plan(self) -> None:
         completed = self.run_onboard(

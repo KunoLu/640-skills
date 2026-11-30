@@ -82,6 +82,16 @@ def require_project_git_scopes(roots: Iterable[Path]) -> None:
             _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
 
 
+def require_project_smoke_roots(roots: Iterable[Path]) -> None:
+    """Reject a selected HOME project before any smoke or deployment writes."""
+    from sbtd_upgrade_paths import same_directory
+
+    home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or Path.home()).resolve()
+    for root in roots:
+        if _safe_directory(root, "project root") == home or same_directory(root, home):
+            _fail("unsafe-path", "project root must not be HOME")
+
+
 def _source_identity(root: Path) -> tuple[str, str | None]:
     from onboard import _smoke_git_config_scope
     from sbtd_migration import _project_revision
@@ -402,14 +412,14 @@ def bound_retained_tree(root: Path, manifest_path: Path, apply_path: Path) -> di
 
 
 def require_retained_batch_trees(payload: Mapping[str, Any]) -> None:
-    """Recheck every sealed retained tree before publishing batch evidence."""
+    """Recheck the batch's live eligibility for retained-tree smoke."""
     from sbtd_migration_files import snapshot
 
     followup = payload.get("followup") is not None
     for project in payload["projects"]:
         retained = _ABSENT if followup else project["sources"][0]["state"]
         if snapshot(Path(project["root"]) / ".trellis") != retained:
-            _fail("state-conflict", "the retained tree changed before evidence publication")
+            _fail("state-conflict", "the retained tree no longer matches the sealed deployment state")
 
 
 def run_project_smoke(
@@ -422,10 +432,8 @@ def run_project_smoke(
     from onboard import _native_git_location
     from sbtd_migration_files import require_private_directory, save_document, snapshot, write_file
 
-    selected = _safe_directory(Path(root), "project root")
-    home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or Path.home()).resolve()
-    if selected == home:
-        _fail("unsafe-path", "project root must not be HOME")
+    selected = Path(root)
+    require_project_smoke_roots((selected,))
     vault = require_private_directory(_safe_directory(Path(evidence_dir), "evidence directory"))
     if selected == vault or selected.is_relative_to(vault) or vault.is_relative_to(selected):
         _fail("scope-conflict", "evidence directory must not overlap the project root")

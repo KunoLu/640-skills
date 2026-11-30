@@ -939,7 +939,7 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             self.assertEqual(snapshot(fixture.base), before)
 
     def test_followup_rechecks_inherited_ignore_before_publishing(self):
-        from sbtd_deployment_smoke import require_retained_batch_trees
+        from sbtd_deployment_smoke import run_project_smoke
 
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
@@ -958,11 +958,12 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             apply_id = applied["migration"]["apply_receipt"]["apply_id"]
             apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
 
-            def lose_protection(payload):
-                require_retained_batch_trees(payload)
+            def lose_protection(*args, **kwargs):
+                reports = run_project_smoke(*args, **kwargs)
                 ignore.write_bytes(original)
+                return reports
 
-            with mock.patch("sbtd_deployment_smoke.require_retained_batch_trees", side_effect=lose_protection):
+            with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=lose_protection):
                 result, code, output = fixture.deploy_followup(manifest_path, apply_path)
             self.assertEqual((code, result["status"]), (5, "failed"), result)
             self.assertIsNone(result["deploymentEvidence"])

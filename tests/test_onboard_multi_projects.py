@@ -860,8 +860,6 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         template = (
             ROOT / "sbtd-workflow-onboard" / "templates" / "project" / ".gitignore"
         ).read_text(encoding="utf-8")
-        initial_bytes = b"\xef\xbb\xbf" + template.encode("utf-8")
-        gitignore.write_bytes(initial_bytes)
         args = (
             "init-projects",
             "--projects-root",
@@ -870,12 +868,15 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--yes",
         )
 
-        first = self.run_onboard(*args)
-        second = self.run_onboard(*args)
-
-        self.assertEqual(first.returncode, 0, first.stderr or first.stdout)
-        self.assertEqual(second.returncode, 0, second.stderr or second.stdout)
-        self.assertEqual(gitignore.read_bytes(), initial_bytes)
+        for heading in ("# ---------- 历史 Graft 数据 ----------", "# ---------- Graft ----------"):
+            with self.subTest(heading=heading):
+                existing = template.replace("# ---------- 历史 Graft 数据 ----------", heading)
+                initial_bytes = b"\xef\xbb\xbf" + existing.encode("utf-8")
+                gitignore.write_bytes(initial_bytes)
+                for _ in range(2):
+                    result = self.run_onboard(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                    self.assertEqual(gitignore.read_bytes(), initial_bytes)
 
     def test_external_skill_project_scope_is_rejected(self) -> None:
         completed = self.run_onboard(

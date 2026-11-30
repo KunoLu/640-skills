@@ -109,6 +109,18 @@ Retirement runs before Skill installation. Keep `retirementResult` and its priva
 
 If multiple configuration domains use the same launcher, retire their registrations separately. Keep each domain's private approved plan and completion receipt. Before removing the launcher, bind those receipts and recheck the affected domains. If their scope or current state is unclear, leave the launcher in place. Selecting Codex does not authorize discovery of OMP profiles, or vice versa.
 
+For a global registration, no project root is needed. Run the following from the selected Onboard installation. Set `PLATFORM` to `codex` or `omp` and provide that domain's private `VAULT` and `EVIDENCE`. Review the first command's targets before setting `CONFIRMATION_ID` to its `graftRetirement.confirmationId`:
+
+```bash
+python scripts/onboard.py plan --action reset --retirement-only --platform "${PLATFORM:?}" \
+  --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" --json
+python scripts/onboard.py reset --retirement-only --platform "${PLATFORM:?}" \
+  --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" \
+  --yes --confirm-retirement "${CONFIRMATION_ID:?}" --json
+```
+
+This leaves the launcher installed. Save `retirementResult.plan_path` and `receipt_path` from each domain for the [separate final replacement](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment).
+
 For a signed rc.2 migration followed by separately confirmed retirement, the new OMP followup can bind the private retirement plan and completed receipt. Current bytes alone cannot explain the change. See the [migration command and evidence requirements](sbtd-workflow-onboard/REFERENCE.md).
 
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
@@ -350,7 +362,7 @@ Current-state acceptance completes semantic/lineage validation before its final 
 
 Already aligned project rules can remain untouched under exact-template evidence. Document-only legacy task folders are archived as documents, not fabricated tasks; historical task branches remain historical, with explicit deferred recovery instead of an automatic checkout or rebinding.
 
-Ordinary RC upgrades use content comparison and native upgrade receipts, not a new local lineage signature on every release. To retire an already verified original migration after one Onboard replacement, cleanup can consume paired `--upgrade-plan` / `--upgrade-receipt` and the intact old package backup. This is cleanup-only: it verifies existing historical signatures without executing old code and does not authorize followup or migration recovery. Proven unrelated deployment-discovery file/absent drift may be left untouched; target, retained-asset, profile, tool, footprint and provenance drift still block. See the [cleanup contract](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime).
+Ordinary RC upgrades use content comparison and native receipts, not a new local lineage signature. After one Onboard replacement, a verified original migration can bind `--upgrade-plan`, `--upgrade-receipt` and the intact old package. If the old verification listed that package as retained, preview its replacement and confirm the transition separately. Only a version 2 cleanup receipt can authorize the inverse of those non-Graft cleanup writes. Neither version authorizes a followup or restores the old deployment. Proven unrelated discovery-input drift may remain untouched; unrelated retained assets, targets, profiles, tools, vendor footprints and provenance must still match. See [upgrade-backed batch cleanup](sbtd-workflow-onboard/REFERENCE.md#upgrade-backed-batch-cleanup).
 
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 

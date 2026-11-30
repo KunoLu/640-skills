@@ -97,7 +97,7 @@ _MIGRATION_RULES = {
     ),
     "cleanup": (
         ("manifest", "apply_receipt", "deployment_evidence", "verification"),
-        ("cleanup_receipt", "confirm_cleanup", "upgrade_plan", "upgrade_receipt", "json"),
+        ("cleanup_receipt", "confirm_cleanup", "confirm_cleanup_transition", "upgrade_plan", "upgrade_receipt", "json"),
     ),
 }
 _MIGRATION_VALUE_OPTIONS = (
@@ -128,6 +128,7 @@ _MIGRATION_VALUE_OPTIONS = (
     "verification",
     "cleanup_receipt",
     "confirm_cleanup",
+    "confirm_cleanup_transition",
     "upgrade_plan",
     "upgrade_receipt",
 )
@@ -144,6 +145,9 @@ _RECOVERY_RULES = {
             "apply_receipt",
             "deployment_evidence",
             "cleanup_receipt",
+            "verification",
+            "cleanup_upgrade_plan",
+            "cleanup_upgrade_receipt",
             "projects_root",
             "json",
         ),
@@ -158,6 +162,9 @@ _RECOVERY_VALUE_OPTIONS = (
     "apply_receipt",
     "deployment_evidence",
     "cleanup_receipt",
+    "verification",
+    "cleanup_upgrade_plan",
+    "cleanup_upgrade_receipt",
     "projects_root",
     "plan",
     "recovery_receipt",
@@ -410,6 +417,7 @@ def add_migration_parser(
         "verification": "Explicit verification record for cleanup.",
         "cleanup_receipt": "Explicit cumulative cleanup receipt for retry.",
         "confirm_cleanup": "The verification_id confirmed for this cleanup attempt.",
+        "confirm_cleanup_transition": "Confirm the private cleanup transition preview ID in addition to --confirm-cleanup; omit both to preview a proven retained package replacement.",
         "upgrade_plan": "Native complete Onboard upgrade plan (cleanup only; pair with --upgrade-receipt).",
         "upgrade_receipt": "Native complete Onboard upgrade receipt (cleanup only).",
     }
@@ -466,6 +474,15 @@ def add_recovery_parser(subparsers: Any) -> argparse.ArgumentParser:
         action=SingleValueAction,
         help="Cleanup receipt evidence, possibly partial (plan only).",
     )
+    recovery.add_argument(
+        "--verification", action=SingleValueAction,
+        help="Exact original private verification for a version 2 cleanup receipt (plan only).",
+    )
+    for option in ("cleanup-upgrade-plan", "cleanup-upgrade-receipt"):
+        recovery.add_argument(
+            "--" + option, action=SingleValueAction,
+            help="Exact private native upgrade evidence for version 2 migration cleanup recovery (plan only).",
+        )
     recovery.add_argument(
         "--projects-root",
         action=SingleValueAction,
@@ -623,6 +640,11 @@ def validate_recovery_args(
         _check_phase(
             parser, args, _RECOVERY_VALUE_OPTIONS, _RECOVERY_FLAG_OPTIONS, _RECOVERY_RULES
         )
+        transition = ("verification", "cleanup_upgrade_plan", "cleanup_upgrade_receipt")
+        if any(getattr(args, key, None) is not None for key in transition) and not all(
+            getattr(args, key, None) for key in (*transition, "apply_receipt", "deployment_evidence", "cleanup_receipt")
+        ):
+            parser.error("version 2 cleanup recovery needs its exact migration evidence and both native upgrade inputs")
 
 
 def _build_parser() -> tuple[
@@ -695,6 +717,10 @@ def validate_migration_args(
             isinstance(value, str) and value.strip() for value in upgrade_paths
         ):
             parser.error("--upgrade-plan and --upgrade-receipt require two nonempty paths")
+        if getattr(args, "confirm_cleanup_transition", None) is not None and (
+            not getattr(args, "confirm_cleanup", None) or not all(upgrade_paths)
+        ):
+            parser.error("transition confirmation also requires --confirm-cleanup and both native upgrade inputs")
     if (
         args.phase == "apply"
         and getattr(args, "routing_approvals", None)

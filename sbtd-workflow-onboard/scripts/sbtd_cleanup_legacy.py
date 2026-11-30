@@ -11,7 +11,8 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -117,6 +118,11 @@ _CLOSED_EXECUTION = (
     "Rollback closed this cleanup plan or an overlapping target. "
     "Preview and confirm a fresh plan after proven rollback."
 )
+_CLEANUP_BUSY = "This private cleanup plan is locked. Wait for the other writer; inspect any abandoned lock before retrying."
+_RETIREMENT_JOURNAL_PENDING = (
+    "Retirement was measured but its per-target journal was not saved. "
+    "Preserve the private receipt and retry this confirmed plan with --cleanup-receipt."
+)
 _PREFLIGHT_REFUSALS = {
     "vendor-mode-unproven": _VENDOR_MODE_UNPROVEN,
     "vendor-overlap-unproven": _VENDOR_OVERLAP_UNPROVEN,
@@ -124,6 +130,8 @@ _PREFLIGHT_REFUSALS = {
     "windows-mixed-cleanup-acl-unproven": _WINDOWS_MIXED_CLEANUP,
     "windows-rollback-acl-unproven": _WINDOWS_ROLLBACK_ACL_UNPROVEN,
     "cleanup-plan-closed": _CLOSED_EXECUTION,
+    "cleanup-plan-busy": _CLEANUP_BUSY,
+    "cleanup-lock-unavailable": "The private cleanup plan lock is unavailable; preserve the plan and any lock.",
     "retirement-cleanup-overlap": _PRESERVED_MCP_OVERLAP,
     "registration-cleanup-overlap": _PRESERVED_REGISTRATION_OVERLAP,
     "cleanup-receipt-stale": _REFRESH_CLEANUP_RECEIPT,
@@ -580,13 +588,13 @@ def _cleanup_paths_overlap(first: Path, second: Path) -> bool:
     )
 
 
-def _roots(roots: Sequence[Path], vault: Path, homes: Sequence[Path]) -> list[Path]:
+def _roots(roots: Sequence[Path], vault: Path | None, homes: Sequence[Path]) -> list[Path]:
     result: list[Path] = []
     for root in roots:
         _safe_path(root)
         if not root.is_dir() or any(_same_entry(root, home) for home in homes) or root == Path(root.anchor):
             _fail("scope-conflict", "select a project, not HOME or a filesystem root")
-        if _cleanup_paths_overlap(root, vault):
+        if vault is not None and _cleanup_paths_overlap(root, vault):
             _fail(
                 "scope-conflict", "backup directory must be outside selected projects"
             )
@@ -734,10 +742,17 @@ def _registration_footprint_overlap(
             paths.update(str(resolved / name) for name in (".claude.json", "mcp.json"))
     else:
         paths.update(str(path) for path in (home / ".claude.json", home / ".claude/mcp.json"))
-    return any(
-        (_same_entry(path, target) or path_contains(path.parent, target)) and _lstat(path) is not None
-        for path in map(Path, paths) for target in footprint
-    )
+
+    def overlaps(location: Path) -> bool:
+        return _lstat(location) is not None and any(
+            _same_entry(location, target) or path_contains(location.parent, target) for target in footprint
+        )
+
+    for path in map(Path, paths):
+        # Following aliases only for containment does not authorize writes.
+        if overlaps(path) or overlaps(_resolved(path.parent) / path.name) or overlaps(_resolved(path)):
+            return True
+    return False
 
 
 def _unproven_mcp_removal(
@@ -1057,6 +1072,64 @@ def _decode_document(raw: bytes, id_key: str) -> dict[str, Any]:
 
 def _read_document(path: Path, id_key: str, *, vault: Path | None = None) -> dict[str, Any]:
     return _decode_document(_read_document_bytes(path, vault=vault), id_key)
+
+
+@contextmanager
+def _cleanup_execution_lock(vault: Path, key: str) -> Iterator[None]:
+    """Exclusive creation serializes writers without taking over stale locks."""
+    if not _retirement()._is_sha256(key):
+        _fail("binding-violation", "cleanup lock requires a sealed plan identity")
+    lock = vault / f"cleanup-legacy-lock-{key}"
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        _fail("cleanup-plan-busy", _CLEANUP_BUSY)
+    except OSError:
+        _fail("cleanup-lock-unavailable", "the private cleanup plan lock cannot be created")
+    owned = None
+    try:
+        try:
+            owned = os.fstat(descriptor)
+            if not owned.st_ino or not stat.S_ISREG(owned.st_mode) or not os.path.samestat(owned, lock.lstat()):
+                _fail("cleanup-lock-unavailable", "the private cleanup lock identity is unavailable")
+        except OSError:
+            _fail("cleanup-lock-unavailable", "the private cleanup lock identity cannot be read")
+        yield
+    finally:
+        try:
+            os.close(descriptor)
+            current = lock.lstat()
+            if owned is not None and owned.st_ino and os.path.samestat(owned, current):
+                lock.unlink()
+        except OSError:
+            # Never remove another writer's lock or turn a published result
+            # into a false no-write response. An unreleased lock blocks retries.
+            pass
+
+
+@contextmanager
+def _locked_cleanup_plan(
+    plan_path: Path, confirmation: str | None, phase: str,
+) -> Iterator[tuple[dict[str, Any], Path]]:
+    plan = _read_document(plan_path, "plan_id")
+    vault = require_private_directory(plan_path.parent)
+    if str(vault) != plan["payload"]["backup_root"]:
+        _fail("scope-conflict", "plan moved from its declared private evidence directory")
+    if confirmation != plan["plan_id"]:
+        _fail(
+            "confirmation-required",
+            "confirm the sealed plan_id; a composed confirmation digest is not a rollback id"
+            if phase == "rollback" else "confirm this plan_id before cleanup",
+        )
+    with _cleanup_execution_lock(vault, _rollback_key(plan)):
+        if not _retirement()._same_value(_read_document(plan_path, "plan_id"), plan):
+            _fail("binding-violation", "cleanup plan changed while acquiring its lock")
+        yield plan, vault
+
+
+_CLEANUP_PREFLIGHT_ERRORS = (
+    contracts.ContractError, TaskDataError, OSError, ValueError, KeyError, RuntimeError, TypeError,
+)
 
 
 def _rollback_paths(vault: Path, plan_id: str) -> tuple[Path, Path]:
@@ -1406,7 +1479,7 @@ def _bound_replacement_roots(roots: Any, vault: Path | None) -> list[str]:
     return bound
 
 
-def _bound_projects(projects: Any, vault: Path, homes: Sequence[Path]) -> list[str]:
+def _bound_projects(projects: Any, vault: Path | None, homes: Sequence[Path]) -> list[str]:
     if not isinstance(projects, list):
         _fail("invalid-document", "retirement projects are not a list")
     if not projects:
@@ -1440,6 +1513,11 @@ def _bound_reset_selections(
     home = _home(environ)
     if "retirement_home" in payload and payload["retirement_home"] != str(home):
         _fail("scope-conflict", "standalone retirement HOME differs from the selected account")
+    if "retirement_context" in payload:
+        from sbtd_launcher_retirement import retirement_source_context
+
+        if payload["retirement_context"] != retirement_source_context(host, home, environ):
+            _fail("scope-conflict", "standalone retirement source context changed")
     active = {
         item["role"]: item["path"] for item in _domain_paths(host, home, environ)
     }
@@ -2399,6 +2477,46 @@ def _previous_receipt(
     return results, done, progressed, vendor_rows, previous
 
 
+def _persist_measured_retirements(
+    receipt_path: Path | None, previous: Mapping[str, Any] | None, done: Mapping[str, Any],
+    vault: Path, *, explicit: bool,
+) -> None:
+    """Publish only the exact completions reconciled against intent, backups and current effects."""
+    measured = [row for row in done.values() if row.get("retirement_completion") is not None]
+    if not measured:
+        return
+    if receipt_path is None or previous is None:
+        _fail("binding-violation", "embedded retirement proof has no cumulative receipt")
+    saved, _ = _bound_cleanup_artifact(receipt_path, vault, "receipt")
+    module = _retirement()
+    if not module._same_value(saved, previous):
+        _fail("binding-violation", "the cumulative retirement receipt changed")
+    missing = []
+    for row in measured:
+        path = Path(row["retirement_receipt"])
+        document = row["retirement_completion"]
+        intent, completed, durable = module._journal(path, vault, document)
+        if (
+            intent is None or completed is None or completed["plan_id"] != previous["payload"]["plan_id"]
+            or completed["target"] != row["path"] or not module._matches_after(Path(row["path"]), completed)
+        ):
+            _fail("binding-violation", "embedded retirement completion no longer matches its intent and effect")
+        module._verified_backup(completed, vault, Path(row["path"]))
+        if not durable:
+            missing.append((path, document))
+    if missing and not explicit:
+        _fail("retirement-journal-pending", _RETIREMENT_JOURNAL_PENDING)
+    for path, document in missing:
+        try:
+            save_document(path, document, private_root=vault)
+            if not module._same_value(module._optional_document(path, vault), document):
+                _fail("retirement-journal-pending", _RETIREMENT_JOURNAL_PENDING)
+        except (contracts.ContractError, OSError) as error:
+            raise contracts.ContractError(
+                "retirement-journal-pending", _RETIREMENT_JOURNAL_PENDING, exit_code=2,
+            ) from error
+
+
 def _rejection(phase: str, reason: str, code: int = 2):
     return {
         "mode": "cleanup-legacy",
@@ -2445,13 +2563,18 @@ def _cleanup_apply_result(plan, receipt, destination, *, writes=False, retained=
     if retained:
         envelope["cleanup_legacy"]["retained_refs"] = retained
     if payload.get("purpose") == "retirement-reset":
+        envelope["writes"] = writes
         envelope["purpose"] = "retirement-reset"
         envelope["retirement_plan_id"] = plan["plan_id"]
         envelope["receipt_path"] = str(destination)
-        envelope["writes"] = writes
     elif ((payload.get("graftRetirement") or {}).get("view") or {}).get("stop"):
         envelope["graftRetirement"] = {"status": "blocked", "scope": "legacy-only"}
         envelope["reason"] = _LEGACY_ONLY_NOTICE
+    if status == "failed" and any(
+        row.get("retirement_completion") is not None for row in receipt["payload"]["results"]
+    ):
+        envelope["writes"] = writes
+        envelope["reason"] = _RETIREMENT_JOURNAL_PENDING
     return envelope, 0 if status == "cleaned" else 3
 
 
@@ -2462,18 +2585,24 @@ def apply_cleanup_legacy(
     cleanup_receipt_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], int]:
+    """Apply or resume one independently confirmed private cleanup plan."""
     environ = dict(os.environ) if environ is None else environ
-    preflighted_files: dict[str, tuple[str, list[int]]] = {}
     try:
-        plan = _read_document(plan_path, "plan_id")
-        vault = require_private_directory(plan_path.parent)
-        if str(vault) != plan["payload"]["backup_root"]:
-            _fail(
-                "scope-conflict",
-                "plan moved from its declared private evidence directory",
-            )
-        if confirm_cleanup != plan["plan_id"]:
-            _fail("confirmation-required", "confirm this plan_id before cleanup")
+        with _locked_cleanup_plan(plan_path, confirm_cleanup, "apply") as (plan, vault):
+            return _apply_cleanup_locked(plan, vault, cleanup_receipt_path, environ)
+    except _CLEANUP_PREFLIGHT_ERRORS as error:
+        return _rejection("apply", _PREFLIGHT_REFUSALS.get(
+            getattr(error, "code", None), "cleanup confirmation, scope, identity or evidence validation failed",
+        ))
+
+
+def _apply_cleanup_locked(
+    plan: Mapping[str, Any], vault: Path, cleanup_receipt_path: Path | None,
+    environ: Mapping[str, str],
+) -> tuple[dict[str, Any], int]:
+    preflighted_files: dict[str, tuple[str, list[int]]] = {}
+    explicit_receipt = cleanup_receipt_path is not None
+    try:
         _require_open_execution(vault, _rollback_key(plan))
         candidates = _all_candidates(plan)
         _require_no_unfinished_rollback(vault, _cleanup_effect_paths(candidates))
@@ -2496,9 +2625,12 @@ def apply_cleanup_legacy(
                 vault, cleanup_receipt_path, plan["plan_id"],
                 _cleanup_timestamp(previous["payload"]["finished_at"]),
             )
-            if previous["payload"]["status"] == "cleaned":
+            if len(done) == len(candidates) and (
+                previous["payload"]["status"] == "cleaned"
+                or any(row.get("retirement_completion") is not None for row in done.values())
+            ):
                 saved, _ = _bound_cleanup_artifact(cleanup_receipt_path, vault, "receipt")
-                if saved != previous or len(done) != len(candidates) or done != results:
+                if not _retirement()._same_value(saved, previous) or done != results:
                     _fail("binding-violation", "existing cleanup receipt does not prove the same completed transaction")
                 _validate_completed_scope(plan, done, vault, environ, legacy_retry=legacy_retry)
                 allowed = _bound_graft_paths(plan, environ, vault, targets=done)
@@ -2509,7 +2641,14 @@ def apply_cleanup_legacy(
                     else:
                         _retired_matches(row, check_mode=not legacy_retry or "mode_after" in row)
                 _require_open_execution(vault, _rollback_key(plan))
-                return _cleanup_apply_result(plan, saved, cleanup_receipt_path)
+                _persist_measured_retirements(
+                    cleanup_receipt_path, previous, done, vault, explicit=explicit_receipt,
+                )
+                if saved["payload"]["status"] == "cleaned" and not any(
+                    row.get("retirement_completion") is not None for row in done.values()
+                ):
+                    return _cleanup_apply_result(plan, saved, cleanup_receipt_path)
+                return _publish_cleanup_result(plan, vault, _now(), "cleaned", _durable_cleanup_rows(results))
         _validate_scope(plan, done, progressed, environ, legacy_retry=legacy_retry, rehearse_permissions=True)
         if len(done) < len(candidates) and _windows_mixed_cleanup(candidates):
             _fail("windows-mixed-cleanup-acl-unproven", _WINDOWS_MIXED_CLEANUP)
@@ -2532,21 +2671,22 @@ def apply_cleanup_legacy(
                 else:
                     _check_tree_permissions(Path(member), expected)
                     _preflight_posix_tree_permissions(Path(member), expected)
-    except (
-        contracts.ContractError,
-        TaskDataError,
-        OSError,
-        ValueError,
-        KeyError,
-        RuntimeError,
-        TypeError,
-    ) as error:
+        _persist_measured_retirements(cleanup_receipt_path, previous, done, vault, explicit=explicit_receipt)
+        if any(row.get("retirement_completion") is not None for row in done.values()):
+            results = _durable_cleanup_rows(results)
+    except _CLEANUP_PREFLIGHT_ERRORS as error:
         if getattr(error, "code", None) == "retirement-interrupted":
             envelope, code = _rejection("apply", "retirement outcome is unproven; preserve the private vault")
             details = getattr(error, "details", None) or {}
             envelope["writes"] = True if details.get("writes") == 1 else None
             if details.get("retirement_intent"):
                 envelope["cleanup_legacy"]["retirement_intent"] = details["retirement_intent"]
+            return envelope, code
+        if getattr(error, "code", None) == "retirement-journal-pending":
+            envelope, code = _rejection("apply", _RETIREMENT_JOURNAL_PENDING)
+            envelope["writes"] = True
+            envelope["plan_id"] = plan["plan_id"]
+            envelope["cleanup_legacy"]["receipt_path"] = str(cleanup_receipt_path)
             return envelope, code
         return _rejection("apply", _PREFLIGHT_REFUSALS.get(
             getattr(error, "code", None), "cleanup confirmation, scope, identity or evidence validation failed",
@@ -2714,6 +2854,9 @@ def apply_cleanup_legacy(
                         item, options, advance, publish=True, before_write=lambda: recheck_write_scope(item),
                     )
                 results[str(path)] = _completed_retirement(item, outcome, options, index)
+                if outcome.get("retirement_completion") is not None:
+                    status = "failed"
+                    break
                 continue
             if item["kind"] == "trellis-uninstall":
                 from sbtd_trellis_uninstall import execute_trellis_uninstall
@@ -2827,6 +2970,24 @@ def apply_cleanup_legacy(
         results[str(path)] = row
         if status == "failed":
             break
+    return _publish_cleanup_result(
+        plan, vault, started, status, results, writes=_retirement_writes(results), retained=retained,
+    )
+
+
+def _durable_cleanup_rows(results: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        target: {key: value for key, value in row.items() if key != "retirement_completion"}
+        for target, row in results.items()
+    }
+
+
+def _publish_cleanup_result(
+    plan: Mapping[str, Any], vault: Path, started: str, status: str,
+    results: Mapping[str, Mapping[str, Any]], *, writes: bool | None = False, retained: Any = None,
+) -> tuple[dict[str, Any], int]:
+    if any(row.get("retirement_completion") is not None for row in results.values()):
+        status = "failed"
     payload = {
         "plan_id": plan["plan_id"],
         "started_at": started,
@@ -2847,12 +3008,12 @@ def apply_cleanup_legacy(
         envelope["plan_id"] = plan["plan_id"]
         if retained:
             envelope["cleanup_legacy"]["retained_refs"] = retained
-        if reset or any(_graft_candidate(item) is not None for item in candidates):
-            envelope["writes"] = _retirement_writes(results)
+        if plan["payload"].get("purpose") == "retirement-reset" or any(
+            _graft_candidate(item) is not None for item in _all_candidates(plan)
+        ):
+            envelope["writes"] = writes
         return envelope, code
-    return _cleanup_apply_result(
-        plan, receipt, destination, writes=_retirement_writes(results) if reset else False, retained=retained,
-    )
+    return _cleanup_apply_result(plan, receipt, destination, writes=writes, retained=retained)
 
 
 def _argument_path(value: str) -> Path:
@@ -2909,6 +3070,9 @@ def plan_reset_retirement(
     vault_path = None if vault is None else require_private_directory(_safe_path(Path(vault)))
     bound = _evidence_bindings(evidence, vault_path)
     selected = _inspect_selections(selections, vault_path)
+    if standalone:
+        home = _home(environ)
+        _bound_projects(selected["projects"], vault_path, _protected_homes(home, environ))
     fresh, view, _ = _onboard_retirement_view(selected, bound, environ=environ)
     if report is not None and _canonical_report(report) != _canonical_report(fresh):
         _fail("binding-violation", "retirement report does not match a fresh inspection")
@@ -2926,7 +3090,12 @@ def plan_reset_retirement(
         selected, bound, fresh, view, sealed, vault=vault_path, stop=stop
     )
     if standalone:
-        payload["retirement_home"] = str(_home(environ))
+        from sbtd_launcher_retirement import retirement_source_context
+
+        payload["retirement_home"] = str(home)
+        payload["retirement_context"] = retirement_source_context(selected["host"], home, environ)
+        if vault_path is not None:
+            _bound_reset_selections({"payload": payload}, environ, vault_path)
     plan_id = _reset_plan_id(payload, vault_path) if sealed and vault_path is not None else _digest(payload)
     plan = {"schema_version": 1, "payload": payload, "plan_id": plan_id}
     status = "blocked" if stop else ("planned" if sealed else "nothing-to-clean")
@@ -2955,20 +3124,22 @@ def plan_reset_retirement(
             "receipt_id": None,
         }
     destination = vault_path / f"cleanup-legacy-plan-{plan_id}.json"
-    if not os.path.lexists(destination):
-        save_document(destination, plan, private_root=vault_path)
-    elif read_file(destination) != _canonical_report(plan):
-        _fail("binding-violation", "the saved retirement plan differs from the confirmed plan")
-    if not sealed:
-        return {
-            **preview,
-            "phase": "apply",
-            "status": "nothing-to-clean",
-            "plan_path": str(destination),
-            "receipt_path": None,
-            "receipt_id": None,
-        }
-    applied, _code = apply_cleanup_legacy(destination, confirm_cleanup=plan_id, environ=environ)
+    with _cleanup_execution_lock(vault_path, _rollback_key(plan)):
+        _require_open_execution(vault_path, _rollback_key(plan))
+        if not os.path.lexists(destination):
+            save_document(destination, plan, private_root=vault_path)
+        elif read_file(destination) != _canonical_report(plan):
+            _fail("binding-violation", "the saved retirement plan differs from the confirmed plan")
+        if not sealed:
+            return {
+                **preview,
+                "phase": "apply",
+                "status": "nothing-to-clean",
+                "plan_path": str(destination),
+                "receipt_path": None,
+                "receipt_id": None,
+            }
+        applied, _code = _apply_cleanup_locked(plan, vault_path, None, environ)
     evidence = applied.get("cleanup_legacy", {})
     receipt = evidence.get("receipt") or {}
     return {
@@ -3286,15 +3457,19 @@ def rollback_cleanup_legacy(
     """Restore succeeded rows only after plan, domain, state and backup checks."""
     environ = dict(os.environ) if environ is None else environ
     try:
-        plan = _read_document(plan_path, "plan_id")
-        vault = require_private_directory(plan_path.parent)
-        if str(vault) != plan["payload"]["backup_root"]:
-            _fail("scope-conflict", "plan moved from its declared private evidence directory")
-        if confirm_cleanup != plan["plan_id"]:
-            _fail(
-                "confirmation-required",
-                "confirm the sealed plan_id; a composed confirmation digest is not a rollback id",
-            )
+        with _locked_cleanup_plan(plan_path, confirm_cleanup, "rollback") as (plan, vault):
+            return _rollback_cleanup_locked(plan_path, plan, vault, cleanup_receipt_path, environ)
+    except _CLEANUP_PREFLIGHT_ERRORS as error:
+        return _rejection("rollback", _PREFLIGHT_REFUSALS.get(
+            getattr(error, "code", None), "rollback confirmation, scope, identity or evidence validation failed",
+        ))
+
+
+def _rollback_cleanup_locked(
+    plan_path: Path, plan: Mapping[str, Any], vault: Path, cleanup_receipt_path: Path,
+    environ: Mapping[str, str],
+) -> tuple[dict[str, Any], int]:
+    try:
         rollback_key = _rollback_key(plan)
         _require_open_execution(vault, rollback_key)
         receipt_path = _safe_path(cleanup_receipt_path)
@@ -3399,15 +3574,7 @@ def rollback_cleanup_legacy(
             "schema_version": 1, "payload": binding, "intent_id": intent_id,
         }, private_root=vault)
         evidence["rollback_intent_path"] = str(intent_path)
-    except (
-        contracts.ContractError,
-        TaskDataError,
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        RuntimeError,
-    ) as error:
+    except _CLEANUP_PREFLIGHT_ERRORS as error:
         if getattr(error, "code", None) == "retirement-interrupted":
             return _rejection("rollback", "retirement outcome is unproven; preserve the private vault")
         envelope, code = _rejection("rollback", _PREFLIGHT_REFUSALS.get(

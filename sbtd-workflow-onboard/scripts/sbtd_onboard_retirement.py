@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from onboard_contracts import ContractError, canonical_json_bytes
-from sbtd_launcher_retirement import bind_launcher_retirements, live_launchers
+from sbtd_launcher_retirement import bind_launcher_retirements, live_launchers, retirement_source_context
 from sbtd_migration_files import require_private_directory, snapshot
 from sbtd_upgrade_paths import path_contains
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
@@ -152,7 +152,7 @@ def preview(
 ):
     """Return disclosure, execution data, and suppressed operation indexes. No writes."""
     try:
-        from sbtd_cleanup_legacy import _domain_paths, _safe_path
+        from sbtd_cleanup_legacy import _bound_projects, _domain_paths, _protected_homes, _safe_path
         retirement_only = getattr(args, "retirement_only", False)
         pairs = getattr(args, "retirement_binding", None) or ()
         selected_domains = getattr(args, "retirement_domain", None) or ()
@@ -165,7 +165,7 @@ def preview(
         selected_projects = list(dict.fromkeys(
             _safe_path(Path(value.strip()).expanduser())
             for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
-        )) if host is not None or include_rules else []
+        )) if host is not None or include_rules or withdrawing else []
         roots = selected_projects if include_rules else []
         vault = _private_path(getattr(args, "retirement_backup_root", None))
         descriptor = _private_path(getattr(args, "retirement_evidence", None))
@@ -173,6 +173,8 @@ def preview(
             require_private_directory(vault)
         if descriptor is not None and (vault is None or not descriptor.is_relative_to(vault)):
             raise ValueError("retirement evidence must be inside the selected private backup root")
+        if retirement_only:
+            _bound_projects(list(map(str, roots)), vault, _protected_homes(home, environ))
         write_targets = {
             index: op.target.resolve()
             for index, op in enumerate(operations)
@@ -181,15 +183,11 @@ def preview(
                 and plan_entries[index].get("plannedActionOnInit") == "skipped-already-valid"
             )
         }
-        directory_effects = directory_effects or {}
-        directory_names = {
-            str(operations[index].target) for index in write_targets
-            if operations[index].kind == "dir" and (
-                action == "reset" or plan_entries[index].get("plannedActionOnInit") == "overwritten-without-backup"
-            )
+        directory_effects = {
+            **{operations[index].target: "install" for index in write_targets if operations[index].kind == "dir"},
+            **(directory_effects or {}),
         }
-        directory_names.update(map(str, directory_effects))
-        directories = tuple(Path(name) for name in sorted(directory_names))
+        directories = tuple(sorted(directory_effects, key=str))
         if vault is not None and any(
             path_contains(vault, target) or path_contains(target, vault)
             for target in (*directories, *write_targets.values())
@@ -264,12 +262,15 @@ def preview(
             stop, reason = True, "Select one Codex or OMP domain with --platform before retiring it."
         if not stop and withdrawing and (live or pairs):
             try:
-                scopes = [{"host": kind, "configs": _domain_paths(kind, home, environ),
-                           "projects": list(map(str, selected_projects))}
-                          for kind in dict.fromkeys((host, *selected_domains)) if kind is not None]
+                scopes = [
+                    {"host": kind, "configs": _domain_paths(kind, home, environ), "projects": [],
+                     "context": retirement_source_context(kind, home, environ)}
+                    for kind in dict.fromkeys((host, *selected_domains)) if kind is not None
+                ]
                 launcher_bindings = bind_launcher_retirements(
                     pairs, targets=directories, environ=environ, selected=scopes,
                     allowed_paths={candidate["path"] for candidate in candidates},
+                    projects=list(map(str, selected_projects)),
                 )
                 installation = (*directories, *(target for index, target in write_targets.items() if index not in suppressed))
                 for binding in launcher_bindings:

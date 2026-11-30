@@ -263,7 +263,7 @@ def _canonical_host_scope(scope):
 
 def plan_retirement(
     scope, *, vault=None, evidence=None, retiring_launchers=(), replacement_roots=(), completed_originals=None,
-    directory_faults=None,
+    directory_faults=None, domain_faults=None,
 ):
     return {
         "config_paths": [],
@@ -1724,21 +1724,59 @@ class UpgradeEngineTests(unittest.TestCase):
             "schema_version": 1, "skills_roots": [str(skills)],
             "decisions": {str(target): "replace"},
         }, vault, package)
-        real_install = sbtd_upgrade.install_reference
-
-        def fail_after_commit(*args, **kwargs):
-            real_install(*args, **kwargs)
-            raise ContractError("write-failed", "injected post-commit failure", exit_code=3)
-
-        with mock.patch.object(sbtd_upgrade, "install_reference", fail_after_commit):
+        with mock.patch("sbtd_migration_files.discard_withdrawn_directory",
+                        side_effect=ContractError("write-failed", "injected after publication")):
             receipt = self._apply_local(plan)
         self.assertEqual(receipt["status"], "failed")
+        row = self._receipt_rows(receipt)[f"skill@{target}"]
+        self.assertTrue(row["mutated"])
+        self.assertRegex(row["commit_identity"], r"^[0-9a-f]{64}$")
+        (retained,) = receipt["payload"]["failure"]["retained_refs"]
+        retained_path = Path(retained["path"])
+        self.assertEqual((retained_path / "SKILL.md").read_bytes(), b"original\n")
         self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "replacement\n")
         recovery = sbtd_upgrade.plan_recovery(plan, receipt)
         self.assertEqual(len(recovery["payload"]["steps"]), 1)
         recovered = self._apply_recovery_local(recovery)
         self.assertEqual(recovered["status"], "complete")
         self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "original\n")
+        self.assertEqual((retained_path / "SKILL.md").read_bytes(), b"original\n")
+
+    def test_install_failure_does_not_claim_foreign_matching_bytes(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                name = "after" if published else "before"
+                target = self.base / name / "AGENTS.md"
+                source = "payload/AGENTS.md"
+                package = self._package(fixture={"baseline_id": "b1", "resources": [{
+                    "id": f"agents@{target}", "kind": "agents", "source": source, "target": str(target),
+                }]}, files={source: "installed\n"}, name=f"package-{name}")
+                self._register(package)
+                vault = self._vault(f"vault-{name}")
+                plan = self._plan({"schema_version": 1, "agents_targets": [str(target)]}, vault, package)
+                real_install = sbtd_upgrade.install_reference
+                foreign = self.base / "foreign"
+                foreign.write_bytes(b"installed\n")
+                foreign_identity = foreign.stat()
+
+                def foreign_write_then_fail(*args, **kwargs):
+                    if published:
+                        real_install(*args, **kwargs)
+                    foreign.replace(target)
+                    raise ContractError("write-failed", "injected install failure", exit_code=3)
+
+                with mock.patch.object(sbtd_upgrade, "install_reference", foreign_write_then_fail):
+                    receipt = self._apply_local(plan)
+                self.assertEqual(receipt["status"], "failed")
+                (row,) = receipt["payload"]["resources"]
+                self.assertIsNone(row["mutated"])
+                self.assertNotIn("commit_identity", row)
+                recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                self.assertEqual(recovery["payload"]["status"], "blocked")
+                with self.assertRaises(ContractError):
+                    self._apply_recovery_local(recovery)
+                self.assertEqual(target.read_bytes(), b"installed\n")
+                self.assertTrue(os.path.samestat(foreign_identity, target.stat()))
 
     def test_recovery_resumes_legacy_absent_target_after_restore_intent(self):
         plan, receipt, target, agents, _vault = self._recovery_batch()

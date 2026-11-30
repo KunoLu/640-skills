@@ -450,6 +450,18 @@ class MigrationPhaseTests(ParseErrorAssertions):
         self.assertEqual(args.cleanup_receipt, "c.json")
         self.assertEqual(args.confirm_cleanup, "verification-id-value")
 
+    def test_cleanup_transition_confirmation_needs_both_independent_inputs(self) -> None:
+        chain = [
+            "migration", "--phase", "cleanup", "--manifest", "m", "--apply-receipt", "a",
+            "--deployment-evidence", "d", "--verification", "v",
+        ]
+        hop = ["--upgrade-plan", "up", "--upgrade-receipt", "ur"]
+        transition = ["--confirm-cleanup-transition", "transition-id"]
+        self.assert_parse_error([*chain, *hop, *transition])
+        self.assert_parse_error([*chain, "--confirm-cleanup", "verification-id", *transition])
+        args = parse_workflow_args([*chain, *hop, "--confirm-cleanup", "verification-id", *transition])
+        self.assertEqual(args.confirm_cleanup_transition, "transition-id")
+
     def test_cleanup_upgrade_evidence_must_be_a_complete_pair(self) -> None:
         cleanup = [
             "migration", "--phase", "cleanup",
@@ -680,6 +692,17 @@ class RecoveryPhaseTests(ParseErrorAssertions):
         )
         self.assertEqual(full.cleanup_receipt, "c.json")
         self.assertEqual(full.projects_root, "/repo/one")
+
+    def test_recovery_transition_inputs_are_one_group_and_plan_only(self) -> None:
+        chain = [
+            "recovery", "--phase", "plan", "--manifest", "m", "--apply-receipt", "a",
+            "--deployment-evidence", "d", "--cleanup-receipt", "c",
+        ]
+        proof = ["--verification", "v", "--cleanup-upgrade-plan", "up", "--cleanup-upgrade-receipt", "ur"]
+        args = parse_workflow_args([*chain, *proof])
+        self.assertEqual(args.cleanup_upgrade_receipt, "ur")
+        self.assert_parse_error([*chain, *proof[:-2]])
+        self.assert_parse_error(["recovery", "--phase", "apply", "--plan", "p", *proof])
 
     def test_plan_phase_requires_manifest(self) -> None:
         self.assert_parse_error(["recovery", "--phase", "plan"])

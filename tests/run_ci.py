@@ -42,6 +42,8 @@ WINDOWS_CASES = (
     "test_sbtd_migration_files.MigrationFileTests.test_windows_native_acl_proof_matches_the_powershell_oracle",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_native_acl_distinguishes_empty_null_and_unreadable_dacls",
     "test_sbtd_migration_files.MigrationFileTests.test_historical_windows_tree_rechecks_earlier_child_metadata",
+    "test_sbtd_migration_rc3_graft.PublicVerifyTests.test_public_verify_records_three_states_and_does_not_authorize_writes",
+    "test_sbtd_project.ProjectMetadataTests.test_windows_containment_distinguishes_case_sensitive_project_roots",
     "test_sbtd_migration_files.WindowsRetirementPermissionTests.test_exclusive_republication_is_required_before_live_withdrawal",
     "test_sbtd_migration_files.WindowsRetirementPermissionTests.test_failed_probe_cleanup_reports_its_actual_name",
     "test_sbtd_migration_files.WindowsRetirementPermissionTests.test_access_qualifiers_are_queried_and_not_replayed",

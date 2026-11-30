@@ -877,11 +877,6 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 return_value=(self.skills_dir, "explicit"),
             ),
             mock.patch.object(module, "build_operations", return_value=[]),
-            mock.patch.object(
-                module,
-                "build_external_migration_plan",
-                return_value={"status": "skipped"},
-            ),
             mock.patch.object(module, "ensure_confirmed"),
             mock.patch.object(
                 module,

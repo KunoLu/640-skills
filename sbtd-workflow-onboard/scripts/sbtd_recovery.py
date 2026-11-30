@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
@@ -10,12 +11,15 @@ from typing import Any, NoReturn
 import onboard_contracts as contracts
 from sbtd_migration import (
     _argument_path,
+    _check_cleanup_retained_assets,
+    _check_reference,
     _check_source_backups,
     _check_stage_backups,
     _now,
     _operations,
     _prepare_backup_parent,
     _private_document,
+    _project_revision,
     _require_reconciliation_provenance,
     _resource_scope,
     _result_index,
@@ -24,6 +28,7 @@ from sbtd_migration import (
 )
 from sbtd_migration_files import (
     RetainedObjectError,
+    _canonical,
     backup_reference,
     install_reference,
     read_file,
@@ -114,6 +119,8 @@ def _blocked_plan(
     projects: Sequence[Mapping[str, Any]],
     evidence: Mapping[str, Any],
     conflicts: Sequence[str],
+    *,
+    cleanup_only: bool = False,
 ) -> tuple[dict[str, Any], int]:
     payload = {
         "manifest_id": manifest["manifest_id"],
@@ -132,10 +139,10 @@ def _blocked_plan(
         "steps": [],
         "conflicts": list(conflicts),
         "risks": [],
-        "target": "pre-apply",
+        "target": "pre-cleanup" if cleanup_only else "pre-apply",
         "created_at": _now(),
     }
-    plan = contracts.seal_document("recovery_plan", payload)
+    plan = contracts.seal_document("recovery_plan", payload, schema_version=2 if cleanup_only else 1)
     projects_summary = [
         {
             "root": project["root"],
@@ -160,6 +167,75 @@ def _blocked_plan(
     )
 
 
+def _transition_recovery_proof(
+    manifest: Mapping[str, Any],
+    paths: Mapping[str, Path | None],
+    documents: dict[str, Any],
+    raw_documents: dict[str, Any],
+    *,
+    explicit: tuple[Path | None, Path | None, Path | None] | None = None,
+) -> tuple[Path, Callable[[], None]] | None:
+    """Re-prove the exact native hop and all independent retained inputs."""
+    cleanup = documents.get("cleanup_receipt")
+    if cleanup is None or cleanup["schema_version"] != 2:
+        if explicit is not None and any(path is not None for path in explicit):
+            _fail("upgrade-lineage-conflict", "cleanup recovery upgrade inputs require a version 2 cleanup receipt")
+        return None
+    from sbtd_cleanup_upgrade import cleanup_transition_state, validate_cleanup_upgrade
+    from sbtd_migration import _PACKAGE
+
+    # Only the original private batch checkpoint can cite new evidence
+    # paths. Never follow references from a merely resealed receipt.
+    _, _, saved = cleanup_transition_state(Path(manifest["payload"]["backup_root"]), manifest["manifest_id"])
+    cleanup_hash = contracts._raw_digest(raw_documents["cleanup_receipt"])
+    if saved is None or saved.get("status") not in {"ready", "recovery"} or saved.get("cleanup_hash") != cleanup_hash:
+        _fail("cleanup-transition-closed", "the supplied cleanup receipt is not the latest proven transition")
+
+    transition = cleanup["payload"]["cleanup_transition"]["payload"]
+    refs = transition["evidence"]
+    native = transition["upgrade_context"]
+    verification_ref = refs["verification"]
+    plan_ref, receipt_ref = native["plan_ref"], native["receipt_ref"]
+    expected_paths = tuple(Path(ref["path"]) for ref in (verification_ref, plan_ref, receipt_ref))
+    if explicit is not None and explicit != expected_paths:
+        _fail("upgrade-lineage-conflict", "supply the exact private verification and native upgrade paths recorded by the transition")
+    for kind in ("manifest", "apply_receipt", "deployment_evidence"):
+        if paths.get(kind) is None or str(paths[kind]) != refs[kind]["path"]:
+            _fail("binding-violation", "recovery inputs differ from the confirmed cleanup transition")
+    verification, verification_raw = _document_from_reference(verification_ref, "verification")
+    documents["verification"] = verification
+    raw_documents["verification"] = verification_raw
+    for ref in (plan_ref, receipt_ref):
+        _check_reference(ref)
+    context = validate_cleanup_upgrade(expected_paths[1], expected_paths[2], current_package=_PACKAGE)
+    if context.provenance != native or dict(context.mechanical_after) != transition["after"]["state"]:
+        _fail("upgrade-lineage-conflict", "the native upgrade no longer proves the retained package transition")
+    checks = [refs[kind] for kind in ("manifest", "apply_receipt", "deployment_evidence", "verification")]
+    cleanup_path = paths["cleanup_receipt"]
+    assert cleanup_path is not None
+    checks.append({
+        "path": str(cleanup_path), "state": {
+            "type": "file", "checksum": contracts._raw_digest(raw_documents["cleanup_receipt"]),
+        },
+    })
+
+    def refresh() -> None:
+        context.revalidate()
+        _require_reconciliation_provenance(
+            manifest, documents.get("deployment_evidence"), previous_package=context.previous_package,
+        )
+        for ref in checks:
+            _check_reference(ref)
+        _check_cleanup_retained_assets(verification, transition["after"])
+        for project in manifest["payload"]["projects"]:
+            root = _canonical(Path(project["root"]))
+            if not root.is_dir() or _project_revision(root) != (project["source_ref"], project["head"]):
+                _fail("revision-conflict", "a project revision changed during transition recovery")
+
+    refresh()
+    return context.previous_package, refresh
+
+
 def plan_recovery(
     manifest_path: Path,
     *,
@@ -167,6 +243,9 @@ def plan_recovery(
     deployment_evidence_path: Path | None = None,
     cleanup_receipt_path: Path | None = None,
     projects_root: str | None = None,
+    verification_path: Path | None = None,
+    cleanup_upgrade_plan_path: Path | None = None,
+    cleanup_upgrade_receipt_path: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Read-only recovery plan for one manifest scope; caller owns saving."""
     manifest_path = Path(manifest_path)
@@ -195,11 +274,27 @@ def plan_recovery(
         document, raw = _private_document(Path(path), kind)
         documents[kind] = document
         raw_documents[kind] = raw
+    transition = _transition_recovery_proof(
+        manifest, input_paths, documents, raw_documents,
+        explicit=(verification_path, cleanup_upgrade_plan_path, cleanup_upgrade_receipt_path),
+    )
     contracts.validate_declared_bindings(manifest, documents, raw_documents)
     from sbtd_deployment import reject_legacy_execution
 
-    reject_legacy_execution(manifest["payload"])
+    if transition is None:
+        reject_legacy_execution(manifest["payload"])
     projects = _selected_roots(manifest, projects_root)
+    if transition is not None:
+        from sbtd_cleanup_upgrade import cleanup_transition_state
+
+        if len(projects) != len(manifest["payload"]["projects"]):
+            _fail("scope-conflict", "version 2 cleanup recovery requires the complete cleanup batch")
+        _, _, state = cleanup_transition_state(Path(manifest["payload"]["backup_root"]), manifest["manifest_id"])
+        if state != {
+            "manifest_id": manifest["manifest_id"], "status": "ready",
+            "cleanup_hash": contracts._raw_digest(raw_documents["cleanup_receipt"]),
+        }:
+            _fail("cleanup-transition-closed", "recovery requires the latest unclosed version 2 cleanup receipt")
     context_conflicts: list[str] = []
     try:
         _validate_context(
@@ -209,6 +304,8 @@ def plan_recovery(
             deployment=documents.get("deployment_evidence"),
             cleanup=documents.get("cleanup_receipt"),
             for_recovery=True,
+            cleanup_only=transition is not None,
+            previous_package=None if transition is None else transition[0],
         )
     except contracts.ContractError as error:
         if error.code != "state-conflict":
@@ -232,6 +329,20 @@ def plan_recovery(
     dependents, identity, operations = _resource_maps(manifest)
     initial = _initial_states(operations)
     selected = {project["root"] for project in projects}
+    if transition is not None:
+        cleanup_results = stage_results.get("cleanup", {})
+        if any(
+            row["before"] is None or row["after"] is None
+            or row["status"] != "succeeded" and row["before"] != row["after"]
+            for row in cleanup_results.values()
+        ):
+            _fail("partial-cleanup", "unknown cleanup outcomes require manual reconciliation")
+        dependents = {
+            rid: set(row["dependent_projects"]) for rid, row in cleanup_results.items()
+            if row["status"] == "succeeded" and row["before"] != row["after"]
+        }
+        operations = {rid: [op for op in operations[rid] if op["phase"] == "cleanup"] for rid in dependents}
+        stage_results = {"cleanup": cleanup_results}
     required = {rid for rid, roots in dependents.items() if roots & selected}
     closure_conflicts = [
         f"{identity[rid][1]} requires dependents outside the selected recovery scope"
@@ -287,7 +398,7 @@ def plan_recovery(
             }
         )
     if conflicts:
-        return _blocked_plan(manifest, projects, input_evidence, conflicts)
+        return _blocked_plan(manifest, projects, input_evidence, conflicts, cleanup_only=transition is not None)
 
     steps: list[dict[str, Any]] = []
     previous_by_resource: dict[str, str] = {}
@@ -337,11 +448,13 @@ def plan_recovery(
         "resources": resources,
         "steps": steps,
         "conflicts": [],
-        "risks": [],
-        "target": "pre-apply",
+        "risks": [] if transition is None else [
+            "Only measured non-Graft cleanup is restored. The native upgrade and all deployment outputs remain in place."
+        ],
+        "target": "pre-apply" if transition is None else "pre-cleanup",
         "created_at": _now(),
     }
-    plan = contracts.seal_document("recovery_plan", payload)
+    plan = contracts.seal_document("recovery_plan", payload, schema_version=1 if transition is None else 2)
     contracts.validate_declared_bindings(
         manifest,
         {**documents, "recovery_plan": plan},
@@ -366,8 +479,11 @@ def plan_recovery(
         plan,
         {"manifest_id": manifest["manifest_id"], "plan_id": plan["plan_id"]},
     )
-    _require_reconciliation_provenance(manifest, documents.get("deployment_evidence"))
-    _refresh_followup_retirement(manifest)
+    if transition is None:
+        _require_reconciliation_provenance(manifest, documents.get("deployment_evidence"))
+        _refresh_followup_retirement(manifest)
+    else:
+        transition[1]()
     return envelope, 0
 
 
@@ -390,6 +506,8 @@ def _execute_step(
     operation: Mapping[str, Any],
     plan_path: Path,
     step: Mapping[str, Any],
+    *,
+    before_transition_restore: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     target = Path(operation["target"])
     before = snapshot(target)
@@ -434,6 +552,8 @@ def _execute_step(
                 if refresh is not None and step["restore_to"]["type"] == "file"
                 else {"before_withdrawal": refresh}
             )
+            if before_transition_restore is not None:
+                guard = {"before_publish": before_transition_restore}
             install_reference(
                 step["backup_ref"],
                 target,
@@ -558,6 +678,20 @@ def apply_recovery(
     previous_receipt_path: Path | None = None,
     confirm_recovery: str | None = None,
 ) -> tuple[dict[str, Any], int]:
+    with ExitStack() as gates:
+        return _apply_recovery(
+            plan_path, previous_receipt_path=previous_receipt_path,
+            confirm_recovery=confirm_recovery, gates=gates,
+        )
+
+
+def _apply_recovery(
+    plan_path: Path,
+    *,
+    previous_receipt_path: Path | None,
+    confirm_recovery: str | None,
+    gates: ExitStack,
+) -> tuple[dict[str, Any], int]:
     """Execute or continue one confirmed manifest-scoped recovery plan."""
     plan_path = Path(plan_path)
     plan, plan_raw = _private_document(plan_path, "recovery_plan")
@@ -566,6 +700,8 @@ def apply_recovery(
             "confirmation-required",
             "recovery apply requires this plan's explicit confirmation",
         )
+    if plan["schema_version"] == 2:
+        contracts._bind_success_gate(plan, {"planned"})
     evidence = plan["payload"]["input_evidence"]
     manifest, manifest_raw = _document_from_reference(evidence["manifest"], "manifest")
     documents: dict[str, Any] = {"recovery_plan": plan}
@@ -597,10 +733,15 @@ def apply_recovery(
                 "future-evidence",
                 "a previous receipt is later than the current operation",
             )
+    transition = _transition_recovery_proof(
+        manifest, {kind: Path(ref["path"]) for kind, ref in evidence.items() if ref is not None},
+        documents, raw_documents,
+    )
     contracts.validate_declared_bindings(manifest, documents, raw_documents)
     from sbtd_deployment import reject_legacy_execution
 
-    reject_legacy_execution(manifest["payload"])
+    if transition is None:
+        reject_legacy_execution(manifest["payload"])
     manifest_dir = Path(evidence["manifest"]["path"]).parent
     if plan_path.parent != manifest_dir:
         _fail(
@@ -615,6 +756,8 @@ def apply_recovery(
         cleanup=stage_documents.get("cleanup_receipt"),
         recovery=previous,
         for_recovery=True,
+        cleanup_only=transition is not None,
+        previous_package=None if transition is None else transition[0],
     )
     stage_results = {
         "apply": _result_index(stage_documents.get("apply_receipt")),
@@ -671,10 +814,45 @@ def apply_recovery(
                     "unsafe-retry",
                     "a partial or unknown recovery write requires manual reconciliation",
                 )
-    _require_reconciliation_provenance(
-        manifest, stage_documents.get("deployment_evidence")
-    )
-    _refresh_followup_retirement(manifest)
+    refresh = None
+    if transition is None:
+        _require_reconciliation_provenance(
+            manifest, stage_documents.get("deployment_evidence")
+        )
+        _refresh_followup_retirement(manifest)
+    else:
+        from sbtd_cleanup_upgrade import (
+            cleanup_transition_gate,
+            cleanup_transition_state,
+            set_cleanup_transition_state,
+        )
+
+        vault = Path(manifest["payload"]["backup_root"])
+        manifest_id = manifest["manifest_id"]
+        cleanup_hash = contracts._raw_digest(raw_documents["cleanup_receipt"])
+        gates.enter_context(cleanup_transition_gate(vault, manifest_id))
+        journal, journal_state, saved = cleanup_transition_state(vault, manifest_id)
+        expected = {"manifest_id": manifest_id, "status": "ready", "cleanup_hash": cleanup_hash}
+        if previous_raw is not None:
+            expected.update(
+                status="recovery", plan_id=plan["plan_id"], recovery_hash=contracts._raw_digest(previous_raw),
+            )
+        if saved != expected:
+            _fail("cleanup-transition-closed", "recovery cannot use an older, incomplete, or different transition")
+        transition[1]()
+        plan_ref = {
+            "path": str(plan_path), "state": {"type": "file", "checksum": contracts._raw_digest(plan_raw)},
+        }
+        _check_reference(plan_ref)
+        state = set_cleanup_transition_state(
+            journal, journal_state, manifest_id, status="recovery-pending",
+            cleanup_hash=cleanup_hash, plan_id=plan["plan_id"],
+        )
+
+        def refresh() -> None:
+            transition[1]()
+            _check_reference(plan_ref)
+            _check_reference({"path": str(journal), "state": state})
     started = _now()
     global_error = None
     first_step = True
@@ -686,11 +864,14 @@ def apply_recovery(
             if not first_step:
                 _refresh_followup_retirement(manifest)
             first_step = False
+            if refresh is not None:
+                refresh()
             result = _execute_step(
                 manifest,
                 operations[step["resource_id"]],
                 plan_path,
                 step,
+                **({"before_transition_restore": refresh} if refresh is not None else {}),
             )
             results[step["step_id"]] = result
             if result["status"] != "succeeded":
@@ -770,10 +951,17 @@ def apply_recovery(
 
     receipt = seal_receipt()
     try:
-        _require_reconciliation_provenance(
-            manifest, stage_documents.get("deployment_evidence")
-        )
-        _refresh_followup_retirement(manifest)
+        if refresh is None:
+            _require_reconciliation_provenance(
+                manifest, stage_documents.get("deployment_evidence")
+            )
+            _refresh_followup_retirement(manifest)
+        else:
+            refresh()
+            for step in plan["payload"]["steps"]:
+                outcome = results.get(step["step_id"])
+                if outcome is not None and outcome["status"] == "succeeded":
+                    _check_reference({"path": operations[step["resource_id"]]["target"], "state": step["restore_to"]})
     except contracts.ContractError:
         # Restoration has already happened. Preserve completed steps and
         # protections, but do not accept a result against stale provenance.
@@ -798,7 +986,12 @@ def apply_recovery(
         receipt = seal_receipt()
     destination = plan_path.parent / f"recovery-{receipt['receipt_id']}.json"
     try:
-        save_document(destination, receipt, private_root=plan_path.parent)
+        saved_receipt = save_document(destination, receipt, private_root=plan_path.parent)
+        if refresh is not None:
+            set_cleanup_transition_state(
+                journal, state, manifest_id, status="recovery", cleanup_hash=cleanup_hash,
+                plan_id=plan["plan_id"], recovery_hash=saved_receipt["state"]["checksum"],
+            )
     except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
         summaries = []
         for project in projects:
@@ -873,6 +1066,11 @@ def run_recovery(args: Any) -> int:
                 if args.cleanup_receipt
                 else None,
                 projects_root=args.projects_root,
+                verification_path=_argument_path(args.verification) if getattr(args, "verification", None) else None,
+                cleanup_upgrade_plan_path=_argument_path(args.cleanup_upgrade_plan)
+                if getattr(args, "cleanup_upgrade_plan", None) else None,
+                cleanup_upgrade_receipt_path=_argument_path(args.cleanup_upgrade_receipt)
+                if getattr(args, "cleanup_upgrade_receipt", None) else None,
             )
         elif args.phase == "apply":
             envelope, code = apply_recovery(

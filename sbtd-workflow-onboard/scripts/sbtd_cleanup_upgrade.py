@@ -65,7 +65,7 @@ import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, ContextManager, NoReturn
 
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_migration_files import (
@@ -73,6 +73,7 @@ from sbtd_migration_files import (
     read_file,
     require_private_directory,
     snapshot,
+    write_file,
 )
 from sbtd_upgrade import (
     _COMPLETED_TOKENS,
@@ -123,6 +124,7 @@ class CleanupUpgradeContext:
     current_package: Path
     previous_package: Path
     provenance: dict[str, Any]
+    mechanical_after: Mapping[str, Any]
 
     def revalidate(self) -> "CleanupUpgradeContext":
         """Re-measure every pinned reference before mutations or publication."""
@@ -441,6 +443,7 @@ def validate_cleanup_upgrade(
         current_package=current,
         previous_package=previous,
         provenance=provenance,
+        mechanical_after=row["mechanical_after"],
     )
 
 
@@ -507,4 +510,48 @@ def revalidate_cleanup_upgrade(context: CleanupUpgradeContext) -> CleanupUpgrade
         current_package=current,
         previous_package=previous,
         provenance=context.provenance,
+        mechanical_after=context.mechanical_after,
     )
+
+
+def cleanup_transition_gate(vault: Path, manifest_id: str) -> ContextManager[None]:
+    """Serialize v2 progress and recovery in the same private manifest scope."""
+    from sbtd_cleanup_legacy import _cleanup_execution_lock
+
+    key = hashlib.sha256(f"migration-cleanup-transition:{manifest_id}".encode()).hexdigest()
+    return _cleanup_execution_lock(require_private_directory(vault), key)
+
+
+def cleanup_transition_state(vault: Path, manifest_id: str) -> tuple[Path, dict[str, Any], dict[str, Any] | None]:
+    journal = require_private_directory(vault) / f"cleanup-transition-{manifest_id}.json"
+    state = snapshot(journal)
+    if state["type"] == "absent":
+        return journal, state, None
+    data = _strict_loads(read_file(journal, state))
+    fields = {
+        "pending": {"transition_id"},
+        "ready": {"cleanup_hash"},
+        "recovery-pending": {"cleanup_hash", "plan_id"},
+        "recovery": {"cleanup_hash", "plan_id", "recovery_hash"},
+    }
+    status = data.get("status") if isinstance(data, dict) else None
+    if not isinstance(status, str) or status not in fields or (
+        data.get("manifest_id") != manifest_id
+        or set(data) != {"manifest_id", "status", *fields[status]}
+        or any(
+            not isinstance(value := data[key], str) or len(value) != 64
+            or any(character not in "0123456789abcdef" for character in value)
+            for key in fields[status]
+        )
+    ):
+        _fail("binding-violation", "the cleanup transition journal is not bound to its manifest")
+    return journal, state, data
+
+
+def set_cleanup_transition_state(
+    journal: Path, state: Mapping[str, Any], manifest_id: str, **data: Any,
+) -> dict[str, Any]:
+    document = {"manifest_id": manifest_id, **data}
+    raw = canonical_json_bytes(document)
+    write_file(journal, raw, state, scope=journal.parent)
+    return {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from onboard_arguments import validate_developer_name
 from sbtd_project import TaskDataError, open_regular_file
-from sbtd_task_state import TaskStateError, TaskStore
+from sbtd_task_state import GitPolicy, TaskStateError, TaskStore
 
 _IDENTITY_PATH = ".sbtd/developer"
 
@@ -27,8 +27,8 @@ class IdentityResult:
 
 
 class DeveloperStore:
-    def __init__(self, root: Path, *, read_only: bool = False) -> None:
-        self.tasks = TaskStore(root, read_only=read_only)
+    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "native") -> None:
+        self.tasks = TaskStore(root, read_only=read_only, git_policy=git_policy)
 
     @staticmethod
     def _read_name(tasks: TaskStore) -> str | None:
@@ -124,7 +124,7 @@ class DeveloperStore:
             raise TaskStateError(
                 "linked worktree registry does not match this checkout"
             )
-        main = TaskStore(Path(records[0]["worktree"]), read_only=True)
+        main = TaskStore(Path(records[0]["worktree"]), read_only=True, git_policy=tasks.git_policy)
         actual_main_root = self._git_path(main, "--show-toplevel")
         main_git_dir = self._git_path(main, "--absolute-git-dir")
         main_common = self._git_path(main, "--path-format=absolute", "--git-common-dir")

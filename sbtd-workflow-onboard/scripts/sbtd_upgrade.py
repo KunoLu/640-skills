@@ -112,7 +112,7 @@ from sbtd_migration_files import (
 )
 from sbtd_project import TaskDataError, open_regular_file
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
-from sbtd_upgrade_paths import path_contains, paths_overlap
+from sbtd_upgrade_paths import path_contains, paths_overlap, relative_to_directory, same_file_entry
 
 __all__ = [
     "apply_recovery",
@@ -779,6 +779,7 @@ def _derive_resources(
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     observe_retirement: bool = False,
     directory_faults: set[str] | None = None,
+    domain_faults: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[Any], dict[str, Any], list[str]]:
     completed_targets = sorted(completed_originals or ())
     inventory = _inventory_module().build_inventory(
@@ -813,6 +814,7 @@ def _derive_resources(
     ]
     retirement, disclosure, config_paths = _derive_retirement(
         scope, resources, vault, completed_originals, observe=observe_retirement, directory_faults=directory_faults,
+        domain_faults=domain_faults,
     )
     return baseline, resources + retirement, domains, disclosure, config_paths
 
@@ -821,6 +823,7 @@ def _derive_retirement(
     scope: Mapping[str, Any], resources: Sequence[Mapping[str, Any]], vault: Path | None,
     completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
     *, observe: bool = False, directory_faults: set[str] | None = None,
+    domain_faults: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     evidence = scope.get("retirement_evidence", [])
     if not isinstance(evidence, list):
@@ -840,10 +843,11 @@ def _derive_retirement(
             retiring_launchers=launchers,
             completed_originals=completed_originals,
             directory_faults=directory_faults,
+            **({"domain_faults": domain_faults} if domain_faults is not None else {}),
         )
     except (ContractError, OSError) as error:
         reason = error.code if isinstance(error, ContractError) else "read-failed"
-        if not observe or reason not in {"read-failed", "unsafe-path", "state-conflict", "permissions-unproven"}:
+        if not observe or reason not in {"read-failed", "unsafe-path", "state-conflict", "permissions-unproven", "invalid-config"}:
             raise
         return [], {"stop": True, "stop_reason": reason, "candidates": [], "blocked": [], "preserved": []}, []
     if not isinstance(retirement, Mapping):
@@ -1075,6 +1079,7 @@ def _upgrade_launcher_bindings(
     bindings = bind_launcher_retirements(
         pairs, targets=roots, environ=os.environ, selected=selected,
         allowed_paths={row["target"] for row in resources if row["kind"] == "retirement" and row["decision"] in _WRITABLE},
+        projects=sorted({project for host in selected for project in host["projects"]}),
     )
     if sealed is not None and canonical_json_bytes(bindings) != canonical_json_bytes(expected):
         _fail("plan-stale", "the selected launcher domains differ from the sealed withdrawal")
@@ -2120,7 +2125,8 @@ def _apply_upgrade_local(
                     action,
                     before_withdrawal,
                 )
-                observed = _lstat(_canonical(Path(resource["target"]))) if not _retirement_binding(resource) else None
+                if resource["kind"] in ("mcp", "shell"):
+                    action["published"] = _lstat(_canonical(Path(resource["target"])))
                 after = (
                     _retirement_file_state(Path(resource["target"]))
                     if resource["kind"] == "retirement" else _payload_state(Path(resource["target"]))
@@ -2186,20 +2192,26 @@ def _apply_upgrade_local(
                 row["reason"] = _retirement_permission_drift(row, permissions)
                 failure = {"resource_id": resource["id"], "code": row["reason"]}
                 stopped = True
+            if not permissions and (observed := action.get("published")) is not None and (
+                row["after"] == intent["desired"] and row["mechanical_after"] == intent["mechanical_desired"]
+            ):
+                try:
+                    _require_same_observation(observed, _lstat(_canonical(Path(resource["target"]))))
+                except (ContractError, OSError):
+                    pass  # The publication witness no longer describes the live object.
+                else:
+                    if identity := _upgrade_object_identity(observed):
+                        _save_once(_upgrade_commit_path(intent_path), {
+                            "schema_version": 1, "intent_id": _digest(intent), "identity": identity,
+                            "created_parents": action["created_parents"],
+                        }, vault)
+                        row["commit_identity"] = identity
+            if row["result"] == "succeeded" and not permissions and "commit_identity" not in row:
+                row.update(result="failed", reason="state-conflict")
+                failure = {"resource_id": resource["id"], "code": "state-conflict"}
+                stopped = True
             if row["result"] == "failed":
                 row["mutated"] = _attributed_mutation(action, row, intent)
-            elif action.get("mutation_committed") and observed is not None and resource["kind"] != "retirement":
-                if row["mechanical_after"] != intent["mechanical_desired"]:
-                    _fail("state-conflict", "the written target changed before its outcome could be recorded")
-                _require_same_observation(observed, _lstat(_canonical(Path(resource["target"]))))
-                if identity := _upgrade_object_identity(observed):
-                    # A checkpoint can be lost after writing. Only this attempt's
-                    # durable commit, not its intent or matching bytes, proves the effect.
-                    _save_once(_upgrade_commit_path(intent_path), {
-                        "schema_version": 1, "intent_id": _digest(intent), "identity": identity,
-                        "created_parents": action["created_parents"],
-                    }, vault)
-                    row["commit_identity"] = identity
             receipt_payload = _receipt_payload(
                 plan_id, payload, vault, previous_id, sequence, results, failure, executor
             )
@@ -2431,6 +2443,8 @@ def _reconcile_resource(
             "state-conflict",
             "a completed resource no longer matches its receipt outcome",
         )
+    if prior is not None and prior.get("mutated") is True and live != resource["desired"]:
+        _fail("state-conflict", "a proven write no longer matches its receipt outcome")
     if (
         prior is not None and prior.get("result") != "pending"
         and prior.get("mutated") is False and live != resource["before"]
@@ -2775,8 +2789,8 @@ def _attributed_mutation(
         return None
     if not action.get("mutation_started"):
         return False
-    if action.get("mutation_committed"):
-        return True if row.get("mechanical_after") == intent["mechanical_desired"] else None
+    if action.get("published") is not None:
+        return True if "commit_identity" in row else None
     if row.get("reason") in ("state-conflict", "plan-stale", "render-drift", "invalid-inventory"):
         return False
     return None
@@ -2888,8 +2902,8 @@ def _install_verified_payload(
         scope=scope,
         backup_ref=backup_ref,
         before_withdrawal=before_withdrawal,
+        on_commit=lambda observation: mutation.update(published=observation),
     )
-    mutation["mutation_committed"] = True
 
 
 # ---------------------------------------------------------------------------
@@ -2977,18 +2991,22 @@ def verify_upgrade(
     completed = _verify_completed_retirements(plan, vault, receipt, receipt_rows) if saved else {}
     completed_targets = sorted(row["target"] for row in completed.values())
     directory_faults: set[str] = set()
+    domain_faults: dict[str, tuple[str, str]] = {}
     if saved:
         # Verification observes registrations, not a hypothetical write footprint.
         fresh, disclosure, _config_paths = _derive_retirement(
             payload["scope"], payload["resources"], vault,
             {row["target"]: row["backup_ref"] for row in completed.values()},
             observe=True, directory_faults=directory_faults,
+            domain_faults=domain_faults,
         )
     else:
         baseline, fresh, _domains, disclosure, _config_paths = _derive_resources(
             payload["scope"], None, vault=vault, observe_retirement=True,
-            directory_faults=directory_faults,
+            directory_faults=directory_faults, domain_faults=domain_faults,
         )
+    disclosure = _observe_upgrade_receipt_domains(payload, disclosure)
+    returned_registrations = _observe_recreated_retirements(payload["resources"], completed, disclosure)
     if not saved:
         _check_plan_fresh(
             [row for row in payload["resources"] if row["kind"] != "retirement"],
@@ -3003,7 +3021,9 @@ def verify_upgrade(
         row["target"] for row in sealed.values() if row["decision"] in _WRITABLE
     ):
         _fail("plan-stale", "retirement disclosure names writes omitted from the sealed resource set")
-    hosts_report = _verify_host_domains(payload["scope"], probe, sealed_links, completed_targets)
+    hosts_report = _verify_host_domains(
+        payload["scope"], probe, sealed_links, completed_targets, domain_faults, returned_registrations,
+    )
 
     resources: list[dict[str, Any]] = []
     exceptions: list[str] = []
@@ -3016,6 +3036,7 @@ def verify_upgrade(
         )
     }
     blocked = bool(directory_faults) or disclosure["stop"] or bool(observed.keys() - sealed.keys())
+    blocked = blocked or "probe_refusal" in hosts_report
     if probe:
         normalize_platform = getattr(
             _inventory_module(), "normalize_host_platform", None
@@ -3097,12 +3118,100 @@ def verify_upgrade(
     }
 
 
+def _observe_recreated_retirements(
+    resources: Sequence[Mapping[str, Any]], completed: Mapping[str, Mapping[str, Any]],
+    disclosure: dict[str, Any],
+) -> set[str]:
+    """A live registration that reverses a completed retirement is not ordinary drift."""
+    targets = {
+        resource["target"] for resource in resources
+        if resource["id"] in completed and any(
+            item["role"] != "agents-fence" for item in resource["details"]["items"]
+        )
+    }
+    if not targets:
+        return set()
+    blocked = disclosure["blocked"]
+    existing = {row.get("id") for row in blocked}
+    returned = set()
+    for key in ("preserved", "candidates", "blocked"):
+        for row in disclosure.get(key, []):
+            path = row.get("path")
+            if path not in targets or row.get("launcher") is None:
+                continue
+            returned.add(path)
+            if row["id"] not in existing:
+                blocked.append({**row, "write_authority": False, "reason": "retired-registration-reappeared"})
+                existing.add(row["id"])
+    if returned:
+        disclosure["stop"] = True
+        disclosure["stop_reason"] = disclosure.get("stop_reason") or "retired-registration-reappeared"
+    return returned
+
+
+def _observe_upgrade_receipt_domains(
+    payload: Mapping[str, Any], disclosure: dict[str, Any],
+) -> dict[str, Any]:
+    bindings = payload.get("graftRetirement", {}).get("launcher_bindings", [])
+    if not bindings:
+        return disclosure
+    from sbtd_launcher_retirement import observe_launcher_domain
+
+    pairs = {tuple(pair) for pair in payload["scope"].get("retirement_bindings", [])}
+    seen = set()
+    hosts = _hosts_module()
+    for binding in bindings:
+        for raw_domain in binding.get("domains", []):
+            try:
+                domain = _expect_mapping(raw_domain, "receipt-selected domain")
+                retirement = domain.get("retirement")
+                if retirement is None:
+                    continue
+                pair = tuple(retirement[key]["path"] for key in ("plan_ref", "receipt_ref"))
+                scope_id = _digest([list(pair), domain["configs"], domain["projects"], domain.get("context")])
+                if scope_id in seen:
+                    continue
+                seen.add(scope_id)
+                if pair not in pairs:
+                    _fail("binding-violation", "the receipt domain is not selected by the upgrade scope")
+                report, _paths = observe_launcher_domain(domain, environ=os.environ)
+                observed = hosts._retirement().render_candidates(report, purpose="upgrade")
+            except (ContractError, OSError, KeyError, TypeError) as error:
+                reason = error.code if isinstance(error, ContractError) else "receipt-domain-unverified"
+                observed = {
+                    "stop": True, "stop_reason": reason, "blocked": [{
+                        "path": None, "classification": "blocked", "verification": "unproven",
+                        "write_authority": False, "global_effect": False, "reason": reason,
+                    }],
+                }
+            if observed["stop"]:
+                disclosure["stop"] = True
+                disclosure["stop_reason"] = disclosure.get("stop_reason") or observed["stop_reason"]
+            for key in ("blocked", "preserved"):
+                rows = hosts._public_rows(observed.get(key, []))
+                for row in rows:
+                    row["write_authority"] = False
+                    if not any((item.get("id"), item.get("path"), item.get("reason")) ==
+                               (row["id"], row["path"], row["reason"]) for item in disclosure.get(key, [])):
+                        disclosure.setdefault(key, []).append(row)
+    return disclosure
+
+
 def _verify_host_domains(
     scope: Mapping[str, Any], probe: bool, links: Sequence[Mapping[str, Any]] | None,
     completed_targets: Sequence[str],
+    domain_faults: Mapping[str, tuple[str, str]],
+    returned_registrations: set[str],
 ) -> dict[str, Any]:
     verify = _hosts_module().verify_hosts
     hosts = scope.get("hosts", [])
+    if probe and not hosts and scope.get("retirement_bindings"):
+        report = verify(scope, package_root=None, probe=probe, link_authorizations=links,
+                        completed_targets=completed_targets)
+        return {
+            **_expect_mapping(report, "host verification"),
+            "probe_refusal": {"status": "blocked", "reason": "receipt-scope-observation-only"},
+        }
     if not hosts:
         report = verify(scope, package_root=None, probe=probe, link_authorizations=links,
                         completed_targets=completed_targets)
@@ -3110,6 +3219,28 @@ def _verify_host_domains(
 
     result: dict[str, Any] = {"probe": probe, "hosts": [], "shell_profiles": []}
     for host in hosts:
+        if fault := domain_faults.get(host["id"]):
+            path, reason = fault
+            result["hosts"].append({
+                "id": host["id"], "platform": host["platform"], "status": "blocked",
+                "disk": {"status": "blocked", "problems": [{"path": path, "reason": reason}]},
+                "host": {"status": "unverified"}, "legacy": {"status": "unknown"},
+            })
+            continue
+        observed_configs = [host["config"]]
+        if host["platform"] == "codex":
+            observed_configs.append(str(Path(host["config_home"]) / "hooks.json"))
+        if probe and any(
+            same_file_entry(Path(path), Path(config))
+            for path in returned_registrations for config in observed_configs
+        ):
+            result["hosts"].append({
+                "id": host["id"], "platform": host["platform"], "applicability": "supported",
+                "status": "blocked", "disk": {"status": "not-applicable"}, "runtime": {"status": "not-applicable"},
+                "host": {"status": "unverified", "reason": "retired-registration-reappeared"},
+                "legacy": {"status": "present"},
+            })
+            continue
         try:
             report = _expect_mapping(verify(
                 {**scope, "hosts": [host], "shell_profiles": []}, package_root=None, probe=probe,
@@ -3719,6 +3850,15 @@ def _plan_recovery(
                 "reason": None,
             }
         )
+    for step in steps:
+        if step["kind"] == "retirement" and step["status"] == "actionable":
+            try:
+                _require_recovery_launchers(allowed[step["resource_id"]], step, steps, allow_scheduled=True)
+            except ContractError as error:
+                if error.code != "launcher-dependency-conflict":
+                    raise
+                step.update(status="blocked", reason=error.code)
+                blocked = True
     payload = {
         "recovery_schema": RECOVERY_PLAN_SCHEMA,
         "plan_id": plan_id,
@@ -3933,7 +4073,7 @@ def _apply_recovery_local(
             try:
                 if step["kind"] == "retirement":
                     _execute_step(step, action["mechanical_before"], vault=vault,
-                                  before_publish=partial(_require_recovery_reactivation, recovery_plan))
+                                  before_publish=partial(_require_recovery_reactivation, recovery_plan, step))
                 else:
                     _execute_step(step, action["mechanical_before"], vault=vault)
                 after = _payload_state(Path(step["target"]))
@@ -4159,12 +4299,64 @@ def _reconcile_step(
     return {"verb": "write", "step": step, "mechanical_before": mechanical}
 
 
-def _require_recovery_reactivation(recovery_plan: Mapping[str, Any]) -> None:
+def _require_recovery_launchers(
+    resource: Mapping[str, Any], step: Mapping[str, Any], steps: Sequence[Mapping[str, Any]],
+    *, allow_scheduled: bool = False,
+) -> None:
+    items = resource["details"]["items"]
+    if (
+        Path(resource["target"]).name.casefold() == "agents.md"
+        and items and all(item["role"] == "agents-fence" for item in items)
+    ):
+        return
+    from sbtd_retirement import _presence, _watch
+
+    # The retained original, not the live registration or an untrusted
+    # locator on the recovery document, determines the restored operands.
+    roles = {item["role"] for item in items}
+    if "fixed-root-mcp" in roles:
+        # Historical fixed-root items encode the host through the actual
+        # selected config format, not through the common item role.
+        roles.remove("fixed-root-mcp")
+        roles.add("codex-mcp" if Path(resource["target"]).suffix.casefold() == ".toml" else "omp-mcp")
+    role = next(iter(roles)) if len(roles) == 1 and roles <= {"codex-mcp", "codex-hooks", "omp-mcp"} else None
+    if role is None or step["action"] != "restore":
+        _fail("launcher-dependency-conflict", "the recovery lacks a known launcher registration")
+    raw = read_file(Path(step["backup_ref"]["path"]), step["backup_ref"]["state"])
+    recognized, _ = _watch(raw, role, set())
+    entries = {item["entry"] for item in items}
+    launchers = {launcher for entry, launcher in recognized if entry in entries or "multiple" in entries}
+    if not launchers or not entries <= ({entry for entry, _ in recognized} | {"multiple"}):
+        _fail("launcher-dependency-conflict", "the recovered registration's launcher is not proven")
+    for launcher in sorted(launchers):
+        path = Path(launcher)
+        provider = next((row for row in steps if row["kind"] == "skill"
+                         and path_contains(path, Path(row["target"]))), None)
+        if provider is not None:
+            root = Path(provider["target"])
+            backup = provider.get("backup_ref")
+            relative = relative_to_directory(path, root)
+            if (
+                provider["action"] != "restore" or backup is None or not relative
+                or snapshot(Path(backup["path"])) != backup["state"]
+            ):
+                _fail("launcher-dependency-conflict", "the Skill original does not contain the required launcher")
+            if allow_scheduled:
+                if _presence(str(Path(backup["path"]).joinpath(*relative))) != "present":
+                    _fail("launcher-dependency-conflict", "the Skill original does not contain the required launcher")
+                continue
+            if snapshot(root) != backup["state"] or _payload_state(root) != provider["restore_state"]:
+                _fail("launcher-dependency-conflict", "the restored launcher Skill changed before reactivation")
+            _check_recovery_cutover(provider, None, provider["restore_state"])
+        if _presence(launcher) != "present":
+            _fail("launcher-dependency-conflict", "the registration's launcher is not present; preserve the original")
+
+
+def _require_recovery_reactivation(recovery_plan: Mapping[str, Any], step: Mapping[str, Any]) -> None:
     _check_recovery_binding(recovery_plan)
-    # Dependency rollback must still be complete at the publication boundary.
-    for step in recovery_plan["payload"]["steps"]:
-        if step["kind"] == "skill" and step["action"] == "restore":
-            _check_recovery_cutover(step, None, step["restore_state"])
+    payload = recovery_plan["payload"]
+    resource = next(row for row in payload["upgrade_plan"]["payload"]["resources"] if row["id"] == step["resource_id"])
+    _require_recovery_launchers(resource, step, payload["steps"])
 
 
 def _execute_step(

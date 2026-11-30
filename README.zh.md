@@ -109,6 +109,18 @@ rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`�
 
 多个配置域共用同一启动器时，分别退役各域的注册，并保留每个域的私有批准计划和完成回执。移除启动器前须绑定这些回执并复核受影响域。无法界定范围或核实当前状态时，保留启动器。选择 Codex 不授权搜索 OMP profile，反之亦然。
 
+仅退役全局注册时无需项目根。请在所选 Onboard 安装目录运行以下命令。将 `PLATFORM` 设为 `codex` 或 `omp`，指定该域的私有 `VAULT` 和 `EVIDENCE`。检查第一条命令列出的目标后，再将 `CONFIRMATION_ID` 设为其 `graftRetirement.confirmationId`：
+
+```bash
+python scripts/onboard.py plan --action reset --retirement-only --platform "${PLATFORM:?}" \
+  --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" --json
+python scripts/onboard.py reset --retirement-only --platform "${PLATFORM:?}" \
+  --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" \
+  --yes --confirm-retirement "${CONFIRMATION_ID:?}" --json
+```
+
+这一步保留启动器。保存每个域返回的 `retirementResult.plan_path` 和 `receipt_path`，供[最后单独确认替换](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)使用。
+
 已有签名的 rc.2 迁移完成后，若另行确认并执行了退役，新的 OMP 后续批次可绑定私有退役计划与完成回执。仅凭现场字节不能证明变化来源。见[迁移命令与证据要求](sbtd-workflow-onboard/REFERENCE.md)。
 
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。
@@ -342,7 +354,7 @@ OMP 部署也接受由绑定的成功迁移回执及完整原件证明的配置�
 
 已与项目模板逐字对齐的规则可凭精确证据保持不动。只有文档的旧任务目录按历史文档归档，不伪造任务；历史任务分支保持原值，通过明确的延后恢复说明承接，不自动切分支或重绑定。
 
-普通 RC 升级按内容比较和原生升级回执执行，不要求每次新增本机 lineage 签名。已验收的原始迁移批次在一次 Onboard 替换后，可仅在 cleanup 中成对提供 `--upgrade-plan`／`--upgrade-receipt` 及完整旧包备份：只读验证既有历史签名，不执行旧包代码，不授权 followup 或迁移恢复。可证明与实际清理无关的部署发现输入 file／absent 漂移可保持原样；目标、保留资产、profile、工具、vendor footprint 或来源漂移仍阻断。详见[清理契约](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)。
+普通 RC 升级使用内容比较和原生回执，不要求新增本机沿革签名。一次 Onboard 替换后，已验证的原始迁移批次可绑定 `--upgrade-plan`、`--upgrade-receipt` 和完整旧包。若旧验证把该包列为保留资产，须预览其替换并另行确认转换。只有第 2 版清理回执可授权逆转此次非 Graft 清理写入；两版均不授权 followup，也不恢复旧部署。已证明无关的发现输入漂移可保留，其余保留资产、目标、profile、工具、vendor 足迹和来源仍须匹配。见[原生升级后的批次清理](sbtd-workflow-onboard/REFERENCE.md#upgrade-backed-batch-cleanup)。
 
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
