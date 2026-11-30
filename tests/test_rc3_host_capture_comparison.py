@@ -1,8 +1,7 @@
 import hashlib
 import json
 import os
-import shutil
-import subprocess
+import stat
 import sys
 import tempfile
 import unittest
@@ -124,6 +123,69 @@ class WriteCaptureBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected difference"):
             write_capture.same({"stop": False}, {"stop": 0}, "retirement disclosure", canonical=True)
 
+    @unittest.skipUnless(hasattr(os, "chflags") and hasattr(stat, "UF_NODUMP"), "native BSD file flags")
+    def test_nodump_change_is_visible_without_mode_or_content_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "file"
+            target.write_bytes(b"unchanged data")
+            prior = target.stat()
+            before = read_capture.fixture_state(root)
+            os.chflags(target, prior.st_flags ^ stat.UF_NODUMP)
+            try:
+                self.assertEqual(target.stat().st_mode, prior.st_mode)
+                self.assertEqual(target.read_bytes(), b"unchanged data")
+                self.assertNotEqual(read_capture.fixture_state(root), before)
+            finally:
+                os.chflags(target, prior.st_flags)
+
+    def test_installed_payload_requires_every_released_path_and_mode(self):
+        name = write_capture.PACKAGE
+        root = [stat.S_IFDIR | 0o755, 1, 1, None]
+        content = write_capture.digest(b"trusted inert bytes")
+        expected_file = [stat.S_IFREG | 0o644, 1, 1, content]
+        source = {".": root, "SKILL.md": expected_file}
+        installed = {name: root, f"{name}/SKILL.md": expected_file}
+        write_capture.verify_installed_payload(installed, source)
+        for corrupt in (
+            {**installed, f"{name}/unexpected": expected_file},
+            {**installed, f"{name}/SKILL.md": [stat.S_IFREG | 0o600, 1, 1, content]},
+            {**installed, f"{name}/SKILL.md": [*expected_file[:3], write_capture.digest(b"different")]},
+            {name: root},
+        ):
+            with self.subTest(corrupt=corrupt), self.assertRaisesRegex(ValueError, "independently inventoried source"):
+                write_capture.verify_installed_payload(corrupt, source)
+        # The installed package root sorts before its children, but "." does
+        # not sort before every possible relative file name in a worktree.
+        write_capture.verify_installed_payload(
+            {name: root, f"{name}/!new.py": expected_file}, {"!new.py": expected_file, ".": root},
+        )
+
+    def test_installed_delta_sorts_added_and_removed_paths_without_masking_drift(self):
+        name = write_capture.PACKAGE
+        root = [stat.S_IFDIR | 0o755, 1, 1, None]
+        file = [stat.S_IFREG | 0o644, 1, 1, write_capture.digest(b"fixture bytes")]
+        drift = [*file[:3], write_capture.digest(b"changed bytes")]
+        old_source = {".": root, "a-removed.py": file, "m-unchanged.py": file}
+        new_source = {".": root, "m-unchanged.py": file, "z-added.py": file}
+        unrelated = "other-skill/SKILL.md"
+        removed, added = f"{name}/a-removed.py", f"{name}/z-added.py"
+        old = {name: root, removed: file, f"{name}/m-unchanged.py": file, unrelated: file}
+        new = {name: root, f"{name}/m-unchanged.py": file, added: file, unrelated: file}
+        for invalid in ({**new, removed: file}, {**new, added: drift}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "does not match its source delta"):
+                write_capture.installed_delta(old.copy(), invalid, old_source, new_source)
+
+        write_capture.installed_delta(old, new, old_source, new_source)
+        self.assertEqual(list(old), sorted(old))
+        self.assertEqual(old[removed], ["<versioned source>", file, None])
+        self.assertEqual(new[added], ["<versioned source>", None, file])
+        write_capture.same(old, new, "normalized installed inventory")
+
+        new[unrelated] = drift
+        with self.assertRaisesRegex(ValueError, "unexpected difference"):
+            write_capture.same(old, new, "normalized installed inventory")
+
 
 class WriteCaptureRuleComparisonTests(unittest.TestCase):
     def test_matching_the_candidate_source_does_not_allow_unrelated_rule_drift(self):
@@ -147,17 +209,19 @@ class WriteCaptureRuleComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reviewed Graft rule hunk differs"):
             write_capture.rule_body(raw.replace(changed, b"unexpected", 1), relative, "rc3")
 
-    def test_tagged_rule_hunks_leave_the_same_exact_body(self):
-        git = shutil.which("git", path=os.defpath)
-        if git is None:
-            self.skipTest("local release fixture needs Git")
-        try:
-            write_capture.local_git(git, "cat-file", "-e", f"{write_capture.RC2}^{{commit}}")
-        except subprocess.CalledProcessError:
-            self.skipTest("local release commit unavailable in shallow checkout")
-        for relative in write_capture.TEMPLATE_EDITS:
+    def test_released_rule_hunks_leave_pinned_exact_body(self):
+        # SHA-256 of the raw bodies after removing the explicit rc.2 hunks
+        # from commit d8b2191204e368035fd69544aa74c6600961a2f6. Keep these
+        # inert release fixtures available in shallow CI without network.
+        released_bodies = {
+            "templates/agents/AGENTS.global.md": "aea562d36200e54973bd14a9a96ea5b53c83cce14967943500effad2bb913a83",
+            "templates/agents/AGENTS.project.md": "c9ac37f610ed9060b3addde77ca0407b0545c87939b8a6c42d0d4e98044f9783",
+            "templates/project/.gitignore": "ce130909829513377f92e9f5985efd164f5db8871bb49bc75bb905456c23c950",
+            "templates/skills/sbtd-task/SKILL.md": "bc3990dbf902be4557acbee02c1fb9543d6b1fdb8ae766398d4bf8de5e9354a6",
+            "templates/skills/sbtd-task/references/tooling.md": "fb76a98cf4f3a0730bae97d50011692ef1d74c528a3608b2491143b79bd9e2f4",
+        }
+        self.assertEqual(released_bodies.keys(), write_capture.TEMPLATE_EDITS.keys())
+        for relative, expected in released_bodies.items():
             with self.subTest(relative=relative):
-                released = write_capture.local_git(git, "show", f"{write_capture.RC2}:{write_capture.PACKAGE}/{relative}")
                 current = (write_capture.ROOT / write_capture.PACKAGE / relative).read_bytes()
-                self.assertEqual(write_capture.rule_body(released, relative, "rc2"),
-                                 write_capture.rule_body(current, relative, "rc3"))
+                self.assertEqual(write_capture.digest(write_capture.rule_body(current, relative, "rc3")), expected)

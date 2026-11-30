@@ -1165,6 +1165,9 @@ class ExternalSkillInstallTests(unittest.TestCase):
             ("launcher", "sbtd-workflow-onboard", True),
             ("fence", "sbtd-workflow-onboard", True),
             ("fence-created", "sbtd-workflow-onboard", True),
+            ("fence-after-global-backup", "sbtd-workflow-onboard", True),
+            ("fence-after-global-backup-occupied", "sbtd-workflow-onboard", True),
+            ("fence-after-global-backup-replaced", "sbtd-workflow-onboard", True),
             ("fence-after-backup", "sbtd-workflow-onboard", True),
         )
         for changed, target_name, confirmed in cases:
@@ -1189,20 +1192,26 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 agents = project / "AGENTS.md"
                 ordinary_rules = b"original project rules\n"
                 fenced_rules = ordinary_rules + b"\n<!-- graft:start -->\nGraft rules\n<!-- graft:end -->\n"
+                global_agents = domain / "AGENTS.md"
+                global_original = b"original global rules\n"
+                concurrent = b"concurrent global rules\n"
+                original_identity = None
                 if changed.startswith("fence"):
+                    global_agents.write_bytes(global_original)
+                    original_identity = global_agents.stat()
                     project.mkdir()
                     if changed != "fence-created":
                         agents.write_bytes(ordinary_rules)
                     flags += ["--projects-root", str(project)]
                 if confirmed:
-                    config.write_text(
-                        '[mcp_servers.sbtd-graft]\ncommand = ' + json.dumps(sys.executable)
-                        + "\nargs = " + json.dumps([
+                    from tests.test_sbtd_retirement import released_codex_mcp_bytes
+
+                    config.write_bytes(released_codex_mcp_bytes(b"", {"sbtd-graft": {
+                        "command": sys.executable, "args": [
                             "-E", "-s", str(launcher), "mcp", "--node", str(root / "node"),
                             "--entry", str(root / "cli.js"),
-                        ]) + '\nenv = { DO_NOT_TRACK = "1", DNT = "1" }\n',
-                        encoding="utf-8",
-                    )
+                        ],
+                    }}))
                     original_config = config.read_bytes()
                     vault = require_private_directory(root / "vault", create=True)
                     history = vault / "historical-result.json"
@@ -1227,13 +1236,21 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     f"args = [{json.dumps(str(launcher))}]\n"
                 ).encode()
                 stage = onboard.stage_external_skills
-                move_file = shutil.move
+                rename_entry = sbtd_migration_files.rename_entry_exclusive
 
-                def add_fence_after_backup(source, destination, *args, **kwargs):
-                    backup = move_file(source, destination, *args, **kwargs)
-                    if changed == "fence-after-backup" and Path(source) == agents:
+                def change_after_backup(source, destination):
+                    rename_entry(source, destination)
+                    if changed == "fence-after-backup" and source == agents:
                         agents.write_bytes(fenced_rules)
-                    return backup
+                    if changed.startswith("fence-after-global-backup") and source == global_agents:
+                        agents.write_bytes(fenced_rules)
+                        if changed.endswith("-occupied"):
+                            global_agents.write_bytes(concurrent)
+                        elif changed.endswith("-replaced"):
+                            # Leave the original available outside the backup name. A
+                            # byte-identical but foreign inode does not authorize restore.
+                            rename_entry(destination, domain / "fixture-original.md")
+                            destination.write_bytes(global_original)
 
                 def change_during_staging(*args):
                     staged = stage(*args)
@@ -1246,7 +1263,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
                         replacement = launcher.with_suffix(".replacement")
                         replacement.write_bytes(launcher.read_bytes())
                         os.replace(replacement, launcher)
-                    elif changed != "fence-after-backup":
+                    elif not changed.startswith("fence-after"):
                         self.write_valid_skill(skills / changed, changed, "concurrent change")
                     return staged
 
@@ -1275,7 +1292,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
                             sbtd_migration_files, "rename_directory_exclusive",
                             wraps=sbtd_migration_files.rename_directory_exclusive,
                         ) as move,
-                        mock.patch.object(onboard.shutil, "move", side_effect=add_fence_after_backup),
+                        mock.patch.object(sbtd_migration_files, "rename_entry_exclusive", side_effect=change_after_backup),
                         contextlib.redirect_stdout(stdout),
                         contextlib.redirect_stderr(io.StringIO()),
                     ):
@@ -1287,6 +1304,30 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     self.assertEqual(code, 3, payload)
                     self.assertEqual(transaction["status"], "committed")
                     self.assertEqual(agents.read_bytes(), fenced_rules)
+                    if changed.endswith("-occupied"):
+                        self.assertEqual(global_agents.read_bytes(), concurrent)
+                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertEqual(held.read_bytes(), global_original)
+                        self.assertTrue(os.path.samestat(held.stat(), original_identity))
+                        self.assertEqual(payload["backups"], [{"target": str(global_agents), "backup": str(held)}])
+                    elif changed.endswith("-replaced"):
+                        self.assertFalse(global_agents.exists())
+                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertFalse(os.path.samestat(held.stat(), original_identity))
+                        self.assertEqual(held.read_bytes(), global_original)
+                        recovered = domain / "fixture-original.md"
+                        self.assertTrue(os.path.samestat(recovered.stat(), original_identity))
+                        self.assertEqual(payload["backups"], [{"target": str(global_agents), "backup": str(held)}])
+                    elif changed == "fence-after-backup":
+                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertEqual(held.read_bytes(), global_original)
+                        self.assertTrue(os.path.samestat(held.stat(), original_identity))
+                        self.assertEqual(global_agents.read_bytes(), onboard.GLOBAL_AGENTS_TEMPLATE.read_bytes())
+                    else:
+                        self.assertEqual(global_agents.read_bytes(), global_original)
+                        self.assertTrue(os.path.samestat(global_agents.stat(), original_identity))
+                        self.assertEqual(list(domain.glob("AGENTS.md.*")), [])
+                        self.assertEqual(payload["backups"], [])
                     backups = list(project.glob("AGENTS.md.*"))
                     if changed != "fence-after-backup":
                         self.assertEqual(backups, [])

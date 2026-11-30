@@ -292,11 +292,17 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_versioned_cleanup_recovers_proven_sibling_without_touching_partial_vendor_tree(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, partial_vendor=True)
 
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
+    def test_versioned_cleanup_recovers_proven_shared_skill_without_touching_partial_sibling(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, partial_shared=True)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux native xattr visibility gate")
     def test_versioned_cleanup_refuses_unproven_linux_metadata(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True)
 
-    def _released_batch_cleanup_after_native_hop(self, *, retained_package: bool, partial_vendor: bool = False) -> None:
+    def _released_batch_cleanup_after_native_hop(
+        self, *, retained_package: bool, partial_vendor: bool = False, partial_shared: bool = False,
+    ) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
         from onboard import main as onboard_main
@@ -331,10 +337,14 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             built = build_completed_historical(
                 base, predecessor=prior["onboard"], drift=False,
                 codex_registration=retained_package, omp_inherited_package=installed if retained_package else None,
+                retained_legacy_skills=partial_shared,
             )
             if retained_package:
                 installed = built["installed"]
                 skills = installed.parent
+            cleanup_targets = {root / ".trellis" for root in built["roots"]}
+            shared_skills = tuple(skills / name for name in ("trellis-channel", "trellis-workflow")) if partial_shared else ()
+            cleanup_targets.update(shared_skills)
             manifest = load_document(built["manifest_path"].read_bytes(), "manifest")
             apply = load_document(built["apply_path"].read_bytes(), "apply_receipt")
             deployment_raw = built["deployment_path"].read_bytes()
@@ -484,7 +494,10 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         def no_cleanup(*args):
                             self.fail("unproven Linux metadata must not reach vendor execution")
 
-                        with _fake_vendor_adapter(execute=no_cleanup):
+                        with (
+                            _fake_vendor_adapter(execute=no_cleanup),
+                            mock.patch("sbtd_cleanup_upgrade.cleanup_transition_gate", side_effect=AssertionError("unproven proof acquired a writer lock")) as gate,
+                        ):
                             code, refused = cleanup(checked_path, None, *hop)
                             self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
                             self.assertIn("extended attributes", refused["reason"])
@@ -506,6 +519,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                                     self.assertEqual(snapshot(base), before)
                                 finally:
                                     os.removexattr(stream.fileno(), name)
+                            gate.assert_not_called()
                         return
                     code, preview = cleanup(checked_path, None, *hop)
                     self.assertEqual((code, preview["status"]), (2, "blocked"), preview)
@@ -515,7 +529,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     declared = proof["payload"]
                     self.assertEqual(declared["before"], {"path": str(installed), "state": old_package})
                     self.assertEqual(declared["after"], {"path": str(installed), "state": installed_after})
-                    self.assertEqual({row["target"] for row in declared["effects"]}, {str(root / ".trellis") for root in built["roots"]})
+                    self.assertEqual({Path(row["target"]) for row in declared["effects"]}, cleanup_targets)
                     if os.name == "nt":
                         self.assertEqual({row["permissions_before"]["kind"] for row in declared["effects"]}, {"windows-dacl"})
                     self.assertEqual(snapshot(base), before)
@@ -631,12 +645,56 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     drift.write_bytes(original)
                     extra = [*hop, "--confirm-cleanup-transition", proof["transition_id"]]
 
+                    if partial_shared:
+                        from sbtd_cleanup_upgrade import remove_cleanup_tree
+
+                        completed_skill, partial_skill = shared_skills
+                        completed_before = snapshot(completed_skill)
+
+                        def interrupt_shared(target, state, permissions, *, scope, before_withdrawal):
+                            if target == partial_skill:
+                                before_withdrawal()
+                                (target / "later.md").unlink()
+                                (target / "outside.txt").write_bytes(b"not a restorable original")
+                                raise ContractError("foreign-content-conflict", "isolated interrupted Skill removal")
+                            remove_cleanup_tree(target, state, permissions, scope=scope, before_withdrawal=before_withdrawal)
+
+                        with mock.patch("sbtd_cleanup_upgrade.remove_cleanup_tree", side_effect=interrupt_shared):
+                            code, partial = cleanup(checked_path, historical["verification_id"], *extra)
+                        self.assertEqual((code, partial["status"]), (5, "failed"), partial)
+                        original_receipt = partial["migration"]["cleanup_receipt"]
+                        cleanup_path = built["evidence"] / f"cleanup-{original_receipt['cleanup_id']}.json"
+                        self.assertFalse(completed_skill.exists())
+                        unresolved_before = snapshot(partial_skill)
+                        self.assertTrue(all((root / ".trellis").is_dir() for root in built["roots"]))
+                        rows = {row["resource_id"]: row for row in original_receipt["payload"]["shared_results"]}
+                        partial_backup = rows[resource_id("directory", str(partial_skill))]["backup_ref"]
+                        self.assertTrue(Path(partial_backup["path"]).is_dir())
+                        plan_result, code = plan_recovery(
+                            built["manifest_path"], apply_receipt_path=built["apply_path"],
+                            deployment_evidence_path=built["deployment_path"], cleanup_receipt_path=cleanup_path,
+                            verification_path=checked_path, cleanup_upgrade_plan_path=plan_path, cleanup_upgrade_receipt_path=receipt_path,
+                        )
+                        self.assertEqual((code, plan_result["status"]), (0, "planned"), plan_result)
+                        inverse = plan_result["recovery"]["plan"]
+                        self.assertEqual([row["target"] for row in inverse["payload"]["resources"]], [str(completed_skill)])
+                        self.assertTrue(any(str(partial_skill) in risk for risk in inverse["payload"]["risks"]))
+                        inverse_path = built["evidence"] / "partial-shared-recovery.json"
+                        save_document(inverse_path, inverse, private_root=built["evidence"])
+                        restored, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                        self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+                        self.assertTrue(all(row["status"] == "blocked" for row in restored["projects"]))
+                        self.assertEqual(snapshot(completed_skill), completed_before)
+                        self.assertEqual(snapshot(partial_skill), unresolved_before)
+                        self.assertEqual(snapshot(installed), installed_after)
+                        return
+
                     def interrupt_second(root, prepared, backup_root):
                         if root == second_root:
                             if partial_vendor:
-                                (root / ".trellis/workspace/dev01/journal-1.md").unlink()
-                                (root / ".trellis/foreign-note.txt").write_bytes(b"not attributed to the cleanup")
-                                raise ContractError("vendor-uninstall-partial", "isolated incomplete vendor removal")
+                                # Vendor reports an unresolved operation even
+                                # though the measured primary bytes still match.
+                                raise ContractError("vendor-uninstall-partial", "isolated unresolved vendor removal")
                             raise ContractError("write-failed", "fixture interruption before the second vendor write")
                         return _fake_execute_trellis_uninstall(root, prepared, backup_root)
 
@@ -653,8 +711,12 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         second_before_recovery = snapshot(second_tree)
                         second_result, = next(row["private_results"] for row in first_receipt["payload"]["projects"] if row["root"] == str(second_root))
                         self.assertEqual(second_result["status"], "failed")
-                        self.assertNotEqual(second_result["after"], second_result["before"])
+                        self.assertEqual(second_result["after"], second_result["before"])
                         self.assertEqual(snapshot(Path(second_result["backup_ref"]["path"])), second_result["before"])
+                        with mock.patch("sbtd_cleanup_upgrade.cleanup_transition_gate", side_effect=AssertionError("unsafe retry acquired a writer lock")):
+                            retry_code, refused = cleanup(checked_path, None, *hop, "--cleanup-receipt", str(first_path))
+                        self.assertEqual((retry_code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                        self.assertIn("unresolved cleanup", refused["reason"])
                         plan_result, code = plan_recovery(
                             built["manifest_path"], apply_receipt_path=built["apply_path"],
                             deployment_evidence_path=built["deployment_path"], cleanup_receipt_path=first_path,

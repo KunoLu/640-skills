@@ -1044,10 +1044,13 @@ def _assign_items(
 
 
 def _validate_successor_project_operations(
-    root: Path, project: Mapping[str, Any], *, archived_package: Path | None = None
+    root: Path, project: Mapping[str, Any], *, archived_package: Path | None = None,
+    check_live_no_touch: bool = True,
 ) -> tuple[Mapping[str, Any], ...]:
     """A successor project carries exactly its pending legacy retirement."""
-    no_touch_references = _check_agents_no_touch_untouched(project, archived_package=archived_package)
+    no_touch_references = _check_agents_no_touch_untouched(
+        project, archived_package=archived_package, check_live=check_live_no_touch,
+    )
     sources = project["sources"]
     if (
         len(sources) != 1
@@ -1494,7 +1497,7 @@ def _bound_followup_retirement(
 
 
 def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> None:
-    """Re-prove the live predecessors, including any bound retirement, at the gate."""
+    """Re-prove live predecessors, bound retirement and ignore protection at the gate."""
     payload = manifest["payload"]
     if payload.get("followup") is None:
         return
@@ -1505,6 +1508,7 @@ def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> None:
         overwritten={operation["target"] for operation in contracts._manifest_operations(payload)},
         retired=retired,
     )
+    _require_followup_ignore_protection(Path(project["root"]) for project in payload["projects"])
 
 
 def _require_retirement_read_only(
@@ -1741,6 +1745,8 @@ def validate_legacy_inputs(
     the broader read-only archive rules for any other input or operation.
     Only signed historical verification collects live ignore issues per project;
     sealed ignore operations and their retained originals are still validated.
+    Historical verification compares live AGENTS separately from the no-touch
+    binding. Writers still require exact live no-touch bytes.
     """
     def record_no_touch(references: tuple[Mapping[str, Any], ...]) -> None:
         if no_touch_references is not None:
@@ -1748,6 +1754,7 @@ def validate_legacy_inputs(
 
     if archived_package is not None and not readonly_legacy:
         _fail("ownership-conflict", "archive template identities are read-only")
+    observe_archive = archived_package is not None and not cleanup_only
     payload = manifest["payload"]
     if payload.get("followup") is not None:
         from sbtd_migration import _legacy_deploy_operations, _result_index
@@ -1823,7 +1830,9 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "a followup batch alters an inherited project binding",
                 )
-            record_no_touch(_check_agents_no_touch_untouched(project, archived_package=no_touch_package))
+            record_no_touch(_check_agents_no_touch_untouched(
+                project, archived_package=no_touch_package, check_live=not observe_archive,
+            ))
             if any(
                 operation["phase"] != "deploy"
                 for operation in project["private_operations"]
@@ -1863,6 +1872,9 @@ def validate_legacy_inputs(
                 )
         if archived_package is None:
             _require_followup_ignore_protection(Path(root) for root in followup_roots)
+        elif observe_archive and historical_ignore_issues is not None:
+            for root in followup_roots:
+                _observe_historical_ignore(Path(root), archived_package, historical_ignore_issues)
         _validate_shared_operations(
             payload, followup_roots, resolve_original, archived_package=archived_package
         )
@@ -1938,7 +1950,7 @@ def validate_legacy_inputs(
                     "a successor batch alters an inherited project binding",
                 )
             record_no_touch(_validate_successor_project_operations(
-                root, project, archived_package=no_touch_package
+                root, project, archived_package=no_touch_package, check_live_no_touch=not observe_archive,
             ))
             carried = [
                 operation
@@ -2046,7 +2058,10 @@ def validate_legacy_inputs(
         )
         original = project["sources"][0]
         inventory_root = Path(original["path"])
-        if inventory_root in retained_cleanup_targets or snapshot(inventory_root) != original["state"]:
+        if inventory_root in retained_cleanup_targets:
+            assert resolve_original is not None
+            inventory_root = Path(resolve_original(original)["path"])
+        elif snapshot(inventory_root) != original["state"]:
             from sbtd_migration import _source_backup_paths
 
             require_private_directory(Path(payload["backup_root"]))
@@ -2077,7 +2092,9 @@ def validate_legacy_inputs(
             "state": {"type": "file", "checksum": metadata["checksum"]},
         }
         _check_generated_legacy_bytes(root, inventory_root, entries, hashes)
-        record_no_touch(_check_agents_no_touch_untouched(project, archived_package=no_touch_package))
+        record_no_touch(_check_agents_no_touch_untouched(
+            project, archived_package=no_touch_package, check_live=not observe_archive,
+        ))
         _validate_project_operations(
             root,
             project,
@@ -2089,6 +2106,7 @@ def validate_legacy_inputs(
             archived_no_touch_package=no_touch_package,
             deployment_mode=deployment_mode,
             historical_ignore_issues=historical_ignore_issues,
+            observe_archive=observe_archive,
         )
         _inventory_coverage(
             entries,
@@ -2113,6 +2131,7 @@ def validate_legacy_inputs(
     _validate_shared_operations(
         payload, sorted(str(root) for root in roots), resolve_original,
         archived_package=archived_package,
+        retained_cleanup_targets=retained_cleanup_targets,
     )
     from sbtd_deployment import validate_deployment_declarations
 
@@ -2258,6 +2277,7 @@ def _check_platform_closure(
     agents_no_touch: Any,
     *,
     archived_package: Path | None = None,
+    observe_archive: bool = False,
 ) -> None:
     """The remaining operations must be exactly the recorded platform files."""
     if not platforms:
@@ -2327,6 +2347,10 @@ def _check_platform_closure(
         # An approved routing replacement owns the root document; a sealed
         # no-touch proof cannot coexist with it.
         derived_no_touch = None
+    elif observe_archive and agents_no_touch is not None:
+        # The exact frozen template binding was proven separately. Ownership
+        # metadata still has to account for the target in the legacy closure.
+        derived_no_touch = agents_no_touch if "AGENTS.md" in hashes else None
     else:
         agents_before = next(
             (
@@ -2423,6 +2447,7 @@ def _validate_project_operations(
     archived_no_touch_package: Path | None = None,
     deployment_mode: str | None = None,
     historical_ignore_issues: dict[str, str] | None = None,
+    observe_archive: bool = False,
 ) -> None:
     sources = project["sources"]
     if (
@@ -2503,6 +2528,7 @@ def _validate_project_operations(
         version,
         project.get("agents_no_touch"),
         archived_package=archived_no_touch_package,
+        observe_archive=observe_archive,
     )
 
 
@@ -2919,7 +2945,7 @@ def approved_agents_provenance(
 
 
 def _check_skill_identity(
-    operation: Mapping[str, Any], resolve_original: ResolveOriginal | None
+    operation: Mapping[str, Any], resolve_original: ResolveOriginal | None, *, use_retained: bool,
 ) -> None:
     """Re-prove a sealed Skill retirement from the actual preserved original.
 
@@ -2932,14 +2958,14 @@ def _check_skill_identity(
     ownership = operation["ownership"]
     reference = ownership["reference"]
     target = Path(reference["path"])
-    live = snapshot(target)
+    live = None if use_retained else snapshot(target)
     resolved: Path | None = None
     if live == reference["state"]:
         resolved = target
     elif resolve_original is not None:
         resolved = Path(resolve_original(reference)["path"])
     if resolved is None:
-        if live["type"] == "absent":
+        if live is not None and live["type"] == "absent":
             return
         _fail(
             "state-conflict",
@@ -2960,6 +2986,7 @@ def _validate_shared_operations(
     resolve_original: ResolveOriginal | None = None,
     *,
     archived_package: Path | None = None,
+    retained_cleanup_targets: Collection[Path] = (),
 ) -> None:
     pins = _ownership_pins()
     pause_asset = (
@@ -3052,7 +3079,9 @@ def _validate_shared_operations(
                 "state": requirement["state"],
             }:
                 _fail("semantic-violation", "a skill retirement ownership was altered")
-            _check_skill_identity(operation, resolve_original)
+            _check_skill_identity(
+                operation, resolve_original, use_retained=target in retained_cleanup_targets,
+            )
         elif (
             change.get("kind") == "copy-file"
             and operation["selector"] == _ROUTING_SELECTOR
@@ -3417,7 +3446,7 @@ def _inherited_agents_package(
 
 
 def _check_agents_no_touch_untouched(
-    project: Mapping[str, Any], *, archived_package: Path | None = None
+    project: Mapping[str, Any], *, archived_package: Path | None = None, check_live: bool = True,
 ) -> tuple[Mapping[str, Any], ...]:
     """Re-prove the exact current or archived template binding and forbid writes.
 
@@ -3437,35 +3466,39 @@ def _check_agents_no_touch_untouched(
             "semantic-violation",
             "the untouched AGENTS proof is not bound to its package template",
         )
+    pinned_only = archived_package is not None and not check_live
     if (
         proof["template"] != template
         or proof["target"]["state"] != template["state"]
-        or snapshot(Path(target)) != proof["target"]["state"]
+        or (not pinned_only and snapshot(Path(target)) != proof["target"]["state"])
     ):
         _fail(
             "semantic-violation",
             "the untouched AGENTS evidence no longer matches its package template",
         )
-    raw = _read_current(proof["target"])
-    if archived_package is None and raw != _read_current(template):
-        _fail(
-            "semantic-violation",
-            "the untouched AGENTS bytes differ from the installed template",
-        )
-    if (
-        f"<!-- {_TRELLIS_MARKER}:START -->".encode() in raw
-        or f"<!-- {_TRELLIS_MARKER}:END -->".encode() in raw
-    ):
-        _fail(
-            "ownership-conflict",
-            "an aligned root document still carries a legacy marker",
-        )
+    if not pinned_only:
+        raw = _read_current(proof["target"])
+        if archived_package is None and raw != _read_current(template):
+            _fail(
+                "semantic-violation",
+                "the untouched AGENTS bytes differ from the installed template",
+            )
+        if (
+            f"<!-- {_TRELLIS_MARKER}:START -->".encode() in raw
+            or f"<!-- {_TRELLIS_MARKER}:END -->".encode() in raw
+        ):
+            _fail(
+                "ownership-conflict",
+                "an aligned root document still carries a legacy marker",
+            )
     for operation in project["private_operations"]:
         if operation["target"] == target:
             _fail(
                 "semantic-violation",
                 "an operation targets the proven untouched AGENTS",
             )
+    if pinned_only:
+        return ()
     return (proof["target"], proof["template"]) if archived_package is None else (proof["target"],)
 
 
@@ -4824,14 +4857,13 @@ def _check_context_handoffs(
         _fail("private-scope", "handoff tracked state cannot be verified")
     if tracked.returncode == 0 and tracked.stdout:
         _fail("private-scope", "handoff storage must not be tracked")
-    _check_handoff_ignore(root, [Path(item["target_path"]) for item in handoff_items])
+    _check_handoff_ignore(root, [Path(item["target_path"]) for item in handoff_items], git_image=store.tasks._ensure_git())
 
 
-def _check_handoff_ignore(root: Path, targets: Sequence[Path]) -> None:
+def _check_handoff_ignore(root: Path, targets: Sequence[Path], *, git_image: Path) -> None:
     """Evaluate planned ignore bytes without changing the selected project."""
     import tempfile
 
-    from onboard import gitignore_verdicts
     from sbtd_migration import _append_blocks
     from sbtd_task_state import TaskStore
 
@@ -4842,7 +4874,7 @@ def _check_handoff_ignore(root: Path, targets: Sequence[Path]) -> None:
     planned = _append_blocks(current, [operation]) if operation is not None else current
     with tempfile.TemporaryDirectory(prefix="sbtd-handoff-ignore-") as directory:
         sandbox = Path(directory)
-        git = TaskStore(sandbox, git_policy="bounded")
+        git = TaskStore(sandbox, git_policy="bounded", git=git_image)
         initialized = git._git("init", "--quiet")
         if initialized.returncode:
             _fail("private-scope", "handoff ignore protection cannot be verified")
@@ -4860,7 +4892,7 @@ def _check_handoff_ignore(root: Path, targets: Sequence[Path]) -> None:
             "docs/handoffs/",
             *(path.relative_to(root).as_posix() for path in targets),
         )
-        verdicts = gitignore_verdicts(sandbox, probes, env=git._git_environment(), native_git=True)
+        verdicts = git._ignore_verdicts(probes)
         if isinstance(verdicts, str) or not all(
             verdict.ignored for verdict in verdicts.values()
         ):

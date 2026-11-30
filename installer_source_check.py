@@ -4,11 +4,11 @@ import ast
 import sys
 from pathlib import Path
 
-# Validate the selected writer as well as its entrypoint. Updating just
-# onboard.py on top of a historical cleanup runtime is not a compatible source.
+# Require the selected writer and, for upgrade, the actual probe adapter.
 _WORKFLOW_VALIDATORS = {
-    "cleanup-legacy": "sbtd_cleanup_legacy.py",
-    "migration": "sbtd_migration.py",
+    "cleanup-legacy": ("sbtd_cleanup_legacy.py",),
+    "migration": ("sbtd_migration.py",),
+    "upgrade": ("sbtd_upgrade.py", "sbtd_upgrade_hosts.py"),
 }
 
 
@@ -54,10 +54,10 @@ def main() -> int:
     if mode != "setup" and _legacy_read_only(mode, args):
         return 0
     script = Path(source).resolve()
-    validator = _WORKFLOW_VALIDATORS.get(mode)
+    validators = _WORKFLOW_VALIDATORS.get(mode, ())
     try:
-        compatible = _has_write_contract(script) and (
-            validator is None or _has_write_contract(script.with_name(validator))
+        compatible = _has_write_contract(script) and all(
+            _has_write_contract(script.with_name(name)) for name in validators
         )
     except (OSError, SyntaxError, ValueError):
         compatible = False

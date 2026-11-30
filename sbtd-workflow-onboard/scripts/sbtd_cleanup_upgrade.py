@@ -567,6 +567,22 @@ def set_cleanup_transition_state(
     return {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}
 
 
+def cleanup_transition_originals(
+    cleanup: Mapping[str, Any],
+) -> dict[Path, tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]]:
+    """Exact originals from the checkpoint-bound V2 attempt, never the apply vault."""
+    from onboard_contracts import _collect_stage_results, _unresolved_cleanup_result
+
+    payload = cleanup["payload"]
+    effects = {row["resource_id"]: row for row in payload["cleanup_transition"]["payload"]["effects"]}
+    originals = {}
+    for row in _collect_stage_results(payload).values():
+        if _unresolved_cleanup_result(row) or row["status"] == "succeeded" and row["before"] != row["after"]:
+            effect = effects[row["resource_id"]]
+            originals[Path(effect["target"])] = row["backup_ref"], effect["permissions_before"]
+    return originals
+
+
 def observe_cleanup_tree(
     target: Path, state: Mapping[str, Any], *, for_withdrawal: bool = False, for_vendor: bool = False,
 ) -> dict[str, Any]:
@@ -649,7 +665,8 @@ def remove_cleanup_tree(
         remove_tree(_target_in_scope(target, scope), state, proof["entries"], before_withdrawal=before_withdrawal)
     else:
         remove_reference(
-            target, state, scope=scope, expected_posix_tree_permissions=proof["entries"], before_withdrawal=before_withdrawal,
+            target, state, scope=scope, expected_posix_tree_permissions=proof["entries"],
+            expected_posix_tree_provenance=proof["provenance"], before_withdrawal=before_withdrawal,
         )
 
 

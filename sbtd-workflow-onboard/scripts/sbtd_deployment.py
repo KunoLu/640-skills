@@ -202,9 +202,21 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
             and not any(target.parent.is_relative_to(home) for home in omp_homes)
         ):
             _fail("scope-conflict", "the MCP resource leaves the sealed OMP agent directory")
-        inputs = {Path(reference["path"]) for reference in declaration["inputs"]}
-        if not all(target.with_name(name) in inputs for name in ("config.yml", "config.yaml", ".mcp.json")):
+        inputs = {Path(reference["path"]): reference["state"]["type"] for reference in declaration["inputs"]}
+        if any(
+            inputs.get(target.with_name(name)) not in {"file", "absent"}
+            for name in ("config.yml", "config.yaml", ".mcp.json")
+        ) or any(
+            inputs.get(target.with_name(name)) != "absent" for name in (".env", "settings.json")
+        ):
             _fail("scope-conflict", "the archived OMP inputs must bind the selected MCP siblings")
+        for root in map(Path, roots):
+            # rc.2 snapshotted these even when the corresponding provider was disabled.
+            if any(inputs.get(root / relative) not in {"file", "absent"} for relative in (
+                ".codex/config.toml", ".claude/.mcp.json", ".claude/mcp.json", ".claude/settings.json",
+                ".omp/config.yml", ".omp/config.yaml", ".omp/settings.json", ".omp/mcp.json", ".omp/.mcp.json",
+            )):
+                _fail("scope-conflict", "the archived OMP inputs do not cover every selected project's sources")
     # Check the recorded rules and installation sources without reading an old package.
     package = Path(policy["path"]).parent.parent
     tuple(contracts.archived_installation_references(payload, package))
@@ -532,14 +544,14 @@ def _installation_templates(
     return selected
 
 
-def _require_skill_targets_outside_history(roots: Iterable[str], targets: Iterable[Path]) -> None:
+def _require_deploy_targets_outside_history(roots: Iterable[str], targets: Iterable[Path]) -> None:
     from sbtd_retirement_paths import HISTORY_DIRS
     from sbtd_upgrade_paths import paths_overlap
 
     history = [Path(root) / name for root in roots for name in HISTORY_DIRS]
     for target in targets:
         if any(target.is_relative_to(path) or paths_overlap(target, path) for path in history):
-            _fail("scope-conflict", "a Skill deployment target overlaps a retained graph path")
+            _fail("scope-conflict", "a deployment target overlaps a retained graph path")
 
 
 def attach_deployment(
@@ -697,9 +709,7 @@ def attach_deployment(
             and operation["selector"] == "pause-legacy-routing"
         }
         templates = _installation_templates(roots, omp_agents_target=omp_agents_target)
-        _require_skill_targets_outside_history(
-            roots, (item.target for item in templates if item.kind == "dir"),
-        )
+        _require_deploy_targets_outside_history(roots, (item.target for item in templates))
         for selected in templates:
             target = selected.target
             source = {"path": str(selected.source), "state": snapshot(selected.source)}
@@ -768,6 +778,13 @@ def attach_deployment(
                     "dependent_projects": roots,
                 }
             )
+    _require_deploy_targets_outside_history(
+        roots,
+        (
+            Path(op["target"]) for project in payload["projects"]
+            for op in project["private_operations"] if op["phase"] == "deploy"
+        ),
+    )
     payload["shared_operations"].extend(shared)
     payload["shared_roots"].sort(key=lambda record: record["path"])
     for project in payload["projects"]:
@@ -877,6 +894,24 @@ def _require_proven_input_changes(
                 "state-conflict",
                 "the sealed OMP configuration sources have drifted",
             )
+
+
+def _require_current_omp_inputs(
+    payload: Mapping[str, Any], stage_results: Mapping[str, Mapping[str, Any]] | None
+) -> None:
+    declaration = payload["deployment"]
+    if declaration is None or (declaration["mode"], declaration["platform"]) != ("init", "omp"):
+        return
+    from onboard import user_home
+    from sbtd_omp_sources import discover_omp_sources
+
+    sealed = declaration["inputs"]
+    discovered = discover_omp_sources(
+        [Path(project["root"]) for project in payload["projects"]],
+        home=user_home(), environ=os.environ, input_paths={entry["path"] for entry in sealed},
+    )["inputs"]
+    if sealed != discovered:
+        _require_proven_input_changes(payload, sealed, discovered, stage_results)
 
 
 def _cleanup_safe_input_drift(
@@ -1195,6 +1230,7 @@ def validate_deployment_declarations(
     platform = _deployment_platform(declaration, shared=bool(shared_deploy))
     if legacy:
         reject_legacy_execution(payload)
+    _require_deploy_targets_outside_history(roots, (Path(op["target"]) for op in all_deploy))
     # Even a zero-write deployment cannot omit a signed or required template install.
     _check_project_agents_declarations(payload)
     shared = shared_deploy
@@ -1214,32 +1250,17 @@ def validate_deployment_declarations(
         _fail(
             "scope-conflict", "shared deployment requires the complete selected batch"
         )
-    _require_skill_targets_outside_history(
-        roots, (Path(op["target"]) for op in shared if op["change"]["kind"] == "copy-directory"),
-    )
-    discovered = None
-    if platform == "omp":
+    if cleanup_only and platform == "omp":
         from onboard import user_home
         from sbtd_omp_sources import discover_omp_sources
 
         discovered = discover_omp_sources(
-            [Path(root) for root in roots], home=user_home(), environ=os.environ
-        )
-        if declaration["inputs"] != discovered["inputs"]:
-            if cleanup_only:
-                ignored = _cleanup_safe_input_drift(
-                    payload,
-                    declaration["inputs"],
-                    discovered["inputs"],
-                    stage_results,
-                )
-            else:
-                _require_proven_input_changes(
-                    payload,
-                    declaration["inputs"],
-                    discovered["inputs"],
-                    stage_results,
-                )
+            [Path(root) for root in roots], home=user_home(), environ=os.environ,
+        )["inputs"]
+        if declaration["inputs"] != discovered:
+            ignored = _cleanup_safe_input_drift(payload, declaration["inputs"], discovered, stage_results)
+    else:
+        _require_current_omp_inputs(payload, stage_results)
     omp_agents_target = _omp_agents_template_target(platform)
     templates = {
         str(operation.target): operation
@@ -1906,6 +1927,8 @@ def save_deployment_evidence(
         for project in evidence["payload"]["projects"]:
             for reference in project["report_refs"]:
                 _check_reference(reference)
+    if has_success:
+        _require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
     for reference in (*provenance, *context.no_touch_refs):
         _check_reference(reference)
     _require_deployment_inputs_unchanged(context)
@@ -2226,9 +2249,8 @@ def execute_migration_deployment(
             "a different observer cannot retry unfinished reconciled deployment writes",
         )
     _require_deployment_inputs_unchanged(context)
-    _require_skill_targets_outside_history(
-        (project["root"] for project in projects),
-        (Path(op["target"]) for op in operations if op["change"]["kind"] == "copy-directory"),
+    _require_deploy_targets_outside_history(
+        (project["root"] for project in projects), (Path(op["target"]) for op in operations),
     )
     _require_disjoint_evidence_path(context.output_path, context.smoke_dirs.values())
     _check_smoke_directories((

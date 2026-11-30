@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -41,6 +42,8 @@ from sbtd_migration_files import (
     _posix_tree_permissions,
     _preflight_posix_tree_permissions,
     _restore_posix_directory,
+    _snapshot_darwin_file_provenance,
+    _snapshot_posix_tree_permissions,
     _tree_entries,
     assert_private_file,
     backup_reference,
@@ -63,6 +66,7 @@ def _fail(code: str, message: str) -> NoReturn:
     raise contracts.ContractError(code, message, exit_code=2)
 
 _SELECTION_KEYS = {"host", "configs", "projects", "vault", "retiring_launchers"}
+_RESET_OBSERVATION_KEYS = {"replacement_roots", "observation_roots"}
 _EVIDENCE_KEYS = {
     "descriptor": frozenset({"kind", "path"}),
     "operation-results": frozenset({"kind", "path"}),
@@ -116,6 +120,10 @@ _POSIX_TREE_UNPROVEN = (
     "POSIX directory replay requires proven owner, group and mode for every entry. "
     "Preserve the originals and private backups."
 )
+_DARWIN_METADATA_UNPROVEN = (
+    "Cleanup cannot prove that native metadata, including resource forks, can be preserved. "
+    "Keep the originals and preview again after resolving the metadata."
+)
 _CLOSED_EXECUTION = (
     "Rollback closed this cleanup plan or an overlapping target. "
     "Preview and confirm a fresh plan after proven rollback."
@@ -126,7 +134,7 @@ _RETIREMENT_JOURNAL_PENDING = (
     "Preserve the private receipt and retry this confirmed plan with --cleanup-receipt."
 )
 _ROLLBACK_LAUNCHER_CONFLICT = (
-    "A registration's previously available Graft launcher is no longer available. "
+    "A registration's Graft launcher availability changed or cannot be proved. "
     "Keep the registration retired and preserve its private original."
 )
 _PREFLIGHT_REFUSALS = {
@@ -145,6 +153,9 @@ _PREFLIGHT_REFUSALS = {
     "posix-ownership-unproven": "POSIX owner, group or mode cannot be replayed without elevation.",
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
     "posix-tree-permissions-unproven": _POSIX_TREE_UNPROVEN,
+    "tree-permissions-unproven": _DARWIN_METADATA_UNPROVEN,
+    "descendant-modes-unproven": "Directory rollback lacks bound descendant modes; preserve the private backups.",
+    "legacy-cleanup-rollback-unproven": "Historical cleanup receipts only support forward retry. Preserve the private backups.",
 }
 
 
@@ -293,7 +304,7 @@ def _inspect_selections(
 ) -> dict[str, Any]:
     if (
         not isinstance(selections, Mapping) or not _SELECTION_KEYS <= selections.keys()
-        or selections.keys() - _SELECTION_KEYS - {"replacement_roots"}
+        or selections.keys() - _SELECTION_KEYS - _RESET_OBSERVATION_KEYS
     ):
         _fail("invalid-argument", "retirement selections are not the closed domain")
     host = selections["host"]
@@ -302,10 +313,12 @@ def _inspect_selections(
     configs = selections["configs"]
     projects = selections["projects"]
     launchers = selections["retiring_launchers"]
+    observations = selections.get("observation_roots", projects)
     if (
         not isinstance(configs, list)
         or not isinstance(projects, list)
         or not isinstance(launchers, list)
+        or not isinstance(observations, list)
     ):
         _fail("invalid-argument", "retirement selections are not the closed domain")
     copied_configs = []
@@ -327,6 +340,8 @@ def _inspect_selections(
         "retiring_launchers": [str(_owned_path(item)) for item in launchers],
         **({"replacement_roots": _bound_replacement_roots(selections["replacement_roots"], vault)}
            if "replacement_roots" in selections else {}),
+        **({"observation_roots": list(dict.fromkeys(str(_owned_path(item)) for item in observations))}
+           if "observation_roots" in selections else {}),
     }
 
 
@@ -847,19 +862,32 @@ def _registration_footprint_overlap(
             if _lstat(location) is None:
                 continue
             for target, item, resource, resources in footprint:
-                if path_contains(location.parent, target) or path_contains(target.parent, location):
+                if path_contains(target.parent, location):
                     return True
-                if not _same_entry(location, target):
+                nested = path_contains(location.parent, target)
+                if not nested and not _same_entry(location, target):
                     continue
                 if name in shared or str(location) in shared or str(location) != name or name not in project_codex:
                     return True
                 role, root = project_codex[name]
-                if resource is None or resource["path"] != name or item["root"] != str(root):
+                leaf = resource
+                if resource is None or item["root"] != str(root):
                     return True
-                if name not in checked:
-                    if not _vendor_codex_leaf_safe(path, role, resource, resources, root, environ):
+                if nested:
+                    # Trellis 0.6.17 only rmdir's this managed parent after
+                    # its direct removals. It cannot consume preserved data.
+                    if resource["kind"] != "vendor-prune-dir" or str(target) != str(root / ".codex"):
                         return True
-                    checked.add(name)
+                    leaf = resources.get(name)
+                    if leaf is None or leaf["kind"] != "vendor-delete":
+                        return True
+                key = name, item["trellis"]["prepared_id"]
+                if leaf["path"] != name:
+                    return True
+                if key not in checked:
+                    if not _vendor_codex_leaf_safe(path, role, leaf, resources, root, environ):
+                        return True
+                    checked.add(key)
     return False
 
 
@@ -1015,6 +1043,82 @@ def _seal_candidates(detected: Mapping[str, Any]) -> dict[str, Any]:
     return {"candidates": candidates, "blocked": detected["blocked"]}
 
 
+def _observe_cleanup_darwin_metadata(
+    target: Path, state: Mapping[str, Any], *, for_withdrawal: bool, allow_hardlinks: bool = True,
+) -> str | dict[str, Any] | None:
+    if state["type"] == "file":
+        return _snapshot_darwin_file_provenance(target, state, allow_hardlinks=allow_hardlinks)
+    if state["type"] == "directory":
+        current, permissions, provenance = _snapshot_posix_tree_permissions(
+            target, for_withdrawal=for_withdrawal,
+        )
+        if current != state:
+            _fail("state-conflict", "cleanup tree differs from the sealed byte state")
+        return _cleanup_darwin_tree_mark(permissions, provenance)
+    _fail("state-conflict", "cleanup has no original native metadata to preserve")
+
+
+def _cleanup_darwin_tree_mark(permissions: Mapping[str, list[int]], provenance: Mapping[str, str]) -> dict[str, Any]:
+    return {
+        "provenance": provenance,
+        # A private copy need not share the original's owner. Replay uses
+        # the original's separately sealed owner and group.
+        "mode_digest": _digest({name: stat.S_IMODE(value[2]) for name, value in permissions.items()}),
+    }
+
+
+def _seal_cleanup_darwin_metadata(candidates: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    marks = {}
+    for item in candidates:
+        resources = (
+            _vendor_resources(item) if item["kind"] == "trellis-uninstall"
+            else {item["path"]: item}
+        )
+        for name, resource in resources.items():
+            if resource["before"]["type"] == "absent":
+                continue  # No original exists to copy or restore.
+            mark = _observe_cleanup_darwin_metadata(
+                Path(name), resource["before"], for_withdrawal=True,
+            )
+            if name in marks and marks[name] != mark:
+                _fail("state-conflict", "overlapping cleanup operations disagree on native metadata")
+            marks[name] = mark
+    return marks
+
+
+def _bound_cleanup_darwin_metadata(
+    plan: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]], *, legacy_retry: bool = False,
+) -> Mapping[str, Any] | None:
+    if sys.platform != "darwin":
+        return None
+    payload = plan["payload"]
+    if "darwin_metadata_before" not in payload and (legacy_retry or not candidates):
+        return None
+    marks = payload.get("darwin_metadata_before")
+    if not isinstance(marks, Mapping) or marks.keys() != _cleanup_effect_paths(candidates):
+        _fail("tree-permissions-unproven", _DARWIN_METADATA_UNPROVEN)
+    return marks
+
+
+def _check_cleanup_darwin_metadata(
+    target: Path, state: Mapping[str, Any], marks: Mapping[str, Any] | None, *,
+    source: str | None = None, for_withdrawal: bool = True, backup: bool = False,
+) -> Any:
+    if sys.platform != "darwin" or state["type"] == "absent":
+        return None
+    key = str(target) if source is None else source
+    observed = _observe_cleanup_darwin_metadata(
+        target, state, for_withdrawal=for_withdrawal, allow_hardlinks=not backup,
+    )
+    if marks is not None and (key not in marks or observed != marks[key]):
+        _fail("backup-conflict" if backup else "tree-permissions-unproven", _DARWIN_METADATA_UNPROVEN)
+    return observed
+
+
+def _darwin_file_options(marks: Mapping[str, Any] | None, path: str) -> dict[str, Any]:
+    return {} if marks is None else {"expected_darwin_provenance": (marks[path],)}
+
+
 def plan_cleanup_legacy(
     roots: Sequence[Path],
     backup_root: Path,
@@ -1117,7 +1221,15 @@ def plan_cleanup_legacy(
     elif any(item["reason"] == "vendor-mode-unproven" for item in _blocked(payload)):
         retirement_block = _VENDOR_MODE_UNPROVEN
     else:
-        retirement_block = _cleanup_retirement_block(plan, view, environ)
+        if sys.platform == "darwin":
+            try:
+                payload["darwin_metadata_before"] = _seal_cleanup_darwin_metadata(candidates)
+            except contracts.ContractError as error:
+                if error.code != "tree-permissions-unproven":
+                    raise
+                retirement_block = _DARWIN_METADATA_UNPROVEN
+        if retirement_block is None:
+            retirement_block = _cleanup_retirement_block(plan, view, environ)
         if retirement_block is not None:
             payload["graftRetirement"]["blocked"] = True
     if retirement_block is None:
@@ -1217,7 +1329,8 @@ def _cleanup_execution_lock(vault: Path, key: str) -> Iterator[None]:
 
 @contextmanager
 def _locked_cleanup_plan(
-    plan_path: Path, confirmation: str | None, phase: str,
+    plan_path: Path, confirmation: str | None, phase: str, *,
+    before_lock: Callable[[Mapping[str, Any], Path], None] | None = None,
 ) -> Iterator[tuple[dict[str, Any], Path]]:
     plan = _read_document(plan_path, "plan_id")
     vault = require_private_directory(plan_path.parent)
@@ -1229,7 +1342,12 @@ def _locked_cleanup_plan(
             "confirm the sealed plan_id; a composed confirmation digest is not a rollback id"
             if phase == "rollback" else "confirm this plan_id before cleanup",
         )
-    with _cleanup_execution_lock(vault, _rollback_key(plan)):
+    key = _rollback_key(plan)
+    if before_lock is not None:
+        if _lstat(vault / f"cleanup-legacy-lock-{key}") is not None:
+            _fail("cleanup-plan-busy", _CLEANUP_BUSY)
+        before_lock(plan, vault)
+    with _cleanup_execution_lock(vault, key):
         if not _retirement()._same_value(_read_document(plan_path, "plan_id"), plan):
             _fail("binding-violation", "cleanup plan changed while acquiring its lock")
         yield plan, vault
@@ -1472,10 +1590,11 @@ def _validate_scope(
     *,
     legacy_retry: bool = False,
     rehearse_permissions: bool = False,
+    darwin_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     payload = plan["payload"]
     if payload.get("purpose") == "retirement-reset":
-        _validate_retirement(plan, done, environ)
+        _validate_retirement(plan, done, environ, darwin_metadata=darwin_metadata)
         return
     vault = require_private_directory(Path(payload["backup_root"]))
     _validate_cleanup_paths(plan, vault, environ, legacy_retry=legacy_retry)
@@ -1528,17 +1647,24 @@ def _validate_scope(
         # expected_after a successful vendor transition recorded for them.
         completed = done.get(path)
         if completed is not None:
-            _retired_matches(completed, check_mode=not legacy_retry or "mode_after" in completed)
+            _retired_matches(
+                completed, check_mode=not legacy_retry or "mode_after" in completed,
+                darwin_metadata=darwin_metadata,
+            )
             continue
         if candidate["kind"] == "trellis-uninstall":
             _preflight_vendor(
                 candidate, vault, legacy_retry=legacy_retry, rehearse_permissions=rehearse_permissions,
+                darwin_metadata=darwin_metadata,
             )
         advance = progressed.get(path)
         allowed = advance["after"] if advance is not None else candidate["before"]
         if snapshot(Path(path)) != allowed:
             _fail("state-conflict", "cleanup target changed after plan or prior receipt")
-    _recheck_graft(plan, purpose="cleanup", done=done, progressed=progressed, environ=environ)
+    _recheck_graft(
+        plan, purpose="cleanup", done=done, progressed=progressed, environ=environ,
+        darwin_metadata=darwin_metadata,
+    )
 
 
 def _graft_index(plan: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1610,7 +1736,7 @@ def _bound_reset_selections(
     graft = payload.get("graftRetirement") or {}
     if (
         not isinstance(stored, dict) or stored != graft.get("selections")
-        or not _SELECTION_KEYS <= stored.keys() or stored.keys() - _SELECTION_KEYS - {"replacement_roots"}
+        or not _SELECTION_KEYS <= stored.keys() or stored.keys() - _SELECTION_KEYS - _RESET_OBSERVATION_KEYS
     ):
         _fail("binding-violation", "retirement selections are not bound to the plan")
     if stored.get("vault") != str(vault):
@@ -1645,6 +1771,11 @@ def _bound_reset_selections(
     projects = _bound_projects(stored.get("projects"), vault, _protected_homes(home, environ))
     if projects != stored.get("projects"):
         _fail("scope-conflict", "retirement project selection is not the active domain")
+    if "observation_roots" in stored and (
+        _bound_projects(stored["observation_roots"], vault, _protected_homes(home, environ)) != stored["observation_roots"]
+        or not set(projects) <= set(stored["observation_roots"])
+    ):
+        _fail("scope-conflict", "retirement observation roots do not cover the selected writable projects")
     reserved = set(active.values())
     if "omp-mcp" in active:
         reserved.add(str(Path(active["omp-mcp"]).with_name(".mcp.json")))
@@ -1709,6 +1840,7 @@ def _recheck_graft(
     done: Mapping[str, Any],
     progressed: Mapping[str, Any] | None = None,
     environ: Mapping[str, str],
+    darwin_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     """Compare the sealed candidate to a fresh inspection. Do not adopt the fresh one."""
     payload = plan["payload"]
@@ -1747,7 +1879,9 @@ def _recheck_graft(
     for item in _all_candidates(plan):
         path = item["path"]
         if _graft_candidate(item) is not None and path in done:
-            _preflight_restore_row(done[path], item, vault, allowed, rehearse_permissions=False)
+            _preflight_restore_row(
+                done[path], item, vault, allowed, rehearse_permissions=False, darwin_metadata=darwin_metadata,
+            )
     if purpose == "reset":
         from sbtd_onboard_retirement import _onboard_retirement_view
 
@@ -1806,12 +1940,13 @@ def _validate_retirement_plan(plan: Mapping[str, Any], vault: Path) -> None:
 
 
 def _validate_retirement(
-    plan: Mapping[str, Any], done: Mapping[str, Any], environ: Mapping[str, str]
+    plan: Mapping[str, Any], done: Mapping[str, Any], environ: Mapping[str, str],
+    *, darwin_metadata: Mapping[str, Any] | None,
 ) -> None:
     vault = require_private_directory(Path(plan["payload"]["backup_root"]))
     _validate_retirement_plan(plan, vault)
     _check_candidate_paths(plan, vault)
-    _recheck_graft(plan, purpose="reset", done=done, environ=environ)
+    _recheck_graft(plan, purpose="reset", done=done, environ=environ, darwin_metadata=darwin_metadata)
     for candidate in _all_candidates(plan):
         if candidate["path"] not in done and snapshot(Path(candidate["path"])) != candidate["before"]:
             _fail("state-conflict", "retirement target changed after the plan")
@@ -1942,6 +2077,7 @@ def _preflight_vendor(
     rehearse_permissions: bool = False,
     descendant_modes: Mapping[str, str] | None = None,
     composed: Mapping[str, Mapping[str, Any]] | None = None,
+    darwin_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     resources = _vendor_resources(candidate)
     mode_bound = not (legacy_retry and "vendor_modes_before" not in candidate)
@@ -1956,6 +2092,7 @@ def _preflight_vendor(
             _fail("state-conflict", "a vendor target changed after its pre-state was recorded")
         if path in tree_permissions:
             _check_tree_permissions(target, tree_permissions[path])
+        _check_cleanup_darwin_metadata(target, resource["before"], darwin_metadata)
         subtree = {}
         if descendant_modes is not None and path in descendant_modes:
             digest = descendant_modes[path]
@@ -1968,17 +2105,21 @@ def _preflight_vendor(
                 "before": resource["before"], "mode_before": modes.get(path),
                 "backup_ref": {"path": str(backup), "state": resource["before"]},
                 **subtree,
-            }, vault, target, check_mode=mode_bound)
+            }, vault, target, check_mode=mode_bound, darwin_metadata=darwin_metadata)
         if path in owners:
             _posix_live_file(target, modes[path], owners[path])
-            if require_backups or rehearse_permissions:
-                preflight_posix_permissions(target, _posix_owner(owners[path]), int(modes[path], 8))
+            if rehearse_permissions:
+                preflight_posix_permissions(
+                    target, _posix_owner(owners[path]), int(modes[path], 8),
+                    **_darwin_file_options(darwin_metadata, path),
+                )
         if composed is not None and path in composed:
             _retirement()._candidate_stat(composed[path], target)
 
 
 def _vendor_transitions(
     candidate: Mapping[str, Any], row: Mapping[str, Any], vault: Path, *, legacy_retry: bool = False,
+    darwin_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Per-path effects of a succeeded vendor uninstall, bound to the plan.
     The receipt's vendor outcome proves a transition only when it is bound to
@@ -2083,7 +2224,7 @@ def _vendor_transitions(
             transition["descendant_modes_digest_before"] = descendant_modes[path]
         if path in tree_permissions:
             transition["posix_tree_permissions_before"] = tree_permissions[path]
-        _preflight_backup(transition, vault, Path(path), check_mode=mode_bound)
+        _preflight_backup(transition, vault, Path(path), check_mode=mode_bound, darwin_metadata=darwin_metadata)
         transitions[path] = transition
     if len(transitions) != len(resources):
         _fail("binding-violation", "receipt vendor outcome omits a prepared path")
@@ -2092,7 +2233,7 @@ def _vendor_transitions(
 
 def _retirement_options(
     item: Mapping[str, Any], plan_id: str, index: int, vault: Path,
-    advance: Mapping[str, Any] | None = None,
+    advance: Mapping[str, Any] | None = None, *, darwin_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     path = Path(item["path"])
     graft = _graft_candidate(item)
@@ -2107,6 +2248,7 @@ def _retirement_options(
             **item["before"], "mode": graft["mode"],
             **({"windows_acl_digest": graft["windows_acl_digest"]} if os.name == "nt" else {}),
             **({"posix_owner": graft["posix_owner"]} if os.name == "posix" else {}),
+            **({"darwin_provenance": darwin_metadata[str(path)]} if darwin_metadata is not None else {}),
         },
         "receipt_path": vault / plan_id / "retirement" / f"{index:03d}.json",
         "backup_path": backup_path,
@@ -2152,6 +2294,8 @@ def _composed_retirement(
         }
         binding["publication"] = publication
         binding["mode_after"] = publication["mode_before"]
+        if "darwin_provenance" in binding:
+            publication = {**publication, "darwin_provenance": binding["darwin_provenance"]}
     if intent is not None and intent["identity_before"] != identity:
         _fail("binding-violation", "composed retirement intent does not match the approved file identity")
     if advance is not None and intent is not None and completed is None:
@@ -2176,16 +2320,11 @@ def _composed_retirement(
         save_document(intent_path, document, private_root=vault)
         if not module._same_value(module._optional_document(intent_path, vault), document):
             _fail("binding-violation", "saved retirement intent differs from the sealed transition")
-    committed = False
     measured = None
 
     def on_commit(observation: os.stat_result | str) -> None:
         nonlocal measured
-        if not module._is_windows_commit_identity(observation):
-            _fail("state-conflict", "Windows retirement publication lacks its verified object identity")
-        measured = module._save_retirement_completion(
-            module._completion_body(intent, observation), receipt, vault, save_document,
-        )
+        measured = module._committed_retirement(intent, observation, receipt, vault, save_document)
 
     try:
         if not module._original_matches(target, publication, identity):
@@ -2195,14 +2334,21 @@ def _composed_retirement(
         if os.name == "nt":
             guard.update(windows_permissions=retained, windows_mode=int(mode, 8), on_commit=on_commit)
         elif os.name == "posix":
-            guard["posix_owner"] = _posix_owner(publication["posix_owner"])
-        if before_write is not None:
+            guard.update(posix_owner=_posix_owner(publication["posix_owner"]), on_commit=on_commit)
+        darwin_options = module._darwin_write_options(binding)
+        if darwin_options:
+            def recheck_preservation() -> None:
+                if before_write is not None:
+                    before_write()
+                module._verified_backup(binding, vault, target)
+
+            guard.update(darwin_options, before_publish=recheck_preservation)
+        elif before_write is not None:
             guard["before_publish"] = before_write
         write_file(target, content, publication["before"], scope=options["scope"], **guard)
-        committed = True
-        if os.name == "nt" and measured is None:
-            _fail("retirement-interrupted", "Windows retirement has no native publication witness")
-        body = measured["completion_body"] if measured is not None else module._completion_body(intent)
+        if measured is None:
+            _fail("retirement-interrupted", "retirement has no native publication witness")
+        body = measured["completion_body"]
         if not module._matches_after(target, body):
             _fail("state-conflict", "composed retirement did not preserve its intended bytes and permissions")
     except (contracts.ContractError, OSError) as error:
@@ -2215,7 +2361,7 @@ def _composed_retirement(
                 "operation-failed", "retirement publication succeeded but cleanup failed",
                 exit_code=3, details=details,
             ) from error
-        writes = 1 if committed else 0 if module._original_matches(target, publication, identity) else None
+        writes = 0 if module._original_matches(target, publication, identity) else None
         details = {**(getattr(error, "details", None) or {}), "writes": writes, "retirement_intent": str(intent_path)}
         if isinstance(error, contracts.ContractError):
             error.details = details
@@ -2223,9 +2369,7 @@ def _composed_retirement(
         raise contracts.ContractError(
             "operation-failed", "composed retirement could not prove its outcome", exit_code=3, details=details,
         ) from error
-    if measured is not None:
-        return measured
-    return module._save_retirement_completion(body, receipt, vault, save_document)
+    return measured
 
 
 def _completed_retirement(
@@ -2242,7 +2386,7 @@ def _completed_retirement(
         **{key: outcome[key] for key in ("before", "after", "mode_before", "mode_after", "backup_ref")},
         **{key: outcome[key] for key in (
             "retirement_completion", "windows_acl_digest", "windows_acl_digest_after",
-            "windows_identity_after",
+            "windows_identity_after", "posix_identity_after",
             "posix_owner", "posix_owner_after",
         ) if key in outcome},
     }
@@ -2340,6 +2484,7 @@ def _completed_cleanup_transitions(
     if required["status"] != "cleaned":
         _fail("binding-violation", "standalone retirement requires a completed apply receipt for this plan")
     candidates = _all_candidates(plan)
+    darwin_metadata = _bound_cleanup_darwin_metadata(plan, candidates)
     rows = _recorded_cleanup_rows(plan, receipt, candidates)
     rollback_key = _rollback_key(plan)
     _require_open_execution(vault, rollback_key)
@@ -2350,7 +2495,7 @@ def _completed_cleanup_transitions(
     for index, candidate in enumerate(candidates):
         if candidate["kind"] != "graft-retire":
             continue
-        options = _retirement_options(candidate, plan["plan_id"], index, vault)
+        options = _retirement_options(candidate, plan["plan_id"], index, vault, darwin_metadata=darwin_metadata)
         journal = options["receipt_path"]
         row = rows[candidate["path"]]
         # A measured completion must be in its own durable journal.
@@ -2439,6 +2584,7 @@ def inspect_standalone_retirement(
 def _previous_receipt(
     path: Path | None, plan: Mapping[str, Any], vault: Path, environ: Mapping[str, str],
     *, legacy_retry: bool = False, require_receipt_scope: bool = False,
+    darwin_metadata: Mapping[str, Any] | None = None,
 ):
     candidates = _all_candidates(plan)
     by_path = {item["path"]: item for item in candidates}
@@ -2475,7 +2621,9 @@ def _previous_receipt(
             standalone and row is not None and row["status"] == "succeeded" and "retirement_plan_id" not in row
         ):
             advance = progressed.get(target)
-            options = _retirement_options(candidate, plan["plan_id"], index, vault, advance)
+            options = _retirement_options(
+                candidate, plan["plan_id"], index, vault, advance, darwin_metadata=darwin_metadata,
+            )
             completion = row.get("retirement_completion") if row else None
             try:
                 if standalone:
@@ -2497,7 +2645,10 @@ def _previous_receipt(
                     # durable receipt. Preserve the original receipt row.
                     measured["retirement_completion"] = row["retirement_completion"]
                 if row is not None and "publication_error" in row:
-                    if "windows_identity_after" not in measured or not isinstance(row["publication_error"], str):
+                    if (
+                        not {"windows_identity_after", "posix_identity_after"} & measured.keys()
+                        or not isinstance(row["publication_error"], str)
+                    ):
                         _fail("binding-violation", "retirement disposal error has no verified publication")
                     measured.update({
                         key: row[key] for key in ("publication_error", "retained_refs") if key in row
@@ -2519,6 +2670,7 @@ def _previous_receipt(
             _preflight_backup(
                 row, vault, Path(target),
                 check_mode=not legacy_retry or row.get("mode_before") is not None,
+                darwin_metadata=darwin_metadata,
             )
         if row["status"] == "succeeded":
             advance = progressed.get(row["path"])
@@ -2558,7 +2710,9 @@ def _previous_receipt(
             done[row["path"]] = row
             progressed.pop(row["path"], None)
             if candidate["kind"] == "trellis-uninstall":
-                transitions = _vendor_transitions(candidate, row, vault, legacy_retry=legacy_retry)
+                transitions = _vendor_transitions(
+                    candidate, row, vault, legacy_retry=legacy_retry, darwin_metadata=darwin_metadata,
+                )
                 vendor_rows[row["path"]] = transitions
                 for resource_path, transition in transitions.items():
                     if resource_path == row["path"]:
@@ -2600,7 +2754,7 @@ def _previous_receipt(
                 "vendor side effects require reconciliation before retry",
             )
     for transition in progressed.values():
-        _retired_matches(transition, check_mode="mode_after" in transition)
+        _retired_matches(transition, check_mode="mode_after" in transition, darwin_metadata=darwin_metadata)
     return results, done, progressed, vendor_rows, previous
 
 
@@ -2659,11 +2813,16 @@ def _rejection(phase: str, reason: str, code: int = 2):
 
 def _preflight_ordinary_posix_file(
     path: Path, advance: Mapping[str, Any] | None, *, legacy_retry: bool,
+    darwin_metadata: Mapping[str, Any] | None,
 ) -> tuple[str, list[int]] | None:
     if advance is not None and advance["after"]["type"] == "absent":
         mode, owner = advance.get("mode_before"), advance.get("posix_owner")
         if not legacy_retry or mode is not None or owner is not None:
-            preflight_posix_permissions(path, _posix_owner(owner), int(mode, 8))
+            preflight_posix_permissions(
+                path, _posix_owner(owner), int(mode, 8), **_darwin_file_options(darwin_metadata, str(path)),
+            )
+        elif darwin_metadata is not None:
+            preflight_posix_permissions(path, None, None, **_darwin_file_options(darwin_metadata, str(path)))
         # An rc.2 transition without metadata permits forward creation, not permission replay.
         return None
     observed = _posix_live_file(
@@ -2672,7 +2831,7 @@ def _preflight_ordinary_posix_file(
     )
     mode = stat.S_IMODE(observed.st_mode)
     owner = (observed.st_uid, observed.st_gid)
-    preflight_posix_permissions(path, owner, mode)
+    preflight_posix_permissions(path, owner, mode, **_darwin_file_options(darwin_metadata, str(path)))
     return f"{mode:04o}", list(owner)
 
 
@@ -2711,6 +2870,106 @@ def _cleanup_apply_result(plan, receipt, destination, *, writes=False, retained=
     return envelope, 0 if status == "cleaned" else 3
 
 
+def _cleanup_apply_receipt(
+    plan: Mapping[str, Any], vault: Path, candidates: Sequence[Mapping[str, Any]], receipt_path: Path | None,
+) -> Path | None:
+    if receipt_path is None and (not candidates or _lstat(vault / plan["plan_id"]) is not None):
+        complete = max(
+            (entry for entry in _cleanup_receipts(vault, plan["plan_id"]) if entry[1]["payload"]["status"] == "cleaned"),
+            key=lambda entry: entry[2], default=None,
+        )
+        if complete is not None:
+            return complete[0]
+    return receipt_path
+
+
+def _preflight_darwin_apply(
+    plan: Mapping[str, Any], vault: Path, candidates: Sequence[Mapping[str, Any]],
+    done: Mapping[str, Any], progressed: Mapping[str, Any], sealed: Mapping[str, Any] | None,
+) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
+    """Prove native originals without a lock, staging write or manufactured history."""
+    if sys.platform != "darwin":
+        return None, {}
+    current = {}
+    retry_trees = {}
+    for index, item in enumerate(candidates):
+        path = item["path"]
+        if path in done:
+            current[path] = _retired_matches(done[path], check_mode=False, darwin_metadata=sealed)
+            continue
+        advance = progressed.get(path)
+        if advance is not None:
+            mark = _preflight_backup(
+                advance, vault, Path(path), check_mode="mode_before" in advance, darwin_metadata=sealed,
+            )
+            _check_cleanup_darwin_metadata(Path(path), advance["after"], {path: mark}, for_withdrawal=False)
+            current[path] = mark
+            continue
+        vendor = item["kind"] == "trellis-uninstall"
+        resources = _vendor_resources(item) if vendor else {path: item}
+        for vendor_index, (name, resource) in enumerate(resources.items()):
+            target = Path(name)
+            before = resource["before"]
+            if sealed is None and not vendor and before["type"] == "directory":
+                # Observation for this removal only, never historical replay authority.
+                state, permissions, provenance = _snapshot_posix_tree_permissions(target, for_withdrawal=True)
+                if state != before:
+                    _fail("state-conflict", "pending cleanup directory changed since planning")
+                mark = _cleanup_darwin_tree_mark(permissions, provenance)
+                retry_trees[name] = permissions, provenance
+            else:
+                mark = _check_cleanup_darwin_metadata(target, before, sealed)
+            if name in current and current[name] != mark:
+                _fail("state-conflict", "overlapping cleanup operations disagree on native metadata")
+            current[name] = mark
+            backup = (
+                _vendor_backup_path(vault, item, vendor_index) if vendor
+                else vault / plan["plan_id"] / "cleanup" / f"{index:03d}"
+            )
+            if _lstat(_canonical(backup)) is not None:
+                _preflight_backup({
+                    "before": before, "mode_before": _mode_text(target),
+                    "backup_ref": {"path": str(backup), "state": before},
+                }, vault, target, darwin_metadata=current)
+    return sealed if sealed is not None else current, retry_trees
+
+
+def _check_darwin_apply_before_lock(
+    plan: Mapping[str, Any], vault: Path, receipt_path: Path | None, environ: Mapping[str, str],
+) -> None:
+    _require_open_execution(vault, _rollback_key(plan))
+    candidates = _all_candidates(plan)
+    receipt_path = _cleanup_apply_receipt(plan, vault, candidates, receipt_path)
+    legacy_retry = receipt_path is not None and "graftRetirement" not in plan["payload"]
+    if plan["payload"].get("purpose") == "retirement-reset":
+        _validate_retirement_plan(plan, vault)
+        _check_candidate_paths(plan, vault)
+    else:
+        _validate_cleanup_paths(plan, vault, environ, legacy_retry=legacy_retry)
+        if not legacy_retry and _unbound_vendor_overlap(plan):
+            _fail("vendor-overlap-unproven", _VENDOR_OVERLAP_UNPROVEN)
+        if any(item["reason"] == "vendor-mode-unproven" for item in _blocked(plan["payload"])):
+            _fail("vendor-mode-unproven", _VENDOR_MODE_UNPROVEN)
+    marks = _bound_cleanup_darwin_metadata(plan, candidates, legacy_retry=legacy_retry)
+    _, done, progressed, _, _ = _previous_receipt(
+        receipt_path, plan, vault, environ, legacy_retry=legacy_retry, darwin_metadata=marks,
+    )
+    _preflight_darwin_apply(plan, vault, candidates, done, progressed, marks)
+
+
+def _apply_preflight_rejection(error: BaseException) -> tuple[dict[str, Any], int]:
+    if getattr(error, "code", None) == "retirement-interrupted":
+        envelope, code = _rejection("apply", "retirement outcome is unproven; preserve the private vault")
+        details = getattr(error, "details", None) or {}
+        envelope["writes"] = True if details.get("writes") == 1 else None
+        if details.get("retirement_intent"):
+            envelope["cleanup_legacy"]["retirement_intent"] = details["retirement_intent"]
+        return envelope, code
+    return _rejection("apply", _PREFLIGHT_REFUSALS.get(
+        getattr(error, "code", None), "cleanup confirmation, scope, identity or evidence validation failed",
+    ))
+
+
 def apply_cleanup_legacy(
     plan_path: Path,
     *,
@@ -2721,12 +2980,15 @@ def apply_cleanup_legacy(
     """Apply or resume one independently confirmed private cleanup plan."""
     environ = dict(os.environ) if environ is None else environ
     try:
-        with _locked_cleanup_plan(plan_path, confirm_cleanup, "apply") as (plan, vault):
+        before_lock = None
+        if sys.platform == "darwin":
+            def before_lock(plan: Mapping[str, Any], vault: Path) -> None:
+                _check_darwin_apply_before_lock(plan, vault, cleanup_receipt_path, environ)
+
+        with _locked_cleanup_plan(plan_path, confirm_cleanup, "apply", before_lock=before_lock) as (plan, vault):
             return _apply_cleanup_locked(plan, vault, cleanup_receipt_path, environ)
     except _CLEANUP_PREFLIGHT_ERRORS as error:
-        return _rejection("apply", _PREFLIGHT_REFUSALS.get(
-            getattr(error, "code", None), "cleanup confirmation, scope, identity or evidence validation failed",
-        ))
+        return _apply_preflight_rejection(error)
 
 
 def _apply_cleanup_locked(
@@ -2739,19 +3001,13 @@ def _apply_cleanup_locked(
         _require_open_execution(vault, _rollback_key(plan))
         candidates = _all_candidates(plan)
         _require_no_unfinished_rollback(vault, _cleanup_effect_paths(candidates))
-        if cleanup_receipt_path is None and (not candidates or _lstat(vault / plan["plan_id"]) is not None):
-            complete = max(
-                (entry for entry in _cleanup_receipts(vault, plan["plan_id"])
-                 if entry[1]["payload"]["status"] == "cleaned"),
-                key=lambda entry: entry[2], default=None,
-            )
-            if complete is not None:
-                cleanup_receipt_path = complete[0]
+        cleanup_receipt_path = _cleanup_apply_receipt(plan, vault, candidates, cleanup_receipt_path)
         # rc.2 cleanup had byte/state receipts, with no modes and no Graft
         # retirement scope. Resume only that already-sealed, non-Graft work.
         legacy_retry = cleanup_receipt_path is not None and "graftRetirement" not in plan["payload"]
+        sealed_metadata = _bound_cleanup_darwin_metadata(plan, candidates, legacy_retry=legacy_retry)
         results, done, progressed, _vendor_rows, previous = _previous_receipt(
-            cleanup_receipt_path, plan, vault, environ, legacy_retry=legacy_retry,
+            cleanup_receipt_path, plan, vault, environ, legacy_retry=legacy_retry, darwin_metadata=sealed_metadata,
         )
         if previous is not None:
             _require_latest_cleanup_receipt(
@@ -2770,9 +3026,13 @@ def _apply_cleanup_locked(
                 for candidate in candidates:
                     row = done[candidate["path"]]
                     if _graft_candidate(candidate) is not None:
-                        _preflight_restore_row(row, candidate, vault, allowed, rehearse_permissions=False)
+                        _preflight_restore_row(
+                            row, candidate, vault, allowed, rehearse_permissions=False, darwin_metadata=sealed_metadata,
+                        )
                     else:
-                        _retired_matches(row, check_mode=not legacy_retry or "mode_after" in row)
+                        _retired_matches(
+                            row, check_mode=not legacy_retry or "mode_after" in row, darwin_metadata=sealed_metadata,
+                        )
                 _require_open_execution(vault, _rollback_key(plan))
                 _persist_measured_retirements(
                     cleanup_receipt_path, previous, done, vault, explicit=explicit_receipt,
@@ -2782,17 +3042,31 @@ def _apply_cleanup_locked(
                 ):
                     return _cleanup_apply_result(plan, saved, cleanup_receipt_path)
                 return _publish_cleanup_result(plan, vault, _now(), "cleaned", _durable_cleanup_rows(results))
-        _validate_scope(plan, done, progressed, environ, legacy_retry=legacy_retry, rehearse_permissions=True)
+        darwin_metadata, retry_tree_proofs = _preflight_darwin_apply(
+            plan, vault, candidates, done, progressed, sealed_metadata,
+        )
+        _validate_scope(
+            plan, done, progressed, environ, legacy_retry=legacy_retry, rehearse_permissions=True,
+            darwin_metadata=darwin_metadata,
+        )
         if len(done) < len(candidates) and _windows_mixed_cleanup(candidates):
             _fail("windows-mixed-cleanup-acl-unproven", _WINDOWS_MIXED_CLEANUP)
         for item in candidates:
             path = item["path"]
             if os.name != "posix" or path in done:
                 continue
-            if item["before"]["type"] == "file" and _graft_candidate(item) is None:
-                replay = _preflight_ordinary_posix_file(Path(path), progressed.get(path), legacy_retry=legacy_retry)
+            graft = _graft_candidate(item)
+            if item["before"]["type"] == "file" and graft is None:
+                replay = _preflight_ordinary_posix_file(
+                    Path(path), progressed.get(path), legacy_retry=legacy_retry, darwin_metadata=darwin_metadata,
+                )
                 if replay is not None:
                     preflighted_files[path] = replay
+            elif graft is not None and darwin_metadata is not None:
+                preflight_posix_permissions(
+                    Path(path), _posix_owner(graft["posix_owner"]), int(graft["mode"], 8),
+                    **_darwin_file_options(darwin_metadata, path),
+                )
             if item["before"]["type"] != "directory":
                 continue
             resources = _vendor_resources(item) if item["kind"] == "trellis-uninstall" else None
@@ -2803,27 +3077,21 @@ def _apply_cleanup_locked(
                         _fail("state-conflict", "the vendor transition does not bind the original directory permissions")
                 else:
                     _check_tree_permissions(Path(member), expected)
-                    _preflight_posix_tree_permissions(Path(member), expected)
+                    _preflight_posix_tree_permissions(
+                        Path(member), expected,
+                        provenance=None if darwin_metadata is None else darwin_metadata[member]["provenance"],
+                    )
         _persist_measured_retirements(cleanup_receipt_path, previous, done, vault, explicit=explicit_receipt)
         if any("retirement_completion" in row or "publication_error" in row for row in done.values()):
             results = _durable_cleanup_rows(results)
     except _CLEANUP_PREFLIGHT_ERRORS as error:
-        if getattr(error, "code", None) == "retirement-interrupted":
-            envelope, code = _rejection("apply", "retirement outcome is unproven; preserve the private vault")
-            details = getattr(error, "details", None) or {}
-            envelope["writes"] = True if details.get("writes") == 1 else None
-            if details.get("retirement_intent"):
-                envelope["cleanup_legacy"]["retirement_intent"] = details["retirement_intent"]
-            return envelope, code
         if getattr(error, "code", None) == "retirement-journal-pending":
             envelope, code = _rejection("apply", _RETIREMENT_JOURNAL_PENDING)
             envelope["writes"] = True
             envelope["plan_id"] = plan["plan_id"]
             envelope["cleanup_legacy"]["receipt_path"] = str(cleanup_receipt_path)
             return envelope, code
-        return _rejection("apply", _PREFLIGHT_REFUSALS.get(
-            getattr(error, "code", None), "cleanup confirmation, scope, identity or evidence validation failed",
-        ))
+        return _apply_preflight_rejection(error)
     from sbtd_migration import _prepare_backup_parent
 
     reset = plan["payload"].get("purpose") == "retirement-reset"
@@ -2852,6 +3120,7 @@ def _apply_cleanup_locked(
                     descendant_modes_before[item["path"]] = advance["descendant_modes_digest_before"]
                 continue
             destination = vault / plan["plan_id"] / "cleanup" / f"{index:03d}"
+            _check_cleanup_darwin_metadata(Path(item["path"]), item["before"], darwin_metadata)
             _prepare_backup_parent(destination, vault)
             graft = _graft_candidate(item)
             mode = _mode_text(Path(item["path"]))
@@ -2884,7 +3153,7 @@ def _apply_cleanup_locked(
                         backup, graft.get("windows_acl_digest"), vault=vault,
                     )
                     preflight_windows_permissions(Path(item["path"]), retained)
-                elif item["kind"] != "graft-retire":
+                elif item["kind"] != "graft-retire" and darwin_metadata is None:
                     preflight_posix_permissions(Path(item["path"]), _posix_owner(graft["posix_owner"]), int(mode, 8))
             else:
                 backup = backup_reference(
@@ -2898,7 +3167,7 @@ def _apply_cleanup_locked(
                 "before": item["before"], "mode_before": mode, "backup_ref": backup,
                 **({"descendant_modes_digest_before": descendant_modes_before[item["path"]]}
                    if item["path"] in descendant_modes_before else {}),
-            }, vault, Path(item["path"]))
+            }, vault, Path(item["path"]), darwin_metadata=darwin_metadata)
     except (contracts.ContractError, TaskDataError, OSError) as error:
         envelope, code = _rejection(
             "apply", "backup preservation failed; no cleanup execution started", 3
@@ -2963,6 +3232,13 @@ def _apply_cleanup_locked(
         standalone = item["kind"] == "graft-retire"
         if graft is not None:
             row["writes"] = False
+
+        def recheck_backup() -> None:
+            _preflight_backup(
+                row, vault, path, check_mode=not legacy_retry or row.get("mode_before") is not None,
+                darwin_metadata=darwin_metadata,
+            )
+
         try:
             if snapshot(path) != current_states[str(path)] or (
                 str(path) in current_modes and _mode_text(path) != current_modes[str(path)]
@@ -2977,7 +3253,9 @@ def _apply_cleanup_locked(
             if graft is not None:
                 # The intent uses the verified original, even after a vendor transition.
                 advance = progressed.get(str(path))
-                options = _retirement_options(item, plan["plan_id"], index, vault, advance)
+                options = _retirement_options(
+                    item, plan["plan_id"], index, vault, advance, darwin_metadata=darwin_metadata,
+                )
                 _prepare_backup_parent(options["receipt_path"], vault)
                 row["writes"] = None
                 if standalone:
@@ -3002,11 +3280,12 @@ def _apply_cleanup_locked(
                 }
 
                 def before_vendor() -> None:
+                    recheck_write_scope(item)
                     _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
                         descendant_modes=row["vendor_descendant_modes_before"], composed=composed,
+                        darwin_metadata=darwin_metadata,
                     )
-                    recheck_write_scope(item)
 
                 outcome = execute_trellis_uninstall(
                     Path(item["root"]), item["trellis"], vault, environ=environ,
@@ -3025,12 +3304,14 @@ def _apply_cleanup_locked(
                         path: observed_modes[path] if path in observed_modes else _mode_text(Path(path))
                         for path in item["vendor_modes_before"]
                     }
-                transitions = _vendor_transitions(item, row, vault, legacy_retry=legacy_retry)
+                transitions = _vendor_transitions(
+                    item, row, vault, legacy_retry=legacy_retry, darwin_metadata=darwin_metadata,
+                )
                 if any("identity_after" not in transitions[p] for p in composed):
                     _fail("state-conflict", "vendor outcome does not prove the composed file identity")
                 for resource_path, transition in transitions.items():
                     mode_bound = "mode_after" in transition
-                    _retired_matches(transition, check_mode=mode_bound)
+                    _retired_matches(transition, check_mode=mode_bound, darwin_metadata=darwin_metadata)
                     if resource_path in current_states:
                         progressed[resource_path] = transition
                         current_states[resource_path] = transition["after"]
@@ -3040,11 +3321,17 @@ def _apply_cleanup_locked(
                             current_modes.pop(resource_path, None)
             elif item["kind"] in {"directory-remove", "skill-directory"}:
                 expected = item.get("posix_tree_permissions_before", {}).get(str(path))
+                provenance = None if darwin_metadata is None else darwin_metadata[str(path)]["provenance"]
+                if str(path) in retry_tree_proofs:
+                    expected, provenance = retry_tree_proofs[str(path)]
                 recheck_write_scope(item)
                 remove_reference(
                     path, current_states[str(path)], scope=path.parent,
                     **({"expected_posix_tree_permissions": expected}
                        if expected is not None and current_states[str(path)]["type"] == "directory" else {}),
+                    **({"expected_posix_tree_provenance": provenance}
+                       if provenance is not None and current_states[str(path)]["type"] == "directory" else {}),
+                    **({"before_withdrawal": recheck_backup} if darwin_metadata is not None else {}),
                 )
             else:
                 original = read_file(Path(backups[str(path)]["path"]), item["before"])
@@ -3060,6 +3347,8 @@ def _apply_cleanup_locked(
                         )
                     elif not legacy_retry or owner is not None or row["mode_before"] is not None:
                         file_options.update(posix_owner=_posix_owner(owner), posix_mode=int(row["mode_before"], 8))
+                if darwin_metadata is not None:
+                    file_options.update(_darwin_file_options(darwin_metadata, str(path)), before_publish=recheck_backup)
                 content = _render(item, original, vault=vault)
                 recheck_write_scope(item)
                 write_file(
@@ -3078,6 +3367,7 @@ def _apply_cleanup_locked(
                     "post-state-conflict",
                     "cleanup result differs from the intended state",
                 )
+            _check_cleanup_darwin_metadata(path, row["after"], darwin_metadata, for_withdrawal=False)
             if "posix_owner" in row and row["after"]["type"] == "file":
                 _posix_live_file(path, row["mode_after"], row["posix_owner"])
                 row["posix_owner_after"] = row["posix_owner"]
@@ -3217,9 +3507,13 @@ def plan_reset_retirement(
     vault_path = None if vault is None else require_private_directory(_safe_path(Path(vault)))
     bound = _evidence_bindings(evidence, vault_path)
     selected = _inspect_selections(selections, vault_path)
-    if standalone:
+    if standalone or "observation_roots" in selected:
         home = _home(environ)
-        _bound_projects(selected["projects"], vault_path, _protected_homes(home, environ))
+        observed = selected.get("observation_roots", selected["projects"])
+        if _bound_projects(observed, vault_path, _protected_homes(home, environ)) != observed or not (
+            set(selected["projects"]) <= set(observed)
+        ):
+            _fail("scope-conflict", "retirement observation roots do not cover the selected writable projects")
     fresh, view, _ = _onboard_retirement_view(selected, bound, environ=environ)
     if report is not None and _canonical_report(report) != _canonical_report(fresh):
         _fail("binding-violation", "retirement report does not match a fresh inspection")
@@ -3236,6 +3530,14 @@ def plan_reset_retirement(
     payload = _retirement_payload(
         selected, bound, fresh, view, sealed, vault=vault_path, stop=stop
     )
+    native_block = False
+    if sys.platform == "darwin" and sealed:
+        try:
+            payload["darwin_metadata_before"] = _seal_cleanup_darwin_metadata(sealed)
+        except contracts.ContractError as error:
+            if error.code != "tree-permissions-unproven":
+                raise
+            native_block = stop = payload["stop"] = True
     if standalone:
         from sbtd_launcher_retirement import retirement_source_context
 
@@ -3256,9 +3558,12 @@ def plan_reset_retirement(
         "plan": plan,
         "graftRetirement": view,
         "writes": False,
+        **({"reason": _DARWIN_METADATA_UNPROVEN} if native_block else {}),
     }
     if confirm is None:
         return preview
+    if native_block:
+        _fail("tree-permissions-unproven", _DARWIN_METADATA_UNPROVEN)
     if confirm != plan_id:
         _fail("confirmation-required", "confirm the sealed retirement-only plan_id")
     if stop or vault_path is None:
@@ -3315,14 +3620,18 @@ _CLEANUP_RESTORE_KINDS = frozenset({
 })
 
 
-def _retired_matches(row: Mapping[str, Any], *, native: bool = False, check_mode: bool = True) -> None:
+def _retired_matches(
+    row: Mapping[str, Any], *, native: bool = False, check_mode: bool = True,
+    darwin_metadata: Mapping[str, Any] | None = None,
+) -> Any:
     path = _safe_path(Path(row["path"]))
     if str(path) != row["path"]:
         _fail("binding-violation", "restore path is not canonical")
     if snapshot(path) != row["after"]:
         _fail("state-conflict", "retired target no longer matches its receipt")
+    mark = _check_cleanup_darwin_metadata(path, row["after"], darwin_metadata, for_withdrawal=False)
     if not check_mode:
-        return
+        return mark
     owner = row.get("posix_owner")
     if "posix_owner" in row:
         _posix_owner(owner)
@@ -3347,27 +3656,37 @@ def _retired_matches(row: Mapping[str, Any], *, native: bool = False, check_mode
         from sbtd_retirement import capture_windows_permissions
 
         capture_windows_permissions(path, row.get("windows_acl_digest_after"))
+    return mark
 
 
-def _preflight_backup(row: Mapping[str, Any], vault: Path, live: Path, *, check_mode: bool = True) -> None:
+def _preflight_backup(
+    row: Mapping[str, Any], vault: Path, live: Path, *, check_mode: bool = True,
+    darwin_metadata: Mapping[str, Any] | None = None,
+) -> Any:
     backup = row.get("backup_ref")
     if not isinstance(backup, Mapping) or "path" not in backup or "state" not in backup:
         _fail("backup-conflict", "restore has no trusted backup")
     backup_path = _safe_path(Path(backup["path"]))
     if not backup_path.is_relative_to(vault) or backup_path == live:
         _fail("scope-conflict", "restore backup is outside the private vault")
-    if snapshot(backup_path) != row["before"] or backup.get("state") != row["before"]:
+    if backup.get("state") != row["before"] or (
+        (sys.platform != "darwin" or row["before"]["type"] == "absent") and snapshot(backup_path) != row["before"]
+    ):
         _fail("backup-conflict", "restore backup does not match the recorded original")
+    mark = _check_cleanup_darwin_metadata(
+        backup_path, row["before"], darwin_metadata, source=str(live), for_withdrawal=False, backup=True,
+    )
     if "descendant_modes_digest_before" in row and (
         row["before"]["type"] != "directory"
         or _descendant_modes_digest(backup_path) != row["descendant_modes_digest_before"]
     ):
         _fail("state-conflict", "restore backup descendant modes do not match the recorded modes")
     if not check_mode or row["before"]["type"] == "absent":
-        return
+        return mark
     mode = row.get("mode_before")
     if not isinstance(mode, str) or _mode_text(backup_path) != mode:
         _fail("state-conflict", "restore backup mode does not match the recorded mode")
+    return mark
 
 
 def _preflight_retirement_receipt(
@@ -3475,6 +3794,7 @@ def _preflight_restore_row(
     allowed: set[str],
     *,
     rehearse_permissions: bool = True,
+    darwin_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     path = _safe_path(Path(row["path"]))
     if str(path) != candidate["path"]:
@@ -3518,8 +3838,8 @@ def _preflight_restore_row(
             or row.get("mode_after") != (None if row["after"]["type"] == "absent" else row["mode_before"])
         ):
             _fail("binding-violation", "cleanup receipt does not match the sealed retirement permissions")
-    _retired_matches(row, native=native)
-    _preflight_backup(row, vault, path)
+    _retired_matches(row, native=native, darwin_metadata=darwin_metadata)
+    _preflight_backup(row, vault, path, darwin_metadata=darwin_metadata)
     if native:
         from sbtd_retirement import retained_windows_permissions
 
@@ -3530,7 +3850,7 @@ def _preflight_restore_row(
 
 def _rollback_launchers(
     plan: Mapping[str, Any], candidate: Mapping[str, Any], row: Mapping[str, Any],
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, str], ...]:
     """Bind availability to each restored publisher entry, not a file-wide status."""
     graft = _graft_candidate(candidate)
     if graft is None:
@@ -3569,26 +3889,25 @@ def _rollback_launchers(
             or key not in launchers or published["path"] != launchers[key]
         ):
             _fail("binding-violation", "the retired registration does not bind the publisher's launcher")
-        if published["presence"] == "absent":
-            continue
-        required.add(published["path"])
+        required.add((published["path"], published["presence"]))
     return tuple(sorted(required))
 
 
-def _require_rollback_launchers(launchers: Sequence[str]) -> None:
+def _require_rollback_launchers(launchers: Sequence[tuple[str, str]]) -> None:
     module = _retirement()
-    if any(module._presence(path) != "present" for path in launchers):
+    if any(not module.launcher_availability_matches(path, state) for path, state in launchers):
         _fail("launcher-dependency-conflict", _ROLLBACK_LAUNCHER_CONFLICT)
 
 
 def _restore_retired(
     row: Mapping[str, Any], vault: Path, target: Path, *, native: bool,
     before_publish: Callable[[], None] | None = None,
+    darwin_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     path = _safe_path(target)
     if str(path) != row["path"]:
         _fail("binding-violation", "restore target is not the sealed plan path")
-    _retired_matches(row, native=native)
+    _retired_matches(row, native=native, darwin_metadata=darwin_metadata)
     if row.get("retirement_receipt"):
         receipt_path = _safe_path(Path(row["retirement_receipt"]))
         intent_options = {}
@@ -3608,6 +3927,7 @@ def _restore_retired(
                 "mode": row.get("mode_after"),
                 **({"windows_acl_digest": row["windows_acl_digest_after"]} if native else {}),
                 **({"posix_owner": row["posix_owner"]} if os.name == "posix" else {}),
+                **({"darwin_provenance": darwin_metadata[str(path)]} if darwin_metadata is not None else {}),
             },
             target=path,
             **({"before_publish": before_publish} if before_publish is not None else {}),
@@ -3616,9 +3936,17 @@ def _restore_retired(
         return
     if native:
         _fail("binding-violation", "Windows rollback requires a measured retirement receipt")
+
+    def verify_backup() -> None:
+        _preflight_backup(row, vault, path, darwin_metadata=darwin_metadata)
+
+    if darwin_metadata is not None or row["before"]["type"] == "directory":
+        verify_backup()
     if row["before"]["type"] == "directory":
-        _preflight_backup(row, vault, path)
-        _restore_posix_directory(row["backup_ref"], path, row["posix_tree_permissions_before"])
+        options = {} if darwin_metadata is None else {
+            "provenance": darwin_metadata[str(path)]["provenance"], "before_publish": verify_backup,
+        }
+        _restore_posix_directory(row["backup_ref"], path, row["posix_tree_permissions_before"], **options)
     elif row["before"]["type"] == "file":
         file_options = {
             "posix_mode": int(row["mode_before"], 8),
@@ -3626,6 +3954,8 @@ def _restore_retired(
         }
         if row["after"]["type"] == "file":
             file_options["expected_posix_identity"] = _posix_live_file(path, row["mode_after"], row["posix_owner_after"])
+        if darwin_metadata is not None:
+            file_options.update(_darwin_file_options(darwin_metadata, str(path)), before_publish=verify_backup)
         write_file(
             path,
             read_file(Path(row["backup_ref"]["path"]), row["before"]),
@@ -3635,12 +3965,15 @@ def _restore_retired(
         )
     else:
         _fail("unsupported-operation", "rollback cannot restore this retired resource")
-    _restored_matches(row, path)
+    _restored_matches(row, path, darwin_metadata=darwin_metadata)
 
 
-def _restored_matches(row: Mapping[str, Any], path: Path) -> None:
+def _restored_matches(
+    row: Mapping[str, Any], path: Path, *, darwin_metadata: Mapping[str, Any] | None = None,
+) -> None:
     if snapshot(path) != row["before"] or _mode_text(path) != row.get("mode_before"):
         _fail("post-state-conflict", "rollback did not restore the recorded bytes and mode")
+    _check_cleanup_darwin_metadata(path, row["before"], darwin_metadata, for_withdrawal=False)
     if "posix_owner" in row:
         _posix_live_file(path, row["mode_before"], row["posix_owner"])
     if row["before"]["type"] == "directory" and (
@@ -3661,12 +3994,142 @@ def rollback_cleanup_legacy(
     """Restore succeeded rows only after plan, domain, state and backup checks."""
     environ = dict(os.environ) if environ is None else environ
     try:
-        with _locked_cleanup_plan(plan_path, confirm_cleanup, "rollback") as (plan, vault):
+        before_lock = None
+        if sys.platform == "darwin":
+            def before_lock(plan: Mapping[str, Any], vault: Path) -> None:
+                _prepare_cleanup_rollback(plan_path, plan, vault, cleanup_receipt_path, environ, rehearse=False)
+
+        with _locked_cleanup_plan(plan_path, confirm_cleanup, "rollback", before_lock=before_lock) as (plan, vault):
             return _rollback_cleanup_locked(plan_path, plan, vault, cleanup_receipt_path, environ)
     except _CLEANUP_PREFLIGHT_ERRORS as error:
-        return _rejection("rollback", _PREFLIGHT_REFUSALS.get(
-            getattr(error, "code", None), "rollback confirmation, scope, identity or evidence validation failed",
-        ))
+        return _rollback_preflight_rejection(error)
+
+
+def _prepare_cleanup_rollback(
+    plan_path: Path, plan: Mapping[str, Any], vault: Path, cleanup_receipt_path: Path,
+    environ: Mapping[str, str], *, rehearse: bool,
+):
+    if "graftRetirement" not in plan["payload"]:
+        _fail("legacy-cleanup-rollback-unproven", _PREFLIGHT_REFUSALS["legacy-cleanup-rollback-unproven"])
+    rollback_key = _rollback_key(plan)
+    _require_open_execution(vault, rollback_key)
+    receipt_path = _safe_path(cleanup_receipt_path)
+    if not receipt_path.is_relative_to(vault) or receipt_path == plan_path:
+        _fail("scope-conflict", "cleanup receipt is outside the plan vault")
+    candidates = _all_candidates(plan)
+    darwin_metadata = _bound_cleanup_darwin_metadata(plan, candidates)
+    _results, done, _progressed, vendor_rows, cleanup_receipt = _previous_receipt(
+        receipt_path, plan, vault, environ, require_receipt_scope=True, darwin_metadata=darwin_metadata,
+    )
+    _validate_completed_scope(plan, done, vault, environ)
+    _require_latest_cleanup_receipt(
+        vault, receipt_path, plan["plan_id"], _cleanup_timestamp(cleanup_receipt["payload"]["finished_at"]),
+    )
+    allowed = _bound_graft_paths(plan, environ, vault, targets=done)
+    rows = []
+    launchers_by_target = {}
+    for candidate in candidates:
+        row = done.get(candidate["path"])
+        if row is None:
+            continue
+        sealed_target = _safe_path(Path(candidate["path"]))
+        if str(sealed_target) != row["path"]:
+            _fail("binding-violation", "receipt path is not the sealed plan target")
+        _preflight_restore_row(
+            row, candidate, vault, allowed, rehearse_permissions=rehearse, darwin_metadata=darwin_metadata,
+        )
+        if launchers := _rollback_launchers(plan, candidate, row):
+            _require_rollback_launchers(launchers)
+            launchers_by_target[sealed_target] = launchers
+        native = os.name == "nt" and _graft_candidate(candidate) is not None
+        if row["kind"] == "trellis-uninstall":
+            for path, transition in vendor_rows[row["path"]].items():
+                if path == row["path"]:
+                    if "posix_tree_permissions_before" in transition:
+                        row = dict(row, posix_tree_permissions_before=transition["posix_tree_permissions_before"])
+                    rows.append((row, sealed_target, native))
+                elif path not in done:
+                    rows.append((transition, Path(path), False))
+        else:
+            if os.name == "posix" and row["before"]["type"] == "directory":
+                tree_permissions = _bound_tree_permissions(candidate)[row["path"]]
+                row = dict(row, posix_tree_permissions_before=tree_permissions)
+            rows.append((row, sealed_target, native))
+    directories = {}
+    for row, target, _native in rows:
+        if row["before"]["type"] != "directory":
+            continue
+        if "descendant_modes_digest_before" not in row:
+            _fail("descendant-modes-unproven", _PREFLIGHT_REFUSALS["descendant-modes-unproven"])
+        permissions = row.get("posix_tree_permissions_before")
+        if permissions is None:
+            _fail("posix-tree-permissions-unproven", _POSIX_TREE_UNPROVEN)
+        modes = {
+            relative: f"{stat.S_IMODE(value[2]):04o}"
+            for relative, value in permissions.items() if relative != "."
+        }
+        if (
+            _digest(modes) != row["descendant_modes_digest_before"]
+            or f"{stat.S_IMODE(permissions['.'][2]):04o}" != row.get("mode_before")
+        ):
+            _fail("binding-violation", "directory modes do not agree with sealed permission evidence")
+        directories[target] = row
+    restore = []
+    covered = {}
+    for row, target, native in reversed(rows):
+        # An enclosing original restores every pruned descendant exactly once.
+        parent = next((parent for parent in reversed(target.parents) if parent in directories), None)
+        if parent is None:
+            if not target.parent.is_dir():
+                _fail("state-conflict", "a rollback parent directory is missing")
+            restore.append((row, target, native))
+            continue
+        parent_row = directories[parent]
+        relative = target.relative_to(parent)
+        original = Path(parent_row["backup_ref"]["path"]) / relative
+        parent_permissions = parent_row["posix_tree_permissions_before"]
+        if row["before"]["type"] == "directory" and any(
+            parent_permissions.get((relative / entry).as_posix()) != value
+            for entry, value in row["posix_tree_permissions_before"].items()
+        ):
+            _fail("binding-violation", "nested directory permissions do not agree with the enclosing original")
+        if "posix_owner" in row and parent_permissions.get(relative.as_posix()) != [
+            *_posix_owner(row["posix_owner"]), stat.S_IFREG | int(row["mode_before"], 8),
+        ]:
+            _fail("binding-violation", "nested file permissions do not agree with the enclosing original")
+        _preflight_backup({
+            **row, "backup_ref": {"path": str(original), "state": row["before"]},
+        }, vault, target, darwin_metadata=darwin_metadata)
+        if target in launchers_by_target:
+            _fail("scope-conflict", "the restore directory overlaps a retirement registration")
+        covered.setdefault(parent, []).append((row, target))
+    affected = {str(target) for _, target, _ in restore}
+    _require_no_unfinished_rollback(vault, affected)
+    if rehearse:
+        for row, target, _native in restore:
+            if os.name == "posix" and row["before"]["type"] == "file":
+                preflight_posix_permissions(
+                    target, _posix_owner(row.get("posix_owner")), int(row["mode_before"], 8),
+                    **_darwin_file_options(darwin_metadata, str(target)),
+                )
+            elif row["before"]["type"] == "directory":
+                _preflight_posix_tree_permissions(
+                    target, row["posix_tree_permissions_before"],
+                    provenance=None if darwin_metadata is None else darwin_metadata[str(target)]["provenance"],
+                )
+    return rollback_key, receipt_path, cleanup_receipt["receipt_id"], affected, restore, covered, launchers_by_target, darwin_metadata
+
+
+def _rollback_preflight_rejection(error: BaseException) -> tuple[dict[str, Any], int]:
+    code = getattr(error, "code", None)
+    reason = (
+        "retirement outcome is unproven; preserve the private vault" if code == "retirement-interrupted"
+        else _PREFLIGHT_REFUSALS.get(code, "rollback confirmation, scope, identity or evidence validation failed")
+    )
+    envelope, status = _rejection("rollback", reason)
+    if retained := getattr(error, "retained_refs", None):
+        envelope["cleanup_legacy"]["retained_refs"] = retained
+    return envelope, status
 
 
 def _rollback_cleanup_locked(
@@ -3674,110 +4137,13 @@ def _rollback_cleanup_locked(
     environ: Mapping[str, str],
 ) -> tuple[dict[str, Any], int]:
     try:
-        rollback_key = _rollback_key(plan)
-        _require_open_execution(vault, rollback_key)
-        receipt_path = _safe_path(cleanup_receipt_path)
-        if not receipt_path.is_relative_to(vault) or receipt_path == plan_path:
-            _fail("scope-conflict", "cleanup receipt is outside the plan vault")
-        _results, done, _progressed, vendor_rows, cleanup_receipt = _previous_receipt(
-            receipt_path, plan, vault, environ, require_receipt_scope=True,
+        rollback_key, receipt_path, receipt_id, affected, restore, covered, launchers_by_target, darwin_metadata = (
+            _prepare_cleanup_rollback(plan_path, plan, vault, cleanup_receipt_path, environ, rehearse=True)
         )
-        _validate_completed_scope(plan, done, vault, environ)
-        _require_latest_cleanup_receipt(
-            vault, receipt_path, plan["plan_id"], _cleanup_timestamp(cleanup_receipt["payload"]["finished_at"]),
-        )
-        allowed = _bound_graft_paths(plan, environ, vault, targets=done)
-        rows = []
-        launchers_by_target = {}
-        for candidate in _all_candidates(plan):
-            row = done.get(candidate["path"])
-            if row is None:
-                continue
-            sealed_target = _safe_path(Path(candidate["path"]))
-            if str(sealed_target) != row["path"]:
-                _fail("binding-violation", "receipt path is not the sealed plan target")
-            _preflight_restore_row(row, candidate, vault, allowed)
-            if launchers := _rollback_launchers(plan, candidate, row):
-                _require_rollback_launchers(launchers)
-                launchers_by_target[sealed_target] = launchers
-            native = os.name == "nt" and _graft_candidate(candidate) is not None
-            if row["kind"] == "trellis-uninstall":
-                tree_permissions = vendor_rows[row["path"]][row["path"]].get("posix_tree_permissions_before")
-                if tree_permissions is not None:
-                    row = dict(row, posix_tree_permissions_before=tree_permissions)
-                for path, transition in vendor_rows[row["path"]].items():
-                    if path == row["path"]:
-                        rows.append((row, sealed_target, native))
-                    elif path not in done:
-                        rows.append((transition, Path(path), False))
-            else:
-                if os.name == "posix" and row["before"]["type"] == "directory":
-                    tree_permissions = _bound_tree_permissions(candidate)[row["path"]]
-                    row = dict(row, posix_tree_permissions_before=tree_permissions)
-                rows.append((row, sealed_target, native))
-        directories = {}
-        for row, target, _native in rows:
-            if row["before"]["type"] != "directory":
-                continue
-            if "descendant_modes_digest_before" not in row:
-                return _rejection(
-                    "rollback", "Directory rollback lacks bound descendant modes; preserve the private backups.",
-                )
-            permissions = row.get("posix_tree_permissions_before")
-            if permissions is None:
-                _fail("posix-tree-permissions-unproven", _POSIX_TREE_UNPROVEN)
-            modes = {
-                relative: f"{stat.S_IMODE(value[2]):04o}"
-                for relative, value in permissions.items() if relative != "."
-            }
-            if (
-                _digest(modes) != row["descendant_modes_digest_before"]
-                or f"{stat.S_IMODE(permissions['.'][2]):04o}" != row.get("mode_before")
-            ):
-                _fail("binding-violation", "directory modes do not agree with sealed permission evidence")
-            directories[target] = row
-        restore = []
-        covered = {}
-        for row, target, native in reversed(rows):
-            # A pruned directory's verified original already contains its
-            # deleted children. Restore it once, but prove each child's mode too.
-            parent = next((parent for parent in reversed(target.parents) if parent in directories), None)
-            if parent is None:
-                if not target.parent.is_dir():
-                    _fail("state-conflict", "a rollback parent directory is missing")
-                if os.name == "posix" and row["before"]["type"] == "file":
-                    preflight_posix_permissions(
-                        target, _posix_owner(row.get("posix_owner")), int(row["mode_before"], 8),
-                    )
-                if row["before"]["type"] == "directory":
-                    _preflight_posix_tree_permissions(target, row["posix_tree_permissions_before"])
-                restore.append((row, target, native))
-                continue
-            parent_row = directories[parent]
-            relative = target.relative_to(parent)
-            original = Path(parent_row["backup_ref"]["path"]) / relative
-            parent_permissions = parent_row["posix_tree_permissions_before"]
-            if row["before"]["type"] == "directory" and any(
-                parent_permissions.get((relative / entry).as_posix()) != value
-                for entry, value in row["posix_tree_permissions_before"].items()
-            ):
-                _fail("binding-violation", "nested directory permissions do not agree with the enclosing original")
-            if "posix_owner" in row and parent_permissions.get(relative.as_posix()) != [
-                *_posix_owner(row["posix_owner"]), stat.S_IFREG | int(row["mode_before"], 8),
-            ]:
-                _fail("binding-violation", "nested file permissions do not agree with the enclosing original")
-            _preflight_backup({
-                **row, "backup_ref": {"path": str(original), "state": row["before"]},
-            }, vault, target)
-            if target in launchers_by_target:
-                _fail("scope-conflict", "the restore directory overlaps a retirement registration")
-            covered.setdefault(parent, []).append((row, target))
-        affected = {str(target) for _, target, _ in restore}
-        _require_no_unfinished_rollback(vault, affected)
         evidence = {"receipt_path": str(receipt_path)}
         intent_path, completion_path = _rollback_paths(vault, rollback_key)
         binding = {
-            "plan_id": plan["plan_id"], "cleanup_receipt_id": cleanup_receipt["receipt_id"], "targets": sorted(affected),
+            "plan_id": plan["plan_id"], "cleanup_receipt_id": receipt_id, "targets": sorted(affected),
         }
         intent_id = _digest(binding)
         save_document(intent_path, {
@@ -3785,23 +4151,17 @@ def _rollback_cleanup_locked(
         }, private_root=vault)
         evidence["rollback_intent_path"] = str(intent_path)
     except _CLEANUP_PREFLIGHT_ERRORS as error:
-        if getattr(error, "code", None) == "retirement-interrupted":
-            return _rejection("rollback", "retirement outcome is unproven; preserve the private vault")
-        envelope, code = _rejection("rollback", _PREFLIGHT_REFUSALS.get(
-            getattr(error, "code", None), "rollback confirmation, scope, identity or evidence validation failed",
-        ))
-        if retained := getattr(error, "retained_refs", None):
-            envelope["cleanup_legacy"]["retained_refs"] = retained
-        return envelope, code
+        return _rollback_preflight_rejection(error)
     try:
         for row, sealed_target, native in restore:
             launchers = launchers_by_target.get(sealed_target)
             _restore_retired(
                 row, vault, sealed_target, native=native,
+                darwin_metadata=darwin_metadata,
                 **({"before_publish": lambda paths=launchers: _require_rollback_launchers(paths)} if launchers else {}),
             )
             for nested, path in covered.get(sealed_target, ()):
-                _restored_matches(nested, path)
+                _restored_matches(nested, path, darwin_metadata=darwin_metadata)
         completion = {**binding, "intent_id": intent_id}
         rollback_id = _digest(completion)
         save_document(completion_path, {

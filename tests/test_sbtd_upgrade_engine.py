@@ -1394,10 +1394,18 @@ class UpgradeEngineTests(unittest.TestCase):
     def test_interrupted_restore_with_retired_tree_cannot_be_reconciled(self):
         plan, receipt, target, _agents, vault = self._recovery_batch()
         recovery = sbtd_upgrade.plan_recovery(plan, receipt)
-        with mock.patch("sbtd_migration_files.discard_withdrawn_directory",
-                        side_effect=ContractError("write-failed", "injected after publication")):
+
+        def fail_disposal(*_args, **_kwargs):
+            (proof,) = (vault / "intents").glob("commit-rintent-*.json")
+            self.assertRegex(json.loads(proof.read_bytes())["identity"], r"^[0-9a-f]{64}$")
+            raise ContractError("write-failed", "injected after publication")
+
+        with mock.patch("sbtd_migration_files.discard_withdrawn_directory", side_effect=fail_disposal):
             first = self._apply_recovery_local(recovery)
         self.assertEqual(first["status"], "failed")
+        row = next(row for row in first["payload"]["steps"] if row["target"] == str(target))
+        self.assertRegex(row["publication_id"], r"^[0-9a-f]{64}$")
+        self.assertEqual(row["disposal_error"], "foreign-content-conflict")
         self.assertEqual((target / "SKILL.md").read_bytes(), b"original bytes\n")
         with self.assertRaises(ContractError) as caught:
             sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"], receipt=first)
@@ -1445,7 +1453,16 @@ class UpgradeEngineTests(unittest.TestCase):
         target.chmod(0o555)
         state = sbtd_upgrade.snapshot(target)
         step = {"action": "remove", "step_id": "c" * 64, "target": str(target)}
-        sbtd_upgrade._execute_step(step, state)
+        observed = []
+
+        def published(witness):
+            self.assertIsNone(witness)
+            self.assertFalse(target.exists())
+            self.assertEqual(snapshot(sbtd_upgrade._recovery_retired_path(step)), state)
+            observed.append(True)
+
+        sbtd_upgrade._execute_step(step, state, on_commit=published)
+        self.assertEqual(observed, [True])
         self.assertFalse(target.exists())
         self.assertEqual(list(self.base.iterdir()), [])
 
@@ -1785,23 +1802,76 @@ class UpgradeEngineTests(unittest.TestCase):
                 self.assertTrue(os.path.samestat(foreign_identity, target.stat()))
 
     def test_recovery_resumes_legacy_absent_target_after_restore_intent(self):
-        plan, receipt, target, agents, _vault = self._recovery_batch()
+        plan, receipt, target, agents, vault = self._recovery_batch()
         recovery = sbtd_upgrade.plan_recovery(plan, receipt)
-        def interrupt_old_restore(_backup, path, expected, *, scope, retired_path):
-            # A pre-cutover executor could stop after removal with its intent already persisted.
-            sbtd_upgrade.remove_reference(path, expected, scope=scope)
-            raise ContractError("write-failed", "injected legacy interruption", exit_code=3)
-
-        with mock.patch.object(
-            sbtd_upgrade, "restore_directory_reference", side_effect=interrupt_old_restore,
-        ):
-            failed = self._apply_recovery_local(recovery)
-        self.assertEqual(failed["status"], "failed")
+        steps = recovery["payload"]["steps"]
+        step = next(row for row in steps if row["target"] == str(target))
+        recovery_id = recovery["recovery_id"]
+        carry = sbtd_upgrade._recovery_receipt_payload(
+            recovery_id, recovery["payload"], vault, None, 0,
+            [sbtd_upgrade._step_row(row, "pending", None) for row in steps], None, {},
+        )
+        checkpoint = sbtd_upgrade._receipt_document(carry, "recovery_receipt_id")
+        sbtd_upgrade.save_document(Path(checkpoint["receipt_path"]), checkpoint, private_root=vault)
+        intents = require_private_directory(vault / "intents", create=True)
+        path = intents / f"rintent-{recovery_id[:16]}-{step['step_id'][:32]}.json"
+        sbtd_upgrade.save_document(path, {
+            "schema_version": 1,
+            "payload": {
+                "intent_schema": "upgrade-recovery-intent",
+                "recovery_id": recovery_id,
+                **{key: step[key] for key in ("step_id", "target", "action", "expected_current", "restore_state")},
+            },
+        }, private_root=vault)
+        sbtd_upgrade.remove_reference(target, step["expected_mechanical"], scope=target.parent)
         self.assertFalse(target.exists())
-        retried = self._apply_recovery_local(recovery, receipt=failed)
+        retried = self._apply_recovery_local(recovery, receipt=checkpoint)
         self.assertEqual(retried["status"], "complete")
+        restored = next(row for row in retried["payload"]["steps"] if row["step_id"] == step["step_id"])
+        self.assertEqual(restored["result"], "succeeded")
+        self.assertRegex(restored["publication_id"], r"^[0-9a-f]{64}$")
         self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "original bytes\n")
         self.assertFalse(agents.exists())
+
+    def test_recovery_refuses_absence_after_foreign_delete(self):
+        plan, receipt, _target, agents, vault = self._recovery_batch()
+        recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+        remove = sbtd_upgrade.remove_reference
+
+        def foreign_delete(path, expected, **options):
+            if path == agents:
+                path.unlink()
+                raise ContractError("state-conflict", "fixture removed the target before native withdrawal")
+            return remove(path, expected, **options)
+
+        with mock.patch.object(sbtd_upgrade, "remove_reference", foreign_delete):
+            first = self._apply_recovery_local(recovery)
+        row = next(row for row in first["payload"]["steps"] if row["target"] == str(agents))
+        self.assertEqual(row["result"], "failed")
+        self.assertNotIn("publication_id", row)
+        self.assertFalse(agents.exists())
+        before = snapshot(vault)
+        with self.assertRaises(ContractError) as denied:
+            self._apply_recovery_local(recovery, receipt=first)
+        self.assertEqual(denied.exception.code, "plan-stale")
+        self.assertEqual(snapshot(vault), before)
+
+    def test_recovery_refuses_legacy_terminal_outcomes_without_witnesses(self):
+        plan, receipt, _target, _agents, vault = self._recovery_batch()
+        recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+        first = self._apply_recovery_local(recovery)
+        legacy = copy.deepcopy(first["payload"])
+        legacy.update(sequence=legacy["sequence"] + 1, previous_receipt_id=first["recovery_receipt_id"])
+        for row in legacy["steps"]:
+            row.pop("publication_id")
+            row.pop("attempt_id")
+        checkpoint = sbtd_upgrade._receipt_document(legacy, "recovery_receipt_id")
+        sbtd_upgrade.save_document(Path(checkpoint["receipt_path"]), checkpoint, private_root=vault)
+        before = snapshot(vault)
+        with self.assertRaises(ContractError) as denied:
+            self._apply_recovery_local(recovery, receipt=checkpoint)
+        self.assertEqual(denied.exception.code, "plan-stale")
+        self.assertEqual(snapshot(vault), before)
 
     def test_joint_inherited_provider_write_is_refused_before_mutations(self):
         skills = self._skills_root()
@@ -2693,6 +2763,43 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertNotEqual(batch["checkpoint"]["status"], "complete")
         self.assertEqual(batch["mutation"]["state"], "measured")
         self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "original bytes\n")
+        restored = target.stat()
+        retried = self._apply_recovery_local(recovery)
+        row = next(row for row in retried["payload"]["steps"] if row["target"] == str(target))
+        self.assertEqual(row["result"], "reconciled")
+        self.assertRegex(row["publication_id"], r"^[0-9a-f]{64}$")
+        self.assertTrue(os.path.samestat(target.stat(), restored))
+
+    def test_recovery_reconciles_verified_delete_after_receipt_loss(self):
+        plan, receipt, _target, agents, vault = self._recovery_batch()
+        recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+        save = sbtd_upgrade._save_once
+
+        def lose_removal_receipt(path, document, root):
+            if path.name.startswith("upgrade-recovery-receipt-") and any(
+                row["target"] == str(agents) and row["result"] == "succeeded"
+                for row in document["payload"]["steps"]
+            ):
+                raise OSError("fixture lost the removal receipt after native withdrawal")
+            return save(path, document, root)
+
+        with mock.patch.object(sbtd_upgrade, "_save_once", lose_removal_receipt), self.assertRaises(ContractError):
+            self._apply_recovery_local(recovery)
+        self.assertFalse(agents.exists())
+        retried = self._apply_recovery_local(recovery)
+        self.assertEqual(retried["status"], "complete")
+        row = next(row for row in retried["payload"]["steps"] if row["target"] == str(agents))
+        self.assertEqual(row["result"], "reconciled")
+        self.assertRegex(row["publication_id"], r"^[0-9a-f]{64}$")
+        records = {
+            json.loads(path.read_bytes())["identity"] is None: path
+            for path in (vault / "intents").glob("commit-rintent-*.json")
+        }
+        records[True].write_bytes(records[False].read_bytes())
+        with self.assertRaises(ContractError) as different_attempt:
+            self._apply_recovery_local(recovery, receipt=retried)
+        self.assertEqual(different_attempt.exception.code, "intent-mismatch")
+        self.assertFalse(agents.exists())
 
     def test_post_write_halt_survives_intent_scan_io_failure(self):
         """R02: an evidence-scan I/O failure degrades to unknown mutation and

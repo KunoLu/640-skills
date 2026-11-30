@@ -711,6 +711,34 @@ class IsolatedProbeProtocolTests(_LinksCase):
         self.assertEqual(project_fallback.read_bytes(), obsolete)
         self.assertEqual(user_fallback.read_bytes(), obsolete)
 
+    def test_relative_claude_override_cannot_hide_enabled_user_cursor(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        scope = {"hosts": [host], "skills_roots": [str(root)]}
+        settings = Path(host["config"]).with_name("config.yml")
+        settings.parent.mkdir(parents=True)
+        settings.write_text("enabledProviders: [cursor]\n", encoding="utf-8")
+        project_settings = project / ".omp" / "config.yml"
+        project_settings.parent.mkdir()
+        project_settings.write_text("enabledProviders: []\n", encoding="utf-8")
+        home = Path(host["config_home"]).parent
+        cursor = home / ".cursor" / "mcp.json"
+        cursor.parent.mkdir()
+        raw = canonical_json_bytes({"mcpServers": {"retained": {
+            "command": "python", "args": [str(self.base / "sbtd_graft_entry.py")],
+        }}})
+        cursor.write_bytes(raw)
+        env = {"HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": ".config-claude"}
+        rig = _Rig(self, ["alpha"]).install()
+        with mock.patch.dict(os.environ, env, clear=True):
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        self.assertEqual(rig.spawns, [])
+        self.assertEqual(cursor.read_bytes(), raw)
+
     def test_omp_non_skill_command_cannot_supply_skill_evidence(self) -> None:
         root = self.base / "skills"
         _write_skill(root, "alpha")

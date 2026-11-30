@@ -55,6 +55,8 @@ __all__ = [
     "verify_hosts",
 ]
 
+INSTALLER_WRITE_CONTRACT = 1
+
 _SUPPORTED = frozenset({"codex", "omp"})
 _SHELLS = frozenset({"bash", "zsh", "powershell"})
 _OWNER_KIND = "upgrade-retirement"
@@ -824,11 +826,13 @@ def _has_live_launcher(paths: Sequence[str]) -> bool:
     return False
 
 
-def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[str, str]]:
+def _omp_scope_context(
+    host: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
+) -> tuple[Path | None, Mapping[str, str]]:
     from sbtd_cleanup_legacy import _home
     from sbtd_omp_sources import _checked_profile, active_omp_paths, omp_config_root
     config_home, target = Path(host["config_home"]), Path(host["config"])
-    environ = os.environ
+    environ = os.environ if environ is None else environ
     home = _home(environ)
     root = omp_config_root(home, environ)
     raw_override = environ.get("PI_CODING_AGENT_DIR", "")
@@ -857,17 +861,62 @@ def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[st
         return home, {**environ, "OMP_PROFILE": "", "PI_CODING_AGENT_DIR": ""}
     # A different explicitly selected account supports the conventional layout
     # only. Never apply caller overrides to it or guess a custom root's HOME.
-    parts = relative_to_directory(target, config_home)
-    if config_home.name.casefold() == ".omp" and parts is not None:
-        if parts == ("agent", "mcp.json"):
+    physical_target = _canonical(target).resolve()
+    parts = relative_to_directory(physical_target, config_home)
+    if config_home.name.casefold() == ".omp" and parts and parts[-1] == "mcp.json":
+        parent = tuple(part.casefold() for part in parts[:-1])
+        if parent == ("agent",) and _same_file_entry(target, config_home / "agent/mcp.json"):
             return config_home.parent, {}
-        if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
+        if len(parent) == 3 and parent[0] == "profiles" and parent[2] == "agent":
             try:
-                if _checked_profile(parts[1]) == parts[1]:
-                    return config_home.parent, {"OMP_PROFILE": parts[1]}
+                profile = _checked_profile(parent[1])
             except ContractError:
-                pass
+                return None, {}
+            if profile and _same_file_entry(target, config_home / "profiles" / profile / "agent/mcp.json"):
+                return config_home.parent, {"OMP_PROFILE": profile}
     return None, {}
+
+
+def _omp_observation_context(
+    host: Mapping[str, Any], receipt_domains: Sequence[Mapping[str, Any]], environ: Mapping[str, str],
+) -> tuple[Path | None, Mapping[str, str]]:
+    from sbtd_launcher_retirement import launcher_domain_context
+
+    target = Path(host["config"])
+    for domain in receipt_domains:
+        if domain["host"] == "omp" and any(
+            row["role"] == "omp-mcp" and _same_file_entry(Path(row["path"]), target) for row in domain["configs"]
+        ):
+            return launcher_domain_context(domain, environ)
+    return _omp_scope_context(host, environ=environ)
+
+
+def selected_upgrade_launcher_domains(
+    hosts: Sequence[Mapping[str, Any]], pairs: Sequence[Sequence[str]], *, environ: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Project explicitly selected host contexts for withdrawal, never for probing."""
+    from sbtd_launcher_retirement import bound_retirement_domains, retirement_source_context
+
+    receipts = tuple(bound_retirement_domains(pairs, environ=environ).values())
+    selected = []
+    for host in hosts:
+        platform = host["platform"]
+        if platform not in _SUPPORTED:
+            continue
+        config = Path(host["config"])
+        domain = {
+            "host": platform, "configs": [{"role": f"{platform}-mcp", "path": str(config)}],
+            "projects": host["project_roots"],
+        }
+        if platform == "codex":
+            domain["configs"].append({"role": "codex-hooks", "path": str(config.with_name("hooks.json"))})
+        else:
+            home, context = _omp_observation_context(host, receipts, environ)
+            if home is None:
+                _fail("launcher-scope-unproven", "the selected upgrade OMP account is not proven")
+            domain["context"] = retirement_source_context("omp", home, context)
+        selected.append(domain)
+    return selected
 
 
 def _read_only_scope_hosts(
@@ -1050,18 +1099,15 @@ def _registration_observations(
                 add(home / ".codex" / "config.toml", "codex-mcp", project)
             if home is not None and _user_enabled("claude", switches, environ):
                 override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
-                if override:
-                    directory = Path(override)
-                    if not directory.is_absolute():
-                        if project is None:
-                            if not projects:
-                                _fail("invalid-config", "a relative Claude config override needs a selected project")
-                            continue  # The override is relative to each selected session's cwd.
-                        directory = Path(os.path.normpath(project / directory))
-                    primary = directory / ".claude.json"
-                else:
-                    directory, primary = home / ".claude", home / ".claude.json"
-                add_claude(primary, directory / "mcp.json", project)
+                if not override:
+                    add_claude(home / ".claude.json", home / ".claude" / "mcp.json", project)
+                elif (directory := Path(override)).is_absolute():
+                    add_claude(directory / ".claude.json", directory / "mcp.json", project)
+                elif project is not None:
+                    directory = Path(os.path.normpath(project / directory))
+                    add_claude(directory / ".claude.json", directory / "mcp.json", project)
+                elif not projects:
+                    _fail("invalid-config", "a relative Claude config override needs a selected project")
             if home is not None and _user_enabled("cursor", switches, environ):
                 add(home / ".cursor" / "mcp.json", "omp-mcp", project, provider="cursor")
             if project is None or not enabled_projects:
@@ -1127,17 +1173,8 @@ def _selections(
         try:
             if platform == "omp":
                 from sbtd_cleanup_legacy import _omp_launch_environment
-                from sbtd_launcher_retirement import launcher_domain_context
 
-                bound = next((
-                    domain for domain in receipt_domains if domain["host"] == "omp" and any(
-                        row["role"] == "omp-mcp" and _same_file_entry(Path(row["path"]), Path(observed_path))
-                        for row in domain["configs"]
-                    )
-                ), None)
-                home, environ = (
-                    launcher_domain_context(bound, os.environ) if bound is not None else _omp_scope_context(host)
-                )
+                home, environ = _omp_observation_context(host, receipt_domains, os.environ)
                 if home is not None:
                     omp_environ = _omp_launch_environment(home, environ)
             projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]

@@ -191,7 +191,9 @@ def _observe_registrations(selections, *, home, environ, replacing_launcher, obs
     host = selections["host"]
     if host not in {"codex", "omp"}:
         return selections["configs"], [], set()
-    roots = selections["projects"] if observation_roots is None else observation_roots
+    roots = observation_roots
+    if roots is None:
+        roots = selections.get("observation_roots", selections["projects"])
     primary = next((Path(row["path"]) for row in selections["configs"]
                     if row["role"] == "omp-mcp"), None)
     configs, paths = _registration_observations(
@@ -241,6 +243,7 @@ def _onboard_retirement_view(
         ),
     )
     selected = {**selections, "configs": explicit, **context}
+    selected.pop("observation_roots", None)  # Inspection's projects remain the writable fence scope.
     if purpose != "cleanup":
         roots = []
         for root in selected["projects"]:
@@ -270,7 +273,7 @@ def _onboard_retirement_view(
         raise ContractError("invalid-document", "retirement discovery did not return an object")
     if purpose == "reset" and any(
         candidate["role"] != "agents-fence" and path_contains(Path(candidate["path"]), Path(root))
-        for candidate in view["candidates"] for root in selections["projects"]
+        for candidate in view["candidates"] for root in selections.get("observation_roots", selections["projects"])
     ):
         raise ContractError("scope-conflict", "a retirement write overlaps a selected project")
     return report, view, paths
@@ -377,6 +380,8 @@ def preview(
         })
         selections = {"host": host, "configs": configs, "projects": [str(p) for p in roots],
                       "vault": str(vault) if vault else None, "retiring_launchers": replaced}
+        if action == "reset" and not include_rules and selected_projects:
+            selections["observation_roots"] = list(map(str, selected_projects))
         if withdrawing:
             selections["replacement_roots"] = sorted(map(str, directories))
         evidence = [{"kind": "descriptor", "path": str(descriptor)}] if descriptor else []

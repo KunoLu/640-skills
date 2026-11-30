@@ -1980,6 +1980,14 @@
           },
           "minItems": 0
         }
+      },
+      "if": {"required": ["acceptance_basis"]},
+      "then": {
+        "properties": {
+          "legacy_resources": {
+            "items": {"properties": {"mode": {"const": "absent"}, "mode_source": {"type": "null"}}}
+          }
+        }
       }
     },
     "cleanup_upgrade_context": {
@@ -2898,7 +2906,10 @@
         {
           "if": {"properties": {"schema_version": {"const": 1}}},
           "then": {"properties": {"payload": {"properties": {"target": {"const": "pre-apply"}}}}},
-          "else": {"properties": {"payload": {"properties": {"target": {"const": "pre-cleanup"}}}}}
+          "else": {"properties": {"payload": {"properties": {
+            "target": {"const": "pre-cleanup"},
+            "input_evidence": {"properties": {"cleanup_receipt": {"$ref": "#/$defs/file_ref"}}}
+          }}}}
         }
       ]
     },
@@ -2923,13 +2934,16 @@
         }
       },
       "if": {"properties": {"schema_version": {"const": 2}}},
-      "then": {"properties": {"payload": {"properties": {"results": {"items": {
-        "required": ["publication", "disposal_error"],
-        "properties": {"phase": {"const": "cleanup"}},
-        "if": {"properties": {"status": {"const": "succeeded"}}},
-        "then": {"properties": {"publication": {"type": "object"}}},
-        "else": {"properties": {"publication": {"type": "null"}, "disposal_error": {"type": "null"}}}
-      }}}}}},
+      "then": {"properties": {"payload": {"properties": {
+        "input_evidence": {"properties": {"cleanup_receipt": {"$ref": "#/$defs/file_ref"}}},
+        "results": {"items": {
+          "required": ["publication", "disposal_error"],
+          "properties": {"phase": {"const": "cleanup"}},
+          "if": {"properties": {"status": {"const": "succeeded"}}},
+          "then": {"properties": {"publication": {"type": "object"}}},
+          "else": {"properties": {"publication": {"type": "null"}, "disposal_error": {"type": "null"}}}
+        }}
+      }}}},
       "else": {"properties": {"payload": {"properties": {"results": {"items": {
         "not": {"anyOf": [{"required": ["publication"]}, {"required": ["disposal_error"]}]}
       }}}}}}

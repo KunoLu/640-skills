@@ -329,18 +329,7 @@ def reconcile_deployment(
             approved_body=approved_bodies.get(operation["target"]),
         )
 
-    if declaration["mode"] == "init" and declaration["platform"] == "omp":
-        from onboard import user_home
-        from sbtd_omp_sources import discover_omp_sources
-
-        discovered = discover_omp_sources(roots, home=user_home(), environ=os.environ)
-        if declaration["inputs"] != discovered["inputs"]:
-            deployment._require_proven_input_changes(
-                payload,
-                declaration["inputs"],
-                discovered["inputs"],
-                {"apply": applied_results, "deploy": results},
-            )
+    deployment._require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
 
     deployment._require_apply_outcomes(manifest, applied_results, results, origin=origin)
     _refresh_followup_retirement(manifest)
@@ -442,6 +431,7 @@ def reconcile_deployment(
                     "state-conflict",
                     "a fresh report changed before evidence publication",
                 )
+    deployment._require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
     # The provenance set includes the cited absence of historical evidence.
     for reference in (*provenance, *no_touch_refs):
         _check_reference(reference)

@@ -27,6 +27,10 @@ if __name__ == "__main__":
     # Installed source directories can themselves be sealed deployment inputs.
     # CLI imports must not mutate those inputs by adding bytecode caches.
     sys.dont_write_bytecode = True
+    # The selected script's siblings must win even when PYTHONSAFEPATH is set.
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if not sys.path or sys.path[0] != scripts_dir:
+        sys.path.insert(0, scripts_dir)
 
 if TYPE_CHECKING:
     from sbtd_identity import IdentityResult
@@ -690,48 +694,67 @@ def project_git_environment(
     }
 
 
-def _native_git_location(root: Path, path: str | None = None) -> tuple[Path, Path]:
+def _native_git_location(
+    root: Path, path: str | None = None, *, git: Path | None = None,
+) -> tuple[Path, Path]:
     """Return the native image and the search directory containing its git alias."""
     from onboard_contracts import _path_contains
+
+    name = "git.exe" if os.name == "nt" else "git"
+    native = {
+        b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+    }
+
+    def accepted(candidate: Path) -> Path | None:
+        try:
+            image = candidate.resolve(strict=True)
+            if not os.access(image, os.X_OK) or _path_contains(str(root), str(image)):
+                return None
+            if not image.is_file():
+                return None
+            with image.open("rb") as stream:
+                header = stream.read(4)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if os.name == "nt":
+            if image.suffix.lower() != ".exe" or not header.startswith(b"MZ"):
+                return None
+        elif header not in native:
+            return None
+        return image
+
+    if git is None and os.environ.get("SBTD_PROJECT_SMOKE") == "1":
+        pinned = os.environ.get("SBTD_SMOKE_GIT")
+        git = Path(pinned) if pinned else None
+    if git is not None:
+        image = accepted(Path(git))
+        if image is None:
+            raise FileNotFoundError("the pinned Git executable is not a trusted native Git")
+        return image, image.parent
 
     search = os.environ.get("PATH", "") if path is None else path
     directories = search.split(os.pathsep)
     if os.name == "posix":
         directories.extend(("/usr/bin", "/bin"))
-    name = "git.exe" if os.name == "nt" else "git"
     for directory in directories:
         folder = Path(directory)
         if not folder.is_absolute() or _path_contains(str(root), str(folder)):
             continue
-        try:
-            executable = (folder / name).resolve(strict=True)
-            if not os.access(executable, os.X_OK) or _path_contains(str(root), str(executable)):
-                continue
-            if not executable.is_file():
-                continue
-            with executable.open("rb") as stream:
-                header = stream.read(4)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if os.name == "nt":
-            if executable.suffix.lower() != ".exe" or not header.startswith(b"MZ"):
-                continue
-        elif header not in {
-            b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
-            b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
-            b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
-            b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
-        }:
-            continue
-        pinned = os.environ.get("SBTD_SMOKE_GIT") if os.environ.get("SBTD_PROJECT_SMOKE") == "1" else None
-        if pinned and str(executable) != pinned:
-            raise FileNotFoundError("the smoke Git executable changed")
-        return executable, folder
+        image = accepted(folder / name)
+        if image is not None:
+            return image, folder
     raise FileNotFoundError("a native Git installation outside the project is required")
 
 
-def native_git_argv(root: Path, *arguments: str, path: str | None = None) -> tuple[str, ...]:
-    executable, _ = _native_git_location(root, path)
+
+
+def native_git_argv(
+    root: Path, *arguments: str, path: str | None = None, git: Path | None = None,
+) -> tuple[str, ...]:
+    executable, _ = _native_git_location(root, path, git=git)
     return (
         str(executable), "--no-pager", "--no-optional-locks",
         "-c", "core.fsmonitor=false", "-C", str(root), *arguments,
@@ -2640,7 +2663,7 @@ def backup_path(target: Path) -> Path:
     index = 1
     while True:
         candidate = target.with_name(f"{target.name}.{today}-{index}")
-        if not candidate.exists():
+        if not filesystem_entry_exists(candidate):
             return candidate
         index += 1
 
@@ -2773,18 +2796,29 @@ def copy_operation(
         )
     ):
         return "skipped-already-valid"
+    if operation.kind == "file":
+        from sbtd_migration_files import _copy_file_fresh, rename_entry_exclusive
+        from sbtd_upgrade_paths import same_directory
+
+        project_rules = reset.project_rules if reset is not None else ()
+        target = operation.target
+        anchor = target.parent.resolve()
+        anchor.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".sbtd-rules-stage-", dir=anchor) as directory:
+            staged = Path(directory) / "AGENTS.md"
+            if _require_project_agents_clear(target, project_rules):
+                _copy_file_fresh(operation.source, staged)
+            else:
+                shutil.copy2(operation.source, staged)
+            _require_project_agents_clear(target, project_rules)
+            if not same_directory(target.parent.resolve(), anchor):
+                raise _ResetSkillStateChanged("the rules parent changed before publication")
+            # The backup vacated this name. Never overwrite a new occupant.
+            rename_entry_exclusive(staged, anchor / target.name)
+        return "copied"
     operation.target.parent.mkdir(parents=True, exist_ok=True)
     if operation.kind == "ensure-file-block":
         return ensure_file_contains(operation.source, operation.target)
-    if operation.kind == "file":
-        if reset is not None and _require_project_agents_clear(operation.target, reset.project_rules):
-            from sbtd_migration_files import _copy_file_fresh
-
-            # The backup vacated this name. Never overwrite a new occupant.
-            _copy_file_fresh(operation.source, operation.target)
-        else:
-            shutil.copy2(operation.source, operation.target)
-        return "copied"
     # An absent target must still use exclusive creation; the withdrawal
     # callback rechecks sealed existing targets after observing dependencies.
     expected = sealed_states.get(str(operation.target)) if sealed_states is not None else None
@@ -2883,7 +2917,7 @@ class GitignoreVerdict:
     origin: str
 
 
-def _smoke_git_config_scope(root: Path) -> bool:
+def _smoke_git_config_scope(root: Path, *, git: Path | None = None) -> bool:
     """Reject linked config files before Git loads repository settings for smoke."""
     from onboard_contracts import ContractError
     from sbtd_migration_files import _canonical, _lstat, read_file
@@ -2932,7 +2966,7 @@ def _smoke_git_config_scope(root: Path) -> bool:
                 or not common.samefile(admin.parent.parent)
             ):
                 return False
-        git = Path(native_git_argv(root)[0])
+        image, _ = _native_git_location(root, git=git)
         # Linked-worktree identity verification also queries its main checkout.
         for path in dict.fromkeys((common / "config", common / "config.worktree",
                                    admin / "config.worktree", common / "info/exclude")):
@@ -2944,10 +2978,10 @@ def _smoke_git_config_scope(root: Path) -> bool:
                 # checkout, consult operator config, or open any include target.
                 with open_regular_file(path, "Git smoke config") as config:
                     checked = subprocess.run(
-                        (str(git), "config", "--no-includes", "--file", "-", "--name-only",
+                        (str(image), "config", "--no-includes", "--file", "-", "--name-only",
                          "--get-regexp", r"^(include\.path|includeif\..*\.path)$"),
                         stdin=config, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        cwd=git.parent, env=project_git_environment(smoke=True), check=False, timeout=10,
+                        cwd=image.parent, env=project_git_environment(smoke=True), check=False, timeout=10,
                     )
                 if checked.returncode != 1:  # 1 alone means no include directive matched.
                     return False
@@ -2963,6 +2997,7 @@ def gitignore_verdicts(
     env: dict[str, str] | None = None,
     native_git: bool = False,
     smoke: bool = False,
+    git: Path | None = None,
 ) -> dict[str, GitignoreVerdict] | str:
     """Resolve every probe in one `git check-ignore` pass.
 
@@ -2982,7 +3017,7 @@ def gitignore_verdicts(
     """
     config_args: tuple[str, ...] = ()
     if smoke:
-        if not _smoke_git_config_scope(project_root) or not os.path.lexists(project_root / ".git"):
+        if not _smoke_git_config_scope(project_root, git=git) or not os.path.lexists(project_root / ".git"):
             return GITIGNORE_PROBE_ERROR
         # This is evidence about the selected checkout. Do not follow arbitrary
         # includes or let a user file outside the checkout establish protection.
@@ -2992,7 +3027,7 @@ def gitignore_verdicts(
         roots = run_project_command(
             ("git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
              "--git-path", "info/exclude"),
-            project_root, timeout=60, env=env, smoke=True,
+            project_root, timeout=60, env=env, smoke=True, git=git,
         )
         if roots is None or roots.returncode:
             return GITIGNORE_PROBE_ERROR
@@ -3012,7 +3047,7 @@ def gitignore_verdicts(
         config = run_project_command(
             ("git", "config", "--no-includes", "--null", "--get-regexp",
              r"^(include\.path|includeif\..*\.path|core\.excludesfile)$"),
-            project_root, timeout=60, env=env, smoke=True,
+            project_root, timeout=60, env=env, smoke=True, git=git,
         )
         if config is None or config.returncode not in (0, 1):
             return GITIGNORE_PROBE_ERROR
@@ -3053,6 +3088,7 @@ def gitignore_verdicts(
         env=env,
         native_git=native_git,
         smoke=smoke,
+        git=git,
     )
     if result is None or result.returncode == 128:
         return GITIGNORE_PROBE_UNAVAILABLE
@@ -6657,11 +6693,16 @@ def run_project_command(
     *,
     native_git: bool = False,
     smoke: bool = False,
+    git: Path | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     try:
         if native_git or smoke:
             env = project_git_environment(env, smoke=smoke)
-            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""))
+            pinned = git
+            if pinned is None and smoke:
+                value = env.get("SBTD_SMOKE_GIT")
+                pinned = Path(value) if value else None
+            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""), git=pinned)
             if smoke and env.get("SBTD_SMOKE_GIT", argv[0]) != argv[0]:
                 return None
             cwd = Path(argv[0]).parent
@@ -6708,7 +6749,7 @@ def project_status_exit_code(status: object) -> int:
 
 
 def _smoke_tracked_files(
-    project_root: Path, paths: list[str], scratch: Path
+    project_root: Path, paths: list[str], scratch: Path, *, git: Path | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Use the real worktree's tracked state without letting Git touch its index."""
     from onboard_contracts import ContractError, _path_contains
@@ -6717,7 +6758,7 @@ def _smoke_tracked_files(
     discovered = run_project_command(
         ("git", "rev-parse", "--path-format=absolute", "--show-toplevel",
          "--absolute-git-dir", "--git-common-dir"),
-        project_root, timeout=60, smoke=True,
+        project_root, timeout=60, smoke=True, git=git,
     )
     if discovered is None or discovered.returncode != 0:
         return None
@@ -6763,12 +6804,12 @@ def _smoke_tracked_files(
                     copy_index_input(source.name)
         return run_project_command(
             ("git", f"--git-dir={shadow}", f"--work-tree={project_root}", "ls-files", "-z", "--", *paths),
-            project_root, timeout=60, smoke=True,
+            project_root, timeout=60, smoke=True, git=git,
         )
 
 
 def project_scaffold_conflict(
-    project_root: Path, skip_agents: bool, *, smoke_scratch: Path | None = None
+    project_root: Path, skip_agents: bool, *, smoke_scratch: Path | None = None, git: Path | None = None,
 ) -> str | None:
     """Reject unsafe destinations and newly hiding existing reserved data."""
     names = (".gitignore",) if skip_agents else (".gitignore", "AGENTS.md")
@@ -6808,14 +6849,14 @@ def project_scaffold_conflict(
         if not existing:
             return None
         verdicts = gitignore_verdicts(
-            project_root, tuple(existing), smoke=smoke_scratch is not None
+            project_root, tuple(existing), smoke=smoke_scratch is not None, git=git,
         )
         if isinstance(verdicts, str) or any(
             not verdicts[path].ignored for path in existing
         ):
             return "Adding ignore rules would newly hide existing reserved data or its protection is unverified."
         if smoke_scratch is not None:
-            tracked = _smoke_tracked_files(project_root, existing, smoke_scratch)
+            tracked = _smoke_tracked_files(project_root, existing, smoke_scratch, git=git)
         else:
             tracked = run_project_command(
                 ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60
@@ -6830,14 +6871,17 @@ def project_scaffold_conflict(
 def inspect_project_setup(
     project_root: Path, skip_agents: bool, *, migration_context: tuple[Path, Path] | None = None
 ) -> StateInspection:
-    inspection = inspect_project_state(project_root, migration_context=migration_context)
+    git = None
+    if migration_context is not None or os.environ.get("SBTD_PROJECT_SMOKE") == "1":
+        git, _ = _native_git_location(project_root)
+    inspection = inspect_project_state(project_root, migration_context=migration_context, git=git)
     if inspection["status"] == "success":
         scratch = None
         if os.environ.get("SBTD_PROJECT_SMOKE") == "1":
             scratch = Path(os.environ.get("TMPDIR", ""))
         elif migration_context is not None:
             scratch = migration_context[0].parent
-        conflict = project_scaffold_conflict(project_root, skip_agents, smoke_scratch=scratch)
+        conflict = project_scaffold_conflict(project_root, skip_agents, smoke_scratch=scratch, git=git)
         if conflict:
             inspection.update(
                 status="needs-user",
@@ -7523,10 +7567,6 @@ def print_plan(payload: dict[str, object]) -> None:
         print_sbtd_project_setup_report(cast(dict[str, object], sbtd_init_plan))
 
 
-def operation_allows_existing_target(operation: Operation) -> bool:
-    return operation.kind == "ensure-file-block"
-
-
 def operation_result(
     operation: Operation,
     status: str,
@@ -8154,43 +8194,78 @@ def run(mode: str, args: argparse.Namespace) -> int:
                     sealed_states[str(row["target"])] = ({"type": "absent", "checksum": None}, None)
 
     active_operations = [op for op in operations if not op.same_location]
-    conflicts = [
-        op
-        for op in active_operations
-        if op.target.exists() and not operation_allows_existing_target(op)
-    ]
+    # External Skill work can take time. Check the whole remaining set again
+    # before moving any rules, not just the first file visited by the loop.
+    if project_agents_error() is not None:
+        plan_payload["backups"] = []
+        emit_plan_json()
+        return 3
 
-    backups: list[tuple[Path, Path]] = []
-    backup_by_target: dict[Path, Path] = {}
-    backed_up: set[Path] = set()
-    for op in conflicts:
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _require_same_observation, rename_entry_exclusive
+    from sbtd_upgrade_paths import same_directory
+
+    backups: dict[Path, tuple[Path, os.stat_result | None]] = {}
+
+    def backup_rows() -> list[dict[str, str]]:
+        return [{"target": str(target), "backup": str(held)} for target, (held, _) in backups.items()]
+
+    def restore_rules_original(target: Path) -> Path | None:
+        record = backups.get(target)
+        if record is None:
+            return None
+        held, identity = record
+        physical_parent = held.parent
+        try:
+            if identity is None:
+                raise _ResetSkillStateChanged("the moved original could not be verified")
+            if not same_directory(target.parent.resolve(), physical_parent):
+                raise _ResetSkillStateChanged("the rules parent no longer resolves to the backed-up location")
+            _require_same_observation(identity, held.lstat())
+            rename_entry_exclusive(held, physical_parent / target.name)
+        except (ContractError, OSError, RuntimeError) as exc:
+            print(f"Original for {target} not restored; inspect {held}: {exc}", file=sys.stderr)
+            return held
+        del backups[target]
+        return None
+
+    for op in active_operations:
         if op.kind != "file":
             continue
         try:
-            target = op.target.resolve()
-            if target in backed_up or not op.target.exists():
+            parent = op.target.parent.resolve()
+            live = parent / op.target.name
+            if not op.target.exists():
+                if filesystem_entry_exists(live):
+                    raise _ResetSkillStateChanged("the rules target is an unresolved link")
                 continue
-            backup = backup_path(op.target)
-            op.target.parent.mkdir(parents=True, exist_ok=True)
-            if reset is not None:
-                _require_project_agents_clear(op.target, reset.project_rules)
-            shutil.move(str(op.target), str(backup))
-        except (OSError, RuntimeError) as exc:
-            if sealed_states is None and not isinstance(exc, _ResetSkillStateChanged):
-                raise
+            before = op.target.lstat()
+            if not before.st_ino:
+                raise _ResetSkillStateChanged("the rules original has no usable identity")
+            backup = backup_path(live)
+            _require_project_agents_clear(op.target, project_rules)
+            if not same_directory(op.target.parent.resolve(), parent):
+                raise _ResetSkillStateChanged("the rules parent changed before backup")
+            _require_same_observation(before, op.target.lstat())
+            rename_entry_exclusive(live, backup)
+            backups[op.target] = (backup, None)
+            held = backup.lstat()
+            # Rename can change ctime; the next use must match the held observation.
+            if (held.st_mode, held.st_size, held.st_mtime_ns) != (before.st_mode, before.st_size, before.st_mtime_ns):
+                raise _ResetSkillStateChanged("the rules original changed during backup")
+            _require_same_observation(before, held, identity_only=True)
+            backups[op.target] = (backup, held)
+        except (ContractError, OSError, RuntimeError) as exc:
             print(f"Could not back up {op.target}: {exc}", file=sys.stderr)
-            plan_payload["backups"] = [
-                {"target": str(original), "backup": str(held)} for original, held in backups
-            ]
+            for original in reversed(tuple(backups)):
+                restore_rules_original(original)
+            plan_payload["backups"] = backup_rows()
             emit_plan_json()
             return 3
-        backups.append((op.target, backup))
-        backup_by_target[op.target] = backup
-        backup_by_target[target] = backup
-        backed_up.add(target)
 
     operation_results: list[dict[str, object]] = []
     for op in active_operations:
+        backup = backups[op.target][0] if op.target in backups else None
         try:
             action = copy_operation(op, reset=reset)
             failures = verify_operation(op)
@@ -8200,7 +8275,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                         op,
                         "failed",
                         action,
-                        backup=backup_by_target.get(op.target),
+                        backup=restore_rules_original(op.target),
                         reason="verification failed: " + ", ".join(failures[:20]),
                     )
                 )
@@ -8212,7 +8287,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                     op,
                     status,
                     action,
-                    backup=backup_by_target.get(op.target),
+                    backup=backup,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - report each file operation failure with context.
@@ -8221,7 +8296,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                     op,
                     "failed",
                     "error",
-                    backup=backup_by_target.get(op.target),
+                    backup=restore_rules_original(op.target),
                     reason=str(exc),
                 )
             )
@@ -8235,13 +8310,14 @@ def run(mode: str, args: argparse.Namespace) -> int:
         # `--json` keeps stdout to a single document, and that document carries
         # `backups`, so the prose list would only corrupt the payload here.
         print("Backups:")
-        for original, backup in backups:
+        for original, (backup, _) in backups.items():
             print(f"- {original} -> {backup}")
 
     if not args.json:
         print_operation_report(operation_results)
 
     if failed_operations:
+        plan_payload["backups"] = backup_rows()
         print("Verification failed:", file=sys.stderr)
         for item in failed_operations:
             print(
@@ -8271,10 +8347,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 "writes are kept and reported.",
                 file=sys.stderr,
             )
-            plan_payload["backups"] = [
-                {"target": str(target), "backup": str(backup)}
-                for target, backup in backups
-            ]
+            plan_payload["backups"] = backup_rows()
             emit_plan_json()
             return developer_exit
 
@@ -8352,10 +8425,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     **plan_payload,
-                    "backups": [
-                        {"target": str(target), "backup": str(backup)}
-                        for target, backup in backups
-                    ],
+                    "backups": backup_rows(),
                     "sbtdProjectSetup": sbtd_report,
                     "cavemanMaintenance": caveman_maintenance,
                     "unverifiedChecks": list(UNVERIFIED_CHECKS),

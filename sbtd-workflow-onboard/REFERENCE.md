@@ -769,7 +769,7 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command. Project `graft/` and `.graft`, the user telemetry file, and the global npm package are not deleted. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`.
 
-For a restored MCP entry or hook that previously had a live launcher, rollback checks that dependency before restoring anything and again before publishing the registration. If a later upgrade removed the launcher, leave the registration retired. Its old receipt proves the earlier write, not that restoring it would work now.
+Before restoring anything and again before publishing a registration, rollback checks each recorded launcher's availability. A previously present launcher that disappeared blocks restoration. A previously absent launcher must still be absent: restoring a registration must not activate a program that arrived later. A write receipt does not authorize either change of state.
 
 POSIX retirement binds the original numeric owner and group as well as the mode. If the invoking user cannot reproduce them on the staged file, the write stops. A private backup's owner or group does not prove the original's. An older retirement receipt lacking this evidence remains readable but does not authorize a new restore. This is not a guarantee about POSIX ACLs or cross-process compare-and-swap.
 For a newly planned POSIX directory removal, the same rule applies to each descendant. The private plan binds the owner, group and mode for the directory and its members. If the restore cannot reproduce that metadata without elevation, preserve the directory instead of deleting it.
@@ -786,10 +786,13 @@ If an upgrade preflight returns `retained_evidence_id`, inspect `upgrade-preflig
 
 Upgrade apply, retry and recovery share a writer lock for the same private plan through receipt publication. This is not a machine-wide lock. Do not start different plans that change the same targets concurrently. An existing lock is not stale just because it is old; keep the vault and establish which process owns it before attempting repair.
 
+If recovery stops after staging, keep its private receipt and any retained originals. A matching file, matching permissions, or an absent destination is not proof that the interrupted attempt performed the restore or removal. Retry with the same approved plan and `--recovery-receipt`; if that attempt's publication cannot be verified, preserve the evidence for manual reconciliation.
+
 Upgrade retirement uses the [upgrade recovery](#upgrade-alignment) plan and its confirmed recovery apply, not a standalone cleanup receipt. To request an initial migration deployment, select `--deployment-mode init` (or `init-projects`) and `--deployment-platform codex` (or `omp`) during `migration --phase plan`. Review and save that manifest, then perform the approved migration apply. Invoke the matching sealed mode with the same project roots, its apply receipt and a new private evidence output:
 
 ```bash
-python scripts/onboard.py init --projects-root "${PROJECT_ROOTS:?}" \
+# Set DEPLOYMENT_MODE to the manifest's deployment.mode: init or init-projects.
+python -B scripts/onboard.py "${DEPLOYMENT_MODE:?}" --projects-root "${PROJECT_ROOTS:?}" \
   --migration-manifest "${MANIFEST_PATH:?}" --migration-apply-receipt "${APPLY_RECEIPT:?}" \
   --deployment-evidence-out "${NEW_PRIVATE_OUTPUT:?}" --yes --json
 ```

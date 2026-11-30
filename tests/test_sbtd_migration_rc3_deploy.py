@@ -620,7 +620,7 @@ class Rc3DeployCutoverTests(unittest.TestCase):
 
                 output = batch.evidence / "deployment.json"
                 # Recreate the earlier producer's unguarded plan and apply.
-                with mock.patch("sbtd_deployment._require_skill_targets_outside_history"):
+                with mock.patch("sbtd_deployment._require_deploy_targets_outside_history"):
                     manifest = batch.plan(deployment_mode="init")
                     path, applied = batch.apply(manifest, "plan")
                     context = batch.load(path, applied, output)
@@ -634,6 +634,21 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     self.assertEqual(executing.exception.code, "scope-conflict")
                     self.assertEqual(snapshot(base), before)
                     self.assertFalse(skills.exists())
+
+    def test_global_rules_target_cannot_fall_inside_a_retained_graph(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            for retained in ("graft", ".graft"):
+                with self.subTest(retained=retained):
+                    codex = batch.root / retained / "codex-home"
+                    codex.mkdir(parents=True)
+                    with mock.patch.dict(os.environ, batch.environment | {"CODEX_HOME": str(codex)}):
+                        before = snapshot(base)
+                        with self.assertRaises(ContractError) as refused:
+                            batch.plan(deployment_mode="init")
+                        self.assertEqual(refused.exception.code, "scope-conflict")
+                        self.assertEqual(snapshot(base), before)
 
     def test_project_only_seals_protection_for_retained_historical_data(self):
         with tempfile.TemporaryDirectory() as directory:

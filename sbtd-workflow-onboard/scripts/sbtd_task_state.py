@@ -70,7 +70,9 @@ class TaskTransfer:
 
 
 class TaskStore:
-    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "operator") -> None:
+    def __init__(
+        self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "operator", git: Path | None = None,
+    ) -> None:
         try:
             self.root = root.resolve(strict=True)
         except (OSError, RuntimeError):
@@ -79,6 +81,8 @@ class TaskStore:
             raise TaskStateError("project root is not a directory")
         self.read_only = read_only
         self.git_policy = git_policy
+        self._git_image = git
+
 
     def _path(self, relative: str) -> Path:
         parts = PurePosixPath(relative).parts
@@ -112,6 +116,21 @@ class TaskStore:
             LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
         )
         return environment
+
+    def _ensure_git(self) -> Path:
+        if self._git_image is None:
+            try:
+                self._git_image = Path(native_git_argv(self.root)[0])
+            except FileNotFoundError as error:
+                raise TaskStateError("Git binding cannot be inspected safely") from error
+        return self._git_image
+
+    def _ignore_verdicts(self, paths: tuple[str, ...]):
+        if self.git_policy != "bounded":
+            return gitignore_verdicts(self.root, paths, env=self._git_environment())
+        return gitignore_verdicts(
+            self.root, paths, env=self._git_environment(), native_git=True, git=self._ensure_git(),
+        )
 
     def _git(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         try:
@@ -148,11 +167,14 @@ class TaskStore:
                 argv = (image, "-C", str(self.root), *arguments)
                 cwd = None  # Operator wrappers run in the caller's directory, as before rc.3.
             else:
-                argv = native_git_argv(self.root, *arguments, path=environment.get("PATH", ""))
+                argv = native_git_argv(
+                    self.root, *arguments, path=environment.get("PATH", ""), git=self._git_image,
+                )
                 cwd = Path(argv[0]).parent
                 if self.git_policy == "bounded":
                     # Do not discover or load an ancestor's repository settings.
                     environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
+                    self._git_image = Path(argv[0])
             search.append(str(Path(argv[0]).parent))
             environment["PATH"] = os.pathsep.join(dict.fromkeys(search))
             result = subprocess.run(
@@ -221,7 +243,7 @@ class TaskStore:
             # No Git repository exists, so no tracked-state claim is made.
             # A final explicit root rule is a conservative future-Git safeguard.
             return bool(lines) and lines[-1] in ("/.sbtd", "/.sbtd/")
-        verdicts = gitignore_verdicts(self.root, paths, env=self._git_environment())
+        verdicts = self._ignore_verdicts(paths)
         if isinstance(verdicts, str):
             raise TaskStateError("local protection cannot be verified by Git")
         return all(verdicts[relative].ignored for relative in paths)

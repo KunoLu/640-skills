@@ -1512,6 +1512,18 @@ def verify_migration(
         root = manifest_project["root"]
         drift = root in failed_roots
         blocked = root in blocked_roots
+        no_touch_issue = None
+        if legacy_ops and (proof := manifest_project.get("agents_no_touch")) is not None:
+            target = proof["target"]
+            try:
+                live = observe_target(Path(target["path"]))
+            except (contracts.ContractError, OSError, RuntimeError):
+                blocked = True
+                no_touch_issue = "The untouched project AGENTS.md could not be safely observed."
+            else:
+                if live != target["state"]:
+                    drift = True
+                    no_touch_issue = "The untouched project AGENTS.md differs from its recorded template."
         project_rows: list[dict[str, Any]] = []
         retained_assets: list[dict[str, Any]] = []
         cleanup_candidates: list[dict[str, Any]] = []
@@ -1631,6 +1643,8 @@ def verify_migration(
             next_step = _NO_WRITE
         else:
             reason, next_step = _PROJECT_OUTCOME[status]
+        if no_touch_issue is not None:
+            reason += " " + no_touch_issue
         if root in historical_ignore_issues:
             reason += (
                 " Required historical ignore protection is missing."

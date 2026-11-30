@@ -322,9 +322,7 @@ class HandoffStore:
                     "handoff directory is tracked or its tracked status is unknown"
                 )
             probes = (HANDOFFS_DIR + "/", HANDOFFS_DIR + "/handoff.md")
-            verdicts = gitignore_verdicts(
-                self.tasks.root, probes, env=self.tasks._git_environment()
-            )
+            verdicts = self.tasks._ignore_verdicts(probes)
             if isinstance(verdicts, str):
                 raise TaskStateError("handoff protection cannot be verified by Git")
             return all(verdicts[relative].ignored for relative in probes)

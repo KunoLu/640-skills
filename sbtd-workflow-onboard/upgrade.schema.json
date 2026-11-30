@@ -440,6 +440,27 @@
               "items": {
                 "type": "object",
                 "required": ["step_id", "resource_id", "action", "target", "result", "expected_current", "restore_state", "after", "mechanical_after", "reason"],
+                "dependentRequired": {
+                  "publication_id": ["attempt_id"],
+                  "disposal_error": ["publication_id"]
+                },
+                "allOf": [
+                  {
+                    "if": { "required": ["publication_id"] },
+                    "then": { "properties": { "result": { "not": { "const": "pending" } } } }
+                  },
+                  {
+                    "if": { "required": ["disposal_error"] },
+                    "then": { "properties": { "result": { "const": "failed" } } }
+                  },
+                  {
+                    "if": {
+                      "required": ["attempt_id"],
+                      "properties": { "result": { "enum": ["succeeded", "reconciled", "skipped-complete"] } }
+                    },
+                    "then": { "required": ["publication_id"] }
+                  }
+                ],
                 "properties": {
                   "step_id": { "$ref": "#/$defs/hex" },
                   "resource_id": { "type": "string" },
@@ -450,6 +471,9 @@
                   "restore_state": { "anyOf": [{ "$ref": "#/$defs/state" }, { "type": "null" }] },
                   "after": { "anyOf": [{ "$ref": "#/$defs/state" }, { "type": "null" }] },
                   "mechanical_after": { "anyOf": [{ "$ref": "#/$defs/state" }, { "type": "null" }] },
+                  "attempt_id": { "$ref": "#/$defs/hex" },
+                  "publication_id": { "$ref": "#/$defs/hex" },
+                  "disposal_error": { "type": "string" },
                   "mode_after": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
                   "posix_owner": { "$ref": "#/$defs/posixOwner" },
                   "posix_owner_after": { "$ref": "#/$defs/optionalPosixOwner" },

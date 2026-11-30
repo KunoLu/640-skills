@@ -694,7 +694,7 @@ def _guard(
 
 
 def inspect_project_state(
-    project_root: Path, *, migration_context: tuple[Path, Path] | None = None
+    project_root: Path, *, migration_context: tuple[Path, Path] | None = None, git: Path | None = None,
 ) -> StateInspection:
     """Inspect one project's optional SBTD state without modifying anything.
 
@@ -727,7 +727,7 @@ def inspect_project_state(
         from sbtd_deployment_smoke import bound_retained_tree
 
         try:
-            expected = bound_retained_tree(root_real, *migration_context)
+            expected = bound_retained_tree(root_real, *migration_context, git=git)
         except (ContractError, OSError, ValueError, RuntimeError):
             return _result(
                 "blocked", "migration evidence does not prove this project's retained state",

@@ -3270,6 +3270,13 @@ def _check_recovery_goal(
 _CLEANUP_RECOVERY_SCOPE = "Only proven non-Graft cleanup removals are restored. The native upgrade and deployment outputs remain in place."
 
 
+def _unresolved_cleanup_result(row: Mapping[str, Any]) -> bool:
+    return row["status"] != "succeeded" and (
+        row["before"] is None or row["after"] != row["before"]
+        or (row["error"] or "").startswith(("foreign-content-conflict", "post-state-conflict", "vendor-uninstall-partial"))
+    )
+
+
 def _cleanup_recovery_exclusions(cleanup: Mapping[str, Any] | None) -> dict[str, list[str]]:
     if cleanup is None or cleanup["schema_version"] != 2:
         return {}
@@ -3278,10 +3285,7 @@ def _cleanup_recovery_exclusions(cleanup: Mapping[str, Any] | None) -> dict[str,
     return {
         targets[row["resource_id"]]: row["dependent_projects"]
         for row in _collect_stage_results(payload).values()
-        if row["status"] != "succeeded" and (
-            row["before"] is None or row["after"] != row["before"]
-            or (row["error"] or "").startswith(("foreign-content-conflict", "post-state-conflict", "vendor-uninstall-partial"))
-        )
+        if _unresolved_cleanup_result(row)
     }
 
 
@@ -4225,6 +4229,8 @@ def validate_cumulative(previous: Any, current: Any, kind: str) -> Any:
     ):
         _fail("cumulative-violation", "cleanup retry changed its receipt version or retained transition", exit_code=3)
     if kind == "cleanup_receipt" and previous["schema_version"] == 2:
+        if _cleanup_recovery_exclusions(previous):
+            _fail("cumulative-violation", "unresolved cleanup effects cannot be replayed as a cleanup retry", exit_code=3)
         old, new = (item["payload"]["cleanup_transition"]["payload"] for item in (previous, current))
         if any(old["evidence"][key] != new["evidence"][key] for key in (
             "manifest", "apply_receipt", "deployment_evidence", "verification",

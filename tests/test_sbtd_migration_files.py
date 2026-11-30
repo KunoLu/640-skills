@@ -663,6 +663,66 @@ class MigrationFileTests(unittest.TestCase):
             self.assertEqual(later.read_bytes(), b"user edit")
             self.assertEqual((target / "new.txt").read_bytes(), b"user addition")
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_guarded_directory_removal_preserves_late_native_metadata(self):
+        import ctypes
+
+        native = ctypes.CDLL(None, use_errno=True)
+        native.fsetxattr.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+        ]
+        native.fgetxattr.argtypes = native.fsetxattr.argtypes
+        native.fgetxattr.restype = ctypes.c_ssize_t
+        rename = os.rename
+        for location in ("later-file", "private-capture", "nested-directory", "root-directory"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                target = root / "owned"
+                nested = target / "nested"
+                nested.mkdir(parents=True)
+                first = target / "a.txt"
+                later = target / "b.txt"
+                first.write_bytes(b"first")
+                later.write_bytes(b"second")
+                expected, modes, provenance = sbtd_migration_files._snapshot_posix_tree_permissions(target)
+                names = {"later-file": later, "private-capture": later, "nested-directory": nested, "root-directory": target}
+                protected = names[location]
+                value = b"late isolated additional data"
+                attr = b"com.apple.ResourceFork" if location in {"later-file", "private-capture"} else b"user.sbtd-test"
+
+                def mutate_after_capture(source, destination):
+                    rename(source, destination)
+                    if location == "private-capture" and Path(source) == later:
+                        current = Path(destination)
+                    elif location != "private-capture" and Path(source) == first:
+                        current = protected
+                    else:
+                        return
+                    fd = os.open(current, os.O_RDONLY | os.O_NOFOLLOW)
+                    try:
+                        self.assertEqual(native.fsetxattr(fd, attr, value, len(value), 0, 0), 0)
+                    finally:
+                        os.close(fd)
+
+                with (
+                    mock.patch("sbtd_migration_files.os.rename", side_effect=mutate_after_capture),
+                    self.assertRaises(ContractError),
+                ):
+                    remove_reference(
+                        target, expected, scope=root, expected_posix_tree_permissions=modes,
+                        expected_posix_tree_provenance=provenance,
+                    )
+                self.assertFalse(first.exists())
+                if protected == later:
+                    self.assertEqual(later.read_bytes(), b"second")
+                fd = os.open(protected, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    observed = ctypes.create_string_buffer(len(value))
+                    self.assertEqual(native.fgetxattr(fd, attr, observed, len(value), 0, 0), len(value))
+                    self.assertEqual(observed.raw, value)
+                finally:
+                    os.close(fd)
+
     def _remove_with_edit_and_failing_release(self, release_side_effect, inspect=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

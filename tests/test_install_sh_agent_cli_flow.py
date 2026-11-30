@@ -408,6 +408,68 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertEqual(self.modes(), [mode])
 
+    def assert_upgrade_probe_requires_current_engine_and_adapter(
+        self, powershell: tuple[str, dict[str, str]] | None = None,
+    ) -> None:
+        # Both current modules must be present; neither can vouch for its sibling.
+        source = self.make_legacy_plan_action_source()
+        scripts = source / "scripts"
+        fallback = self.root / "fallback-scripts"
+        fallback.mkdir()
+        environment = self.env if powershell is None else powershell[1]
+        environment.update(PYTHONSAFEPATH="1", PYTHONPATH=str(fallback))
+        for name in ("onboard.py", "sbtd_upgrade.py", "sbtd_upgrade_hosts.py"):
+            shutil.copyfile(SOURCE_ROOT / "scripts" / name, scripts / name)
+            shutil.copyfile(SOURCE_ROOT / "scripts" / name, fallback / name)
+        plan = str(self.root / "plan.json")
+        verify = ("--phase=verify", "--plan", plan, "--json")
+        for name in ("sbtd_upgrade.py", "sbtd_upgrade_hosts.py"):
+            with self.subTest(old_module=name):
+                path = scripts / name
+                original = path.read_bytes()
+                path.write_text("raise AssertionError('historical probe must not start')\n", encoding="utf-8")
+                try:
+                    self.log_path.unlink(missing_ok=True)
+                    blocked = self.run_workflow_mode(
+                        "upgrade", *verify, "--probe", "--yes", source_root=source, powershell=powershell,
+                    )
+                    self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+                    self.assertIn("not compatible with this action", blocked.stderr)
+                    self.assertFalse(self.log_path.exists())
+                    observed = self.run_workflow_mode(
+                        "upgrade", *verify, source_root=source, powershell=powershell,
+                    )
+                    self.assertEqual(observed.returncode, 0, observed.stderr)
+                    self.assertEqual(self.modes(), ["upgrade"])
+                finally:
+                    path.write_bytes(original)
+        self.log_path.unlink()
+        result = self.run_workflow_mode(
+            "upgrade", *verify, "--probe", "--yes", source_root=source, powershell=powershell,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.modes(), ["upgrade"])
+
+        # Invoke the real, complete current CLI. It must not import the
+        # fallback module even when Python does not prepend the script path.
+        (fallback / "sbtd_upgrade.py").write_text("raise AssertionError('wrong upgrade engine')\n", encoding="utf-8")
+        (fallback / "onboard_arguments.py").write_text("raise AssertionError('wrong argument parser')\n", encoding="utf-8")
+        Path(plan).write_text("{}", encoding="utf-8")
+        self.write_executable(
+            self.bin_dir / ("python3" if powershell is None else "python"),
+            '#!/bin/sh\nexec "$REAL_PYTHON" "$@"\n',
+        )
+        refused = self.run_workflow_mode("upgrade", *verify, "--probe", "--yes", powershell=powershell)
+        self.assertEqual(refused.returncode, 2, refused.stderr or refused.stdout)
+        self.assertEqual(json.loads(refused.stdout)["status"], "blocked")
+        self.assertNotIn("wrong upgrade engine", refused.stderr)
+
+    def test_bash_upgrade_probe_requires_current_engine_and_adapter(self) -> None:
+        self.assert_upgrade_probe_requires_current_engine_and_adapter()
+
+    def test_powershell_upgrade_probe_requires_current_engine_and_adapter(self) -> None:
+        self.assert_upgrade_probe_requires_current_engine_and_adapter(self.powershell_fake_onboard_environment())
+
     def assert_current_validator_handles_cleanup(
         self, powershell: tuple[str, dict[str, str]] | None = None,
     ) -> None:

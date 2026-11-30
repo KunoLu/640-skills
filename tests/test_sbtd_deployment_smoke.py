@@ -223,6 +223,38 @@ class DeploymentSmokeTests(unittest.TestCase):
             self.assertEqual(len(scratch_dirs), 1)
             self.assertFalse(scratch_dirs[0].exists())
 
+    def test_linked_checkout_keeps_selected_git_when_verifying_main_checkout(self):
+        import shutil
+        from sbtd_migration import _project_revision
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw).resolve()
+            main, linked = base / "main", base / "linked"
+            main.mkdir()
+            image = Path(native_git_argv(main)[0])
+            for args in (
+                ("init", "-b", "main"),
+                ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture"),
+                ("worktree", "add", "-b", "topic", str(linked)),
+            ):
+                subprocess.run(native_git_argv(main, *args), capture_output=True, check=True)
+            head = subprocess.check_output(native_git_argv(main, "rev-parse", "HEAD"), text=True).strip()
+            other = linked / "tools"
+            other.mkdir()
+            alternate = other / ("git.exe" if os.name == "nt" else "git")
+            shutil.copyfile(image, alternate)
+            alternate.chmod(0o700)
+            execute = subprocess.run
+
+            def checked_run(argv, **kwargs):
+                self.assertEqual(Path(argv[0]), image)
+                return execute(argv, **kwargs)
+
+            with (mock.patch.dict(os.environ, PATH=str(other)),
+                  mock.patch.object(subprocess, "run", side_effect=checked_run)):
+                self.assertEqual(_project_revision(linked, git=image), ("topic", head))
+
     def test_ref_or_head_change_after_real_check_prevents_publication(self):
         for change in ("ref", "head"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as raw:

@@ -4,6 +4,9 @@ Use 'record' with an isolated fixture containing home/, tmp/, the selected
 project and Skills, and a sibling package directory. Write captures to an
 existing directory outside the fixture, then 'compare' with independently
 measured inventory baselines. No host model is run.
+Final-state evidence covers path, bytes (or link text), uid/gid, lstat mode
+and native st_flags where exposed by Python (e.g. BSD/macOS). It does not
+attest timestamps, extended attributes, ACLs, or reverted transient writes.
 """
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+
+FIXTURE_STATE_SCOPE = "path-content-owner-mode-st_flags-v1"
 
 
 def fixture_state(fixture: Path, *, exclude: Path | None = None) -> str:
@@ -35,7 +40,8 @@ def fixture_state(fixture: Path, *, exclude: Path | None = None) -> str:
             value = hashlib.sha256(path.read_bytes()).hexdigest()
         else:
             raise ValueError(f"unsupported capture fixture entry: {path.relative_to(fixture)}")
-        row = [path.relative_to(fixture).as_posix(), info.st_mode, info.st_uid, info.st_gid, value]
+        row = [path.relative_to(fixture).as_posix(), info.st_mode, info.st_uid, info.st_gid,
+               getattr(info, "st_flags", None), value]
         digest.update(json.dumps(row, ensure_ascii=True).encode("ascii") + b"\n")
     return digest.hexdigest()
 
@@ -79,6 +85,7 @@ def record(directory: Path, version: str, cli: Path, project: Path, skills: Path
                     "argv": argv, "sha256": hashlib.sha256(completed.stdout).hexdigest(),
                     "stderr_sha256": hashlib.sha256(completed.stderr).hexdigest(),
                     "returncode": completed.returncode, "fixture": str(fixture),
+                    "fixtureStateScope": FIXTURE_STATE_SCOPE,
                     "fixtureBefore": before, "fixtureAfter": after,
                     "packageBefore": package_before, "packageAfter": package_after,
                 }, stream)
@@ -106,6 +113,7 @@ def compare(directory: Path, host: str, action: str, baselines: tuple[str, str])
         rc = receipt.get("returncode")
         package_before = receipt.get("packageBefore")
         if (not isinstance(fixture, str) or not Path(fixture).is_absolute()
+                or receipt.get("fixtureStateScope") != FIXTURE_STATE_SCOPE
                 or not isinstance(argv, list) or len(argv) < 8 or not isinstance(argv[4], str)
                 or Path(argv[4]).parents[2:3] != (Path(fixture),) or type(rc) is not int or rc != 0
                 or not isinstance(package_before, str) or not re.fullmatch(r"[a-f0-9]{64}", package_before)

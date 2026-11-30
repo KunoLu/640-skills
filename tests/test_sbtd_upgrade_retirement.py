@@ -5,7 +5,6 @@ import hashlib
 import io
 import json
 import os
-import shlex
 import stat
 import struct
 import subprocess
@@ -345,6 +344,8 @@ def _codex_retirement_fixture(
     base: Path, *, remove_file: bool = False, vault: Path | None = None, host_id: str = "codex",
     onboard: Path | None = None, config_name: str = "config.toml",
 ):
+    from tests.test_sbtd_retirement import released_codex_mcp_bytes
+
     home = base / ".codex"
     home.mkdir(parents=True)
     config = home / config_name
@@ -372,12 +373,9 @@ def _codex_retirement_fixture(
         "-E", "-s", str(launcher), "mcp", "--node",
         str(base / "old-node"), "--entry", str(base / "old-runtime" / "cli.js"),
     ]
-    rendered_args = ", ".join(json.dumps(item) for item in arguments)
-    installed = (b"" if remove_file else original) + (
-        f'\n[mcp_servers.sbtd-graft]\ncommand = {json.dumps(str(base / "old-python"))}\n'
-        f'args = [{rendered_args}]\n'
-        'env = { DO_NOT_TRACK = "1", DNT = "1" }\n'
-    ).encode("utf-8")
+    installed = released_codex_mcp_bytes(b"" if remove_file else original, {"sbtd-graft": {
+        "command": str(base / "old-python"), "args": arguments,
+    }})
     config.write_bytes(installed)
     identity = resource_id("toml", str(config))
     evidence = vault / f"{host_id}-operation-results.json"
@@ -1553,14 +1551,24 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
             recovery = sbtd_upgrade.plan_recovery(plan, receipt)
             self.assertEqual(recovery["payload"]["status"], "planned")
+            launcher.write_bytes(b"# Newly occupied fixture launcher\n")
+            blocked = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual(blocked["payload"]["steps"][0]["reason"], "launcher-dependency-conflict")
+            before = snapshot(vault)
+            with self.assertRaises(ContractError) as stale:
+                sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(stale.exception.code, "plan-stale")
+            self.assertEqual(snapshot(vault), before)
+            self.assertFalse(config.exists())
+            launcher.unlink()
             restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
             self.assertEqual(restored["status"], "complete")
             self.assertEqual(config.read_bytes(), installed)
             self.assertEqual(stat.S_IMODE(config.stat().st_mode), original_mode)
             self.assertFalse(launcher.exists())
 
-    def test_recovery_checks_each_launcher_in_a_mixed_original_file(self) -> None:
-        from tests.test_sbtd_retirement import _result
+    def test_retirement_refuses_created_file_claiming_hooks_from_different_runtimes(self) -> None:
+        from tests.test_sbtd_retirement import _result, released_codex_hook_groups, released_codex_hooks_bytes
 
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -1572,19 +1580,60 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             dangling, live = (base / name / "scripts/sbtd_graft_entry.py" for name in ("dangling", "live"))
             live.parent.mkdir(parents=True)
             live.write_bytes(b"# Inert fixture launcher\n")
-            join = subprocess.list2cmdline if os.name == "nt" else shlex.join
-            installed = json.dumps({"hooks": {"SessionStart": [
-                {"hooks": [{"type": "command", "command": join([
-                    sys.executable, "-E", "-s", str(launcher), "hook", "--root", str(base),
-                    "--node", host["runtime"]["node"], "--entry", host["runtime"]["cli"],
-                    "--event", "session-start",
-                ])}]} for launcher in (dangling, live)
-            ]}}).encode("utf-8")
+            first, second = (
+                released_codex_hook_groups(launcher, base, host["runtime"]["node"], host["runtime"]["cli"])
+                for launcher in (dangling, live)
+            )
+            installed = released_codex_hooks_bytes({"hooks": {
+                event: [group, second[event]] for event, group in first.items()
+            }})
             hooks.write_bytes(installed)
             evidence = vault / "hook-results.json"
             evidence.write_text(json.dumps({"operationResults": [
                 _result(str(hooks), "json", "graft-hooks", {"type": "absent", "checksum": None}, snapshot(hooks))
             ]}), encoding="utf-8")
+            plan = sbtd_upgrade.plan_upgrade({
+                "schema_version": 1, "hosts": [host],
+                "retirement_evidence": [{"kind": "operation-results", "path": str(evidence)}],
+            }, vault)
+            self.assertEqual(plan["payload"]["status"], "blocked")
+            self.assertEqual(plan["payload"]["graftRetirement"]["candidates"], [])
+            self.assertEqual(hooks.read_bytes(), installed)
+            self.assertEqual(live.read_bytes(), b"# Inert fixture launcher\n")
+            self.assertFalse(dangling.exists())
+
+    def test_recovery_checks_each_launcher_in_a_proven_hook_write_chain(self) -> None:
+        from tests.test_sbtd_retirement import _result, released_codex_hook_groups, released_codex_hooks_bytes
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            vault = require_private_directory(base / "vault", create=True)
+            config = base / ".codex/config.toml"
+            config.parent.mkdir()
+            hooks = config.with_name("hooks.json")
+            host = _host(base, config)
+            dangling, live = (base / name / "scripts/sbtd_graft_entry.py" for name in ("dangling", "live"))
+            live.parent.mkdir(parents=True)
+            live.write_bytes(b"# Inert fixture launcher\n")
+            first_hooks, second_hooks = (
+                released_codex_hook_groups(launcher, base, host["runtime"]["node"], host["runtime"]["cli"])
+                for launcher in (dangling, live)
+            )
+
+            intermediate = vault / "first-original.json"
+            intermediate.write_bytes(released_codex_hooks_bytes({"hooks": {
+                event: [group] for event, group in first_hooks.items()
+            }}))
+            middle = snapshot(intermediate)
+            installed = released_codex_hooks_bytes({"hooks": {
+                event: [group, second_hooks[event]] for event, group in first_hooks.items()
+            }})
+            hooks.write_bytes(installed)
+            first = _result(str(hooks), "json", "graft-hooks", {"type": "absent", "checksum": None}, middle)
+            second = _result(str(hooks), "json", "graft-hooks", middle, snapshot(hooks),
+                             {"path": str(intermediate), "state": middle})
+            evidence = vault / "hook-results.json"
+            evidence.write_bytes(canonical_json_bytes({"operationResults": [first, second]}))
             plan = sbtd_upgrade.plan_upgrade({
                 "schema_version": 1, "hosts": [host],
                 "retirement_evidence": [{"kind": "operation-results", "path": str(evidence)}],
@@ -1635,6 +1684,145 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
             self.assertEqual(restored["status"], "complete")
             self.assertEqual(config.read_bytes(), installed)
+
+    def test_recovery_rechecks_originally_absent_launcher_at_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, launcher, installed = _codex_retirement_fixture(
+                Path(directory).resolve(), remove_file=True,
+            )
+            launcher.unlink()
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            upgrade = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            recovery = sbtd_upgrade.plan_recovery(plan, upgrade)
+            write = sbtd_upgrade.write_file
+            foreign = b"# Late fixture launcher\n"
+
+            def stage_then_occupy(path, content, expected, *, before_publish, **options):
+                def occupy():
+                    self.assertFalse(config.exists())
+                    launcher.write_bytes(foreign)
+                    before_publish()
+
+                return write(path, content, expected, before_publish=occupy, **options)
+
+            def execute_recovery(_runner, _argv, **_options):
+                return sbtd_upgrade._apply_recovery_local(
+                    recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=None,
+                )
+
+            with (
+                mock.patch.object(sbtd_upgrade, "_run_isolated", execute_recovery),
+                mock.patch.object(sbtd_upgrade, "write_file", stage_then_occupy),
+            ):
+                result = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(result["status"], "failed")
+            self.assertIn(result["payload"]["failure"]["code"], {"plan-stale", "launcher-dependency-conflict"})
+            self.assertFalse(config.exists())
+            self.assertEqual(launcher.read_bytes(), foreign)
+            (step,) = recovery["payload"]["steps"]
+            self.assertEqual(Path(step["backup_ref"]["path"]).read_bytes(), installed)
+
+    def test_recovery_never_credits_matching_foreign_registration(self) -> None:
+        for committed in (False, True):
+            with self.subTest(committed=committed), tempfile.TemporaryDirectory() as directory:
+                scope, vault, config, launcher, installed = _codex_retirement_fixture(
+                    Path(directory).resolve(), remove_file=True,
+                )
+                if not committed:
+                    launcher.unlink()
+                matching = config.with_name("matching.toml")
+                matching.write_bytes(installed)
+                matching.chmod(stat.S_IMODE(config.stat().st_mode))
+                identity = matching.stat()
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                receipt = sbtd_upgrade._apply_upgrade_local(
+                    plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                )
+                recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                write = sbtd_upgrade.write_file
+
+                def occupy_before_publication(path, content, expected, *, before_publish, **options):
+                    def occupy() -> None:
+                        before_publish()
+                        matching.replace(config)
+
+                    return write(path, content, expected, before_publish=occupy, **options)
+
+                with mock.patch.object(
+                    sbtd_upgrade, "write_file", write if committed else occupy_before_publication,
+                ):
+                    first = sbtd_upgrade._apply_recovery_local(
+                        recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=None,
+                    )
+                (row,) = first["payload"]["steps"]
+                if committed:
+                    self.assertEqual(row["result"], "succeeded")
+                    self.assertRegex(row["publication_id"], r"^[0-9a-f]{64}$")
+                    matching.replace(config)
+                else:
+                    self.assertEqual(row["result"], "failed")
+                    self.assertNotIn("publication_id", row)
+                before = snapshot(vault)
+                with self.assertRaises(ContractError) as denied:
+                    sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"], receipt=first)
+                self.assertEqual(denied.exception.code, "plan-stale")
+                self.assertEqual(snapshot(vault), before)
+                self.assertEqual(config.read_bytes(), installed)
+                self.assertTrue(os.path.samestat(config.stat(), identity))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX retirement staging")
+    def test_recovery_preserves_disposal_failure_after_receipt_loss(self) -> None:
+        import sbtd_migration_files as native
+
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, _, installed = _codex_retirement_fixture(
+                Path(directory).resolve(), remove_file=True,
+            )
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            upgrade = sbtd_upgrade._apply_upgrade_local(
+                plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+            )
+            recovery = sbtd_upgrade.plan_recovery(plan, upgrade)
+            recovery_id = recovery["recovery_id"]
+            release = native._release_removal_holder
+            save = sbtd_upgrade._save_once
+            held = []
+
+            def fail_disposal(holder, identity):
+                if holder.name.startswith(".sbtd-retirement-stage-") and config.is_file():
+                    (proof,) = (vault / "intents").glob("commit-rintent-*.json")
+                    self.assertRegex(json.loads(proof.read_bytes())["identity"], r"^[0-9a-f]{64}$")
+                    held.append(holder)
+                    raise native.RetainedObjectError(holder)
+                release(holder, identity)
+
+            def lose_failed_receipt(path, document, root):
+                if path.name.startswith("upgrade-recovery-receipt-") and document["payload"]["failure"] is not None:
+                    raise OSError("fixture lost the cumulative disposal receipt")
+                return save(path, document, root)
+
+            with (
+                mock.patch.object(native, "_release_removal_holder", fail_disposal),
+                mock.patch.object(sbtd_upgrade, "_save_once", lose_failed_receipt),
+                self.assertRaises(ContractError) as interrupted,
+            ):
+                sbtd_upgrade._apply_recovery_local(recovery, confirmed=recovery_id, receipt=None, package_root=None)
+            self.assertEqual(interrupted.exception.code, "write-failed")
+            self.assertEqual(config.read_bytes(), installed)
+            identity = config.stat()
+            (holder,) = held
+            self.assertTrue(holder.is_dir())
+            checkpoint = json.loads(Path(interrupted.exception.details["batch"]["checkpoint"]["path"]).read_bytes())
+            with self.assertRaises(ContractError) as denied:
+                sbtd_upgrade._apply_recovery_local(recovery, confirmed=recovery_id, receipt=checkpoint, package_root=None)
+            self.assertEqual(denied.exception.code, "foreign-content-conflict")
+            self.assertTrue(holder.is_dir())
+            holder.rmdir()
+            retry = sbtd_upgrade._apply_recovery_local(
+                recovery, confirmed=recovery_id, receipt=checkpoint, package_root=None,
+            )
+            self.assertEqual(retry["payload"]["steps"][0]["result"], "reconciled")
+            self.assertTrue(os.path.samestat(config.stat(), identity))
 
     @unittest.skipUnless(os.name == "posix", "POSIX retirement staging")
     def test_recovery_rechecks_restored_skill_at_config_publication(self) -> None:

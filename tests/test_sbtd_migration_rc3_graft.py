@@ -459,6 +459,7 @@ def build_completed_historical(
     complete_ignore: bool = False,
     archived_successor: bool = False,
     archive_scope_alias: bool = False,
+    retained_legacy_skills: bool = False,
 ) -> dict:
     """Model a completed rc.2 deployment without running Graft."""
     import sbtd_migration_plan as migration_plan
@@ -472,7 +473,7 @@ def build_completed_historical(
     from sbtd_migration_files import backup_reference
     from tests.test_sbtd_migration_apply import legacy_project
     from shutil import copytree
-    from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
+    from tests.test_sbtd_retirement import RC2_GRAFT_FENCE, released_codex_mcp_bytes
 
     roots = [legacy_project(base, name) for name in ("alpha", "beta")]
     if codex_registration:
@@ -522,6 +523,12 @@ def build_completed_historical(
         "CLAUDE_CONFIG_DIR": str(home / ".claude"),
         "XDG_DATA_HOME": "",
     }
+    if retained_legacy_skills:
+        for name in ("trellis-channel", "trellis-workflow"):
+            skill = Path(environment["AGENT_SKILLS_DIR"]) / name
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_bytes(f"---\nname: {name}\n---\n# Legacy Skill\n".encode())
+            (skill / "later.md").write_bytes(b"preserve this original\n")
     successor = runtime_versions()["onboard"]
     if predecessor is None:
         predecessor = "runtime-sha256:" + hashlib.sha256(b"rc2-historical-fixture").hexdigest()
@@ -662,6 +669,8 @@ def build_completed_historical(
         dependents = sorted(map(str, roots))
         payload["deployment"]["mode"] = "init"
         payload["shared_roots"] = [
+            row for row in payload["shared_roots"] if row["path"] != str(skills)
+        ] + [
             {"kind": "codex-home", "path": str(codex), "dependent_projects": dependents},
             {"kind": "skills", "path": str(skills), "dependent_projects": dependents},
         ]
@@ -676,11 +685,9 @@ def build_completed_historical(
             original = backup_reference(
                 {"path": str(config), "state": snapshot(config)}, vault / "old-codex.toml", private_root=vault,
             )
-            config.write_bytes(foreign_config + (
-                f"\n[mcp_servers.sbtd-graft]\ncommand = {json.dumps(sys.executable)}\n"
-                f"args = {json.dumps(args)}\n"
-                'env = { DO_NOT_TRACK = "1", DNT = "1" }\n'
-            ).encode())
+            config.write_bytes(released_codex_mcp_bytes(foreign_config, {"sbtd-graft": {
+                "command": sys.executable, "args": args,
+            }}))
             codex_proof = vault / "released-codex-output.json"
             codex_proof.write_bytes(canonical_json_bytes({
                 "graftWiring": {"status": "success", "operationResults": [
@@ -743,7 +750,9 @@ def build_completed_historical(
             })
         payload["shared_operations"].extend(shared_deploy)
         for project in payload["projects"]:
-            project["shared_operation_ids"] = sorted(op["operation_id"] for op in shared_deploy)
+            project["shared_operation_ids"] = sorted(
+                op["operation_id"] for op in payload["shared_operations"] if project["root"] in op["dependent_projects"]
+            )
     sealed = seal_document("manifest", payload)
     manifest_path = evidence / "manifest.json"
     manifest_path.write_bytes(canonical_json_bytes(sealed))
@@ -760,11 +769,9 @@ def build_completed_historical(
             _prepare_backup_parent(destination, vault)
             backup = backup_reference({"path": str(target), "state": before}, destination, private_root=vault)
             args = ["-E", "-s", str(launcher), "mcp", "--node", str(base / "node"), "--entry", str(base / "cli.js")]
-            target.write_bytes(foreign_config + (
-                f"\n[mcp_servers.sbtd-graft]\ncommand = {json.dumps(sys.executable)}\n"
-                f"args = {json.dumps(args)}\n"
-                '[mcp_servers.sbtd-graft.env]\nDO_NOT_TRACK = "1"\nDNT = "1"\n'
-            ).encode())
+            target.write_bytes(released_codex_mcp_bytes(foreign_config, {"sbtd-graft": {
+                "command": sys.executable, "args": args,
+            }}))
         shared_results.append(_stage_result(operation, before, snapshot(target), backup))
 
     deploy_projects = []
@@ -945,6 +952,7 @@ def released_verification(manifest, applied, deployed, deployment_raw, *, verifi
 
     results = {"apply": _result_index(applied), "deploy": _result_index(deployed)}
     projects = []
+    shared_cleanup = {}
     for project in manifest["payload"]["projects"]:
         root = project["root"]
         retained = {}
@@ -954,13 +962,16 @@ def released_verification(manifest, applied, deployed, deployment_raw, *, verifi
             if root not in op["dependent_projects"]:
                 continue
             if op["phase"] == "cleanup":
-                assert op in project["private_operations"]  # These fixtures have no shared cleanup.
-                candidates.append({
+                candidate = {
                     "resource_id": rid, "target": target,
                     "state": contracts._expected_before(op["before_requirement"], results),
                     "operation_ids": [op["operation_id"]],
                     "dependent_projects": op["dependent_projects"],
-                })
+                }
+                if op in project["private_operations"]:
+                    candidates.append(candidate)
+                else:
+                    shared_cleanup[rid] = candidate
             else:
                 result = results["deploy"].get(rid) or results["apply"][rid]
                 if result["after"]["type"] != "absent":
@@ -975,7 +986,7 @@ def released_verification(manifest, applied, deployed, deployment_raw, *, verifi
         "apply_id": applied["apply_id"],
         "deployment_evidence_hash": hashlib.sha256(deployment_raw).hexdigest(),
         "status": "verified", "projects": projects,
-        "shared_cleanup_candidates": [], "verified_at": verified_at,
+        "shared_cleanup_candidates": [shared_cleanup[rid] for rid in sorted(shared_cleanup)], "verified_at": verified_at,
     }
     if deployed["payload"].get("reconciliation") is not None:
         payload["acceptance_basis"] = "current-state"
@@ -996,12 +1007,14 @@ class ArchivedDeclarationTests(unittest.TestCase):
             )
             agent = omp_home / "agent"
             absent = {"type": "absent", "checksum": None}
-            siblings = ("config.yml", "config.yaml", ".mcp.json")
-            discovery = [
-                {"path": str(directory / name), "state": absent}
-                for directory in (agent, *(root / ".omp" for root in built["roots"]))
-                for name in siblings
-            ]
+            # The rc.2 discovery pass records absent inputs as well as present ones.
+            source_paths = [agent / name for name in ("config.yml", "config.yaml", ".mcp.json", ".env", "settings.json")]
+            for root in built["roots"]:
+                source_paths.extend(root / name for name in (
+                    ".codex/config.toml", ".claude/.mcp.json", ".claude/mcp.json", ".claude/settings.json",
+                    ".omp/config.yml", ".omp/config.yaml", ".omp/settings.json", ".omp/mcp.json", ".omp/.mcp.json",
+                ))
+            discovery = [{"path": str(path), "state": absent} for path in sorted(source_paths)]
             missing_selected_sibling = [
                 reference for reference in discovery
                 if reference["path"] != str(agent / "config.yaml")
@@ -1148,6 +1161,12 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         sealed("omp", (omp_mcp, rules, omp_rules), bindings=missing_selected_sibling),
                         "scope-conflict", "selected MCP siblings",
                     ),
+                    (
+                        sealed("omp", (omp_mcp, rules), bindings=[
+                            ref for ref in discovery if ref["path"] != str(built["roots"][0] / ".codex/config.toml")
+                        ]),
+                        "scope-conflict", "selected project's sources",
+                    ),
                     (sealed("omp", (omp_mcp, rules, omp_rules), bindings=[]), "scope-conflict", "selected MCP siblings"),
                     (
                         sealed(
@@ -1188,10 +1207,13 @@ class HistoricalFollowupTests(unittest.TestCase):
         from sbtd_migration import _cleanup_projects, _prepare_backup_parent
         from sbtd_migration_files import backup_reference
         from tests.test_sbtd_migration_cleanup import _fake_execute_trellis_uninstall, _fake_prepare_trellis_uninstall
+        from sbtd_omp_sources import discover_omp_sources
 
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            built = build_completed_historical(base, drift=False, codex_registration=True, released_fence=True)
+            built = build_completed_historical(
+                base, drift=False, codex_registration=True, released_fence=True, complete_ignore=True,
+            )
             evidence = built["evidence"]
             manifest = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
             applied = contracts.load_document(built["apply_path"].read_bytes(), "apply_receipt")
@@ -1243,6 +1265,8 @@ class HistoricalFollowupTests(unittest.TestCase):
             roots = list(map(str, built["roots"]))
             agent = Path(built["environment"]["HOME"]) / ".omp" / "agent"
             omp_target = agent / "mcp.json"
+            with mock.patch.dict(os.environ, built["environment"]):
+                inputs = discover_omp_sources(built["roots"], home=agent.parent.parent, environ=os.environ)["inputs"]
             mcp = _graft_operation(built["roots"][0], omp_target, "json", "graft-omp-mcp", "configure-graft",
                                    [], package=built["old_package"])
             mcp["dependent_projects"] = roots
@@ -1265,11 +1289,7 @@ class HistoricalFollowupTests(unittest.TestCase):
                     "verification_id": verified["verification_id"], "verification_ref": ref(checked),
                     "cleanup_id": cleanup["cleanup_id"], "cleanup_receipt_ref": ref(cleaned),
                 },
-                "deployment": {"mode": "init", "platform": "omp", "inputs": [
-                    ref(parent / name)
-                    for parent in (agent, *(root / ".omp" for root in built["roots"]))
-                    for name in ("config.yml", "config.yaml", ".mcp.json")
-                ]},
+                "deployment": {"mode": "init", "platform": "omp", "inputs": inputs},
                 "shared_roots": sorted([
                     *previous["shared_roots"],
                     {"kind": "omp-home", "path": str(agent.parent), "dependent_projects": roots},
@@ -1343,6 +1363,24 @@ class HistoricalFollowupTests(unittest.TestCase):
                 self.assertEqual((code, result["status"]), (3, "failed"), result)
                 self.assertEqual([row["status"] for row in result["projects"]], ["not-verified", "failed"])
                 self.assertEqual(snapshot(base), changed)
+
+                alpha, beta = built["roots"]
+                ignore = alpha / ".gitignore"
+                self.assertFalse(any(op["target"] == str(ignore) for op in contracts._manifest_operations(previous)))
+                ignore.write_bytes(ignore.read_bytes().replace(b"/.sbtd", b"# protection removed"))
+                changed = snapshot(base)
+                result, code = _verify(built)
+                self.assertEqual((code, result["status"]), (3, "failed"), result)
+                projects = {project["root"]: project for project in result["projects"]}
+                self.assertEqual(projects[str(alpha)]["status"], "failed")
+                self.assertIn("Required historical ignore protection is missing", projects[str(alpha)]["reason"])
+                self.assertEqual(projects[str(beta)]["status"], "failed")
+                self.assertNotIn("historical ignore protection", projects[str(beta)]["reason"])
+                result_rows = result["migration"]["verification"]["payload"]["legacy_resources"]
+                rows = {row["target"]: row for row in result_rows}
+                self.assertEqual(rows[str(alpha / "graft")]["bytes"], "match")
+                self.assertEqual(rows[str(beta / "graft")]["status"], "drifted")
+                self.assertEqual(snapshot(base), changed)
                 self.assertFalse(missing.exists())
 
     def test_signed_codex_history_can_plan_omp_followup_and_reports_retained_drift(self):
@@ -1359,6 +1397,64 @@ class HistoricalFollowupTests(unittest.TestCase):
 
     def test_followup_recovery_rechecks_binding_at_final_file_publication(self):
         self._complete_historical_followup(codex_registration=True, drift_during_file_restore=True)
+
+    def test_current_followup_rechecks_ignore_at_final_verify(self):
+        from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            ignore = fixture.root / ".gitignore"
+            original = ignore.read_bytes()
+            protected = original + (SCRIPTS.parent / "assets/migration-local-ignore.txt").read_bytes()
+            ignore.write_bytes(protected)
+            fixture.build()
+            followup = fixture.plan_followup()
+            for batch in (fixture.manifest, followup):
+                self.assertFalse(any(
+                    op["target"] == str(ignore) for op in contracts._manifest_operations(batch["payload"])
+                ))
+            applied, code, manifest_path = fixture.apply_followup(followup)
+            self.assertEqual((code, applied["status"]), (0, "applied"), applied)
+            receipt = applied["migration"]["apply_receipt"]
+            apply_path = fixture.followup_evidence / f"apply-{receipt['apply_id']}.json"
+            deployed, code, deployment_path = fixture.deploy_followup(manifest_path, apply_path)
+            self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+
+            verify_paths = (manifest_path, apply_path, deployment_path)
+            baseline = snapshot(fixture.base)
+            with mock.patch.dict(os.environ, fixture.environment):
+                verified, code = verify_migration(*verify_paths)
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+            self.assertEqual(snapshot(fixture.base), baseline)
+            lstat = Path.lstat
+            for error_code in ("followup-conflict", "read-failed"):
+                with self.subTest(error_code=error_code):
+                    ignore.write_bytes(protected)
+                    post_report_state = None
+
+                    def after_reports(*args, **kwargs):
+                        nonlocal post_report_state
+                        validate_deployment_reports(*args, **kwargs)
+                        if error_code == "followup-conflict":
+                            ignore.write_bytes(original)
+                        post_report_state = snapshot(fixture.base)
+
+                    def late_lstat(path):
+                        if error_code == "read-failed" and post_report_state is not None and path == ignore:
+                            raise PermissionError("fixture cannot inspect ignore protection")
+                        return lstat(path)
+
+                    with (
+                        mock.patch.dict(os.environ, fixture.environment),
+                        mock.patch("sbtd_migration_verify.validate_deployment_reports", side_effect=after_reports),
+                        mock.patch.object(Path, "lstat", late_lstat),
+                        self.assertRaises(ContractError) as refused,
+                    ):
+                        verify_migration(*verify_paths)
+                    self.assertEqual(refused.exception.code, error_code)
+                    self.assertIsNotNone(post_report_state)
+                    self.assertEqual(snapshot(fixture.base), post_report_state)
 
     def _complete_historical_followup(
         self, *, codex_registration, drift_during_deploy=False, drift_during_file_restore=False,
@@ -2356,6 +2452,44 @@ class PublicVerifyTests(unittest.TestCase):
                 str(alpha / "graft"), str(beta / "graft"), str(beta / "AGENTS.md"),
             })
             self.assertEqual(snapshot(base), before)
+
+    def test_historical_no_touch_drift_and_unknown_access_keep_independent_rows(self):
+        for successor in (False, True):
+            with self.subTest(successor=successor), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                built = build_completed_historical(
+                    base, drift=False, untouched_template=True, archived_successor=successor,
+                )
+                alpha, beta = built["roots"]
+                agents = alpha / "AGENTS.md"
+                expected_rows = {str(path): "match" for path in (alpha / "graft", beta / "graft", beta / "AGENTS.md")}
+                lstat = Path.lstat
+
+                def deny_lstat(path):
+                    if path == agents:
+                        raise PermissionError("fixture cannot inspect the untouched project rules")
+                    return lstat(path)
+
+                for failure, exit_code, reason in (
+                    ("blocked", 2, "could not be safely observed"),
+                    ("failed", 3, "differs from its recorded template"),
+                ):
+                    with self.subTest(status=failure):
+                        if failure == "failed":
+                            agents.write_bytes(b"# User edited the preserved rules\n")
+                        before = snapshot(base)
+                        denial = mock.patch.object(Path, "lstat", deny_lstat) if failure == "blocked" else nullcontext()
+                        with denial:
+                            observed, code = _verify(built)
+                        self.assertEqual((code, observed["status"]), (exit_code, failure), observed)
+                        payload = observed["migration"]["verification"]["payload"]
+                        projects = {row["root"]: row for row in payload["projects"]}
+                        self.assertEqual(projects[str(alpha)]["status"], failure)
+                        self.assertIn(reason, projects[str(alpha)]["reason"])
+                        self.assertIn("does not authorize a write", projects[str(alpha)]["nextStep"])
+                        self.assertEqual(projects[str(beta)]["status"], "not-verified")
+                        self.assertEqual({row["target"]: row["bytes"] for row in payload["legacy_resources"]}, expected_rows)
+                        self.assertEqual(snapshot(base), before)
 
     def test_mixed_blocked_and_not_verified_projects_keep_both_results(self):
         with tempfile.TemporaryDirectory() as directory:

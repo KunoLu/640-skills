@@ -109,12 +109,12 @@ rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`�
 
 多个配置域共用同一启动器时，分别退役各域的注册，并保留每个域的私有批准计划和完成回执。移除启动器前须绑定这些回执并复核受影响域。无法界定范围或核实当前状态时，保留启动器。选择 Codex 不授权搜索 OMP profile，反之亦然。
 
-仅退役全局注册时无需项目根。请在所选 Onboard 安装目录运行以下命令。将 `PLATFORM` 设为 `codex` 或 `omp`，指定该域的私有 `VAULT` 和 `EVIDENCE`。检查第一条命令列出的目标后，再将 `CONFIRMATION_ID` 设为其 `graftRetirement.confirmationId`：
+仅退役全局注册时无需项目根。保留正在使用的 rc.2 安装，将 `RC3_ONBOARD` 设为**另一份已审查的 rc.3 副本**中的 `scripts/onboard.py` 路径；rc.2 不识别 `--retirement-only`。将 `PLATFORM` 设为 `codex` 或 `omp`，指定该域的私有 `VAULT` 和 `EVIDENCE`。检查第一条命令列出的目标后，再将 `CONFIRMATION_ID` 设为其 `graftRetirement.confirmationId`：
 
 ```bash
-python scripts/onboard.py plan --action reset --retirement-only --platform "${PLATFORM:?}" \
+python -B "${RC3_ONBOARD:?}" plan --action reset --retirement-only --platform "${PLATFORM:?}" \
   --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" --json
-python scripts/onboard.py reset --retirement-only --platform "${PLATFORM:?}" \
+python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" \
   --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" \
   --yes --confirm-retirement "${CONFIRMATION_ID:?}" --json
 ```
@@ -153,7 +153,7 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` 只在 plan 可选，且必须位于所选 vault 内。apply 重试还可传入此前的 `--cleanup-receipt`。rollback 只在当前字节和权限仍与记录的退役后状态一致时恢复该资源。没有 `restore-retirement` 命令。
 
-如果注册退役前指向当时存在的启动器，回退还会复核该启动器。升级已将其移除时，保留退役状态和私有凭证；回退不会重装启动器。
+回退会逐项核对注册退役前的启动器状态：当时存在的现在仍须存在；当时缺失的路径现在仍须空缺，不能借恢复注册启用后来出现的程序。状态不符时保留退役状态和私有凭证；回退不会重装启动器。
 
 回退成功后保留回退回执。同一资源再次退役，须重新计划并确认新的计划 ID。未完成的回退或上次确认都不能授权再次写入。
 

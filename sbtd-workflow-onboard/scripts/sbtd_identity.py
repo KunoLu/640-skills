@@ -27,8 +27,10 @@ class IdentityResult:
 
 
 class DeveloperStore:
-    def __init__(self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "operator") -> None:
-        self.tasks = TaskStore(root, read_only=read_only, git_policy=git_policy)
+    def __init__(
+        self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "operator", git: Path | None = None,
+    ) -> None:
+        self.tasks = TaskStore(root, read_only=read_only, git_policy=git_policy, git=git)
 
     @staticmethod
     def _read_name(tasks: TaskStore) -> str | None:
@@ -124,7 +126,9 @@ class DeveloperStore:
             raise TaskStateError(
                 "linked worktree registry does not match this checkout"
             )
-        main = TaskStore(Path(records[0]["worktree"]), read_only=True, git_policy=tasks.git_policy)
+        main = TaskStore(
+            Path(records[0]["worktree"]), read_only=True, git_policy=tasks.git_policy, git=tasks._git_image,
+        )
         actual_main_root = self._git_path(main, "--show-toplevel")
         main_git_dir = self._git_path(main, "--absolute-git-dir")
         main_common = self._git_path(main, "--path-format=absolute", "--git-common-dir")

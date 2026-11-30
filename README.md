@@ -109,12 +109,12 @@ Retirement runs before Skill installation. Keep `retirementResult` and its priva
 
 If multiple configuration domains use the same launcher, retire their registrations separately. Keep each domain's private approved plan and completion receipt. Before removing the launcher, bind those receipts and recheck the affected domains. If their scope or current state is unclear, leave the launcher in place. Selecting Codex does not authorize discovery of OMP profiles, or vice versa.
 
-For a global registration, no project root is needed. Run the following from the selected Onboard installation. Set `PLATFORM` to `codex` or `omp` and provide that domain's private `VAULT` and `EVIDENCE`. Review the first command's targets before setting `CONFIRMATION_ID` to its `graftRetirement.confirmationId`:
+For a global registration, no project root is needed. Leave the live rc.2 installation in place. Set `RC3_ONBOARD` to `scripts/onboard.py` in a **separate, reviewed rc.3 copy**; rc.2 does not understand `--retirement-only`. Set `PLATFORM` to `codex` or `omp` and supply that domain's private `VAULT` and `EVIDENCE`. Review the first command's targets before setting `CONFIRMATION_ID` to its `graftRetirement.confirmationId`:
 
 ```bash
-python scripts/onboard.py plan --action reset --retirement-only --platform "${PLATFORM:?}" \
+python -B "${RC3_ONBOARD:?}" plan --action reset --retirement-only --platform "${PLATFORM:?}" \
   --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" --json
-python scripts/onboard.py reset --retirement-only --platform "${PLATFORM:?}" \
+python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" \
   --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" \
   --yes --confirm-retirement "${CONFIRMATION_ID:?}" --json
 ```
@@ -153,7 +153,7 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` is optional on plan and must stay inside the selected vault. Apply may also pass the previous `--cleanup-receipt` for a retry. Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command.
 
-If a retired registration originally pointed to an existing launcher, rollback also checks that launcher. When an upgrade has removed it, leave the registration retired and keep the private evidence. Rollback does not reinstall the launcher.
+Rollback checks each registration's recorded launcher state. If a launcher was present, it must still be present. If it was missing, the path must still be vacant: rollback must not enable a newly arrived program. On a mismatch, leave the registration retired and keep the private evidence. Rollback does not reinstall the launcher.
 
 After a successful rollback, retain the rollback receipt. Start a new plan and confirm its new ID before retiring the same resource again. An unfinished rollback or an old confirmation does not authorize another write.
 

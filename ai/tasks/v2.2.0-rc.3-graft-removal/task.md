@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-11-30T14:46:01.489757+08:00"
+updated_at: "2026-11-30T17:37:28.364155+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -202,6 +202,22 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 - 合法的 Trellis 项目配置直接变更与整目录删除分别校验。v2 在完整批次写前检查已知删除权限及扩展数据；Darwin 对可见的系统来源标记只记录摘要，在确认后核对系统自然生成的相同标记，不手工写入。未实证的部分树不被自动覆盖。Windows 恢复记录实际发布，再分别报告暂存物处置结果；原先即悬空的注册与曾可用的启动器分别处理。
 - 本机首次集成保留原始 XML；最终五组 **1245 passed、35 skipped、1230 subtests passed**。完整工作目录比较器先发现真实的非 Graft executor 路径变化，修正产品后才匹配；没有放宽类型或字节判定。Codex／OMP 四组只读与八组真实写入均匹配。平台清单发现 Linux 2795、Windows 625、macOS 779 项，不能冒充原生测试。双语 README／CHANGELOG 和 REFERENCE 写明 Linux 决策和旧源限制；监控 scope 纳入根安装器 helper，主 prompt 路由与权限不变。未同步、发布或外审。
 
+## e2fb77a 未提交返修：暂停续接点
+
+本工作区不是可运行候选，不要提交或从中安装。`e2fb77a` 的 CI 13/13 只对该远端提交有效，其同 SHA 内审为 CHANGES_REQUESTED。当前返修因配置的 task 角色周配额中断，未更改模型。
+
+1. 已由主会话接回中断的 Git 路径：修复项目遍历和 `bound_retained_tree` 返回值，首次上下文与 revision 查询前固定 Git，临时 handoff ignore 仓沿用同一实例。修复 OMP 来源读取中断留下的重复 `raw` 参数。隔离 `pytest` 复跑 deployment smoke、identity、TaskSync 三个文件：50 passed、3 skipped、4 subtests passed。未证明其余返修已通过。
+2. 独立清理已有 Darwin 元数据封存与部分预检，但 apply、rollback、文件发布与恢复尚未完整传递该证明。须验证 late xattr 变化拒绝、发布后处置失败、旧 rc.2 回执兼容，不能用新字段补造旧证明。
+3. 升级中断恢复的持久发布见证仍未完成，不能仅凭 intent 和同字节现场认领 Skill、AGENTS 或注册。其余未提交分区以实际源码和定点验证核销，不能以“已落盘”代替通过。
+
+## 五项清理失败：恢复实施
+
+同一 T3 strict 任务继续。未完整调用 grill-with-docs：原始失败、发布版形态及原确认范围均已明确。首次定点修复后，整个 `tests/test_sbtd_cleanup_legacy.py` 在隔离 macOS 上通过（99 passed、9 skipped、49 subtests passed）。旧 rc.2 形态不含 Darwin 元数据或 POSIX 权限表；待删除对象的当前测量只控制本次前向操作，不补造历史回退权。Trellis 共用域的拒绝和所有者异常的拒绝均验证零写入。固定根测试以每次独立写入的原件和回执证明完整链，而非从一次虚构写入认领多个不同启动器。
+
+前一段暂停时未完成的接线现已纳入候选：独立清理在原件准备、vendor 前置、实际提交与回退处消费 Darwin 标记；升级恢复用本次尝试的持久发布见证区分已完成写入和相同外部现场；旧凭证不伪造。历史验证逐项目保留 no-touch 与继承 ignore 漂移，不据此授予写权。rc.2 hook 归属核对完整事件集合和原生产字节；公开命令改为从另一份已审查 rc.3 副本执行退役，不先撤走原启动器。
+
+整合验证的原始五组结果：1283 passed、2 failed、30 skipped；两个失败均在夹具。修正后运行清理全文件、部署 smoke、历史声明及中断恢复关键用例：128 passed、11 skipped、81 subtests passed。四组只读、十组实际写入对照与 rc.2 匹配。双语 README、CHANGELOG 和 REFERENCE 同步说明启动器状态及旧回执限制；版本检查主 prompt 的监控工具、读取范围和写入权均未改，未 `sync`。尚不算原生 CI、完整内审、外审或发布通过。
+
 ## 状态事件
 
 | at | from | to | reason | evidence |
@@ -279,3 +295,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-11-30T14:15:46.382483+08:00 | in-progress | checking | OMP：完成 403d71e 的真实消费者返修和 Linux refuse_unproven 决策，先启动最终候选 CI。 | 本地 unit-t3-403d71e-repair-02-{0..4}.xml 及同 stem 中文报告：1245 passed、35 skipped、1230 subtests passed。parity-403d71e.json/md：四读八写匹配。只有该提交 CI 13/13 后才发起同 SHA OMP 完整内审。 |
 | 2026-11-30T14:45:38.087018+08:00 | checking | in-progress | OMP：开始修复 a99c9bb CI 唯一的 Windows reset 确认描述符错误。 | CI 46365108871 11/13：第二 Windows 分片单个原生 reset permissions-unproven，汇总连带失败。未启动该红 SHA 内审。 |
 | 2026-11-30T14:46:01.489757+08:00 | in-progress | checking | OMP：完成 a99c9bb 确认摘要修正并重新提交 CI。 | 保留独立 ID、基本属性和双读；对规范原生描述符直接取摘要，不调用文件回放封装解析。unit-t3-a99c9bb-reset.xml/md：macOS 2 passed、模拟 native 边界对照和 Ruff 通过。不宣称 Windows 已通过。 |
+| 2026-11-30T15:51:01.825074+08:00 | checking | in-progress | OMP：开始核销 e2fb77a 完整内审中的真实发行兼容、归属及恢复问题。 | 精确 SHA e2fb77ae0a3e2508c4512dab50bd0833da189d4e 的 CI 46368707944 为 13/13，但同提交内审要求修改。未发起 agy 或合入。 |
+| 2026-11-30T15:52:46.116472+08:00 | in-progress | blocked | OMP：配置的 task 模型 k3.1-pro 返回 429 周配额耗尽，CleanupSeals 中途停止；保留当前未提交返修，不切换用户指定的角色配置。 | 最后远端 head e2fb77ae0a3e2508c4512dab50bd0833da189d4e，CI 46368707944 13/13，但同 SHA 内审 CHANGES_REQUESTED。已完成的分区不等同整合通过；恢复须核对独立清理、回退及其他中断分区的实际改动并验证。 |
+| 2026-11-30T16:56:32.558237+08:00 | blocked | in-progress | 用户明确继续修复五个独立清理失败；主会话处理，不更换角色模型。 | e2fb77a，原始 cleanup-01 JUnit 留存；同一新 SHA 需重做 CI 和内审。 |
+| 2026-11-30T17:37:28.364155+08:00 | in-progress | checking | OMP：完成五个清理失败与 e2fb77a 返修的本机核对，冻结候选等待同 SHA CI 和内审。 | unit-t3-five-cleanup-20261130T165924.xml/md，unit-t3-e2fb77a-repair-final.xml/md；隔离验证 128 passed、11 skipped、81 subtests passed，四读十写与 rc.2 对照通过。 |

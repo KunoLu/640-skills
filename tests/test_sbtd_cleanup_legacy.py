@@ -9,13 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from onboard_contracts import canonical_json_bytes, operation_id, resource_id
+from onboard_contracts import ContractError, canonical_json_bytes, operation_id, resource_id
 from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy
 from sbtd_migration_files import (
     backup_reference,
@@ -121,7 +121,11 @@ def _fake_vendor_execute(
             else:
                 path.write_bytes(_vendor_scrub(path.read_bytes()))  # Test double only.
         elif not partial:
-            if path.is_dir():
+            if resource["kind"] == "vendor-prune-dir" and not any(path.iterdir()):
+                path.rmdir()
+            elif resource["kind"] == "vendor-prune-dir":
+                continue
+            elif path.is_dir():
                 shutil.rmtree(path)  # Test double only; production never deletes .trellis.
             else:
                 path.unlink()
@@ -186,6 +190,32 @@ def _set_supplementary_group(path: Path) -> int | None:
             continue
         return group
     return None
+
+
+@contextmanager
+def _darwin_resource_fork(path: Path):
+    import ctypes
+
+    native = ctypes.CDLL(None, use_errno=True)
+    native.fsetxattr.argtypes = (
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    )
+    native.fremovexattr.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+    name = b"com.apple.ResourceFork"
+    contents = b"isolated extra data not covered by the primary stream"
+    with path.open("rb") as stream:
+        fd = stream.fileno()
+        if native.fsetxattr(fd, name, contents, len(contents), 0, 0):
+            raise OSError(ctypes.get_errno(), "fixture could not create a resource fork")
+        try:
+            yield contents
+        finally:
+            if native.fremovexattr(fd, name, 0):
+                raise OSError(ctypes.get_errno(), "fixture could not remove its resource fork")
+
+
+def _read_darwin_fork(path: Path) -> bytes:
+    return (path / "..namedfork/rsrc").read_bytes()
 
 
 def _refuse_gitnexus_removal(path, expected, *, scope, **options):
@@ -1135,7 +1165,7 @@ class CleanupLegacyTests(unittest.TestCase):
 
         # Published 0.6.17: templates/codex/{config.toml,hooks.json},
         # utils/{managed-removal,uninstall-scrubbers}.js. No vendor process.
-        for case in ("pure-delete", "mixed-scrub", "foreign-graft", "foreign-manifest-hook"):
+        for case in ("pure-delete", "mixed-scrub", "foreign-graft", "foreign-manifest-hook", "shared-alias"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 fixture = CleanupLegacyFixture(Path(directory))
                 project = fixture.project
@@ -1155,7 +1185,7 @@ class CleanupLegacyTests(unittest.TestCase):
                 }]
                 config_after = b'[agents]\nreviewer = "keep me"\n'
                 foreign = {"hooks": [{"type": "command", "command": "ordinary-tool --check", "timeout": 8}]}
-                if case != "pure-delete":
+                if case not in {"pure-delete", "shared-alias"}:
                     config_raw += b'reviewer = "keep me"\n'
                     hook_groups.append(foreign)
                 if case == "foreign-graft":
@@ -1168,9 +1198,12 @@ class CleanupLegacyTests(unittest.TestCase):
                 config.write_bytes(config_raw)
                 hooks.write_bytes(hook_raw)
                 hook_after = (json.dumps({"hooks": {"UserPromptSubmit": [foreign]}}, indent=2) + "\n").encode()
-                scrubbed = {} if case == "pure-delete" else {
+                scrubbed = {} if case in {"pure-delete", "shared-alias"} else {
                     ".codex/config.toml": config_after, ".codex/hooks.json": hook_after,
                 }
+                if case == "shared-alias":
+                    fixture.environ["PI_CODING_AGENT_DIR"] = str(codex)
+                    (codex / "mcp.json").write_bytes(b'{"mcpServers":{"neighbor":{"command":"ordinary-tool"}}}\n')
 
                 def prepare(root, *, environ=None):
                     document = _fake_vendor_prepare(root, environ=environ)
@@ -1179,7 +1212,8 @@ class CleanupLegacyTests(unittest.TestCase):
                         "deletions": [{"path": name, "missing": False} for name in names],
                         "modifications": [{"path": name, "content": body.decode(), "reason": "fixture"}
                                           for name, body in scrubbed.items()],
-                        "remove_trellis_dir": True, "pruned_dirs": [],
+                        "remove_trellis_dir": True,
+                        "pruned_dirs": [".codex/hooks"] + ([] if scrubbed else [".codex"]),
                     })
                     payload = {**document["payload"], "resources": resources}
                     return {**_seal_document(payload, "prepared_id"), "kind": document["kind"]}
@@ -1187,6 +1221,13 @@ class CleanupLegacyTests(unittest.TestCase):
                 with _fake_vendor(prepare=prepare, execute=lambda *args, **kwargs: _fake_vendor_execute(
                     *args, scrubbed=scrubbed, **kwargs,
                 )):
+                    if case == "shared-alias":
+                        before = snapshot(fixture.base)
+                        with self.assertRaises(ContractError) as rejected:
+                            fixture.plan()
+                        self.assertEqual(rejected.exception.code, "scope-conflict")
+                        self.assertEqual(snapshot(fixture.base), before)
+                        continue
                     planned, code = fixture.plan()
                     plan = Path(planned["cleanup_legacy"]["plan_path"])
                     plan_id = planned["plan_id"]
@@ -1204,9 +1245,11 @@ class CleanupLegacyTests(unittest.TestCase):
                 if scrubbed:
                     self.assertEqual(config.read_bytes(), config_after)
                     self.assertEqual(hooks.read_bytes(), hook_after)
+                    self.assertFalse((codex / "hooks").exists())
                 else:
                     self.assertFalse(config.exists())
                     self.assertFalse(hooks.exists())
+                    self.assertFalse(codex.exists())
                 if os.name == "posix":
                     restored, code = rollback_cleanup_legacy(
                         plan, confirm_cleanup=plan_id, environ=fixture.environ,
@@ -1344,6 +1387,151 @@ class CleanupLegacyTests(unittest.TestCase):
         self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
         self.assertTrue((fixture.skills / "trellis-workflow").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_darwin_cleanup_refuses_original_fork_and_wrong_sealed_mark_before_lock(self):
+        fixture = self.fixture
+        config = fixture.home / ".codex/config.toml"
+        with _darwin_resource_fork(config) as extra:
+            preview, code = fixture.plan()
+            self.assertEqual((code, preview["status"]), (2, "blocked"), preview)
+            self.assertIn("native metadata", preview["reason"])
+            self.assertEqual(_read_darwin_fork(config), extra)
+        plan, _ = fixture.prepare()
+        payload = json.loads(plan.read_bytes())["payload"]
+        payload["darwin_metadata_before"][str(config)] = "0" * 64
+        document = _seal_document(payload, "plan_id")
+        plan.write_bytes(canonical_json_bytes(document))
+        before = snapshot(fixture.base)
+        with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+            refused, code = fixture.apply(plan, document["plan_id"])
+        lock.assert_not_called()
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(snapshot(fixture.base), before)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_darwin_directory_cleanup_keeps_late_resource_fork_on_next_member(self):
+        fixture = self.fixture
+        first = fixture.project / ".gitnexus/index/00-first"
+        first.write_bytes(b"first planned member")
+        later = first.with_name("db.bin")
+        plan, plan_id = fixture.prepare()
+        rename = os.rename
+        with ExitStack() as stack:
+            def inject_after_capture(source, destination):
+                rename(source, destination)
+                if Path(source) == first:
+                    stack.enter_context(_darwin_resource_fork(later))
+
+            with mock.patch.object(os, "rename", side_effect=inject_after_capture):
+                failed, code = fixture.apply(plan, plan_id)
+            self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+            self.assertFalse(first.exists())
+            self.assertEqual(later.read_bytes(), b"\x00db\xff")
+            self.assertTrue(_read_darwin_fork(later).startswith(b"isolated extra data"))
+            self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
+            (row,) = failed["cleanup_legacy"]["receipt"]["payload"]["results"]
+            self.assertEqual((row["kind"], row["status"]), ("directory-remove", "failed"))
+            self.assertEqual((Path(row["backup_ref"]["path"]) / "index" / first.name).read_bytes(), b"first planned member")
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_darwin_vendor_refuses_late_native_drift_after_its_backups_exist(self):
+        fixture = self.fixture
+        trellis = fixture.project / ".trellis"
+        trellis.mkdir()
+        state = trellis / "state.json"
+        state.write_bytes(b"{}")
+
+        with ExitStack() as stack:
+            def execute(*args, before_execute, **kwargs):
+                def inject_before_vendor():
+                    stack.enter_context(_darwin_resource_fork(state))
+                    before_execute()
+
+                return _fake_vendor_execute(*args, before_execute=inject_before_vendor, **kwargs)
+
+            with _fake_vendor(execute=execute):
+                plan, plan_id = fixture.prepare()
+                failed, code = fixture.apply(plan, plan_id)
+            self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+            (row,) = failed["cleanup_legacy"]["receipt"]["payload"]["results"]
+            self.assertEqual((row["kind"], row["status"], row["error"]), (
+                "trellis-uninstall", "failed", "tree-permissions-unproven",
+            ))
+            self.assertEqual(state.read_bytes(), b"{}")
+            self.assertTrue(_read_darwin_fork(state).startswith(b"isolated extra data"))
+            self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_darwin_rollback_refuses_fork_drift_on_original_copies_and_live_files_without_writes(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+
+        fixture = self.fixture
+        tree = fixture.project / ".gitnexus"
+        agents = fixture.project / "AGENTS.md"
+        member = tree / "index/db.bin"
+        member.chmod(0o640)
+        plan, plan_id = fixture.prepare()
+        initial_project = snapshot(fixture.project)
+        applied, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        receipt = Path(applied["cleanup_legacy"]["receipt_path"])
+        rows = {
+            Path(row["path"]): Path(row["backup_ref"]["path"])
+            for row in applied["cleanup_legacy"]["receipt"]["payload"]["results"]
+        }
+
+        def rollback():
+            return rollback_cleanup_legacy(
+                plan, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
+            )
+
+        for drift in (rows[tree] / member.relative_to(tree), rows[agents], agents):
+            with self.subTest(path=drift), _darwin_resource_fork(drift) as extra:
+                before = snapshot(fixture.base)
+                with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                    refused, code = rollback()
+                lock.assert_not_called()
+                self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                self.assertEqual(snapshot(fixture.base), before)
+                self.assertEqual(_read_darwin_fork(drift), extra)
+        restored, code = rollback()
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(snapshot(fixture.project), initial_project)
+        self.assertEqual(stat.S_IMODE(member.stat().st_mode), 0o640)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_darwin_directory_rollback_rechecks_original_after_staging(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+        from sbtd_migration_files import _stage_tree
+
+        fixture = self.fixture
+        tree = fixture.project / ".gitnexus"
+        plan, plan_id = fixture.prepare()
+        applied, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        evidence = applied["cleanup_legacy"]
+        row = next(row for row in evidence["receipt"]["payload"]["results"] if row["path"] == str(tree))
+        backup = Path(row["backup_ref"]["path"])
+        member = backup / "index/db.bin"
+
+        with ExitStack() as stack:
+            def inject_after_stage(source, state, parent):
+                staging = _stage_tree(source, state, parent)
+                if source == backup:
+                    stack.enter_context(_darwin_resource_fork(member))
+                return staging
+
+            with mock.patch("sbtd_migration_files._stage_tree", side_effect=inject_after_stage):
+                refused, code = rollback_cleanup_legacy(
+                    plan, confirm_cleanup=plan_id, cleanup_receipt_path=Path(evidence["receipt_path"]),
+                    environ=fixture.environ,
+                )
+            self.assertEqual((code, refused["status"]), (3, "failed"), refused)
+            self.assertFalse(tree.exists())
+            self.assertNotIn("rollback_receipt_path", refused["cleanup_legacy"])
+            self.assertEqual(member.read_bytes(), b"\x00db\xff")
+            self.assertTrue(_read_darwin_fork(member).startswith(b"isolated extra data"))
+
     @unittest.skipUnless(os.name == "posix", "POSIX mode fixture")
     def test_retry_rejects_mode_drift_in_completed_backup_before_next_write(self):
         fixture = self.fixture
@@ -1380,7 +1568,6 @@ class CleanupLegacyTests(unittest.TestCase):
         with mock.patch.object(Path, "lstat", foreign_owner):
             blocked, code = fixture.apply(plan, plan_id)
         self.assertEqual((code, blocked["status"]), (2, "blocked"), blocked)
-        self.assertIn("cannot be replayed without elevation", blocked["reason"])
         self.assertEqual(snapshot(fixture.base), before)
 
     @unittest.skipUnless(os.name == "posix", "POSIX ownership replay")
@@ -1860,6 +2047,7 @@ class CleanupLegacyTests(unittest.TestCase):
         payload = json.loads(plan.read_bytes())["payload"]
         payload.pop("graftRetirement")
         payload.pop("purpose")
+        payload.pop("darwin_metadata_before", None)  # Not present in the released rc.2 plan.
         payload["projects"][0]["candidates"][0].pop("vendor_modes_before")
         payload["projects"][0]["candidates"][0].pop("vendor_owners_before", None)
         for group in (payload["projects"][0], payload["shared"]["skills"]):
@@ -1881,6 +2069,41 @@ class CleanupLegacyTests(unittest.TestCase):
         receipt = vault / f"cleanup-legacy-receipt-{document['receipt_id']}.json"
         save_document(receipt, document, private_root=vault)
         return plan, plan_id, receipt
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_darwin_rc2_retry_observes_pending_live_and_vendor_backup_without_granting_rollback(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+
+        fixture, plan, _plan_id, receipt = self._vendor_failed_run()
+        plan, plan_id, receipt = self._forget_vendor_receipt_permissions(plan, receipt)
+        plan_bytes, receipt_bytes = plan.read_bytes(), receipt.read_bytes()
+        agents = fixture.project / "AGENTS.md"
+        vendor = json.loads(receipt_bytes)["payload"]["results"][0]["vendor"]["results"]
+        backup = next(Path(row["backup_ref"]["path"]) for row in vendor if row["path"] == str(agents))
+        for drift in (fixture.project / ".gitnexus/index/db.bin", agents, backup):
+            with self.subTest(path=drift), _darwin_resource_fork(drift) as extra:
+                before = snapshot(fixture.base)
+                with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                    refused, code = fixture.apply(plan, plan_id, receipt)
+                lock.assert_not_called()
+                self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                self.assertEqual(snapshot(fixture.base), before)
+                self.assertEqual(_read_darwin_fork(drift), extra)
+        completed, code = fixture.apply(plan, plan_id, receipt)
+        self.assertEqual((code, completed["status"]), (0, "cleaned"), completed)
+        self.assertEqual(agents.read_bytes(), AGENTS_CLEAN)
+        self.assertFalse((fixture.project / ".gitnexus").exists())
+        self.assertEqual((plan.read_bytes(), receipt.read_bytes()), (plan_bytes, receipt_bytes))
+        forward_receipt = Path(completed["cleanup_legacy"]["receipt_path"])
+        before = snapshot(fixture.base)
+        with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+            refused, code = rollback_cleanup_legacy(
+                plan, confirm_cleanup=plan_id, cleanup_receipt_path=forward_receipt, environ=fixture.environ,
+            )
+        lock.assert_not_called()
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(snapshot(fixture.base), before)
+
 
     def test_legacy_vendor_receipt_retries_without_claiming_unknown_modes(self):
         from sbtd_cleanup_legacy import rollback_cleanup_legacy
@@ -2370,6 +2593,8 @@ def _operation_result(target, owner, selector, before, after, backup):
 
 
 def _append_managed_server(config: Path, home: Path):
+    from tests.test_sbtd_retirement import released_codex_mcp_bytes
+
     launcher = home / "sbtd_graft_entry.py"
     node = home / "node"
     cli = home / "cli.js"
@@ -2383,13 +2608,7 @@ def _append_managed_server(config: Path, home: Path):
         path.write_bytes(payload)
     before = config.read_bytes()
     args = ["-E", "-s", str(launcher), "mcp", "--node", str(node), "--entry", str(cli)]
-    extra = (
-        "\n[mcp_servers.sbtd-graft]\n"
-        f"command = {json.dumps(str(python))}\n"
-        "args = " + json.dumps(args) + "\n"
-        '[mcp_servers.sbtd-graft.env]\nDO_NOT_TRACK = "1"\nDNT = "1"\n'
-    )
-    config.write_bytes(before + extra.encode())
+    config.write_bytes(released_codex_mcp_bytes(before, {"sbtd-graft": {"command": str(python), "args": args}}))
     return before, launcher
 
 
@@ -2759,7 +2978,7 @@ class RetirementArtifactTests(unittest.TestCase):
         before = snapshot(fixture.base)
         refused, code = rollback()
         self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
-        self.assertIn("previously available Graft launcher", refused["reason"])
+        self.assertIn("Graft launcher availability", refused["reason"])
         self.assertEqual(snapshot(fixture.base), before)
         self.assertFalse(config.exists())
         self.assertNotEqual(agents.read_bytes(), original_agents)
@@ -2771,6 +2990,12 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual(agents.read_bytes(), original_agents)
 
     def test_reset_rollback_rechecks_launcher_after_registration_staging(self):
+        for was_present in (False, True):
+            with self.subTest(was_present=was_present), tempfile.TemporaryDirectory() as directory:
+                self.fixture = CleanupLegacyFixture(Path(directory))
+                self._assert_rollback_rechecks_staged_launcher(was_present)
+
+    def _assert_rollback_rechecks_staged_launcher(self, was_present):
         from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
         from sbtd_migration_files import _stage
 
@@ -2778,6 +3003,15 @@ class RetirementArtifactTests(unittest.TestCase):
         config, result = self._created_codex_config()
         original = config.read_bytes()
         launcher = fixture.home / "sbtd_graft_entry.py"
+        if not was_present:
+            launcher.unlink()
+
+        def change_availability():
+            if was_present:
+                launcher.unlink()
+            else:
+                launcher.write_bytes(b"new fixture file, never run")
+
         options = self._reset_options(result)
         preview = plan_reset_retirement(**options, standalone=True)
         applied = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
@@ -2800,7 +3034,7 @@ class RetirementArtifactTests(unittest.TestCase):
             def verify_and_withdraw(path, raw):
                 _verify_staged(path, raw)
                 if armed:
-                    launcher.unlink()
+                    change_availability()
 
             def stage(*args, **kwargs):
                 nonlocal armed
@@ -2819,22 +3053,22 @@ class RetirementArtifactTests(unittest.TestCase):
             def stage_and_withdraw(path, content, **kwargs):
                 temporary = _stage(path, content, **kwargs)
                 if path.name.startswith(".sbtd-retirement-stage-") and content == original:
-                    launcher.unlink()
+                    change_availability()
                 return temporary
 
             with mock.patch("sbtd_migration_files._stage", side_effect=stage_and_withdraw):
                 refused, code = rollback()
 
         self.assertEqual((code, refused["status"]), (3, "failed"), refused)
-        self.assertIn("previously available Graft launcher", refused["reason"])
+        self.assertIn("Graft launcher availability", refused["reason"])
         self.assertFalse(config.exists())
-        self.assertFalse(launcher.exists())
+        self.assertEqual(launcher.exists(), not was_present)
         self.assertEqual(receipt.read_bytes(), evidence_before)
         self.assertTrue(Path(refused["cleanup_legacy"]["rollback_intent_path"]).is_file())
         self.assertNotIn("rollback_receipt_path", refused["cleanup_legacy"])
 
-    def test_reset_rollback_does_not_require_an_originally_dangling_launcher(self):
-        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+    def test_reset_rollback_requires_originally_dangling_launcher_to_stay_absent(self):
+        from sbtd_cleanup_legacy import _cleanup_execution_lock, plan_reset_retirement, rollback_cleanup_legacy
 
         fixture = self.fixture
         config, result = self._created_codex_config()
@@ -2847,6 +3081,20 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual(candidate["status"], "dangling", candidate)
         applied = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
         self.assertEqual(applied["status"], "cleaned", applied)
+        launcher.write_bytes(b"new fixture file, never run")
+        before = snapshot(fixture.base)
+        with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock", wraps=_cleanup_execution_lock) as lock:
+            refused, code = rollback_cleanup_legacy(
+                Path(applied["plan_path"]), confirm_cleanup=preview["plan_id"],
+                cleanup_receipt_path=Path(applied["receipt_path"]), environ=fixture.environ,
+            )
+        if sys.platform == "darwin":
+            lock.assert_not_called()
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(snapshot(fixture.base), before)
+        self.assertFalse(config.exists())
+        self.assertFalse(list(fixture.vault.glob("cleanup-legacy-rollback-*")))
+        launcher.unlink()
         restored, code = rollback_cleanup_legacy(
             Path(applied["plan_path"]), confirm_cleanup=preview["plan_id"],
             cleanup_receipt_path=Path(applied["receipt_path"]), environ=fixture.environ,
@@ -2857,13 +3105,16 @@ class RetirementArtifactTests(unittest.TestCase):
 
     def test_grouped_rollback_requires_each_originally_present_fixed_root_launcher(self):
         import tomlkit
+        from tests.test_sbtd_retirement import released_codex_mcp_bytes
 
         from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
 
         fixture = self.fixture
-        config, result = self._created_codex_config()
-        document = tomlkit.parse(config.read_text(encoding="utf-8"))
-        global_record = document["mcp_servers"]["sbtd-graft"].unwrap()
+        config, _ = self._created_codex_config()
+        global_record = tomlkit.parse(config.read_text(encoding="utf-8"))["mcp_servers"]["sbtd-graft"].unwrap()
+        neighbor = b'[mcp_servers.user]\ncommand = "user-owned"\n'
+        config.write_bytes(neighbor)
+        results = []
         paths = []
         for name in ("a-dangling", "z-live"):
             root = fixture.base / name
@@ -2874,13 +3125,18 @@ class RetirementArtifactTests(unittest.TestCase):
             args = list(global_record["args"])
             args[2] = str(launcher)
             args[4:4] = ["--root", str(root)]
-            document["mcp_servers"][key] = {**global_record, "args": args, "cwd": str(root)}
+            before = snapshot(config)
+            backup = fixture.vault / f"before-{name}.toml"
+            backup.write_bytes(config.read_bytes())
+            config.write_bytes(released_codex_mcp_bytes(
+                backup.read_bytes(), {key: {**global_record, "args": args, "cwd": str(root)}},
+            ))
+            results.append(_operation_result(str(config), "toml", "graft-mcp", before, snapshot(config), backup))
         paths[1].write_bytes(b"fixture launcher; never execute")
-        config.write_bytes(tomlkit.dumps(document).encode())
-        options = self._reset_options({**result, "after": snapshot(config)})
+        options = self._reset_options(*results)
         preview = plan_reset_retirement(**options, standalone=True)
         (candidate,) = preview["graftRetirement"]["candidates"]
-        self.assertEqual((candidate["status"], len(candidate["entries"])), ("dangling", 3), candidate)
+        self.assertEqual((candidate["status"], len(candidate["entries"])), ("dangling", 2), candidate)
         applied = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
         self.assertEqual(applied["status"], "cleaned", applied)
         paths[1].unlink()
@@ -2890,9 +3146,9 @@ class RetirementArtifactTests(unittest.TestCase):
             cleanup_receipt_path=Path(applied["receipt_path"]), environ=fixture.environ,
         )
         self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
-        self.assertIn("previously available Graft launcher", refused["reason"])
+        self.assertIn("Graft launcher availability", refused["reason"])
         self.assertEqual(snapshot(fixture.base), before)
-        self.assertFalse(config.exists())
+        self.assertEqual(config.read_bytes(), neighbor)
 
     def test_reset_retries_an_unchanged_plan_only_when_saved_bytes_match(self):
         from onboard_contracts import ContractError
@@ -3417,6 +3673,85 @@ class RetirementArtifactTests(unittest.TestCase):
             refused, code = fixture.apply(plan, plan_id)
         self.assertEqual((code, refused["status"]), (3, "failed"), refused)
         self.assertEqual(agents.read_bytes(), original)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin extended attributes")
+    def test_darwin_composed_retirement_rechecks_live_and_backup_after_staging(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+        from sbtd_migration_files import _stage
+        from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
+
+        for phase, source in (("apply", "live"), ("apply", "backup"), ("rollback", "live"), ("rollback", "backup")):
+            with (
+                self.subTest(phase=phase, source=source),
+                tempfile.TemporaryDirectory() as directory,
+                ExitStack() as stack,
+            ):
+                fixture = self.fixture = CleanupLegacyFixture(Path(directory))
+                agents = fixture.project / "AGENTS.md"
+                original = AGENTS_BEFORE_GRAFT + RC2_GRAFT_FENCE
+                agents.write_bytes(original)
+                plan, plan_id = self._prepare_fence_cleanup()
+                backup = fixture.vault / plan_id / "cleanup" / "000"
+                cleaned = b"\n\n# own rules\n\n"
+                drift = agents if source == "live" else backup
+                expected = original if phase == "apply" else cleaned
+                staged = cleaned if phase == "apply" else original
+                if phase == "rollback":
+                    applied, code = fixture.apply(plan, plan_id)
+                    self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+                    receipt = Path(applied["cleanup_legacy"]["receipt_path"])
+                    receipt_bytes = receipt.read_bytes()
+
+                def stage_with_fork(parent, contents, **kwargs):
+                    temporary = _stage(parent, contents, **kwargs)
+                    if parent.name.startswith(".sbtd-retirement-stage-") and contents == staged:
+                        stack.enter_context(_darwin_resource_fork(drift))
+                    return temporary
+
+                with mock.patch("sbtd_migration_files._stage", side_effect=stage_with_fork):
+                    if phase == "apply":
+                        refused, code = fixture.apply(plan, plan_id)
+                    else:
+                        refused, code = rollback_cleanup_legacy(
+                            plan, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
+                        )
+                        self.assertEqual(receipt.read_bytes(), receipt_bytes)
+                        self.assertNotIn("rollback_receipt_path", refused["cleanup_legacy"])
+                self.assertEqual((code, refused["status"]), (3, "failed"), refused)
+                self.assertEqual(agents.read_bytes(), expected)
+                self.assertEqual(backup.read_bytes(), original)
+                self.assertTrue(_read_darwin_fork(drift).startswith(b"isolated extra data"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin publication proof")
+    def test_darwin_composed_retirement_preserves_witness_when_stage_disposal_fails(self):
+        from sbtd_migration_files import _release_removal_holder
+
+        fixture = self.fixture
+        agents = fixture.project / "AGENTS.md"
+        plan, plan_id = self._prepare_fence_cleanup()
+
+        def dispose_with_new_occupant(holder, identity):
+            if holder.parent == agents.parent and holder.name.startswith(".sbtd-retirement-stage-"):
+                (holder / "unrelated").write_bytes(b"not disposable")
+            _release_removal_holder(holder, identity)
+
+        with mock.patch("sbtd_migration_files._release_removal_holder", side_effect=dispose_with_new_occupant):
+            failed, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, failed["status"], failed["writes"]), (3, "failed", True), failed)
+        (row,) = failed["cleanup_legacy"]["receipt"]["payload"]["results"]
+        self.assertEqual(row["status"], "succeeded")
+        self.assertIn("publication_error", row)
+        self.assertTrue(Path(row["retirement_receipt"]).is_file())
+        stage = Path(row["retained_refs"][0]["path"])
+        self.assertEqual((stage / "unrelated").read_bytes(), b"not disposable")
+        published = agents.stat()
+        self.assertEqual(agents.read_bytes(), b"\n\n# own rules\n\n")
+        receipt = Path(failed["cleanup_legacy"]["receipt_path"])
+        resumed, code = fixture.apply(plan, plan_id, receipt)
+        self.assertEqual((code, resumed["status"]), (0, "cleaned"), resumed)
+        self.assertTrue(os.path.samestat(published, agents.stat()))
+        self.assertEqual((stage / "unrelated").read_bytes(), b"not disposable")
+
 
     def _prepare_fence_cleanup(self, *, only_fence=True):
         fixture = self.fixture

@@ -53,6 +53,8 @@ Security semantics, by design:
   the current after-state, requires its own confirmation, refuses live
   drift (unknown changes are never overwritten) and restores backups
   without deleting them.
+  Recovery continuation requires an attempt-bound native publication witness;
+  matching bytes, permissions, or absence cannot replace that witness.
 - A failure escaping the mutation region (intent/receipt persistence or an
   isolated executor crash) is re-raised with ``details["batch"]`` binding
   the plan or recovery identity, the private backup root, the latest
@@ -125,6 +127,8 @@ __all__ = [
     "save_plan",
     "verify_upgrade",
 ]
+
+INSTALLER_WRITE_CONTRACT = 1
 
 PLAN_SCHEMA = "upgrade-plan"
 RECEIPT_SCHEMA = "upgrade-receipt"
@@ -586,8 +590,26 @@ def _validate_recovery_receipt(receipt: Any) -> tuple[str, dict[str, Any]]:
         list_key="steps",
     )
     _expect_hex(payload.get("recovery_id"), "receipt recovery_id")
-    for row in payload["steps"]:
-        _validate_file_permission_fields(_expect_mapping(row, "recovery result"), "recovery result")
+    seen: set[str] = set()
+    for result in payload["steps"]:
+        row = _expect_mapping(result, "recovery result")
+        step_id = _expect_hex(row.get("step_id"), "recovery result step_id")
+        if step_id in seen or row.get("result") not in _STEP_RESULT_TOKENS:
+            _fail("invalid-document", "a recovery result is duplicated or unrecognized")
+        seen.add(step_id)
+        _validate_file_permission_fields(row, "recovery result")
+        if "attempt_id" in row:
+            _expect_hex(row["attempt_id"], "recovery write attempt")
+            if row["result"] in _COMPLETED_TOKENS and "publication_id" not in row:
+                _fail("invalid-document", "a completed recovery attempt needs its native publication")
+        if "publication_id" in row:
+            _expect_hex(row["publication_id"], "recovery publication ID")
+            if "attempt_id" not in row or row["result"] == "pending":
+                _fail("invalid-document", "a recovery publication must identify its attempted write")
+        if "disposal_error" in row and (
+            "publication_id" not in row or row["result"] != "failed" or not isinstance(row["disposal_error"], str)
+        ):
+            _fail("invalid-document", "a recovery disposal error requires a verified publication")
     return receipt_id, payload
 
 
@@ -1074,16 +1096,10 @@ def _upgrade_launcher_bindings(
     roots = [Path(target) for target in sorted(targets)]
     if not pairs and not expected and not any(live_launchers(target) for target in roots):
         return []
-    selected = []
-    for host in _hosts_module()._scope_hosts(scope, completed_targets=completed_targets):
-        platform = host["platform"]
-        if platform not in ("codex", "omp"):
-            continue
-        config = Path(host["config"])
-        configs = [{"role": f"{platform}-mcp", "path": str(config)}]
-        if platform == "codex":
-            configs.append({"role": "codex-hooks", "path": str(config.with_name("hooks.json"))})
-        selected.append({"host": platform, "configs": configs, "projects": host["project_roots"]})
+    hosts = _hosts_module()
+    selected = hosts.selected_upgrade_launcher_domains(
+        hosts._scope_hosts(scope, completed_targets=completed_targets), pairs, environ=os.environ,
+    )
     bindings = bind_launcher_retirements(
         pairs, targets=roots, environ=os.environ, selected=selected,
         allowed_paths={row["target"] for row in resources if row["kind"] == "retirement" and row["decision"] in _WRITABLE},
@@ -2772,15 +2788,6 @@ def _recovery_permission_binding(step: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _restored_retirement_outcome(step: Mapping[str, Any]) -> dict[str, Any]:
-    permissions = _recovery_permission_binding(step)
-    if not permissions:
-        return {}
-    key, after_key = (_WINDOWS_ACL, _WINDOWS_ACL_AFTER) if _WINDOWS_ACL in permissions else (
-        _POSIX_OWNER, _POSIX_OWNER_AFTER,
-    )
-    return {key: permissions[key], after_key: permissions[key], "mode_after": permissions["mode_before"]}
-
 def _expected_retirement_access(permissions: Mapping[str, Any], *, after: bool) -> dict[str, Any]:
     result = {"mode_after": permissions["mode_after" if after else "mode_before"]}
     for before_key, after_key in ((_WINDOWS_ACL, _WINDOWS_ACL_AFTER), (_POSIX_OWNER, _POSIX_OWNER_AFTER)):
@@ -3699,6 +3706,179 @@ def _authorize_recovery_evidence(
             _fail("receipt-mismatch", "receipt preservation evidence differs from its intent")
 
 
+def _recovery_step_binding(step: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: step[key] for key in ("step_id", "resource_id", "target", "action", "expected_current", "restore_state")}
+
+
+def _recovery_intent_path(vault: Path, recovery_id: str, step_id: str, attempt_id: str | None = None) -> Path:
+    suffix = f"-{attempt_id}" if attempt_id is not None else ""
+    return vault / "intents" / f"rintent-{recovery_id[:16]}-{step_id[:32]}{suffix}.json"
+
+
+def _recovery_intent_binding(recovery_id: str, step: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "intent_schema": "upgrade-recovery-intent", "recovery_id": recovery_id,
+        **{key: step[key] for key in ("step_id", "target", "action", "expected_current", "restore_state")},
+        **({"expected_file_identity": step["expected_file_identity"]} if "expected_file_identity" in step else {}),
+        **_recovery_permission_binding(step),
+    }
+
+
+def _read_recovery_intent(path: Path, recovery_id: str, step: Mapping[str, Any]) -> dict[str, Any]:
+    require_private_directory(path.parent)
+    document = _load_document_file(path)
+    intent = _expect_mapping(document.get("payload"), "recovery intent")
+    if document.get("schema_version") != 1 or not _matches_binding(intent, _recovery_intent_binding(recovery_id, step)):
+        _fail("intent-mismatch", "recovery continuation intent contradicts its step")
+    return intent
+
+
+def _recovery_publication(
+    vault: Path, recovery_id: str, step: Mapping[str, Any], prior: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if prior is None:
+        return None
+    binding = _recovery_step_binding(step)
+    if not _matches_binding(prior, binding):
+        _fail("receipt-mismatch", "a recovery result differs from its confirmed step")
+    attempt_id = prior.get("attempt_id")
+    if attempt_id is None:
+        return None
+    intent_path = _recovery_intent_path(vault, recovery_id, step["step_id"], attempt_id)
+    path = _upgrade_commit_path(intent_path)
+    if _lstat(path) is None:
+        return None
+    intent = _read_recovery_intent(intent_path, recovery_id, step)
+    if intent.get("attempt_id") != attempt_id or intent.get("step_digest") != _digest(step):
+        _fail("intent-mismatch", "recovery publication belongs to a different attempt or step")
+    if step["expected_mechanical"]["type"] == "directory" and intent.get("directory_cutover") != _directory_cutover_witness(step):
+        _fail("intent-mismatch", "recovery directory permissions differ from the native attempt")
+    checkpoint_id = _expect_hex(intent.get("checkpoint_id"), "recovery pre-write checkpoint ID")
+    observed_id, checkpoint = _validate_recovery_receipt(
+        _load_document_file(vault / f"upgrade-recovery-receipt-{checkpoint_id}.json"),
+    )
+    if observed_id != checkpoint_id or checkpoint["recovery_id"] != recovery_id or not any(
+        _matches_binding(row, {**binding, "attempt_id": attempt_id, "result": "pending", "after": None, "mechanical_after": None})
+        for row in checkpoint["steps"]
+    ):
+        _fail("checkpoint-missing", "recovery publication has no bound pre-write checkpoint")
+    if os.name == "nt":
+        _assert_private_upgrade_original(path)
+    proof = _load_document_file(path)
+    if set(proof) != {"schema_version", "intent_id", "identity"} or (
+        proof["schema_version"] != 1 or proof["intent_id"] != _digest(intent)
+        or ("publication_id" in prior and prior["publication_id"] != _digest(proof))
+    ):
+        _fail("intent-mismatch", "recovery completion proof does not match its attempt")
+    if step["action"] == "restore":
+        _expect_hex(proof["identity"], "restored object identity")
+    elif proof["identity"] is not None:
+        _fail("intent-mismatch", "a recovery removal proof cannot name a live object")
+    return proof
+
+
+def _record_recovery_publication(
+    witness: os.stat_result | str | None, step: Mapping[str, Any], intent: Mapping[str, Any],
+    intent_path: Path, vault: Path,
+) -> dict[str, Any]:
+    identity = _digest(witness) if isinstance(witness, str) else _upgrade_object_identity(witness)
+    if (witness is None) != (step["action"] == "remove") or (witness is not None and identity is None):
+        _fail("preservation-failed", "recovery lacks a verified native publication identity", exit_code=3)
+    proof = {"schema_version": 1, "intent_id": _digest(intent), "identity": identity}
+    _save_once(_upgrade_commit_path(intent_path), proof, vault)
+    return proof
+
+
+def _recovery_publication_matches(step: Mapping[str, Any], proof: Mapping[str, Any]) -> bool:
+    try:
+        target = _canonical(Path(step["target"]))
+        observation = _lstat(target)
+        if observation is None:
+            return step["action"] == "remove" and proof["identity"] is None
+        if proof["identity"] is None:
+            return False
+        goal = step["backup_ref"]["state"]
+        permissions = _recovery_permission_binding(step)
+        identity = _upgrade_object_identity(observation)
+        if permissions:
+            measured, access, file_identity = _observe_retirement_file(target)
+            if measured != goal or not _matches_binding(access, _expected_retirement_access(permissions, after=False)):
+                return False
+            if isinstance(file_identity, str):
+                identity = _digest(file_identity)
+        elif snapshot(target) != goal or _payload_state(target) != step["restore_state"]:
+            return False
+        if step["expected_mechanical"]["type"] == "directory":
+            mode = _directory_cutover_witness(step)["root_mode"]
+            if mode is not None and stat.S_IMODE(observation.st_mode) != mode:
+                return False
+        _require_same_observation(observation, _lstat(_canonical(target)))
+        return identity is not None and identity == proof["identity"]
+    except (ContractError, OSError):
+        return False
+
+
+def _recovery_disposal_path(intent_path: Path) -> Path:
+    return intent_path.with_name(f"disposal-{intent_path.name}")
+
+
+def _require_recovery_disposal(
+    vault: Path, recovery_id: str, step: Mapping[str, Any], prior: Mapping[str, Any], proof: Mapping[str, Any],
+) -> None:
+    intent_path = _recovery_intent_path(vault, recovery_id, step["step_id"], prior["attempt_id"])
+    path = _recovery_disposal_path(intent_path)
+    if _lstat(path) is None:
+        _fail("state-conflict", "recovery publication is verified but disposal was not recorded; reconcile manually")
+    if os.name == "nt":
+        _assert_private_upgrade_original(path)
+    disposal = _load_document_file(path)
+    refs = disposal.get("retained_refs")
+    error = disposal.get("disposal_error")
+    if (
+        disposal.get("schema_version") != 1 or disposal.get("publication_id") != _digest(proof)
+        or not isinstance(refs, list) or (error is None and refs)
+        or (error is not None and not isinstance(error, str))
+        or ("disposal_error" in prior and prior["disposal_error"] != error)
+    ):
+        _fail("intent-mismatch", "recovery disposal evidence does not match its publication")
+    if error is None:
+        return
+    if not refs:
+        _fail("state-conflict", "a recovery disposal failure requires manual reconciliation")
+    parent = Path(step["target"]).parent
+    held = []
+    for item in refs:
+        ref = _expect_mapping(item, "retained recovery reference")
+        artifact = Path(_expect_abs_path(ref.get("path"), "retained recovery path"))
+        parts = relative_to_directory(artifact, parent)
+        if not parts or not parts[0].startswith(
+            (".sbtd-recovery-retired-", ".sbtd-retirement-stage-", ".sbtd-migration-held-", ".sbtd-migration-stage-")
+        ):
+            _fail("receipt-mismatch", "a retained recovery path is outside its staging scope")
+        if _lstat(artifact) is not None:
+            held.append(artifact)
+    if held:
+        raise RetainedObjectError(*held)
+
+
+def _legacy_absent_restore(
+    vault: Path, recovery_id: str, step: Mapping[str, Any], prior: Mapping[str, Any] | None,
+) -> bool:
+    # Old executors could stop after clearing the target. Resume with a fresh
+    # exclusive publication only; an absent target never proves a deletion.
+    if (
+        prior is None or prior["result"] not in ("pending", "failed") or "publication_id" in prior
+        or step["action"] != "restore" or step["kind"] == "retirement"
+        or snapshot(Path(step["target"])) != _ABSENT
+    ):
+        return False
+    path = _recovery_intent_path(vault, recovery_id, step["step_id"])
+    if _lstat(path) is None:
+        return False
+    intent = _read_recovery_intent(path, recovery_id, step)
+    return "attempt_id" not in intent
+
+
 def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
     payload = recovery_plan["payload"]
     original = payload.get("upgrade_plan")
@@ -3715,51 +3895,34 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
     outcomes = {
         row["step_id"]: row for row in previous["payload"]["steps"]
     } if previous is not None else {}
-    intents = _scan_intents(vault, f"rintent-{recovery_id[:16]}-", "step_id")
+    sealed = {step["step_id"]: step for step in payload["steps"]}
+    restored_registrations = []
     for step in expected["steps"]:
         # A blocked attribution or missing backup is never a retry exception.
         if step["reason"] != "live-drift":
             continue
-        target = Path(step["target"])
-        access = {}
-        permissions = _recovery_permission_binding(step)
-        if permissions:
-            try:
-                measured, access, _identity = _observe_retirement_file(target)
-            except (ContractError, OSError):
-                continue
-        else:
-            measured = snapshot(target)
-        goal = dict(_ABSENT) if step["action"] == "remove" else step["backup_ref"]["state"]
+        approved = sealed.get(step["step_id"])
+        if approved is None:
+            continue
         prior = outcomes.get(step["step_id"])
-        intent = intents.get(step["step_id"])
-        if intent is not None and (
-            not _matches_binding(intent, _recovery_permission_binding(step))
-            or any(intent.get(key) != step.get(key)
-                   for key in ("target", "action", "expected_current", "restore_state"))
-        ):
-            _fail("intent-mismatch", "recovery continuation intent contradicts its step")
-        receipt_proof = (
-            prior is not None and prior["result"] in _COMPLETED_TOKENS
-            and prior.get("mechanical_after") == measured == goal
-        )
-        intent_proof = intent is not None and (
-            measured == goal or (step["action"] == "restore" and measured["type"] == "absent")
-        )
-        if permissions:
-            restored = measured == goal and _matches_binding(access, _expected_retirement_access(permissions, after=False))
-            receipt_proof = receipt_proof and restored and _matches_binding(prior, _restored_retirement_outcome(step))
-            intent_proof = intent is not None and restored
-        if receipt_proof or intent_proof:
-            step["status"] = "actionable"
-            step["reason"] = None
-            if step["kind"] == "retirement" and step["expected_mechanical"]["type"] == "file":
-                step["expected_file_identity"] = _expect_file_identity(
-                    None if intent is None else intent.get("expected_file_identity"),
-                )
+        proof = _recovery_publication(vault, recovery_id, approved, prior)
+        if proof is not None:
+            accepted = _recovery_publication_matches(approved, proof)
+        else:
+            accepted = _legacy_absent_restore(vault, recovery_id, approved, prior)
+        if accepted:
+            step.update(status="actionable", reason=None)
+            if "expected_file_identity" in approved:
+                step["expected_file_identity"] = approved["expected_file_identity"]
+            if approved["kind"] == "retirement":
+                restored_registrations.append(approved)
     expected["status"] = "blocked" if any(step["status"] == "blocked" for step in expected["steps"]) else "planned"
     if payload != expected:
         _fail("plan-stale", "recovery effects or eligibility differ from the trusted evidence")
+    if restored_registrations:
+        resources = {row["id"]: row for row in original["payload"]["resources"]}
+        for step in restored_registrations:
+            _require_recovery_launchers(resources[step["resource_id"]], step, payload["steps"])
 
 
 def plan_recovery(
@@ -4145,13 +4308,12 @@ def _apply_recovery_local(
         for row in previous["payload"]["steps"]:
             if isinstance(row, Mapping) and isinstance(row.get("step_id"), str):
                 prior_steps[row["step_id"]] = dict(row)
-    intents = _scan_intents(vault, f"rintent-{recovery_id[:16]}-", "step_id")
 
     actions: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
     for step in payload["steps"]:
         try:
-            action = _reconcile_step(step, prior_steps.get(step["step_id"]), intents)
+            action = _reconcile_step(step, prior_steps.get(step["step_id"]), vault, recovery_id)
         except RetainedObjectError as error:
             _retain_preflight_error(error, vault, "recovery", plan_id=payload["plan_id"],
                                     recovery_id=recovery_id, step_id=step["step_id"])
@@ -4169,7 +4331,7 @@ def _apply_recovery_local(
                 _retain_preflight_error(error, vault, "recovery", plan_id=payload["plan_id"],
                                         recovery_id=recovery_id, step_id=step["step_id"])
 
-    intents_dir = _ensure_private_subdir(vault, "intents")
+    _ensure_private_subdir(vault, "intents")
     executor = {
         "isolated": executor_isolated,
         "runner": str(Path(__file__).resolve()),
@@ -4177,8 +4339,9 @@ def _apply_recovery_local(
     }
     # Restore the payloads before reactivating any of their retired callers.
     actions.sort(key=lambda action: action["step"]["kind"] == "retirement")
+    attempt_id = secrets.token_hex(32) if actions else None
     for action in actions:
-        _record_result(results, _step_row(action["step"], "pending", None))
+        _record_result(results, {**_step_row(action["step"], "pending", None), "attempt_id": attempt_id})
     try:
         # Close forward execution for the original plan even if recovery is
         # interrupted before its first write. This marker grants no authority.
@@ -4192,77 +4355,69 @@ def _apply_recovery_local(
             vault / f"upgrade-recovery-receipt-{initial['recovery_receipt_id']}.json", initial, vault
         )
         failure: dict[str, Any] | None = None
-        stopped = False
-        document: dict[str, Any] | None = None
         for action in actions:
+            if failure is not None:
+                break
             step = action["step"]
-            if stopped:
-                continue
             intent = {
-                "intent_schema": "upgrade-recovery-intent",
-                "recovery_id": recovery_id,
-                "step_id": step["step_id"],
-                "target": step["target"],
-                "action": step["action"],
-                "expected_current": step["expected_current"],
-                "restore_state": step["restore_state"],
-                **_recovery_permission_binding(step),
+                **_recovery_intent_binding(recovery_id, step),
+                "attempt_id": attempt_id,
+                "step_digest": _digest(step),
+                "checkpoint_id": initial["recovery_receipt_id"],
             }
-            if "expected_file_identity" in step:
-                intent["expected_file_identity"] = step["expected_file_identity"]
-            if step["expected_mechanical"]["type"] == "directory" and (
-                step["step_id"] not in intents or "directory_cutover" in intents[step["step_id"]]
-            ):
-                # Do not rewrite an immutable intent from a pre-witness executor.
+            if step["expected_mechanical"]["type"] == "directory":
                 intent["directory_cutover"] = _directory_cutover_witness(step)
-            _save_once(
-                intents_dir / f"rintent-{recovery_id[:16]}-{step['step_id'][:32]}.json",
-                {"schema_version": 1, "payload": intent},
-                vault,
-            )
+            intent_path = _recovery_intent_path(vault, recovery_id, step["step_id"], attempt_id)
+            _save_once(intent_path, {"schema_version": 1, "payload": intent}, vault)
+            publication = None
+
+            def published(witness: os.stat_result | str | None) -> None:
+                nonlocal publication
+                publication = _record_recovery_publication(witness, step, intent, intent_path, vault)
+
+            error_code = None
+            retained = None
             try:
-                if step["kind"] == "retirement":
-                    _execute_step(step, action["mechanical_before"], vault=vault,
-                                  before_publish=partial(_require_recovery_reactivation, recovery_plan, step))
-                else:
-                    _execute_step(step, action["mechanical_before"], vault=vault)
-                after = _payload_state(Path(step["target"]))
-                if step["expected_mechanical"]["type"] == "directory":
-                    _check_recovery_cutover(step, intent, after)
-            except ContractError as error:
-                _record_result(results,
-                    _step_row(step, "failed", _measured(step["target"]), reason=error.code)
+                _execute_step(
+                    step, action["mechanical_before"], vault=vault, on_commit=published,
+                    before_publish=partial(_require_recovery_reactivation, recovery_plan, step)
+                    if step["kind"] == "retirement" else None,
                 )
-                failure = {"step_id": step["step_id"], "code": error.code}
+            except (ContractError, OSError) as error:
+                error_code = error.code if isinstance(error, ContractError) else "write-failed"
                 retained = getattr(error, "retained_refs", None)
+            publication_id = _digest(publication) if publication is not None else None
+            disposal_error = error_code if publication is not None else None
+            if publication_id is not None:
+                # Keep disposal independent of both the native witness and the cumulative receipt.
+                _save_once(_recovery_disposal_path(intent_path), {
+                    "schema_version": 1, "publication_id": publication_id,
+                    "disposal_error": disposal_error, "retained_refs": retained or [],
+                }, vault)
+            goal = _ABSENT if step["action"] == "remove" else step["backup_ref"]["state"]
+            expected_after = _ABSENT if step["action"] == "remove" else step["restore_state"]
+            row = _step_row(
+                step, "failed" if error_code is not None else "succeeded",
+                _measured(step["target"], retirement=step["kind"] == "retirement"), reason=error_code,
+            )
+            permissions = _recovery_permission_binding(step)
+            if error_code is None and (
+                publication is None or row["after"] != expected_after or row["mechanical_after"] != goal
+                or (permissions and not _matches_binding(row, _expected_retirement_access(permissions, after=False)))
+                or not _recovery_publication_matches(step, publication)
+            ):
+                error_code = "state-conflict"
+                row.update(result="failed", reason=error_code)
+            row["attempt_id"] = attempt_id
+            if publication_id is not None:
+                row["publication_id"] = publication_id
+            if disposal_error is not None:
+                row["disposal_error"] = disposal_error
+            if error_code is not None:
+                failure = {"step_id": step["step_id"], "code": error_code}
                 if retained:
                     failure["retained_refs"] = retained
-                stopped = True
-            except OSError:
-                _record_result(results,
-                    _step_row(
-                        step, "failed", _measured(step["target"]), reason="write-failed"
-                    )
-                )
-                failure = {"step_id": step["step_id"], "code": "write-failed"}
-                stopped = True
-            else:
-                expected_after = (
-                    dict(_ABSENT) if step["action"] == "remove" else step["restore_state"]
-                )
-                if after != expected_after:
-                    _record_result(results, _step_row(step, "failed", after, reason="after-mismatch"))
-                    failure = {"step_id": step["step_id"], "code": "after-mismatch"}
-                    stopped = True
-                else:
-                    row = _step_row(step, "succeeded", after)
-                    restored_permissions = _restored_retirement_outcome(step)
-                    if not _matches_binding(row, restored_permissions):
-                        reason = _retirement_permission_drift(row, restored_permissions)
-                        row.update(result="failed", reason=reason)
-                        failure = {"step_id": step["step_id"], "code": reason}
-                        stopped = True
-                    _record_result(results, row)
+            _record_result(results, row)
             receipt_payload = _recovery_receipt_payload(
                 recovery_id,
                 payload,
@@ -4347,13 +4502,8 @@ def _step_row(
     if result not in _STEP_RESULT_TOKENS:
         _fail("invalid-argument", "unknown step result token")
     row = {
-        "step_id": step["step_id"],
-        "resource_id": step["resource_id"],
-        "action": step["action"],
-        "target": step["target"],
+        **_recovery_step_binding(step),
         "result": result,
-        "expected_current": step["expected_current"],
-        "restore_state": step["restore_state"],
         "after": after,
         "mechanical_after": _mechanical_measured(step["target"]) if after is not None else None,
         "reason": reason,
@@ -4375,78 +4525,43 @@ def _directory_cutover_witness(step: Mapping[str, Any]) -> dict[str, Any]:
     return {"version": 1, "root_mode": mode}
 
 
-def _check_recovery_cutover(
-    step: Mapping[str, Any], intent: Mapping[str, Any] | None, live: Mapping[str, Any],
-) -> None:
+def _check_recovery_cutover(step: Mapping[str, Any], live: Mapping[str, Any]) -> None:
     retired = _recovery_retired_path(step)
     if _lstat(retired) is not None:
         # Matching bytes (or an absent target) cannot authorize disposal of a remnant.
         raise RetainedObjectError(retired)
     witness = _directory_cutover_witness(step)
-    if intent is not None and "directory_cutover" in intent and intent["directory_cutover"] != witness:
-        _fail("intent-mismatch", "directory recovery mode differs from its sealed intent")
     if (witness["root_mode"] is not None and live == step["restore_state"]
             and stat.S_IMODE(_canonical(Path(step["target"])).lstat().st_mode) != witness["root_mode"]):
         _fail("state-conflict", "restored directory mode differs from its private original")
 
 
 def _reconcile_step(
-    step: dict[str, Any],
-    prior: dict[str, Any] | None,
-    intents: Mapping[str, dict[str, Any]],
+    step: dict[str, Any], prior: dict[str, Any] | None, vault: Path, recovery_id: str,
 ) -> dict[str, Any]:
-    live = _payload_state(Path(step["target"]))
-    mechanical = snapshot(Path(step["target"]))
-    expected_after = (
-        dict(_ABSENT) if step["action"] == "remove" else step["restore_state"]
-    )
-    intent = intents.get(step["step_id"])
-    permissions = _recovery_permission_binding(step)
-    restored = live == expected_after
-    current = live == step["expected_current"] and mechanical == step["expected_mechanical"]
-    if intent is not None and not _matches_binding(intent, permissions):
-        _fail("intent-mismatch", "the recovery intent contradicts the sealed retirement permissions")
-    if intent is not None and intent.get("expected_file_identity") != step.get("expected_file_identity"):
-        _fail("intent-mismatch", "the recovery intent contradicts the sealed retirement file identity")
-    if permissions:
-        target = Path(step["target"])
-        restored = restored and _retirement_permissions_match(target, live, permissions)
-        current = current and _retirement_permissions_match(target, live, permissions, after=True)
+    target = Path(step["target"])
+    live = _payload_state(target)
+    mechanical = snapshot(target)
     if step["expected_mechanical"]["type"] == "directory":
-        _check_recovery_cutover(step, intent, live)
-        if (live == expected_after and intent is not None and "directory_cutover" not in intent
-                and (prior is None or prior["result"] not in ("succeeded", "skipped-complete"))):
-            _fail("state-conflict", "legacy directory outcome requires manual cleanup verification")
-    if prior is not None and prior.get("result") in _COMPLETED_TOKENS:
-        if restored and mechanical == prior.get("mechanical_after") and (
-            _matches_binding(prior, _restored_retirement_outcome(step))
-        ):
-            return {"verb": "record", "row": _step_row(step, "skipped-complete", live)}
-        _fail(
-            "state-conflict",
-            "a completed recovery step no longer matches its receipt outcome",
-        )
-    if intent is not None:
-        if step.get("kind") != "retirement" and step["action"] == "restore" and live == mechanical == _ABSENT:
-            return {"verb": "write", "step": step, "mechanical_before": mechanical}
-        if restored and (
-            mechanical == (dict(_ABSENT) if step["action"] == "remove" else step["backup_ref"]["state"])
-        ):
-            return {"verb": "record", "row": _step_row(step, "reconciled", live)}
-        if not current:
-            _fail(
-                "state-conflict",
-                "an interrupted recovery left an unknown live state; reconcile manually",
-            )
+        _check_recovery_cutover(step, live)
+    proof = _recovery_publication(vault, recovery_id, step, prior)
+    completed = prior is not None and prior["result"] in _COMPLETED_TOKENS
+    if proof is not None and prior is not None:
+        if not _recovery_publication_matches(step, proof):
+            _fail("state-conflict", "a recovery publication no longer matches its verified object")
+        _require_recovery_disposal(vault, recovery_id, step, prior, proof)
+        row = _step_row(step, "skipped-complete" if completed else "reconciled", live)
+        row.update(attempt_id=prior["attempt_id"], publication_id=_digest(proof))
+        return {"verb": "record", "row": row}
+    if completed or (prior is not None and "publication_id" in prior):
+        _fail("state-conflict", "a recovery outcome has no bound native publication proof")
+    current = live == step["expected_current"] and mechanical == step["expected_mechanical"]
+    permissions = _recovery_permission_binding(step)
+    if current and permissions:
+        current = _retirement_permissions_match(target, live, permissions, after=True)
+    if current or _legacy_absent_restore(vault, recovery_id, step, prior):
         return {"verb": "write", "step": step, "mechanical_before": mechanical}
-    if not current:
-        _fail(
-            "state-conflict",
-            "a recovery target changed since the recovery plan was sealed",
-        )
-    if restored and step["action"] == "restore":
-        return {"verb": "record", "row": _step_row(step, "succeeded", live)}
-    return {"verb": "write", "step": step, "mechanical_before": mechanical}
+    _fail("state-conflict", "a recovery target changed since the recovery plan was sealed")
 
 
 def _retired_registrations(resource: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -4473,7 +4588,7 @@ def _require_recovery_launchers(
         and items and all(item["role"] == "agents-fence" for item in items)
     ):
         return
-    from sbtd_retirement import _presence, _watch
+    from sbtd_retirement import _watch, launcher_availability_matches
 
     # The retained original, not the live registration or an untrusted
     # locator on the recovery document, determines the restored operands.
@@ -4500,21 +4615,21 @@ def _require_recovery_launchers(
         presence = launcher.get("presence") if isinstance(launcher, Mapping) else None
         if (
             row["before"] != step["backup_ref"]["state"] or row["action"] != resource["details"]["action"]
-            or presence not in ("absent", "present", "unknown")
+            or presence not in ("absent", "present")
             or launcher.get("present") is not (presence == "present")
             or row["status"] != ("dangling" if presence == "absent" else "proven")
             or not isinstance(entry, str) or entry not in recognized_by_entry
             or launcher.get("path") != recognized_by_entry[entry]
         ):
             _fail("launcher-dependency-conflict", "the recovered registration's launcher is not proven")
-        # Restoring an originally dangling entry restores its prior state.
-        if presence != "absent":
-            launchers.add(recognized_by_entry[entry])
-    for launcher in sorted(launchers):
+        launchers.add((recognized_by_entry[entry], presence))
+    for launcher, presence in sorted(launchers):
+        if presence == "absent" and not launcher_availability_matches(launcher, presence):
+            _fail("launcher-dependency-conflict", "the originally dangling launcher is no longer absent")
         path = Path(launcher)
         provider = next((row for row in steps if row["kind"] == "skill"
                          and path_contains(path, Path(row["target"]))), None)
-        if provider is not None:
+        if provider is not None and not (presence == "absent" and provider["action"] == "remove"):
             root = Path(provider["target"])
             backup = provider.get("backup_ref")
             relative = relative_to_directory(path, root)
@@ -4522,16 +4637,16 @@ def _require_recovery_launchers(
                 provider["action"] != "restore" or backup is None or not relative
                 or snapshot(Path(backup["path"])) != backup["state"]
             ):
-                _fail("launcher-dependency-conflict", "the Skill original does not contain the required launcher")
+                _fail("launcher-dependency-conflict", "the launcher Skill original is not proven")
             if allow_scheduled:
-                if _presence(str(Path(backup["path"]).joinpath(*relative))) != "present":
-                    _fail("launcher-dependency-conflict", "the Skill original does not contain the required launcher")
+                if not launcher_availability_matches(str(Path(backup["path"]).joinpath(*relative)), presence):
+                    _fail("launcher-dependency-conflict", "the Skill original changes launcher availability")
                 continue
             if snapshot(root) != backup["state"] or _payload_state(root) != provider["restore_state"]:
                 _fail("launcher-dependency-conflict", "the restored launcher Skill changed before reactivation")
-            _check_recovery_cutover(provider, None, provider["restore_state"])
-        if _presence(launcher) != "present":
-            _fail("launcher-dependency-conflict", "the registration's launcher is not present; preserve the original")
+            _check_recovery_cutover(provider, provider["restore_state"])
+        if not launcher_availability_matches(launcher, presence):
+            _fail("launcher-dependency-conflict", "the registration's original launcher availability changed")
 
 
 def _require_recovery_reactivation(recovery_plan: Mapping[str, Any], step: Mapping[str, Any]) -> None:
@@ -4544,6 +4659,7 @@ def _require_recovery_reactivation(recovery_plan: Mapping[str, Any], step: Mappi
 def _execute_step(
     step: Mapping[str, Any], expected: Mapping[str, Any], *, vault: Path | None = None,
     before_publish: Callable[[], None] | None = None,
+    on_commit: Callable[[os.stat_result | str | None], None] | None = None,
 ) -> None:
     target = Path(step["target"])
     scope = target.parent
@@ -4573,10 +4689,13 @@ def _execute_step(
     if step["action"] == "remove":
         if windows:
             _fail("invalid-document", "Windows retirement recovery requires an original file")
+        withdrawn = partial(on_commit, None) if on_commit is not None else None
         if expected["type"] == "directory":
-            withdraw_directory_reference(target, expected, scope=scope, retired_path=_recovery_retired_path(step))
+            withdraw_directory_reference(
+                target, expected, scope=scope, retired_path=_recovery_retired_path(step), on_commit=withdrawn,
+            )
             return
-        remove_reference(target, expected, scope=scope)
+        remove_reference(target, expected, scope=scope, on_commit=withdrawn)
         return
     backup_ref = step["backup_ref"]
     if backup_ref is None:
@@ -4601,10 +4720,8 @@ def _execute_step(
             expected_windows_digest=windows[_WINDOWS_ACL_AFTER], windows_mode=int(windows["mode_before"], 8),
             expected_windows_identity=identity,
             expected_windows_mode=None if observed is None else int(step["mode_after"], 8),
-            before_publish=before_publish,
+            before_publish=before_publish, on_commit=on_commit,
         )
-        if not _retirement_permissions_match(target, step["restore_state"], permissions):
-            _fail("state-conflict", "restored retirement permissions differ from the retained original")
     elif step.get("kind") == "retirement":
         original = read_file(Path(backup_ref["path"]), backup_ref["state"])
         if _posix_mode(Path(backup_ref["path"])) != step["mode_before"]:
@@ -4612,22 +4729,19 @@ def _execute_step(
         write_file(
             target, original, expected, scope=scope, expected_posix_identity=observed,
             posix_mode=int(step["mode_before"], 8), posix_owner=tuple(step[_POSIX_OWNER]),
-            before_publish=before_publish,
+            before_publish=before_publish, on_commit=on_commit,
         )
-        if not _retirement_permissions_match(target, step["restore_state"], permissions):
-            _fail("state-conflict", "restored retirement permissions differ from the retained original")
     elif step["restore_state"]["type"] == "file":
-        install_reference(backup_ref, target, expected, scope=scope)
+        install_reference(backup_ref, target, expected, scope=scope, on_commit=on_commit)
     elif expected["type"] == "directory":
         restore_directory_reference(
             backup_ref, target, expected, scope=scope, retired_path=_recovery_retired_path(step),
+            on_commit=on_commit,
         )
     else:
         if expected["type"] != "absent":
             remove_reference(target, expected, scope=scope)
-        install_reference(backup_ref, target, dict(_ABSENT), scope=scope)
-    if "mode_before" in step and _posix_mode(target) != step["mode_before"]:
-        _fail("state-conflict", "restored retirement mode differs from the retained original")
+        install_reference(backup_ref, target, dict(_ABSENT), scope=scope, on_commit=on_commit)
 
 
 # ---------------------------------------------------------------------------

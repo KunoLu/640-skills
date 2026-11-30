@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import shlex
 import shutil
 import stat
 import subprocess
@@ -22,7 +21,9 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard" / "scrip
 sys.path.insert(0, str(SCRIPTS))
 from onboard_contracts import canonical_json_bytes, operation_id, resource_id
 from sbtd_migration_files import require_private_directory, snapshot
-from test_sbtd_retirement import RC2_GRAFT_FENCE
+from test_sbtd_retirement import (
+    RC2_GRAFT_FENCE, released_codex_hook_groups, released_codex_hooks_bytes, released_codex_mcp_bytes,
+)
 
 
 class GlobalRetirementTests(unittest.TestCase):
@@ -52,8 +53,7 @@ class GlobalRetirementTests(unittest.TestCase):
     def set_server(self, owned_shape=True, *, name="sbtd-graft"):
         args = ["-E", "-s", str(self.launcher), "mcp", "--node", str(self.root / "node"),
                 "--entry", str(self.root / "cli.js")] if owned_shape else []
-        raw = (f"[mcp_servers.{name}]\n" + "command = " + json.dumps(sys.executable) + "\nargs = "
-               + json.dumps(args) + '\nenv = { DO_NOT_TRACK = "1", DNT = "1" }\n').encode()
+        raw = released_codex_mcp_bytes(b"", {name: {"command": sys.executable, "args": args}})
         self.config.write_bytes(raw)
         return raw
 
@@ -525,6 +525,10 @@ class GlobalRetirementTests(unittest.TestCase):
         ambient = self.home / ".omp/agent/mcp.json"
         ambient.parent.mkdir(parents=True)
         ambient.write_bytes(b"inert invalid ambient input")
+        conventional_home = self.root / "conventional-home"
+        conventional = conventional_home / ".omp/agent/mcp.json"
+        conventional.parent.mkdir(parents=True)
+        conventional.write_bytes(b'{"mcpServers":{}}\n')
 
         vault = require_private_directory(self.root / "upgrade", create=True)
         scope_file = self.root / "upgrade-scope.json"
@@ -535,6 +539,11 @@ class GlobalRetirementTests(unittest.TestCase):
                           for name in skill_names(SCRIPTS.parent)},
             "hosts": [{
                 "id": "explicit-omp", "platform": "omp", "config_home": str(other), "config": str(config),
+                "runtime": {"python": None, "node": None, "cli": None},
+                "onboard_root": str(shell), "skills_roots": [str(self.skills)], "project_roots": [],
+            }, {
+                "id": "conventional-omp", "platform": "omp",
+                "config_home": str(conventional_home / ".omp"), "config": str(conventional),
                 "runtime": {"python": None, "node": None, "cli": None},
                 "onboard_root": str(shell), "skills_roots": [str(self.skills)], "project_roots": [],
             }],
@@ -551,8 +560,10 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(code, 0, planned)
         plan = planned["plan"]
         (coverage,) = plan["payload"]["graftRetirement"]["launcher_bindings"]
-        omp = next(domain for domain in coverage["domains"] if domain["host"] == "omp")
-        self.assertEqual((omp["home"], omp["context"]["PI_CODING_AGENT_DIR"]), (str(other), str(agent)))
+        omp = next(domain for domain in coverage["domains"] if domain["home"] == str(other))
+        self.assertEqual(omp["context"]["PI_CODING_AGENT_DIR"], str(agent))
+        empty = next(domain for domain in coverage["domains"] if domain["home"] == str(conventional_home))
+        self.assertIsNone(empty["retirement"])
         apply = ("--phase", "apply", "--plan", str(plan_file), "--confirm-plan", plan["plan_id"], "--yes")
         before = snapshot(vault)
         config.write_bytes(original)
@@ -566,6 +577,7 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(code, 0, installed)
         self.assertFalse(self.launcher.exists())
         self.assertEqual(ambient.read_bytes(), b"inert invalid ambient input")
+        self.assertEqual(conventional.read_bytes(), b'{"mcpServers":{}}\n')
 
     def test_confirmed_init_preserves_legacy_alias_created_during_external_staging(self):
         import onboard
@@ -632,6 +644,76 @@ class GlobalRetirementTests(unittest.TestCase):
                     self.assertEqual(snapshot(vault), initial)
                     self.assertEqual(self.config.read_bytes(), original)
                     self.assertTrue(self.launcher.is_file())
+
+    def test_skipped_rules_preserve_observation_roots_in_standalone_receipt_and_cutover(self):
+        project = self.root / "selected"
+        local = project / ".omp" / "mcp.json"
+        local.parent.mkdir(parents=True)
+        rules = project / "AGENTS.md"
+        rules.write_bytes(RC2_GRAFT_FENCE)
+        other_launcher = self.root / "elsewhere/scripts/sbtd_graft_entry.py"
+        other_launcher.parent.mkdir(parents=True)
+        other_launcher.write_bytes(b"inert independent launcher")
+        _, unrelated = self.set_omp_server(config=local, launcher=other_launcher)
+        config, _ = self.set_omp_server()
+        args = (
+            "--retirement-only", "--skip-project-agents", "--projects-root", str(project),
+            *self.retirement_args(self.historical_result(config, "json", "graft-omp-mcp"), platform="omp"),
+        )
+        code, planned = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, planned)
+        view = planned["graftRetirement"]
+        self.assertEqual(view["targetsToRetire"], [str(config)])
+        self.assertTrue(any(item["path"] == str(local) and not item["write_authority"] for item in view["items"]))
+        code, applied = self.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *args)
+        self.assertEqual(code, 0, applied)
+        receipt = applied["retirementResult"]
+        selections = json.loads(Path(receipt["plan_path"]).read_bytes())["payload"]["selections"]
+        self.assertEqual(selections["projects"], [])
+        self.assertEqual(selections["observation_roots"], [str(project)])
+        self.assertFalse(config.exists())
+        self.assertEqual(rules.read_bytes(), RC2_GRAFT_FENCE)
+        self.assertEqual(local.read_bytes(), unrelated)
+
+        # The final invocation did not select the project again; the receipt
+        # still names its read-only observation scope.
+        bound = ("--retirement-binding", receipt["plan_path"], receipt["receipt_path"], "--retirement-domain", "codex")
+        self.set_omp_server(config=local)
+        code, refused = self.cli("plan", "--action", "reset", *bound)
+        self.assertEqual(code, 2, refused)
+        self.assertEqual(refused["graftRetirement"]["reason"], "launcher-dependency")
+        self.assertTrue(self.launcher.exists())
+        local.write_bytes(unrelated)
+        code, planned = self.cli("plan", "--action", "reset", *bound)
+        self.assertEqual(code, 0, planned)
+        code, installed = self.cli("reset", "--yes", "--confirm-retirement",
+                                   planned["graftRetirement"]["confirmationId"], *bound)
+        self.assertEqual(code, 0, installed)
+        self.assertFalse(self.launcher.exists())
+        self.assertEqual(local.read_bytes(), unrelated)
+        self.assertEqual(rules.read_bytes(), RC2_GRAFT_FENCE)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
+    def test_standalone_retirement_refuses_linked_home_before_creating_private_plan(self):
+        original = self.set_server()
+        args = ("--retirement-only", *self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp")))
+        code, planned = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, planned)
+        confirmation = planned["graftRetirement"]["confirmationId"]
+        alias = self.root / "linked-account"
+        alias.symlink_to(self.home, target_is_directory=True)
+        self.env["HOME"] = str(alias)
+        vault = self.root / "vault"
+        before = snapshot(vault)
+        for command in (("plan", "--action", "reset"), ("reset", "--yes", "--confirm-retirement", confirmation)):
+            with self.subTest(command=command[0]):
+                code, refused = self.cli(*command, *args)
+                self.assertEqual(code, 2, refused)
+                self.assertTrue(refused["graftRetirement"]["blocked"])
+                self.assertIsNone(refused["graftRetirement"].get("confirmationId"))
+                self.assertEqual(snapshot(vault), before)
+                self.assertEqual(self.config.read_bytes(), original)
+                self.assertTrue(alias.is_symlink())
 
     def test_bound_init_rejects_rollback_and_rechecks_at_withdrawal(self):
         import onboard
@@ -1149,20 +1231,17 @@ class GlobalRetirementTests(unittest.TestCase):
         preserved_launcher = self.root / "retained" / self.launcher.name
         preserved_launcher.parent.mkdir()
         preserved_launcher.write_bytes(b"operator launcher")
-        join = subprocess.list2cmdline if os.name == "nt" else shlex.join
-
-        def hook(launcher):
-            command = join([
-                sys.executable, "-E", "-s", str(launcher), "hook", "--root", str(project),
-                "--node", str(self.root / "node"), "--entry", str(self.root / "cli.js"),
-                "--event", "session-start",
-            ])
-            return {"hooks": [{"type": "command", "command": command}]}
-
-        # The prior independently owned handler shares a file, not a withdrawal.
-        retained = hook(preserved_launcher)
-        hooks_before.write_bytes(canonical_json_bytes({"hooks": {"SessionStart": [retained]}}))
-        hook_bytes = canonical_json_bytes({"hooks": {"SessionStart": [retained, hook(self.launcher)]}})
+        retained, managed = (
+            released_codex_hook_groups(launcher, project, self.root / "node", self.root / "cli.js")
+            for launcher in (preserved_launcher, self.launcher)
+        )
+        # The prior independently owned handlers share a file, not a withdrawal.
+        hooks_before.write_bytes(released_codex_hooks_bytes({"hooks": {
+            event: [group] for event, group in retained.items()
+        }}))
+        hook_bytes = released_codex_hooks_bytes({"hooks": {
+            event: [retained[event], group] for event, group in managed.items()
+        }})
         hooks.write_bytes(hook_bytes)
         args = self.retirement_args(
             self.historical_result(self.config, "toml", "graft-mcp"),
@@ -1176,7 +1255,7 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertLess(stdout.index(f"{str(self.config)!r}: 'sbtd-graft': remove-file"), confirmation)
         self.assertLess(stdout.index(f"{str(agents)!r}: 'graft-fence': edit"), confirmation)
         disclosed = [line for line in stdout[:confirmation].splitlines() if line.startswith(f"- {str(hooks)!r}:")]
-        self.assertEqual(len(disclosed), 2, stdout)
+        self.assertEqual(len(disclosed), 8, stdout)
         self.assertEqual({line.split(": ")[-1].split()[0] for line in disclosed}, {"edit", "preserve"})
         self.assertEqual(hooks.read_bytes(), hook_bytes)
         self.assertEqual(self.config.read_bytes(), raw)

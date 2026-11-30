@@ -72,6 +72,8 @@ def retirement_source_context(host: str | None, home: Path, environ: Mapping[str
     context = {key: value for key in _HOME_SELECTORS if (value := environ.get(key))}
     if any(not Path(value).is_absolute() or "\0" in value for value in context.values()):
         raise ContractError("launcher-scope-unproven", "launcher observation requires absolute account paths")
+    for value in context.values():
+        _canonical(Path(value))
     if os.name == "posix":
         context.setdefault("HOME", str(home))
     elif not context:
@@ -206,7 +208,8 @@ def _read_pair(pair: Sequence[str], environ: Mapping[str, str]) -> tuple[dict[st
             or not {candidate["path"] for candidate in candidates} <= _allowed_graft_paths(selection)
         ):
             raise ContractError("binding-violation", "bind a separately confirmed single-domain retirement-only plan")
-        scope = {key: selection[key] for key in ("host", "configs", "projects")}
+        scope = {key: selection[key] for key in ("host", "configs")}
+        scope["projects"] = selection.get("observation_roots", selection["projects"])
         scope["context"] = payload["retirement_context"]
         _, context = launcher_domain_context(scope, environ)
         _bound_reset_selections(plan, context, vault)

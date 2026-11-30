@@ -250,9 +250,9 @@ def _private_document(
     return contracts.load_document(raw, kind, for_execution=for_execution), raw
 
 
-def _project_revision(root: Path) -> tuple[str | None, str | None]:
+def _project_revision(root: Path, *, git: Path | None = None) -> tuple[str | None, str | None]:
     try:
-        identity = DeveloperStore(root, read_only=True, git_policy="bounded")
+        identity = DeveloperStore(root, read_only=True, git_policy="bounded", git=git)
         topology, _ = identity._topology()
         if topology == "non-git":
             return None, None
@@ -475,19 +475,22 @@ def _original_reference(
     _fail("state-conflict", "a source changed without a matching completed operation")
 
 
-def _all_input_references(manifest: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+def _all_input_references(
+    manifest: Mapping[str, Any], *, observe_archive: bool = False,
+) -> list[Mapping[str, Any]]:
     payload = manifest["payload"]
     references = [
         reference for project in payload["projects"] for reference in project["sources"]
     ]
-    inherited = payload.get("successor") is not None or payload.get("followup") is not None
-    for project in payload["projects"]:
-        no_touch = project.get("agents_no_touch")
-        if no_touch is not None:
-            references.append(no_touch["target"])
-            # Inherited template identity is checked against the bound parent.
-            if not inherited:
-                references.append(no_touch["template"])
+    if not observe_archive:
+        inherited = payload.get("successor") is not None or payload.get("followup") is not None
+        for project in payload["projects"]:
+            no_touch = project.get("agents_no_touch")
+            if no_touch is not None:
+                references.append(no_touch["target"])
+                # Inherited template identity is checked against the bound parent.
+                if not inherited:
+                    references.append(no_touch["template"])
     for item in manifest["payload"]["publication_decisions"]["items"]:
         references.extend(item["sources"])
         if item["candidate_ref"] is not None:
@@ -1093,7 +1096,7 @@ def _validate_context(
     sealed_versions = manifest["payload"]["tool_versions"]
     current_versions = runtime_versions()
     legacy_operations = _legacy_deploy_operations(manifest)
-    observe_archive = readonly_legacy and bool(legacy_operations)
+    observe_archive = readonly_legacy and not cleanup_only and bool(legacy_operations)
     historical_targets = {Path(operation["target"]) for operation in legacy_operations} if observe_archive else set()
     if observe_archive and historical_ignore_issues is not None:
         # Prove edited historical ignore files from their retained originals,
@@ -1184,7 +1187,11 @@ def _validate_context(
                     "managed resources have ambiguous physical ownership",
                 )
     checked_archive: set[str] = set()
-    sources = _source_backup_paths(manifest) if excluded_cleanup else {}
+    originals = {}
+    if for_recovery and cleanup is not None and cleanup["schema_version"] == 2:
+        from sbtd_cleanup_upgrade import cleanup_transition_originals
+
+        originals = cleanup_transition_originals(cleanup)
 
     def resolve_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
         if archive_references.get(reference["path"]) == reference:
@@ -1197,21 +1204,25 @@ def _validate_context(
                 checked_archive.add(reference["path"])
             return reference
         source = Path(reference["path"])
-        if excluded(source):
-            # Revalidate declaration data from its exact retained original.
-            # Never inspect or infer ownership from the unresolved live tree.
-            for path, backup in sources.items():
+        if originals:
+            from sbtd_cleanup_upgrade import check_cleanup_original
+
+            for path, (original, proof) in originals.items():
                 if source.is_relative_to(path):
-                    retained_ref = {"path": str(backup / source.relative_to(path)), "state": reference["state"]}
+                    if original is None or proof is None:
+                        _fail("original-unavailable", "the cleanup source lacks its sealed pre-cleanup original", 3)
+                    check_cleanup_original(original, proof, private_root=Path(manifest["payload"]["backup_root"]))
+                    retained_ref = {
+                        "path": str(Path(original["path"]) / source.relative_to(path)), "state": reference["state"],
+                    }
                     _check_reference(retained_ref, 3)
                     return retained_ref
-            _fail("original-unavailable", "an unresolved cleanup source lacks its declared private original", 3)
         return _original_reference(
             reference, manifest, previous, deployment, cleanup,
             historical_targets=historical_targets,
         )
 
-    for reference in _all_input_references(manifest):
+    for reference in _all_input_references(manifest, observe_archive=observe_archive):
         resolve_reference(reference)
     from sbtd_migration_plan import validate_legacy_inputs
 
@@ -1246,7 +1257,7 @@ def _validate_context(
         followup_issues=followup_issues,
         historical_limits=historical_limits,
         historical_ignore_issues=historical_ignore_issues if observe_archive else None,
-        retained_cleanup_targets=excluded_cleanup,
+        retained_cleanup_targets=originals.keys(),
     )
     return tuple(no_touch_references)
 
@@ -2256,7 +2267,10 @@ def _cleanup_resource(
             else "operation-io-failed"
         )
         retained_refs = getattr(error, "retained_refs", None)
-        if transition_effect is not None and result["after"] == before and result["backup_ref"] is not None:
+        if (
+            transition_effect is not None and not contracts._unresolved_cleanup_result(result)
+            and result["backup_ref"] is not None
+        ):
             # Keep the locator without treating an uncompleted attempt's
             # original as authority for a later, independently confirmed write.
             retained_refs = [*(retained_refs or ()), result["backup_ref"]]
@@ -2598,6 +2612,8 @@ def _cleanup_migration(
         None if upgrade_context is None else upgrade_context.provenance
     ):
         _fail("upgrade-lineage-conflict", "cleanup retry changed its upgrade provenance")
+    if contracts._cleanup_recovery_exclusions(previous):
+        _fail("unsafe-retry", "unresolved cleanup effects require independent recovery or manual reconciliation")
     followup_deployed = None
     if manifest["payload"].get("followup") is not None:
         from sbtd_migration_plan import _verify_followup_predecessor
@@ -2676,8 +2692,6 @@ def _cleanup_migration(
 
         vault = Path(manifest["payload"]["backup_root"])
         manifest_id = manifest["manifest_id"]
-        if confirm_cleanup_transition is not None:
-            gates.enter_context(cleanup_transition_gate(vault, manifest_id))
         journal, journal_state, saved = cleanup_transition_state(vault, manifest_id)
         expected = None if previous_raw is None else {
             "manifest_id": manifest_id, "status": "ready", "cleanup_hash": contracts._raw_digest(previous_raw),
@@ -2843,6 +2857,11 @@ def _cleanup_migration(
             return _cleanup_transition_preview(transition)
         if confirm_cleanup_transition != transition["transition_id"]:
             _fail("confirmation-required", "the cleanup transition confirmation does not match the current preview")
+        # Establish eligibility without creating a lock (including Linux's
+        # complete-metadata refusal). Revalidate under the lock before writes.
+        gates.enter_context(cleanup_transition_gate(vault, manifest_id))
+        _check_reference({"path": str(journal), "state": journal_state})
+        last_cleanup_gate()
         state = set_cleanup_transition_state(
             journal, journal_state, manifest_id, status="pending", transition_id=transition["transition_id"],
         )

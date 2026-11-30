@@ -27,10 +27,11 @@ import os
 import re
 import shlex
 import stat
-from collections import Counter
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from codecs import BOM_UTF8
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from subprocess import list2cmdline
 from typing import Any
@@ -131,19 +132,15 @@ _SHELL_RUNTIME_HINT = re.compile(
 )
 _POSIX_COMMAND_FLAGS = re.compile(r"-(?:l?c|cl?)$")
 _HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
-_HOOK_EVENTS = {
-    "session-start": "SessionStart",
-    "prompt": "UserPromptSubmit",
-    "post-edit": "PostToolUse",
-    "stop": "Stop",
+# The tagged Codex hook writer is identical from v2.0.0-rc.1 through v2.2.0-rc.2.
+_RELEASED_HOOK_SPECS = {
+    "SessionStart": ("session-start", "startup|resume|clear|compact", 10),
+    "UserPromptSubmit": ("prompt", None, 15),
+    "PostToolUse": ("post-edit", "apply_patch|Write|Edit|MultiEdit", 10),
+    "Stop": ("stop", None, 130),
 }
-# v2.2.0-rc.2 sbtd_codex_wiring.py _HOOK_SPECS.
-_RC2_HOOK_METADATA = {
-    "SessionStart": ("startup|resume|clear|compact", 10),
-    "UserPromptSubmit": (None, 15),
-    "PostToolUse": ("apply_patch|Write|Edit|MultiEdit", 10),
-    "Stop": (None, 130),
-}
+_HOOK_EVENTS = {flag: event for event, (flag, _, _) in _RELEASED_HOOK_SPECS.items()}
+_HookPaths = tuple[str, str, str, str, str]  # Python, launcher, root, Node, CLI
 
 __all__ = [
     "REPORT_SCHEMA",
@@ -329,6 +326,11 @@ def _presence(path: str) -> str:
     if kind == "absent":
         return "absent"
     return "unknown"
+
+
+def launcher_availability_matches(path: str, expected: str) -> bool:
+    """Require a known recorded availability, not merely an unverified pathname."""
+    return expected in ("absent", "present") and _presence(path) == expected
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1270,12 +1272,44 @@ def _cmd_split(command: str, *, punctuation: str = "") -> list[str]:
 
 
 def _hook_argv(command: str) -> list[str] | None:
-    if os.name == "nt":
-        return _cmd_split(command)
-    try:
-        return shlex.split(command)
-    except ValueError:
-        return None
+    if os.name != "nt":
+        try:
+            return shlex.split(command)
+        except ValueError:
+            return None
+    # The tagged writer counts matches using Windows C runtime quoting, not shell operators.
+    argv = []
+    index = 0
+    while index < len(command):
+        while index < len(command) and command[index] in " \t":
+            index += 1
+        if index == len(command):
+            break
+        token = []
+        quoted = False
+        while index < len(command):
+            start = index
+            while index < len(command) and command[index] == "\\":
+                index += 1
+            backslashes = index - start
+            if index < len(command) and command[index] == '"':
+                token.append("\\" * (backslashes // 2))
+                if backslashes % 2:
+                    token.append('"')
+                elif quoted and command[index:index + 2] == '""':
+                    token.append('"')
+                    index += 1
+                else:
+                    quoted = not quoted
+                index += 1
+                continue
+            token.append("\\" * backslashes)
+            if index == len(command) or (not quoted and command[index] in " \t"):
+                break
+            token.append(command[index])
+            index += 1
+        argv.append("".join(token))
+    return argv
 
 
 def _hook_dependency_tokens(command: str) -> list[str] | None:
@@ -1291,8 +1325,9 @@ def _hook_dependency_tokens(command: str) -> list[str] | None:
         return None
 
 
-def _hook_binding(command: str, *, reordered: bool = False) -> tuple[bool, str, str, str, str, str, str] | None:
-    argv = _hook_argv(command)
+def _hook_flag_binding(
+    argv: list[str] | None, *, reordered: bool = False,
+) -> tuple[bool, str, str, str, str, str, str] | None:
     if argv is None:
         return None
     isolated = len(argv) == 13 and argv[1:3] == list(_FLAGS) and argv[4] == "hook"
@@ -1307,12 +1342,23 @@ def _hook_binding(command: str, *, reordered: bool = False) -> tuple[bool, str, 
         return None
     values = dict(zip(names, flags[1::2], strict=True))
     root, node, cli, event = (values[name] for name in _HOOK_FLAGS)
+    return (isolated, argv[0], launcher, root, node, cli, event) if event in _HOOK_EVENTS else None
+
+
+def _hook_binding(
+    command: str, *, reordered: bool = False, check_shell: bool = True,
+) -> tuple[bool, str, str, str, str, str, str] | None:
+    argv = _hook_argv(command)
+    binding = _hook_flag_binding(argv, reordered=reordered)
+    if binding is None:
+        return None
+    _, python, launcher, root, node, cli, _ = binding
     if (
-        event not in _HOOK_EVENTS or not _abs(argv[0]) or not _abs(root)
-        or not _producer_payload(launcher, node, cli) or _hook_dependency_tokens(command) != argv
+        not _abs(python) or not _abs(root) or not _producer_payload(launcher, node, cli)
+        or (check_shell and _hook_dependency_tokens(command) != argv)
     ):
         return None
-    return isolated, argv[0], launcher, root, node, cli, event
+    return binding
 
 
 def _hook_identity(command: str, *, reordered: bool = False) -> tuple[str, str] | None:
@@ -1400,15 +1446,66 @@ def _foreign_same(before: Mapping[str, Any], after: Mapping[str, Any], table: st
     return all(_same_value(_plain(before[key]), _plain(after[key])) for key in before_keys)
 
 
+def _released_codex_mcp_write(
+    before: bytes | None, after: bytes, entries: Mapping[str, Any],
+    changed: Sequence[tuple[str, str]], removed: Sequence[str] = (),
+    *, single_write: bool,
+) -> bool:
+    """Rebuild the historical TOML edit; parsed equality cannot prove trivia."""
+    try:
+        import tomlkit
+        from tomlkit.container import OutOfOrderTableProxy
+        from tomlkit.exceptions import TOMLKitError
+        from tomlkit.items import Table
+    except ImportError:
+        return False
+    try:
+        document = tomlkit.parse((before or b"").decode("utf-8"))
+        servers = document.get("mcp_servers")
+        if servers is None:
+            servers = tomlkit.table(is_super_table=True)
+            document["mcp_servers"] = servers
+        elif not isinstance(servers, (Table, OutOfOrderTableProxy)):
+            return False
+        runtime: tuple[str, str, str, str] | None = None
+        for key in removed:
+            if Path(servers[key]["args"][-1]).name != "cli.js":
+                return False
+            del servers[key]
+        for key, _ in changed:
+            record = entries[key]
+            args = record["args"]
+            identity = record["command"], args[2], args[-3], args[-1]
+            if single_write and runtime is not None and runtime != identity:
+                return False
+            runtime = identity
+            entry = tomlkit.table()
+            entry["command"] = record["command"]
+            entry["args"] = record["args"]
+            if "cwd" in record:
+                if key in servers:
+                    return False  # The former fixed-root writer only appended.
+                entry["cwd"] = record["cwd"]
+            env = tomlkit.table()
+            for name, value in _ENV.items():
+                env[name] = value
+            entry["env"] = env
+            servers[key] = entry
+        return tomlkit.dumps(document).encode("utf-8") == after
+    except (TOMLKitError, ValueError, KeyError, RecursionError):
+        return False
+
+
 def _attribute_mcp(
     before: bytes | None, after: bytes, *, omp: bool, toml: bool, fixed_additions_only: bool = False,
+    single_write: bool = True,
 ) -> tuple[list[tuple[str, str]], bool] | None:
     after_document = _toml_document(after) if toml else _json_document(after, omp=omp)
     table = _table_key(after_document, omp=omp)
+    if toml and table != "mcp_servers":
+        return None
     disabled: Sequence[str] = ()
     if fixed_additions_only:
-        if toml and table != "mcp_servers":
-            return None
         if omp and (blocked := after_document.get("disabledServers")) is not None:
             if not isinstance(blocked, list) or any(not isinstance(key, str) for key in blocked):
                 return None
@@ -1425,15 +1522,15 @@ def _attribute_mcp(
             if launcher is None:
                 return None
             managed.append((key, launcher))
+        if toml and _GLOBAL_KEY in after_servers and len(managed) != 1:
+            return None
+        if toml and managed and not _released_codex_mcp_write(None, after, after_servers, managed, single_write=single_write):
+            return None
         return (managed, True) if managed else None
     before_document = _toml_document(before) if toml else _json_document(before, omp=omp)
     if not _foreign_same(before_document, after_document, table):
         return None
-    if table in before_document and table not in after_document and after_document.get(table) not in (None, {}):
-        return None
     before_servers = _servers(before_document, omp=omp) if table in before_document or omp else {}
-    if table not in before_document and not omp and "mcp_servers" not in before_document and "mcpServers" not in before_document:
-        before_servers = {}
     attributable = []
     for key, entry in after_servers.items():
         plain = _plain(entry)
@@ -1448,10 +1545,20 @@ def _attribute_mcp(
         if fixed_additions_only and (key == _GLOBAL_KEY or key in before_servers or key in disabled):
             return None
         attributable.append((key, launcher))
+    removed = []
     for key, entry in before_servers.items():
-        if key not in after_servers and (
-            fixed_additions_only or _mcp_launcher(key, _plain(entry) if isinstance(entry, Mapping) else {}, omp=omp) is None
+        if key not in after_servers:
+            if fixed_additions_only or _mcp_launcher(key, _plain(entry) if isinstance(entry, Mapping) else {}, omp=omp) is None:
+                return None
+            removed.append(key)
+    if toml and attributable:
+        replaces_global = len(attributable) == 1 and attributable[0][0] == _GLOBAL_KEY
+        if (
+            (_GLOBAL_KEY in after_servers and any(key.startswith(f"{_GLOBAL_KEY}-") for key in after_servers))
+            or (removed and (not replaces_global or _GLOBAL_KEY in removed))
         ):
+            return None
+        if not _released_codex_mcp_write(before, after, after_servers, attributable, removed, single_write=single_write):
             return None
     if table not in before_document and table in after_document and not attributable:
         return None
@@ -1494,7 +1601,7 @@ def _hook_groups(document: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]
         _fail("invalid-config", "a selected Codex hooks table is malformed")
     normalized = {}
     for event, groups in hooks.items():
-        if groups is None and event in _RC2_HOOK_METADATA:
+        if groups is None and event in _RELEASED_HOOK_SPECS:
             groups = []
         if not isinstance(groups, list):
             _fail("invalid-config", "a selected Codex hook event is malformed")
@@ -1512,7 +1619,7 @@ def _effective_hook_command(hook: Mapping[str, Any]) -> str | None:
 
 
 def _owned_hook_command(hook: Mapping[str, Any]) -> str | None:
-    # Windows overrides and foreign handler metadata were never written by rc.2.
+    # The released writers never emitted Windows overrides or foreign handler metadata.
     if hook.get("type", "command") != "command" or hook.keys() - {"command", "timeout", "type"}:
         return None
     return hook.get("command")
@@ -1555,138 +1662,139 @@ def _retained_hook_groups(groups: list, commands: set[str], *, keep_slots: bool 
     return retained
 
 
-def _rc2_normalized_hook(
-    event: str, old_handler: Mapping[str, Any], new_group: Mapping[str, Any], command: str,
-    previous_hooks: Counter[tuple[str, str, str]],
-) -> bool:
-    previous = old_handler.get("command")
-    if (
-        event not in _RC2_HOOK_METADATA or old_handler.get("type") != "command"
-        or not isinstance(previous, str)
-    ):
-        return False
-    # The released producer replaced the exact prior singleton wholesale,
-    # including extras. This does not allow extras on a live owned handler.
-    binding = _hook_binding(command)
-    if (
-        binding is None or not binding[0] or _HOOK_EVENTS[binding[-1]] != event
-        or previous_hooks[binding[2], binding[3], binding[-1]] != 1
-        or _hook_binding(previous, reordered=True) != binding
-    ):
-        return False
-    _, python, launcher, root, node, cli, event_flag = binding
-    argv = [python, *_FLAGS, launcher, "hook", "--root", root, "--node", node, "--entry", cli, "--event", event_flag]
-    if command != (list2cmdline(argv) if os.name == "nt" else shlex.join(argv)):
-        return False
-    matcher, timeout = _RC2_HOOK_METADATA[event]
-    desired: dict[str, Any] = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+def _released_hook_handler(paths: _HookPaths, flag: str, timeout: int) -> dict[str, Any] | None:
+    python, launcher, root, node, cli = paths
+    argv = [python, *_FLAGS, launcher, "hook", "--root", root, "--node", node, "--entry", cli, "--event", flag]
+    if any("\x00" in path for path in paths) or (os.name == "nt" and any(
+        ch in '&|<>^%!()"' or (ord(ch) < 32 and ch != "\t") for path in paths for ch in path
+    )):
+        return None
+    command = list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+    return {"type": "command", "command": command, "timeout": timeout}
+
+
+def _released_hook_group(event: str, group: Mapping[str, Any]) -> _HookPaths | None:
+    hooks = group.get("hooks", [])
+    if len(hooks) != 1:
+        return None
+    command = _owned_hook_command(hooks[0])
+    binding = _hook_binding(command, check_shell=False) if command is not None else None
+    flag, matcher, timeout = _RELEASED_HOOK_SPECS[event]
+    if binding is None or not binding[0] or binding[-1] != flag:
+        return None
+    paths = binding[1:-1]
+    desired = {"hooks": [_released_hook_handler(paths, flag, timeout)]}
     if matcher is not None:
         desired["matcher"] = matcher
-    return _same_value(new_group, desired)
+    return paths if _same_value(group, desired) else None
 
 
-def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str, str]], bool] | None:
-    after_document = _json_document(after)
-    if before is None:
-        if set(after_document) - {"hooks"}:
-            return None
-        hooks = after_document.get("hooks")
-        if not isinstance(hooks, dict) or not hooks:
-            return None
-        owned = []
-        for event, groups in hooks.items():
-            commands = _strict_groups(groups)
-            if (
-                not commands or len(commands) != len(set(commands))
-                or any(not group.get("hooks") for group in groups)
-                or len(commands) != sum(len(group["hooks"]) for group in groups)
-            ):
-                return None
-            for command in commands:
-                identity = _hook_identity(command)
-                if identity is None or identity[0] != event:
+def _replay_released_hook_write(
+    document: dict[str, Any], bindings: dict[tuple[str, str], _HookPaths],
+) -> bytes | None:
+    """Replay complete bindings against the parsed original without running historical code."""
+    hooks = document.get("hooks")
+    if hooks is None:
+        hooks = document["hooks"] = {}
+    for event, (flag, matcher, timeout) in _RELEASED_HOOK_SPECS.items():
+        groups = hooks.get(event)
+        if groups is None:
+            groups = hooks[event] = []
+        matches = {}
+        for group in groups:
+            handlers = group.get("hooks", [])
+            for handler in handlers:
+                command = handler.get("command")
+                old = _hook_flag_binding(_hook_argv(command), reordered=True) if isinstance(command, str) else None
+                if old is None or old[-1] != flag:
+                    continue
+                key = old[2], old[3]
+                paths = bindings.get(key)
+                if paths is None:
+                    continue
+                if (
+                    key in matches or not _managed_hook_group(group) or len(handlers) != 1
+                    or old != (True, *paths, flag) or handler.get("type") != "command"
+                ):
                     return None
-                owned.append((_hook_entry(event, command), identity[1]))
-        return (owned, True) if owned else None
-    before_document = _json_document(before)
-    if not _foreign_same(before_document, after_document, "hooks"):
+                matches[key] = group
+        for key, paths in bindings.items():
+            handler = _released_hook_handler(paths, flag, timeout)
+            if handler is None:
+                return None
+            group = matches.get(key)
+            if group is None:
+                group = {} if matcher is None else {"matcher": matcher}
+                group["hooks"] = [handler]
+                groups.append(group)
+            else:
+                group["hooks"][0] = handler
+                if matcher is None:
+                    group.pop("matcher", None)
+                else:
+                    group["matcher"] = matcher
+    try:
+        return (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    except (ValueError, RecursionError):
         return None
+
+
+def _attribute_hooks(
+    before: bytes | None, after: bytes, *, single_write: bool = True,
+) -> tuple[list[tuple[str, str]], bool] | None:
+    after_hooks = _json_document(after).get("hooks")
+    before_document = _json_document(before) if before is not None else {}
     before_hooks = before_document.get("hooks")
     if before_hooks is None:
         before_hooks = {}
-    after_hooks = after_document.get("hooks", {})
     if not isinstance(before_hooks, dict) or not isinstance(after_hooks, dict):
         return None
     attributable = []
-    for event in set(before_hooks) | set(after_hooks):
-        previous = before_hooks.get(event, [])
-        current = after_hooks.get(event, [])
-        if _same_value(previous, current):
-            if (event in before_hooks) != (event in after_hooks):
-                return None
-            continue
-        if previous is None and event in _RC2_HOOK_METADATA:
+    runtime: tuple[str, str, str, str] | None = None
+    order = TopologicalSorter()
+    for event in _RELEASED_HOOK_SPECS:
+        previous = before_hooks.get(event)
+        if previous is None:
             previous = []
-        previous_commands = _strict_groups(previous)
-        current_commands = _strict_groups(current)
-        if previous_commands is None or current_commands is None:
-            return None
-        previous_counts, current_counts = Counter(previous_commands), Counter(current_commands)
-        shared = previous_counts.keys() & current_counts.keys()
+        current = after_hooks.get(event)
         if (
-            any(previous_counts[command] != current_counts[command] for command in shared)
-            or any(count != 1 for counts in (previous_counts, current_counts)
-                   for command, count in counts.items() if command not in shared)
+            not isinstance(previous, list) or not isinstance(current, list) or len(current) < len(previous)
+            or any(_group_hooks(group) is None for group in (*previous, *current))
         ):
             return None
-        # rc.2 can rewrite the matcher and normalize a single owned handler in place.
-        rewrites = {}
-        old_commands = Counter(
-            command for group in previous for hook in group.get("hooks", [])
-            if isinstance(command := hook.get("command"), str)
-        )
-        old_bindings: Counter[tuple[str, str, str]] = Counter()
-        for command, count in old_commands.items():
-            if (binding := _hook_binding(command, reordered=True)) is not None:
-                old_bindings[binding[2], binding[3], binding[-1]] += count
-        compared_previous = list(previous)
-        for index, (old_group, new_group) in enumerate(zip(previous, current)):
-            if not (_managed_hook_group(old_group) and _managed_hook_group(new_group)):
+        appended = None
+        for index, group in enumerate(current):
+            unchanged = index < len(previous) and _same_value(previous[index], group)
+            handlers = group.get("hooks", [])
+            if unchanged and (len(handlers) != 1 or tuple(handlers[0]) == tuple(previous[index]["hooks"][0])):
                 continue
-            old_handlers = old_group.get("hooks", [])
-            handlers = new_group.get("hooks", [])
-            if len(old_handlers) != 1 or len(handlers) != 1 or _same_value(old_group, new_group):
-                continue
-            command = _owned_hook_command(handlers[0])
-            old_command = old_handlers[0].get("command")
-            if (
-                command is not None and isinstance(old_command, str)
-                and old_commands[old_command] == current_counts[command] == 1
-                and (_same_value(old_handlers, handlers)
-                     or _rc2_normalized_hook(event, old_handlers[0], new_group, command, old_bindings))
-            ):
-                rewrites[command] = old_command
-                # An override was foreign until this exact recorded rewrite.
-                compared_previous[index] = new_group
-        unchanged = shared - rewrites.keys()
-        if not _same_value(_retained_hook_groups(compared_previous, unchanged), _retained_hook_groups(current, unchanged)):
-            return None
-        for command in current_commands:
-            if command in unchanged:
-                continue
-            identity = _hook_identity(command)
-            if identity is None or identity[0] != event:
+            paths = _released_hook_group(event, group)
+            if paths is None:
                 return None
-            attributable.append((_hook_entry(event, command), identity[1]))
-        rewritten = set(rewrites.values())
-        for command in previous_commands:
-            if command not in shared and command not in rewritten:
-                identity = _hook_identity(command)
-                if identity is None or identity[0] != event:
-                    return None
-    if "hooks" not in before_document and attributable == []:
+            python, launcher, _, node, cli = paths
+            active = python, launcher, node, cli
+            if single_write and runtime is not None and active != runtime:
+                return None
+            runtime = active
+            order.add(paths)
+            if index >= len(previous):
+                # Existing hits keep their positions; only appends reveal a batch's binding order.
+                if appended is not None:
+                    order.add(paths, appended)
+                appended = paths
+            if not unchanged:
+                attributable.append((_hook_entry(event, handlers[0]["command"]), launcher))
+    if not attributable:
         return None
-    return attributable, False
+    try:
+        ordered = tuple(order.static_order())
+    except CycleError:
+        return None
+    bindings = {(paths[1], paths[2]): paths for paths in ordered}
+    # Replay also requires every unchanged companion group to match the producer exactly.
+    if len(bindings) != len(ordered) or _replay_released_hook_write(before_document, bindings) != after:
+        return None
+    return attributable, before is None
 
 
 def _fence_span(text: str) -> tuple[int, int] | None:
@@ -1933,7 +2041,7 @@ def _item(
         "backup_ref": backup_ref if writable else None,
         **({"backup_copy": evidence["backup_copy"]}
            if writable and evidence and "backup_copy" in evidence else {}),
-        **({key: evidence[key] for key in ("mcp_replacement", "fence_approval") if key in evidence}
+        **({key: evidence[key] for key in ("mcp_replacement", "fence_approval", "producer_originals") if key in evidence}
            if writable and evidence else {}),
         "evidence_kind": None if evidence is None else evidence["kind"],
         "evidence_paths": [] if evidence is None else list(evidence["paths"]),
@@ -2006,9 +2114,9 @@ def _proof_for(proofs: Sequence[Mapping[str, Any]], target: str) -> Mapping[str,
 
 
 def _matches_proof_chain(
-    chain: Sequence[Mapping[str, Any]], original: bytes | None, live: bytes, path: Path,
+    role: str, originals: Sequence[Mapping[str, Any]], original: bytes | None, live: bytes, path: Path,
+    *, vault: Path | None = None,
 ) -> bool:
-    role = chain[0]["role"]
 
     def matches(before: bytes | None, after: bytes) -> bool:
         if role == "codex-hooks":
@@ -2018,8 +2126,8 @@ def _matches_proof_chain(
         )
         return bool(attributed and attributed[0])
 
-    for step in chain[1:]:
-        intermediate = _read_proof_backup(step, path)
+    for step in originals:
+        intermediate = _read_proof_backup(step, path, vault)
         if not matches(original, intermediate):
             return False
         original = intermediate
@@ -2512,8 +2620,8 @@ def _omp_launch_operands(
         yield _omp_path(operand, environ)
 
 
-def _codex_hook_operands(command: str) -> Iterator[str | None]:
-    yield from _shell_operands(command, cmd=os.name == "nt", wrapper_args=True)
+def _codex_hook_operands(command: str, environ: Mapping[str, str]) -> Iterator[str | None]:
+    yield from _shell_operands(command, cmd=os.name == "nt", wrapper_args=True, shell_environ=environ)
 
 
 def _codex_dependency(
@@ -2583,7 +2691,7 @@ def _watch(
                         recognized.append((_hook_entry(event, command), identity[1]))
                         continue
                     launcher, unresolved = _codex_dependency(
-                        _codex_hook_operands(command), retiring, context,
+                        _codex_hook_operands(command, context), retiring, {},
                         cwds=codex_cwds, replacement_roots=replacement_roots, observe_named=observe_named,
                     )
                     if launcher is not None or unresolved:
@@ -2828,12 +2936,17 @@ def _safe_retired(
     return rendered if rendered is not None and rendered != live and safe(rendered) else None
 
 
-def _retired_from_candidate(original: bytes, live: bytes, candidate: Mapping[str, Any]) -> bytes:
+def _retired_from_candidate(
+    original: bytes, live: bytes, candidate: Mapping[str, Any], *, vault: Path | None = None,
+) -> bytes:
     role = _host_role(candidate)
+    originals = candidate.get("producer_originals", ())
+    if originals and not _matches_proof_chain(role, originals, original, live, Path(candidate["path"]), vault=vault):
+        _fail("binding-violation", "retirement no longer proves every recorded producer write")
     if role == "codex-hooks":
-        attributed = _attribute_hooks(original, live)
+        attributed = _attribute_hooks(original, live, single_write=not originals)
     else:
-        attributed = _attribute_mcp(original, live, omp=role == "omp-mcp", toml=role == "codex-mcp")
+        attributed = _attribute_mcp(original, live, omp=role == "omp-mcp", toml=role == "codex-mcp", single_write=not originals)
     if not attributed or attributed[1]:
         _fail("ownership-conflict", "live bytes are not an attributable edit of the retained original")
     keys = [item.get("entry") for item in candidate.get("entries") or [] if isinstance(item, Mapping)]
@@ -2878,8 +2991,18 @@ def _classify_file(
         original = _read_bytes(_proof_backup_path(proof, path))
         if _sha(original) != proof["before"]["checksum"] or proof["backup_ref"]["state"] != proof["before"]:
             proof = {"conflict": True}
+    if proof and proof.get("chain") and proof["after"] == live:
+        originals = [
+            {key: step[key] for key in ("backup_ref", "backup_copy") if key in step}
+            for step in proof["chain"][1:]
+        ]
+        if _matches_proof_chain(role, originals, original, raw, path):
+            proof = {**proof, "producer_originals": originals}
+        else:
+            proof = {"conflict": True}
+    single_write = not (proof and proof.get("producer_originals"))
     if role == "codex-hooks":
-        attributed = _attribute_hooks(original, raw)
+        attributed = _attribute_hooks(original, raw, single_write=single_write)
     elif role == "agents-fence":
         fence = _retire_fence(original, raw, require_change=True)
         if fence is None and proof and proof.get("fence_manifest") and proof["after"] == live:
@@ -2903,12 +3026,7 @@ def _classify_file(
                     proof = {"conflict": True}
         attributed = None if fence is None else ([("graft-fence", "")], fence[1])
     else:
-        attributed = _attribute_mcp(original, raw, omp=omp, toml=toml)
-    if (
-        proof and proof.get("chain") and proof["after"] == live
-        and not _matches_proof_chain(proof["chain"], original, raw, path)
-    ):
-        proof = {"conflict": True}
+        attributed = _attribute_mcp(original, raw, omp=omp, toml=toml, single_write=single_write)
     entries = attributed[0] if attributed else []
     created_only = bool(attributed and attributed[1])
     proven = bool(
@@ -3144,6 +3262,7 @@ def _candidate(
     first = group[0]
     if any(any(item.get(key) != first.get(key) for key in (
         "action", "before", "desired", "mode", "backup_ref", "backup_copy", "codex_cwds",
+        "producer_originals",
     )) for item in group[1:]):
         return None
     path = Path(str(first["path"]))
@@ -3197,7 +3316,7 @@ def _candidate(
         "recorded_after": first.get("recorded_after"),
         "backup_ref": first.get("backup_ref"),
         **({"backup_copy": first["backup_copy"]} if "backup_copy" in first else {}),
-        **({key: first[key] for key in ("mcp_replacement", "fence_approval") if key in first}),
+        **({key: first[key] for key in ("mcp_replacement", "fence_approval", "producer_originals") if key in first}),
         "evidence_kind": first.get("evidence_kind"),
         "evidence_paths": list(first.get("evidence_paths") or []),
         "reason": first.get("reason"),
@@ -3320,7 +3439,7 @@ def render_candidate_bytes(
     elif original is None:
         _fail("ownership-conflict", "retirement requires a retained original")
     else:
-        rendered = _retired_from_candidate(original, raw, candidate)
+        rendered = _retired_from_candidate(original, raw, candidate, vault=vault)
     if (candidate.get("desired") or {}).get("checksum") != _sha(rendered):
         _fail("unsupported-operation", "removal would not preserve the retained original bytes")
     return rendered
@@ -3433,6 +3552,11 @@ def _candidate_binding(
         owner = _require_posix_owner(candidate.get("posix_owner"))
         if "posix_owner" in expected and not _same_value(expected["posix_owner"], owner):
             _fail("state-conflict", "expected POSIX owner or group does not match the candidate")
+    provenance = expected.get("darwin_provenance")
+    if "darwin_provenance" in expected and (
+        sys.platform != "darwin" or provenance is not None and not _is_sha256(provenance)
+    ):
+        _fail("tree-permissions-unproven", "retirement has invalid Darwin file metadata")
     action = candidate.get("action")
     if action not in {"remove-file", "edit"}:
         _fail("unsupported-operation", "retirement candidate action is not recognized")
@@ -3468,6 +3592,7 @@ def _candidate_binding(
             "posix_owner": owner,
             "posix_owner_after": None if action == "remove-file" else owner,
         } if owner is not None else {}),
+        **({"darwin_provenance": provenance} if "darwin_provenance" in expected else {}),
         "backup_ref": {"path": str(backup_path), "state": state},
         "action": action,
     }
@@ -3554,18 +3679,34 @@ def _record(document: Mapping[str, Any], key: str) -> dict[str, Any]:
     return {"schema_version": 1, "payload": document, key: _digest(document)}
 
 
-def _completion_body(intent: Mapping[str, Any], windows_identity_after: str | None = None) -> dict[str, Any]:
+def _completion_body(intent: Mapping[str, Any], identity_after: str | list[int] | None = None) -> dict[str, Any]:
     return {
         "schema": RECEIPT_SCHEMA,
         **intent["transition"],
         "intent_id": _digest(intent),
-        **({"windows_identity_after": windows_identity_after} if windows_identity_after is not None else {}),
+        **({"windows_identity_after": identity_after} if isinstance(identity_after, str) else {}),
+        **({"posix_identity_after": identity_after} if isinstance(identity_after, list) else {}),
         "writes": 1,
     }
 
 
 def _is_windows_commit_identity(identity: Any) -> bool:
     return isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{48}", identity) is not None
+
+
+def _committed_retirement(
+    intent: Mapping[str, Any], observation: os.stat_result | str, receipt: Path, vault: Path,
+    save: Callable[..., Any],
+) -> dict[str, Any]:
+    if os.name == "nt" and _is_windows_commit_identity(observation):
+        identity = observation
+    elif os.name == "posix" and isinstance(observation, os.stat_result) and observation.st_ino:
+        if not stat.S_ISREG(observation.st_mode):
+            _fail("state-conflict", "retirement publication did not produce a regular file")
+        identity = [observation.st_dev, observation.st_ino]
+    else:
+        _fail("state-conflict", "retirement publication lacks its verified object identity")
+    return _save_retirement_completion(_completion_body(intent, identity), receipt, vault, save)
 
 
 def _save_retirement_completion(
@@ -3609,15 +3750,21 @@ def _journal(
     if document is None:
         return intent, None, False
     completed = _sealed(document, "receipt_id")
-    identity = completed.get("windows_identity_after")
+    windows_identity = completed.get("windows_identity_after")
+    posix_identity = completed.get("posix_identity_after")
     if (
         completed.get("schema") != RECEIPT_SCHEMA
         or type(completed.get("writes")) is not int or completed["writes"] != 1
         or ("windows_identity_after" in completed and (
             os.name != "nt" or intent is None or completed.get("action") != "edit"
-            or not _is_windows_commit_identity(identity)
+            or not _is_windows_commit_identity(windows_identity)
         ))
-        or (intent is not None and not _same_value(completed, _completion_body(intent, identity)))
+        or ("posix_identity_after" in completed and (
+            os.name != "posix" or intent is None or completed.get("action") != "edit"
+            or not isinstance(posix_identity, list) or len(posix_identity) != 2
+            or any(type(value) is not int for value in posix_identity) or not posix_identity[1]
+        ))
+        or (intent is not None and not _same_value(completed, _completion_body(intent, windows_identity or posix_identity)))
         or (intent is None and (embedded is not None or "plan_id" in completed or "intent_id" in completed))
     ):
         _fail("binding-violation", "retirement receipt does not bind an executed transition")
@@ -3635,6 +3782,8 @@ def _original_matches(target: Path, binding: Mapping[str, Any], identity: list[i
             return False
         if os.name == "nt":
             capture_windows_permissions(target, binding["windows_acl_digest"])
+        if not _darwin_metadata_matches(target, binding["before"], binding):
+            return False
         return _file_identity(target) == identity
     except (ContractError, OSError):
         return False
@@ -3725,10 +3874,15 @@ def apply_candidate(
         or not _original_matches(target, binding, identity)
     ):
         _fail("state-conflict", "captured bytes or mode changed since planning")
+    darwin_options = _darwin_write_options(binding)
     if intent is None and backup_path is None:
         backup_candidate(candidate, destination=Path(binding["backup_ref"]["path"]), vault=vault)
-    elif os.name == "posix" and binding["action"] == "remove-file":
-        files["preflight_posix_permissions"](target, tuple(binding["posix_owner"]), int(binding["mode_before"], 8))
+    if darwin_options or os.name == "posix" and binding["action"] == "remove-file" and (
+        intent is not None or backup_path is not None
+    ):
+        files["preflight_posix_permissions"](
+            target, tuple(binding["posix_owner"]), int(binding["mode_before"], 8), **darwin_options,
+        )
     retained = _verified_backup(binding, vault, target)
     action, state, mode = (binding[key] for key in ("action", "before", "mode_before"))
     rendered = None if action == "remove-file" else render_candidate_bytes(files["read_file"](target, state), candidate, vault=vault)
@@ -3746,11 +3900,7 @@ def apply_candidate(
 
     def on_commit(observation: os.stat_result | str) -> None:
         nonlocal measured
-        if not _is_windows_commit_identity(observation):
-            _fail("state-conflict", "Windows retirement publication lacks its verified object identity")
-        measured = _save_retirement_completion(
-            _completion_body(intent, observation), receipt, vault, files["save_document"],
-        )
+        measured = _committed_retirement(intent, observation, receipt, vault, files["save_document"])
 
     try:
         if not _original_matches(target, binding, identity):
@@ -3761,14 +3911,18 @@ def apply_candidate(
                 windows_permissions=retained, windows_mode=int(mode, 8), on_commit=on_commit,
             )
         elif os.name == "posix" and action == "edit":
-            native_options["posix_owner"] = tuple(binding["posix_owner"])
+            native_options.update(posix_owner=tuple(binding["posix_owner"]), on_commit=on_commit)
+        if darwin_options:
+            native_options.update(darwin_options)
+            guard = "before_withdrawal" if action == "remove-file" else "before_publish"
+            native_options[guard] = lambda: _verified_backup(binding, vault, target)
         if action == "remove-file":
             files["remove_reference"](target, state, scope=scope, **native_options)
         else:
             files["write_file"](target, rendered, state, scope=scope, **native_options)
+        if action == "edit" and measured is None:
+            _fail("retirement-interrupted", "retirement has no native publication witness")
         committed = True
-        if os.name == "nt" and action == "edit" and measured is None:
-            _fail("retirement-interrupted", "Windows retirement has no native publication witness")
         body = measured["completion_body"] if measured is not None else _completion_body(intent)
         if not _matches_after(target, body):
             _fail("state-conflict", "retirement did not preserve its intended bytes and permissions")
@@ -3809,9 +3963,25 @@ def _assert_backup(backup: Any, state: Any, mode: str | None, vault: Path, targe
         _fail("state-conflict", "retained original mode differs from the recorded mode")
 
 
+def _darwin_write_options(binding: Mapping[str, Any]) -> dict[str, Any]:
+    if "darwin_provenance" not in binding:
+        return {}
+    return {"expected_darwin_provenance": (binding["darwin_provenance"],)}
+
+
+def _darwin_metadata_matches(path: Path, state: Mapping[str, Any], binding: Mapping[str, Any]) -> bool:
+    if "darwin_provenance" not in binding:
+        return True
+    from sbtd_migration_files import _snapshot_darwin_file_provenance
+
+    return _snapshot_darwin_file_provenance(path, state) == binding["darwin_provenance"]
+
+
 def _verified_backup(payload: Mapping[str, Any], vault: Path, target: Path) -> bytes | None:
     backup = payload.get("backup_ref")
     _assert_backup(backup, payload.get("before"), payload.get("mode_before"), vault, target)
+    if not _darwin_metadata_matches(Path(backup["path"]), payload["before"], payload):
+        _fail("backup-conflict", "retained original Darwin metadata differs from the sealed plan")
     if os.name == "nt":
         return retained_windows_permissions(backup, payload.get("windows_acl_digest"), vault=vault)
     return None
@@ -3849,7 +4019,9 @@ def _matches_after(target: Path, payload: Mapping[str, Any]) -> bool:
         if identity is not None and windows_permissions.file_identity(target) != identity:
             return False
         capture_windows_permissions(target, acl_digest)
-    return _stat_identity(observed) == _file_identity(target)
+    elif "posix_identity_after" in payload and [observed.st_dev, observed.st_ino] != payload["posix_identity_after"]:
+        return False
+    return _darwin_metadata_matches(target, after, payload) and _stat_identity(observed) == _file_identity(target)
 
 
 def _apply_row(
@@ -3861,8 +4033,8 @@ def _apply_row(
         "writes": writes,
         "receipt_path": None if receipt is None else str(receipt),
         **({"retirement_completion": completion} if completion is not None else {}),
-        **({"windows_identity_after": payload["windows_identity_after"], "completion_body": payload}
-           if "windows_identity_after" in payload else {}),
+        **({key: payload[key] for key in ("windows_identity_after", "posix_identity_after") if key in payload}),
+        "completion_body": payload,
         "target": payload["target"],
         "before": payload.get("before"),
         "after": payload.get("after"),
@@ -3922,6 +4094,7 @@ def restore_candidate(
         or expected.get("mode") != payload.get("mode_after")
         or (os.name == "nt" and expected.get("windows_acl_digest") != payload.get("windows_acl_digest_after"))
         or (owner is not None and "posix_owner" in expected and not _same_value(expected["posix_owner"], owner))
+        or _darwin_write_options(expected) != _darwin_write_options(payload)
     ):
         _fail("state-conflict", "restore expected state does not match the receipt")
     native_options = {}
@@ -3937,8 +4110,17 @@ def restore_candidate(
         native_options.update(windows_permissions=retained, windows_mode=mode)
     elif owner is not None:
         native_options.update(posix_mode=mode, posix_owner=tuple(owner))
+    darwin_options = _darwin_write_options(payload)
+    native_options.update(darwin_options)
     original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"])
-    if before_publish is not None:
+    if darwin_options:
+        def recheck_original() -> None:
+            _verified_backup(payload, vault, allowed)
+            if before_publish is not None:
+                before_publish()
+
+        native_options["before_publish"] = recheck_original
+    elif before_publish is not None:
         native_options["before_publish"] = before_publish
     files["write_file"](allowed, original, after, scope=scope, **native_options)
     if os.name == "nt":
@@ -3949,7 +4131,9 @@ def restore_candidate(
         observed = _file_stat(allowed)
         if observed is None or [observed.st_uid, observed.st_gid] != owner:
             _fail("state-conflict", "restored owner or group differs from the retained original")
-    if restored != payload["before"] or restored_mode != payload["mode_before"]:
+    if restored != payload["before"] or restored_mode != payload["mode_before"] or not _darwin_metadata_matches(
+        allowed, payload["before"], payload,
+    ):
         _fail("state-conflict", "restored bytes or mode differ from the retained original")
     return {
         "result": "restored",
