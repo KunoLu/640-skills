@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -2811,8 +2812,13 @@ def _cleanup_migration(
                     continue
                 parent = vault / manifest_id / "cleanup" / rid / f"transition-{transition['transition_id']}"
                 _prepare_backup_parent(parent, vault)
-                parent.mkdir(mode=0o700)
-                require_private_directory(parent)
+                if os.name == "nt":
+                    from sbtd_windows_cleanup_tree import create_private_original_parent
+
+                    create_private_original_parent(parent, private_root=vault)
+                else:
+                    parent.mkdir(mode=0o700)
+                    require_private_directory(parent)
                 transition_originals[rid] = create_cleanup_original(
                     Path(effect["target"]), parent / "original", effect["before"], proof, private_root=vault,
                 )

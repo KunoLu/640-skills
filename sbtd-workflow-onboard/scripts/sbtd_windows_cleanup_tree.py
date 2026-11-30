@@ -24,6 +24,8 @@ from sbtd_project import _reject_json_duplicates
 _SUPPORTED_ATTRIBUTES = 0x000020B7  # NOT_CONTENT_INDEXED, NORMAL, ARCHIVE, DIRECTORY, SYSTEM, HIDDEN, READONLY
 _DIRECTORY = 0x10
 _READONLY = 1
+_CREATE_NEW = 1
+_DACL_PROTECTED = 0x1000
 _WRITE_ATTRIBUTES = 0x100
 _FILE_CASE_SENSITIVE_INFO = 23
 _ROOT = "."
@@ -40,6 +42,9 @@ def _tree_win32() -> Any:
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", ctypes.c_void_p), ("inherit_handle", w.BOOL)]
+
     def bind(name: str, result: Any, *arguments: Any) -> Any:
         function = getattr(kernel, name)
         function.restype = result
@@ -51,6 +56,8 @@ def _tree_win32() -> Any:
         volume_info=bind("GetVolumeInformationByHandleW", w.BOOL, w.HANDLE, w.LPWSTR, w.DWORD,
                          w.LPDWORD, w.LPDWORD, w.LPDWORD, w.LPWSTR, w.DWORD),
         first_stream=bind("FindFirstStreamW", w.HANDLE, w.LPCWSTR, ctypes.c_int, ctypes.c_void_p, w.DWORD),
+        create_directory=bind("CreateDirectoryW", w.BOOL, w.LPCWSTR, ctypes.c_void_p),
+        security_attributes=SecurityAttributes,
         close_search=bind("FindClose", w.BOOL, w.HANDLE),
     )
 
@@ -281,6 +288,125 @@ def remove_tree(
     _delete_members(target, members)
 
 
+@contextlib.contextmanager
+def _private_creation() -> Iterator[tuple[Any, Any]]:
+    """Do not let the token's default owner or the parent ACL select ownership."""
+    api = files._win32()
+    with win._current_user_sid() as user:
+        sid = ctypes.string_at(user, api.GetLengthSid(user))
+        size = win._ACL.size + 8 + len(sid)
+        acl = ctypes.create_string_buffer(size)
+        files._win32_check(api.InitializeAcl(acl, size, files._ACL_REVISION))
+        files._win32_check(api.AddAccessAllowedAceEx(
+            acl, files._ACL_REVISION, files._OBJECT_AND_CONTAINER_INHERIT, files._FILE_ALL_ACCESS, user,
+        ))
+        # Specify owner and DACL independently. Leave the primary group to
+        # the kernel; it is not used as an authority for the private copy.
+        control = win._SELF_RELATIVE | win._DACL_PRESENT | _DACL_PROTECTED
+        header = win._SD.pack(1, 0, control, win._SD.size, 0, 0, win._SD.size + len(sid))
+        descriptor = ctypes.create_string_buffer(header + sid + acl.raw)
+        attributes = _tree_win32().security_attributes()
+        attributes.length = ctypes.sizeof(attributes)
+        attributes.descriptor = ctypes.addressof(descriptor)
+        yield attributes, user
+
+
+def _prove_private_creation(handle: int, user: Any) -> None:
+    if not files._win32_acl_private(handle, user, []) or not win._read_handle_parts(handle)[0] & _DACL_PROTECTED:
+        _fail("the new Windows cleanup object is not private", code="privacy-unproven")
+
+
+@contextlib.contextmanager
+def _create_private_directory(path: Path, creation: tuple[Any, Any]) -> Iterator[None]:
+    attributes, user = creation
+    if not _tree_win32().create_directory(win._native_path(path), ctypes.byref(attributes)):
+        if ctypes.get_last_error() in {80, 183}:
+            raise FileExistsError("the private Windows directory name is occupied")
+        _fail("a private Windows cleanup directory could not be created", code="privacy-unproven")
+    with win._file(path, share=3, directory=True) as (handle, _):
+        _prove_private_creation(handle, user)
+        yield
+
+
+def create_private_original_parent(path: Path, *, private_root: Path) -> None:
+    """Exclusively create the empty v2 original container below its vault."""
+    path = _private_backup_path(path, private_root)
+    with _parents(path), _private_creation() as creation, _create_private_directory(path, creation):
+        pass
+
+
+@contextlib.contextmanager
+def _create_private_file(path: Path, creation: tuple[Any, Any]) -> Iterator[int]:
+    import msvcrt
+
+    attributes, user = creation
+    api = win._win32()
+    handle = api.CreateFile(
+        win._native_path(path), win._READ_CONTROL | win._READ_ATTRIBUTES | win._READ_EA | win._GENERIC_WRITE, 0,
+        ctypes.byref(attributes), _CREATE_NEW, win._OPEN_REPARSE_POINT, None,
+    )
+    if handle in (None, win._INVALID_HANDLE):
+        if ctypes.get_last_error() in {80, 183}:
+            raise FileExistsError("the private Windows file name is occupied")
+        _fail("a private Windows cleanup file could not be created", code="privacy-unproven")
+    fd = None
+    try:
+        _prove_private_creation(handle, user)
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+        yield fd
+    finally:
+        if fd is None:
+            api.CloseHandle(handle)
+        else:
+            os.close(fd)
+
+
+def _populate_private_tree(
+    source: Path | None, target: Path, members: Mapping[str, Any],
+) -> None:
+    children: dict[str, list[str]] = {}
+    for relative in sorted(members.keys() - {_ROOT}):
+        parent, _, _ = relative.rpartition("/")
+        children.setdefault(parent or _ROOT, []).append(relative)
+
+    def copy_directory(relative: str, creation: tuple[Any, Any]) -> None:
+        path = target / relative
+        with _create_private_directory(path, creation):
+            for child in children.get(relative, ()):
+                checksum = members[child]["checksum"]
+                if checksum is None:
+                    copy_directory(child, creation)
+                    continue
+                output = target / child
+                with _create_private_file(output, creation) as fd:
+                    if source is None:
+                        continue
+                    original = source / child
+                    digest = hashlib.sha256()
+                    with win._file(original, win._READ_DATA, share=1) as (_, incoming):
+                        while chunk := os.read(incoming, files._CHUNK):
+                            digest.update(chunk)
+                            if os.write(fd, chunk) != len(chunk):
+                                _fail("a private Windows backup write was incomplete", code="write-failed")
+                    if digest.hexdigest() != checksum:
+                        _fail("the Windows backup source changed before copying", code="state-conflict")
+                    os.fsync(fd)
+                files._apply_metadata(original, output)
+            if source is not None:
+                files._apply_metadata(source / relative, path)
+
+    with _private_creation() as creation:
+        copy_directory(_ROOT, creation)
+
+
+def _save_private_proof(path: Path, document: Mapping[str, Any]) -> None:
+    with _private_creation() as creation, _create_private_file(path, creation) as fd:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(canonical_json_bytes(document))
+            stream.flush()
+            os.fsync(fd)
+
+
 def _replay(staged: Path, initial: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
     for relative, item in sorted(expected.items(), key=lambda pair: (pair[0] != _ROOT, pair[0])):
         path = staged / relative
@@ -310,7 +436,6 @@ def _stage_and_publish(
             _, holder_fd = held.enter_context(win._file(holder, share=3, directory=True))
             if not os.path.samestat(holder_identity, os.fstat(holder_fd)):
                 raise files.RetainedObjectError(holder)
-            stage.mkdir()
             if source is None:
                 # Rehearse the real cross-parent move and permissioned disposal
                 # without publishing any original file contents under a trial name.
@@ -318,16 +443,8 @@ def _stage_and_publish(
                     relative: {**item, "checksum": _EMPTY_HASH if item["checksum"] is not None else None}
                     for relative, item in expected.items()
                 }
-                for relative in sorted(expected.keys() - {_ROOT}):
-                    member = stage / relative
-                    if expected[relative]["checksum"] is None:
-                        member.mkdir()
-                    else:
-                        with member.open("xb"):
-                            pass
                 destination = files._fresh_sibling(target.parent, ".sbtd-cleanup-proof-")
-            else:
-                files._populate_tree(source, stage, [])
+            _populate_private_tree(source, stage, expected)
             # Capture operation-owned content before touching its permissions.
             initial = _collect(stage, private=True)
             if _state(initial) != _state(expected):
@@ -392,12 +509,8 @@ def create_original(
         _fail("the native cleanup original must use a fresh private path", code="state-conflict")
     _stage_and_publish(target, members, source=None)
     with _parents(destination):
-        destination.mkdir()  # Never reuse an earlier byte-identical backup.
-        if not files._windows_make_private(destination):
-            _fail("the fresh Windows cleanup original cannot be made private", code="privacy-unproven")
-        files.require_private_directory(destination)
-        files._populate_tree(target, destination, [])
-        files.save_document(_sidecar(destination), {"state": state, "members": members}, private_root=private_root)
+        _populate_private_tree(target, destination, members)
+        _save_private_proof(_sidecar(destination), {"state": state, "members": members})
     backup_ref = {"path": str(destination), "state": dict(state)}
     check_original(backup_ref, expected_permissions, private_root=private_root)
     if _collect(target) != members:
