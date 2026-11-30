@@ -528,6 +528,63 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def test_powershell_upgrade_probe_requires_current_engine_and_adapter(self) -> None:
         self.assert_upgrade_probe_requires_current_engine_and_adapter(self.powershell_fake_onboard_environment())
 
+    def assert_recovery_requires_current_writer(
+        self, powershell: tuple[str, dict[str, str]] | None = None,
+    ) -> None:
+        source = self.make_legacy_plan_action_source()
+        scripts = source / "scripts"
+        fallback = self.root / "fallback-scripts"
+        fallback.mkdir()
+        environment = self.env if powershell is None else powershell[1]
+        environment.update(PYTHONSAFEPATH="1", PYTHONPATH=str(fallback))
+        for name in ("onboard.py", "sbtd_recovery.py", "sbtd_upgrade_cli.py", "sbtd_upgrade.py"):
+            shutil.copyfile(SOURCE_ROOT / "scripts" / name, scripts / name)
+            shutil.copyfile(scripts / name, fallback / name)
+
+        plan = str(self.root / "plan.json")
+        receipt = str(self.root / "receipt.json")
+        output = str(self.root / "recovery.json")
+        migration_apply = ("--phase=apply", "--plan", plan, "--confirm-recovery", "fixture")
+        upgrade_apply = ("--phase", "apply", f"--upgrade-recovery-plan={plan}",
+                         "--confirm-recovery", "fixture")
+        upgrade_plan = ("--phase=plan", "--upgrade-plan", plan, "--upgrade-receipt", receipt)
+        for name, writes, read_only in (
+            ("sbtd_recovery.py", (migration_apply,), ("--phase=plan", "--manifest", plan)),
+            ("sbtd_upgrade_cli.py", (upgrade_apply, (*upgrade_plan, "--output", output)), upgrade_plan),
+            ("sbtd_upgrade.py", (upgrade_apply, (*upgrade_plan, f"--output={output}")), upgrade_plan),
+        ):
+            with self.subTest(old_module=name):
+                path = scripts / name
+                path.write_text("raise AssertionError('historical writer must not start')\n", encoding="utf-8")
+                for args in writes:
+                    self.log_path.unlink(missing_ok=True)
+                    refused = self.run_workflow_mode(
+                        "recovery", *args, source_root=source, powershell=powershell,
+                    )
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                    self.assertIn("not compatible with this action", refused.stderr)
+                    self.assertFalse(self.log_path.exists())
+                observed = self.run_workflow_mode(
+                    "recovery", *read_only, source_root=source, powershell=powershell,
+                )
+                self.assertEqual(observed.returncode, 0, observed.stderr)
+                self.assertEqual(self.modes(), ["recovery"])
+                shutil.copyfile(fallback / name, path)
+                for args in writes:
+                    self.log_path.unlink()
+                    forwarded = self.run_workflow_mode(
+                        "recovery", *args, source_root=source, powershell=powershell,
+                    )
+                    self.assertEqual(forwarded.returncode, 0, forwarded.stderr)
+                    self.assertEqual(self.modes(), ["recovery"])
+
+    def test_bash_recovery_requires_current_writer(self) -> None:
+        self.assert_recovery_requires_current_writer()
+
+    def test_powershell_recovery_requires_current_writer(self) -> None:
+        self.assert_recovery_requires_current_writer(self.powershell_fake_onboard_environment())
+
+
     def assert_current_validator_handles_cleanup(
         self, powershell: tuple[str, dict[str, str]] | None = None,
     ) -> None:

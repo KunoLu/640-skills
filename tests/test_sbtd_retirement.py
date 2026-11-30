@@ -1880,6 +1880,8 @@ class RetirementProofTests(unittest.TestCase):
             str(agents), "markdown", "graft-agents", before, snapshot(agents), {"path": str(original), "state": before},
         ))
         report = inspect_retirement(selections=selections, evidence=receipt)
+        (item,) = report["items"]
+        self.assertEqual((item["entry"], item["write_authority"]), ("graft-fence", False))
         self.assertEqual(render_candidates(report, purpose="cleanup")["candidates"], [])
         self.assertEqual(agents.read_bytes(), altered)
 

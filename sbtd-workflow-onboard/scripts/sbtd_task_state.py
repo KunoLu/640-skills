@@ -118,7 +118,8 @@ class TaskStore:
             # check-ignore runs in the checkout; resolve the operator's explicit
             # PATH entries in the caller's directory for both Git consumers.
             environment["PATH"] = os.pathsep.join(
-                os.path.abspath(entry) for entry in environment["PATH"].split(os.pathsep) if entry
+                os.path.abspath(entry or os.curdir) for entry in environment["PATH"].split(os.pathsep)
+                if entry or os.name == "posix"
             )
         return environment
 

@@ -91,6 +91,10 @@ _PRESERVED_REGISTRATION_OVERLAP = (
 _ROLLBACK_LAUNCHER_OVERLAP = (
     "Cleanup would remove a live Graft launcher needed for rollback. Preview disjoint cleanup."
 )
+_PRESERVED_LAUNCHER_OVERLAP = (
+    "A preserved registration still depends on a launcher in the cleanup footprint, "
+    "or its dependency cannot be ruled out. Preview disjoint cleanup."
+)
 _REFRESH_CLEANUP_RECEIPT = (
     "A later cleanup receipt supersedes this attempt. Use the refreshed cumulative receipt."
 )
@@ -154,12 +158,13 @@ _PREFLIGHT_REFUSALS = {
     "registration-cleanup-overlap": _PRESERVED_REGISTRATION_OVERLAP,
     "cleanup-receipt-stale": _REFRESH_CLEANUP_RECEIPT,
     "launcher-dependency-conflict": _ROLLBACK_LAUNCHER_CONFLICT,
+    "preserved-launcher-overlap": _PRESERVED_LAUNCHER_OVERLAP,
     "rollback-launcher-overlap": _ROLLBACK_LAUNCHER_OVERLAP,
     "posix-ownership-unproven": "POSIX owner, group or mode cannot be replayed without elevation.",
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
     "posix-tree-permissions-unproven": _POSIX_TREE_UNPROVEN,
     "tree-permissions-unproven": _DARWIN_METADATA_UNPROVEN,
-    "linux-file-acl-unproven": "A Linux file has a named POSIX ACL or its absence is unproven. Preserve the originals.",
+    "linux-file-acl-unproven": "Linux POSIX ACLs cannot be preserved or proved absent. Preserve the originals.",
     "descendant-modes-unproven": "Directory rollback lacks bound descendant modes; preserve the private backups.",
     "legacy-cleanup-rollback-unproven": "Historical cleanup receipts only support forward retry. Preserve the private backups.",
 }
@@ -973,41 +978,97 @@ def _unproven_mcp_removal(
     return False
 
 
-def _cleanup_removes_rollback_launcher(
-    plan: Mapping[str, Any], pending: Sequence[Mapping[str, Any]],
-    done: Mapping[str, Any], progressed: Mapping[str, Any],
-) -> bool:
-    registrations = [item for item in _all_candidates(plan) if _graft_candidate(item) is not None]
-    if not registrations:
-        return False
+def _cleanup_removals(pending: Sequence[Mapping[str, Any]]) -> list[tuple[Path, str, bool]]:
     removals = []
     for item in pending:
         if item["kind"] == "trellis-uninstall":
             removals.extend(
-                (Path(name), resource["before"]["type"] == "directory")
+                (Path(name), resource["before"]["type"], resource["kind"] != "vendor-prune-dir")
                 for name, resource in _vendor_resources(item).items()
                 if resource["expected_after"]["type"] == "absent"
             )
-        elif item["before"]["type"] == "directory" or item.get("action") == "remove-file":
-            removals.append((Path(item["path"]), item["before"]["type"] == "directory"))
-    if not removals:
-        return False
+        elif item["kind"] in {"directory-remove", "skill-directory"} or (
+            item["kind"] == "graft-retire" and item.get("action") == "remove-file"
+        ):
+            removals.append((Path(item["path"]), item["before"]["type"], True))
+    return removals
+
+
+def _launcher_in_cleanup(launcher: str, removals: Sequence[tuple[Path, str, bool]]) -> bool:
+    for spelling in _retirement()._launcher_paths(launcher) | {os.path.normpath(launcher)}:
+        path = Path(spelling)
+        if any(
+            _same_entry(path, target) or (kind == "directory" and recursive and path_contains(path.parent, target))
+            for target, kind, recursive in removals
+        ):
+            return True
+    return False
+
+
+def _cleanup_removes_preserved_launcher(
+    plan: Mapping[str, Any], removals: Sequence[tuple[Path, str, bool]], environ: Mapping[str, str],
+) -> bool:
+    from sbtd_launcher_retirement import live_launchers
+    from sbtd_onboard_retirement import _launch_context, _observe_registrations
+
     module = _retirement()
-    for candidate in registrations:
+    directories = tuple(path for path, kind, recursive in removals if kind == "directory" and recursive)
+    names = [launcher for path in directories for launcher in live_launchers(path)]
+    names.extend(
+        path for path, kind, _recursive in removals
+        if kind == "file" and path.name.casefold() == module._LAUNCHER_NAME.casefold()
+        and module.launcher_availability_matches(str(path), "present")
+    )
+    if not names:
+        return False
+    home = _home(environ)
+    roots = [Path(project["root"]) for project in plan["payload"]["projects"]]
+    exact = list(map(str, names))
+    for host in ("codex", "omp"):
+        selection = {
+            "host": host, "configs": _domain_paths(host, home, environ), "projects": list(map(str, roots)),
+        }
+        explicit, observed, _ = _observe_registrations(
+            selection, home=home, environ=environ, replacing_launcher=host == "omp",
+        )
+        report = module.inspect_retirement(selections={
+            "configs": [*explicit, *observed],
+            "retiring_launchers": exact,
+            "replacement_roots": list(map(str, directories)),
+            **_launch_context(host, home, environ),
+        })
+        if report["status"] == "blocked" or any(
+            row["at_risk"] if row["launcher"] is None else
+            _launcher_in_cleanup(row["launcher"]["path"], removals)
+            for row in report["items"]
+        ):
+            return True
+    return False
+
+
+def _cleanup_launcher_conflict(
+    plan: Mapping[str, Any], pending: Sequence[Mapping[str, Any]],
+    done: Mapping[str, Any], progressed: Mapping[str, Any], environ: Mapping[str, str],
+) -> str | None:
+    removals = _cleanup_removals([
+        item for item in pending if (advance := progressed.get(item["path"])) is None
+        or advance["after"]["type"] != "absent"
+    ])
+    if not removals:
+        return None
+    # Proven retirements still need their original dependencies for rollback.
+    for candidate in _all_candidates(plan):
+        if _graft_candidate(candidate) is None:
+            continue
         name = candidate["path"]
         completed = done.get(name)
         original = completed if completed and completed["status"] == "succeeded" else progressed.get(name)
         for launcher, availability in _candidate_launchers(plan, candidate, original):
-            if availability != "present":
-                continue
-            for spelling in module._launcher_paths(launcher) | {os.path.normpath(launcher)}:
-                path = Path(spelling)
-                if any(
-                    _same_entry(path, target) or (directory and path_contains(path.parent, target))
-                    for target, directory in removals
-                ):
-                    return True
-    return False
+            if availability == "present" and _launcher_in_cleanup(launcher, removals):
+                return "rollback-launcher-overlap"
+    if _cleanup_removes_preserved_launcher(plan, removals, environ):
+        return "preserved-launcher-overlap"
+    return None
 
 
 def _cleanup_retirement_block(
@@ -1020,8 +1081,8 @@ def _cleanup_retirement_block(
     pending = [item for item in candidates if item["path"] not in (done or {})]
     if _registration_footprint_overlap(plan, pending, environ, view):
         return _PRESERVED_REGISTRATION_OVERLAP
-    if _cleanup_removes_rollback_launcher(plan, pending, done or {}, progressed or {}):
-        return _ROLLBACK_LAUNCHER_OVERLAP
+    if conflict := _cleanup_launcher_conflict(plan, pending, done or {}, progressed or {}, environ):
+        return _PREFLIGHT_REFUSALS[conflict]
     if not view.get("stop"):
         return None
     reason = view.get("stop_reason") or "Retirement inspection is blocked."
@@ -1166,16 +1227,22 @@ def _cleanup_file_options(marks: Mapping[str, Any] | None, path: str) -> dict[st
     return {} if marks is None else {"expected_darwin_provenance": (marks[path],)}
 
 
-def _check_linux_file_acl(path: Path, state: Mapping[str, Any]) -> None:
-    if sys.platform.startswith("linux") and state["type"] == "file":
+def _check_linux_cleanup_acl(path: Path, state: Mapping[str, Any]) -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    if state["type"] == "file":
         _require_plain_linux_file_acl(path)
+    elif state["type"] == "directory":
+        observed, _, _ = _snapshot_posix_tree_permissions(path, require_plain_linux_acl=True)
+        if observed != state:
+            _fail("state-conflict", "the cleanup tree changed during POSIX ACL observation")
 
 
 def _check_linux_cleanup_acls(
     candidates: Sequence[Mapping[str, Any]], *, done: Collection[str] = (),
     progressed: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Check direct file effects; this is not the Linux v2 directory proof."""
+    """Prove access/default ACL absence, not the broader Linux v2 metadata contract."""
     if not sys.platform.startswith("linux"):
         return False
     checked: set[str] = set()
@@ -1186,8 +1253,8 @@ def _check_linux_cleanup_acls(
         for path, resource in resources.items():
             advance = (progressed or {}).get(path)
             state = advance["after"] if advance is not None else resource["before"]
-            if path not in checked and state["type"] == "file":
-                _require_plain_linux_file_acl(Path(path))
+            if path not in checked and state["type"] != "absent":
+                _check_linux_cleanup_acl(Path(path), state)
                 checked.add(path)
     return bool(checked)
 
@@ -1298,7 +1365,7 @@ def plan_cleanup_legacy(
             if sys.platform == "darwin":
                 payload["darwin_metadata_before"] = _seal_cleanup_darwin_metadata(candidates)
             elif _check_linux_cleanup_acls(candidates):
-                payload["linux_plain_file_acls"] = True
+                payload["linux_plain_acls"] = True
         except contracts.ContractError as error:
             if error.code not in {"tree-permissions-unproven", "linux-file-acl-unproven"}:
                 raise
@@ -1930,6 +1997,8 @@ def _recheck_graft(
         pending = [item for item in _all_candidates(plan) if item["path"] not in done]
         if _registration_footprint_overlap(plan, pending, environ, {}):
             _fail("registration-cleanup-overlap", _PRESERVED_REGISTRATION_OVERLAP)
+        if conflict := _cleanup_launcher_conflict(plan, pending, done, progressed or {}, environ):
+            _fail(conflict, _PREFLIGHT_REFUSALS[conflict])
         return
     if not isinstance(sealed, dict):
         _fail("invalid-document", "retirement block is not an object")
@@ -1973,6 +2042,8 @@ def _recheck_graft(
             _fail("registration-cleanup-overlap", reason)
         if reason == _ROLLBACK_LAUNCHER_OVERLAP:
             _fail("rollback-launcher-overlap", reason)
+        if reason == _PRESERVED_LAUNCHER_OVERLAP:
+            _fail("preserved-launcher-overlap", reason)
         if reason is not None:
             _fail("blocked-target", reason)
         original_blocked = _blocked_graft_paths(sealed_view)
@@ -2170,7 +2241,7 @@ def _preflight_vendor(
         if path in tree_permissions:
             _check_tree_permissions(target, tree_permissions[path])
         _check_cleanup_darwin_metadata(target, resource["before"], darwin_metadata)
-        _check_linux_file_acl(target, resource["before"])
+        _check_linux_cleanup_acl(target, resource["before"])
         subtree = {}
         if descendant_modes is not None and path in descendant_modes:
             digest = descendant_modes[path]
@@ -3018,9 +3089,7 @@ def _check_cleanup_apply_before_lock(
 ) -> None:
     candidates = _all_candidates(plan)
     reset = plan["payload"].get("purpose") == "retirement-reset"
-    if not (sys.platform == "darwin" or sys.platform.startswith("linux")) and (
-        reset or not any(_graft_candidate(item) is not None for item in candidates)
-    ):
+    if reset and sys.platform != "darwin" and not sys.platform.startswith("linux"):
         return
     _require_open_execution(vault, _rollback_key(plan))
     receipt_path = _cleanup_apply_receipt(plan, vault, candidates, receipt_path)
@@ -3039,8 +3108,8 @@ def _check_cleanup_apply_before_lock(
         receipt_path, plan, vault, environ, legacy_retry=legacy_retry, darwin_metadata=marks,
     )
     pending = [item for item in candidates if item["path"] not in done]
-    if not reset and _cleanup_removes_rollback_launcher(plan, pending, done, progressed):
-        _fail("rollback-launcher-overlap", _ROLLBACK_LAUNCHER_OVERLAP)
+    if not reset and (conflict := _cleanup_launcher_conflict(plan, pending, done, progressed, environ)):
+        _fail(conflict, _PREFLIGHT_REFUSALS[conflict])
     _check_linux_cleanup_acls(candidates, done=done, progressed=progressed)
     _preflight_darwin_apply(plan, vault, candidates, done, progressed, marks)
 
@@ -3167,6 +3236,7 @@ def _apply_cleanup_locked(
                     _preflight_posix_tree_permissions(
                         Path(member), expected,
                         provenance=None if darwin_metadata is None else darwin_metadata[member]["provenance"],
+                        require_plain_linux_acl=sys.platform.startswith("linux"),
                     )
         _persist_measured_retirements(cleanup_receipt_path, previous, done, vault, explicit=explicit_receipt)
         if any("retirement_completion" in row or "publication_error" in row for row in done.values()):
@@ -3208,7 +3278,7 @@ def _apply_cleanup_locked(
                 continue
             destination = vault / plan["plan_id"] / "cleanup" / f"{index:03d}"
             _check_cleanup_darwin_metadata(Path(item["path"]), item["before"], darwin_metadata)
-            _check_linux_file_acl(Path(item["path"]), item["before"])
+            _check_linux_cleanup_acl(Path(item["path"]), item["before"])
             _prepare_backup_parent(destination, vault)
             graft = _graft_candidate(item)
             mode = _mode_text(Path(item["path"]))
@@ -3283,8 +3353,8 @@ def _apply_cleanup_locked(
         if reset:
             return
         try:
-            if _cleanup_removes_rollback_launcher(plan, [item], results, progressed):
-                _fail("rollback-launcher-overlap", _ROLLBACK_LAUNCHER_OVERLAP)
+            if conflict := _cleanup_launcher_conflict(plan, [item], results, progressed, environ):
+                _fail(conflict, _PREFLIGHT_REFUSALS[conflict])
             if item["kind"] == "mcp-server-remove":
                 if _unproven_mcp_removal(plan, environ, done, progressed, target=item["path"]):
                     _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
@@ -3328,6 +3398,8 @@ def _apply_cleanup_locked(
                 row, vault, path, check_mode=not legacy_retry or row.get("mode_before") is not None,
                 darwin_metadata=darwin_metadata,
             )
+            if row["before"]["type"] == "directory":
+                recheck_write_scope(item)
 
         try:
             if snapshot(path) != current_states[str(path)] or (
@@ -3415,14 +3487,15 @@ def _apply_cleanup_locked(
                 provenance = None if darwin_metadata is None else darwin_metadata[str(path)]["provenance"]
                 if str(path) in retry_tree_proofs:
                     expected, provenance = retry_tree_proofs[str(path)]
-                recheck_write_scope(item)
                 remove_reference(
                     path, current_states[str(path)], scope=path.parent,
                     **({"expected_posix_tree_permissions": expected}
                        if expected is not None and current_states[str(path)]["type"] == "directory" else {}),
                     **({"expected_posix_tree_provenance": provenance}
                        if provenance is not None and current_states[str(path)]["type"] == "directory" else {}),
-                    **({"before_withdrawal": recheck_backup} if darwin_metadata is not None else {}),
+                    before_withdrawal=recheck_backup,
+                    **({"require_plain_linux_acl": True}
+                       if sys.platform.startswith("linux") and current_states[str(path)]["type"] == "directory" else {}),
                 )
             else:
                 original = read_file(Path(backups[str(path)]["path"]), item["before"])
@@ -3459,7 +3532,7 @@ def _apply_cleanup_locked(
                     "cleanup result differs from the intended state",
                 )
             _check_cleanup_darwin_metadata(path, row["after"], darwin_metadata, for_withdrawal=False)
-            _check_linux_file_acl(path, row["after"])
+            _check_linux_cleanup_acl(path, row["after"])
             if "posix_owner" in row and row["after"]["type"] == "file":
                 _posix_live_file(path, row["mode_after"], row["posix_owner"])
                 row["posix_owner_after"] = row["posix_owner"]
@@ -3627,7 +3700,7 @@ def plan_reset_retirement(
         if sys.platform == "darwin" and sealed:
             payload["darwin_metadata_before"] = _seal_cleanup_darwin_metadata(sealed)
         elif _check_linux_cleanup_acls(sealed):
-            payload["linux_plain_file_acls"] = True
+            payload["linux_plain_acls"] = True
     except contracts.ContractError as error:
         if error.code not in {"tree-permissions-unproven", "linux-file-acl-unproven"}:
             raise
@@ -3725,7 +3798,7 @@ def _retired_matches(
     if snapshot(path) != row["after"]:
         _fail("state-conflict", "retired target no longer matches its receipt")
     mark = _check_cleanup_darwin_metadata(path, row["after"], darwin_metadata, for_withdrawal=False)
-    _check_linux_file_acl(path, row["after"])
+    _check_linux_cleanup_acl(path, row["after"])
     if not check_mode:
         return mark
     owner = row.get("posix_owner")
@@ -3772,7 +3845,7 @@ def _preflight_backup(
     mark = _check_cleanup_darwin_metadata(
         backup_path, row["before"], darwin_metadata, source=str(live), for_withdrawal=False, backup=True,
     )
-    _check_linux_file_acl(backup_path, row["before"])
+    _check_linux_cleanup_acl(backup_path, row["before"])
     if "descendant_modes_digest_before" in row and (
         row["before"]["type"] != "directory"
         or _descendant_modes_digest(backup_path) != row["descendant_modes_digest_before"]
@@ -4043,6 +4116,8 @@ def _restore_retired(
         options = {} if darwin_metadata is None else {
             "provenance": darwin_metadata[str(path)]["provenance"], "before_publish": verify_backup,
         }
+        if sys.platform.startswith("linux"):
+            options.update(require_plain_linux_acl=True, before_publish=verify_backup)
         _restore_posix_directory(row["backup_ref"], path, row["posix_tree_permissions_before"], **options)
     elif row["before"]["type"] == "file":
         file_options = {
@@ -4072,6 +4147,7 @@ def _restored_matches(
     if snapshot(path) != row["before"] or _mode_text(path) != row.get("mode_before"):
         _fail("post-state-conflict", "rollback did not restore the recorded bytes and mode")
     _check_cleanup_darwin_metadata(path, row["before"], darwin_metadata, for_withdrawal=False)
+    _check_linux_cleanup_acl(path, row["before"])
     if "posix_owner" in row:
         _posix_live_file(path, row["mode_before"], row["posix_owner"])
     if row["before"]["type"] == "directory" and (
@@ -4154,8 +4230,10 @@ def _prepare_cleanup_rollback(
                 row = dict(row, posix_tree_permissions_before=tree_permissions)
             rows.append((row, sealed_target, native))
     if sys.platform.startswith("linux") and (
-        any(row["before"]["type"] == "file" for row, _, _ in rows)
-        and plan["payload"].get("linux_plain_file_acls") is not True
+        rows and plan["payload"].get("linux_plain_acls") is not True
+        and (plan["payload"].get("linux_plain_file_acls") is not True or any(
+            row["before"]["type"] == "directory" for row, _, _ in rows
+        ))
     ):
         _fail("linux-file-acl-unproven", _PREFLIGHT_REFUSALS["linux-file-acl-unproven"])
     directories = {}
@@ -4219,6 +4297,7 @@ def _prepare_cleanup_rollback(
                 _preflight_posix_tree_permissions(
                     target, row["posix_tree_permissions_before"],
                     provenance=None if darwin_metadata is None else darwin_metadata[str(target)]["provenance"],
+                    require_plain_linux_acl=sys.platform.startswith("linux"),
                 )
     return rollback_key, receipt_path, cleanup_receipt["receipt_id"], affected, restore, covered, launchers_by_target, darwin_metadata
 

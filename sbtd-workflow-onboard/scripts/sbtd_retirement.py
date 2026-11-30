@@ -126,6 +126,9 @@ _SHELL_CWD_COMMANDS = frozenset({"cd", "chdir", "pushd", "popd", "set-location",
 _SHELL_DYNAMIC_CONTEXT = frozenset({".", "source", "export", "unset", "readonly", "declare", "typeset"})
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"})
 _PYTHON_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py")
+# CPython's short options without operands, excluding the no-execution modes.
+_PYTHON_SWITCHES = frozenset("bBdEiIOPqRsStuvx")
+_PYTHON_INFORMATION = frozenset({"--help", "--help-all", "--help-env", "--help-xoptions", "--version"})
 _JS_INTERPRETER = frozenset({"node", "nodejs", "bun", "deno"})
 _POSIX_SHORT_FLAGS = re.compile(r"-[abCcefhiklmnpqrstuvxBHIPT]+")
 _LITERAL_SHELL_MESSAGE = re.compile(r"(?:echo|printf)(?:[ \t]+[\w.,:/%=-]+)*[ \t]*")
@@ -1843,23 +1846,19 @@ def _pinned_fence_span(text: str, *, archived_template: bool = False) -> tuple[i
 
 
 def has_legacy_fence(raw: bytes) -> bool:
-    """Preserve standalone boundary lines or exact released bytes embedded in other text."""
+    """Preserve standalone markers or the released multiline boundary shape."""
     if _FENCE_BYTES.search(raw):
         return True
-    # A copied or malformed duplicate is not retirement authority, but it
-    # cannot make an intact embedded block safe for ordinary replacement.
+    # Inline wrappers were preserved by the writer. Body edits or duplicate
+    # markers can defeat ownership, but must not permit ordinary overwrite.
     start = raw.find(_FENCE_START_BYTES)
-    if start == -1:
-        return False
-    view = memoryview(raw)
+    # Single-line marker mentions are not the multiline producer boundary.
     while start != -1:
         inner = start + len(_FENCE_START_BYTES)
         start = raw.find(_FENCE_START_BYTES, inner)
         end = raw.find(_FENCE_END_BYTES, inner, len(raw) if start == -1 else start)
-        if end >= inner + 2 and raw[inner] == raw[end - 1] == 10:
-            digest = hashlib.sha256(view[inner + 1:end - 1]).hexdigest()
-            if digest in _V20_FENCE_BODY_SHAS or digest in _RC2_FENCE_BODY_SHAS:
-                return True
+        if end > inner and raw.startswith((b"\n", b"\r\n"), inner) and raw[end - 1] == 10:
+            return True
     return False
 
 
@@ -2525,6 +2524,54 @@ def _shell_invocation_operands(
     yield None
 
 
+def _python_launch_operands(args: Iterator[Any], *, wrapper_args: bool) -> Iterator[str | None]:
+    for arg in args:
+        if not isinstance(arg, str) or arg in {"", "-"}:
+            yield None
+            return
+        if arg == "--":
+            script = next(args, None)
+            yield script if isinstance(script, str) and script not in {"", "-"} else None
+            return
+        if arg in _PYTHON_INFORMATION or (os.name == "nt" and arg == "/?"):
+            return
+        if arg == "--check-hash-based-pycs":
+            if next(args, None) not in ("default", "always", "never"):
+                yield None
+                return
+            continue
+        if wrapper_args and arg.startswith("--entry="):
+            yield arg.partition("=")[2] or None
+            return
+        if not arg.startswith("-"):
+            yield arg  # All remaining arguments are script data.
+            return
+        for index in range(1, len(arg)):
+            flag = arg[index]
+            if flag in _PYTHON_SWITCHES:
+                continue
+            if flag in "hV?":
+                return
+            if flag in "WXm":
+                # A value-taking option consumes the rest of the group or the
+                # next token. Its value is never reinterpreted as an option.
+                value = arg[index + 1:] or next(args, None)
+                if not isinstance(value, str):
+                    yield None
+                    return
+                if flag in "WX":
+                    break
+                if value == "sbtd_graft_entry":
+                    yield _LAUNCHER_NAME
+                elif not all(part.isidentifier() for part in value.split(".")):
+                    yield None
+                return
+            # Inline source (-c) and unknown option arity are opaque.
+            yield None
+            return
+    # An invocation without a script operand does not name a launcher path.
+
+
 def _launch_operands(
     argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0, uncertain_cwd: bool = False,
     shell_environ: Mapping[str, str] | None = None,
@@ -2607,8 +2654,11 @@ def _launch_operands(
         len(argv) >= 5 and tuple(argv[1:3]) == _FLAGS and isinstance(argv[3], str)
         and _executable_name(argv[3]) == _LAUNCHER_NAME.casefold() and argv[4] in ("mcp", "hook")
     )
-    python = produced or _PYTHON_INTERPRETER.fullmatch(name) is not None
-    if not python and name not in _JS_INTERPRETER:
+    if produced or _PYTHON_INTERPRETER.fullmatch(name):
+        for operand in _python_launch_operands(iter(argv[1:]), wrapper_args=wrapper_args):
+            yield at_cwd(operand, executable=True) if operand is not None else None
+        return
+    if name not in _JS_INTERPRETER:
         if wrapper_args:
             yield from (at_cwd(arg) for arg in _omp_launch_args(tuple(args)))
         return
@@ -2619,9 +2669,7 @@ def _launch_operands(
             elif depth and arg != "-m":
                 yield None  # Do not interpret executable source passed through a shell.
             return
-        if arg in {"-W", "-X", "--port", "--inspect-port"} or (
-            python and arg == "--check-hash-based-pycs"
-        ):
+        if arg in {"-W", "-X", "--port", "--inspect-port"}:
             next(args, None)
         elif arg in {"-r", "--require", "--import", "--"}:
             yield at_cwd(next(args, ""), executable=True)

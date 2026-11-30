@@ -166,6 +166,29 @@ class SyncGitTests(unittest.TestCase):
                 self.assertEqual(sealed.current_binding(), "main")
                 self.assertEqual(witness.read_bytes(), before)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX empty PATH component")
+    def test_unbound_migration_uses_operator_git_from_current_directory(self):
+        from sbtd_migration import _project_revision
+
+        self.git("init", "-b", "main")
+        self.git("commit", "--allow-empty", "-m", "baseline")
+        native = native_git_argv(self.store.root)[0]
+        head = subprocess.check_output([native, "-C", str(self.store.root), "rev-parse", "HEAD"], text=True).strip()
+        tools = Path(self.tmp.name).resolve() / "operator-bin"
+        tools.mkdir()
+        shim, witness = tools / "git", tools / "used"
+        shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(witness))}\n'
+                        f'exec {shlex.quote(native)} "$@"\n')
+        shim.chmod(0o700)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(tools)
+        with mock.patch.dict(os.environ, PATH=os.pathsep + os.environ["PATH"]):
+            self.assertEqual(_project_revision(self.store.root), ("main", head))
+            observed = witness.read_bytes()
+            self.assertIn(b"rev-parse --verify HEAD", observed)
+            self.assertEqual(_project_revision(self.store.root, git=Path(native)), ("main", head))
+            self.assertEqual(witness.read_bytes(), observed)
+
     @unittest.skipUnless(os.name == "posix", "POSIX operator Git shim")
     def test_operator_checkout_git_index_protects_tracked_local_state(self):
         self.git("init", "-b", "main")

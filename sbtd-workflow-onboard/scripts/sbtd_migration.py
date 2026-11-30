@@ -21,6 +21,7 @@ from sbtd_migration_files import (
     RetainedObjectError,
     _canonical,
     _lstat,
+    _require_same_observation,
     backup_reference,
     directory_snapshot,
     install_reference,
@@ -252,7 +253,7 @@ def _private_document(
 
 def _project_revision(root: Path, *, git: Path | None = None) -> tuple[str | None, str | None]:
     try:
-        identity = DeveloperStore(root, read_only=True, git_policy="bounded", git=git)
+        identity = DeveloperStore(root, read_only=True, git_policy="bounded" if git is not None else "operator", git=git)
         topology, _ = identity._topology()
         if topology == "non-git":
             return None, None
@@ -426,6 +427,18 @@ def _result_index(document: Mapping[str, Any] | None) -> dict[str, Mapping[str, 
     return {result["resource_id"]: result for result in results}
 
 
+def _check_stage_publication(target: Path, publication: Mapping[str, Any]) -> os.stat_result:
+    observed = _lstat(_canonical(target))
+    if (
+        observed is None or not observed.st_ino
+        or contracts._stage_publication_identity(observed) != publication["identity"]
+        or snapshot(target) != publication["state"]
+    ):
+        _fail("state-conflict", "the original stage's published object no longer matches its evidence")
+    _require_same_observation(observed, _lstat(_canonical(target)))
+    return observed
+
+
 def _original_reference(
     reference: Mapping[str, Any],
     manifest: Mapping[str, Any],
@@ -434,6 +447,7 @@ def _original_reference(
     cleanup: Mapping[str, Any] | None = None,
     *,
     historical_targets: Collection[Path] = (),
+    for_recovery: bool = False,
 ) -> Mapping[str, Any]:
     source = Path(reference["path"])
     # D7 compares live outcomes separately; re-prove historical originals
@@ -457,11 +471,14 @@ def _original_reference(
         if not source.is_relative_to(target):
             continue
         last = latest.get(resource_id)
-        if (
-            last is None
-            or last["status"] != "succeeded"
-            or (not historical and last["after"] != snapshot(target))
-        ):
+        if last is None:
+            continue
+        if last["status"] != "succeeded":
+            publication = last.get("publication")
+            if not for_recovery or publication is None or last["after"] != publication["state"]:
+                continue
+            _check_stage_publication(target, publication)
+        elif not historical and last["after"] != snapshot(target):
             continue
         for results in stages:
             original = results.get(resource_id)
@@ -1081,8 +1098,10 @@ def _validate_context(
     readonly_legacy: bool = False,
     followup_issues: dict[str, str] | None = None,
     for_recovery: bool = False,
+    finalizing_cleanup: bool = False,
     historical_limits: list[str] | None = None,
     historical_ignore_issues: dict[str, str] | None = None,
+    git: Path | None = None,
 ) -> tuple[Mapping[str, Any], ...]:
     """Validate stage context and return live no-touch references for refresh."""
     if previous_package is not None and not cleanup_only:
@@ -1108,7 +1127,13 @@ def _validate_context(
     archived_package = None
     archived_no_touch_package = None
     archive_references: dict[str, Mapping[str, Any]] = {}
-    excluded_cleanup = frozenset(map(Path, contracts._cleanup_recovery_exclusions(cleanup))) if cleanup_only and for_recovery else frozenset()
+    use_cleanup_originals = (
+        cleanup_only and cleanup is not None and cleanup["schema_version"] == 2
+        and (for_recovery or finalizing_cleanup)
+    )
+    excluded_cleanup = frozenset(
+        map(Path, contracts._cleanup_recovery_exclusions(cleanup))
+    ) if use_cleanup_originals else frozenset()
     if not observe_archive and (previous_package is not None or sealed_versions != current_versions):
         recovering_archive = _require_runtime_lineage(
             manifest,
@@ -1163,7 +1188,7 @@ def _validate_context(
                 "private-scope",
                 "migration evidence must remain outside selected projects",
             )
-        source_ref, head = _project_revision(root)
+        source_ref, head = _project_revision(root, git=git)
         if (source_ref, head) != (project["source_ref"], project["head"]):
             _fail("revision-conflict", "a project revision changed after planning")
     def excluded(path: Path) -> bool:
@@ -1188,7 +1213,7 @@ def _validate_context(
                 )
     checked_archive: set[str] = set()
     originals = {}
-    if for_recovery and cleanup is not None and cleanup["schema_version"] == 2:
+    if use_cleanup_originals and cleanup is not None:
         from sbtd_cleanup_upgrade import cleanup_transition_originals
 
         originals = cleanup_transition_originals(cleanup)
@@ -1219,7 +1244,7 @@ def _validate_context(
                     return retained_ref
         return _original_reference(
             reference, manifest, previous, deployment, cleanup,
-            historical_targets=historical_targets,
+            historical_targets=historical_targets, for_recovery=for_recovery,
         )
 
     for reference in _all_input_references(manifest, observe_archive=observe_archive):
@@ -1258,6 +1283,8 @@ def _validate_context(
         historical_limits=historical_limits,
         historical_ignore_issues=historical_ignore_issues if observe_archive else None,
         retained_cleanup_targets=originals.keys(),
+        excluded_cleanup_targets=excluded_cleanup,
+        git=git,
     )
     return tuple(no_touch_references)
 
@@ -1579,6 +1606,14 @@ def _apply_resource(
         "error": None,
     }
     exit_code = 0
+    published: os.stat_result | None = None
+
+    def record_publication(observation: os.stat_result | str) -> None:
+        nonlocal published
+        if not isinstance(observation, os.stat_result) or not observation.st_ino:
+            _fail("preservation-failed", "apply publication has no stable object identity", 3)
+        published = observation
+
     try:
         if before["type"] != "absent" and result["backup_ref"] is None:
             backup_path = (
@@ -1596,41 +1631,40 @@ def _apply_resource(
                 private_root=Path(manifest["payload"]["backup_root"]),
             )
         action, value = _render_resource(operations, before)
+        if action == "reference":
+            wanted_after = value["state"]
+        elif action in {"bytes", "identity"}:
+            content = value if action == "bytes" else f"name={value}\n".encode()
+            wanted_after = {"type": "file", "checksum": hashlib.sha256(content).hexdigest()}
+        else:
+            wanted_after = _ABSENT
         if action != "remove":
             _prepare_target_parents(target, scope)
         if action == "reference":
             install_reference(
-                value, target, before, scope=scope, backup_ref=result["backup_ref"]
+                value, target, before, scope=scope, backup_ref=result["backup_ref"], on_commit=record_publication,
             )
         elif action == "bytes":
-            write_file(target, value, before, scope=scope)
+            write_file(target, value, before, scope=scope, on_commit=record_publication)
         elif action == "remove":
             remove_reference(target, before, scope=scope)
         elif action == "identity":
-            identity = DeveloperStore(scope, git_policy="bounded").ensure(
-                value, confirmed=True, protect=False
-            )
+            identity = DeveloperStore(scope).ensure(value, confirmed=True, protect=False)
             if identity.status != "created":
                 _fail(
                     "identity-conflict",
                     "the identity operation did not create its authorized missing target",
                 )
         result["after"] = snapshot(target)
-        if action == "reference":
-            wanted_after = value["state"]
-        elif action in {"bytes", "identity"}:
-            content = value if action == "bytes" else f"name={value}\n".encode()
-            wanted_after = {
-                "type": "file",
-                "checksum": hashlib.sha256(content).hexdigest(),
-            }
-        else:
-            wanted_after = _ABSENT
         if result["after"] != wanted_after:
             _fail(
                 "post-state-conflict",
                 "the resource's current outcome is not its authorized post-state",
             )
+        if action in {"reference", "bytes"} and result["after"] != before and published is None:
+            _fail("preservation-failed", "apply produced no native publication witness", 3)
+        if published is not None:
+            _require_same_observation(published, _lstat(_canonical(target)))
         result["status"] = "succeeded"
     except (contracts.ContractError, TaskDataError, OSError, RuntimeError) as error:
         exit_code = (
@@ -1638,6 +1672,8 @@ def _apply_resource(
             if isinstance(error, contracts.ContractError) and error.exit_code == 3
             else 5
         )
+        if published is not None:
+            result["publication"] = {"state": wanted_after, "identity": contracts._stage_publication_identity(published)}
         try:
             result["after"] = snapshot(target)
         except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
@@ -2614,14 +2650,10 @@ def _cleanup_migration(
         _fail("upgrade-lineage-conflict", "cleanup retry changed its upgrade provenance")
     followup_deployed = None
     if manifest["payload"].get("followup") is not None:
-        from sbtd_migration_plan import _verify_followup_predecessor
+        from sbtd_migration_plan import _followup_installation_prestates, _verify_followup_predecessor
 
-        _, _, predecessor_deployment, _, _, _ = _verify_followup_predecessor(manifest)
-        followup_deployed = {
-            row["resource_id"]: row["after"]
-            for row in _result_index(predecessor_deployment).values()
-            if row["status"] == "succeeded" and row["after"] is not None
-        }
+        predecessor, _, predecessor_deployment, _, _, _ = _verify_followup_predecessor(manifest)
+        followup_deployed = _followup_installation_prestates(predecessor, predecessor_deployment)
     archived_no_touch_package = None
     if manifest["payload"].get("successor") is not None and any(
         project.get("agents_no_touch") for project in manifest["payload"]["projects"]
@@ -2631,51 +2663,6 @@ def _cleanup_migration(
         predecessor, _ = _verify_successor_predecessor(manifest)
         archived_no_touch_package = _inherited_agents_package(predecessor)
 
-    def check_deployment_inputs(
-        cleanup_results: Mapping[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        from sbtd_deployment import validate_deployment_declarations
-
-        return validate_deployment_declarations(
-            manifest["payload"],
-            followup_deployed=followup_deployed,
-            stage_results={
-                "apply": _result_index(apply_document),
-                "deploy": _result_index(deployment),
-                "cleanup": (
-                    _result_index(previous) if cleanup_results is None else cleanup_results
-                ),
-            },
-            cleanup_only=True,
-            readonly_legacy=bool(legacy),
-            archived_no_touch_package=archived_no_touch_package,
-        ) or []
-
-    # Reject cheap scope conflicts before the full original/evidence walk.
-    deployment_only_inputs = check_deployment_inputs()
-    no_touch_refs = _validate_context(
-        manifest_path,
-        manifest,
-        previous=apply_document,
-        deployment=deployment,
-        cleanup=previous,
-        cleanup_only=True,
-        previous_package=previous_package,
-    )
-    _check_source_backups(manifest)
-    source_backups = _source_backup_paths(manifest)
-    stage_results = {
-        "apply": _result_index(apply_document),
-        "deploy": _result_index(deployment),
-    }
-    _check_stage_backups(stage_results)
-    if previous is not None:
-        _check_stage_backups({"cleanup": _result_index(previous)})
-    candidates = _cleanup_candidates(verification)
-    requirements = {
-        (operation["phase"], operation["resource_id"]): operation["before_requirement"]
-        for operation in _operations(manifest)
-    }
     package_transition = (
         _cleanup_package_transition(manifest, verification, upgrade_context)
         if legacy and upgrade_context is not None else None
@@ -2716,8 +2703,67 @@ def _cleanup_migration(
                 )
             ):
                 _fail("binding-violation", "cleanup retry changed its original transition paths")
-    if not finalizing_receipt and contracts._cleanup_recovery_exclusions(previous):
+            if finalizing_receipt:
+                if confirm_cleanup != verification["verification_id"] or confirm_cleanup_transition != candidate_transition["transition_id"]:
+                    _fail("confirmation-required", "finalizing the saved cleanup receipt requires its original confirmations")
+                gates.enter_context(cleanup_transition_gate(vault, manifest_id))
+                require_private_directory(manifest_path.parent)
+                _check_reference({"path": str(journal), "state": journal_state})
+    unresolved_cleanup = contracts._cleanup_recovery_exclusions(previous)
+    if not finalizing_receipt and unresolved_cleanup:
         _fail("unsafe-retry", "unresolved cleanup effects require independent recovery or manual reconciliation")
+
+    def check_deployment_inputs(
+        cleanup_results: Mapping[str, Any] | None = None,
+        *,
+        excluded_cleanup_targets: Collection[Path] = (),
+    ) -> list[dict[str, Any]]:
+        from sbtd_deployment import validate_deployment_declarations
+
+        return validate_deployment_declarations(
+            manifest["payload"],
+            followup_deployed=followup_deployed,
+            stage_results={
+                "apply": _result_index(apply_document),
+                "deploy": _result_index(deployment),
+                "cleanup": (
+                    _result_index(previous) if cleanup_results is None else cleanup_results
+                ),
+            },
+            cleanup_only=True,
+            readonly_legacy=bool(legacy),
+            archived_no_touch_package=archived_no_touch_package,
+            excluded_cleanup_targets=excluded_cleanup_targets,
+        ) or []
+
+    # Reject cheap scope conflicts before the full original/evidence walk.
+    deployment_only_inputs = check_deployment_inputs(
+        excluded_cleanup_targets=tuple(map(Path, unresolved_cleanup)) if finalizing_receipt else (),
+    )
+    no_touch_refs = _validate_context(
+        manifest_path,
+        manifest,
+        previous=apply_document,
+        deployment=deployment,
+        cleanup=previous,
+        cleanup_only=True,
+        previous_package=previous_package,
+        finalizing_cleanup=finalizing_receipt,
+    )
+    _check_source_backups(manifest)
+    source_backups = _source_backup_paths(manifest)
+    stage_results = {
+        "apply": _result_index(apply_document),
+        "deploy": _result_index(deployment),
+    }
+    _check_stage_backups(stage_results)
+    if previous is not None:
+        _check_stage_backups({"cleanup": _result_index(previous)})
+    candidates = _cleanup_candidates(verification)
+    requirements = {
+        (operation["phase"], operation["resource_id"]): operation["before_requirement"]
+        for operation in _operations(manifest)
+    }
 
     def check_retained_project_state() -> None:
         if package_transition is not None:
@@ -2823,7 +2869,13 @@ def _cleanup_migration(
                     _fail("state-conflict", "historical cleanup evidence changed during execution")
             for reference in no_touch_refs:
                 _check_reference(reference)
-        deployment_only_inputs = check_deployment_inputs(results)
+        # A confirmed v2 vendor can affect only its declared target tree.
+        # Publication cannot re-plan a tree whose attempted removal is unresolved.
+        excluded = tuple(
+            Path(effect["target"]) for rid, effect in transition_effects.items()
+            if (outcome := results.get(rid)) is not None and contracts._unresolved_cleanup_result(outcome)
+        ) if for_publication else ()
+        deployment_only_inputs = check_deployment_inputs(results, excluded_cleanup_targets=excluded)
         check_retained_project_state()
         from sbtd_migration_plan import _refresh_followup_retirement
 
@@ -2837,12 +2889,7 @@ def _cleanup_migration(
         assert previous is not None and previous_receipt_path is not None and previous_raw is not None
         assert saved is not None
         candidate_transition = previous["payload"]["cleanup_transition"]
-        if confirm_cleanup != verification["verification_id"] or confirm_cleanup_transition != candidate_transition["transition_id"]:
-            _fail("confirmation-required", "finalizing the saved cleanup receipt requires its original confirmations")
-        gates.enter_context(cleanup_transition_gate(vault, manifest_id))
-        require_private_directory(manifest_path.parent)
         checkpoint = {"path": str(journal), "state": journal_state}
-        _check_reference(checkpoint)
         _check_source_backups(manifest)
         _check_stage_backups(stage_results)
         transition_effects = {row["resource_id"]: row for row in candidate_transition["payload"]["effects"]}
@@ -2851,11 +2898,12 @@ def _cleanup_migration(
             _fail("state-conflict", "live deployment inputs differ from the checkpointed cleanup receipt")
         for rid, effect in transition_effects.items():
             outcome = results.get(rid)
-            if outcome is not None and (
-                outcome["before"] != effect["before"] or outcome["after"] is None
-            ):
-                _fail("state-conflict", "an unmeasured cleanup outcome cannot finalize the pending receipt")
+            if outcome is not None and outcome["before"] != effect["before"]:
+                _fail("state-conflict", "a cleanup outcome differs from its confirmed before-state")
             expected = effect["before"] if outcome is None else outcome["after"]
+            if expected is None:
+                # Keep the unknown recorded without claiming a new observation.
+                continue
             target = Path(effect["target"])
             _check_reference({"path": str(target), "state": expected})
             proof = effect["permissions_before"]

@@ -218,6 +218,52 @@ class CurrentStateReconciliationTests(unittest.TestCase):
             self.assertEqual(apply_path.read_bytes(), apply_before)
 
 
+    def test_recovery_preserves_operator_created_template_with_only_observation_evidence(self):
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            batch.agents.unlink()
+            missing = batch.evidence / "never-executed.json"
+            output = batch.evidence / "current-state.json"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode="init-projects")
+                operation, = [
+                    op for op in manifest["payload"]["projects"][0]["private_operations"] if op["phase"] == "deploy"
+                ]
+                self.assertEqual(operation["target"], str(batch.agents))
+                self.assertEqual(operation["before_requirement"]["state"], {"type": "absent", "checksum": None})
+                manifest_path, apply_path = batch.apply(manifest, "manifest")
+                source = Path(operation["change"]["source_ref"]["path"])
+                with batch.agents.open("xb") as editor:
+                    editor.write(source.read_bytes())
+                identity = batch.agents.stat()
+                observed = reconcile_deployment(manifest_path, apply_path, missing, output, confirmed=True)
+                row = _stage_results(output)[operation["resource_id"]]
+                self.assertEqual((row["status"], row["after"]), ("succeeded", snapshot(batch.agents)))
+                self.assertNotIn("publication", row)
+                self.assertEqual(observed["evidence"]["payload"]["reconciliation"]["historical_execution"], "unknown")
+                verified, code = verify_migration(manifest_path, apply_path, output)
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                originals = snapshot(batch.vault)
+                planned, code = plan_recovery(manifest_path, apply_receipt_path=apply_path, deployment_evidence_path=output)
+                self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                plan = planned["recovery"]["plan"]
+                self.assertTrue(any(str(batch.agents) in risk for risk in plan["payload"]["risks"]))
+                self.assertTrue(plan["payload"]["steps"])
+                self.assertNotIn(operation["resource_id"], {step["resource_id"] for step in plan["payload"]["steps"]})
+                inverse = batch.evidence / "recovery-plan.json"
+                save_document(inverse, plan, private_root=batch.evidence)
+                restored, code = apply_recovery(inverse, confirm_recovery=plan["plan_id"])
+            self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+            self.assertTrue(restored["recovery"]["receipt"]["payload"]["completed_step_ids"])
+            self.assertFalse((batch.root / ".sbtd/developer").exists())
+            self.assertTrue(os.path.samestat(batch.agents.stat(), identity))
+            self.assertEqual(batch.agents.read_bytes(), source.read_bytes())
+            self.assertEqual(snapshot(batch.vault), originals)
+            self.assertFalse(missing.exists())
+
+
 def _native_doubles(manifest, *, smoke=None):
     """rc.3 reconciliation has no Graft launcher boundary to double."""
     del manifest, smoke
@@ -462,9 +508,8 @@ class CurrentStateReconciliationLifecycleTests(unittest.TestCase):
         _reconcile(batch, manifest, manifest_path, apply_path, missing_path, output_path)
 
         with mock.patch.dict(os.environ, batch.environment):
-            # Recovery planning consumes the genuine reconciled record: every
-            # inverse step chains from the derived results and their retained
-            # originals, not from a mock echo.
+            # The same evidence can serve verify and disclose unresolved
+            # deployment paths without authorizing inverse writes to them.
             planned, plan_code = plan_recovery(
                 manifest_path,
                 apply_receipt_path=apply_path,
@@ -473,6 +518,8 @@ class CurrentStateReconciliationLifecycleTests(unittest.TestCase):
             self.assertEqual(plan_code, 0, planned)
             plan = planned["recovery"]["plan"]
             self.assertTrue(plan["plan_id"])
+            self.assertTrue(plan["payload"]["risks"])
+            self.assertTrue(all(step["phase"] == "apply" for step in plan["payload"]["steps"]))
 
             verified, verify_code = verify_migration(
                 manifest_path, apply_path, output_path
@@ -1644,9 +1691,9 @@ class CurrentStateProvenanceRecheckTests(unittest.TestCase):
                 self.assertEqual(output_path.read_bytes(), evidence_before)
                 self.assertFalse(missing_path.exists())
 
-    def test_reconciled_recovery_roundtrip_restores_pre_apply_state(self):
-        # Control: cited copies intact and the historical receipt still
-        # absent, so the guarded path still genuinely restores pre-apply.
+    def test_reconciled_recovery_reverses_only_independently_proven_resources(self):
+        # Intact provenance admits independent apply inverses, not changes
+        # to a signed route whose deployment was observed but never proven.
         (
             batch,
             manifest_path,
@@ -1672,16 +1719,16 @@ class CurrentStateProvenanceRecheckTests(unittest.TestCase):
             restored, recovery_code = apply_recovery(
                 plan_path, confirm_recovery=plan["plan_id"]
             )
-        self.assertEqual(recovery_code, 0, restored)
-        self.assertEqual(restored["status"], "restored")
+        self.assertEqual(recovery_code, 2, restored)
+        self.assertEqual(restored["status"], "blocked")
         receipt = restored["recovery"]["receipt"]
-        self.assertEqual(receipt["payload"]["status"], "restored")
+        self.assertEqual(receipt["payload"]["status"], "blocked")
         self.assertEqual(
             receipt["payload"]["completed_step_ids"],
             sorted(step["step_id"] for step in steps),
         )
         self.assertEqual(receipt["payload"]["pending_step_ids"], [])
-        self.assertEqual(batch.agents.read_bytes(), batch.foreign)
+        self.assertEqual(batch.agents.read_bytes(), batch.body)
         saved = [
             path
             for path in batch.evidence.glob("recovery-*.json")
@@ -1925,7 +1972,7 @@ class CurrentStateProvenanceRecheckTests(unittest.TestCase):
                 # The restoration is neither rolled back nor repaired, and the
                 # concurrent change is preserved exactly as it landed; every
                 # genuine input stays byte-identical.
-                self.assertEqual(batch.agents.read_bytes(), batch.foreign)
+                self.assertEqual(batch.agents.read_bytes(), batch.body)
                 if change == "modify":
                     self.assertEqual(cited.read_bytes(), damaged)
                 elif change == "delete":

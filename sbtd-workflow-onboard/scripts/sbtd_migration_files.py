@@ -1140,27 +1140,40 @@ def _require_plain_posix_permissions(fd: int, info: os.stat_result) -> str | Non
     _fail("tree-permissions-unproven", "native access metadata cannot be proved or faithfully replayed; preserve the directory")
 
 
+def _require_plain_linux_acl(fd: int, *, directory: bool) -> None:
+    attributes = ("system.posix_acl_access", "system.posix_acl_default") if directory else ("system.posix_acl_access",)
+    for name in attributes:
+        try:
+            os.getxattr(fd, name)
+        except OSError as error:
+            if error.errno == errno.ENODATA:
+                continue
+            _fail("linux-file-acl-unproven", "Linux POSIX ACL absence cannot be proved")
+        except AttributeError:
+            _fail("linux-file-acl-unproven", "Linux POSIX ACL absence cannot be proved")
+        _fail("linux-file-acl-unproven", "an extended POSIX access or default ACL cannot be preserved by cleanup")
+
+
 def _require_plain_linux_file_acl(path: Path, observed: os.stat_result | None = None) -> None:
     """Prove the named POSIX access ACL is absent, not just absent from a listing."""
+    _require_plain_linux_entry_acl(path, observed, directory=False)
+
+
+def _require_plain_linux_entry_acl(path: Path, observed: os.stat_result | None, *, directory: bool) -> None:
     target = _canonical(path)
     info = observed if observed is not None else _lstat(target)
-    if not sys.platform.startswith("linux") or info is None or not stat.S_ISREG(info.st_mode):
-        _fail("linux-file-acl-unproven", "Linux file POSIX ACL absence cannot be proved")
+    regular = stat.S_ISDIR if directory else stat.S_ISREG
+    if not sys.platform.startswith("linux") or info is None or not regular(info.st_mode):
+        _fail("linux-file-acl-unproven", "Linux POSIX ACL absence cannot be proved")
     try:
         parent = os.open(target.parent, _search_directory_flags())
         try:
             with _open_observed_at(parent, target.name, info) as fd:
-                try:
-                    os.getxattr(fd, "system.posix_acl_access")
-                except OSError as error:
-                    if error.errno != errno.ENODATA:
-                        raise
-                else:
-                    _fail("linux-file-acl-unproven", "a named POSIX ACL cannot be preserved by cleanup")
+                _require_plain_linux_acl(fd, directory=directory)
         finally:
             os.close(parent)
-    except (OSError, AttributeError):
-        _fail("linux-file-acl-unproven", "Linux file POSIX ACL absence cannot be proved")
+    except OSError:
+        _fail("linux-file-acl-unproven", "Linux POSIX ACL absence cannot be proved")
 
 
 def _darwin_provenance_at(
@@ -1255,10 +1268,13 @@ def _posix_directory_removal_access(
 def _snapshot_posix_tree_permissions(
     path: Path, *, for_withdrawal: bool = False, expected_identity: str | None = None,
     member_identities: dict[str, str] | None = None,
+    require_plain_linux_acl: bool = False,
 ) -> tuple[dict[str, Any], dict[str, list[int]], dict[str, str]]:
     """Bind tree bytes, permissions and optional live identities on the same opened members."""
     if os.name != "posix":
         _fail("tree-permissions-unproven", "native directory ACL replay is not proven on this platform; preserve the directory")
+    if require_plain_linux_acl and not sys.platform.startswith("linux"):
+        _fail("invalid-argument", "Linux POSIX ACL observation requires a Linux filesystem")
     target = _canonical(path)
     permissions: dict[str, list[int]] = {}
     provenance: dict[str, str] = {}
@@ -1294,11 +1310,16 @@ def _snapshot_posix_tree_permissions(
             )
 
         def record(fd: int, relative: str, entry: os.stat_result) -> None:
-            if entry.st_dev != device or stat.S_ISREG(entry.st_mode) and entry.st_nlink != 1:
-                _fail("tree-permissions-unproven", "mounted or hardlinked members cannot be faithfully restored")
-            mark = _require_plain_posix_permissions(fd, entry)
-            if mark is not None:
-                provenance[relative] = mark
+            if require_plain_linux_acl:
+                # Standalone cleanup proves POSIX access/default ACLs only.
+                # It does not satisfy the full metadata proof for migration v2.
+                _require_plain_linux_acl(fd, directory=stat.S_ISDIR(entry.st_mode))
+            else:
+                if entry.st_dev != device or stat.S_ISREG(entry.st_mode) and entry.st_nlink != 1:
+                    _fail("tree-permissions-unproven", "mounted or hardlinked members cannot be faithfully restored")
+                mark = _require_plain_posix_permissions(fd, entry)
+                if mark is not None:
+                    provenance[relative] = mark
             permissions[relative] = _posix_metadata(entry)
             if member_identities is not None:
                 member_identities[relative] = _darwin_tree_member_identity(os.fstat(fd))
@@ -1690,10 +1711,26 @@ def _release_removal_holder(holder: Path, identity: os.stat_result) -> None:
         raise RetainedObjectError(holder) from None
 
 
+def _capture_and_remove_plain_linux_file(
+    target: Path, before: Mapping[str, Any], info: os.stat_result, *,
+    holder: Path | None = None, on_commit: Callable[[], None] | None = None,
+) -> None:
+    _require_plain_linux_file_acl(target, info)
+
+    def check_captured(held: Path, captured: os.stat_result) -> bool:
+        _require_plain_linux_file_acl(held, captured)
+        return _hash_file(held) == before["checksum"]
+
+    _capture_and_remove_file(
+        target, before, holder=holder, expected_live=info, check_captured=check_captured, on_commit=on_commit,
+    )
+
+
 def _remove_directory_files(
     target: Path, entries: list[dict[str, Any]], posix_tree: Mapping[str, list[int]] | None,
     posix_provenance: Mapping[str, str] | None,
     posix_identities: Mapping[str, str] | None,
+    *, require_plain_linux_acl: bool = False,
 ) -> None:
     # Reuse only a same-parent, same-operation holder. ACLs are checked afresh
     # before every capture; no privacy result survives across files or calls.
@@ -1727,7 +1764,7 @@ def _remove_directory_files(
             if next(holder.iterdir(), None) is not None:
                 raise RetainedObjectError(holder)
             state = {"type": "file", "checksum": entry["checksum"]}
-            if posix_provenance is None and snapshot(member) != state:
+            if posix_provenance is None and not require_plain_linux_acl and snapshot(member) != state:
                 _fail(
                     "foreign-content-conflict",
                     "a captured entry changed during owned removal",
@@ -1737,7 +1774,11 @@ def _remove_directory_files(
                     info = member.lstat()
                 if _posix_metadata(info) != posix_tree[entry["path"]]:
                     _fail("state-conflict", "a directory member changed permissions before removal")
-            if posix_provenance is None:
+            if require_plain_linux_acl:
+                if info is None:
+                    info = member.lstat()
+                _capture_and_remove_plain_linux_file(member, state, info, holder=holder)
+            elif posix_provenance is None:
                 _capture_and_remove_file(member, state, holder=holder, expected_posix_identity=info)
             else:
                 assert info is not None
@@ -1832,8 +1873,11 @@ def remove_reference(
         or expected_windows_identity is not None
     ):
         _fail("invalid-argument", "a live file identity requires an ordinary file withdrawal")
-    if require_plain_linux_acl and (not sys.platform.startswith("linux") or expected_posix_identity is None):
-        _fail("invalid-argument", "Linux ACL validation requires the approved original identity")
+    if require_plain_linux_acl and (
+        not sys.platform.startswith("linux") or before["type"] not in {"file", "directory"}
+        or (before["type"] == "file" and expected_posix_identity is None)
+    ):
+        _fail("invalid-argument", "Linux ACL validation requires a Linux tree or the approved file identity")
     if expected_darwin_provenance is not None and (
         sys.platform != "darwin" or before["type"] != "file" or expected_posix_identity is None
     ):
@@ -1880,26 +1924,26 @@ def remove_reference(
             or member_ids != expected_posix_tree_identities
         ):
             _fail("state-conflict", "directory bytes, identity or native metadata changed before removal")
-    elif expected_posix_tree_permissions is not None and _posix_tree_permissions(target) != expected_posix_tree_permissions:
+    elif (
+        expected_posix_tree_permissions is not None and not require_plain_linux_acl
+        and _posix_tree_permissions(target) != expected_posix_tree_permissions
+    ):
         _fail("state-conflict", "directory permissions changed before removal")
     if before_withdrawal is not None:
         before_withdrawal()
         if before["type"] == "file" and snapshot(target) != before:
             _fail("state-conflict", "owned removal target changed before withdrawal")
+    if require_plain_linux_acl and before["type"] == "directory":
+        observed, permissions, _ = _snapshot_posix_tree_permissions(target, require_plain_linux_acl=True)
+        if observed != before or expected_posix_tree_permissions is not None and permissions != expected_posix_tree_permissions:
+            _fail("state-conflict", "directory bytes or permissions changed before removal")
     try:
         if before["type"] == "file":
             if require_plain_linux_acl:
                 assert expected_posix_identity is not None
-                _require_plain_linux_file_acl(target, expected_posix_identity)
-
-                def check_captured(held: Path, info: os.stat_result) -> bool:
-                    _require_plain_linux_file_acl(held, info)
-                    return _hash_file(held) == before["checksum"]
-
-                _capture_and_remove_file(
-                    target, before, expected_live=expected_live if expected_live is not None else expected_posix_identity,
-                    check_captured=check_captured, on_commit=on_commit,
-                )
+                if expected_live is not None:
+                    _require_same_observation(expected_live, expected_posix_identity)
+                _capture_and_remove_plain_linux_file(target, before, expected_posix_identity, on_commit=on_commit)
             elif expected_darwin_provenance is not None:
                 assert expected_posix_identity is not None
                 mark, = expected_darwin_provenance
@@ -1921,6 +1965,7 @@ def remove_reference(
             _check_darwin_tree_member_identity(target.lstat(), expected_posix_tree_identities, ".")
         _remove_directory_files(
             target, entries, expected_posix_tree_permissions, expected_posix_tree_provenance, expected_posix_tree_identities,
+            require_plain_linux_acl=require_plain_linux_acl,
         )
         directories = sorted(
             (entry for entry in entries if entry["type"] == "directory"),
@@ -1942,15 +1987,19 @@ def remove_reference(
             ):
                 _fail("state-conflict", "a directory member changed permissions before removal")
             if expected_posix_tree_provenance is None:
+                if require_plain_linux_acl:
+                    _require_plain_linux_entry_acl(member, info, directory=True)
                 member.rmdir()
             else:
                 _remove_darwin_directory(member, info, expected_posix_tree_provenance.get(entry["path"]))
-        if expected_posix_tree_permissions is not None:
+        if expected_posix_tree_permissions is not None or require_plain_linux_acl:
             info = target.lstat()
             _check_darwin_tree_member_identity(info, expected_posix_tree_identities, ".")
-            if _posix_metadata(info) != expected_posix_tree_permissions["."]:
+            if expected_posix_tree_permissions is not None and _posix_metadata(info) != expected_posix_tree_permissions["."]:
                 _fail("state-conflict", "directory permissions changed before removal")
         if expected_posix_tree_provenance is None:
+            if require_plain_linux_acl:
+                _require_plain_linux_entry_acl(target, info, directory=True)
             target.rmdir()
         else:
             _remove_darwin_directory(target, info, expected_posix_tree_provenance.get("."))
@@ -2427,6 +2476,7 @@ def preflight_posix_permissions(
 
 def _preflight_posix_tree_permissions(
     target: Path, expected: Mapping[str, list[int]], *, provenance: Mapping[str, str] | None = None,
+    require_plain_linux_acl: bool = False,
 ) -> None:
     """Rehearse permission replay and the actual rollback publication move."""
     parent = _canonical(target).parent
@@ -2449,6 +2499,8 @@ def _preflight_posix_tree_permissions(
                 fd = os.open(probe, flags | os.O_NOFOLLOW, 0o600)
                 try:
                     _replay_posix_metadata(fd, permissions)
+                    if require_plain_linux_acl:
+                        _require_plain_linux_acl(fd, directory=directory)
                     if provenance is not None and _require_plain_posix_permissions(fd, os.fstat(fd)) != mark:
                         _fail("tree-permissions-unproven", "fresh native objects do not reproduce the original provenance label")
                     if permissions == expected["."]:
@@ -2499,6 +2551,7 @@ def _restore_posix_directory(
     backup_ref: Mapping[str, Any], target: Path, expected: Mapping[str, list[int]],
     *, before_publish: Callable[[], None] | None = None, on_commit: Callable[[str], None] | None = None,
     provenance: Mapping[str, str] | None = None,
+    require_plain_linux_acl: bool = False,
 ) -> None:
     """Publish an absent cleanup directory only after private replay and readback."""
     source_path, state = _reference(backup_ref)
@@ -2513,6 +2566,7 @@ def _restore_posix_directory(
         raise FileExistsError("the cleanup recovery destination is occupied")
     if os.name != "posix" or state["type"] != "directory" or occupied:
         _fail("state-conflict", "directory permission replay requires an absent POSIX target")
+    replay_provenance = {} if require_plain_linux_acl else provenance
     holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
     identity = holder.lstat()
     retained = False
@@ -2523,9 +2577,12 @@ def _restore_posix_directory(
             _replay_posix_tree_permissions(staged, expected)
             if before_publish is not None:
                 before_publish()
+            if before_publish is not None or require_plain_linux_acl:
                 staged_info = staged.lstat()
                 staged_identity = _posix_directory_identity(staged_info)
-                if _snapshot_posix_tree_permissions(staged, expected_identity=staged_identity) != (state, expected, provenance):
+                if _snapshot_posix_tree_permissions(
+                    staged, expected_identity=staged_identity, require_plain_linux_acl=require_plain_linux_acl,
+                ) != (state, expected, replay_provenance):
                     _fail("preservation-failed", "staged directory bytes or permissions differ from the pre-cleanup original", exit_code=3)
                 _require_same_observation(staged_info, _lstat(staged))
             rename_directory_exclusive(staged, target)
@@ -2538,10 +2595,12 @@ def _restore_posix_directory(
                 retained = True
                 error.retained_refs = leftover.retained_refs
             raise
-        if before_publish is not None:
+        if before_publish is not None or require_plain_linux_acl:
             try:
                 published = target.lstat()
-                if _snapshot_posix_tree_permissions(target, expected_identity=staged_identity) != (state, expected, provenance):
+                if _snapshot_posix_tree_permissions(
+                    target, expected_identity=staged_identity, require_plain_linux_acl=require_plain_linux_acl,
+                ) != (state, expected, replay_provenance):
                     _fail("state-conflict", "published directory differs from the verified stage")
                 _require_same_observation(published, _lstat(target))
                 if on_commit is not None:

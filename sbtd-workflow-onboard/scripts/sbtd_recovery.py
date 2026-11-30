@@ -16,6 +16,7 @@ from sbtd_migration import (
     _check_reference,
     _check_source_backups,
     _check_stage_backups,
+    _check_stage_publication,
     _now,
     _operations,
     _prepare_backup_parent,
@@ -31,7 +32,6 @@ from sbtd_migration_files import (
     _canonical,
     _lstat,
     _require_absent_cleanup_destination,
-    _require_same_observation,
     assert_private_file,
     backup_reference,
     install_reference,
@@ -40,9 +40,12 @@ from sbtd_migration_files import (
     require_private_directory,
     save_document,
     snapshot,
+    withdraw_directory_reference,
 )
 from sbtd_migration_plan import _refresh_followup_retirement
 from sbtd_project import TaskDataError
+
+INSTALLER_WRITE_CONTRACT = 1
 
 _STAGE_PHASES = ("apply", "deploy", "cleanup")
 _INVERSE_PHASES = ("cleanup", "deploy", "apply")
@@ -363,6 +366,9 @@ def plan_recovery(
     else:
         exclusions = {}
     required = {rid for rid, roots in dependents.items() if roots & selected}
+    boundaries = {} if transition is not None else contracts._recovery_observation_boundaries(documents.get("deployment_evidence"), selected)
+    observation_risks = [contracts._recovery_observation_risk(path) for path in sorted(identity[rid][1] for rid in boundaries)]
+    required -= contracts._recovery_observation_exclusions(boundaries, stage_results.get("cleanup", {}))
     closure_conflicts = [
         f"{identity[rid][1]} requires dependents outside the selected recovery scope"
         for rid in sorted(required, key=lambda item: _resource_order(identity, item))
@@ -373,7 +379,7 @@ def plan_recovery(
         for kind, path in input_paths.items()
     }
     if closure_conflicts:
-        return _blocked_plan(manifest, projects, input_evidence, closure_conflicts)
+        return _blocked_plan(manifest, projects, input_evidence, [*closure_conflicts, *observation_risks])
     if exclusions and (
         not required or any(
             contracts._publication_paths_overlap(identity[rid][1], path)
@@ -383,11 +389,14 @@ def plan_recovery(
         return _blocked_plan(manifest, projects, input_evidence, contracts._cleanup_recovery_risks(exclusions)[1:], cleanup_only=True)
 
     latest = {rid: initial.get(rid) for rid in required}
+    latest.update({rid: row["after"] for rid, row in boundaries.items() if rid in required})
     required_steps: set[tuple[str, str]] = set()
     conflicts: list[str] = list(context_conflicts)
     for phase in _STAGE_PHASES:
         for rid, result in stage_results.get(phase, {}).items():
             if rid not in required:
+                continue
+            if rid in boundaries and phase != "cleanup":
                 continue
             before = result["before"]
             after = result["after"]
@@ -400,11 +409,14 @@ def plan_recovery(
             if not contracts._recovery_stage_state_proven(result):
                 conflicts.append(f"{target} has an unattributed {phase} outcome; the failed observation is not write proof")
                 continue
+            if rid in boundaries and before != boundaries[rid]["after"]:
+                conflicts.append(f"{target} has a cleanup original that differs from its deployment observation")
+                continue
             if (publication := result.get("publication")) is not None:
                 try:
-                    _check_deployment_publication(Path(target), publication)
+                    _check_stage_publication(Path(target), publication)
                 except (contracts.ContractError, OSError):
-                    conflicts.append(f"{target} differs from its proven deployment publication")
+                    conflicts.append(f"{target} differs from its proven {phase} publication")
                     continue
             latest[rid] = after
             if before == after:
@@ -433,8 +445,11 @@ def plan_recovery(
                 "state": current,
             }
         )
-    if conflicts:
-        return _blocked_plan(manifest, projects, input_evidence, conflicts, cleanup_only=transition is not None)
+    if conflicts or (boundaries and not required_steps):
+        return _blocked_plan(
+            manifest, projects, input_evidence, [*conflicts, *observation_risks],
+            cleanup_only=transition is not None,
+        )
 
     steps: list[dict[str, Any]] = []
     previous_by_resource: dict[str, str] = {}
@@ -484,7 +499,7 @@ def plan_recovery(
         "resources": resources,
         "steps": steps,
         "conflicts": [],
-        "risks": [] if transition is None else contracts._cleanup_recovery_risks(exclusions),
+        "risks": observation_risks if transition is None else contracts._cleanup_recovery_risks(exclusions),
         "target": "pre-apply" if transition is None else "pre-cleanup",
         "created_at": _now(),
     }
@@ -508,7 +523,7 @@ def plan_recovery(
         "plan",
         "planned",
         projects_summary,
-        "",
+        "; ".join(observation_risks),
         "Save only the recovery plan object in an authorized private directory; plan made no writes.",
         plan,
         {"manifest_id": manifest["manifest_id"], "plan_id": plan["plan_id"]},
@@ -535,18 +550,6 @@ def _protection_ref(
     )
 
 
-def _check_deployment_publication(target: Path, publication: Mapping[str, Any]) -> os.stat_result:
-    observed = _lstat(_canonical(target))
-    if (
-        observed is None or not observed.st_ino
-        or contracts._deployment_publication_identity(observed) != publication["identity"]
-        or snapshot(target) != publication["state"]
-    ):
-        _fail("state-conflict", "the failed deployment's published object no longer matches its evidence")
-    _require_same_observation(observed, _lstat(_canonical(target)))
-    return observed
-
-
 def _execute_step(
     manifest: Mapping[str, Any],
     operation: Mapping[str, Any],
@@ -556,7 +559,7 @@ def _execute_step(
     before_transition_restore: Callable[[], None] | None = None,
     transition_permissions: Mapping[str, Any] | None = None,
     record_publication: Callable[[str], dict[str, Any]] | None = None,
-    deployment_publication: Mapping[str, Any] | None = None,
+    stage_publication: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     target = Path(operation["target"])
     if before_transition_restore is None:
@@ -591,8 +594,8 @@ def _execute_step(
             _fail("state-conflict", "a recovery step target changed after planning")
         scope = _resource_scope(manifest, operation)
         published = (
-            _check_deployment_publication(target, deployment_publication)
-            if deployment_publication is not None else None
+            _check_stage_publication(target, stage_publication)
+            if stage_publication is not None else None
         )
         protection = _protection_ref(plan_path, step, before, target)
         result["protection_ref"] = protection
@@ -603,13 +606,18 @@ def _execute_step(
         def refresh_bound_write() -> None:
             if followup:
                 _refresh_followup_retirement(manifest)
-            if deployment_publication is not None:
-                _check_deployment_publication(target, deployment_publication)
+            if stage_publication is not None:
+                _check_stage_publication(target, stage_publication)
 
-        refresh = refresh_bound_write if followup or deployment_publication is not None else None
+        refresh = refresh_bound_write if followup or stage_publication is not None else None
         if step["restore_to"]["type"] == "absent":
-            identity = published if os.name == "posix" and before["type"] == "file" else None
-            remove_reference(target, before, scope=scope, before_withdrawal=refresh, expected_posix_identity=identity)
+            if published is not None and before["type"] == "directory":
+                if refresh is not None:
+                    refresh()
+                retired = target.with_name(f".sbtd-recovery-retired-{step['step_id']}")
+                withdraw_directory_reference(target, before, scope=scope, retired_path=retired, expected_live=published)
+            else:
+                remove_reference(target, before, scope=scope, before_withdrawal=refresh, expected_live=published)
         elif before_transition_restore is not None:
             from sbtd_cleanup_upgrade import restore_cleanup_tree
 
@@ -644,6 +652,7 @@ def _execute_step(
                 before,
                 scope=scope,
                 backup_ref=protection,
+                expected_live=published,
                 **guard,
             )
         result["after"] = snapshot(target)
@@ -885,9 +894,10 @@ def _apply_recovery(
         plan["payload"]["steps"], previous_results
     )
 
-    deploy_publications = {
-        rid: result["publication"]
-        for rid, result in stage_results.get("deploy", {}).items()
+    stage_publications = {
+        (phase, rid): result["publication"]
+        for phase, rows in stage_results.items()
+        for rid, result in rows.items()
         if "publication" in result
     }
 
@@ -908,12 +918,18 @@ def _apply_recovery(
             continue
         if old is not None:
             _check_failed_recovery_retry(old)
-        if step["phase"] == "deploy" and (publication := deploy_publications.get(step["resource_id"])) is not None:
-            _check_deployment_publication(Path(operations[step["resource_id"]]["target"]), publication)
+        publication = stage_publications.get((step["phase"], step["resource_id"]))
+        if publication is not None:
+            _check_stage_publication(Path(operations[step["resource_id"]]["target"]), publication)
     refresh = None
     transition_permissions: dict[str, Any] = {}
     unresolved: dict[str, str] = {}
     if transition is None:
+        selected = {project["root"] for project in plan["payload"]["projects"]}
+        boundaries = contracts._recovery_observation_boundaries(stage_documents.get("deployment_evidence"), selected)
+        for rid, row in sorted(boundaries.items(), key=lambda item: operations[item[0]]["target"]):
+            for root in selected.intersection(row["dependent_projects"]):
+                unresolved.setdefault(root, contracts._recovery_observation_risk(operations[rid]["target"]))
         _require_reconciliation_provenance(
             manifest, stage_documents.get("deployment_evidence")
         )
@@ -1047,6 +1063,7 @@ def _apply_recovery(
             first_step = False
             if refresh is not None:
                 refresh()
+            publication = stage_publications.get((step["phase"], step["resource_id"]))
             result = _execute_step(
                 manifest,
                 operations[step["resource_id"]],
@@ -1057,8 +1074,7 @@ def _apply_recovery(
                     "transition_permissions": transition_permissions[step["resource_id"]],
                     "record_publication": partial(record_publication, step["step_id"], operations[step["resource_id"]]["target"]),
                 } if refresh is not None else {}),
-                **({"deployment_publication": deploy_publications[step["resource_id"]]}
-                   if step["phase"] == "deploy" and step["resource_id"] in deploy_publications else {}),
+                **({"stage_publication": publication} if publication is not None else {}),
             )
             results[step["step_id"]] = result
             if result["status"] != "succeeded":
@@ -1076,7 +1092,11 @@ def _apply_recovery(
         else:
             global_error = "recovery step execution failed"
     if global_error is None and unresolved:
-        global_error = "only independently proven removals were restored; unresolved cleanup was preserved"
+        global_error = (
+            "only independently proven writes were reversed; current-state deployment effects remain unresolved"
+            if transition is None else
+            "only independently proven removals were restored; unresolved cleanup was preserved"
+        )
     projects = _recovery_projects(plan, results, previous, global_error, unresolved=unresolved)
     status = contracts._aggregate(
         [project["status"] for project in projects],

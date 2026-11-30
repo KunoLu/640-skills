@@ -654,6 +654,98 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(batch.agents.read_bytes(), PROJECT_AGENTS_TEMPLATE.read_bytes())
                 self.assertEqual((other / "AGENTS.md").read_bytes(), other_agents)
 
+    def test_marker_only_agents_loads_template_without_overwriting_user_rules(self):
+        from onboard import PROJECT_AGENTS_TEMPLATE
+        from tests.test_sbtd_migration_plan import _sign_existing_approval
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        block = b"<!-- TRELLIS:START -->\nlegacy routing\n<!-- TRELLIS:END -->"
+        for successor in (False, True):
+            with self.subTest(successor=successor), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                batch = _Batch(base)
+                retained_project = legacy_project(base, "preserved")
+                projects = [batch.root, retained_project]
+                originals = {batch.root: block + b"\n", retained_project: b"User rules.\n" + block + b"\n"}
+                for root, data in originals.items():
+                    (root / "AGENTS.md").write_bytes(data)
+                    hashes_path = root / ".trellis/.template-hashes.json"
+                    hashes = json.loads(hashes_path.read_bytes())
+                    hashes["hashes"]["AGENTS.md"] = hashlib.sha256(data).hexdigest()
+                    hashes_path.write_bytes(canonical_json_bytes(hashes))
+                    # A successor must inherit the existing protection rather than adding apply work.
+                    ignore = root / ".gitignore"
+                    ignore.write_bytes(ignore.read_bytes() + (SCRIPTS.parent / "assets/migration-local-ignore.txt").read_bytes())
+                signer = Ed25519PrivateKey.generate()
+                approval = batch.vault / "routing.json"
+                approval.write_bytes(canonical_json_bytes({"schema_version": 1, "items": []}))
+                _sign_existing_approval(approval, signer)
+                mode = "init-projects"
+
+                def plan(**options):
+                    return plan_migration(projects, batch.vault, "fixture", None,
+                                          tool_versions=runtime_versions(), **options)
+
+                def apply(manifest, name, **authority):
+                    path = batch.evidence / f"{name}.json"
+                    save_document(path, manifest, private_root=batch.evidence)
+                    result, code = apply_migration(path, confirmed=True, **authority)
+                    self.assertEqual((code, result["status"]), (0, "applied"), result)
+                    receipt = result["migration"]["apply_receipt"]
+                    return path, batch.evidence / f"apply-{receipt['apply_id']}.json"
+
+                with (
+                    mock.patch.dict(os.environ, batch.environment),
+                    mock.patch("sbtd_migration_plan._routing_approval_public_key", return_value=signer.public_key()),
+                ):
+                    if successor:
+                        applied_manifest, applied_receipt = apply(
+                            plan(routing_approvals=approval), "predecessor", routing_approvals=approval,
+                        )
+                        manifest = plan(deployment_mode=mode, successor_manifest=applied_manifest,
+                                        successor_apply_receipt=applied_receipt)
+                        manifest_path, apply_path = apply(manifest, "successor", no_routing_approvals=True)
+                    else:
+                        manifest = plan(deployment_mode=mode, routing_approvals=approval)
+                        manifest_path, apply_path = apply(manifest, "original", routing_approvals=approval)
+                        applied_receipt = apply_path
+                    planned = {row["root"]: row["private_operations"] for row in manifest["payload"]["projects"]}
+                    install, = (op for op in planned[str(batch.root)] if op["phase"] == "deploy")
+                    self.assertEqual(install["selector"], "project-rules")
+                    self.assertEqual(install["before_requirement"], {
+                        "kind": "phase-after", "phase": "apply", "resource_id": install["resource_id"],
+                    })
+                    self.assertFalse(any(op["phase"] == "deploy" for op in planned[str(retained_project)]))
+                    self.assertEqual(batch.agents.read_bytes(), b"\n")
+                    self.assertEqual((retained_project / "AGENTS.md").read_bytes(), b"User rules.\n\n")
+
+                    output = batch.evidence / "deployment.json"
+                    context = load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None, mode=mode,
+                        roots=projects, hooks_authorized=False,
+                    )
+                    retained = _result_index(load_document(applied_receipt.read_bytes(), "apply_receipt"))
+                    backup = Path(retained[install["resource_id"]]["backup_ref"]["path"])
+                    self.assertEqual(backup.read_bytes(), originals[batch.root])
+                    backup.write_bytes(b"Edited retained marker proof.\n")
+                    before = snapshot(base)
+                    with self.assertRaises(ContractError):
+                        execute_migration_deployment(context)
+                    self.assertEqual(snapshot(base), before)
+                    backup.write_bytes(originals[batch.root])
+                    batch.agents.write_bytes(b"User edit after marker removal.\n")
+                    before = snapshot(base)
+                    with self.assertRaises(ContractError):
+                        execute_migration_deployment(context)
+                    self.assertEqual(snapshot(base), before)
+                    batch.agents.write_bytes(b"\n")
+                    deployed, code = execute_migration_deployment(context)
+                    self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                    self.assertEqual(batch.agents.read_bytes(), PROJECT_AGENTS_TEMPLATE.read_bytes())
+                    self.assertEqual((retained_project / "AGENTS.md").read_bytes(), b"User rules.\n\n")
+                    verified, code = verify_migration(manifest_path, apply_path, output)
+                    self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+
     def test_migration_blocks_skill_writes_inside_retained_graph(self):
         from tests.test_sbtd_followup_batch import _focused_installation_templates
 

@@ -256,7 +256,32 @@ def archived_installation_references(
     _archived_skills_root(payload, skill_targets)
 
 
-def archived_installation_omissions(payload: Mapping[str, Any]) -> list[str]:
+def archived_onboard_self_installation(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Identify the exact rc.2 Onboard copy omitted because source equaled target."""
+    declaration = payload["deployment"]
+    if not declaration or (declaration["mode"], declaration["platform"]) != ("init", "codex"):
+        return None
+    copies = {
+        Path(op["target"]) for op in payload["shared_operations"]
+        if op["phase"] == "deploy" and op["change"]["kind"] == "copy-directory"
+    }
+    root = _archived_skills_root(payload, copies)
+    if root is None:
+        return None
+    name = "sbtd-workflow-onboard"
+    target = root / name
+    policy = archived_graft_policy_for(payload)
+    state = _ARCHIVED_SKILL_TREES.get(name)
+    if state is None or str(target) != str(Path(policy["path"]).parents[1]) or target in copies:
+        return None
+    return {
+        "path": str(target), "state": {"type": "directory", "checksum": state},
+    }
+
+
+def archived_installation_omissions(
+    payload: Mapping[str, Any], *, allow_self_install: bool = False,
+) -> list[str]:
     """Identify unprovable copy omissions in an already validated archive."""
     if payload["deployment"]["mode"] != "init":
         return []
@@ -265,6 +290,8 @@ def archived_installation_omissions(payload: Mapping[str, Any]) -> list[str]:
     root = _archived_skills_root(payload, skills)
     # rc.2's same-location filter did not seal alias paths. Current links
     # cannot prove that an omitted copy was unnecessary at deployment time.
+    if allow_self_install and (same_location := archived_onboard_self_installation(payload)) is not None:
+        skills.add(Path(same_location["path"]))
     omitted = [
         name for name in _ARCHIVED_SKILL_TREES
         if root is None or root / name not in skills
@@ -1638,6 +1665,8 @@ def _check_stage_payload(kind: str, payload: Mapping[str, Any]) -> None:
         _check_reference_states(report_refs)
         reconciliation = payload.get("reconciliation")
         if reconciliation is not None:
+            if any("publication" in result for results in groups for result in results):
+                _fail("semantic-violation", "current-state reconciliation has no native publication witness")
             cited_paths = [
                 reconciliation["manifest_ref"]["path"],
                 reconciliation["apply_receipt_ref"]["path"],
@@ -2728,11 +2757,19 @@ def _bind_resource_states_and_backups(
             )
             publication = result.get("publication")
             if publication is not None:
-                goal = projection
-                if operation["change"]["kind"] in {"copy-file", "copy-directory"}:
-                    goal = operation["change"]["source_ref"]["state"]
-                if publication["state"] != goal:
-                    _fail("binding-violation", "deployment publication differs from its declared output")
+                change = operation["change"]
+                if change["kind"] in {"copy-file", "copy-directory"}:
+                    valid_publication = publication["state"] == change["source_ref"]["state"]
+                elif phase == "apply" and (
+                    change["kind"] == "ensure-file-block"
+                    or (change["kind"] == "remove" and selector != "whole-resource"
+                        and operation["owner_kind"] in {"file", "markdown"})
+                ):
+                    valid_publication = publication["state"]["type"] == "file"
+                else:
+                    valid_publication = publication["state"] == projection
+                if not valid_publication:
+                    _fail("binding-violation", "native publication differs from its declared stage output")
             if projection is not None:
                 after = result["after"]
                 if result["status"] == "succeeded":
@@ -3219,7 +3256,7 @@ def _bind_verification(
         )
 
 
-def _deployment_publication_identity(info: os.stat_result) -> str:
+def _stage_publication_identity(info: os.stat_result) -> str:
     return _digest([info.st_dev, info.st_ino])
 
 
@@ -3234,15 +3271,43 @@ def _recovery_stage_state_proven(result: Mapping[str, Any]) -> bool:
     return result["before"] == result["after"]
 
 
+def _recovery_observation_boundaries(
+    deployment: Mapping[str, Any] | None, selected: set[str],
+) -> dict[str, Mapping[str, Any]]:
+    """Changed current-state rows are endpoints, not evidence of earlier writes."""
+    if deployment is None or deployment["payload"].get("reconciliation") is None:
+        return {}
+    return {
+        row["resource_id"]: row for row in _collect_stage_results(deployment["payload"]).values()
+        if row["before"] != row["after"] and selected.intersection(row["dependent_projects"])
+    }
+
+
+def _recovery_observation_exclusions(
+    boundaries: Mapping[str, Mapping[str, Any]], cleanup_results: Mapping[str, Any],
+) -> set[str]:
+    return {
+        rid for rid, boundary in boundaries.items()
+        if (row := cleanup_results.get(rid)) is None or row["status"] != "succeeded"
+        or row["before"] != boundary["after"] or row["before"] == row["after"] or row["backup_ref"] is None
+    }
+
+
+def _recovery_observation_risk(target: str) -> str:
+    return f"{target} has only current-state deployment evidence; recovery stops at that observation and preserves originals."
+
+
 def _check_recovery_goal(
     manifest_payload: Mapping[str, Any],
     payload: Mapping[str, Any],
     stage_results: Mapping[str, Mapping[str, Any]],
     dependents: Mapping[str, set[str]],
     resource_observations: Mapping[str, Mapping[str, Any]],
+    boundaries: Mapping[str, Mapping[str, Any]],
 ) -> None:
     selected = {project["root"] for project in payload["projects"]}
     required_resources = {rid for rid, roots in dependents.items() if roots & selected}
+    required_resources -= _recovery_observation_exclusions(boundaries, stage_results.get("cleanup", {}))
     resources = {entry["resource_id"]: entry for entry in payload["resources"]}
     if set(resources) != required_resources:
         _fail(
@@ -3268,11 +3333,14 @@ def _check_recovery_goal(
             )
             if resolved is not None:
                 initial[rid] = resolved
+    initial.update({rid: row["after"] for rid, row in boundaries.items() if rid in required_resources})
     latest = {rid: initial[rid] for rid in required_resources}
     required_steps: set[tuple[str, str]] = set()
     for phase in ("apply", "deploy", "verification", "cleanup"):
         for rid, result in stage_results.get(phase, {}).items():
             if rid not in required_resources:
+                continue
+            if rid in boundaries and phase != "cleanup":
                 continue
             before, after = result["before"], result["after"]
             if before is None or after is None:
@@ -3282,6 +3350,8 @@ def _check_recovery_goal(
                 )
             if not _recovery_stage_state_proven(result):
                 _fail("binding-violation", "a failed stage observation cannot authorize recovery")
+            if rid in boundaries and before != initial[rid]:
+                _fail("binding-violation", "cleanup inverse crosses an unproven deployment observation")
             latest[rid] = after
             if before == after:
                 continue
@@ -3298,6 +3368,8 @@ def _check_recovery_goal(
                 latest[rid] = state
 
     planned_steps = {(step["phase"], step["resource_id"]) for step in payload["steps"]}
+    if boundaries and not planned_steps:
+        _fail("binding-violation", "no independently proven recovery steps remain")
     if planned_steps != required_steps:
         _fail(
             "binding-violation",
@@ -3314,7 +3386,7 @@ def _check_recovery_goal(
             )
         if terminal[rid] != initial[rid]:
             _fail(
-                "binding-violation", "recovery chain does not reach its pre-apply state"
+                "binding-violation", "recovery chain does not reach its independently proven endpoint"
             )
 
 
@@ -3354,6 +3426,7 @@ def _bind_recovery_plan(
     stage_results: Mapping[str, Mapping[str, Any]],
     resource_observations: Mapping[str, Mapping[str, Any]],
     cleanup: Mapping[str, Any] | None = None,
+    deployment: Mapping[str, Any] | None = None,
 ) -> None:
     private, shared, dependents, identity = _declared_resources(manifest_payload)
     for root, resources in private.items():
@@ -3365,6 +3438,7 @@ def _bind_recovery_plan(
         _fail("binding-violation", "pre-cleanup recovery requires its version 2 cleanup receipt")
     manifest_roots = {project["root"] for project in manifest_payload["projects"]}
     selected = {project["root"] for project in payload["projects"]}
+    boundaries = {} if cleanup_only else _recovery_observation_boundaries(deployment, selected)
     if cleanup_only and selected != manifest_roots:
         _fail("binding-violation", "transition recovery must select the complete cleanup batch")
     if not selected <= manifest_roots:
@@ -3411,6 +3485,8 @@ def _bind_recovery_plan(
             )
     for step in payload["steps"]:
         rid = step["resource_id"]
+        if rid in boundaries and (step["phase"] != "cleanup" or step["restore_to"] != boundaries[rid]["after"]):
+            _fail("binding-violation", "a recovery inverse crosses an unproven deployment observation")
         if cleanup_only and step["phase"] != "cleanup":
             _fail("binding-violation", "transition recovery can only reverse non-Graft cleanup")
         declared = all_ops.get(rid, {}).get(step["phase"])
@@ -3476,8 +3552,12 @@ def _bind_recovery_plan(
             ):
                 _fail("binding-violation", "transition recovery changes the proven cleanup state or scope")
             return
+        if boundaries and payload["risks"] != [
+            _recovery_observation_risk(path) for path in sorted(identity[rid][1] for rid in boundaries)
+        ]:
+            _fail("binding-violation", "recovery plan must disclose each unproven deployment observation")
         _check_recovery_goal(
-            manifest_payload, payload, stage_results, dependents, resource_observations
+            manifest_payload, payload, stage_results, dependents, resource_observations, boundaries,
         )
 
 
@@ -3530,6 +3610,22 @@ def _bind_recovery_receipt(
             for path in protected_paths
         ):
             _fail("binding-violation", "recovery output overlaps a protected input")
+    if document["schema_version"] == 1:
+        boundaries = _recovery_observation_boundaries(
+            source_documents.get("deployment_evidence"), {project["root"] for project in payload["projects"]},
+        )
+        affected = {root for row in boundaries.values() for root in row["dependent_projects"]}
+        if any(project["root"] in affected and project["status"] not in {"blocked", "failed"} for project in payload["projects"]):
+            _fail("binding-violation", "recovery receipt cannot claim restoration across an unproven deployment observation")
+        if any(
+            result["resource_id"] in boundaries and (
+                result["phase"] != "cleanup" or (
+                    result["status"] == "succeeded" and result["after"] != boundaries[result["resource_id"]]["after"]
+                )
+            )
+            for result in payload["results"]
+        ):
+            _fail("binding-violation", "a recovery outcome crosses an unproven deployment observation")
     if plan_document is None:
         return
     if payload["plan_id"] != plan_document["plan_id"]:
@@ -3551,7 +3647,7 @@ def _bind_recovery_receipt(
     }
     for project in payload["projects"]:
         if project["root"] in excluded_projects and project["status"] not in {"failed", "blocked"}:
-            _fail("binding-violation", "recovery receipt cannot claim restoration of unresolved cleanup")
+            _fail("binding-violation", "recovery receipt cannot claim restoration across an unresolved stage")
         if project["status"] in {"restored", "already-complete"} and any(
             project[field] != plan_projects[project["root"]][field]
             for field in ("source_ref", "head")
@@ -4075,7 +4171,7 @@ def validate_declared_bindings(
     plan = supplied.get("recovery_plan")
     if plan is not None:
         _bind_recovery_plan(
-            manifest_payload, plan, stage_results, resource_observations, cleanup,
+            manifest_payload, plan, stage_results, resource_observations, cleanup, deployment,
         )
         _bind_input_evidence(plan["payload"]["input_evidence"], raw, evidence_documents)
     receipt = supplied.get("recovery_receipt")

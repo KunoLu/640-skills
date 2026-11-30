@@ -14,10 +14,10 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import onboard_contracts as contracts
 from onboard_contracts import ContractError, canonical_json_bytes
@@ -74,27 +74,38 @@ def _safe_directory(path: Path, label: str) -> Path:
     return path
 
 
-def require_project_git_scopes(roots: Iterable[Path], *, git: Path | None = None) -> None:
-    from onboard import _native_git_location, _smoke_git_config_scope
-
-    for root in roots:
-        selected = _safe_directory(root, "project root")
-        image = git if git is not None else _native_git_location(selected)[0]
-        if not _smoke_git_config_scope(selected, git=image):
-            _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
-
-
-def require_project_smoke_revisions(projects: Iterable[Mapping[str, Any]]) -> None:
-    """Recheck every sealed revision after the last project smoke."""
+def _select_batch_git(roots: tuple[Path, ...], *, git: Path | None = None) -> Path:
     from onboard import _native_git_location
+
+    if not roots:
+        _fail("scope-conflict", "bound smoke requires a selected project")
+    return _native_git_location(roots[0], git=git, other_roots=roots[1:])[0]
+
+
+def _require_project_git_scope(root: Path, *, git: Path) -> None:
+    from onboard import _smoke_git_config_scope
+
+    if not _smoke_git_config_scope(root, git=git):
+        _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
+
+
+def require_project_git_scopes(roots: Iterable[Path], *, git: Path | None = None) -> Path:
+    """Select once outside the whole batch, then preflight each repository."""
+    selected = tuple(_safe_directory(root, "project root") for root in roots)
+    image = _select_batch_git(selected, git=git)
+    for root in selected:
+        _require_project_git_scope(root, git=image)
+    return image
+
+
+def require_project_smoke_revisions(projects: Sequence[Mapping[str, Any]], *, git: Path) -> None:
+    """Recheck every sealed revision after the last project smoke."""
     from sbtd_migration import _project_revision
 
-    for project in projects:
-        root = Path(project["root"])
-        selected = _safe_directory(root, "project root")
-        git = _native_git_location(selected)[0]
-        require_project_git_scopes((selected,), git=git)
-        if _project_revision(selected, git=git) != (project["source_ref"], project["head"]):
+    roots = tuple(Path(project["root"]) for project in projects)
+    require_project_git_scopes(roots, git=git)
+    for root, project in zip(roots, projects, strict=True):
+        if _project_revision(root, git=git) != (project["source_ref"], project["head"]):
             _fail("revision-conflict", "a selected project revision changed before evidence publication")
 
 
@@ -113,11 +124,9 @@ def require_project_smoke_roots(roots: Iterable[Path]) -> None:
 
 
 def _source_identity(root: Path, *, git: Path) -> tuple[str, str | None]:
-    from onboard import _smoke_git_config_scope
     from sbtd_migration import _project_revision
 
-    if not _smoke_git_config_scope(root, git=git):
-        _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
+    _require_project_git_scope(root, git=git)
     if not os.path.lexists(root / ".git"):
         return "non-git", None
     branch, head = _project_revision(root, git=git)
@@ -155,14 +164,10 @@ def _child_environment(home: Path, git: Path, search_dir: Path) -> dict[str, str
     return environment
 
 
-def require_project_smoke_runtime(root: Path, private: Path) -> None:
+def require_project_smoke_runtime(private: Path, *, git: Path) -> None:
     """Prove the isolated check-projects interpreter matches the selected runtime."""
-    from onboard import _smoke_git_config_scope, _native_git_location
     from sbtd_migration import _PACKAGE
 
-    git, search_dir = _native_git_location(root)
-    if not _smoke_git_config_scope(root, git=git):
-        _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
     expected = _installed_runtime_versions()
 
     try:
@@ -177,7 +182,7 @@ def require_project_smoke_runtime(root: Path, private: Path) -> None:
                 str((_PACKAGE / "scripts").resolve()),
             ],
             cwd=private,
-            env=_child_environment(private, git, search_dir),
+            env=_child_environment(private, git, git.parent),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -275,9 +280,19 @@ def _predecessor_project(
     return matches[0]
 
 
+class _BoundSmoke(NamedTuple):
+    git: Path
+    retained_state: dict[str, Any] | None
+    manifest_id: str
+    apply_id: str
+    manifest_raw: bytes
+    apply_raw: bytes
+
+
 def _bound_smoke_context(
-    root: Path, manifest_path: Path, apply_path: Path, *, current: Mapping[str, str], git: Path,
-) -> tuple[dict[str, Any] | None, str, str, bytes, bytes]:
+    root: Path, manifest_path: Path, apply_path: Path, *,
+    current: Mapping[str, str] | None = None, git: Path | None = None,
+) -> _BoundSmoke:
     """Prove the retained tree for this fresh probe, not for historical report reads."""
     import sbtd_migration as migration
     from sbtd_deployment import reject_legacy_execution
@@ -292,9 +307,6 @@ def _bound_smoke_context(
     )
 
     selected = _safe_directory(Path(root), "project root")
-    from onboard import _smoke_git_config_scope
-    if not _smoke_git_config_scope(selected, git=git):
-        _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
     manifest_path, manifest, manifest_raw = _bound_document(manifest_path, "manifest")
     apply_path, applied, apply_raw = _bound_document(apply_path, "apply_receipt")
     contracts.validate_declared_bindings(
@@ -312,6 +324,7 @@ def _bound_smoke_context(
     ):
         _fail("missing-deployment-plan", "bound smoke requires an executable deployment declaration")
     reject_legacy_execution(payload)
+    current = _installed_runtime_versions() if current is None else current
     sealed = payload["tool_versions"]
     if sealed != current:
         predecessor, successor = migration._verified_runtime_pair()
@@ -329,6 +342,9 @@ def _bound_smoke_context(
     if len(projects) != 1:
         _fail("scope-conflict", "the manifest does not bind this exact project root")
     project = projects[0]
+    roots = tuple(_safe_directory(Path(item["root"]), "project root") for item in payload["projects"])
+    git = _select_batch_git(roots, git=git)
+    _require_project_git_scope(selected, git=git)
     if migration._project_revision(selected, git=git) != (project["source_ref"], project["head"]):
         _fail("revision-conflict", "the selected project revision changed after planning")
     tree = selected / ".trellis"
@@ -421,20 +437,14 @@ def _bound_smoke_context(
         _fail("state-conflict", "migration evidence changed during bound smoke validation")
     if snapshot(tree) != (state if state is not None else _ABSENT):
         _fail("state-conflict", "the retained tree changed during bound smoke validation")
-    return state, manifest["manifest_id"], applied["apply_id"], manifest_raw, apply_raw
+    return _BoundSmoke(git, state, manifest["manifest_id"], applied["apply_id"], manifest_raw, apply_raw)
 
 
 def bound_retained_tree(
     root: Path, manifest_path: Path, apply_path: Path, *, git: Path | None = None,
 ) -> dict[str, Any] | None:
     """Return the proven retained tree state, or None after proven followup cleanup."""
-    from onboard import _native_git_location
-
-    selected = Path(root)
-    image = git if git is not None else _native_git_location(selected)[0]
-    return _bound_smoke_context(
-        selected, manifest_path, apply_path, current=_installed_runtime_versions(), git=image,
-    )[0]
+    return _bound_smoke_context(root, manifest_path, apply_path, git=git).retained_state
 
 
 def require_retained_batch_trees(payload: Mapping[str, Any]) -> None:
@@ -453,6 +463,7 @@ def run_project_smoke(
     evidence_dir: Path,
     *,
     context_paths: tuple[Path, Path] | None = None,
+    git: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Run trusted check-projects and seal the closed projection. Raise on failure."""
     from onboard import _native_git_location
@@ -463,13 +474,16 @@ def run_project_smoke(
     vault = require_private_directory(_safe_directory(Path(evidence_dir), "evidence directory"))
     if selected == vault or selected.is_relative_to(vault) or vault.is_relative_to(selected):
         _fail("scope-conflict", "evidence directory must not overlap the project root")
-    git, search_dir = _native_git_location(selected)
     versions = _installed_runtime_versions()
     bound = (
         _bound_smoke_context(selected, *context_paths, current=versions, git=git)
         if context_paths is not None
         else None
     )
+    if bound is None:
+        git, search_dir = _native_git_location(selected, git=git)
+    else:
+        git, search_dir = bound.git, bound.git.parent
     source_ref, source_commit = _source_identity(selected, git=git)
     identity = versions["onboard"]
     started = datetime.now(timezone.utc)
@@ -479,7 +493,10 @@ def run_project_smoke(
         _fail("runtime-unavailable", "the installed check-projects command is not the sealed bootstrap")
     producer = (
         None if bound is None
-        else onboard_cli_smoke_producer(command, identity, bound[1], bound[2], context_bytes=bound[3:])
+        else onboard_cli_smoke_producer(
+            command, identity, bound.manifest_id, bound.apply_id,
+            context_bytes=(bound.manifest_raw, bound.apply_raw),
+        )
     )
     timed_out = False
     completed = None
@@ -510,10 +527,10 @@ def run_project_smoke(
     if bound is not None and context_paths is not None:
         from sbtd_migration_files import read_file
 
-        expected_state, _manifest_id, _apply_id, manifest_raw, apply_raw = bound
-        if read_file(context_paths[0]) != manifest_raw or read_file(context_paths[1]) != apply_raw:
+        if read_file(context_paths[0]) != bound.manifest_raw or read_file(context_paths[1]) != bound.apply_raw:
             _fail("state-conflict", "migration evidence changed during check-projects", 5)
-        if snapshot(selected / ".trellis") != (expected_state if expected_state is not None else _ABSENT):
+        expected_state = bound.retained_state if bound.retained_state is not None else _ABSENT
+        if snapshot(selected / ".trellis") != expected_state:
             _fail("state-conflict", "the retained tree changed during check-projects", 5)
     if completed.returncode != 0:
         _fail("state-conflict", "check-projects did not exit cleanly", 5)
@@ -548,8 +565,8 @@ def run_project_smoke(
     }
     expected_keys = _DOCUMENT_KEYS
     if bound is not None:
-        document["manifestId"] = bound[1]
-        document["applyId"] = bound[2]
+        document["manifestId"] = bound.manifest_id
+        document["applyId"] = bound.apply_id
         document["producer"] = producer
         expected_keys = _DOCUMENT_KEYS | {"manifestId", "applyId", "producer"}
     if set(document) != expected_keys or command != onboard_cli_smoke_command(selected, context_paths=context_paths):
@@ -572,7 +589,8 @@ def run_project_smoke(
         "- 此记录不是宿主事件验收，也不是业务 API 通过证明。\n"
     )
     if bound is not None and onboard_cli_smoke_producer(
-        command, identity, bound[1], bound[2], context_bytes=bound[3:]
+        command, identity, bound.manifest_id, bound.apply_id,
+        context_bytes=(bound.manifest_raw, bound.apply_raw),
     ) != producer:
         _fail("state-conflict", "the check-projects producer changed during execution", 5)
     if _source_identity(selected, git=git) != (source_ref, source_commit):

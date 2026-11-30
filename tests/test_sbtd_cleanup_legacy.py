@@ -219,7 +219,7 @@ def _read_darwin_fork(path: Path) -> bytes:
 
 
 @contextmanager
-def _linux_named_access_acl(path: Path):
+def _linux_named_access_acl(path: Path, *, default: bool = False):
     import struct
 
     named_uid = 65534 if os.geteuid() != 65534 else 65533
@@ -228,13 +228,16 @@ def _linux_named_access_acl(path: Path):
         struct.pack("<HHI", tag, mode, uid)
         for tag, mode, uid in ((1, 6, none), (2, 4, named_uid), (4, 4, none), (16, 4, none), (32, 0, none))
     )
-    with path.open("rb") as stream:
-        fd = stream.fileno()
-        os.setxattr(fd, "system.posix_acl_access", acl)
+    name = "system.posix_acl_default" if default else "system.posix_acl_access"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.setxattr(fd, name, acl)
         try:
             yield acl
         finally:
-            os.removexattr(fd, "system.posix_acl_access")
+            os.removexattr(fd, name)
+    finally:
+        os.close(fd)
 
 
 def _refuse_gitnexus_removal(path, expected, *, scope, **options):
@@ -783,6 +786,49 @@ class CleanupLegacyTests(unittest.TestCase):
                     self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
                     self.assertIn("preserved Graft registration", refused["reason"])
                     self.assertEqual(snapshot(fixture.base), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX launcher observation fixture")
+    def test_cleanup_preserves_unproven_launchers_in_selected_domains(self):
+        for source in ("codex-project", "omp-inherited", "late-alias"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                fixture = CleanupLegacyFixture(Path(directory))
+                tree = fixture.project / ".gitnexus"
+                launcher = tree / "index/sbtd_graft_entry.py"
+                launcher.write_bytes(b"never execute this fixture")
+                chosen = launcher
+                if source == "late-alias":
+                    chosen = fixture.home / "live-launcher.py"
+                    chosen.write_bytes(launcher.read_bytes())
+                if source == "omp-inherited":
+                    config = fixture.project / ".cursor/mcp.json"
+                    config.parent.mkdir()
+                    config.write_bytes(canonical_json_bytes({"mcpServers": {"user-owned": {
+                        "command": sys.executable, "args": ["./.gitnexus/index/sbtd_graft_entry.py", "mcp"],
+                    }}}))
+                else:
+                    config = fixture.project / ".codex/config.toml"
+                    config.parent.mkdir()
+                    arg = str(chosen) if source == "late-alias" else "./.gitnexus/index/sbtd_graft_entry.py"
+                    config.write_text(f'[mcp_servers.user-owned]\ncommand = "python3"\nargs = [{json.dumps(arg)}, "mcp"]\n')
+                raw = config.read_bytes()
+                preview, code = fixture.plan()
+                plan = Path(preview["cleanup_legacy"]["plan_path"])
+                if source == "late-alias":
+                    self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+                    chosen.unlink()
+                    chosen.symlink_to(launcher)
+                else:
+                    self.assertEqual((code, preview["status"]), (2, "blocked"), preview)
+                    self.assertIn("preserved registration", preview["reason"])
+                baseline = snapshot(fixture.project), snapshot(fixture.vault)
+                with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                    refused, code = fixture.apply(plan, preview["plan_id"])
+                lock.assert_not_called()
+                self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                self.assertIn("preserved registration", refused["reason"])
+                self.assertEqual((snapshot(fixture.project), snapshot(fixture.vault)), baseline)
+                self.assertEqual(config.read_bytes(), raw)
+                self.assertEqual(launcher.read_bytes(), b"never execute this fixture")
 
     def test_gitnexus_cleanup_cannot_delete_a_renamed_live_codex_registration(self):
         fixture = self.fixture
@@ -1550,6 +1596,109 @@ class CleanupLegacyTests(unittest.TestCase):
             self.assertNotIn("rollback_receipt_path", refused["cleanup_legacy"])
             self.assertEqual(member.read_bytes(), b"\x00db\xff")
             self.assertTrue(_read_darwin_fork(member).startswith(b"isolated extra data"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux directory ACLs")
+    def test_linux_cleanup_checks_tree_access_and_default_acls_and_restores_plain_tree(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+
+        fixture = self.fixture
+        tree = fixture.project / ".gitnexus"
+        member = tree / "index/db.bin"
+        member.chmod(0o640)
+        nested = member.parent
+        original = snapshot(tree)
+
+        for path, default in ((member, False), (nested, True)):
+            name = "system.posix_acl_default" if default else "system.posix_acl_access"
+            with self.subTest(path=path), _linux_named_access_acl(path, default=default) as acl:
+                before = snapshot(fixture.project)
+                preview, code = fixture.plan()
+                self.assertEqual((code, preview["status"]), (2, "blocked"), preview)
+                self.assertIn("POSIX ACL", preview["reason"])
+                self.assertEqual(snapshot(fixture.project), before)
+                self.assertEqual(os.getxattr(path, name), acl)
+        plan, plan_id = fixture.prepare()
+        with _linux_named_access_acl(nested, default=True) as acl:
+            before = snapshot(fixture.base)
+            with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                refused, code = fixture.apply(plan, plan_id)
+            lock.assert_not_called()
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+            self.assertEqual(snapshot(fixture.base), before)
+            self.assertEqual(os.getxattr(nested, "system.posix_acl_default"), acl)
+
+        applied, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        evidence = applied["cleanup_legacy"]
+        row = next(row for row in evidence["receipt"]["payload"]["results"] if row["path"] == str(tree))
+        backup = Path(row["backup_ref"]["path"]) / "index"
+
+        def rollback():
+            return rollback_cleanup_legacy(
+                plan, confirm_cleanup=plan_id, cleanup_receipt_path=Path(evidence["receipt_path"]),
+                environ=fixture.environ,
+            )
+
+        with _linux_named_access_acl(backup, default=True) as acl:
+            before = snapshot(fixture.base)
+            with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                refused, code = rollback()
+            lock.assert_not_called()
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+            self.assertEqual(snapshot(fixture.base), before)
+            self.assertEqual(os.getxattr(backup, "system.posix_acl_default"), acl)
+        restored, code = rollback()
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(snapshot(tree), original)
+        self.assertEqual(stat.S_IMODE(member.stat().st_mode), 0o640)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux directory ACLs")
+    def test_linux_cleanup_retains_acl_added_during_tree_withdrawal(self):
+        for resource in ("later-file", "private-capture", "nested-directory", "vendor-tree"):
+            with self.subTest(resource=resource), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                fixture = CleanupLegacyFixture(Path(directory))
+                tree = fixture.project / ".gitnexus"
+                first, later = tree / "index/00-first", tree / "index/db.bin"
+                first.write_bytes(b"approved first removal")
+                later.chmod(0o640)
+                protected = later.parent if resource == "nested-directory" else later
+                rename = os.rename
+
+                def after_capture(source, destination):
+                    rename(source, destination)
+                    if resource == "private-capture" and Path(source) == later:
+                        stack.enter_context(_linux_named_access_acl(Path(destination)))
+                    elif resource != "private-capture" and Path(source) == first:
+                        stack.enter_context(_linux_named_access_acl(protected, default=protected.is_dir()))
+
+                if resource == "vendor-tree":
+                    protected = fixture.project / ".trellis/nested"
+                    protected.mkdir(parents=True)
+                    (protected / "state").write_bytes(b"original vendor data")
+
+                    def execute(*args, before_execute, **kwargs):
+                        def after_backup():
+                            stack.enter_context(_linux_named_access_acl(protected, default=True))
+                            before_execute()
+
+                        return _fake_vendor_execute(*args, before_execute=after_backup, **kwargs)
+
+                    with _fake_vendor(execute=execute):
+                        plan, plan_id = fixture.prepare()
+                        failed, code = fixture.apply(plan, plan_id)
+                    self.assertTrue(first.exists())
+                    self.assertEqual((protected / "state").read_bytes(), b"original vendor data")
+                else:
+                    plan, plan_id = fixture.prepare()
+                    with mock.patch.object(os, "rename", side_effect=after_capture):
+                        failed, code = fixture.apply(plan, plan_id)
+                    self.assertFalse(first.exists())
+                    if resource != "nested-directory":
+                        self.assertEqual(later.read_bytes(), b"\x00db\xff")
+                self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+                acl = "system.posix_acl_default" if protected.is_dir() else "system.posix_acl_access"
+                self.assertTrue(os.getxattr(protected, acl))
+                self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
 
     @unittest.skipUnless(os.name == "posix", "POSIX mode fixture")
     def test_retry_rejects_mode_drift_in_completed_backup_before_next_write(self):

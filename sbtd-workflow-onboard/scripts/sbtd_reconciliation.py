@@ -267,7 +267,7 @@ def reconcile_deployment(
     )
     roots = [Path(project["root"]) for project in payload["projects"]]
     require_project_smoke_roots(roots)
-    require_project_git_scopes(roots)
+    smoke_git = require_project_git_scopes(roots)
     vault = Path(payload["backup_root"])
     applied_results = _result_index(applied)
     reserved = deployment._deployment_protected_paths(manifest, applied) | {
@@ -300,7 +300,7 @@ def reconcile_deployment(
     if zero_write:
         # A zero-write observation still has to prove its complete inherited
         # deployment set before creating any report evidence.
-        _validate_context(manifest_path, manifest, previous=applied)
+        _validate_context(manifest_path, manifest, previous=applied, git=smoke_git)
 
     from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement, approved_agents_provenance
 
@@ -335,13 +335,14 @@ def reconcile_deployment(
 
     deployment._require_apply_outcomes(manifest, applied_results, results, origin=origin)
     _refresh_followup_retirement(manifest)
-    require_project_smoke_runtime(roots[0], private)
+    require_project_smoke_runtime(private, git=smoke_git)
     reports, failed_smokes = deployment.run_completed_smokes(
         payload["projects"],
         operations,
         results,
         evidence_dirs=smoke_dirs,
         context_paths=(manifest_path, apply_path),
+        git=smoke_git,
     )
     for operation in operations:
         result = results[operation["resource_id"]]
@@ -381,12 +382,16 @@ def reconcile_deployment(
         apply_raw=apply_raw,
         context_paths=(manifest_path, apply_path),
         smoke_dirs=smoke_dirs,
+        smoke_git=smoke_git,
     )
     evidence = deployment._assemble_deployment_evidence(
         context, results, reports, failed_smokes=failed_smokes, reconciliation=reconciliation
     )
     # A smoke failure must not mask invalid lineage or another context refusal.
-    no_touch_refs = _validate_context(manifest_path, manifest, previous=applied, deployment=evidence)
+    require_project_git_scopes(roots, git=smoke_git)
+    no_touch_refs = _validate_context(
+        manifest_path, manifest, previous=applied, deployment=evidence, git=smoke_git,
+    )
     if evidence["payload"]["status"] != "succeeded":
         _fail(
             "report-acceptance",
@@ -410,7 +415,7 @@ def reconcile_deployment(
     if origin is not manifest:
         _check_source_backups(origin)
     _check_stage_backups({"apply": resolution["apply"], "deploy": _result_index(evidence)})
-    deployment._check_project_smoke_eligibility(payload)
+    deployment._check_project_smoke_eligibility(payload, applied_results)
     # These are sequential readbacks, not a transaction across the observed files.
     for operation in operations:
         if snapshot(Path(operation["target"])) != results[operation["resource_id"]]["after"]:
@@ -423,7 +428,7 @@ def reconcile_deployment(
             expected_before[operation["resource_id"]],
         )
     deployment._require_apply_outcomes(manifest, applied_results, results, origin=origin)
-    require_project_smoke_revisions(payload["projects"])
+    require_project_smoke_revisions(payload["projects"], git=smoke_git)
     for project in evidence["payload"]["projects"]:
         for reference in project["report_refs"]:
             if snapshot(Path(reference["path"])) != reference["state"]:

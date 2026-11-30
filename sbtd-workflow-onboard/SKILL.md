@@ -293,15 +293,17 @@ python scripts/onboard.py plan --action reset --platform codex --projects-root /
 python scripts/onboard.py reset --platform codex --projects-root /abs/one,/abs/two --yes
 ```
 
-For a live launcher in the selected Codex domain, explicitly select the affected OMP domain for observation too. If it still has a registration, stop and obtain its separate retirement receipt. Use a reviewed rc.3 copy for the preview and the confirmed reset:
+When Codex and OMP share a live launcher, retire each affected domain first. From a reviewed rc.3 copy, run `plan --action reset --retirement-only` for one `--platform` at a time, with that domain's evidence and private backup root. Review its `graftRetirement.confirmationId`, then run `reset --retirement-only` with the same selection, `--confirm-retirement` and `--yes`. Save the actual `retirementResult` plan and receipt paths for each domain. These steps leave the launcher installed.
 
 ```bash
-python -B scripts/onboard.py plan --action reset --platform codex --retirement-domain omp --projects-root /abs/one \
-  --retirement-backup-root /abs/private-vault --retirement-evidence /abs/private-vault/evidence.json --json
-# After reviewing the plan, set RETIREMENT_ID to graftRetirement.confirmationId.
-python -B scripts/onboard.py reset --platform codex --retirement-domain omp --projects-root /abs/one \
-  --retirement-backup-root /abs/private-vault --retirement-evidence /abs/private-vault/evidence.json \
-  --confirm-retirement "${RETIREMENT_ID:?}" --yes --json
+# Bash: set these four variables to the two pairs returned above.
+bindings=(--retirement-binding "${CODEX_PLAN:?}" "${CODEX_RECEIPT:?}"
+          --retirement-binding "${OMP_PLAN:?}" "${OMP_RECEIPT:?}")
+python -B scripts/onboard.py plan --action reset --platform codex --retirement-domain omp \
+  --projects-root /abs/one "${bindings[@]}" --json
+# Review this new preview, then set RETIREMENT_ID to its graftRetirement.confirmationId.
+python -B scripts/onboard.py reset --platform codex --retirement-domain omp \
+  --projects-root /abs/one "${bindings[@]}" --confirm-retirement "${RETIREMENT_ID:?}" --yes --json
 ```
 
 The preview does not write. `--confirm-retirement` must be the displayed digest. `--yes` alone does not authorize retirement. See [Host Wiring and Deployment](REFERENCE.md#codex-and-omp-wiring-and-deployment).

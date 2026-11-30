@@ -290,7 +290,11 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
     def test_versioned_cleanup_recovers_proven_sibling_without_touching_partial_vendor_tree(self) -> None:
-        self._released_batch_cleanup_after_native_hop(retained_package=True, partial_vendor=True)
+        self._released_batch_cleanup_after_native_hop(retained_package=True, partial_vendor="measured")
+
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
+    def test_versioned_cleanup_finalizes_unknown_receipt_and_recovers_proven_sibling(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, partial_vendor="unknown")
 
     @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
     def test_versioned_cleanup_recovers_proven_shared_skill_without_touching_partial_sibling(self) -> None:
@@ -301,7 +305,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         self._released_batch_cleanup_after_native_hop(retained_package=True)
 
     def _released_batch_cleanup_after_native_hop(
-        self, *, retained_package: bool, partial_vendor: bool = False, partial_shared: bool = False,
+        self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
         check_no_touch: bool = False,
     ) -> None:
         import onboard_contracts as contracts
@@ -776,46 +780,102 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         self.assertEqual(snapshot(installed), installed_after)
                         return
 
+                    second_tree = second_root / ".trellis"
+                    unknown_after = partial_vendor == "unknown"
+                    unknown_observation = False
+                    lstat = Path.lstat
+
+                    def deny_observation(path):
+                        if unknown_observation and path == second_tree:
+                            raise PermissionError("fixture cannot inspect the interrupted vendor tree")
+                        return lstat(path)
+
+                    def vendor_observation():
+                        return mock.patch.object(Path, "lstat", deny_observation) if unknown_after else nullcontext()
+
+                    prior_cleanup_paths = set(built["evidence"].glob("cleanup-*.json"))
+
                     def interrupt_second(root, prepared, backup_root):
+                        nonlocal unknown_observation
                         if root == second_root:
                             if partial_vendor:
-                                # Vendor reports an unresolved operation even
-                                # though the measured primary bytes still match.
+                                if unknown_after:
+                                    (second_tree / "workspace/dev01/journal-1.md").unlink()
+                                    unknown_observation = True
+                                # A vendor may report partial execution even
+                                # when the primary bytes remain unchanged.
                                 raise ContractError("vendor-uninstall-partial", "isolated unresolved vendor removal")
                             raise ContractError("write-failed", "fixture interruption before the second vendor write")
                         return _fake_execute_trellis_uninstall(root, prepared, backup_root)
 
-                    with _fake_vendor_adapter(execute=interrupt_second):
+                    with (
+                        _fake_vendor_adapter(execute=interrupt_second),
+                        vendor_observation(),
+                        interrupt_journal("ready") if unknown_after else nullcontext(),
+                    ):
                         code, partial = cleanup(checked_path, historical["verification_id"], *extra)
                     self.assertEqual((code, partial["status"]), (5, "failed"), partial)
-                    first_receipt = partial["migration"]["cleanup_receipt"]
+                    if unknown_after:
+                        self.assertIn("journal finalization failed", partial["reason"])
+                        first_path, = set(built["evidence"].glob("cleanup-*.json")) - prior_cleanup_paths
+                        first_receipt = load_document(first_path.read_bytes(), "cleanup_receipt")
+                    else:
+                        first_receipt = partial["migration"]["cleanup_receipt"]
+                        first_path = built["evidence"] / f"cleanup-{first_receipt['cleanup_id']}.json"
                     self.assertEqual(first_receipt["payload"]["cleanup_transition"], proof)
                     self.assertFalse((first_root / ".trellis").exists())
                     self.assertTrue((second_root / ".trellis").is_dir())
-                    first_path = built["evidence"] / f"cleanup-{first_receipt['cleanup_id']}.json"
                     if partial_vendor:
-                        second_tree = second_root / ".trellis"
                         second_before_recovery = snapshot(second_tree)
                         second_result, = next(row["private_results"] for row in first_receipt["payload"]["projects"] if row["root"] == str(second_root))
                         self.assertEqual(second_result["status"], "failed")
-                        self.assertEqual(second_result["after"], second_result["before"])
+                        self.assertEqual(second_result["after"], None if unknown_after else second_result["before"])
                         self.assertEqual(snapshot(Path(second_result["backup_ref"]["path"])), second_result["before"])
-                        with mock.patch("sbtd_cleanup_upgrade.cleanup_transition_gate", side_effect=AssertionError("unsafe retry acquired a writer lock")):
+                        if unknown_after:
+                            saved = first_path.read_bytes()
+                            pending = checkpoint()
+                            self.assertEqual(pending[1]["status"], "pending")
+                            resume = [*extra, "--cleanup-receipt", str(first_path)]
+                            with (
+                                vendor_observation(),
+                                mock.patch.object(migration, "_cleanup_resource", side_effect=AssertionError("cleanup was repeated")),
+                            ):
+                                first_tree.mkdir()
+                                refused_code, refused = cleanup(checked_path, historical["verification_id"], *resume)
+                                self.assertEqual((refused_code, refused["status"]), (2, "blocked"), refused)
+                                self.assertTrue(first_tree.is_dir())
+                                self.assertEqual(checkpoint(), pending)
+                                first_tree.rmdir()
+                                code, finalized = cleanup(checked_path, historical["verification_id"], *resume)
+                            self.assertEqual((code, finalized["status"]), (5, "failed"), finalized)
+                            self.assertEqual(finalized["migration"]["cleanup_receipt"], first_receipt)
+                            self.assertEqual(first_path.read_bytes(), saved)
+                            self.assertEqual(checkpoint()[1]["cleanup_hash"], snapshot(first_path)["checksum"])
+                            self.assertEqual(checkpoint()[1]["status"], "ready")
+                            self.assertEqual(set(built["evidence"].glob("cleanup-*.json")), {*prior_cleanup_paths, first_path})
+                            self.assertFalse(first_tree.exists())
+                            self.assertEqual(snapshot(second_tree), second_before_recovery)
+                        with (
+                            vendor_observation(),
+                            mock.patch("sbtd_cleanup_upgrade.cleanup_transition_gate", side_effect=AssertionError("unsafe retry acquired a writer lock")),
+                        ):
                             retry_code, refused = cleanup(checked_path, None, *hop, "--cleanup-receipt", str(first_path))
                         self.assertEqual((retry_code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
                         self.assertIn("unresolved cleanup", refused["reason"])
-                        plan_result, code = plan_recovery(
-                            built["manifest_path"], apply_receipt_path=built["apply_path"],
-                            deployment_evidence_path=built["deployment_path"], cleanup_receipt_path=first_path,
-                            verification_path=checked_path, cleanup_upgrade_plan_path=plan_path, cleanup_upgrade_receipt_path=receipt_path,
-                        )
+                        with vendor_observation():
+                            plan_result, code = plan_recovery(
+                                built["manifest_path"], apply_receipt_path=built["apply_path"],
+                                deployment_evidence_path=built["deployment_path"], cleanup_receipt_path=first_path,
+                                verification_path=checked_path, cleanup_upgrade_plan_path=plan_path, cleanup_upgrade_receipt_path=receipt_path,
+                            )
                         self.assertEqual((code, plan_result["status"]), (0, "planned"), plan_result)
                         inverse = plan_result["recovery"]["plan"]
                         self.assertEqual([row["target"] for row in inverse["payload"]["resources"]], [str(first_tree)])
                         self.assertTrue(any(str(second_tree) in risk for risk in inverse["payload"]["risks"]))
                         inverse_path = built["evidence"] / "partial-recovery.json"
                         save_document(inverse_path, inverse, private_root=built["evidence"])
-                        restored, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                        with vendor_observation():
+                            restored, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
                         self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
                         self.assertEqual(
                             {row["root"]: row["status"] for row in restored["projects"]},

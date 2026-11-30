@@ -80,6 +80,7 @@
 - 五个`sbtd_migration*.py`运行模块和三份migration资产仅可读取评估，不能在版本检查中执行真实迁移或变更原件；旧格式／所有权pin是兼容性依据，不随latest自动升级。检查plan/apply/verify实际接线、私有候选与原件、累计部分回执、Codex/OMP完整共享依赖和真实报告消费；不把合法fixture当作部署、cleanup或recovery已实现，不改原生报告schema，不写真实HOME/live automation。恢复成功只表示受管数据／配置按绑定回执 reconcile，不等于已退役 Trellis 可执行或可写，旧运行时 `runtime_readiness` 保持未验证；同一运行时部分回执重试不替代签名前驱—后继配对加完整成功回执的前驱接受；live 实际回执与独立隔离故障／恢复测试证据互不替代，不得把任一侧写成另一侧已通过。`sbtd_reconciliation.py` 同属只读评估范围：核对 `migration --phase reconcile` 的显式 `--yes` 同意门先于任何写入／smoke、历史证据路径真实缺失、输出全新不覆盖且二者位于原 manifest 私有目录、`payload.reconciliation` 的 `current-state`／`historical_execution: unknown` 标记、before 由保留原件证明而 after 为新鲜实测、不伪造历史退出码／成功事实／旧时间戳、写入仅限新鲜私有报告与新证据；后续标准 verify 的 `acceptance_basis: current-state` 与证据精确绑定且普通证据无标记仍有效。版本检查不得执行真实 reconcile 或 verify，不写入任何证据文件，不把 typed current-state 证据当作原进程已完成或 live 安装／清理授权。
 
 - 现态来源兼容性复核须区分纯契约的原始字节绑定与实际消费者的文件／血统校验：manifest/apply 引用必须是安全且摘要匹配的真实文件；观察者须属于 manifest 同运行时或精确验签的前驱→后继配对，不能接受反向／无关配对，也不能把历史观察者强制等同当前消费者。仅静态评估或隔离验证，不重封旧证据、不自动生成血统签名或安装运行时。
+- 现态可供验证，不单独授权恢复时删除或覆盖文件。按资源区分观察结果与独立写入凭证；没有凭证的文件保留，其他有凭证的操作不受此项影响。
 
 - 新跨运行时现态证据的 `observer_lineage` 须保留原始已验签授权，历史消费使用已安装受信公钥，不以当前配对文件替代历史授权，也不信任证据内嵌密钥；旧无证明记录不取得无条件放行。核对 verify 返回前及 cleanup 写前／发布前的来源复验，晚期漂移仍保留真实非成功累计结果，不丢失已发生操作。这些仅为兼容性影响检查，不授权重封、重新签名或真实清理。
 

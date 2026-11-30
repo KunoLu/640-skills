@@ -55,7 +55,7 @@ from onboard_arguments import (
 )
 from onboard_contracts import canonical_json_bytes
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
-from sbtd_project import StateInspection, TaskDataError, inspect_project_state, open_regular_file, project_metadata_path
+from sbtd_project import StateInspection, TaskDataError, _inspect_project_state, open_regular_file, project_metadata_path
 from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -696,9 +696,19 @@ def project_git_environment(
 
 def _native_git_location(
     root: Path, path: str | None = None, *, git: Path | None = None,
+    other_roots: tuple[Path, ...] | None = None,
 ) -> tuple[Path, Path]:
-    """Return the native image and the search directory containing its git alias."""
+    """Return a native image and alias directory, or recheck a fixed image."""
     from onboard_contracts import _path_contains
+
+    scopes = (root, *(other_roots or ()))
+
+    def project_path(candidate: Path) -> bool:
+        return any(
+            (other_roots is not None and candidate.parts[:len(scope.parts)] == scope.parts)
+            or _path_contains(str(scope), str(candidate))
+            for scope in scopes
+        )
 
     name = "git.exe" if os.name == "nt" else "git"
     native = {
@@ -708,10 +718,13 @@ def _native_git_location(
         b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
     }
 
-    def accepted(candidate: Path) -> Path | None:
+    def accepted(candidate: Path, *, pinned: bool = False) -> Path | None:
         try:
             image = candidate.resolve(strict=True)
-            if not os.access(image, os.X_OK) or _path_contains(str(root), str(image)):
+            # A pin names the already resolved image, not a new PATH alias.
+            if pinned and str(image) != str(candidate):
+                return None
+            if project_path(image) or not os.access(image, os.X_OK):
                 return None
             if not image.is_file():
                 return None
@@ -730,7 +743,7 @@ def _native_git_location(
         pinned = os.environ.get("SBTD_SMOKE_GIT")
         git = Path(pinned) if pinned else None
     if git is not None:
-        image = accepted(Path(git))
+        image = accepted(git, pinned=True)
         if image is None:
             raise FileNotFoundError("the pinned Git executable is not a trusted native Git")
         return image, image.parent
@@ -741,7 +754,7 @@ def _native_git_location(
         directories.extend(("/usr/bin", "/bin"))
     for directory in directories:
         folder = Path(directory)
-        if not folder.is_absolute() or _path_contains(str(root), str(folder)):
+        if not folder.is_absolute() or project_path(folder):
             continue
         image = accepted(folder / name)
         if image is not None:
@@ -2981,7 +2994,9 @@ def _smoke_git_config_scope(root: Path, *, git: Path | None = None) -> bool:
                         (str(image), "config", "--no-includes", "--file", "-", "--name-only",
                          "--get-regexp", r"^(include\.path|includeif\..*\.path)$"),
                         stdin=config, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        cwd=image.parent, env=project_git_environment(smoke=True), check=False, timeout=10,
+                        cwd=image.parent,
+                        env={**project_git_environment(smoke=True), "PATH": str(image.parent)},
+                        check=False, timeout=10,
                     )
                 if checked.returncode != 1:  # 1 alone means no include directive matched.
                     return False
@@ -6876,13 +6891,13 @@ def inspect_project_setup(
     project_root: Path, skip_agents: bool, *, migration_context: tuple[Path, Path] | None = None
 ) -> StateInspection:
     git = None
-    if migration_context is not None or os.environ.get("SBTD_PROJECT_SMOKE") == "1":
+    if migration_context is None and os.environ.get("SBTD_PROJECT_SMOKE") == "1":
         try:
             git, _ = _native_git_location(project_root)
         except OSError:
             from sbtd_project import unavailable_project_git
             return unavailable_project_git()
-    inspection = inspect_project_state(project_root, migration_context=migration_context, git=git)
+    inspection, git = _inspect_project_state(project_root, migration_context=migration_context, git=git)
     if inspection["status"] == "success":
         scratch = None
         if os.environ.get("SBTD_PROJECT_SMOKE") == "1":
@@ -8029,7 +8044,13 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if developer_plan is not None:
         plan_payload["developerPlan"] = developer_plan
 
-    project_rules = tuple(root / "AGENTS.md" for root in resolve_project_roots(args))
+    bindings = retirement.get("launcherRetirements", []) if retirement else []
+    if bindings:
+        from sbtd_onboard_retirement import bound_project_rules
+
+        project_rules = bound_project_rules(bindings)
+    else:
+        project_rules = tuple(root / "AGENTS.md" for root in resolve_project_roots(args))
 
     def project_agents_error() -> str | None:
         try:
@@ -8042,7 +8063,6 @@ def run(mode: str, args: argparse.Namespace) -> int:
         return None
 
     preflight_error = project_agents_error() if mode != "reset" else None
-    bindings = retirement.get("launcherRetirements", []) if retirement else []
     if planned_action in {"init", "init-projects"}:
         from sbtd_launcher_retirement import require_launcher_retirements
 

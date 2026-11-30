@@ -9,6 +9,8 @@ from onboard_contracts import ContractError
 from sbtd_cleanup_targets import strict_json_object
 from sbtd_migration_files import read_file, save_document, snapshot
 
+INSTALLER_WRITE_CONTRACT = 1
+
 
 def _input_path(value: str) -> Path:
     try:

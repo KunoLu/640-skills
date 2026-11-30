@@ -113,6 +113,19 @@ class ReconciliationShapeTests(ReconciledCase):
         self.assertEqual(reconciliation["historical_execution"], "unknown")
         self.assertEqual(validated["deployment_id"], self.evidence["deployment_id"])
 
+    def test_observation_cannot_embed_a_native_publication_claim(self):
+        def forge(payload):
+            row = payload["projects"][0]["private_results"][0]
+            payload["status"] = "failed"
+            payload["projects"][0].update(status="failed", reason="fixture failure", nextStep="Inspect the receipt.")
+            row.update(status="failed", error="fixture failure", publication={
+                "state": row["after"], "identity": fixtures.digest_number(987),
+            })
+
+        with self.assertRaises(ContractError) as denied:
+            reseal("deployment_evidence", self.evidence, forge)
+        self.assertIn("no native publication witness", denied.exception.message)
+
     def test_provenance_kind_cannot_claim_execution(self):
         with self.assertRaises(ContractError):
             reseal(
@@ -417,6 +430,37 @@ class ReconciliationBindingTests(ReconciledCase):
         with self.assertRaises(ContractError):
             contracts.seal_document("verification", payload)
 
+    @staticmethod
+    def _bind_resource_operations(payload):
+        for row in payload["resources"]:
+            row["operation_ids"] = [
+                op for step in payload["steps"] if step["resource_id"] == row["resource_id"]
+                for op in step["operation_ids"]
+            ]
+
+    def test_unchanged_observation_keeps_independently_proven_apply_inverses(self):
+        def unchanged(payload):
+            for row in payload["shared_results"] + [row for project in payload["projects"] for row in project["private_results"]]:
+                row["after"] = row["before"]
+
+        observed = reseal("deployment_evidence", self.evidence, unchanged)
+        payload = copy.deepcopy(fixtures.build_fixture_family()["recovery_plan"]["payload"])
+        payload["input_evidence"]["deployment_evidence"]["state"]["checksum"] = fixtures.raw_digest_of(observed)
+        payload["input_evidence"]["cleanup_receipt"] = None
+        payload["steps"] = [
+            {**step, "depends_on": []} for step in payload["steps"] if step["phase"] == "apply"
+        ]
+        payload["shared_operation_ids"] = [fixtures.operations_of("s1")["apply"]["operation_id"]]
+        after_apply = {step["resource_id"]: step["expected_current"] for step in payload["steps"]}
+        for row in payload["resources"]:
+            row["state"] = after_apply[row["resource_id"]]
+        self._bind_resource_operations(payload)
+        plan = contracts.seal_document("recovery_plan", payload)
+        supplied = self.bind({
+            "apply_receipt": self.apply_receipt, "deployment_evidence": observed, "recovery_plan": plan,
+        }, raw_map(self.manifest, self.apply_receipt, observed))
+        self.assertEqual(supplied["recovery_plan"], plan)
+
     def test_full_chain_consumes_reconciled_evidence_coherently(self):
         verification = verification_over(
             self.manifest, self.apply_receipt, self.evidence, marked=True
@@ -424,14 +468,37 @@ class ReconciliationBindingTests(ReconciledCase):
         cleanup = fixtures.build_cleanup_receipt(
             self.manifest, self.apply_receipt, self.evidence, verification
         )
-        plan = fixtures.build_recovery_plan(
-            self.manifest, self.apply_receipt, self.evidence, cleanup
+        original_plan = fixtures.build_recovery_plan(
+            self.manifest, self.apply_receipt, self.evidence, cleanup,
         )
-        receipt = fixtures.build_recovery_receipt(
-            self.manifest, self.apply_receipt, self.evidence, cleanup, plan
-        )
+        changed_keys = ("r1", "r3", "s1")
+        changed = {fixtures.resource_id_of(key) for key in changed_keys}
+        payload = copy.deepcopy(original_plan["payload"])
+        payload["risks"] = [
+            f"{path} has only current-state deployment evidence; recovery stops at that observation and preserves originals."
+            for path in sorted(fixtures.RESOURCES[key][1] for key in changed_keys)
+        ]
+        payload["steps"] = [
+            step for step in payload["steps"] if step["resource_id"] not in changed or step["phase"] == "cleanup"
+        ]
+        payload["shared_operation_ids"] = fixtures.build_recovery_step(
+            "s1", "cleanup", self.manifest["manifest_id"], [],
+        )["operation_ids"]
+        self._bind_resource_operations(payload)
+        plan = contracts.seal_document("recovery_plan", payload)
+        result = fixtures.build_recovery_receipt_payload(self.manifest, self.apply_receipt, self.evidence, cleanup, plan)
+        result.update(status="blocked", reason="Current-state deployment effects remain unproven.")
+        for project in result["projects"]:
+            project.update(status="blocked", reason=result["reason"], nextStep="Preserve the originals.")
+        receipt = contracts.seal_document("recovery_receipt", result)
         raw = raw_map(self.manifest, self.apply_receipt, self.evidence)
         raw["cleanup_receipt"] = fixtures.raw_bytes_of(cleanup)
+        with self.assertRaises(ContractError) as unsafe:
+            self.bind({
+                "apply_receipt": self.apply_receipt, "deployment_evidence": self.evidence,
+                "verification": verification, "cleanup_receipt": cleanup, "recovery_plan": original_plan,
+            }, raw)
+        self.assertIn("crosses an unproven deployment observation", unsafe.exception.message)
         supplied = self.bind(
             {
                 "apply_receipt": self.apply_receipt,

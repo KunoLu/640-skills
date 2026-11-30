@@ -12,9 +12,8 @@ _WORKFLOW_VALIDATORS = {
 }
 
 
-def _legacy_read_only(mode: str, args: list[str]) -> bool:
+def _legacy_read_only(mode: str, options: list[str]) -> bool:
     # The released parser honors exact phase tokens and rejects duplicates.
-    options = args[:args.index("--")] if "--" in args else args
     if "-h" in options or "--help" in options:
         return True
     phase = _selected_phase(options)
@@ -52,13 +51,22 @@ def _has_write_contract(script: Path) -> bool:
 
 
 def main() -> int:
-    source, mode, *args = sys.argv[1:]
-    if mode != "setup" and _legacy_read_only(mode, args):
+    source, mode, *options = sys.argv[1:]
+    if "--" in options:
+        options = options[:options.index("--")]
+    if mode != "setup" and _legacy_read_only(mode, options):
         return 0
     script = Path(source).resolve()
     validators = _WORKFLOW_VALIDATORS.get(mode, ())
-    if mode == "migration" and _selected_phase(args) == "reconcile":
+    if mode == "migration" and _selected_phase(options) == "reconcile":
         validators += ("sbtd_reconciliation.py",)
+    if mode == "recovery":
+        names = {option.partition("=")[0] for option in options}
+        validators = (
+            ("sbtd_upgrade_cli.py", "sbtd_upgrade.py")
+            if names & {"--upgrade-plan", "--upgrade-recovery-plan"}
+            else ("sbtd_recovery.py",)
+        )
     try:
         compatible = _has_write_contract(script) and all(
             _has_write_contract(script.with_name(name)) for name in validators

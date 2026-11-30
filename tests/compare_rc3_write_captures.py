@@ -294,9 +294,8 @@ def installed_delta(old, new, old_source, new_source):
         path = PACKAGE if relative == "." else prefix + relative
         require(old.get(path) == source_before and new.get(path) == source_after,
                 f"installed difference does not match its source delta: {path}")
-        if relative in TEMPLATE_EDITS and source_before is not None and source_after is not None:
-            # Source rule bodies are independently checked before execution.
-            same(old[path][:3], new[path][:3], f"installed rule metadata: {path}")
+        if source_before is not None and source_after is not None:
+            same(source_before[:3], source_after[:3], f"retained package path type, mode and owner: {path}")
         # Keep the verified change explicit in the two compared inventories,
         # including which exact source path and states explain it.
         bound = ["<versioned source>", source_before, source_after]

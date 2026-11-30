@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -253,10 +253,10 @@ def _declare_approved_agents(
     private: dict[str, list[dict[str, Any]]],
     *,
     check_live: bool,
-) -> None:
-    """Seal the signed candidate and the projected body digest. No write."""
+) -> Mapping[str, Any]:
+    """Seal approvals and return the authenticated original project declarations."""
     if payload.get("followup") is not None:
-        return
+        return payload
     from sbtd_migration_plan import (
         _routing_rows,
         approved_agents_provenance,
@@ -265,7 +265,7 @@ def _declare_approved_agents(
 
     origin, bodies = approved_agents_provenance({"payload": payload})
     if not bodies:
-        return
+        return origin["payload"]
     projects = {project["root"]: project for project in payload["projects"]}
     for _place, root, operation in _routing_rows(origin["payload"]):
         if operation["ownership"].get("role") != "demo-project":
@@ -339,6 +339,7 @@ def _declare_approved_agents(
                 "dependent_projects": [str(root)],
             }
         )
+    return origin["payload"]
 
 
 def _project_agents_present(target: Path) -> bool:
@@ -348,18 +349,58 @@ def _project_agents_present(target: Path) -> bool:
     return info is not None
 
 
+def _blank_marker_result(
+    operation: Mapping[str, Any], applied: Mapping[str, Any] | None,
+) -> bool:
+    from sbtd_migration import _marker_bounds
+
+    ownership = operation["ownership"]
+    requirement = operation["before_requirement"]
+    if (
+        operation["phase"] != "apply" or operation["owner_kind"] != "markdown"
+        or operation["selector"] != "trellis-block" or operation["change"] != {"kind": "remove"}
+        or ownership["kind"] != "managed-marker" or ownership["marker"] != "TRELLIS"
+        or requirement["kind"] != "state" or requirement["state"]["type"] != "file"
+        or ownership["reference"] != {"path": operation["target"], "state": requirement["state"]}
+    ):
+        return False
+    original = ownership["reference"]
+    completed = applied is not None and applied["status"] == "succeeded"
+    if completed:
+        original = applied["backup_ref"]
+        if (
+            original is None or applied["before"] != requirement["state"]
+            or original["state"] != requirement["state"]
+            or applied["operation_ids"] != [operation["operation_id"]]
+        ):
+            _fail("original-unavailable", "the marker removal lacks its exact retained original", 3)
+    try:
+        text = read_file(Path(original["path"]), original["state"]).decode("utf-8")
+        left, right = _marker_bounds(text, "TRELLIS")
+    except (UnicodeError, ValueError):
+        _fail("invalid-config", "the original project AGENTS marker cannot be inspected")
+    remaining = text[:left] + text[right:]
+    if remaining.strip():
+        return False
+    if completed and applied["after"] != {"type": "file", "checksum": hashlib.sha256(remaining.encode()).hexdigest()}:
+        _fail("state-conflict", "the applied project AGENTS differs from its proven blank marker result")
+    return True
+
+
 def _declare_project_agents(
     payload: Mapping[str, Any],
     private: dict[str, list[dict[str, Any]]],
     *,
     check_live: bool,
+    applied: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
-    _declare_approved_agents(payload, private, check_live=check_live)
+    origin = _declare_approved_agents(payload, private, check_live=check_live)
     from sbtd_migration_plan import _operation, _project_template_reference, _state_requirement
 
     inherited = {
-        result["resource_id"] for result in (payload.get("successor") or {}).get("apply_results", ())
+        result["resource_id"]: result for result in (payload.get("successor") or {}).get("apply_results", ())
     }
+    original_operations = {project["root"]: project["private_operations"] for project in origin["projects"]}
     source = None
     followup = payload.get("followup") is not None
     for project in payload["projects"]:
@@ -369,22 +410,29 @@ def _declare_project_agents(
         if followup or private[root] or project.get("agents_no_touch") is not None:
             continue
         operations = [op for op in project["private_operations"] if op["target"] == str(target)]
-        if (
-            contracts.resource_id("markdown", str(target)) in inherited
-            or any(op["phase"] != "deploy" for op in operations)
-        ):
-            continue
-        # An existing declaration seals absence; later phases may see its
-        # installed output. A missing declaration needs a live absence check.
-        if (check_live or not operations) and present:
-            continue
+        resource = contracts.resource_id("markdown", str(target))
+        before_operations = [
+            op for op in original_operations.get(root, ())
+            if op["target"] == str(target) and op["phase"] != "deploy"
+        ]
+        if before_operations or resource in inherited:
+            outcome = inherited.get(resource) or (applied or {}).get(resource)
+            if len(before_operations) != 1 or not _blank_marker_result(before_operations[0], outcome):
+                continue
+            requirement = {"kind": "phase-after", "phase": "apply", "resource_id": resource}
+        else:
+            # A declaration seals absence; after the write only undeclared
+            # targets need a fresh presence decision.
+            if (check_live or not operations) and present:
+                continue
+            requirement = _state_requirement(_ABSENT)
         if source is None:
             source = _project_template_reference(None)
         private[root].append(_operation(
             "deploy", "markdown", target, "project-rules",
             {"kind": "copy-file", "source_ref": source},
             {"kind": "template-source", "reference": source},
-            _state_requirement(_ABSENT), [root],
+            requirement, [root],
         ))
 
 
@@ -512,7 +560,7 @@ def execute_resource(
         if isinstance(error, contracts.ContractError) and error.code == _LAUNCHER_DEPENDENCY[0]:
             result["error"] = _LAUNCHER_DEPENDENCY[1]
         if published is not None:
-            result["publication"] = {"state": goal, "identity": contracts._deployment_publication_identity(published)}
+            result["publication"] = {"state": goal, "identity": contracts._stage_publication_identity(published)}
         try:
             after = snapshot(target)
             # An exception-path observation diagnoses drift; it does not prove a write.
@@ -948,6 +996,8 @@ def _cleanup_safe_input_drift(
     sealed: Sequence[Mapping[str, Any]],
     discovered: Sequence[Mapping[str, Any]],
     stage_results: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    excluded_cleanup_targets: Collection[Path] = (),
 ) -> list[dict[str, Any]]:
     """Recognize only drift provably irrelevant to the cleanup phase.
 
@@ -990,6 +1040,8 @@ def _cleanup_safe_input_drift(
       executor instead. Project roots themselves stay protected only by
       exact identity: the vendor footprint, not coarse root descent,
       decides which project-local paths participate.
+      An unresolved v2 target is never re-planned for publication or
+      recovery; its sealed footprint is that target, still protected above.
     - Plan, backup and recovery: the cleanup plan derives from the sealed
       operations and the bound verification candidates, backups and stage
       receipts — never from deployment-discovery inputs; receipt-proven
@@ -1040,7 +1092,7 @@ def _cleanup_safe_input_drift(
                 "the cleanup dependency scope carries an unknown target kind",
             )
         target = Path(operation["target"])
-        if target.name == _LEGACY_TREE and target.parent in roots:
+        if target.name == _LEGACY_TREE and target.parent in roots and target not in excluded_cleanup_targets:
             retirements.append((operation, target))
     if retirements:
         from sbtd_trellis_uninstall import prepare_trellis_uninstall
@@ -1101,11 +1153,13 @@ def _cleanup_safe_input_drift(
     return ignored
 
 
-def _check_project_agents_declarations(payload: Mapping[str, Any]) -> None:
+def _check_project_agents_declarations(
+    payload: Mapping[str, Any], applied: Mapping[str, Mapping[str, Any]] | None,
+) -> None:
     expected: dict[str, list[dict[str, Any]]] = {
         project["root"]: [] for project in payload["projects"]
     }
-    _declare_project_agents(payload, expected, check_live=False)
+    _declare_project_agents(payload, expected, check_live=False, applied=applied)
     for project in payload["projects"]:
         actual = [
             operation
@@ -1170,6 +1224,7 @@ def validate_deployment_declarations(
     cleanup_only: bool = False,
     readonly_legacy: bool = False,
     archived_no_touch_package: Path | None = None,
+    excluded_cleanup_targets: Collection[Path] = (),
 ) -> list[dict[str, Any]] | None:
     """Re-derive the closed deploy write set without trusting a resealed list.
 
@@ -1254,6 +1309,7 @@ def validate_deployment_declarations(
                 if declaration["inputs"] != discovered["inputs"]:
                     ignored = _cleanup_safe_input_drift(
                         payload, declaration["inputs"], discovered["inputs"], stage_results,
+                        excluded_cleanup_targets=excluded_cleanup_targets,
                     )
         return ignored if cleanup_only else None
     platform = _deployment_platform(declaration, shared=bool(shared_deploy))
@@ -1261,7 +1317,7 @@ def validate_deployment_declarations(
         reject_legacy_execution(payload)
     _require_deploy_targets_outside_history(roots, (Path(op["target"]) for op in all_deploy))
     # Even a zero-write deployment cannot omit a signed or required template install.
-    _check_project_agents_declarations(payload)
+    _check_project_agents_declarations(payload, (stage_results or {}).get("apply"))
     shared = shared_deploy
     if not shared:
         if payload["shared_operations"]:
@@ -1339,6 +1395,7 @@ class DeploymentContext:
     apply_raw: bytes
     context_paths: tuple[Path, Path]
     smoke_dirs: dict[str, Path]
+    smoke_git: Path
     no_touch_refs: tuple[Mapping[str, Any], ...] = ()
 
 
@@ -1561,7 +1618,7 @@ def load_deployment_context(
     if mode == "init-projects":
         _require_project_only_evidence_name(output_path, private)
     from sbtd_deployment_smoke import require_project_git_scopes
-    require_project_git_scopes(roots)
+    smoke_git = require_project_git_scopes(roots)
     managed = _deployment_protected_paths(manifest, applied, previous)
     protected = _protected_followup_ancestry(manifest)
     evidence_inputs = {manifest_path, apply_path}
@@ -1587,7 +1644,9 @@ def load_deployment_context(
     if snapshot(output_path) != _ABSENT:
         _fail("state-conflict", "the deployment evidence target already exists")
     try:
-        no_touch_refs = _validate_context(manifest_path, manifest, previous=applied, deployment=previous)
+        no_touch_refs = _validate_context(
+            manifest_path, manifest, previous=applied, deployment=previous, git=smoke_git,
+        )
         _check_source_backups(manifest)
     except contracts.ContractError as error:
         if error.code != "approved-routing-drift":
@@ -1639,6 +1698,7 @@ def load_deployment_context(
         apply_raw,
         (manifest_path, apply_path),
         smoke_dirs,
+        smoke_git,
         no_touch_refs,
     )
 
@@ -1857,10 +1917,12 @@ def _check_deployment_ignore_protection(payload: Mapping[str, Any]) -> None:
                 _fail("state-conflict", "required project ignore protection is no longer present")
 
 
-def _check_project_smoke_eligibility(payload: Mapping[str, Any]) -> None:
+def _check_project_smoke_eligibility(
+    payload: Mapping[str, Any], applied: Mapping[str, Mapping[str, Any]],
+) -> None:
     from sbtd_deployment_smoke import require_retained_batch_trees
 
-    _check_project_agents_declarations(payload)
+    _check_project_agents_declarations(payload, applied)
     for project in payload["projects"]:
         if not any(op["phase"] == "deploy" for op in project["private_operations"]):
             if not _project_agents_present(Path(project["root"]) / "AGENTS.md"):
@@ -1945,7 +2007,7 @@ def save_deployment_evidence(
         _check_source_backups(manifest)
         _check_deployment_apply_originals(manifest, applied_results)
         _check_stage_backups({"deploy": results})
-    _check_project_smoke_eligibility(payload)
+    _check_project_smoke_eligibility(payload, applied_results)
     if provenance or has_success:
         for operation in contracts._manifest_operations(payload):
             if operation["phase"] != "deploy":
@@ -1955,7 +2017,7 @@ def save_deployment_evidence(
                 continue
             _check_reference({"path": operation["target"], "state": observed["after"]})
         if has_success:
-            require_project_smoke_revisions(payload["projects"])
+            require_project_smoke_revisions(payload["projects"], git=context.smoke_git)
             _require_apply_outcomes(manifest, applied_results, results)
         for project in evidence["payload"]["projects"]:
             for reference in project["report_refs"]:
@@ -1983,11 +2045,12 @@ def collect_project_smoke(
     evidence_dir: Path,
     *,
     context_paths: tuple[Path, Path],
+    git: Path,
 ) -> list[dict[str, Any]]:
     """Fresh local check. Empty refs are failure, not success."""
     from sbtd_deployment_smoke import run_project_smoke
 
-    refs = run_project_smoke(root, evidence_dir, context_paths=context_paths)
+    refs = run_project_smoke(root, evidence_dir, context_paths=context_paths, git=git)
     if not isinstance(refs, list) or len(refs) != 2:
         _fail(
             "report-acceptance",
@@ -2071,6 +2134,7 @@ def run_completed_smokes(
     *,
     evidence_dirs: Mapping[str, Path],
     context_paths: tuple[Path, Path],
+    git: Path,
     previous_reports: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
     """Fresh smoke for completed roots only. Successful fresh refs replace prior refs.
@@ -2090,7 +2154,7 @@ def run_completed_smokes(
             require_private_directory(evidence_dir.parent, create=True)
             require_private_directory(evidence_dir, create=True)
             fresh = collect_project_smoke(
-                Path(root), evidence_dir, context_paths=context_paths
+                Path(root), evidence_dir, context_paths=context_paths, git=git,
             )
         except (contracts.ContractError, OSError, RuntimeError, ValueError, ImportError):
             failed.add(root)
@@ -2365,8 +2429,8 @@ def execute_migration_deployment(
     if not carry_observer_reports:
         from sbtd_deployment_smoke import require_project_git_scopes, require_project_smoke_runtime
 
-        require_project_git_scopes(Path(project["root"]) for project in projects[1:])
-        require_project_smoke_runtime(Path(projects[0]["root"]), context.manifest_path.parent)
+        require_project_git_scopes((Path(project["root"]) for project in projects), git=context.smoke_git)
+        require_project_smoke_runtime(context.manifest_path.parent, git=context.smoke_git)
     _refresh_followup_retirement(manifest)
     pending = [
         operation for operation in operations
@@ -2402,8 +2466,8 @@ def execute_migration_deployment(
             _require_followup_launcher_dependencies_clear(payload, (target,))
         require_publication_clear()
 
-    _check_project_smoke_eligibility(payload)
     applied_results = _result_index(context.applied)
+    _check_project_smoke_eligibility(payload, applied_results)
     _check_source_backups(manifest)
     _check_deployment_apply_originals(manifest, applied_results)
     _require_apply_outcomes(manifest, applied_results, prior)
@@ -2449,6 +2513,7 @@ def execute_migration_deployment(
             evidence_dirs=context.smoke_dirs,
             previous_reports=previous_reports,
             context_paths=context.context_paths,
+            git=context.smoke_git,
         )
     try:
         production = save_deployment_evidence(

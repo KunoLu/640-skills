@@ -99,6 +99,7 @@ from sbtd_migration_files import (
     _hash_file,
     _hash_stream,
     _lstat,
+    _require_plain_linux_file_acl,
     _require_same_observation,
     backup_reference,
     directory_snapshot,
@@ -1153,6 +1154,13 @@ def _preflight_launcher_binding_targets(
             _fail("resource-overlap", "an upgrade write overlaps a bound retirement path")
 
 
+def _preflight_retirement_file_acls(resources: Sequence[Mapping[str, Any]]) -> None:
+    if sys.platform.startswith("linux"):
+        for row in resources:
+            if row["kind"] == "retirement" and row["decision"] in _WRITABLE:
+                _require_plain_linux_file_acl(Path(row["target"]))
+
+
 def _rederive_upgrade(
     payload: Mapping[str, Any], package: Path | None, vault: Path,
     completed: Mapping[str, Mapping[str, Any]],
@@ -1163,6 +1171,7 @@ def _rederive_upgrade(
     )
     remaining = _unfinished_resources(payload, fresh, disclosure, completed)
     _check_plan_fresh(remaining, fresh, payload["baseline"], baseline)
+    _preflight_retirement_file_acls(fresh)
     _preflight_read_only_targets(remaining, payload["scope"], config_paths, disclosure, payload.get("graftRetirement", {}))
     bindings = _upgrade_launcher_bindings(
         payload["scope"], fresh, sorted(row["target"] for row in completed.values()),
@@ -1919,6 +1928,7 @@ def plan_upgrade(
     if disclosure["stop"] and not blocked:
         _fail("blocked-resource", "retirement stop produced no blocked resource")
     if not blocked:
+        _preflight_retirement_file_acls(resources)
         bindings = _upgrade_launcher_bindings(sealed_scope, resources)
         _preflight_launcher_binding_targets(resources, bindings)
         if bindings:
@@ -2178,7 +2188,10 @@ def _apply_upgrade_local(
             _require_retirement_identity(target, identity, permissions["mode_before"], owner)
             if owner is not None:
                 try:
-                    preflight_posix_permissions(target, tuple(owner), int(permissions["mode_before"], 8))
+                    preflight_posix_permissions(
+                        target, tuple(owner), int(permissions["mode_before"], 8),
+                        require_plain_linux_acl=sys.platform.startswith("linux"),
+                    )
                 except RetainedObjectError as error:
                     _retain_preflight_error(error, vault, "upgrade", plan_id=plan_id, resource_id=resource["id"])
         if resource["before"]["type"] != "absent":
@@ -2198,6 +2211,8 @@ def _apply_upgrade_local(
                     or _posix_mode(destination) != permissions["mode_before"]
                 ):
                     _fail("state-conflict", "retirement bytes or permissions changed before preservation")
+                if sys.platform.startswith("linux"):
+                    _require_plain_linux_file_acl(destination)
             if _WINDOWS_ACL in permissions:
                 from sbtd_migration_files import preflight_windows_permissions
                 from sbtd_retirement import retain_windows_permissions
@@ -2694,6 +2709,8 @@ def _observe_retirement_file(path: Path) -> tuple[dict[str, Any], dict[str, Any]
                 info = os.fstat(handle.fileno())
                 _require_same_observation(before, info)
                 checksum = _hash_stream(handle)
+                if sys.platform.startswith("linux"):
+                    _require_plain_linux_file_acl(target, info)
                 _require_same_observation(info, os.fstat(handle.fileno()))
                 _require_same_observation(info, _lstat(_canonical(target)))
         except TaskDataError:
@@ -2724,6 +2741,8 @@ def _require_retirement_identity(
         or (owner is not None and [info.st_uid, info.st_gid] != owner)
     ):
         _fail("state-conflict", "retirement target identity or permissions changed since planning")
+    if sys.platform.startswith("linux"):
+        _require_plain_linux_file_acl(target, info)
     return info
 
 
@@ -2884,6 +2903,8 @@ def _check_retirement_original(
         _read_upgrade_acl(backup, vault, binding[_WINDOWS_ACL])
     if _retirement_file_state(path) != resource["before"] or _posix_mode(path) != binding["mode_before"]:
         _fail("preservation-failed", "retirement original bytes or mode changed", exit_code=3)
+    if sys.platform.startswith("linux"):
+        _require_plain_linux_file_acl(path)
 
 
 def _removed_graft_operation(resource: Mapping[str, Any]) -> bool:
@@ -2980,6 +3001,8 @@ def _write_resource(
             }
         else:
             replay = {"posix_mode": int(mode_before, 8), "posix_owner": tuple(permissions[_POSIX_OWNER])}
+            if sys.platform.startswith("linux"):
+                guard["require_plain_linux_acl"] = True
         if sealed["details"].get("action") == "remove-file":
             mutation["mutation_started"] = True
             remove_reference(target, expected, scope=scope, **guard)
@@ -4359,7 +4382,10 @@ def _apply_recovery_local(
         step = action["step"]
         if _POSIX_OWNER in step:
             try:
-                preflight_posix_permissions(Path(step["target"]), tuple(step[_POSIX_OWNER]), int(step["mode_before"], 8))
+                preflight_posix_permissions(
+                    Path(step["target"]), tuple(step[_POSIX_OWNER]), int(step["mode_before"], 8),
+                    require_plain_linux_acl=sys.platform.startswith("linux"),
+                )
             except RetainedObjectError as error:
                 _retain_preflight_error(error, vault, "recovery", plan_id=payload["plan_id"],
                                         recovery_id=recovery_id, step_id=step["step_id"])
@@ -4768,12 +4794,16 @@ def _execute_step(
             before_publish=before_publish, on_commit=on_commit,
         )
     elif step.get("kind") == "retirement":
-        original = read_file(Path(backup_ref["path"]), backup_ref["state"])
-        if _posix_mode(Path(backup_ref["path"])) != step["mode_before"]:
+        original_path = Path(backup_ref["path"])
+        original = read_file(original_path, backup_ref["state"])
+        if sys.platform.startswith("linux"):
+            _require_plain_linux_file_acl(original_path)
+        if _posix_mode(original_path) != step["mode_before"]:
             _fail("preservation-failed", "original retirement mode changed before recovery", exit_code=3)
         write_file(
             target, original, expected, scope=scope, expected_posix_identity=observed,
             posix_mode=int(step["mode_before"], 8), posix_owner=tuple(step[_POSIX_OWNER]),
+            require_plain_linux_acl=sys.platform.startswith("linux"),
             before_publish=before_publish, on_commit=on_commit,
         )
     elif step["restore_state"]["type"] == "file":

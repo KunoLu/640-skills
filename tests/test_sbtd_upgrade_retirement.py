@@ -1313,6 +1313,115 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(config.read_bytes(), original)
                 self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native Linux POSIX file ACLs")
+    def test_linux_upgrade_retirement_refuses_named_access_acl_before_apply_or_recovery(self) -> None:
+        from tests.test_sbtd_cleanup_legacy import _linux_named_access_acl
+
+        for remove_file in (False, True):
+            with self.subTest(remove_file=remove_file), tempfile.TemporaryDirectory() as directory:
+                scope, vault, config, _, installed = _codex_retirement_fixture(
+                    Path(directory).resolve(), remove_file=remove_file,
+                )
+                config.chmod(0o640)
+                before = snapshot(vault)
+                with _linux_named_access_acl(config) as acl:
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.plan_upgrade(scope, vault)
+                    self.assertEqual(refused.exception.code, "linux-file-acl-unproven")
+                    self.assertEqual(config.read_bytes(), installed)
+                    self.assertEqual(os.getxattr(config, "system.posix_acl_access"), acl)
+                    self.assertEqual(snapshot(vault), before)
+
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                with _linux_named_access_acl(config) as acl:
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                    self.assertEqual(refused.exception.code, "linux-file-acl-unproven")
+                    self.assertEqual(config.read_bytes(), installed)
+                    self.assertEqual(os.getxattr(config, "system.posix_acl_access"), acl)
+                    self.assertEqual(snapshot(vault), before)
+
+                upgrade = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                self.assertEqual(upgrade["status"], "complete")
+                recovery = sbtd_upgrade.plan_recovery(plan, upgrade)
+                (step,) = recovery["payload"]["steps"]
+                backup = Path(step["backup_ref"]["path"])
+                retired = snapshot(config)
+                before_recovery = snapshot(vault)
+                if not remove_file:
+                    with _linux_named_access_acl(config) as acl:
+                        preview = sbtd_upgrade.plan_recovery(plan, upgrade)
+                        self.assertEqual(preview["payload"]["steps"][0]["reason"], "live-drift")
+                        with self.assertRaises(ContractError) as refused:
+                            sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                        self.assertEqual(refused.exception.code, "plan-stale")
+                        self.assertEqual(os.getxattr(config, "system.posix_acl_access"), acl)
+                        self.assertEqual(snapshot(config), retired)
+                        self.assertEqual(snapshot(vault), before_recovery)
+                with _linux_named_access_acl(backup) as acl:
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.plan_recovery(plan, upgrade)
+                    self.assertEqual(refused.exception.code, "linux-file-acl-unproven")
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                    self.assertEqual(refused.exception.code, "linux-file-acl-unproven")
+                    self.assertEqual(os.getxattr(backup, "system.posix_acl_access"), acl)
+                    self.assertEqual(snapshot(config), retired)
+                    self.assertEqual(snapshot(vault), before_recovery)
+
+                restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                self.assertEqual(restored["status"], "complete")
+                self.assertEqual(config.read_bytes(), installed)
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native Linux staged file ACLs")
+    def test_linux_upgrade_retirement_refuses_named_acl_on_staged_file(self) -> None:
+        from sbtd_migration_files import _stage
+        from tests.test_sbtd_cleanup_legacy import _linux_named_access_acl
+
+        for phase in ("edit", "restore-edited", "restore-absent"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                scope, vault, config, _, _ = _codex_retirement_fixture(
+                    base, remove_file=phase == "restore-absent",
+                )
+                config.chmod(0o640)
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                if phase != "edit":
+                    upgraded = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                    self.assertEqual(upgraded["status"], "complete")
+                    recovery = sbtd_upgrade.plan_recovery(plan, upgraded)
+                before = snapshot(config)
+                sample = base / "acl-sample"
+                sample.write_bytes(b"inert fixture")
+                sample.chmod(0o640)
+                injected = []
+
+                def stage_with_acl(parent, content, **options):
+                    destination = _stage(parent, content, **options)
+                    if parent.parent == config.parent and parent.name.startswith(".sbtd-retirement-stage-"):
+                        os.setxattr(destination, "system.posix_acl_access", acl)
+                        injected.append(destination)
+                    return destination
+
+                with (
+                    _linux_named_access_acl(sample) as acl,
+                    mock.patch("sbtd_migration_files._stage", side_effect=stage_with_acl),
+                ):
+                    if phase == "edit":
+                        refused = sbtd_upgrade._apply_upgrade_local(
+                            plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                    else:
+                        refused = sbtd_upgrade._apply_recovery_local(
+                            recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                self.assertEqual(len(injected), 1)
+                self.assertEqual((refused["status"], refused["payload"]["failure"]["code"]),
+                                 ("failed", "linux-file-acl-unproven"))
+                self.assertEqual(snapshot(config), before)
+                self.assertEqual(list(config.parent.glob(".sbtd-retirement-stage-*")), [])
+
     def test_case_alias_receipt_binds_the_canonical_config_cutover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, alias, _, installed = _codex_retirement_fixture(

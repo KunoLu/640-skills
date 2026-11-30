@@ -176,6 +176,13 @@ def project_agents_fenced(path: Path) -> bool:
     return has_legacy_fence(raw)
 
 
+def bound_project_rules(bindings) -> tuple[Path, ...]:
+    roots = dict.fromkeys(
+        root for binding in bindings for domain in binding["domains"] for root in domain["projects"]
+    )
+    return tuple(Path(root) / "AGENTS.md" for root in roots)
+
+
 def _private_path(value: str | None) -> Path | None:
     if value is None:
         return None
@@ -344,13 +351,24 @@ def _rootless_codex_check_configs(home: Path, environ: Mapping[str, str]):
     return configs, unverified
 
 
+def _physical_project_roots(args) -> list[Path]:
+    from sbtd_cleanup_legacy import _safe_path
+
+    # Validate every raw spelling before deduplicating, including aliases of a
+    # root also supplied by its canonical name.
+    return list(dict.fromkeys(
+        _safe_path(Path(value.strip()).expanduser())
+        for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
+    ))
+
+
 def preview(
     args, *, action, operations, skills_root: Path, home: Path, environ, plan_entries,
     directory_effects=None, baseline=None, developer_plan=None, menu_target: Path | None = None,
 ):
     """Return disclosure, execution data, and suppressed operation indexes. No writes."""
     try:
-        from sbtd_cleanup_legacy import _bound_projects, _domain_paths, _protected_homes, _safe_path
+        from sbtd_cleanup_legacy import _bound_projects, _domain_paths, _protected_homes
         retirement_only = getattr(args, "retirement_only", False)
         pairs = getattr(args, "retirement_binding", None) or ()
         selected_domains = getattr(args, "retirement_domain", None) or ()
@@ -360,26 +378,12 @@ def preview(
         include_rules = not getattr(args, "skip_project_agents", False)
         platform = (getattr(args, "platform", None) or "").strip().lower().replace("_", "-")
         host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
-        selected_projects = []
-        if host is not None or include_rules or withdrawing:
-            if not (withdrawing or retirement_only or getattr(args, "confirm_retirement", None)):
-                from onboard import resolve_project_roots
-
-                selected_projects = resolve_project_roots(args)
-            else:
-                selected_projects = list(dict.fromkeys(
-                    _safe_path(Path(value.strip()).expanduser())
-                    for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
-                ))
-        roots = selected_projects if include_rules else []
         vault = _private_path(getattr(args, "retirement_backup_root", None))
         descriptor = _private_path(getattr(args, "retirement_evidence", None))
         if vault is not None:
             require_private_directory(vault)
         if descriptor is not None and (vault is None or not descriptor.is_relative_to(vault)):
             raise ValueError("retirement evidence must be inside the selected private backup root")
-        if retirement_only:
-            _bound_projects(list(map(str, selected_projects)), vault, _protected_homes(home, environ))
         write_targets = {
             index: op.target.resolve()
             for index, op in enumerate(operations)
@@ -398,6 +402,19 @@ def preview(
             for target in (*directories, *write_targets.values())
         ):
             raise ValueError("retirement backup root overlaps an installation target")
+        live = {str(path) for target in directories for path in live_launchers(target)} if withdrawing else set()
+        physical_projects = bool(retirement_only or pairs or selected_domains or live or getattr(args, "confirm_retirement", None))
+        selected_projects = []
+        if host is not None or include_rules or withdrawing:
+            if physical_projects:
+                selected_projects = _physical_project_roots(args)
+            else:
+                from onboard import resolve_project_roots
+
+                selected_projects = resolve_project_roots(args)
+        roots = selected_projects if include_rules else []
+        if retirement_only:
+            _bound_projects(list(map(str, selected_projects)), vault, _protected_homes(home, environ))
         linked_configs = []
         if host == "codex" and action == "check" and not (
             selected_projects or vault or descriptor or withdrawing or menu_target is not None
@@ -407,7 +424,6 @@ def preview(
                 configs = _domain_paths(host, home, environ)
         else:
             configs = _domain_paths(host, home, environ)
-        live = {str(path) for target in directories for path in live_launchers(target)} if withdrawing else set()
         replaced = sorted(live | {
             str(target / LEGACY_LAUNCHER_RELATIVE)
             for target in directories if action == "reset" and not retirement_only
@@ -427,6 +443,8 @@ def preview(
             allow_unavailable_toml=action in {"check", "init"} and not withdrawing and not evidence,
         )
         candidates = render["candidates"] if action == "reset" else []
+        if candidates and not physical_projects and _physical_project_roots(args) != selected_projects:
+            raise ContractError("scope-conflict", "the selected retirement projects changed during preview")
         # A proven project fence is a selective write. Installing a whole
         # template afterwards would destroy both the user's rules and rollback.
         project_rules = [root / "AGENTS.md" for root in selected_projects]
@@ -488,6 +506,15 @@ def preview(
                     allowed_paths={candidate["path"] for candidate in candidates},
                     projects=list(map(str, selected_projects)),
                 )
+                from onboard import _ResetSkillStateChanged, _preflight_project_agents
+
+                try:
+                    _preflight_project_agents(
+                        [operations[index] for index in write_targets if index not in suppressed],
+                        bound_project_rules(launcher_bindings),
+                    )
+                except _ResetSkillStateChanged as error:
+                    raise ContractError("scope-conflict", "a rules write overlaps a protected bound project") from error
                 # Protect complete project roots from replacement, not ordinary
                 # requested file writes within a selected project.
                 if any(

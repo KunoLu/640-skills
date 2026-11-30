@@ -451,6 +451,7 @@ def build_completed_historical(
     untouched_template: bool | bytes = False,
     graph_mode: int | None = None,
     codex_registration: bool = False,
+    self_installation: str | None = None,
     deduped_installation: bool = False,
     omp_mirror_name: str = "agent",
     coalesced_home: bool = False,
@@ -482,7 +483,9 @@ def build_completed_historical(
         for root in roots:
             (root / "AGENTS.md").write_bytes(b"# Retained project rules\n")
     agents = roots[0] / "AGENTS.md"
-    old_package = base / "archived-install"
+    skills = base / "home/.agent/skills"
+    installed = skills / "sbtd-workflow-onboard"
+    old_package = installed if self_installation == "exact" else base / "archived-install"
     old_ignore = old_package / "assets/migration-local-ignore.txt"
     old_ignore.parent.mkdir(parents=True)
     old_ignore.write_bytes((SCRIPTS.parent / "assets/migration-local-ignore.txt").read_bytes())
@@ -507,7 +510,7 @@ def build_completed_historical(
         hashes["hashes"]["AGENTS.md"] = hashlib.sha256(agents.read_bytes()).hexdigest()
         hashes_path.write_bytes(canonical_json_bytes(hashes))
     home, vault, evidence = (base / name for name in ("home", "vault", "evidence"))
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     for private_dir in (vault, evidence):
         require_private_directory(private_dir, create=True)
     environment = {
@@ -644,8 +647,10 @@ def build_completed_historical(
 
         codex = home / ".codex"
         codex.mkdir()
-        skills = home / ".agent/skills"
-        installed = skills / "sbtd-workflow-onboard"
+        if self_installation == "different":
+            installed_ignore = installed / "assets/migration-local-ignore.txt"
+            installed_ignore.parent.mkdir(parents=True)
+            installed_ignore.write_bytes(old_ignore.read_bytes())
         launcher = installed / LEGACY_LAUNCHER_RELATIVE
         if omp_inherited_package is None:
             launcher.parent.mkdir(parents=True)
@@ -721,11 +726,11 @@ def build_completed_historical(
                                    "configure-graft", [], package=old_package)
             mcp["dependent_projects"] = dependents
         shared_deploy.append(mcp)
-        for target, owner, selector, relative, kind in (
-            *((target, "markdown", "global-rules", "templates/agents/AGENTS.global.md", "copy-file")
-              for target in rule_targets),
-            (installed, "directory", "whole-resource", "", "copy-directory"),
-        ):
+        copies = [(target, "markdown", "global-rules", "templates/agents/AGENTS.global.md", "copy-file")
+                  for target in rule_targets]
+        if self_installation is None:
+            copies.append((installed, "directory", "whole-resource", "", "copy-directory"))
+        for target, owner, selector, relative, kind in copies:
             reference = {"path": str(old_package / relative), "state": snapshot(target)}
             copy_operation = _graft_operation(roots[0], target, owner, selector, kind, [], package=old_package)
             copy_operation.update(
@@ -896,7 +901,8 @@ def build_completed_historical(
             }
         )
     )
-    old_ignore.unlink()
+    if self_installation != "exact":
+        old_ignore.unlink()
     if untouched_template:
         template.write_bytes(b"# Rules installed later at the same location\n")
     (vault / "untrusted-mode.txt").write_text("0640\n")
@@ -1480,6 +1486,12 @@ class HistoricalFollowupTests(unittest.TestCase):
     def test_signed_followup_requires_exact_confirmed_standalone_retirement(self):
         self._complete_historical_followup(codex_registration=True)
 
+    def test_signed_self_installed_onboard_followup_requires_same_path_and_retirement(self):
+        self._complete_historical_followup(codex_registration=True, self_installation="exact")
+
+    def test_signed_followup_rejects_an_omitted_onboard_copy_at_a_different_path(self):
+        self._complete_historical_followup(codex_registration=True, self_installation="different")
+
     def test_signed_followup_rechecks_retained_outcomes_at_directory_withdrawal(self):
         self._complete_historical_followup(codex_registration=True, drift_during_deploy=True)
 
@@ -1554,7 +1566,7 @@ class HistoricalFollowupTests(unittest.TestCase):
 
     def _complete_historical_followup(
         self, *, codex_registration, drift_during_deploy=False, drift_during_file_restore=False,
-        watch_bound_omp=False,
+        watch_bound_omp=False, self_installation=None,
     ):
         from sbtd_cleanup_legacy import _rollback_paths, apply_cleanup_legacy, plan_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
@@ -1570,7 +1582,9 @@ class HistoricalFollowupTests(unittest.TestCase):
         _focused_installation_templates(self)
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            built = build_completed_historical(base, drift=False, codex_registration=codex_registration)
+            built = build_completed_historical(
+                base, drift=False, codex_registration=codex_registration, self_installation=self_installation,
+            )
             manifest = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
             # The legacy fixture records its own outcomes; today's verification
             # cannot turn a current observation into an old write receipt.
@@ -1651,6 +1665,13 @@ class HistoricalFollowupTests(unittest.TestCase):
                     plan_followup()
                 self.assertEqual(unsigned.exception.code, "version-conflict")
                 authority.install(built["predecessor"], runtime_versions()["onboard"])
+                if self_installation == "different":
+                    before = snapshot(base)
+                    with self.assertRaisesRegex(ContractError, "unproven installation omissions") as missing:
+                        plan_followup()
+                    self.assertEqual(missing.exception.code, "followup-conflict")
+                    self.assertEqual(snapshot(base), before)
+                    return
                 output_dir = base / "followup"
                 output_dir.mkdir(mode=0o700)
                 retirement = {}
@@ -1661,23 +1682,30 @@ class HistoricalFollowupTests(unittest.TestCase):
                         self.assertEqual(omitted.exception.code, "followup-conflict")
                     config = built["config"]
                     wired = config.read_bytes()
-                    before_retirement = plan_followup()
-                    self.assertNotIn("retirement", before_retirement["payload"]["followup"])
-                    unretired_path = output_dir / "unretired.json"
-                    unretired_path.write_bytes(canonical_json_bytes(before_retirement))
-                    applied, code = apply_migration(unretired_path, confirmed=True, no_routing_approvals=True)
-                    self.assertEqual(code, 0, applied)
-                    apply_id = applied["migration"]["apply_receipt"]["apply_id"]
-                    unretired = load_deployment_context(
-                        unretired_path, output_dir / f"apply-{apply_id}.json",
-                        output_dir / "unretired-deployment.json", previous_path=None,
-                        mode="init", roots=built["roots"], hooks_authorized=False,
-                    )
-                    blocked_state = snapshot(base)
-                    with self.assertRaises(ContractError) as active:
-                        execute_migration_deployment(unretired)
-                    self.assertEqual(active.exception.code, "retirement-required")
-                    self.assertEqual(snapshot(base), blocked_state)
+                    if self_installation == "exact":
+                        before = snapshot(base)
+                        with self.assertRaises(ContractError) as unbound:
+                            plan_followup()
+                        self.assertEqual(unbound.exception.code, "retirement-required")
+                        self.assertEqual(snapshot(base), before)
+                    else:
+                        before_retirement = plan_followup()
+                        self.assertNotIn("retirement", before_retirement["payload"]["followup"])
+                        unretired_path = output_dir / "unretired.json"
+                        unretired_path.write_bytes(canonical_json_bytes(before_retirement))
+                        applied, code = apply_migration(unretired_path, confirmed=True, no_routing_approvals=True)
+                        self.assertEqual(code, 0, applied)
+                        apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+                        unretired = load_deployment_context(
+                            unretired_path, output_dir / f"apply-{apply_id}.json",
+                            output_dir / "unretired-deployment.json", previous_path=None,
+                            mode="init", roots=built["roots"], hooks_authorized=False,
+                        )
+                        blocked_state = snapshot(base)
+                        with self.assertRaises(ContractError) as active:
+                            execute_migration_deployment(unretired)
+                        self.assertEqual(active.exception.code, "retirement-required")
+                        self.assertEqual(snapshot(base), blocked_state)
 
                     config.write_bytes(built["foreign_config"])
                     with self.assertRaises(ContractError) as observation_only:
@@ -1755,6 +1783,31 @@ class HistoricalFollowupTests(unittest.TestCase):
                     with self.assertRaises(ContractError):
                         plan_followup(**retirement)
                     moved_journal.rename(completion)
+                    if self_installation == "exact":
+                        changed = built["launcher"].with_name("added-after-rc2")
+                        changed.write_bytes(b"Unrecognized installed package member.\n")
+                        drifted = snapshot(base)
+                        with self.assertRaises(ContractError) as package_drift:
+                            plan_followup(**retirement)
+                        self.assertEqual(package_drift.exception.code, "state-conflict")
+                        self.assertEqual(snapshot(base), drifted)
+                        changed.unlink()
+                        original = built["apply_path"]
+                        moved = original.with_suffix(".retained")
+                        original.rename(moved)
+                        missing = snapshot(base)
+                        with self.assertRaises(ContractError):
+                            plan_followup(**retirement)
+                        self.assertEqual(snapshot(base), missing)
+                        moved.rename(original)
+                        before = snapshot(base)
+                        with (
+                            mock.patch.dict(os.environ, {"AGENT_SKILLS_DIR": str(base / "unrelated-skills")}),
+                            self.assertRaisesRegex(ContractError, "exact replacement target") as different,
+                        ):
+                            plan_followup(**retirement)
+                        self.assertEqual(different.exception.code, "followup-conflict")
+                        self.assertEqual(snapshot(base), before)
                 with self.subTest("installed signed lineage"):
                     before = snapshot(base)
                     if codex_registration:
@@ -1787,6 +1840,23 @@ class HistoricalFollowupTests(unittest.TestCase):
                         self.assertEqual(binding["plan_id"], retirement_plan["plan_id"])
                         self.assertEqual(binding["receipt_id"], retired["cleanup_legacy"]["receipt"]["receipt_id"])
                         self.assertFalse(any(op["target"] == str(config) for op in contracts._manifest_operations(followup["payload"])))
+                        if self_installation == "exact":
+                            target = built["launcher"].parents[1]
+                            old = manifest["payload"]
+                            self.assertFalse(any(op["target"] == str(target) for op in old["shared_operations"]))
+                            replacement, = (
+                                op for op in followup["payload"]["shared_operations"] if op["target"] == str(target)
+                            )
+                            self.assertEqual(replacement["before_requirement"]["state"], snapshot(target))
+                            bypassed = json.loads(canonical_json_bytes(followup))["payload"]
+                            bypassed["followup"].pop("retirement")
+                            bypass_path = output_dir / "no-retirement-binding.json"
+                            bypass_path.write_bytes(canonical_json_bytes(seal_document("manifest", bypassed)))
+                            before = snapshot(base)
+                            with self.assertRaises(ContractError) as bypass:
+                                apply_migration(bypass_path, confirmed=True, no_routing_approvals=True)
+                            self.assertEqual(bypass.exception.code, "retirement-required")
+                            self.assertEqual(snapshot(base), before)
                     path = output_dir / "manifest.json"
                     path.write_bytes(canonical_json_bytes(followup))
                     if codex_registration:

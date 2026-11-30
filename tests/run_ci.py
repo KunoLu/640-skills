@@ -43,11 +43,13 @@ MACOS_CASES = (
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_trellis_0617_project_codex_file_effects_preserve_neighbors",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_grouped_rollback_requires_each_originally_present_fixed_root_launcher",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_standalone_cleanup_preserves_launchers_needed_for_rollback",
+    "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_cleanup_preserves_unproven_launchers_in_selected_domains",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_reset_rollback_requires_originally_dangling_launcher_to_stay_absent",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_reset_rollback_rechecks_launcher_after_registration_staging",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_darwin_composed_retirement_rechecks_live_and_backup_after_staging",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_darwin_composed_retirement_preserves_witness_when_stage_disposal_fails",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_retained_package_transition_requires_preview_and_supports_limited_recovery",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_cleanup_finalizes_unknown_receipt_and_recovers_proven_sibling",
 )
 
 WINDOWS_CASES = (
@@ -76,6 +78,7 @@ WINDOWS_CASES = (
     "test_sbtd_migration_files.WindowsRetirementPermissionTests.test_unbound_or_unsupported_native_file_attributes_block_replay",
     "test_sbtd_migration_rc3_graft.PublicVerifyTests.test_signed_verify_accepts_archived_omp_scope_casing",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_retained_package_transition_requires_preview_and_supports_limited_recovery",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_cleanup_finalizes_unknown_receipt_and_recovers_proven_sibling",
     "test_sbtd_deployment_smoke.DeploymentSmokeTests.test_windows_smoke_rejects_both_configured_home_roots",
     "test_sbtd_deployment_smoke.DeploymentSmokeTests.test_windows_smoke_refuses_case_distinct_excludes_file",
     "test_sbtd_language_tooling.LanguageDetectionTests.test_bound_language_detection_skips_windows_junctions",
@@ -279,6 +282,8 @@ def required_native_cases(target, identities):
             "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_cleanup_refuses_unproven_linux_metadata",
             "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_linux_standalone_retirement_refuses_named_access_acl_without_writes",
             "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_linux_composed_retirement_rechecks_file_acl_after_staging",
+            "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_linux_cleanup_checks_tree_access_and_default_acls_and_restores_plain_tree",
+            "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_linux_cleanup_retains_acl_added_during_tree_withdrawal",
         ))
     return required
 

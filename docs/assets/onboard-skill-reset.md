@@ -44,9 +44,10 @@ flowchart TD
   noRb --> plan["用相同平台、根和选项输出 plan --action reset --json"]
   plan --> retire{"无写入权且指向将替换或已缺失的启动器？"}
   retire -->|是| stopRetire["归属与 dangling 分开；无写入权则停止。安装器不代为同意"]
-  retire -->|否，且 proven 或 dangling 候选| needConfirm["须已显示的 digest、--confirm-retirement、--yes 和已有私有 --retirement-backup-root"]
-  retire -->|否，且无退役写入| confirm
-  needConfirm --> confirm{"digest、备份根和其余计划项都已核对？"}
+  retire -->|已证明归属，需退役| needConfirm["退出安装器；从已审查的 rc.3 Python CLI 分域预览和确认 retirement-only，保存各自的计划与完成回执"]
+  retire -->|无退役写入或启动器替换| confirm
+  needConfirm --> bindPairs["Python CLI 最终 reset 预览逐域传 --retirement-binding PLAN RECEIPT；确认时传同一组凭证和新 digest"]
+  bindPairs --> confirm{"备份及其余计划项都已核对，且采用支持所需参数的入口？"}
   confirm -->|否| abort[不执行 reset，也不退役]
   confirm -->|是| stateCheck[检查所有所选项目状态及安装目标]
   stateCheck --> stateOk{允许写入?}

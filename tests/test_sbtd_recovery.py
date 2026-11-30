@@ -1073,6 +1073,130 @@ class RecoveryApplyTests(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE(live.stat().st_mode), original_mode)
 
 
+    def test_recovery_does_not_remove_matching_file_captured_in_native_race(self):
+        from sbtd_deployment import execute_migration_deployment
+        from sbtd_migration_files import install_reference
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            batch.agents.unlink()
+            output = batch.evidence / "deployment.json"
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode=mode)
+                manifest_path, apply_path = batch.apply(manifest, "manifest")
+                context = batch.load(manifest_path, apply_path, output, mode=mode)
+                def interrupt_after_publication(source, destination, expected, **options):
+                    install_reference(source, destination, expected, **options)
+                    raise OSError("fixture interrupted after the native file publication")
+
+                with mock.patch("sbtd_deployment.install_reference", side_effect=interrupt_after_publication):
+                    deployed, code = execute_migration_deployment(context)
+                self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                row, = deployed["operationResults"]
+                self.assertEqual(row["publication"]["state"], snapshot(batch.agents))
+                planned, code = plan_recovery(manifest_path, apply_receipt_path=apply_path, deployment_evidence_path=output)
+                self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                plan = planned["recovery"]["plan"]
+                inverse = batch.evidence / "recovery-plan.json"
+                save_document(inverse, plan, private_root=batch.evidence)
+                original, foreign = base / "published.md", base / "foreign.md"
+                foreign.write_bytes(batch.agents.read_bytes())
+                foreign.chmod(batch.agents.stat().st_mode & 0o777)
+                observed = foreign.stat()
+                rename = os.rename
+
+                def swap_at_capture(source, destination, **options):
+                    if Path(source) == batch.agents:
+                        rename(batch.agents, original)
+                        rename(foreign, batch.agents)
+                    return rename(source, destination, **options)
+
+                with mock.patch("sbtd_migration_files.os.rename", side_effect=swap_at_capture):
+                    failed, code = apply_recovery(inverse, confirm_recovery=plan["plan_id"])
+            self.assertEqual((code, failed["status"]), (5, "failed"), failed)
+            self.assertTrue(os.path.samestat(batch.agents.stat(), observed))
+            self.assertEqual(snapshot(batch.agents), row["publication"]["state"])
+            self.assertEqual(snapshot(original), row["publication"]["state"])
+
+    def test_apply_records_native_directory_publication_before_staging_disposal(self):
+        import shutil
+
+        import sbtd_migration_files as files
+        from sbtd_migration import apply_migration, runtime_versions
+        from sbtd_migration_plan import plan_migration
+        from tests.test_sbtd_migration_plan import _full_fixture, _home_env
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            project, vault, home, decisions = _full_fixture(base)
+            evidence = require_private_directory(base / "evidence", create=True)
+            with _home_env(home):
+                manifest = plan_migration([project], vault, "fixture", decisions, tool_versions=runtime_versions())
+            operation, = [
+                op for op in manifest["payload"]["projects"][0]["private_operations"] if op["change"]["kind"] == "copy-directory"
+            ]
+            target = Path(operation["target"])
+            manifest_path = evidence / "manifest.json"
+            save_document(manifest_path, manifest, private_root=evidence)
+            stage_cleanup = files._remove_staging
+            retained = []
+
+            def retain_stage(path, entries):
+                if path.parent == target.parent and target.is_dir():
+                    retained.append(path)
+                    raise files.RetainedObjectError(path)
+                return stage_cleanup(path, entries)
+
+            with _home_env(home), mock.patch.object(files, "_remove_staging", side_effect=retain_stage):
+                applied, code = apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
+            self.assertEqual((code, applied["status"]), (5, "failed"), applied)
+            (staged,) = retained
+            receipt = applied["migration"]["apply_receipt"]
+            apply_path = evidence / f"apply-{receipt['apply_id']}.json"
+            row = next(row for row in receipt["payload"]["projects"][0]["private_results"] if row["resource_id"] == operation["resource_id"])
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["publication"]["state"], snapshot(target))
+            self.assertIn("retained=", row["error"])
+            original_stage = snapshot(staged)
+            with _home_env(home):
+                planned, code = plan_recovery(manifest_path, apply_receipt_path=apply_path)
+                self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                inverse = planned["recovery"]["plan"]
+                self.assertIn(row["resource_id"], {step["resource_id"] for step in inverse["payload"]["steps"]})
+                inverse_path = evidence / "recovery-plan.json"
+                save_document(inverse_path, inverse, private_root=evidence)
+                native_rename = files.rename_directory_exclusive
+                held, foreign = base / "held-published-directory", base / "foreign-directory"
+                shutil.copytree(target, foreign)
+                occupant = foreign.stat()
+
+                def swap_at_cutover(source, destination):
+                    if source == target:
+                        native_rename(target, held)
+                        native_rename(foreign, target)
+                    return native_rename(source, destination)
+
+                self.assertEqual(snapshot(foreign), snapshot(target))
+                with mock.patch.object(files, "rename_directory_exclusive", side_effect=swap_at_cutover):
+                    blocked, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                self.assertEqual((code, blocked["status"]), (5, "failed"), blocked)
+                self.assertTrue(os.path.samestat(target.stat(), occupant))
+                self.assertEqual(snapshot(target), row["publication"]["state"])
+                native_rename(target, foreign)
+                native_rename(held, target)
+                failed = blocked["recovery"]["receipt"]
+                retry_path = evidence / f"recovery-{failed['receipt_id']}.json"
+                restored, code = apply_recovery(
+                    inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=retry_path,
+                )
+            self.assertEqual((code, restored["status"]), (0, "restored"), restored)
+            self.assertFalse(target.exists())
+            self.assertEqual(snapshot(staged), original_stage)
+            self.assertTrue(os.path.samestat(foreign.stat(), occupant))
+
     def test_predecessor_recovery_can_continue_from_a_partial_receipt(self):
         from onboard_contracts import canonical_json_bytes
         from sbtd_migration import apply_migration, runtime_versions

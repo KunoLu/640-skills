@@ -440,6 +440,112 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertIsNone(state["legacyPresent"])
             self.assertEqual(list(project.iterdir()), [])
 
+    def test_bound_batch_pins_only_one_git_outside_every_selected_root(self):
+        import contextlib
+        import io
+
+        import onboard
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            sibling = legacy_project(base, "sibling")
+            roots = [batch.root, sibling]
+            mode = "init-projects"
+            environment = {
+                key: os.environ[key]
+                for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+                if key in os.environ
+            } | batch.environment
+            with mock.patch.dict(os.environ, environment, clear=True):
+                image = Path(native_git_argv(batch.root)[0])
+                for args in (
+                    ("init", "--quiet", "-b", "main"),
+                    ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "fixture"),
+                ):
+                    subprocess.run(
+                        native_git_argv(batch.root, *args, git=image),
+                        env=onboard.project_git_environment(smoke=True), check=True, capture_output=True,
+                    )
+                manifest = plan_migration(
+                    roots, batch.vault, "fixture", None, tool_versions=runtime_versions(), deployment_mode=mode,
+                )
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+
+            tools = sibling / "tools"
+            tools.mkdir()
+            candidate = tools / ("git.exe" if os.name == "nt" else "git")
+            with image.open("rb") as stream:
+                candidate.write_bytes(stream.read(4))  # A native header, not runnable code.
+            candidate.chmod(0o700)
+            environment["PATH"] = os.pathsep.join((str(tools), environment.get("PATH", "")))
+            real_run, real_locate = subprocess.run, onboard._native_git_location
+            discoveries, git_calls, children = [], [], []
+
+            def locate(root, *args, **kwargs):
+                if kwargs.get("git") is None and os.environ.get("SBTD_PROJECT_SMOKE") != "1":
+                    discoveries.append(root)
+                return real_locate(root, *args, **kwargs)
+
+            def observe(argv, **kwargs):
+                if Path(argv[0]) == Path(sys.executable):
+                    self.assertEqual(kwargs["env"]["SBTD_SMOKE_GIT"], str(image))
+                    if ONBOARD_CLI_BOOTSTRAP in argv:
+                        children.append(argv)
+                else:
+                    self.assertEqual(Path(argv[0]), image, argv)
+                    git_calls.append(argv)
+                return real_run(argv, **kwargs)
+
+            def cli(*args):
+                discoveries.clear()
+                git_calls.clear()
+                children.clear()
+                with (mock.patch.object(sys, "argv", ["onboard", *args, "--json"]),
+                      contextlib.redirect_stdout(io.StringIO()) as stdout):
+                    code = onboard.main()
+                return code, json.loads(stdout.getvalue())
+
+            output = batch.evidence / "deployment.json"
+            reconciled = batch.evidence / "reconciled.json"
+            context = _migration_arguments(manifest_path, apply_path)
+            with (mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(onboard, "_native_git_location", side_effect=locate),
+                  mock.patch.object(subprocess, "run", side_effect=observe)):
+                code, deployed = cli(
+                    mode, "--yes", "--projects-root", ",".join(map(str, roots)), *context,
+                    "--deployment-evidence-out", str(output),
+                )
+                self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                self.assertEqual(discoveries, [batch.root])
+                self.assertEqual(len(children), 2)
+                self.assertTrue(any("config" in args for args in git_calls))
+                self.assertTrue(any("ls-files" in args for args in git_calls))
+                self.assertTrue(any("symbolic-ref" in args for args in git_calls))
+
+                output.unlink()
+                code, observation = cli(
+                    "migration", "--phase", "reconcile", "--yes",
+                    "--manifest", str(manifest_path), "--apply-receipt", str(apply_path),
+                    "--missing-deployment-evidence", str(output), "--deployment-evidence-out", str(reconciled),
+                )
+                self.assertEqual((code, observation["status"]), (0, "reconciled"), observation)
+                self.assertEqual(discoveries, [batch.root])
+                self.assertEqual(len(children), 2)
+
+                check = ("check-projects", "--projects-root", str(batch.root), *context)
+                code, project = cli(*check)
+                self.assertEqual((code, project["projects"][0]["sbtd"]["status"]), (0, "success"), project)
+                self.assertEqual(discoveries, [batch.root])
+                with mock.patch.dict(os.environ, SBTD_PROJECT_SMOKE="1", SBTD_SMOKE_GIT=str(candidate)):
+                    code, refused = cli(*check)
+                self.assertEqual((code, refused["projects"][0]["sbtd"]["status"]), (2, "blocked"), refused)
+                self.assertFalse(git_calls)
+            self.assertFalse(output.exists())
+            self.assertTrue(reconciled.is_file())
+
     def test_second_project_git_scope_checked_before_revision_and_again_before_write(self):
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from tests.test_sbtd_migration_rc3_deploy import _Batch

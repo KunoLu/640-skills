@@ -993,6 +993,21 @@ def _omp_plugin_root_for_replacement(
     return config_root
 
 
+def _claude_override_directory(home: Path, environ: Mapping[str, str]) -> Path | None:
+    override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if not override:
+        return None
+    directory = Path(override)
+    if override.startswith("~"):
+        # rc.2 expands ~ for user sources. Bind it to the already selected
+        # account rather than consulting the current process or other users.
+        relative = Path(*directory.parts[1:])
+        if directory.parts[0] != "~" or relative.anchor or ".." in relative.parts:
+            _fail("invalid-config", "a Claude home override must stay in its selected account")
+        directory = home / relative
+    return directory
+
+
 def _guard_omp_plugin_registries(
     project: Path | None, plugin_root: Path, home: Path, environ: Mapping[str, str],
     switches: Mapping[str, set[str]], *, enabled_projects: bool,
@@ -1007,8 +1022,7 @@ def _guard_omp_plugin_registries(
     registry = Path("plugins") / "installed_plugins.json"
     candidates = {plugin_root / registry}
     if portable or any(_user_enabled(name, switches, environ) for name in ("claude", "claude-plugins")):
-        override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
-        directory = Path(override) if override else home / ".claude"
+        directory = _claude_override_directory(home, environ) or home / ".claude"
         if directory.is_absolute():
             candidates.add(directory / registry)
         elif project is not None:
@@ -1110,10 +1124,10 @@ def _registration_observations(
             if home is not None and _user_enabled("codex", switches, environ):
                 add(home / ".codex" / "config.toml", "codex-mcp", project)
             if home is not None and _user_enabled("claude", switches, environ):
-                override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
-                if not override:
+                directory = _claude_override_directory(home, environ)
+                if directory is None:
                     add_claude(home / ".claude.json", home / ".claude" / "mcp.json", project)
-                elif (directory := Path(override)).is_absolute():
+                elif directory.is_absolute():
                     add_claude(directory / ".claude.json", directory / "mcp.json", project)
                 elif project is not None:
                     directory = Path(os.path.normpath(project / directory))

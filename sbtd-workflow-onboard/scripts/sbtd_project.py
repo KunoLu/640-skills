@@ -711,12 +711,18 @@ def inspect_project_state(
     ``activeTask``, ``bootstrapTask`` and ``legacyPresent``. Summaries carry
     only ``relativePath``, ``id``, ``status`` and ``workflowMode``.
     """
+    return _inspect_project_state(project_root, migration_context=migration_context, git=git)[0]
+
+
+def _inspect_project_state(
+    project_root: Path, *, migration_context: tuple[Path, Path] | None, git: Path | None,
+) -> tuple[StateInspection, Path | None]:
     try:
         root_real = _checked_root(Path(project_root))
     except TaskDataError as exc:
         return _result(
             "blocked", exc.reason, exc.next_step, legacy_present=None
-        )
+        ), git
     try:
         (root_real / _LEGACY_PATH).lstat()
     except FileNotFoundError:
@@ -727,26 +733,27 @@ def inspect_project_state(
             "legacy state presence could not be inspected",
             _REPAIR_NEXT,
             legacy_present=None,
-        )
+        ), git
     else:
         legacy_present = True
     if migration_context is not None:
         from onboard_contracts import ContractError
-        from sbtd_deployment_smoke import bound_retained_tree
+        from sbtd_deployment_smoke import _bound_smoke_context
 
         try:
-            expected = bound_retained_tree(root_real, *migration_context, git=git)
+            bound = _bound_smoke_context(root_real, *migration_context, git=git)
         except (ContractError, OSError, ValueError, RuntimeError):
             return _result(
                 "blocked", "migration evidence does not prove this project's retained state",
                 "preserve originals and recheck the manifest, apply receipt and project",
                 legacy_present=legacy_present,
-            )
-        if legacy_present != (expected is not None):
+            ), git
+        git = bound.git
+        if legacy_present != (bound.retained_state is not None):
             return _result(
                 "blocked", "migration legacy state changed during inspection",
                 _REPAIR_NEXT, legacy_present=legacy_present,
-            )
+            ), git
     elif legacy_present:
         return _result(
             "needs-user",
@@ -754,13 +761,13 @@ def inspect_project_state(
             "run the explicit v1 -> v2 migration path; onboarding never invokes "
             "the legacy runtime and never modifies retained state",
             legacy_present=True,
-        )
+        ), git
     result = _inspect_task_records(root_real)
     if legacy_present:
         result["legacyPresent"] = True
         if result["status"] == "success":
             result["reason"] = "task state passed inspection; the recorded legacy directory is retained pending separate cleanup"
-    return result
+    return result, git
 
 
 def _inspect_task_records(root_real: Path) -> StateInspection:

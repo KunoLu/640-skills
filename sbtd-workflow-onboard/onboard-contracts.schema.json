@@ -1171,7 +1171,7 @@
           "if": {"required": ["publication"]},
           "then": {
             "properties": {
-              "phase": {"const": "deploy"},
+              "phase": {"enum": ["apply", "deploy"]},
               "status": {"const": "failed"},
               "before": {"$ref": "#/$defs/state"}
             }

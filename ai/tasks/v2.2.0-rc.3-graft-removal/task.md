@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-11-30T21:00:06.820115+08:00"
+updated_at: "2026-11-30T23:55:05.797594+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -309,3 +309,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-11-30T19:12:51.842022+08:00 | in-progress | checking | OMP：完成 c3acc6b 内审返修；冻结新候选，先 CI 再同 SHA 完整内审。 | 隔离集成覆盖清理、恢复、迁移及宿主调用方；失败原件保留，修正夹具和契约断言后定点复跑 3 passed、6 subtests passed；真实写入对照 10/10。尚未外审。 |
 | 2026-11-30T20:41:42.569919+08:00 | checking | in-progress | OMP：开始修复 0ea2efe 完整内审的确证阻断项。 | 原生 CI 46411392763 13/13，同 SHA 内审 CHANGES_REQUESTED（7 P1、5 P2）；未交 agy。 |
 | 2026-11-30T21:00:06.820115+08:00 | in-progress | checking | OMP：完成 0ea2efe 内审所列范围、权限、回退和证据修正；冻结新候选。 | 0ea2efe 内审原文及本机 XML／中文摘要已保留。受影响用例与清理全文件已验证；修正 checkpoint 名称冲突和夹具的回执/发布记录区别后，最终断点续接用例 1 passed、6 subtests passed。公开写入对照 10/10。Linux ACL 与 Windows 原生行为以新 SHA CI 为准；未交 agy。 |
+| 2026-11-30T22:45:27.546439+08:00 | checking | blocked | OMP：等待决定既有非 Graft 现态调和的恢复权限边界；不豁免内审。 | 2b3857c 原生 CI 46429127923 13/13，完整内审 CHANGES_REQUESTED，9 P1、9 P2。rc.2 tag 的 sbtd_reconciliation.py:177–209、sbtd_recovery.py:249–263、308–317 已按现态推导回退。PRD §5.1 要求非 Graft 逻辑不变；为防误删须明确是否批准该窄兼容例外或另行修订计划。尚未修改此契约、未交 agy。 |
+| 2026-11-30T23:26:48.761424+08:00 | blocked | checking | 用户批准 require_publication。 | 现态匹配不单独授权恢复删除或覆盖，未取得发布见证则保留；不影响验证。 |
+| 2026-11-30T23:27:00.714920+08:00 | checking | in-progress | OMP：开始 2b3857c 内审核销。 | 用户批准窄兼容例外；其余闸门保持，未交 agy。 |
+| 2026-11-30T23:55:05.797594+08:00 | in-progress | checking | OMP：完成 require_publication 窄兼容例外与 2b3857c 内审返修。 | 本机隔离集成的 4 个失败原件均保留；修正资源步骤集合、无脚本参数和链接拒绝断言后定点通过 138 项、2 项跳过、182 个子测试通过。加强权限检查后 10 组实际写入仍匹配。尚未取得新 SHA CI、内审和外审。 |

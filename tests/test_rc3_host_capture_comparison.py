@@ -175,6 +175,13 @@ class WriteCaptureBoundaryTests(unittest.TestCase):
         for invalid in ({**new, removed: file}, {**new, added: drift}):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "does not match its source delta"):
                 write_capture.installed_delta(old.copy(), invalid, old_source, new_source)
+        retained = "m-unchanged.py"
+        executable = [stat.S_IFREG | 0o755, *file[1:]]
+        with self.assertRaises(ValueError):
+            write_capture.installed_delta(
+                old.copy(), {**new, f"{name}/{retained}": executable},
+                old_source, {**new_source, retained: executable},
+            )
 
         write_capture.installed_delta(old, new, old_source, new_source)
         self.assertEqual(list(old), sorted(old))
