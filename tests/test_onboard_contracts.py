@@ -2395,7 +2395,7 @@ class IndependentReviewRegressionTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             contracts.seal_document("apply_receipt", payload)
 
-    def test_known_partial_write_remains_recoverable_but_noop_does_not(self) -> None:
+    def test_unattributed_failed_cleanup_never_authorizes_an_inverse(self) -> None:
         for outcome in ("failed", "blocked"):
             cleanup_payload = copy.deepcopy(self.cleanup["payload"])
             result = cleanup_payload["projects"][0]["private_results"][0]
@@ -2414,13 +2414,9 @@ class IndependentReviewRegressionTests(unittest.TestCase):
                 "cleanup_receipt": cleanup,
                 "recovery_plan": plan,
             }
-            with self.subTest(outcome=outcome):
-                self.assertEqual(
-                    contracts.validate_declared_bindings(self.manifest, documents)[
-                        "recovery_plan"
-                    ],
-                    plan,
-                )
+            with self.subTest(outcome=outcome), self.assertRaises(ContractError) as refused:
+                contracts.validate_declared_bindings(self.manifest, documents)
+            self.assertEqual(refused.exception.code, "binding-violation")
 
             result["after"] = copy.deepcopy(result["before"])
             cleanup = contracts.seal_document("cleanup_receipt", cleanup_payload)

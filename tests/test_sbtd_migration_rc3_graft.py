@@ -448,7 +448,7 @@ def build_completed_historical(
     drift: bool = True,
     signed_route: bool = False,
     signed_crlf: bool = False,
-    untouched_template: bool = False,
+    untouched_template: bool | bytes = False,
     graph_mode: int | None = None,
     codex_registration: bool = False,
     deduped_installation: bool = False,
@@ -495,11 +495,13 @@ def build_completed_historical(
         relative = "templates/agents/AGENTS.project.md"
         template = old_package / relative
         template.parent.mkdir(parents=True)
-        original_rules = b"# Aligned rules from the isolated historical fixture\n"
+        original_rules = untouched_template if isinstance(untouched_template, bytes) else (
+            b"# Aligned rules from the isolated historical fixture\n"
+        )
         template.write_bytes(original_rules)
         agents.write_bytes(original_rules)
         archive_digests[relative] = hashlib.sha256(original_rules).hexdigest()
-    if not codex_registration:
+    if not codex_registration or untouched_template:
         hashes_path = roots[0] / ".trellis/.template-hashes.json"
         hashes = json.loads(hashes_path.read_bytes())
         hashes["hashes"]["AGENTS.md"] = hashlib.sha256(agents.read_bytes()).hexdigest()
@@ -999,7 +1001,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            built = build_completed_historical(base, drift=False)
+            built = build_completed_historical(base, drift=False, retained_legacy_skills=True)
             payload = json.loads(built["manifest_path"].read_bytes())["payload"]
             dependents = sorted(project["root"] for project in payload["projects"])
             codex_home, other_codex, omp_home, skills_root = (
@@ -1053,6 +1055,25 @@ class ArchivedDeclarationTests(unittest.TestCase):
             omp_rules = configure(agent / "AGENTS.md", "markdown", "global-rules")
             omp_rules["change"] = rules["change"]
             omp_rules["ownership"] = rules["ownership"]
+
+            def rules_at(target):
+                return {
+                    **configure(target, "markdown", "global-rules"),
+                    "change": rules["change"], "ownership": rules["ownership"],
+                }
+
+            def retired_skill_at(root):
+                operation = next(op for op in payload["shared_operations"] if op["phase"] == "cleanup")
+                target = str(root / operation["ownership"]["name"])
+                rid = resource_id("directory", target)
+                return {
+                    **operation, "target": target, "resource_id": rid,
+                    "operation_id": operation_id("cleanup", rid, "whole-resource"),
+                    "ownership": {
+                        **operation["ownership"],
+                        "reference": {**operation["ownership"]["reference"], "path": target},
+                    },
+                }
             unrecognized_rule = configure(
                 codex_home / "agent" / "rules.md", "markdown", "global-rules",
             )
@@ -1073,19 +1094,23 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 "change": {"kind": "copy-file", "source_ref": wrong_template},
                 "ownership": {"kind": "template-source", "reference": wrong_template},
             }
-            skills = []
-            for name in SKILL_SOURCES:
-                skill = configure(skills_root / name, "directory", "whole-resource")
-                source = {
-                    "path": str(
-                        built["old_package"] if name == "sbtd-workflow-onboard"
-                        else built["old_package"] / "templates" / "skills" / name
-                    ),
-                    "state": {"type": "directory", "checksum": contracts._ARCHIVED_SKILL_TREES[name]},
-                }
-                skill["change"] = {"kind": "copy-directory", "source_ref": source}
-                skill["ownership"] = {"kind": "template-source", "reference": source}
-                skills.append(skill)
+            def install_skills_at(root):
+                result = []
+                for name in SKILL_SOURCES:
+                    skill = configure(root / name, "directory", "whole-resource")
+                    source = {
+                        "path": str(
+                            built["old_package"] if name == "sbtd-workflow-onboard"
+                            else built["old_package"] / "templates" / "skills" / name
+                        ),
+                        "state": {"type": "directory", "checksum": contracts._ARCHIVED_SKILL_TREES[name]},
+                    }
+                    skill["change"] = {"kind": "copy-directory", "source_ref": source}
+                    skill["ownership"] = {"kind": "template-source", "reference": source}
+                    result.append(skill)
+                return result
+
+            skills = install_skills_at(skills_root)
             misplaced = configure(
                 codex_home / Path(skills[-1]["target"]).name,
                 "directory", "whole-resource",
@@ -1099,7 +1124,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 },
             }
 
-            def sealed(platform, operations, *, bindings=None, extra_scope=(), copies=None):
+            def sealed(platform, operations, *, bindings=None, extra_scope=(), copies=None, scopes=None):
                 operations = [*operations, *(skills if copies is None else copies)]
                 omp_scope = [
                     scope("omp-home", omp_home)
@@ -1112,7 +1137,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         "inputs": discovery if bindings is None and platform == "omp" else bindings or [],
                     },
                     "shared_operations": list(operations),
-                    "shared_roots": [
+                    "shared_roots": scopes if scopes is not None else [
                         scope("codex-home", codex_home), scope("skills", skills_root),
                         *omp_scope, *extra_scope,
                     ],
@@ -1128,6 +1153,12 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 mock.patch("sbtd_omp_sources.discover_omp_sources", side_effect=AssertionError("live OMP inputs")),
                 mock.patch("sbtd_deployment._installation_templates", side_effect=AssertionError("live templates")),
             ):
+                dedicated_skills = scope("skills", skills_root)
+                omp_scope = scope("omp-home", omp_home)
+                folded_skills = omp_home / "codex-skills"
+                retired = retired_skill_at(skills_root)
+                skills_rules = rules_at(skills_root / "AGENTS.md")
+                skills_mirror = rules_at(skills_root / "custom-agent" / "AGENTS.md")
                 for valid in (
                     sealed("codex", (mcp, rules)),
                     sealed("codex", (mcp, rules), copies=[]),
@@ -1142,9 +1173,35 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         "omp", (split_mcp, rules, nested_rules), bindings=split_discovery,
                         extra_scope=(scope("omp-home", separate_agent),),
                     ),
+                    sealed(
+                        "codex", (mcp, rules, skills_mirror, retired),
+                        scopes=[scope("codex-home", codex_home), dedicated_skills],
+                    ),
+                    sealed(
+                        "omp", (omp_mcp, skills_rules, omp_rules, retired),
+                        scopes=[omp_scope, dedicated_skills],
+                    ),
+                    sealed(
+                        "omp", (omp_mcp, rules_at(folded_skills / "AGENTS.md"), omp_rules,
+                                retired_skill_at(folded_skills)),
+                        copies=install_skills_at(folded_skills),
+                        scopes=[{**omp_scope, "skills_root": str(folded_skills)}],
+                    ),
                 ):
                     validate_deployment_declarations(valid, readonly_legacy=True)
+                    with self.assertRaises(ContractError) as live:
+                        validate_deployment_declarations(valid)
+                    self.assertEqual(live.exception.code, "unsupported-in-rc.3")
                 for invalid, error, reason in (
+                    (
+                        sealed("omp", (omp_mcp, skills_rules, omp_rules), scopes=[omp_scope, dedicated_skills]),
+                        "scope-conflict", "one sealed Codex HOME",
+                    ),
+                    (
+                        sealed("omp", (omp_mcp, skills_rules, rules_at(omp_home / "AGENTS.md"), retired),
+                               scopes=[omp_scope, dedicated_skills]),
+                        "scope-conflict", "one sealed Codex HOME",
+                    ),
                     (sealed("codex", (rules,)), "semantic-violation", "one complete MCP resource"),
                     (
                         sealed(
@@ -1392,8 +1449,13 @@ class HistoricalFollowupTests(unittest.TestCase):
     def test_signed_followup_rechecks_retained_outcomes_at_directory_withdrawal(self):
         self._complete_historical_followup(codex_registration=True, drift_during_deploy=True)
 
+    def test_signed_followup_rechecks_predecessor_before_file_publication(self):
+        self._complete_historical_followup(codex_registration=True, drift_during_deploy="file")
+
     def test_signed_followup_rechecks_the_bound_omp_profile_not_only_active_omp(self):
-        self._complete_historical_followup(codex_registration=True, watch_bound_omp=True)
+        for selection in ("override", "native"):
+            with self.subTest(selection=selection):
+                self._complete_historical_followup(codex_registration=True, watch_bound_omp=selection)
 
     def test_followup_recovery_rechecks_binding_at_final_file_publication(self):
         self._complete_historical_followup(codex_registration=True, drift_during_file_restore=True)
@@ -1603,7 +1665,10 @@ class HistoricalFollowupTests(unittest.TestCase):
                     }))
                     project_rules = {root / "AGENTS.md": (root / "AGENTS.md").read_bytes() for root in built["roots"]}
                     retirement_env = built["environment"]
-                    if watch_bound_omp:
+                    if watch_bound_omp == "native":
+                        prior_agent = Path(retirement_env["HOME"]) / ".omp/profiles/selected-earlier/agent"
+                        retirement_env = {**retirement_env, "OMP_PROFILE": "selected-earlier"}
+                    elif watch_bound_omp:
                         prior_agent = base / "selected-earlier-omp-agent"
                         retirement_env = {
                             **retirement_env, "OMP_PROFILE": "", "PI_CODING_AGENT_DIR": str(prior_agent),
@@ -1743,6 +1808,9 @@ class HistoricalFollowupTests(unittest.TestCase):
                         self.assertEqual(unrelated_drift.exception.code, "state-conflict")
                         self.assertEqual(snapshot(base), after_graph)
                         moved_graph.rename(graph)
+                        if drift_during_deploy == "file":
+                            self._assert_staged_followup_file_checks_predecessor(context)
+                            return
                         if drift_during_deploy:
                             self._assert_staged_deployment_preserves_target(
                                 context, built["launcher"].parents[1], graph, moved_graph,
@@ -1750,7 +1818,7 @@ class HistoricalFollowupTests(unittest.TestCase):
                             return
                         if watch_bound_omp:
                             self._assert_bound_omp_profile_at_withdrawal_and_publication(
-                                context, built["roots"], built["launcher"], prior_agent,
+                                context, built["roots"], built["launcher"], prior_agent, retirement_env,
                             )
                             return
                     deployed, code = execute_migration_deployment(context)
@@ -1905,16 +1973,16 @@ class HistoricalFollowupTests(unittest.TestCase):
                             plan_followup(**retirement)
                         self.assertEqual(closed.exception.code, "cleanup-plan-closed")
 
-    def _assert_bound_omp_profile_at_withdrawal_and_publication(self, context, roots, launcher, agent):
-        from sbtd_cleanup_legacy import _rollback_paths
+    def _assert_bound_omp_profile_at_withdrawal_and_publication(self, context, roots, launcher, agent, retirement_env):
+        from sbtd_cleanup_legacy import _CLEANUP_BUSY, _rollback_paths, rollback_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from sbtd_deployment_smoke import require_retained_batch_trees, run_project_smoke
-        from sbtd_migration_files import _stage_tree
+        from sbtd_migration_files import _stage_tree, rename_directory_exclusive
         from sbtd_reconciliation import reconcile_deployment
         from onboard import user_home
         from sbtd_omp_sources import active_omp_paths
 
-        agent.mkdir()
+        agent.mkdir(parents=True)
         primary = agent / "mcp.json"
         alternate = agent / ".mcp.json"
         active = active_omp_paths(home=user_home(), environ=os.environ)["target"]
@@ -1933,10 +2001,34 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertEqual(snapshot(agent.parent), before)
         primary.unlink()
 
+        payload = context.manifest["payload"]
+        bound = payload["followup"]["retirement"]
+        rollback_intent, _ = _rollback_paths(Path(payload["backup_root"]), bound["plan_id"])
+        cursor = user_home() / ".cursor/mcp.json"
+        cursor.parent.mkdir()
+        cursor.write_bytes(registration)
+        settings = agent / "config.yml"
+        enabled = b"enabledProviders: [cursor]\n"
+        disabled = b"disabledProviders: [cursor]\n"
+        for unsafe_settings in (enabled, b"enabledProviders: [\n"):
+            settings.write_bytes(unsafe_settings)
+            unchanged = snapshot(agent.parent)
+            with self.assertRaises(ContractError) as inherited:
+                execute_migration_deployment(context)
+            self.assertEqual(inherited.exception.code, "retirement-required")
+            self.assertEqual(snapshot(agent.parent), unchanged)
+        settings.write_bytes(disabled)
+
+        unselected = user_home() / ".omp/profiles/unselected/agent"
+        unselected.mkdir(parents=True)
+        (unselected / "mcp.json").write_bytes(registration)
+        (unselected / "config.yml").write_bytes(enabled)
+
         def add_during_stage(source, state, parent):
             staged = _stage_tree(source, state, parent)
             if source == source_path and parent == target.parent:
                 alternate.write_bytes(registration)
+                settings.write_bytes(enabled)
             return staged
 
         with mock.patch("sbtd_migration_files._stage_tree", side_effect=add_during_stage):
@@ -1944,13 +2036,31 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertEqual((code, partial["status"]), (5, "failed"), partial)
         self.assertEqual(snapshot(target), original)
         self.assertEqual(alternate.read_bytes(), registration)
+        self.assertEqual(settings.read_bytes(), enabled)
+        self.assertEqual(cursor.read_bytes(), registration)
         self.assertEqual(partial["deploymentEvidence"]["path"], str(context.output_path))
         alternate.unlink()
+        settings.write_bytes(disabled)
         completed = load_deployment_context(
             *context.context_paths, context.output_path.with_name("completed-profile.json"),
             previous_path=context.output_path, mode="init", roots=roots, hooks_authorized=False,
         )
-        deployed, code = execute_migration_deployment(completed)
+        lock_refusals = []
+
+        def rollback_during_directory_swap(source, destination):
+            if source == target or destination == target:
+                rejected, code = rollback_cleanup_legacy(
+                    Path(bound["plan_ref"]["path"]),
+                    confirm_cleanup=bound["plan_id"], cleanup_receipt_path=Path(bound["receipt_ref"]["path"]),
+                    environ=retirement_env,
+                )
+                lock_refusals.append((code, rejected["status"], rejected["reason"]))
+                self.assertFalse(rollback_intent.exists())
+            return rename_directory_exclusive(source, destination)
+
+        with mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=rollback_during_directory_swap):
+            deployed, code = execute_migration_deployment(completed)
+        self.assertEqual(lock_refusals, [(2, "blocked", _CLEANUP_BUSY)] * 2)
         self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
         verified, code = verify_migration(*context.context_paths, completed.output_path)
         self.assertEqual((code, verified["status"]), (0, "verified"), verified)
@@ -1959,6 +2069,12 @@ class HistoricalFollowupTests(unittest.TestCase):
         (unselected / "mcp.json").write_bytes(registration)
         verified, code = verify_migration(*context.context_paths, completed.output_path)
         self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+        settings.write_bytes(enabled)
+        unchanged = snapshot(agent.parent)
+        observed, code = verify_migration(*context.context_paths, completed.output_path)
+        self.assertEqual((code, observed["status"]), (3, "failed"), observed)
+        self.assertEqual(snapshot(agent.parent), unchanged)
+        settings.write_bytes(disabled)
         for registration_path in (primary, alternate, active):
             with self.subTest(recreated=registration_path):
                 registration_path.write_bytes(registration)
@@ -1999,9 +2115,6 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertFalse(retry.output_path.exists())
         active.unlink()
 
-        payload = context.manifest["payload"]
-        bound = payload["followup"]["retirement"]
-        rollback_intent, _ = _rollback_paths(Path(payload["backup_root"]), bound["plan_id"])
         reconciliation = retry.output_path.with_name("reconciliation-profile.json")
 
         with (
@@ -2026,6 +2139,34 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertEqual(rolled_back.exception.code, "cleanup-plan-closed")
         self.assertTrue(rollback_intent.exists())
         self.assertFalse(reconciliation.exists())
+
+    def _assert_staged_followup_file_checks_predecessor(self, context):
+        from sbtd_deployment import execute_migration_deployment
+        from sbtd_migration_files import _stage_copy
+
+        payload = context.manifest["payload"]
+        operation = next(
+            op for op in payload["shared_operations"]
+            if op["change"]["kind"] == "copy-file" and context.expected_before[op["resource_id"]]["type"] == "absent"
+        )
+        target = Path(operation["target"])
+        source_path = Path(operation["change"]["source_ref"]["path"])
+        receipt = Path(payload["followup"]["apply_receipt_ref"]["path"])
+        changed = receipt.read_bytes() + b"\n"
+
+        def lose_proof(source, parent):
+            staged = _stage_copy(source, parent)
+            if source == source_path and parent == target.parent:
+                receipt.write_bytes(changed)
+            return staged
+
+        with mock.patch("sbtd_migration_files._stage_copy", side_effect=lose_proof):
+            refused, code = execute_migration_deployment(context)
+        self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+        self.assertEqual(receipt.read_bytes(), changed)
+        self.assertFalse(target.exists())
+        self.assertFalse(context.output_path.exists())
+
 
     def _assert_staged_deployment_preserves_target(self, context, target, graph, moved_graph):
         from sbtd_deployment import execute_migration_deployment
@@ -3108,6 +3249,29 @@ class PublicVerifyTests(unittest.TestCase):
             )
             self.assertEqual(len(payload["legacy_resources"]), 4)
             self.assertTrue(all(row["bytes"] == "match" for row in payload["legacy_resources"]))
+
+    def test_inherited_developer_drift_keeps_independent_historical_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False, archived_successor=True)
+            alpha, beta = built["roots"]
+            initial, code = _verify(built)
+            self.assertEqual((code, initial["status"]), (2, "not-verified"), initial)
+
+            (alpha / ".sbtd/developer").write_bytes(b"name=another\n")
+            before = snapshot(base)
+            observed, code = _verify(built)
+            self.assertEqual((code, observed["status"]), (3, "failed"), observed)
+            payload = observed["migration"]["verification"]["payload"]
+            projects = {row["root"]: row for row in payload["projects"]}
+            self.assertEqual(projects[str(alpha)]["status"], "failed")
+            self.assertIn("The inherited developer identity differs", projects[str(alpha)]["reason"])
+            self.assertEqual(projects[str(beta)]["status"], "not-verified")
+            self.assertEqual(
+                {row["target"]: row["bytes"] for row in payload["legacy_resources"]},
+                {str(root / name): "match" for root in (alpha, beta) for name in ("AGENTS.md", "graft")},
+            )
+            self.assertEqual(snapshot(base), before)
 
     def test_a_failed_report_is_not_skipped(self):
         with tempfile.TemporaryDirectory() as directory:

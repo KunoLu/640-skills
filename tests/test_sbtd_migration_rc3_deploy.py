@@ -254,6 +254,60 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "unsupported-in-rc.3")
             self.assertEqual(snapshot(root), before)
 
+    def test_failed_native_publication_never_authorizes_recovery_of_concurrent_agents(self):
+        from sbtd_recovery import apply_recovery, plan_recovery
+
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            batch.agents.unlink()
+            output = batch.evidence / "deployment.json"
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode=mode)
+                operation, = [
+                    op for op in manifest["payload"]["projects"][0]["private_operations"] if op["phase"] == "deploy"
+                ]
+                self.assertEqual(Path(operation["target"]), batch.agents)
+                self.assertEqual(operation["before_requirement"]["state"]["type"], "absent")
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                context = batch.load(manifest_path, apply_path, output, mode=mode)
+                link = os.link
+                identity = None
+
+                def occupy_then_link(source, target, *args, **kwargs):
+                    nonlocal identity
+                    if Path(target) == batch.agents:
+                        # Even exact desired bytes do not prove who published them.
+                        self.assertFalse(batch.agents.exists())
+                        candidate = Path(source).read_bytes()
+                        with batch.agents.open("xb") as editor:
+                            editor.write(candidate)
+                        identity = batch.agents.stat()
+                    return link(source, target, *args, **kwargs)
+
+                with mock.patch("sbtd_migration_files.os.link", side_effect=occupy_then_link):
+                    deployed, code = execute_migration_deployment(context)
+                self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                row, = deployed["operationResults"]
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual(row["after"], operation["change"]["source_ref"]["state"])
+                self.assertNotIn("publication", row)
+                self.assertTrue(output.is_file())
+                before = snapshot(batch.root)
+                blocked, code = plan_recovery(
+                    manifest_path, apply_receipt_path=apply_path, deployment_evidence_path=output,
+                )
+                self.assertEqual((code, blocked["status"]), (2, "blocked"), blocked)
+                recovery = blocked["recovery"]["plan"]
+                self.assertEqual(recovery["payload"]["steps"], [])
+                recovery_path = batch.evidence / "recovery.json"
+                save_document(recovery_path, recovery, private_root=batch.evidence)
+                with self.assertRaises(ContractError):
+                    apply_recovery(recovery_path, confirm_recovery=recovery["plan_id"])
+            self.assertIsNotNone(identity)
+            self.assertTrue(os.path.samestat(batch.agents.stat(), identity))
+            self.assertEqual(snapshot(batch.root), before)
+
     def test_approved_agents_write_strips_pause_after_preflight(self):
         pause = (
             Path(__file__).resolve().parents[1]
@@ -1215,6 +1269,53 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertIsNone(result["deploymentEvidence"])
             self.assertTrue(any(row["status"] == "succeeded" for row in result["operationResults"]))
+
+    def test_full_and_successor_refresh_predecessors_after_staging(self):
+        from sbtd_migration_files import _stage_copy, _stage_tree
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        for successor in (False, True):
+            with self.subTest(successor=successor), tempfile.TemporaryDirectory() as directory:
+                batch = _Batch(Path(directory).resolve())
+                batch.agents.unlink()
+                with mock.patch.dict(os.environ, batch.environment):
+                    if successor:
+                        origin, predecessor = batch.apply(batch.plan(), "origin")
+                        manifest = batch.plan(
+                            deployment_mode="init", successor_manifest=origin, successor_apply_receipt=predecessor,
+                        )
+                        operation = next(
+                            op for op in manifest["payload"]["shared_operations"]
+                            if op["change"]["kind"] == "copy-directory"
+                        )
+                        seam, stage = "_stage_tree", _stage_tree
+                    else:
+                        manifest = batch.plan(deployment_mode="init")
+                        predecessor = batch.root / ".trellis/workspace/dev01/journal-1.md"
+                        operation, = (op for op in manifest["payload"]["projects"][0]["private_operations"]
+                                      if op["phase"] == "deploy")
+                        seam, stage = "_stage_copy", _stage_copy
+                    manifest_path, apply_path = batch.apply(manifest, "deploy-plan")
+                    output = batch.evidence / "deployment.json"
+                    context = batch.load(manifest_path, apply_path, output)
+                    target = Path(operation["target"])
+                    source_path = Path(operation["change"]["source_ref"]["path"])
+                    changed = predecessor.read_bytes() + b"\n"
+                    self.assertFalse(target.exists())
+
+                    def drift_after_stage(source, *args):
+                        staged = stage(source, *args)
+                        if source == source_path and args[-1] == target.parent:
+                            predecessor.write_bytes(changed)
+                        return staged
+
+                    with mock.patch(f"sbtd_migration_files.{seam}", side_effect=drift_after_stage):
+                        refused, code = execute_migration_deployment(context)
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertEqual(predecessor.read_bytes(), changed)
+                self.assertFalse(target.exists())
+                self.assertFalse(output.exists())
 
     def test_zero_apply_predecessor_can_plan_and_deploy_project_successor(self):
         with tempfile.TemporaryDirectory() as directory:

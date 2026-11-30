@@ -153,14 +153,14 @@ class TaskStore:
             search = []
             if transport or self.git_policy == "operator":
                 for entry in environment.get("PATH", "").split(os.pathsep):
-                    folder = Path(entry)
-                    if folder.is_absolute():
-                        try:
-                            folder = folder.resolve()
-                        except (OSError, RuntimeError):
-                            continue  # Unresolvable PATH entries are not transport helpers.
-                        if not folder.is_relative_to(self.root):
-                            search.append(str(folder))
+                    if not entry:
+                        continue
+                    try:
+                        folder = Path(entry).resolve()
+                    except (OSError, RuntimeError):
+                        continue
+                    if not folder.is_relative_to(self.root):
+                        search.append(str(folder))
             image = shutil.which("git", path=os.pathsep.join(search)) if self.git_policy == "operator" and search else None
             if image and not Path(image).resolve().is_relative_to(self.root):
                 # Honor an operator's external wrapper; otherwise retain native Git discovery.

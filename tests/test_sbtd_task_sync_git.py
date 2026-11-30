@@ -108,10 +108,12 @@ class SyncGitTests(unittest.TestCase):
                 "    *) exit 0;;\n  esac\ndone\n", encoding="utf-8",
             )
             transport.chmod(0o700)
-            with mock.patch.dict(os.environ, PATH=str(helpers) + os.pathsep + os.environ["PATH"]):
-                result = self.store._git("ls-remote", "--heads", "sbtdtest::local")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), revision + "\trefs/heads/main")
+            for entry in (str(helpers), os.path.relpath(helpers)):
+                with (self.subTest(path_entry=entry),
+                      mock.patch.dict(os.environ, PATH=entry + os.pathsep + os.environ["PATH"])):
+                    result = self.store._git("ls-remote", "--heads", "sbtdtest::local")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), revision + "\trefs/heads/main")
 
     @unittest.skipUnless(os.name == "posix", "POSIX native Git PATH")
     def test_task_sync_prefers_caller_native_git(self):

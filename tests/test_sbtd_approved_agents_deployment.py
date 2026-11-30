@@ -313,8 +313,8 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
             output = batch.evidence / "deployment.json"
             edited = b"# User edit immediately after publication\n"
 
-            def edit_after_publish(target, content, expected, *, scope):
-                write_file(target, content, expected, scope=scope)
+            def edit_after_publish(target, content, expected, **options):
+                write_file(target, content, expected, **options)
                 if target == batch.agents:
                     target.write_bytes(edited)
 
@@ -330,6 +330,7 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
                 (outcome,) = deployed["operationResults"]
                 self.assertEqual(outcome["status"], "failed")
                 self.assertIsNone(outcome["after"])
+                self.assertEqual(outcome["publication"]["state"], _file_state(batch.body))
                 original = Path(outcome["backup_ref"]["path"])
                 self.assertEqual(original.read_bytes(), batch.paused)
 

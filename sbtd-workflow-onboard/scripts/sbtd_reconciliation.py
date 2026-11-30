@@ -51,6 +51,8 @@ from sbtd_migration_files import (
     snapshot,
 )
 
+INSTALLER_WRITE_CONTRACT = 1
+
 _ABSENT = {"type": "absent", "checksum": None}
 
 
@@ -300,7 +302,7 @@ def reconcile_deployment(
         # deployment set before creating any report evidence.
         _validate_context(manifest_path, manifest, previous=applied)
 
-    from sbtd_migration_plan import _refresh_followup_retirement, approved_agents_provenance
+    from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement, approved_agents_provenance
 
     origin, approved_bodies = approved_agents_provenance(manifest)
     resolution = contracts.resolution_stage_results(
@@ -403,7 +405,6 @@ def reconcile_deployment(
     if origin is not manifest:
         successor = payload["successor"]
         provenance += (successor["manifest_ref"], successor["apply_receipt_ref"])
-    _refresh_followup_retirement(manifest)
     # Recheck the observed outcomes after binding historical lineage.
     _check_source_backups(manifest)
     if origin is not manifest:
@@ -423,7 +424,6 @@ def reconcile_deployment(
         )
     deployment._require_apply_outcomes(manifest, applied_results, results, origin=origin)
     require_project_smoke_revisions(payload["projects"])
-    deployment._require_published_followup_profile_clear(payload, results)
     for project in evidence["payload"]["projects"]:
         for reference in project["report_refs"]:
             if snapshot(Path(reference["path"])) != reference["state"]:
@@ -440,7 +440,10 @@ def reconcile_deployment(
             "state-conflict",
             "the reconciliation evidence target appeared before publication",
         )
-    deployment._require_deployment_inputs_unchanged(context)
-    deployment._require_followup_retirement_open(payload)
-    save_document(output_path, evidence, private_root=manifest_path.parent)
+    with _lock_followup_retirement(payload):
+        deployment._require_published_followup_profile_clear(payload, results)
+        _refresh_followup_retirement(manifest)
+        deployment._require_deployment_inputs_unchanged(context)
+        deployment._require_followup_retirement_open(payload)
+        save_document(output_path, evidence, private_root=manifest_path.parent)
     return result

@@ -121,7 +121,7 @@ python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" 
 
 This leaves the launcher installed. Save `retirementResult.plan_path` and `receipt_path` from each domain for the [separate final replacement](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment).
 
-For a signed rc.2 migration followed by separately confirmed retirement, the new OMP followup can bind the private retirement plan and completed receipt. Current bytes alone cannot explain the change. See the [migration command and evidence requirements](sbtd-workflow-onboard/REFERENCE.md).
+Do not use the `reset --retirement-only` pair above for a signed rc.2 migration followup. The OMP followup accepts the private **`cleanup-legacy` plan and completed apply receipt** for the same project set; current bytes alone do not prove that transition. See the [migration command and evidence requirements](sbtd-workflow-onboard/REFERENCE.md).
 
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
 

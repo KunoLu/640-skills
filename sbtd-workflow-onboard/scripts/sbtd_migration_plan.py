@@ -43,7 +43,8 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn, cast
@@ -1496,6 +1497,22 @@ def _bound_followup_retirement(
     return transitions
 
 
+@contextmanager
+def _lock_followup_retirement(payload: Mapping[str, Any]) -> Iterator[None]:
+    """Serialize a dependent write with rollback of its standalone receipt."""
+    bound = (payload.get("followup") or {}).get("retirement")
+    if bound is None:
+        yield
+        return
+    from sbtd_cleanup_legacy import _cleanup_execution_lock, _require_open_execution
+
+    vault = require_private_directory(Path(payload["backup_root"]))
+    # Followup binds cleanup-legacy, whose rollback key is its exact plan ID.
+    with _cleanup_execution_lock(vault, bound["plan_id"]):
+        _require_open_execution(vault, bound["plan_id"])
+        yield
+
+
 def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> None:
     """Re-prove live predecessors, bound retirement and ignore protection at the gate."""
     payload = manifest["payload"]
@@ -1743,8 +1760,8 @@ def validate_legacy_inputs(
     a frozen template is an identity, not a current filesystem input.
     Signed apply-only recovery can use that frozen template without enabling
     the broader read-only archive rules for any other input or operation.
-    Only signed historical verification collects live ignore issues per project;
-    sealed ignore operations and their retained originals are still validated.
+    Only signed historical verification collects live ignore and inherited
+    identity issues per project; sealed operations and originals still bind.
     Historical verification compares live AGENTS separately from the no-touch
     binding. Writers still require exact live no-touch bytes.
     """
@@ -2013,7 +2030,13 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "an embedded result owns an unknown predecessor resource",
                 )
-            if archived_package is not None and historical_ignore_issues is not None and operation["owner_kind"] == "gitignore":
+            issues = None
+            if observe_archive:
+                if operation["owner_kind"] == "gitignore":
+                    issues = historical_ignore_issues
+                elif operation["change"]["kind"] == "migrate-developer":
+                    issues = followup_issues
+            if issues is not None:
                 from sbtd_migration import _check_reference
 
                 if (original := result["backup_ref"]) is not None:
@@ -2022,9 +2045,9 @@ def validate_legacy_inputs(
                 root = operation["dependent_projects"][0]
                 try:
                     if snapshot(target) != result["after"]:
-                        historical_ignore_issues[root] = "failed"
+                        issues[root] = "failed"
                 except (ContractError, OSError, RuntimeError):
-                    historical_ignore_issues.setdefault(root, "blocked")
+                    issues.setdefault(root, "blocked")
                 continue
             if snapshot(Path(operation["target"])) != result["after"]:
                 _fail(

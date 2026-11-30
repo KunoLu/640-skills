@@ -144,24 +144,44 @@ def _archived_skills_root(payload: Mapping[str, Any], targets: set[Path]) -> Pat
     return next(iter(roots), None)
 
 
+def _archived_coalesced_skills_roots(payload: Mapping[str, Any]) -> set[Path]:
+    recorded = {
+        Path(scope["path"] if scope["kind"] == "skills" else scope["skills_root"])
+        for scope in payload["shared_roots"]
+        if scope["kind"] == "skills" or "skills_root" in scope
+    }
+    # rc.2 carried a Skills root into host scope allocation only for an
+    # already-declared retirement. A later installation alone cannot explain
+    # why that root replaced a host record.
+    return {
+        target.parent
+        for op in payload["shared_operations"]
+        if op["phase"] == "cleanup" and op["change"] == {"kind": "remove"}
+        and op["owner_kind"] == "directory" and op["selector"] == "whole-resource"
+        and op["ownership"]["kind"] == "skill-identity"
+        if (target := Path(op["target"])).parent in recorded
+        and target.name == op["ownership"]["name"]
+    }
+
+
 def archived_codex_home(payload: Mapping[str, Any]) -> Path:
     """Recover the Codex rules root from the sealed rc.2 installation set."""
-    homes = [Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "codex-home"]
-    if not homes and (payload["deployment"] or {}).get("platform") == "omp":
-        # Existing OMP scope could already occupy the effective Codex HOME.
-        # Select only an exact unambiguous recorded rules copy, never live paths.
-        rules = {
-            Path(op["target"]) for op in payload["shared_operations"]
+    homes = {Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "codex-home"}
+    if (payload["deployment"] or {}).get("platform") == "omp":
+        # A successor can carry inactive roots; identify the exact rules copy.
+        rule_parents = {
+            target.parent for op in payload["shared_operations"]
             if op["phase"] == "deploy" and op["change"]["kind"] == "copy-file"
             and op["selector"] == "global-rules" and op["owner_kind"] == "markdown"
+            if (target := Path(op["target"])) == target.with_name("AGENTS.md")
         }
-        homes = [
-            Path(scope["path"]) for scope in payload["shared_roots"]
-            if scope["kind"] == "omp-home" and Path(scope["path"]) / "AGENTS.md" in rules
-        ]
+        occupied = {
+            Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
+        } | _archived_coalesced_skills_roots(payload)
+        homes = (homes & rule_parents) or (occupied & rule_parents) or homes
     if len(homes) != 1:
         _fail("scope-conflict", "shared deployment must bind one sealed Codex HOME")
-    return homes[0]
+    return next(iter(homes))
 
 
 def archived_installation_references(
@@ -185,12 +205,16 @@ def archived_installation_references(
     # directory could live under Codex HOME, and its rules target was resolved
     # before sealing. Recognize only a sealed copy, never a live alias.
     mirror_homes = omp_homes or {codex_home}
+    coalesced_homes = {
+        Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "codex-home"
+    } | _archived_coalesced_skills_roots(payload)
     declared_rules = {
         Path(operation["target"]) for operation in operations if operation["selector"] == "global-rules"
     }
     mirrors = declared_rules - {codex_rules}
     if codex_rules not in declared_rules or len(mirrors) > 1 or any(
         not any(target != home and target.is_relative_to(home) for home in mirror_homes)
+        and not (target == target.with_name("AGENTS.md") and target.parent.parent in coalesced_homes)
         for target in mirrors
     ):
         _fail("semantic-violation", "the complete archived global rules set is missing or altered")
@@ -2698,8 +2722,18 @@ def _bind_resource_states_and_backups(
                     )
             operation = operations[(phase, rid)]
             selector = operation["selector"]
-            if phase == "deploy" and selector.startswith("approved-agents:"):
-                projection = {"type": "file", "checksum": selector.removeprefix("approved-agents:")}
+            projection = (
+                {"type": "file", "checksum": selector.removeprefix("approved-agents:")}
+                if phase == "deploy" and selector.startswith("approved-agents:") else None
+            )
+            publication = result.get("publication")
+            if publication is not None:
+                goal = projection
+                if operation["change"]["kind"] in {"copy-file", "copy-directory"}:
+                    goal = operation["change"]["source_ref"]["state"]
+                if publication["state"] != goal:
+                    _fail("binding-violation", "deployment publication differs from its declared output")
+            if projection is not None:
                 after = result["after"]
                 if result["status"] == "succeeded":
                     valid_projection = after == projection
@@ -3185,6 +3219,21 @@ def _bind_verification(
         )
 
 
+def _deployment_publication_identity(info: os.stat_result) -> str:
+    return _digest([info.st_dev, info.st_ino])
+
+
+def _recovery_stage_state_proven(result: Mapping[str, Any]) -> bool:
+    if result["status"] == "succeeded":
+        return True
+    publication = result.get("publication")
+    if publication is not None:
+        return result["after"] == publication["state"]
+    # An unchanged legacy observation leaves the existing chain intact;
+    # a changed observation alone never proves the failing operation wrote it.
+    return result["before"] == result["after"]
+
+
 def _check_recovery_goal(
     manifest_payload: Mapping[str, Any],
     payload: Mapping[str, Any],
@@ -3231,6 +3280,8 @@ def _check_recovery_goal(
                     "binding-violation",
                     "unknown selected write prevents a recovery plan",
                 )
+            if not _recovery_stage_state_proven(result):
+                _fail("binding-violation", "a failed stage observation cannot authorize recovery")
             latest[rid] = after
             if before == after:
                 continue
@@ -3376,6 +3427,8 @@ def _bind_recovery_plan(
         result = stage_results.get(step["phase"], {}).get(rid)
         if cleanup_only and result is not None and result["status"] != "succeeded":
             _fail("binding-violation", "transition recovery cannot reverse an unproven outcome")
+        if result is not None and not _recovery_stage_state_proven(result):
+            _fail("binding-violation", "a failed stage observation cannot authorize a recovery inverse")
         if (
             result is None
             or result["before"] is None
@@ -3634,6 +3687,8 @@ def _check_cleanup_transition(transition: Mapping[str, Any]) -> None:
                 or not stat.S_ISDIR(members["."][2])
                 or any(not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) for _, _, mode in members.values())
                 or not proof["provenance"].keys() <= members.keys()
+                or proof["identities"].keys() != members.keys()
+                or len(set(proof["identities"].values())) != len(members)
             ):
                 _fail("binding-violation", "POSIX permission evidence must describe an ordinary directory tree")
 

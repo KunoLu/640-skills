@@ -1654,11 +1654,14 @@ def verify_migration(
         if profile_issue is not None:
             reason += profile_issue
         if root in followup_issues:
-            reason += (
-                " A retained predecessor resource differs from its recorded outcome."
-                if followup_issues[root] == "failed"
-                else " A retained predecessor resource could not be safely observed."
+            resource = (
+                "The inherited developer identity" if payload.get("successor") is not None
+                else "A retained predecessor resource"
             )
+            if followup_issues[root] == "failed":
+                reason += f" {resource} differs from its recorded outcome."
+            else:
+                reason += f" {resource} could not be safely observed."
         projects.append(
             {
                 "root": root,

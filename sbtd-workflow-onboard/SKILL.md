@@ -293,13 +293,13 @@ python scripts/onboard.py plan --action reset --platform codex --projects-root /
 python scripts/onboard.py reset --platform codex --projects-root /abs/one,/abs/two --yes
 ```
 
-Preview a reset before any retirement write:
+For a live launcher in the selected Codex domain, explicitly select the affected OMP domain for observation too. If it still has a registration, stop and obtain its separate retirement receipt. Use a reviewed rc.3 copy for the preview and the confirmed reset:
 
 ```bash
-python scripts/onboard.py plan --action reset --platform codex --projects-root /abs/one \
+python -B scripts/onboard.py plan --action reset --platform codex --retirement-domain omp --projects-root /abs/one \
   --retirement-backup-root /abs/private-vault --retirement-evidence /abs/private-vault/evidence.json --json
 # After reviewing the plan, set RETIREMENT_ID to graftRetirement.confirmationId.
-python scripts/onboard.py reset --platform codex --projects-root /abs/one \
+python -B scripts/onboard.py reset --platform codex --retirement-domain omp --projects-root /abs/one \
   --retirement-backup-root /abs/private-vault --retirement-evidence /abs/private-vault/evidence.json \
   --confirm-retirement "${RETIREMENT_ID:?}" --yes --json
 ```

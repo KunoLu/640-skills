@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-11-30T17:37:28.364155+08:00"
+updated_at: "2026-11-30T19:12:51.842022+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -218,6 +218,12 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 
 整合验证的原始五组结果：1283 passed、2 failed、30 skipped；两个失败均在夹具。修正后运行清理全文件、部署 smoke、历史声明及中断恢复关键用例：128 passed、11 skipped、81 subtests passed。四组只读、十组实际写入对照与 rc.2 匹配。双语 README、CHANGELOG 和 REFERENCE 同步说明启动器状态及旧回执限制；版本检查主 prompt 的监控工具、读取范围和写入权均未改，未 `sync`。尚不算原生 CI、完整内审、外审或发布通过。
 
+## c3acc6b 内审处置
+
+[`c3acc6b` 的 CI](https://github.com/KunoLu/640-skills/actions/runs/46392308056) 为 13/13；[同提交内审](https://github.com/KunoLu/640-skills/pull/234#issuecomment-7276073436) 为 `CHANGES_REQUESTED`，不是外审放行。失败后的现场快照不是本进程的写入凭证，不能据此删除他人新建的 AGENTS 或开发者身份。退役也不能先删除回退注册仍需要的启动器；Darwin 清理前的身份校验绑定原对象，不强求备份或恢复副本使用原 inode。历史域只按 rc.2 生产者实际封存的范围核对；观察旧域不会重新开放已完成的写入。
+
+两份 README 和 Onboard 示例区分独立退役与迁移后继的证明。修复没有增加受监控工具、监控写入范围或新发布条目，既有双语 CHANGELOG 与版本检查主 prompt 不变。没有执行宿主接线、同步或发布。
+
 ## 状态事件
 
 | at | from | to | reason | evidence |
@@ -299,3 +305,5 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-11-30T15:52:46.116472+08:00 | in-progress | blocked | OMP：配置的 task 模型 k3.1-pro 返回 429 周配额耗尽，CleanupSeals 中途停止；保留当前未提交返修，不切换用户指定的角色配置。 | 最后远端 head e2fb77ae0a3e2508c4512dab50bd0833da189d4e，CI 46368707944 13/13，但同 SHA 内审 CHANGES_REQUESTED。已完成的分区不等同整合通过；恢复须核对独立清理、回退及其他中断分区的实际改动并验证。 |
 | 2026-11-30T16:56:32.558237+08:00 | blocked | in-progress | 用户明确继续修复五个独立清理失败；主会话处理，不更换角色模型。 | e2fb77a，原始 cleanup-01 JUnit 留存；同一新 SHA 需重做 CI 和内审。 |
 | 2026-11-30T17:37:28.364155+08:00 | in-progress | checking | OMP：完成五个清理失败与 e2fb77a 返修的本机核对，冻结候选等待同 SHA CI 和内审。 | unit-t3-five-cleanup-20261130T165924.xml/md，unit-t3-e2fb77a-repair-final.xml/md；隔离验证 128 passed、11 skipped、81 subtests passed，四读十写与 rc.2 对照通过。 |
+| 2026-11-30T18:48:53.650345+08:00 | checking | in-progress | OMP：开始核销 c3acc6b 同 SHA 内审发现；已通过的五项清理回归保持。 | CI 46392308056 13/13；完整内审 CHANGES_REQUESTED，9 项 P1。先处理可能删除第三方文件的失败部署回执等实际风险，不提前交 agy。 |
+| 2026-11-30T19:12:51.842022+08:00 | in-progress | checking | OMP：完成 c3acc6b 内审返修；冻结新候选，先 CI 再同 SHA 完整内审。 | 隔离集成覆盖清理、恢复、迁移及宿主调用方；失败原件保留，修正夹具和契约断言后定点复跑 3 passed、6 subtests passed；真实写入对照 10/10。尚未外审。 |

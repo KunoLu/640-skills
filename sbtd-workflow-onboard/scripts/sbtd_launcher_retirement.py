@@ -26,9 +26,9 @@ def live_launchers(target: Path) -> tuple[Path, ...]:
         info = target.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return ()
-    if (stat.S_ISLNK(info.st_mode) or _is_reparse(info)) and target.name.casefold() == "sbtd-workflow-onboard":
-        raise ContractError("launcher-scope-unproven", "a linked Onboard Skill cannot prove launcher absence")
-    if not stat.S_ISDIR(info.st_mode) or _is_reparse(info):
+    if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+        raise ContractError("launcher-scope-unproven", "a linked replacement target cannot prove launcher absence")
+    if not stat.S_ISDIR(info.st_mode):
         return ()
     name = Path(LEGACY_LAUNCHER_RELATIVE).name.casefold()
     launchers = []
@@ -39,10 +39,10 @@ def live_launchers(target: Path) -> tuple[Path, ...]:
             for child in children:
                 entry = Path(child.path)
                 info = child.stat(follow_symlinks=False)
-                linked = stat.S_ISLNK(info.st_mode) or _is_reparse(info)
-                if linked and child.name.casefold() == "scripts" and parent.name.casefold() == "sbtd-workflow-onboard":
-                    raise ContractError("launcher-scope-unproven", "a linked Onboard scripts directory cannot prove launcher absence")
-                if stat.S_ISDIR(info.st_mode) and not linked:
+                if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+                    # An arbitrary link can hide a registered launcher alias, regardless of its name.
+                    raise ContractError("launcher-scope-unproven", "a link inside a replacement target cannot prove launcher absence")
+                if stat.S_ISDIR(info.st_mode):
                     pending.append(entry)
                 elif child.name.casefold() == name:
                     launchers.append(entry)

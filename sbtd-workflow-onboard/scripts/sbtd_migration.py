@@ -3202,7 +3202,11 @@ def run_migration(args: Any) -> int:
                 ),
             )
         elif args.phase == "reconcile":
+            from sbtd_reconciliation import INSTALLER_WRITE_CONTRACT as reconcile_contract
             from sbtd_reconciliation import reconcile_deployment
+
+            if reconcile_contract != INSTALLER_WRITE_CONTRACT:
+                _fail("version-conflict", "select a compatible current reconciliation implementation")
 
             reconciled = reconcile_deployment(
                 _argument_path(args.manifest),

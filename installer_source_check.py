@@ -17,21 +17,23 @@ def _legacy_read_only(mode: str, args: list[str]) -> bool:
     options = args[:args.index("--")] if "--" in args else args
     if "-h" in options or "--help" in options:
         return True
-    phases = []
-    names = set()
-    for index, option in enumerate(options):
-        flag, equals, value = option.partition("=")
-        names.add(flag)
-        if flag == "--phase":
-            phases.append(value if equals else options[index + 1] if index + 1 < len(options) else "")
-    if len(phases) != 1:
-        return False
-    phase = phases[0]
+    phase = _selected_phase(options)
+    names = {arg.partition("=")[0] for arg in options}
     return (
         (mode == "migration" and phase == "verify")
         or (mode == "upgrade" and phase == "verify" and "--probe" not in names)
         or (mode == "recovery" and phase == "plan" and "--output" not in names)
     )
+
+
+def _selected_phase(options: list[str]) -> str | None:
+    phases = []
+    for index, option in enumerate(options):
+        if option.startswith("--phase="):
+            phases.append(option.partition("=")[2])
+        elif option == "--phase":
+            phases.append(options[index + 1] if index + 1 < len(options) else "")
+    return phases[0] if len(phases) == 1 else None
 
 
 def _has_write_contract(script: Path) -> bool:
@@ -55,6 +57,8 @@ def main() -> int:
         return 0
     script = Path(source).resolve()
     validators = _WORKFLOW_VALIDATORS.get(mode, ())
+    if mode == "migration" and _selected_phase(args) == "reconcile":
+        validators += ("sbtd_reconciliation.py",)
     try:
         compatible = _has_write_contract(script) and all(
             _has_write_contract(script.with_name(name)) for name in validators

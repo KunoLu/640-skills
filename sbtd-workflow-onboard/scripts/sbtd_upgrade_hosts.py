@@ -857,7 +857,7 @@ def _omp_scope_context(
                 return home, environ
         except ContractError:
             return None, {}
-    if parts == ("agent", "mcp.json"):
+    if parts is not None and len(parts) == 2 and _same_file_entry(target, root / "agent/mcp.json"):
         return home, {**environ, "OMP_PROFILE": "", "PI_CODING_AGENT_DIR": ""}
     # A different explicitly selected account supports the conventional layout
     # only. Never apply caller overrides to it or guess a custom root's HOME.
@@ -891,13 +891,25 @@ def _omp_observation_context(
     return _omp_scope_context(host, environ=environ)
 
 
+def upgrade_launcher_observation_domains(
+    pairs: Sequence[Sequence[str]], *, environ: Mapping[str, str],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Pin explicit receipt scopes without requiring their retirements to remain live."""
+    from sbtd_launcher_retirement import _read_pair
+
+    domains = {}
+    for pair in pairs:
+        scope, _, _, plan_ref, receipt_ref = _read_pair(pair, environ)
+        domains[pair[0], pair[1]] = {**scope, "plan_ref": plan_ref, "receipt_ref": receipt_ref}
+    return domains
+
+
 def selected_upgrade_launcher_domains(
-    hosts: Sequence[Mapping[str, Any]], pairs: Sequence[Sequence[str]], *, environ: Mapping[str, str],
+    hosts: Sequence[Mapping[str, Any]], receipt_domains: Sequence[Mapping[str, Any]], *, environ: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     """Project explicitly selected host contexts for withdrawal, never for probing."""
-    from sbtd_launcher_retirement import bound_retirement_domains, retirement_source_context
+    from sbtd_launcher_retirement import retirement_source_context
 
-    receipts = tuple(bound_retirement_domains(pairs, environ=environ).values())
     selected = []
     for host in hosts:
         platform = host["platform"]
@@ -911,7 +923,7 @@ def selected_upgrade_launcher_domains(
         if platform == "codex":
             domain["configs"].append({"role": "codex-hooks", "path": str(config.with_name("hooks.json"))})
         else:
-            home, context = _omp_observation_context(host, receipts, environ)
+            home, context = _omp_observation_context(host, receipt_domains, environ)
             if home is None:
                 _fail("launcher-scope-unproven", "the selected upgrade OMP account is not proven")
             domain["context"] = retirement_source_context("omp", home, context)
@@ -1397,9 +1409,9 @@ def plan_retirement(
     hosts = [host for host in observed_hosts if host["platform"] in _SUPPORTED]
     receipt_domains = ()
     if hosts and retiring_launchers and scope.get("retirement_bindings"):
-        from sbtd_launcher_retirement import bound_retirement_domains
-
-        receipt_domains = tuple(bound_retirement_domains(scope["retirement_bindings"], environ=os.environ).values())
+        receipt_domains = tuple(upgrade_launcher_observation_domains(
+            scope["retirement_bindings"], environ=os.environ,
+        ).values())
     # Keep evidence scoped to the selected domain after an authorized file removal.
     selections, observations, config_paths = _selections(
         hosts, vault, retiring_launchers, replacement_roots, include_absent_configs=bool(bindings),

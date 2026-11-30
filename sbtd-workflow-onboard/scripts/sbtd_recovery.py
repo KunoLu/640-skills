@@ -31,6 +31,7 @@ from sbtd_migration_files import (
     _canonical,
     _lstat,
     _require_absent_cleanup_destination,
+    _require_same_observation,
     assert_private_file,
     backup_reference,
     install_reference,
@@ -387,6 +388,16 @@ def plan_recovery(
                     f"{identity[rid][1]} has an unknown {phase} write state"
                 )
                 continue
+            target = identity[rid][1]
+            if not contracts._recovery_stage_state_proven(result):
+                conflicts.append(f"{target} has an unattributed {phase} outcome; the failed observation is not write proof")
+                continue
+            if (publication := result.get("publication")) is not None:
+                try:
+                    _check_deployment_publication(Path(target), publication)
+                except (contracts.ContractError, OSError):
+                    conflicts.append(f"{target} differs from its proven deployment publication")
+                    continue
             latest[rid] = after
             if before == after:
                 continue
@@ -516,6 +527,18 @@ def _protection_ref(
     )
 
 
+def _check_deployment_publication(target: Path, publication: Mapping[str, Any]) -> os.stat_result:
+    observed = _lstat(_canonical(target))
+    if (
+        observed is None or not observed.st_ino
+        or contracts._deployment_publication_identity(observed) != publication["identity"]
+        or snapshot(target) != publication["state"]
+    ):
+        _fail("state-conflict", "the failed deployment's published object no longer matches its evidence")
+    _require_same_observation(observed, _lstat(_canonical(target)))
+    return observed
+
+
 def _execute_step(
     manifest: Mapping[str, Any],
     operation: Mapping[str, Any],
@@ -525,6 +548,7 @@ def _execute_step(
     before_transition_restore: Callable[[], None] | None = None,
     transition_permissions: Mapping[str, Any] | None = None,
     record_publication: Callable[[str], dict[str, Any]] | None = None,
+    deployment_publication: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     target = Path(operation["target"])
     if before_transition_restore is None:
@@ -558,17 +582,26 @@ def _execute_step(
         if before != step["expected_current"]:
             _fail("state-conflict", "a recovery step target changed after planning")
         scope = _resource_scope(manifest, operation)
+        published = (
+            _check_deployment_publication(target, deployment_publication)
+            if deployment_publication is not None else None
+        )
         protection = _protection_ref(plan_path, step, before, target)
         result["protection_ref"] = protection
         if protection is not None:
             _refresh_followup_retirement(manifest)
-        refresh = (
-            partial(_refresh_followup_retirement, manifest)
-            if manifest["payload"].get("followup") is not None
-            else None
-        )
+        followup = manifest["payload"].get("followup") is not None
+
+        def refresh_bound_write() -> None:
+            if followup:
+                _refresh_followup_retirement(manifest)
+            if deployment_publication is not None:
+                _check_deployment_publication(target, deployment_publication)
+
+        refresh = refresh_bound_write if followup or deployment_publication is not None else None
         if step["restore_to"]["type"] == "absent":
-            remove_reference(target, before, scope=scope, before_withdrawal=refresh)
+            identity = published if os.name == "posix" and before["type"] == "file" else None
+            remove_reference(target, before, scope=scope, before_withdrawal=refresh, expected_posix_identity=identity)
         elif before_transition_restore is not None:
             from sbtd_cleanup_upgrade import restore_cleanup_tree
 
@@ -752,8 +785,7 @@ def _apply_recovery(
             "confirmation-required",
             "recovery apply requires this plan's explicit confirmation",
         )
-    if plan["schema_version"] == 2:
-        contracts._bind_success_gate(plan, {"planned"})
+    contracts._bind_success_gate(plan, {"planned"})
     evidence = plan["payload"]["input_evidence"]
     manifest, manifest_raw = _document_from_reference(evidence["manifest"], "manifest")
     documents: dict[str, Any] = {"recovery_plan": plan}
@@ -800,7 +832,7 @@ def _apply_recovery(
             "scope-conflict",
             "the recovery plan must remain beside its manifest in the authorized private directory",
         )
-    _validate_context(
+    no_touch_refs = _validate_context(
         plan_path,
         manifest,
         previous=stage_documents.get("apply_receipt"),
@@ -838,6 +870,12 @@ def _apply_recovery(
         plan["payload"]["steps"], previous_results
     )
 
+    deploy_publications = {
+        rid: result["publication"]
+        for rid, result in stage_results.get("deploy", {}).items()
+        if "publication" in result
+    }
+
     for step in plan["payload"]["steps"]:
         old = previous_results.get(step["step_id"])
         if old is not None and old["status"] == "succeeded":
@@ -866,6 +904,8 @@ def _apply_recovery(
                     "unsafe-retry",
                     "a partial or unknown recovery write requires manual reconciliation",
                 )
+        if step["phase"] == "deploy" and (publication := deploy_publications.get(step["resource_id"])) is not None:
+            _check_deployment_publication(Path(operations[step["resource_id"]]["target"]), publication)
     refresh = None
     transition_permissions: dict[str, Any] = {}
     unresolved: dict[str, str] = {}
@@ -937,6 +977,8 @@ def _apply_recovery(
         # Reject every changed pending target under the lock, without closing
         # the checkpoint or recording a foreign tree as this attempt's state.
         check_targets(check_pending=True)
+        for reference in no_touch_refs:
+            _check_reference(reference)
         state = set_cleanup_transition_state(
             journal, journal_state, manifest_id, status="recovery-pending",
             cleanup_hash=cleanup_hash, plan_id=plan["plan_id"],
@@ -955,6 +997,8 @@ def _apply_recovery(
             _check_reference({"path": str(journal), "state": state})
             if previous_ref is not None:
                 _check_reference(previous_ref)
+            for reference in no_touch_refs:
+                _check_reference(reference)
             check_targets()
     started = _now()
     global_error = None
@@ -979,6 +1023,8 @@ def _apply_recovery(
                     "transition_permissions": transition_permissions[step["resource_id"]],
                     "record_publication": partial(record_publication, step["step_id"], operations[step["resource_id"]]["target"]),
                 } if refresh is not None else {}),
+                **({"deployment_publication": deploy_publications[step["resource_id"]]}
+                   if step["phase"] == "deploy" and step["resource_id"] in deploy_publications else {}),
             )
             results[step["step_id"]] = result
             if result["status"] != "succeeded":

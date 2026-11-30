@@ -286,7 +286,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
     def test_versioned_retained_package_transition_requires_preview_and_supports_limited_recovery(self) -> None:
-        self._released_batch_cleanup_after_native_hop(retained_package=True)
+        self._released_batch_cleanup_after_native_hop(retained_package=True, check_no_touch=True)
 
     @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
     def test_versioned_cleanup_recovers_proven_sibling_without_touching_partial_vendor_tree(self) -> None:
@@ -302,6 +302,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: bool = False, partial_shared: bool = False,
+        check_no_touch: bool = False,
     ) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
@@ -338,6 +339,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 base, predecessor=prior["onboard"], drift=False,
                 codex_registration=retained_package, omp_inherited_package=installed if retained_package else None,
                 retained_legacy_skills=partial_shared,
+                untouched_template=(installed / "templates/agents/AGENTS.project.md").read_bytes() if check_no_touch else False,
             )
             if retained_package:
                 installed = built["installed"]
@@ -541,6 +543,47 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         journal = "workspace/dev01/journal-1.md"
                         later_tree = second_root / ".trellis"
                         nested = (later_tree / journal).parent
+                        if not partial_vendor and not partial_shared:
+                            for relative in (".", journal):
+                                with self.subTest(replaced=relative), tempfile.TemporaryDirectory(dir=base.parent) as scratch:
+                                    member = first_tree / relative
+                                    source = member.stat()
+                                    spare, held = Path(scratch) / "copy", Path(scratch) / "original"
+                                    if member.is_dir():
+                                        shutil.copytree(member, spare)
+                                    else:
+                                        shutil.copy2(member, spare)
+                                    member.rename(held)
+                                    try:
+                                        spare.rename(member)
+                                        self.assertFalse(os.path.samestat(source, member.stat()))
+                                        self.assertEqual(snapshot(base), before)
+                                        with mock.patch("sbtd_cleanup_upgrade.cleanup_transition_gate") as gate:
+                                            code, changed = cleanup(checked_path, None, *hop)
+                                            self.assertEqual((code, changed["status"]), (2, "blocked"), changed)
+                                            other = changed["migration"]["cleanup_transition"]
+                                            self.assertNotEqual(other["transition_id"], proof["transition_id"])
+                                            old, new = (
+                                                next(row["permissions_before"] for row in document["payload"]["effects"]
+                                                     if row["target"] == str(first_tree))
+                                                for document in (proof, other)
+                                            )
+                                            self.assertEqual(old["entries"], new["entries"])
+                                            self.assertEqual(old["provenance"], new["provenance"])
+                                            self.assertEqual(old["identities"].keys(), old["entries"].keys())
+                                            self.assertNotEqual(old["identities"][relative], new["identities"][relative])
+                                            code, refused = cleanup(
+                                                checked_path, historical["verification_id"], *hop,
+                                                "--confirm-cleanup-transition", proof["transition_id"],
+                                            )
+                                        gate.assert_not_called()
+                                        self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                                        self.assertIn("confirmation", refused["reason"])
+                                        self.assertEqual(snapshot(base), before)
+                                    finally:
+                                        if member.exists():
+                                            member.rename(spare)
+                                        held.rename(member)
                         with (later_tree / journal).open("rb") as stream:
                             import ctypes
 
@@ -878,6 +921,30 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertFalse(occupied.exists())
                 if os.name == "nt":
                     target.rename(base / "late-concurrent-original")
+
+                if check_no_touch:
+                    proof, = [project["agents_no_touch"] for project in manifest["payload"]["projects"] if project.get("agents_no_touch")]
+                    untouched = Path(proof["target"]["path"])
+                    original_rules = untouched.read_bytes()
+                    changed_rules = original_rules + b"\n# Concurrent edit during recovery stage.\n"
+                    self.assertFalse(any(
+                        asset["path"] == str(untouched)
+                        for project in historical["payload"]["projects"] for asset in project["retained_assets"]
+                    ))
+                    with after_staging(lambda: untouched.write_bytes(changed_rules)):
+                        refused, code = apply_recovery(
+                            inverse_path, confirm_recovery=inverse["plan_id"],
+                            previous_receipt_path=built["evidence"] / f"recovery-{unwritten['receipt_id']}.json",
+                        )
+                    self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                    unwritten = refused["recovery"]["receipt"]
+                    no_touch_row, = unwritten["payload"]["results"]
+                    self.assertEqual(no_touch_row["error"], "state-conflict")
+                    self.assertIsNone(no_touch_row["publication"])
+                    self.assertFalse(target.exists())
+                    self.assertFalse(occupied.exists())
+                    self.assertEqual(untouched.read_bytes(), changed_rules)
+                    untouched.write_bytes(original_rules)
 
                 with after_staging(lambda: receipt_path.write_bytes(hop_raw + b"\n")):
                     refused, code = apply_recovery(

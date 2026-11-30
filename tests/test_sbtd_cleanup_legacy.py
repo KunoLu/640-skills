@@ -2694,6 +2694,66 @@ class RetirementArtifactTests(unittest.TestCase):
         )
         return descriptor
 
+    @unittest.skipUnless(os.name == "posix", "POSIX mixed cleanup and launcher aliases")
+    def test_standalone_cleanup_preserves_launchers_needed_for_rollback(self):
+        for location in ("gitnexus", "trellis", "retargeted-alias", "unrelated-trellis"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as directory, _fake_vendor():
+                fixture = self.fixture = CleanupLegacyFixture(Path(directory))
+                graph = fixture.project / ".gitnexus"
+                trellis = fixture.project / ".trellis"
+                if location in {"trellis", "unrelated-trellis"}:
+                    trellis.mkdir()
+                config = fixture.home / ".codex/config.toml"
+                foreign = b'[mcp_servers.neighbor]\ncommand = "ordinary-tool"\n'
+                config.write_bytes(foreign)
+                runtime_dir = {"gitnexus": graph, "trellis": trellis}.get(location, fixture.home)
+                _, launcher = _append_managed_server(config, runtime_dir)
+                if location == "retargeted-alias":
+                    physical = graph / launcher.name
+                    physical.write_bytes(launcher.read_bytes())
+                original = fixture.vault / "before.toml"
+                original.write_bytes(foreign)
+                registration = config.read_bytes()
+                descriptor = self._evidence_descriptor(_operation_result(
+                    str(config), "toml", "graft-mcp", snapshot(original), snapshot(config), original,
+                ))
+
+                def preview():
+                    return plan_cleanup_legacy(
+                        [fixture.project], fixture.vault, skills_root=fixture.skills,
+                        environ=fixture.environ, retirement_evidence=str(descriptor),
+                    )
+
+                planned, code = preview()
+                plan = Path(planned["cleanup_legacy"]["plan_path"])
+                plan_id = planned["plan_id"]
+                if location == "unrelated-trellis":
+                    self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                    applied, code = fixture.apply(plan, plan_id)
+                    self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+                    self.assertFalse(trellis.exists())
+                    self.assertTrue(launcher.is_file())
+                    self.assertEqual(config.read_bytes(), foreign)
+                    continue
+
+                if location == "retargeted-alias":
+                    self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                    launcher.unlink()
+                    launcher.symlink_to(physical)
+                else:
+                    self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+                    self.assertIn("needed for rollback", planned["reason"])
+                self.assertEqual(planned["cleanup_legacy"]["plan"]["payload"]["graftRetirement"]["candidates"][0]["path"], str(config))
+                before = snapshot(fixture.project), snapshot(fixture.vault)
+                with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                    refused, code = fixture.apply(plan, plan_id)
+                lock.assert_not_called()
+                self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                self.assertIn("needed for rollback", refused["reason"])
+                self.assertEqual((snapshot(fixture.project), snapshot(fixture.vault)), before)
+                self.assertEqual(config.read_bytes(), registration)
+                self.assertEqual(launcher.read_bytes(), b"launcher")
+
     @unittest.skipUnless(os.name == "posix", "POSIX mixed cleanup fixture")
     def test_standalone_transition_requires_latest_complete_unrolled_receipt(self):
         from onboard_contracts import ContractError

@@ -126,11 +126,8 @@ _SHELL_CWD_COMMANDS = frozenset({"cd", "chdir", "pushd", "popd", "set-location",
 _SHELL_DYNAMIC_CONTEXT = frozenset({".", "source", "export", "unset", "readonly", "declare", "typeset"})
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"})
 _INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py|node(?:js)?|bun|deno")
-_SHELL_RUNTIME_HINT = re.compile(
-    r"(?<![\w.-])(?:sbtd_graft_entry(?:\.py)?|sbtd-graft|@nanonets/graft|graft(?:\.js|\.exe|\.cmd|\.bat|\.ps1)?)(?![\w.-])",
-    re.IGNORECASE,
-)
-_POSIX_COMMAND_FLAGS = re.compile(r"-(?:l?c|cl?)$")
+_POSIX_SHORT_FLAGS = re.compile(r"-[abCcefhiklmnpqrstuvxBHIPT]+")
+_LITERAL_SHELL_MESSAGE = re.compile(r"(?:echo|printf)(?:[ \t]+[\w.,:/%=-]+)*[ \t]*")
 _HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
 # The tagged Codex hook writer is identical from v2.0.0-rc.1 through v2.2.0-rc.2.
 _RELEASED_HOOK_SPECS = {
@@ -1501,6 +1498,16 @@ def _attribute_mcp(
     single_write: bool = True,
 ) -> tuple[list[tuple[str, str]], bool] | None:
     after_document = _toml_document(after) if toml else _json_document(after, omp=omp)
+    if omp:
+        # Fixed-root, global deployment and upgrade claim writers shared this
+        # serialization. The live OMP reader is more tolerant than any writer.
+        if before is not None and (not before.strip() or before.startswith(BOM_UTF8)):
+            return None
+        try:
+            if after != canonical_json_bytes(after_document):
+                return None
+        except ContractError:
+            return None
     table = _table_key(after_document, omp=omp)
     if toml and table != "mcp_servers":
         return None
@@ -2459,49 +2466,62 @@ def _shell_invocation_operands(
     # non-flag word after an unknown flag might be that flag's value, not a script.
     cmd = name == "cmd"
     powershell = name in {"powershell", "pwsh"}
+    posix = not (cmd or powershell)
+    login = stdin = opaque_options = False
     i = 0
-    for arg in args:
+    while i < len(args):
+        arg = args[i]
         flag = arg.casefold() if cmd or powershell else arg
         if (cmd and flag in {"/d", "/s", "/q", "/v:on", "/v:off"}) or (
             powershell and flag in {"-noprofile", "-nologo", "-noninteractive"}
         ) or (name == "bash" and flag in {"--noprofile", "--norc"}):
             i += 1
             continue
+        if name == "bash" and flag in {"-O", "+O"} and i + 1 < len(args):
+            # Named shell options can change interpretation of the body.
+            opaque_options = True
+            i += 2
+            continue
+        short = posix and _POSIX_SHORT_FLAGS.fullmatch(flag)
+        if short:
+            login |= "l" in flag
+            stdin |= "s" in flag
         if (
             (cmd and flag in {"/c", "/k"})
             or (powershell and flag in {"-command", "-c"})
-            or (not cmd and not powershell and _POSIX_COMMAND_FLAGS.fullmatch(flag))
+            or (short and "c" in flag)
         ):
             if i + 1 >= len(args) or depth >= 4:
                 yield None
                 return
             expression = args[i + 1]
+            if opaque_options:
+                if not _LITERAL_SHELL_MESSAGE.fullmatch(expression.strip(" \t")):
+                    yield None
+                return
             if (cmd or powershell) and i + 2 < len(args):
                 expression += " " + list2cmdline(args[i + 2:])
             yield from _shell_operands(
                 expression, cmd=cmd, powershell=powershell, wrapper_args=wrapper_args,
                 depth=depth + 1, uncertain_cwd=uncertain_cwd,
-                shell_environ={} if flag in {"-lc", "-cl"} and shell_environ is not None else shell_environ,
+                shell_environ={} if login or shell_environ is None else shell_environ,
             )
             return
-        if not cmd and not powershell:
-            if flag in {"--", "-"}:
-                i += 1
-                if i < len(args):
-                    yield args[i]
+        if short:
+            i += 1
+            continue
+        if posix and not stdin and not opaque_options:
+            if flag in {"--", "-"} and i + 1 < len(args):
+                yield args[i + 1]
                 return
             if not flag.startswith(("-", "+")):
                 yield arg
                 return
         break
 
-    # Never reinterpret unknown flags' values as executable argv. An opaque
-    # invocation with a launcher hint (or encoded PowerShell) cannot clear a
-    # withdrawal, but unrelated flags alone are not evidence of a dependency.
-    if any(_SHELL_RUNTIME_HINT.search(arg) for arg in args[i:]) or (
-        powershell and i < len(args) and args[i].casefold() in {"-encodedcommand", "-enc", "-ec"}
-    ):
-        yield None
+    # Substring absence cannot clear a shell invocation with unparsed options
+    # or input. In withdrawal scopes the caller treats it as unresolved.
+    yield None
 
 
 def _launch_operands(
@@ -2594,6 +2614,8 @@ def _launch_operands(
         if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
             if arg == "-m" and next(args, None) == "sbtd_graft_entry":
                 yield _LAUNCHER_NAME
+            elif depth and arg != "-m":
+                yield None  # Do not interpret executable source passed through a shell.
             return
         if arg in {"-W", "-X", "--port", "--inspect-port"}:
             next(args, None)
@@ -2899,8 +2921,6 @@ def _safe_retired(
             if not isinstance(old, dict) or not launcher or replacement != [launcher, _digest(old), _digest(new)]:
                 return None
             if omp:
-                if original.startswith(BOM_UTF8) or live != canonical_json_bytes(live_document):
-                    return None
                 # Match rc.2's prior-record constraints before ignoring fields
                 # it already replaced. These fields never confer live ownership.
                 # Null envPolicy uses the default; "literal" changes the

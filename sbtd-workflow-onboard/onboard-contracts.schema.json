@@ -1117,6 +1117,15 @@
             }
           ]
         },
+        "publication": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "identity"],
+          "properties": {
+            "state": {"$ref": "#/$defs/present_state"},
+            "identity": {"$ref": "#/$defs/digest"}
+          }
+        },
         "error": {
           "anyOf": [
             {
@@ -1155,6 +1164,16 @@
               "error": {
                 "$ref": "#/$defs/nonblank"
               }
+            }
+          }
+        },
+        {
+          "if": {"required": ["publication"]},
+          "then": {
+            "properties": {
+              "phase": {"const": "deploy"},
+              "status": {"const": "failed"},
+              "before": {"$ref": "#/$defs/state"}
             }
           }
         }
@@ -2028,10 +2047,13 @@
       "properties": {
         "kind": {"enum": ["posix-mode-owner", "windows-dacl"]},
         "entries": {"type": "object", "required": ["."]},
-        "provenance": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}}
+        "provenance": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
+        "identities": {"type": "object", "required": ["."], "additionalProperties": {
+          "type": "string", "pattern": "^-?[0-9a-f]+:[1-9a-f][0-9a-f]*:[1-9a-f][0-9a-f]*$"
+        }}
       },
       "if": {"properties": {"kind": {"const": "posix-mode-owner"}}},
-      "then": {"required": ["provenance"], "properties": {"entries": {"additionalProperties": {
+      "then": {"required": ["provenance", "identities"], "properties": {"entries": {"additionalProperties": {
         "type": "array", "minItems": 3, "maxItems": 3,
         "prefixItems": [
           {"type": "integer", "minimum": 0, "maximum": 4294967294},
@@ -2041,7 +2063,7 @@
         "items": false
       }}}},
       "else": {
-        "not": {"required": ["provenance"]},
+        "not": {"anyOf": [{"required": ["provenance"]}, {"required": ["identities"]}]},
         "properties": {"entries": {"additionalProperties": {"$ref": "#/$defs/digest"}}}
       }
     },

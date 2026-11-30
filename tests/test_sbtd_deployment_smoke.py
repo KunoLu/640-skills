@@ -423,6 +423,23 @@ def _applied_retained_project(base: Path, name: str = "project", *, git_reposito
 
 
 class BoundMigrationSmokeTests(unittest.TestCase):
+    def test_missing_pinned_git_returns_a_blocked_cli_document(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            home, project = base / "home", base / "project"
+            home.mkdir()
+            project.mkdir()
+            env = {name: os.environ[name] for name in ("PATH", "SystemRoot", "WINDIR") if name in os.environ}
+            env.update(HOME=str(home), USERPROFILE=str(home), TMPDIR=str(home), SBTD_PROJECT_SMOKE="1",
+                       SBTD_SMOKE_GIT=str(base / "missing-git"))
+            result = subprocess.run(onboard_cli_smoke_command(project), cwd=home, env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            state = json.loads(result.stdout)["projects"][0]["sbtd"]
+            self.assertEqual(state["status"], "blocked")
+            self.assertIsNone(state["legacyPresent"])
+            self.assertEqual(list(project.iterdir()), [])
+
     def test_second_project_git_scope_checked_before_revision_and_again_before_write(self):
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from tests.test_sbtd_migration_rc3_deploy import _Batch

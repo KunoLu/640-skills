@@ -987,9 +987,13 @@ run_installer_preflight() {
 import os
 import sys
 
-if not getattr(sys.flags, "safe_path", False):
-    sys.path[0] = os.path.dirname(os.path.realpath(sys.argv[1]))
 from runpy import run_path
+
+scripts = os.path.dirname(os.path.realpath(sys.argv[1]))
+if getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, scripts)
+else:
+    sys.path[0] = scripts
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")

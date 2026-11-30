@@ -239,11 +239,12 @@ class RetirementProofTests(unittest.TestCase):
             entry["cwd"] = cwd
         return entry
 
-    def _write(self, path: Path, document: dict, mode=0o640):
+    def _write(self, path: Path, document: dict, mode=0o640, *, omp_output=False):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes((json.dumps(document, indent=2) + "\n").encode())
+        raw = canonical_json_bytes(document) if omp_output else (json.dumps(document, indent=2) + "\n").encode()
+        path.write_bytes(raw)
         path.chmod(mode)
-        return path.read_bytes()
+        return raw
 
     def _released_hooks(self, root=None, *, launcher=None):
         return released_codex_hook_groups(launcher or self.launcher, root or self.home, self.node, self.cli)
@@ -349,7 +350,7 @@ class RetirementProofTests(unittest.TestCase):
         self.assertEqual(len(args), 8)
         self.assertEqual(args[7], str(self.cli))
         config = self.home / ".omp" / "agent" / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(args)}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(args)}}, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp",
             {"type": "absent", "checksum": None},
@@ -395,7 +396,7 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_same_bytes_do_not_authorize_a_replacement_file(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
         ))
@@ -481,7 +482,7 @@ class RetirementProofTests(unittest.TestCase):
         for change in ("identity", "mode"):
             with self.subTest(change=change):
                 config = self.home / f"{change}.json"
-                raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+                raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
                 evidence = self._evidence(_result(
                     str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
                 ))
@@ -522,7 +523,9 @@ class RetirementProofTests(unittest.TestCase):
         for phase in ("edit", "restore"):
             with self.subTest(phase=phase):
                 config = self.home / f"{phase}.json"
-                raw = self._write(config, {"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+                raw = self._write(config, {
+                    "theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())},
+                }, omp_output=True)
                 evidence = self._evidence(_result(
                     str(config), "json", "graft-omp-mcp", before, snapshot(config),
                     {"path": str(historic), "state": before},
@@ -562,7 +565,7 @@ class RetirementProofTests(unittest.TestCase):
         for index in (1, 2):
             args = self._global()
             args[-1] = str(self.home / f"runtime-{index}" / "cli.js")
-            raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(args)}})
+            raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(args)}}, omp_output=True)
             evidence = self._evidence(_result(
                 str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
             ), name=f"history-{index}.json")
@@ -582,7 +585,7 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_receipt_save_failure_retains_a_measured_completion_for_rollback(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
         ))
@@ -647,7 +650,7 @@ class RetirementProofTests(unittest.TestCase):
         previous = {"theme": "dark"}
         historic = self.vault / "historic.json"
         old = self._write(historic, previous)
-        raw = self._write(config, {**previous, "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {**previous, "mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         before = snapshot(historic)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", before, snapshot(config),
@@ -684,7 +687,7 @@ class RetirementProofTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_remove_and_restore_preserves_native_descriptor(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         original_mode = _mode(config)
         original_acl = native_file_acl(config, world_rights="ReadAttributes")
         self.assertTrue("D:P" in original_acl and "(D;" in original_acl and ";;;WD)" in original_acl)
@@ -770,7 +773,9 @@ class RetirementProofTests(unittest.TestCase):
         self._write(before, {"theme": "dark"})
         native_file_acl(before, world_rights="ReadAttributes")
         original = snapshot(before)
-        raw = self._write(config, {"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {
+            "theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())},
+        }, omp_output=True)
         native_file_acl(config, world_rights="ReadAttributes")
         result = _result(str(config), "json", "graft-omp-mcp", original, snapshot(config),
                          {"path": str(before), "state": original})
@@ -829,7 +834,7 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_same_post_state_with_conflicting_originals_is_not_verified_in_either_order(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         before = self.vault / "prior.json"
         self._write(before, {})
         original = snapshot(before)
@@ -858,7 +863,7 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_current_state_deployment_observation_does_not_prove_a_write(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         result = _result(str(config), "json", "graft-omp-mcp",
                          {"type": "absent", "checksum": None}, snapshot(config))
         manifest = _seal({
@@ -880,7 +885,7 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_manifest_deployment_requires_one_exact_successful_operation(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         row = _result(str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config))
         operation = _configure_operation(config, "json", "graft-omp-mcp", row)
         other = operation_id("deploy", row["resource_id"], "graft-hooks")
@@ -991,7 +996,7 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_rollback_refuses_an_outside_backup_after_matching_the_post_state(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
         ))
@@ -1109,7 +1114,7 @@ class RetirementProofTests(unittest.TestCase):
         other = self.home / "third-party.py"
         other.write_bytes(b"inert fixture")
         args[2] = str(other)
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(args)}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(args)}}, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
         ))
@@ -1121,7 +1126,7 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_project_registration_is_observation_only_even_with_a_receipt(self):
         config = self.home / "project" / ".omp" / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
         ))
@@ -1142,7 +1147,7 @@ class RetirementProofTests(unittest.TestCase):
         original_args[-1] = str(self.home / "older-cli.js")
         original = self.vault / "previous.json"
         old = self._write(original, {"mcpServers": {"sbtd-graft": self._server(original_args)}})
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         before = snapshot(original)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", before, snapshot(config),
@@ -1455,6 +1460,11 @@ class RetirementProofTests(unittest.TestCase):
                 (["-O", "extglob", "-c"], launch, True),
                 (["--noprofile", "-c"], literal, False),
                 (["-O", "extglob", "-c"], "echo ordinary", False),
+                (["-euc"], '"${UNBOUND_COMMAND}"', True),
+                (["-ec"], "python -c 0", True),
+                (["--unknown-mode"], "opaque-input", True),
+                (["-euc"], literal, False),
+                (["-e", "-u", "-c"], shlex.join(["python", "ordinary.py", str(self.launcher)]), False),
             ):
                 with self.subTest(options=options, blocked=blocked):
                     command = shlex.join(["bash", *options, body])
@@ -1540,7 +1550,7 @@ class RetirementProofTests(unittest.TestCase):
         before_raw = (json.dumps(before, indent=2) + "\n").encode()
         backup = self.vault / "original.json"
         backup.write_bytes(before_raw)
-        raw = self._write(config, after)
+        raw = self._write(config, after, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp",
             {"type": "file", "checksum": _sha(before_raw)},
@@ -1659,7 +1669,9 @@ class RetirementProofTests(unittest.TestCase):
             raise
         original = {"mcpServers": {"foreign": {"command": str(alias)}}}
         old = self._write(backup, original)
-        raw = self._write(config, {"mcpServers": {**original["mcpServers"], "sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {
+            **original["mcpServers"], "sbtd-graft": self._server(self._global()),
+        }}, omp_output=True)
         state = snapshot(backup)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp", state, snapshot(config),
@@ -1681,31 +1693,52 @@ class RetirementProofTests(unittest.TestCase):
     def test_omp_bom_is_parsed_without_normalizing_retirement_evidence(self):
         config = self.home / "mcp.json"
         backup = self.vault / "original-mcp.json"
-        foreign = {"foreign": {"command": "keep"}}
-        old = BOM_UTF8 + self._write(backup, {"mcpServers": foreign})
-        raw = BOM_UTF8 + self._write(config, {"mcpServers": {**foreign, "sbtd-graft": self._server(self._global())}})
-        config.write_bytes(raw)
-        backup.write_bytes(old)
-        selections = self._select(config)
-        report = inspect_retirement(selections=selections)
-        self.assertEqual(report["errors"], [])
-        (item,) = render_candidates(report, purpose="reset")["blocked"]
-        self.assertEqual(item["before"]["checksum"], _sha(raw))
-        self.assertFalse(item["write_authority"])
-        state = snapshot(backup)
-        evidence = self._evidence(_result(
-            str(config), "json", "graft-omp-mcp", state, snapshot(config),
-            {"path": str(backup), "state": state},
-        ))
-        report = inspect_retirement(selections=selections, evidence=evidence)
-        (candidate,) = render_candidates(report, purpose="reset")["candidates"]
-        self.assertEqual(render_candidate_bytes(raw, candidate), old)
-        self.assertEqual(config.read_bytes(), raw)
-        self.assertEqual(backup.read_bytes(), old)
+        old = b'{\n  "mcpServers": {"foreign": {"command": "keep"}}\n}\n'
+        foreign = json.loads(old)["mcpServers"]
+        root = self.home / "project é"
+        root.mkdir()
+        for key, record in (
+            ("sbtd-graft", self._server(self._global())),
+            (f"sbtd-graft-{_sha(str(root).encode())[:16]}", self._server(self._fixed(root), cwd=str(root))),
+        ):
+            output = canonical_json_bytes({"mcpServers": {**foreign, key: record}})
+            for prior, raw, allowed in (
+                (old, output, True),
+                (BOM_UTF8 + old, output, False),
+                (old, BOM_UTF8 + output, False),
+                (BOM_UTF8 + old, BOM_UTF8 + output, False),
+                (old, output + b"\n", False),
+            ):
+                with self.subTest(key=key, prior_bom=prior.startswith(BOM_UTF8), raw=raw == output, allowed=allowed):
+                    config.write_bytes(raw)
+                    backup.write_bytes(prior)
+                    selections = self._select(config)
+                    report = inspect_retirement(selections=selections)
+                    self.assertEqual(report["errors"], [])
+                    (item,) = render_candidates(report, purpose="reset")["blocked"]
+                    self.assertEqual(item["before"]["checksum"], _sha(raw))
+                    self.assertFalse(item["write_authority"])
+                    state = snapshot(backup)
+                    evidence = self._evidence(_result(
+                        str(config), "json", "graft-omp-mcp", state, snapshot(config),
+                        {"path": str(backup), "state": state},
+                    ))
+                    report = inspect_retirement(selections=selections, evidence=evidence)
+                    view = render_candidates(report, purpose="reset")
+                    self.assertEqual(view["errors"], [])
+                    if allowed:
+                        (candidate,) = view["candidates"]
+                        self.assertEqual(render_candidate_bytes(raw, candidate), old)
+                    else:
+                        self.assertTrue(view["stop"])
+                        self.assertEqual(view["candidates"], [])
+                        self.assertFalse(report["items"][0]["write_authority"])
+                    self.assertEqual(config.read_bytes(), raw)
+                    self.assertEqual(backup.read_bytes(), prior)
 
     def test_drift_after_inspect_does_not_become_authority(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp",
             {"type": "absent", "checksum": None}, {"type": "file", "checksum": _sha(raw)},
@@ -2187,7 +2220,9 @@ class RetirementProofTests(unittest.TestCase):
 
     def test_copy_bindings_require_exact_unambiguous_receipt_sources_and_bytes(self):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {
+            "theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())},
+        }, omp_output=True)
         copy = self.vault / "copy.json"
         before = self._write(copy, {"theme": "dark"}, mode=0o600)
         original = str(self.home / "historical-original")
@@ -2392,7 +2427,9 @@ class RetirementProofTests(unittest.TestCase):
         before_raw = (json.dumps({"theme": "dark"}, indent=2) + "\n").encode()
         backup = self.vault / "theme.json"
         backup.write_bytes(before_raw)
-        raw = self._write(config, {"theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())}})
+        raw = self._write(config, {
+            "theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())},
+        }, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp",
             {"type": "file", "checksum": _sha(before_raw)},
@@ -2416,7 +2453,7 @@ class RetirementProofTests(unittest.TestCase):
         before_raw = (json.dumps(before, indent=2) + "\n").encode()
         backup = self.vault / "fixed.json"
         backup.write_bytes(before_raw)
-        raw = self._write(config, after)
+        raw = self._write(config, after, omp_output=True)
         evidence = self._evidence(_result(
             str(config), "json", "graft-omp-mcp",
             {"type": "file", "checksum": _sha(before_raw)},
@@ -2912,7 +2949,7 @@ class RetirementProofTests(unittest.TestCase):
                 left["foreign"] = {"nested": [True, {"fallback": False}]}
                 right["foreign"] = {"nested": [1, {"fallback": 0}]}
                 self._write(backup, before)
-                raw = self._write(config, after)
+                raw = self._write(config, after, omp_output=True)
                 original = snapshot(backup)
                 evidence = self._evidence(_result(
                     str(config), "json", "graft-omp-mcp", original, snapshot(config),

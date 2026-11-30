@@ -592,8 +592,11 @@ def observe_cleanup_tree(
         current, permissions = observe_tree(target, for_withdrawal=for_withdrawal, for_vendor=for_vendor)
         proof = {"kind": "windows-dacl", "entries": permissions}
     else:
-        current, permissions, provenance = _snapshot_posix_tree_permissions(target, for_withdrawal=for_withdrawal)
-        proof = {"kind": "posix-mode-owner", "entries": permissions, "provenance": provenance}
+        identities: dict[str, str] = {}
+        current, permissions, provenance = _snapshot_posix_tree_permissions(
+            target, for_withdrawal=for_withdrawal, member_identities=identities,
+        )
+        proof = {"kind": "posix-mode-owner", "entries": permissions, "provenance": provenance, "identities": identities}
     if current != state:
         _fail("state-conflict", "cleanup bytes changed during permission observation")
     return proof
@@ -603,7 +606,7 @@ def check_cleanup_tree(
     target: Path, state: Mapping[str, Any], proof: Mapping[str, Any], *, for_withdrawal: bool = False, for_vendor: bool = False,
 ) -> None:
     if observe_cleanup_tree(target, state, for_withdrawal=for_withdrawal, for_vendor=for_vendor) != proof:
-        _fail("state-conflict", "cleanup directory owner, mode or native metadata changed after preview")
+        _fail("state-conflict", "cleanup directory identity, owner, mode or native metadata changed after preview")
 
 
 def _private_posix_original_path(path: Path, private_root: Path) -> Path:
@@ -630,6 +633,7 @@ def check_cleanup_original(
         check_original(backup_ref, proof["entries"], private_root=private_root)
     elif os.name == "posix" and proof["kind"] == "posix-mode-owner":
         path = _private_posix_original_path(Path(backup_ref["path"]), private_root)
+        # Original filesystem identities bind withdrawal, not a private copy or a restore.
         if _snapshot_posix_tree_permissions(path) != (backup_ref["state"], proof["entries"], proof["provenance"]):
             _fail("preservation-failed", "the private pre-cleanup original bytes or permissions changed", exit_code=3)
     else:
@@ -666,7 +670,8 @@ def remove_cleanup_tree(
     else:
         remove_reference(
             target, state, scope=scope, expected_posix_tree_permissions=proof["entries"],
-            expected_posix_tree_provenance=proof["provenance"], before_withdrawal=before_withdrawal,
+            expected_posix_tree_provenance=proof["provenance"], expected_posix_tree_identities=proof["identities"],
+            before_withdrawal=before_withdrawal,
         )
 
 

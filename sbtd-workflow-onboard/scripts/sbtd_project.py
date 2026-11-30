@@ -152,6 +152,14 @@ def _result(
     }
 
 
+def unavailable_project_git() -> StateInspection:
+    return _result(
+        "blocked", "native Git is unavailable for the bounded project check",
+        "provide a trusted native Git executable outside the project and retry",
+        legacy_present=None,
+    )
+
+
 def require_dependency(module_name: str, package: str) -> Any:
     """Import a declared dependency lazily and report its absence."""
     try:

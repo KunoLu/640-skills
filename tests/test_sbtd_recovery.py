@@ -140,6 +140,68 @@ class RecoveryPlanTests(unittest.TestCase):
             self.assertEqual(plan["payload"]["status"], "blocked")
             self.assertTrue(plan["payload"]["conflicts"])
 
+    def test_apply_only_recovery_distinguishes_concurrent_and_native_identity_creation(self):
+        from sbtd_migration import apply_migration, runtime_versions
+        from sbtd_migration_plan import plan_migration
+        from tests.test_sbtd_codex_deployment import _isolated_home
+        from test_sbtd_migration_apply import legacy_project
+
+        for concurrent in (False, True):
+            with self.subTest(concurrent=concurrent), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                root = legacy_project(base, "project")
+                target = root / ".sbtd/developer"
+                home = base / "home"
+                home.mkdir()
+                vault, evidence = (require_private_directory(base / name, create=True) for name in ("vault", "evidence"))
+                environment = _isolated_home(home, home / ".codex", home / ".agent/skills")
+                link = os.link
+                foreign_identity = None
+
+                def occupy_then_link(source, destination, *args, **kwargs):
+                    nonlocal foreign_identity
+                    if Path(destination) == target:
+                        with target.open("xb") as foreign:
+                            foreign.write(b"name=dev01\n")
+                        foreign_identity = target.stat()
+                    return link(source, destination, *args, **kwargs)
+
+                with mock.patch.dict(os.environ, environment):
+                    manifest = plan_migration([root], vault, "fixture", None, tool_versions=runtime_versions())
+                    manifest_path = evidence / "manifest.json"
+                    save_document(manifest_path, manifest, private_root=evidence)
+                    with mock.patch("sbtd_task_state.os.link", side_effect=occupy_then_link) if concurrent else nullcontext():
+                        applied, code = apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
+                    self.assertEqual((code, applied["status"]), (5, "failed") if concurrent else (0, "applied"), applied)
+                    receipt = applied["migration"]["apply_receipt"]
+                    apply_path = evidence / f"apply-{receipt['apply_id']}.json"
+                    operation = next(op for op in manifest["payload"]["projects"][0]["private_operations"] if op["target"] == str(target))
+                    row = next(item for item in receipt["payload"]["projects"][0]["private_results"]
+                               if item["resource_id"] == operation["resource_id"])
+                    self.assertEqual(row["before"]["type"], "absent")
+                    self.assertEqual(row["after"], snapshot(target))
+                    self.assertEqual(target.read_bytes(), b"name=dev01\n")
+                    preserved = snapshot(root)
+                    planned, code = plan_recovery(manifest_path, apply_receipt_path=apply_path)
+                    plan = planned["recovery"]["plan"]
+                    if concurrent:
+                        self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+                        self.assertEqual(plan["payload"]["steps"], [])
+                        self.assertTrue(any("unattributed apply outcome" in text for text in plan["payload"]["conflicts"]))
+                        self.assertIsNotNone(foreign_identity)
+                        self.assertTrue(os.path.samestat(target.stat(), foreign_identity))
+                        self.assertEqual(snapshot(root), preserved)
+                    else:
+                        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                        inverse = next(step for step in plan["payload"]["steps"] if step["resource_id"] == row["resource_id"])
+                        self.assertEqual(inverse["restore_to"]["type"], "absent")
+                        plan_path = evidence / "recovery-plan.json"
+                        save_document(plan_path, plan, private_root=evidence)
+                        restored, code = apply_recovery(plan_path, confirm_recovery=plan["plan_id"])
+                        self.assertEqual((code, restored["status"]), (0, "restored"), restored)
+                        self.assertFalse(target.exists())
+                    self.assertTrue((root / ".trellis/.developer").is_file())
+
     def test_recovery_plan_rejects_projects_outside_the_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = self.build(Path(directory).resolve())
@@ -891,6 +953,16 @@ class RecoveryApplyTests(unittest.TestCase):
                         retry_path = evidence / "deployment-retry.json"
                         if failed_deploy:
                             self.assertEqual(row["status"], "failed")
+                            self.assertEqual(row["publication"]["state"], deployed_state)
+                            unproven = copy.deepcopy(stage["payload"])
+                            unproven["projects"][0]["private_results"][0].pop("publication")
+                            legacy_path = evidence / "legacy-observed-failure.json"
+                            save_document(legacy_path, seal_document("deployment_evidence", unproven), private_root=evidence)
+                            blocked, blocked_code = plan_recovery(
+                                manifest_path, apply_receipt_path=apply_path, deployment_evidence_path=legacy_path,
+                            )
+                            self.assertEqual((blocked_code, blocked["status"]), (2, "blocked"), blocked)
+                            self.assertEqual(blocked["recovery"]["plan"]["payload"]["steps"], [])
                             with self.assertRaises(ContractError) as partial_retry:
                                 load_deployment_context(
                                     manifest_path, apply_path, retry_path, **retry_arguments
@@ -949,6 +1021,31 @@ class RecoveryApplyTests(unittest.TestCase):
                     self.assertEqual(paired[1]["depends_on"], [paired[0]["step_id"]])
                     plan_path = evidence / "recovery-plan.json"
                     save_document(plan_path, plan, private_root=evidence)
+                    if failed_deploy:
+                        old_plan = copy.deepcopy(plan["payload"])
+                        old_plan["input_evidence"]["deployment_evidence"] = {
+                            "path": str(legacy_path), "state": snapshot(legacy_path),
+                        }
+                        old_plan = seal_document("recovery_plan", old_plan)
+                        old_plan_path = evidence / "legacy-planned-inverse.json"
+                        save_document(old_plan_path, old_plan, private_root=evidence)
+                        with self.assertRaises(ContractError) as old_inverse:
+                            apply_recovery(old_plan_path, confirm_recovery=old_plan["plan_id"])
+                        self.assertEqual(old_inverse.exception.code, "binding-violation")
+                        self.assertEqual(snapshot(live), deployed_state)
+                        held = live.with_name("held-verified-route.md")
+                        live.rename(held)
+                        live.write_bytes(body)
+                        live.chmod(paused_mode)
+                        foreign = live.stat()
+                        before = snapshot(project)
+                        with self.assertRaises(ContractError) as swapped:
+                            apply_recovery(plan_path, confirm_recovery=plan["plan_id"])
+                        self.assertEqual(swapped.exception.code, "state-conflict")
+                        self.assertEqual(snapshot(project), before)
+                        self.assertTrue(os.path.samestat(live.stat(), foreign))
+                        live.unlink()
+                        held.rename(live)
                     restored, recovery_code = apply_recovery(
                         plan_path, confirm_recovery=plan["plan_id"]
                     )

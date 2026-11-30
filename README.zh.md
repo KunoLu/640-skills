@@ -121,7 +121,7 @@ python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" 
 
 这一步保留启动器。保存每个域返回的 `retirementResult.plan_path` 和 `receipt_path`，供[最后单独确认替换](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)使用。
 
-已有签名的 rc.2 迁移完成后，若另行确认并执行了退役，新的 OMP 后续批次可绑定私有退役计划与完成回执。仅凭现场字节不能证明变化来源。见[迁移命令与证据要求](sbtd-workflow-onboard/REFERENCE.md)。
+不要把上面的 `reset --retirement-only` 凭证交给已签名 rc.2 迁移的后续批次。OMP 后续批次只接受同一组项目的私有 **`cleanup-legacy` 计划及已完成的 apply 回执**；现场字节相同不能证明该转换。见[迁移命令与证据要求](sbtd-workflow-onboard/REFERENCE.md)。
 
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。
 

@@ -1082,26 +1082,45 @@ def _upgrade_launcher_bindings(
     }
     pairs = scope.get("retirement_bindings", [])
     expected = [binding for binding in sealed or () if binding["target"] in targets]
+    writer_pairs = pairs
     if sealed is not None:
         referenced = {
             (retirement["plan_ref"]["path"], retirement["receipt_ref"]["path"])
             for binding in expected for domain in binding["domains"]
             if (retirement := domain["retirement"]) is not None
         }
-        pairs = [pair for pair in pairs if tuple(pair) in referenced]
-    if not targets and not pairs:
+        writer_pairs = [pair for pair in pairs if tuple(pair) in referenced]
+    if not targets and not writer_pairs:
         return []
-    from sbtd_launcher_retirement import bind_launcher_retirements, live_launchers
+    from sbtd_launcher_retirement import _match_domain_pair, bind_launcher_retirements, live_launchers
 
     roots = [Path(target) for target in sorted(targets)]
-    if not pairs and not expected and not any(live_launchers(target) for target in roots):
+    if not writer_pairs and not expected and not any(live_launchers(target) for target in roots):
         return []
     hosts = _hosts_module()
+    observations = hosts.upgrade_launcher_observation_domains(pairs, environ=os.environ) if pairs else {}
     selected = hosts.selected_upgrade_launcher_domains(
-        hosts._scope_hosts(scope, completed_targets=completed_targets), pairs, environ=os.environ,
+        hosts._scope_hosts(scope, completed_targets=completed_targets), tuple(observations.values()), environ=os.environ,
     )
+    passive = []
+    if sealed is not None and len(writer_pairs) != len(pairs):
+        # Keep the completed target's exact domain, but never use its receipt
+        # as write proof for a different, still-live launcher.
+        completed_domains = {
+            (retirement["plan_ref"]["path"], retirement["receipt_ref"]["path"]): domain
+            for binding in sealed if binding["target"] not in targets
+            for domain in binding["domains"] if (retirement := domain["retirement"]) is not None
+        }
+        for pair, proof in observations.items():
+            if pair in referenced:
+                continue
+            domain = completed_domains.get(pair)
+            if domain is None:
+                _fail("plan-stale", "a launcher observation does not match a sealed retirement domain")
+            _match_domain_pair(domain, proof)
+            passive.append({key: proof[key] for key in ("host", "configs", "projects", "context")})
     bindings = bind_launcher_retirements(
-        pairs, targets=roots, environ=os.environ, selected=selected,
+        writer_pairs, targets=roots, environ=os.environ, selected=[*passive, *selected],
         allowed_paths={row["target"] for row in resources if row["kind"] == "retirement" and row["decision"] in _WRITABLE},
         projects=sorted({project for host in selected for project in host["projects"]}),
     )

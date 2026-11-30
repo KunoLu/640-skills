@@ -50,8 +50,8 @@ class GlobalRetirementTests(unittest.TestCase):
                              env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30)
         return run.returncode, run.stdout if human else json.loads(run.stdout)
 
-    def set_server(self, owned_shape=True, *, name="sbtd-graft"):
-        args = ["-E", "-s", str(self.launcher), "mcp", "--node", str(self.root / "node"),
+    def set_server(self, owned_shape=True, *, name="sbtd-graft", launcher=None):
+        args = ["-E", "-s", str(launcher or self.launcher), "mcp", "--node", str(self.root / "node"),
                 "--entry", str(self.root / "cli.js")] if owned_shape else []
         raw = released_codex_mcp_bytes(b"", {name: {"command": sys.executable, "args": args}})
         self.config.write_bytes(raw)
@@ -121,6 +121,115 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertTrue(self.launcher.is_file())
         self.assertEqual(snapshot(self.codex / "AGENTS.md"), rules_before)
         return applied["retirementResult"]
+
+    def test_upgrade_retry_keeps_completed_receipt_domain_only_for_observation(self):
+        import sbtd_upgrade
+        from onboard_contracts import ContractError
+        from tests.test_sbtd_upgrade_inventory import skill_names
+
+        first = self.launcher.parent.parent
+        pending = self.home / "z-skills" / first.name
+        pending_launcher = pending / "scripts/sbtd_graft_entry.py"
+        pending_launcher.parent.mkdir(parents=True)
+        pending_launcher.write_bytes(b"inert second launcher\n")
+        for target in (first, pending):
+            (target / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+
+        self.set_server(launcher=pending_launcher)
+        codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
+        previous = self.env.copy()
+        other = self.root / "second-account"
+        agent = other / "selected-agent"
+        provider = other / "explicit-claude"
+        provider.mkdir(parents=True)
+        self.env.update(HOME=str(other), USERPROFILE=str(other), PI_CODING_AGENT_DIR=str(agent),
+                        CLAUDE_CONFIG_DIR=str(provider))
+        omp, _ = self.set_omp_server(config=agent / "mcp.json")
+        retired = self.retire_separately(omp, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault")
+        self.env = previous
+        unselected = self.home / ".omp/agent/mcp.json"
+        unselected.parent.mkdir(parents=True)
+        unselected.write_bytes(b"inert invalid unselected registration")
+
+        vault = require_private_directory(self.root / "upgrade", create=True)
+        plan_path = vault / "upgrade-plan.json"
+        scope_path = self.root / "scope.json"
+        scope_path.write_bytes(canonical_json_bytes({
+            "schema_version": 1, "skills_roots": [str(first.parent), str(pending.parent)],
+            "decisions": {str(root / name): "replace" if name == first.name else "preserve"
+                          for root in (first.parent, pending.parent) for name in skill_names(SCRIPTS.parent)},
+            "retirement_bindings": [[row["plan_path"], row["receipt_path"]] for row in (codex, retired)],
+        }))
+        code, preview = self.cli("upgrade", "--phase", "plan", "--scope", str(scope_path),
+                                 "--backup-root", str(vault), "--output", str(plan_path))
+        self.assertEqual(code, 0, preview)
+        plan = preview["plan"]
+        coverage = {binding["target"]: binding["domains"] for binding in plan["payload"]["graftRetirement"]["launcher_bindings"]}
+        self.assertIsNotNone(next(domain for domain in coverage[str(first)] if domain["host"] == "omp")["retirement"])
+        self.assertIsNone(next(domain for domain in coverage[str(pending)] if domain["host"] == "omp")["retirement"])
+
+        write = sbtd_upgrade._write_resource
+
+        def stop_before_second(resource, *args):
+            if resource["target"] == str(pending):
+                self.assertFalse(self.launcher.exists())
+                raise ContractError("write-failed", "fixture stops before the second write")
+            return write(resource, *args)
+
+        def first_executor(_runner, _argv, **_options):
+            return sbtd_upgrade._apply_upgrade_local(
+                plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+            )
+
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sbtd_upgrade, "_write_resource", stop_before_second),
+            patch.object(sbtd_upgrade, "_run_isolated", first_executor),
+        ):
+            partial = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+        self.assertEqual(partial["status"], "partial")
+        outcomes = {row["target"]: row for row in partial["payload"]["resources"]}
+        self.assertEqual((outcomes[str(first)]["result"], outcomes[str(pending)]["result"]), ("succeeded", "failed"))
+        first_identity, first_state = first.stat(), snapshot(first)
+        # The completed receipt no longer matches live deletion. Its account
+        # still supplies observation, not authority to touch this new file.
+        foreign = b'{"mcpServers": {}}\n'
+        omp.write_bytes(foreign)
+        inherited = provider / "mcp.json"
+        dependency = canonical_json_bytes({"mcpServers": {
+            "foreign": {"command": sys.executable, "args": [str(pending_launcher)]},
+        }})
+        inherited.write_bytes(dependency)
+        retry = ("--phase", "apply", "--plan", str(plan_path), "--confirm-plan", plan["plan_id"],
+                 "--yes", "--receipt", partial["receipt_path"])
+        before = snapshot(vault)
+        code, denied = self.cli("upgrade", *retry)
+        self.assertEqual((code, denied["reason"]), (2, "launcher-dependency"))
+        self.assertEqual(snapshot(vault), before)
+        self.assertEqual(inherited.read_bytes(), dependency)
+        self.assertTrue(pending_launcher.exists())
+        inherited.unlink()
+
+        code, complete = self.cli("upgrade", *retry)
+        self.assertEqual(code, 0, complete)
+        self.assertEqual(complete["status"], "complete")
+        self.assertTrue(complete["payload"]["executor"]["isolated"])
+        self.assertEqual(complete["payload"]["previous_receipt_id"], partial["receipt_id"])
+        outcomes = {row["target"]: row for row in complete["payload"]["resources"]}
+        self.assertEqual((outcomes[str(first)]["result"], outcomes[str(pending)]["result"]),
+                         ("skipped-complete", "succeeded"))
+        self.assertTrue(os.path.samestat(first_identity, first.stat()))
+        self.assertEqual(snapshot(first), first_state)
+        self.assertFalse(pending_launcher.exists())
+        self.assertEqual(omp.read_bytes(), foreign)
+        self.assertFalse(self.config.exists())
+        self.assertEqual(unselected.read_bytes(), b"inert invalid unselected registration")
+        code, verification = self.cli("upgrade", "--phase", "verify", "--plan", str(plan_path),
+                                      "--receipt", complete["receipt_path"], "--probe", "--yes")
+        self.assertEqual(code, 2, verification)
+        self.assertEqual(verification["payload"]["hosts"]["hosts"], [])
+        self.assertEqual(verification["payload"]["hosts"]["probe_refusal"],
+                         {"status": "blocked", "reason": "receipt-scope-observation-only"})
 
     def test_public_upgrade_revalidates_separate_launcher_retirement_receipts(self):
         from tests.test_sbtd_upgrade_inventory import skill_names
@@ -448,6 +557,55 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse(self.launcher.exists())
         self.assertFalse(config.exists())
         self.assertEqual(unselected.read_bytes(), b"inert invalid ambient registration")
+
+    def test_upgrade_active_omp_agent_case_alias_retains_claude_and_overlay_settings(self):
+        from tests.test_sbtd_upgrade_inventory import skill_names
+
+        installed = self.launcher.parent.parent
+        (installed / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+        root = self.home / ".omp"
+        agent = root / "agent"
+        agent.mkdir(parents=True)
+        alias = root / "AGENT"
+        if not alias.is_dir() or not alias.samefile(agent):
+            self.skipTest("requires a case-insensitive active OMP agent directory")
+        vault = require_private_directory(self.root / "upgrade", create=True)
+        scope_path = self.root / "upgrade-scope.json"
+        scope_path.write_bytes(canonical_json_bytes({
+            "schema_version": 1, "skills_roots": [str(self.skills)],
+            "decisions": {str(self.skills / name): "replace" if name == installed.name else "preserve"
+                          for name in skill_names(SCRIPTS.parent)},
+            "hosts": [
+                {"id": host, "platform": host, "config_home": str(home), "config": str(config),
+                 "runtime": {"python": None, "node": None, "cli": None}, "onboard_root": str(installed),
+                 "skills_roots": [str(self.skills)], "project_roots": []}
+                for host, home, config in (("codex", self.codex, self.config), ("omp", root, alias / "mcp.json"))
+            ],
+        }))
+        args = ("--phase", "plan", "--scope", str(scope_path), "--backup-root", str(vault))
+        code, planned = self.cli("upgrade", *args)
+        self.assertEqual(code, 0, planned)
+        custom_provider = self.root / "explicit-claude"
+        custom_provider.mkdir()
+        config = custom_provider / "mcp.json"
+        raw = canonical_json_bytes({"mcpServers": {"foreign": {
+            "command": sys.executable, "args": [str(self.launcher)],
+        }}})
+        config.write_bytes(raw)
+        self.env["CLAUDE_CONFIG_DIR"] = str(custom_provider)
+        code, denied = self.cli("upgrade", *args)
+        self.assertEqual(code, 2, denied)
+        (blocked,) = denied["plan"]["payload"]["graftRetirement"]["blocked"]
+        self.assertEqual(blocked["path"], str(config))
+        self.assertFalse(blocked["write_authority"])
+
+        del self.env["CLAUDE_CONFIG_DIR"]
+        self.env["PI_CONFIG_FILES"] = str(self.home / "unread-overlay.yml")
+        code, denied = self.cli("upgrade", *args)
+        self.assertEqual((code, denied["reason"]), (2, "invalid-config"))
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertTrue(self.launcher.exists())
+        self.assertEqual(list(vault.iterdir()), [])
 
     def test_upgrade_binds_explicit_nonactive_omp_profile_through_physical_alias(self):
         from tests.test_sbtd_upgrade_inventory import skill_names
@@ -779,6 +937,39 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(code, 2, refused)
                 self.assertTrue(refused["graftRetirement"]["blocked"])
                 self.assertEqual(nested.read_bytes(), b"nested inert release launcher")
+                self.assertFalse((self.codex / "AGENTS.md").exists())
+
+    def test_reset_refuses_opaque_child_of_selected_replacement_root(self):
+        replacement = self.skills / "writing-for-agents"
+        replacement.mkdir()
+        retained = self.root / "retained"
+        retained.mkdir()
+        target = retained / "fixture-runner.py"
+        target.write_bytes(b"# Inert fixture; never executed\n")
+        link = replacement / "adapter"
+        try:
+            link.symlink_to(retained, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                self.skipTest("the Windows test user cannot create symbolic links")
+            raise
+        self.launcher.unlink()
+        raw = (
+            f"[mcp_servers.fixture]\ncommand = {json.dumps(sys.executable)}\n"
+            f"args = [{json.dumps(str(link / target.name))}]\n"
+        ).encode()
+        self.config.write_bytes(raw)
+        for command in (("plan", "--action", "reset"), ("reset", "--yes")):
+            with self.subTest(command=command[0]):
+                code, document = self.cli(*command, "--platform", "codex", "--retirement-domain", "omp")
+                self.assertEqual(code, 2, document)
+                report = document["graftRetirement"]
+                self.assertTrue(report["blocked"])
+                self.assertEqual(report["reason"], "launcher-scope-unproven")
+                self.assertIsNone(report.get("confirmationId"))
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(target.read_bytes(), b"# Inert fixture; never executed\n")
+                self.assertEqual(self.config.read_bytes(), raw)
                 self.assertFalse((self.codex / "AGENTS.md").exists())
 
     def test_ordinary_init_preserves_fenced_rules_before_any_writes_unless_skipped(self):
@@ -1680,6 +1871,40 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse((self.codex / "AGENTS.md").exists())
         self.assertEqual(list(project.iterdir()), [rules])
         self.assertEqual(rules.read_bytes(), during_preflight)
+
+    @unittest.skipUnless(os.name == "posix", "symbolic Codex config fixture")
+    def test_rootless_codex_check_reports_links_without_using_them_for_writes(self):
+        self.launcher.unlink()
+        project = self.root / "selected-project"
+        project.mkdir()
+        other = self.root / "operator-config.toml"
+        original = b'[mcp_servers.operator]\ncommand = "keep"\n'
+        other.write_bytes(original)
+        self.config.symlink_to(other)
+        for domain_alias in (False, True):
+            with self.subTest(domain_alias=domain_alias):
+                if domain_alias:
+                    alias = self.home / "codex-alias"
+                    alias.symlink_to(self.codex, target_is_directory=True)
+                    self.env["CODEX_HOME"] = str(alias)
+                expected = Path(self.env["CODEX_HOME"]) / "config.toml"
+                code, report = self.cli("check", "--platform", "codex")
+                self.assertEqual(code, 0, report)
+                view = report["graftRetirement"]
+                self.assertEqual(view["status"], "unverified")
+                self.assertFalse(view["blocked"])
+                self.assertEqual(view["items"], [])
+                self.assertEqual(view["targetsToRetire"], [])
+                self.assertIsNone(view["confirmationId"])
+                self.assertIn(str(expected), [row["path"] for row in view["unverifiedConfigs"]])
+                code, scoped = self.cli("check", "--platform", "codex", "--projects-root", str(project))
+                self.assertEqual(code, 2, scoped)
+                self.assertTrue(scoped["graftRetirement"]["blocked"])
+                code, refused = self.cli("reset", "--platform", "codex", "--yes")
+                self.assertEqual(code, 2, refused)
+                self.assertTrue(refused["graftRetirement"]["blocked"])
+                self.assertEqual(self.config.readlink(), other)
+                self.assertEqual(other.read_bytes(), original)
 
     def test_rootless_host_install_preserves_existing_configs_and_never_creates_missing_ones(self):
         omp = self.home / ".omp/agent/mcp.json"

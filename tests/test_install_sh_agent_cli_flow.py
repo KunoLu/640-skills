@@ -408,6 +408,64 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertEqual(self.modes(), [mode])
 
+    def assert_reconcile_requires_current_handler(
+        self, powershell: tuple[str, dict[str, str]] | None = None,
+        *, handler: bytes = b"def reconcile_deployment(): pass\n",
+    ) -> None:
+        # The package has the current dispatcher but an older delegate.
+        source = self.make_legacy_plan_action_source()
+        scripts = source / "scripts"
+        for name in ("onboard.py", "sbtd_migration.py"):
+            shutil.copyfile(SOURCE_ROOT / "scripts" / name, scripts / name)
+        reconcile = scripts / "sbtd_reconciliation.py"
+        reconcile.write_bytes(handler)
+        args = (
+            "--manifest", str(self.root / "manifest.json"),
+            "--apply-receipt", str(self.root / "apply.json"),
+            "--missing-deployment-evidence", str(self.root / "missing.json"),
+            "--deployment-evidence-out", str(self.root / "evidence.json"), "--yes", "--json",
+        )
+        for phase in (("--phase", "reconcile"), ("--phase=reconcile",)):
+            with self.subTest(phase=phase):
+                blocked = self.run_workflow_mode("migration", *phase, *args, source_root=source, powershell=powershell)
+                self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+                self.assertIn("not compatible with this action", blocked.stderr)
+                self.assertFalse(self.log_path.exists())
+
+        verify = self.run_workflow_mode(
+            "migration", "--phase=verify", *args[:4], "--deployment-evidence", args[7], "--json",
+            source_root=source, powershell=powershell,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+        self.assertEqual(self.modes(), ["migration"])
+        self.log_path.unlink()
+        shutil.copyfile(SOURCE_ROOT / "scripts" / reconcile.name, reconcile)
+        result = self.run_workflow_mode("migration", "--phase=reconcile", *args, source_root=source, powershell=powershell)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.modes(), ["migration"])
+
+    def test_bash_reconcile_requires_current_handler(self) -> None:
+        self.assert_reconcile_requires_current_handler()
+
+    def test_powershell_reconcile_requires_current_handler(self) -> None:
+        self.assert_reconcile_requires_current_handler(self.powershell_fake_onboard_environment())
+
+    def test_reconcile_rejects_exact_released_handler(self) -> None:
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("Git is required to read the local release object")
+        ref = "d8b2191204e368035fd69544aa74c6600961a2f6"
+        target = f"{ref}:sbtd-workflow-onboard/scripts/sbtd_reconciliation.py"
+        release = subprocess.run(
+            [git, "show", target], cwd=ROOT,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            capture_output=True, check=False, timeout=10,
+        )
+        if release.returncode:
+            self.skipTest("The exact rc.2 source object is not available in this checkout")
+        self.assertIn(b"deployment.verified_runtime()", release.stdout)
+        self.assert_reconcile_requires_current_handler(handler=release.stdout)
+
     def assert_upgrade_probe_requires_current_engine_and_adapter(
         self, powershell: tuple[str, dict[str, str]] | None = None,
     ) -> None:
@@ -1213,6 +1271,23 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             rejected.returncode, 0, "Retired parameter was silently accepted"
         )
 
+    def assert_project_only_imports_selected_package_under_safepath(self, run, environment) -> None:
+        # The runpy bootstrap must choose the selected package without
+        # removing unrelated dependencies from the interpreter search path.
+        fallback = self.root / "fallback-scripts"
+        fallback.mkdir()
+        (fallback / "onboard_arguments.py").write_text(
+            "raise AssertionError('wrong package argument parser')\n", encoding="utf-8",
+        )
+        environment.update(PYTHONSAFEPATH="1", PYTHONPATH=str(fallback))
+        result = run(projects_only=True, skip_project_agents=False)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual(self.modes(), ["check-projects", "check-projects", "init-projects", "check-projects"])
+        self.assertNotIn("wrong package argument parser", result.stderr)
+
+    def test_bash_project_only_imports_selected_package_under_safepath(self) -> None:
+        self.assert_project_only_imports_selected_package_under_safepath(self.run_installer, self.env)
+
     def test_powershell_project_only_installs_assets_without_global_commands(
         self,
     ) -> None:
@@ -1224,6 +1299,12 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             )
         forbidden = self.root / "forbidden-global-commands"
         environment["FORBIDDEN_COMMANDS"] = str(forbidden)
+        fallback = self.root / "fallback-scripts"
+        fallback.mkdir()
+        (fallback / "onboard_arguments.py").write_text(
+            "raise AssertionError('wrong package argument parser')\n", encoding="utf-8",
+        )
+        environment.update(PYTHONSAFEPATH="1", PYTHONPATH=str(fallback))
         for name in (
             "npm",
             "npx",
@@ -1273,6 +1354,11 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            (self.project_root / "AGENTS.md").read_bytes(),
+            (SOURCE_ROOT / "templates/agents/AGENTS.project.md").read_bytes(),
+        )
+        self.assertTrue((self.project_root / ".gitignore").is_file())
         self.assertFalse(forbidden.exists())
         self.assertFalse((Path(environment["HOME"]) / ".codex").exists())
         self.assertFalse((Path(environment["HOME"]) / ".omp").exists())
@@ -1861,6 +1947,23 @@ exit $LASTEXITCODE
                 self.assertFalse(config.exists())
         self.assertIn("init", self.modes())
         self.assertNotIn("check-projects", self.modes())
+
+    @unittest.skipUnless(os.name == "posix", "symbolic Codex config fixture")
+    def test_bash_codex_menu_does_not_write_linked_config(self) -> None:
+        marker, config = self.codex_toml_reader_fixture(self.env, "tomlkit")
+        # The fake check/plan isolate this negative at the actual menu preflight.
+        self.env.pop("FAKE_MCP_TOML_READERS")
+        config.parent.mkdir()
+        original = b'[mcp_servers.operator]\ncommand = "keep"\n'
+        outside = self.root / "linked-config.toml"
+        outside.write_bytes(original)
+        config.symlink_to(outside)
+        refused = self.run_installer(rootless=True, no_mcp=False, user_input="1\n")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("The Codex MCP destination is not physical.", refused.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(config.readlink(), outside)
+        self.assertEqual(outside.read_bytes(), original)
 
     def assert_init_observes_missing_toml_reader_without_write(self, run, environment) -> None:
         marker, config = self.codex_toml_reader_fixture(environment, "none")

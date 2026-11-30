@@ -1196,6 +1196,22 @@ def _posix_directory_identity(info: os.stat_result) -> str:
     return f"{info.st_dev:x}:{info.st_ino:x}"
 
 
+def _darwin_tree_member_identity(info: os.stat_result) -> str:
+    birth = getattr(info, "st_birthtime_ns", None)
+    if birth is None and hasattr(info, "st_birthtime"):
+        birth = int(info.st_birthtime * 1_000_000_000)
+    if not birth or birth < 0 or not info.st_ino:
+        _fail("tree-permissions-unproven", "Darwin tree member identity could not be proved")
+    return f"{info.st_dev:x}:{info.st_ino:x}:{birth:x}"
+
+
+def _check_darwin_tree_member_identity(
+    info: os.stat_result, identities: Mapping[str, str] | None, relative: str,
+) -> None:
+    if identities is not None and _darwin_tree_member_identity(info) != identities[relative]:
+        _fail("state-conflict", "a cleanup directory member's identity changed before removal")
+
+
 def _posix_directory_removal_access(
     fd: int, info: os.stat_result, uid: int, groups: set[int],
 ) -> bool:
@@ -1215,8 +1231,9 @@ def _posix_directory_removal_access(
 
 def _snapshot_posix_tree_permissions(
     path: Path, *, for_withdrawal: bool = False, expected_identity: str | None = None,
+    member_identities: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[int]], dict[str, str]]:
-    """Bind tree bytes and plain POSIX permissions to the same opened members."""
+    """Bind tree bytes, permissions and optional live identities on the same opened members."""
     if os.name != "posix":
         _fail("tree-permissions-unproven", "native directory ACL replay is not proven on this platform; preserve the directory")
     target = _canonical(path)
@@ -1260,6 +1277,8 @@ def _snapshot_posix_tree_permissions(
             if mark is not None:
                 provenance[relative] = mark
             permissions[relative] = _posix_metadata(entry)
+            if member_identities is not None:
+                member_identities[relative] = _darwin_tree_member_identity(os.fstat(fd))
             if for_withdrawal:
                 if relative != ".":
                     container = relative.rpartition("/")[0] or "."
@@ -1612,6 +1631,7 @@ def _release_removal_holder(holder: Path, identity: os.stat_result) -> None:
 def _remove_directory_files(
     target: Path, entries: list[dict[str, Any]], posix_tree: Mapping[str, list[int]] | None,
     posix_provenance: Mapping[str, str] | None,
+    posix_identities: Mapping[str, str] | None,
 ) -> None:
     # Reuse only a same-parent, same-operation holder. ACLs are checked afresh
     # before every capture; no privacy result survives across files or calls.
@@ -1624,6 +1644,9 @@ def _remove_directory_files(
     try:
         for entry in files:
             member = _target_in_scope(target / entry["path"], target)
+            info = member.lstat() if posix_identities is not None else None
+            if info is not None:
+                _check_darwin_tree_member_identity(info, posix_identities, entry["path"])
             if holder is None or holder.parent != member.parent:
                 if holder is not None:
                     previous, holder = holder, None
@@ -1647,9 +1670,9 @@ def _remove_directory_files(
                     "foreign-content-conflict",
                     "a captured entry changed during owned removal",
                 )
-            info = None
             if posix_tree is not None:
-                info = member.lstat()
+                if info is None:
+                    info = member.lstat()
                 if _posix_metadata(info) != posix_tree[entry["path"]]:
                     _fail("state-conflict", "a directory member changed permissions before removal")
             if posix_provenance is None:
@@ -1721,6 +1744,7 @@ def remove_reference(
     expected_posix_identity: os.stat_result | None = None,
     expected_posix_tree_permissions: Mapping[str, list[int]] | None = None,
     expected_posix_tree_provenance: Mapping[str, str] | None = None,
+    expected_posix_tree_identities: Mapping[str, str] | None = None,
     expected_darwin_provenance: tuple[str | None] | None = None,
     before_withdrawal: Callable[[], None] | None = None,
     on_commit: Callable[[], None] | None = None,
@@ -1749,6 +1773,11 @@ def remove_reference(
         or not expected_posix_tree_provenance.keys() <= expected_posix_tree_permissions.keys()
     ):
         _fail("invalid-argument", "Darwin tree provenance requires the exact bound directory members")
+    if expected_posix_tree_identities is not None and (
+        expected_posix_tree_provenance is None or expected_posix_tree_permissions is None
+        or expected_posix_tree_identities.keys() != expected_posix_tree_permissions.keys()
+    ):
+        _fail("invalid-argument", "Darwin tree identities require the exact bound directory members")
     if expected_windows_digest is not None or expected_windows_mode is not None or expected_windows_identity is not None:
         if (
             os.name != "nt" or before["type"] != "file"
@@ -1772,8 +1801,13 @@ def remove_reference(
     if before["type"] == "absent":
         return
     if expected_posix_tree_provenance is not None:
-        if _snapshot_posix_tree_permissions(target) != (before, expected_posix_tree_permissions, expected_posix_tree_provenance):
-            _fail("state-conflict", "directory bytes or native metadata changed before removal")
+        member_ids = {} if expected_posix_tree_identities is not None else None
+        observed = _snapshot_posix_tree_permissions(target, member_identities=member_ids)
+        if (
+            observed != (before, expected_posix_tree_permissions, expected_posix_tree_provenance)
+            or member_ids != expected_posix_tree_identities
+        ):
+            _fail("state-conflict", "directory bytes, identity or native metadata changed before removal")
     elif expected_posix_tree_permissions is not None and _posix_tree_permissions(target) != expected_posix_tree_permissions:
         _fail("state-conflict", "directory permissions changed before removal")
     if before_withdrawal is not None:
@@ -1797,7 +1831,11 @@ def remove_reference(
                     on_commit=on_commit,
                 )
             return
-        _remove_directory_files(target, entries, expected_posix_tree_permissions, expected_posix_tree_provenance)
+        if expected_posix_tree_identities is not None:
+            _check_darwin_tree_member_identity(target.lstat(), expected_posix_tree_identities, ".")
+        _remove_directory_files(
+            target, entries, expected_posix_tree_permissions, expected_posix_tree_provenance, expected_posix_tree_identities,
+        )
         directories = sorted(
             (entry for entry in entries if entry["type"] == "directory"),
             key=lambda entry: len(Path(entry["path"]).parts),
@@ -1811,6 +1849,7 @@ def remove_reference(
                     "foreign-content-conflict",
                     "a captured directory changed during owned removal",
                 )
+            _check_darwin_tree_member_identity(info, expected_posix_tree_identities, entry["path"])
             if (
                 expected_posix_tree_permissions is not None
                 and _posix_metadata(info) != expected_posix_tree_permissions[entry["path"]]
@@ -1822,6 +1861,7 @@ def remove_reference(
                 _remove_darwin_directory(member, info, expected_posix_tree_provenance.get(entry["path"]))
         if expected_posix_tree_permissions is not None:
             info = target.lstat()
+            _check_darwin_tree_member_identity(info, expected_posix_tree_identities, ".")
             if _posix_metadata(info) != expected_posix_tree_permissions["."]:
                 _fail("state-conflict", "directory permissions changed before removal")
         if expected_posix_tree_provenance is None:

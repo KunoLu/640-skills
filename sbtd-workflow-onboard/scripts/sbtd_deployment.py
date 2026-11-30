@@ -14,6 +14,7 @@ import json
 import os
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -25,6 +26,7 @@ from sbtd_migration import _LEGACY_TREE, _prepare_target_parents
 from sbtd_migration_files import (
     _canonical,
     _lstat,
+    _require_same_observation,
     backup_reference,
     install_reference,
     read_file,
@@ -403,6 +405,7 @@ def execute_resource(
     private_root: Path,
     backup_path: Path,
     before_withdrawal: Callable[[], None] | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """One observed resource result; caller persists cumulative stage evidence."""
     if graft_operation(operation):
@@ -422,6 +425,15 @@ def execute_resource(
     started = False
     approved = _is_approved_agents(operation)
     approved_after = None
+    published: os.stat_result | None = None
+    goal = None
+
+    def on_commit(observation: os.stat_result | str) -> None:
+        nonlocal published
+        if not isinstance(observation, os.stat_result) or not observation.st_ino:
+            _fail("preservation-failed", "deployment publication has no stable object identity", 3)
+        published = observation
+
     try:
         before = snapshot(target)
         result.update(before=before, after=before)
@@ -435,6 +447,7 @@ def execute_resource(
             live = b"" if before["type"] == "absent" else read_file(target, before)
         elif kind not in {"copy-file", "copy-directory"}:
             _fail("unsupported-operation", "the deployment operation is not supported")
+        goal = approved_after if approved else operation["change"]["source_ref"]["state"]
         root_info = _lstat(_canonical(root))
         if root_info is None:
             root.mkdir(parents=True, mode=0o700)
@@ -460,7 +473,7 @@ def execute_resource(
         if body is not None:
             if before["type"] == "absent" or live != body:
                 _prepare_target_parents(target, root)
-                write_file(target, body, before, scope=root)
+                write_file(target, body, before, scope=root, before_publish=before_publish, on_commit=on_commit)
         else:
             _prepare_target_parents(target, root)
             install_reference(
@@ -470,10 +483,16 @@ def execute_resource(
                 scope=root,
                 backup_ref=result.get("backup_ref"),
                 before_withdrawal=before_withdrawal,
+                before_publish=before_publish,
+                on_commit=on_commit,
             )
         after = snapshot(target)
-        if approved_after is not None and after != approved_after:
-            _fail("state-conflict", "the written project AGENTS differs from its signed body")
+        if after != goal:
+            _fail("state-conflict", "the deployment output differs from its approved state")
+        if after != before or published is not None:
+            if published is None:
+                _fail("preservation-failed", "deployment produced no native publication witness", 3)
+            _require_same_observation(published, _lstat(_canonical(target)))
         result.update(status="succeeded", after=after, error=None)
     except (contracts.ContractError, OSError, RuntimeError) as error:
         result["status"] = "failed" if started else "blocked"
@@ -484,9 +503,11 @@ def execute_resource(
         )
         if isinstance(error, contracts.ContractError) and error.code == _LAUNCHER_DEPENDENCY[0]:
             result["error"] = _LAUNCHER_DEPENDENCY[1]
+        if published is not None:
+            result["publication"] = {"state": goal, "identity": contracts._deployment_publication_identity(published)}
         try:
             after = snapshot(target)
-            # Recovery must not use another writer's bytes as a restore baseline.
+            # An exception-path observation diagnoses drift; it does not prove a write.
             result["after"] = (
                 None if approved and after not in (result["before"], approved_after)
                 else after
@@ -1362,7 +1383,11 @@ def _deployment_protected_paths(
             assert isinstance(target, Path)
             protected.update((target, target.with_name(".mcp.json")))
     protected.update(home / name for home in codex_homes for name in ("config.toml", "hooks.json"))
-    protected.update(_bound_retirement_omp_paths(payload))
+    if (bound := _bound_retirement_omp_selection(payload)) is not None:
+        _, target = bound
+        protected.update((target, target.with_name(".mcp.json")))
+        plan_id = payload["followup"]["retirement"]["plan_id"]
+        protected.add(Path(payload["backup_root"]) / f"cleanup-legacy-lock-{plan_id}")
     routing = payload["routing_approvals"]
     if routing is not None:
         protected.add(Path(routing["path"]))
@@ -1786,7 +1811,7 @@ def _assemble_deployment_evidence(
 
 def _check_deployment_apply_originals(
     manifest: Mapping[str, Any], applied_results: Mapping[str, Mapping[str, Any]],
-) -> None:
+) -> Mapping[str, Any] | None:
     from sbtd_migration import _check_source_backups, _check_stage_backups, _result_index
 
     _check_stage_backups({"apply": applied_results})
@@ -1796,6 +1821,8 @@ def _check_deployment_apply_originals(
         predecessor, previous_apply = _verify_successor_predecessor(manifest)
         _check_source_backups(predecessor)
         _check_stage_backups({"apply": _result_index(previous_apply)})
+        return predecessor
+    return None
 
 
 def _check_deployment_ignore_protection(payload: Mapping[str, Any]) -> None:
@@ -1899,7 +1926,7 @@ def save_deployment_evidence(
         _require_reconciliation_provenance,
         _result_index,
     )
-    from sbtd_migration_plan import _refresh_followup_retirement
+    from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement
 
     manifest = context.manifest
     payload = manifest["payload"]
@@ -1910,7 +1937,6 @@ def save_deployment_evidence(
         _check_source_backups(manifest)
         _check_deployment_apply_originals(manifest, applied_results)
         _check_stage_backups({"deploy": results})
-    _refresh_followup_retirement(manifest)
     _check_project_smoke_eligibility(payload)
     if provenance or has_success:
         for operation in contracts._manifest_operations(payload):
@@ -1923,7 +1949,6 @@ def save_deployment_evidence(
         if has_success:
             require_project_smoke_revisions(payload["projects"])
             _require_apply_outcomes(manifest, applied_results, results)
-            _require_published_followup_profile_clear(payload, results)
         for project in evidence["payload"]["projects"]:
             for reference in project["report_refs"]:
                 _check_reference(reference)
@@ -1931,11 +1956,15 @@ def save_deployment_evidence(
         _require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
     for reference in (*provenance, *context.no_touch_refs):
         _check_reference(reference)
-    _require_deployment_inputs_unchanged(context)
-    _require_followup_retirement_open(payload)
-    save_document(
-        context.output_path, evidence, private_root=context.manifest_path.parent
-    )
+    with _lock_followup_retirement(payload):
+        if has_success:
+            _require_published_followup_profile_clear(payload, results)
+        _refresh_followup_retirement(manifest)
+        _require_deployment_inputs_unchanged(context)
+        _require_followup_retirement_open(payload)
+        save_document(
+            context.output_path, evidence, private_root=context.manifest_path.parent
+        )
     return result
 
 
@@ -2063,11 +2092,11 @@ def run_completed_smokes(
     return reports, failed
 
 
-def _bound_retirement_omp_paths(payload: Mapping[str, Any]) -> tuple[Path, ...]:
-    """The exact OMP selection of a bound cleanup plan, not a profile guess."""
+def _bound_retirement_omp_selection(payload: Mapping[str, Any]) -> tuple[Path, Path] | None:
+    """Return the sealed standalone account and exact OMP registration."""
     bound = (payload.get("followup") or {}).get("retirement")
     if bound is None:
-        return ()
+        return None
     from sbtd_cleanup_legacy import _bound_cleanup_artifact
     from sbtd_project import TaskDataError
 
@@ -2080,6 +2109,7 @@ def _bound_retirement_omp_paths(payload: Mapping[str, Any]) -> tuple[Path, ...]:
     if reference != bound["plan_ref"] or plan["plan_id"] != bound["plan_id"]:
         _fail("binding-violation", "the bound cleanup plan has changed")
     try:
+        home = Path(plan["payload"]["home"])
         domain, = (
             row for row in plan["payload"]["graftRetirement"]["selections"] if row["host"] == "omp"
         )
@@ -2087,9 +2117,13 @@ def _bound_retirement_omp_paths(payload: Mapping[str, Any]) -> tuple[Path, ...]:
         primary = Path(config["path"])
     except (KeyError, TypeError, ValueError):
         _fail("binding-violation", "the cleanup plan does not bind an exact OMP registration")
-    if config.get("role") != "omp-mcp" or not primary.is_absolute() or primary.name != "mcp.json":
+    if (
+        plan["payload"].get("purpose") != "cleanup-legacy"
+        or config.get("role") != "omp-mcp" or primary.name != "mcp.json"
+        or not primary.is_absolute() or not home.is_absolute()
+    ):
         _fail("binding-violation", "the cleanup plan does not bind an exact OMP registration")
-    return primary, primary.with_name(".mcp.json")
+    return home, primary
 
 
 def _require_followup_retirement_open(payload: Mapping[str, Any]) -> None:
@@ -2116,6 +2150,68 @@ def _require_launcher_registrations_clear(
         _fail(*_LAUNCHER_DEPENDENCY)
 
 
+def _require_followup_omp_profiles_clear(
+    payload: Mapping[str, Any], replacement_roots: Sequence[Path], *, replacing_launcher: bool,
+) -> None:
+    """Observe only the current account's active and exactly bound agent domains."""
+    from onboard import user_home
+    from sbtd_onboard_retirement import _launch_context, _observe_registrations
+    from sbtd_omp_sources import active_omp_paths, omp_config_root
+    from sbtd_upgrade_paths import relative_to_directory, same_directory, same_file_entry
+
+    bound = _bound_retirement_omp_selection(payload)
+    home = user_home()
+    try:
+        active = active_omp_paths(home=home, environ=os.environ)["target"]
+        assert isinstance(active, Path)
+        profiles: list[tuple[Path, Mapping[str, str]]] = [(active, os.environ)]
+        if bound is not None:
+            bound_home, primary = bound
+            if not same_directory(bound_home, home):
+                _fail("scope-conflict", "the bound OMP profile is outside the selected account")
+            _canonical(primary)
+            if not same_file_entry(primary, active):
+                # The old plan recorded the target, not the shell environment.
+                # Re-select that agent using only the current account's settings.
+                parts = relative_to_directory(primary, omp_config_root(home, os.environ))
+                profile = (
+                    parts[1] if parts and len(parts) == 4
+                    and parts[0].casefold() == "profiles"
+                    and parts[2].casefold() == "agent" and parts[3] == "mcp.json" else ""
+                )
+                if not profile and len(primary.parts) >= 4 and primary.parts[-4].casefold() == "profiles":
+                    _fail("scope-conflict", "the bound OMP profile root is not proven")
+                environ = {
+                    **os.environ, "OMP_PROFILE": profile, "PI_PROFILE": "",
+                    "PI_CODING_AGENT_DIR": "" if profile else str(primary.parent),
+                }
+                selected = active_omp_paths(home=home, environ=environ)["target"]
+                assert isinstance(selected, Path)
+                if not same_file_entry(primary, selected):
+                    _fail("scope-conflict", "the exact OMP profile cannot be selected safely")
+                profiles.append((primary, environ))
+        roots = [project["root"] for project in payload["projects"]]
+        for primary, environ in profiles:
+            explicit, observed, _paths = _observe_registrations(
+                {
+                    "host": "omp", "projects": roots,
+                    "configs": [
+                        {"path": str(path), "role": "omp-mcp"}
+                        for path in (primary, primary.with_name(".mcp.json"))
+                    ],
+                },
+                home=home, environ=environ, replacing_launcher=replacing_launcher,
+            )
+            _require_launcher_registrations_clear(
+                {"configs": [*explicit, *observed], **_launch_context("omp", home, environ)},
+                replacement_roots,
+            )
+    except (contracts.ContractError, OSError, RuntimeError) as error:
+        if isinstance(error, contracts.ContractError) and error.code == _LAUNCHER_DEPENDENCY[0]:
+            raise
+        _fail("retirement-required", "the selected OMP profile's launcher dependencies could not be observed safely")
+
+
 def _require_published_followup_profile_clear(
     payload: Mapping[str, Any], results: Mapping[str, Mapping[str, Any]],
 ) -> None:
@@ -2130,26 +2226,8 @@ def _require_published_followup_profile_clear(
         and row["status"] == "succeeded" and row["before"]["type"] == "directory"
         and row["before"] != row["after"]
     ]
-    if not replaced:
-        return
-    from onboard import user_home
-    from sbtd_cleanup_legacy import _omp_launch_environment
-    from sbtd_omp_sources import active_omp_paths
-
-    roots = [project["root"] for project in payload["projects"]]
-    home = user_home()
-    active = active_omp_paths(home=home, environ=os.environ)["target"]
-    assert isinstance(active, Path)
-    paths = dict.fromkeys(map(str, (active, active.with_name(".mcp.json"), *_bound_retirement_omp_paths(payload))))
-    _require_launcher_registrations_clear(
-        {
-            "configs": [
-                {"path": path, "role": "omp-mcp", "omp_cwds": roots} for path in paths
-            ],
-            "omp_environ": _omp_launch_environment(home, os.environ),
-        },
-        replaced,
-    )
+    if replaced:
+        _require_followup_omp_profiles_clear(payload, replaced, replacing_launcher=True)
 
 
 def _require_followup_launcher_dependencies_clear(
@@ -2160,7 +2238,6 @@ def _require_followup_launcher_dependencies_clear(
         return
     from onboard import user_home
     from sbtd_cleanup_legacy import _omp_launch_environment
-    from sbtd_omp_sources import active_omp_paths
     from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
     from sbtd_upgrade_hosts import _has_live_launcher, _registration_observations
 
@@ -2187,35 +2264,26 @@ def _require_followup_launcher_dependencies_clear(
     codex_project_configs, _ = _registration_observations(
         "codex", None, projects, home=home, environ=os.environ,
     )
-    target = active_omp_paths(home=home, environ=os.environ)["target"]
-    assert isinstance(target, Path)
-    observed, _paths = _registration_observations(
-        "omp", target, projects, home=home, environ=os.environ,
+    # Codex and OMP can consume the same TOML file with different launch semantics.
+    _require_launcher_registrations_clear(
+        {"host": "codex", "configs": [*configs, *codex_project_configs], "codex_environ": launch_environment},
+        replacement_roots,
+    )
+    _require_followup_omp_profiles_clear(
+        payload, replacement_roots,
         replacing_launcher=_has_live_launcher([
             str(root / LEGACY_LAUNCHER_RELATIVE) for root in replacement_roots
         ]),
     )
-    omp_paths = dict.fromkeys(map(str, (target, *_bound_retirement_omp_paths(payload))))
-    # Codex and OMP can consume the same TOML file with different launch semantics.
-    for selections in (
-        {"host": "codex", "configs": [*configs, *codex_project_configs], "codex_environ": launch_environment},
-        {
-            "configs": [
-                {"path": path, "role": "omp-mcp", "omp_cwds": roots} for path in omp_paths
-            ] + [row for row in observed if row["path"] not in omp_paths],
-            "omp_environ": launch_environment,
-        },
-    ):
-        _require_launcher_registrations_clear(selections, replacement_roots)
 
 
 def execute_migration_deployment(
     context: DeploymentContext,
 ) -> tuple[dict[str, Any], int]:
     """Execute only the sealed deploy closure and save truthful cumulative results."""
-    from sbtd_deployment_smoke import require_project_smoke_roots
+    from sbtd_deployment_smoke import require_project_smoke_roots, require_retained_batch_trees
     from sbtd_migration import _check_reference, _check_source_backups, _result_index, runtime_versions
-    from sbtd_migration_plan import _refresh_followup_retirement
+    from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement
 
     manifest = context.manifest
     payload = manifest["payload"]
@@ -2292,26 +2360,39 @@ def execute_migration_deployment(
         require_project_git_scopes(Path(project["root"]) for project in projects[1:])
         require_project_smoke_runtime(Path(projects[0]["root"]), context.manifest_path.parent)
     _refresh_followup_retirement(manifest)
-    replacements: dict[str, Path] = {}
+    pending = [
+        operation for operation in operations
+        if prior.get(operation["resource_id"], {}).get("status") != "succeeded"
+    ]
     if followup:
-        replacements = {
-            operation["resource_id"]: Path(operation["target"])
-            for operation in operations
+        replacements = tuple(
+            target for operation in pending
             if operation["change"]["kind"] == "copy-directory"
-            and prior.get(operation["resource_id"], {}).get("status") != "succeeded"
+            and (target := Path(operation["target"])).name == "sbtd-workflow-onboard"
             and context.expected_before[operation["resource_id"]]["type"] == "directory"
             and context.expected_before[operation["resource_id"]] != operation["change"]["source_ref"]["state"]
-        }
-        _require_followup_launcher_dependencies_clear(
-            payload, tuple(target for target in replacements.values() if target.name == "sbtd-workflow-onboard"),
         )
+        _require_followup_launcher_dependencies_clear(payload, replacements)
+
+    def require_publication_clear() -> None:
+        if followup:
+            _refresh_followup_retirement(manifest)
+        else:
+            require_retained_batch_trees(payload)
+            _check_deployment_ignore_protection(payload)
+            _check_source_backups(manifest)
+            origin = _check_deployment_apply_originals(manifest, applied_results)
+            _require_apply_outcomes(manifest, applied_results, results, origin=origin)
+        _require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
+        for reference in context.no_touch_refs:
+            _check_reference(reference)
+        _require_deployment_inputs_unchanged(context)
+        _require_followup_retirement_open(payload)
 
     def require_withdrawal_clear(target: Path) -> None:
-        _refresh_followup_retirement(manifest)
-        if target.name == "sbtd-workflow-onboard":
+        if followup and target.name == "sbtd-workflow-onboard":
             _require_followup_launcher_dependencies_clear(payload, (target,))
-        _check_deployment_ignore_protection(payload)
-        _require_followup_retirement_open(payload)
+        require_publication_clear()
 
     _check_project_smoke_eligibility(payload)
     applied_results = _result_index(context.applied)
@@ -2322,32 +2403,27 @@ def execute_migration_deployment(
         _check_reference(reference)
     _require_followup_retirement_open(payload)
     vault = Path(manifest["payload"]["backup_root"])
-    stopped = False
-    for operation in operations:
-        resource = operation["resource_id"]
-        old = prior.get(resource)
-        if old is not None and old["status"] == "succeeded":
-            continue
-        if stopped:
-            break
-        scope = scopes[resource]
-        backup_path = vault / manifest["manifest_id"] / "deploy" / resource
-        expected = context.expected_before[resource]
-        before_withdrawal = None
-        if (target := replacements.get(resource)) is not None:
-            before_withdrawal = partial(require_withdrawal_clear, target)
-        result = execute_resource(
-            operation,
-            expected=expected,
-            root=scope,
-            private_root=vault,
-            backup_path=backup_path,
-            before_withdrawal=before_withdrawal,
-        )
-        if old is not None and old["backup_ref"] is not None:
-            result["backup_ref"] = old["backup_ref"]
-        results[resource] = result
-        stopped = result["status"] != "succeeded"
+    # Keep the cleanup lock through the native conditional commit, not just
+    # the guard callback. Release it before smoke and reacquire for evidence.
+    with _lock_followup_retirement(payload) if pending else nullcontext():
+        for operation in pending:
+            resource = operation["resource_id"]
+            old = prior.get(resource)
+            target = Path(operation["target"])
+            result = execute_resource(
+                operation,
+                expected=context.expected_before[resource],
+                root=scopes[resource],
+                private_root=vault,
+                backup_path=vault / manifest["manifest_id"] / "deploy" / resource,
+                before_publish=require_publication_clear,
+                before_withdrawal=partial(require_withdrawal_clear, target),
+            )
+            if old is not None and old["backup_ref"] is not None:
+                result["backup_ref"] = old["backup_ref"]
+            results[resource] = result
+            if result["status"] != "succeeded":
+                break
     previous_reports = {
         project["root"]: list(project["report_refs"])
         for project in previous_payload.get("projects", ())

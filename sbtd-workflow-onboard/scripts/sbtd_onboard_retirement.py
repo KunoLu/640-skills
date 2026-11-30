@@ -324,6 +324,26 @@ def require_reset_launcher_dependencies_clear(target: Path, *, selections, home:
         raise ContractError("launcher-dependency", "a selected registration still depends on a legacy launcher in this Skill; preview reset again")
 
 
+def _rootless_codex_check_configs(home: Path, environ: Mapping[str, str]):
+    """Observe only physical names; disclose rather than traverse a linked config."""
+    from sbtd_retirement import _walk
+
+    override = environ.get("CODEX_HOME")
+    domain = Path(override).expanduser().absolute() if override else home / ".codex"
+    configs = []
+    unverified = []
+    for role, filename in (("codex-mcp", "config.toml"), ("codex-hooks", "hooks.json")):
+        path = domain / filename
+        if _walk(path) == "unsafe":
+            unverified.append({
+                "path": str(path), "code": "linked-codex-config",
+                "reason": "The linked configuration was not read; use a physical path for retirement.",
+            })
+        else:
+            configs.append({"role": role, "path": str(path)})
+    return configs, unverified
+
+
 def preview(
     args, *, action, operations, skills_root: Path, home: Path, environ, plan_entries,
     directory_effects=None, baseline=None, developer_plan=None, menu_target: Path | None = None,
@@ -371,7 +391,15 @@ def preview(
             for target in (*directories, *write_targets.values())
         ):
             raise ValueError("retirement backup root overlaps an installation target")
-        configs = _domain_paths(host, home, environ)
+        linked_configs = []
+        if host == "codex" and action == "check" and not (
+            selected_projects or vault or descriptor or withdrawing or menu_target is not None
+        ):
+            configs, linked_configs = _rootless_codex_check_configs(home, environ)
+            if not linked_configs:
+                configs = _domain_paths(host, home, environ)
+        else:
+            configs = _domain_paths(host, home, environ)
         live = {str(path) for target in directories for path in live_launchers(target)} if withdrawing else set()
         replaced = sorted(live | {
             str(target / LEGACY_LAUNCHER_RELATIVE)
@@ -510,11 +538,15 @@ def preview(
                   "directoryOverlaps": directory_overlaps,
                   "skipTemplateWrites": sorted({str(write_targets[index]) for index in suppressed}),
                   "confirmationId": plan_id}
+        if linked_configs:
+            public["unverifiedConfigs"] = [*linked_configs, *report.get("unverifiedConfigs", [])]
         if report.get("unverifiedConfigs") and not stop:
             public.update(
                 status="unverified", reason="toml-reader-unavailable",
                 nextStep="Install the declared Python dependencies before inspecting or retiring registrations.",
             )
+        elif linked_configs and not stop:
+            public.update(status="unverified", reason="linked-codex-config")
         if candidates or action == "reset":
             actions = {
                 (candidate["path"], entry["role"], entry["entry"]): candidate["action"]

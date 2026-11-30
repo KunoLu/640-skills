@@ -87,6 +87,9 @@ _PRESERVED_REGISTRATION_OVERLAP = (
     "A recursive cleanup or vendor operation overlaps a preserved registration file. "
     "Keep the registration and preview a disjoint cleanup."
 )
+_ROLLBACK_LAUNCHER_OVERLAP = (
+    "Cleanup would remove a live Graft launcher needed for rollback. Preview disjoint cleanup."
+)
 _REFRESH_CLEANUP_RECEIPT = (
     "A later cleanup receipt supersedes this attempt. Use the refreshed cumulative receipt."
 )
@@ -150,6 +153,7 @@ _PREFLIGHT_REFUSALS = {
     "registration-cleanup-overlap": _PRESERVED_REGISTRATION_OVERLAP,
     "cleanup-receipt-stale": _REFRESH_CLEANUP_RECEIPT,
     "launcher-dependency-conflict": _ROLLBACK_LAUNCHER_CONFLICT,
+    "rollback-launcher-overlap": _ROLLBACK_LAUNCHER_OVERLAP,
     "posix-ownership-unproven": "POSIX owner, group or mode cannot be replayed without elevation.",
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
     "posix-tree-permissions-unproven": _POSIX_TREE_UNPROVEN,
@@ -967,6 +971,43 @@ def _unproven_mcp_removal(
     return False
 
 
+def _cleanup_removes_rollback_launcher(
+    plan: Mapping[str, Any], pending: Sequence[Mapping[str, Any]],
+    done: Mapping[str, Any], progressed: Mapping[str, Any],
+) -> bool:
+    registrations = [item for item in _all_candidates(plan) if _graft_candidate(item) is not None]
+    if not registrations:
+        return False
+    removals = []
+    for item in pending:
+        if item["kind"] == "trellis-uninstall":
+            removals.extend(
+                (Path(name), resource["before"]["type"] == "directory")
+                for name, resource in _vendor_resources(item).items()
+                if resource["expected_after"]["type"] == "absent"
+            )
+        elif item["before"]["type"] == "directory" or item.get("action") == "remove-file":
+            removals.append((Path(item["path"]), item["before"]["type"] == "directory"))
+    if not removals:
+        return False
+    module = _retirement()
+    for candidate in registrations:
+        name = candidate["path"]
+        completed = done.get(name)
+        original = completed if completed and completed["status"] == "succeeded" else progressed.get(name)
+        for launcher, availability in _candidate_launchers(plan, candidate, original):
+            if availability != "present":
+                continue
+            for spelling in module._launcher_paths(launcher) | {os.path.normpath(launcher)}:
+                path = Path(spelling)
+                if any(
+                    _same_entry(path, target) or (directory and path_contains(path.parent, target))
+                    for target, directory in removals
+                ):
+                    return True
+    return False
+
+
 def _cleanup_retirement_block(
     plan: Mapping[str, Any], view: Mapping[str, Any], environ: Mapping[str, str],
     *, done: Mapping[str, Any] | None = None, progressed: Mapping[str, Any] | None = None,
@@ -977,6 +1018,8 @@ def _cleanup_retirement_block(
     pending = [item for item in candidates if item["path"] not in (done or {})]
     if _registration_footprint_overlap(plan, pending, environ, view):
         return _PRESERVED_REGISTRATION_OVERLAP
+    if _cleanup_removes_rollback_launcher(plan, pending, done or {}, progressed or {}):
+        return _ROLLBACK_LAUNCHER_OVERLAP
     if not view.get("stop"):
         return None
     reason = view.get("stop_reason") or "Retirement inspection is blocked."
@@ -1896,6 +1939,8 @@ def _recheck_graft(
             _fail("retirement-cleanup-overlap", reason)
         if reason == _PRESERVED_REGISTRATION_OVERLAP:
             _fail("registration-cleanup-overlap", reason)
+        if reason == _ROLLBACK_LAUNCHER_OVERLAP:
+            _fail("rollback-launcher-overlap", reason)
         if reason is not None:
             _fail("blocked-target", reason)
         original_blocked = _blocked_graft_paths(sealed_view)
@@ -2934,14 +2979,17 @@ def _preflight_darwin_apply(
     return sealed if sealed is not None else current, retry_trees
 
 
-def _check_darwin_apply_before_lock(
+def _check_cleanup_apply_before_lock(
     plan: Mapping[str, Any], vault: Path, receipt_path: Path | None, environ: Mapping[str, str],
 ) -> None:
-    _require_open_execution(vault, _rollback_key(plan))
     candidates = _all_candidates(plan)
+    reset = plan["payload"].get("purpose") == "retirement-reset"
+    if sys.platform != "darwin" and (reset or not any(_graft_candidate(item) is not None for item in candidates)):
+        return
+    _require_open_execution(vault, _rollback_key(plan))
     receipt_path = _cleanup_apply_receipt(plan, vault, candidates, receipt_path)
     legacy_retry = receipt_path is not None and "graftRetirement" not in plan["payload"]
-    if plan["payload"].get("purpose") == "retirement-reset":
+    if reset:
         _validate_retirement_plan(plan, vault)
         _check_candidate_paths(plan, vault)
     else:
@@ -2954,6 +3002,9 @@ def _check_darwin_apply_before_lock(
     _, done, progressed, _, _ = _previous_receipt(
         receipt_path, plan, vault, environ, legacy_retry=legacy_retry, darwin_metadata=marks,
     )
+    pending = [item for item in candidates if item["path"] not in done]
+    if not reset and _cleanup_removes_rollback_launcher(plan, pending, done, progressed):
+        _fail("rollback-launcher-overlap", _ROLLBACK_LAUNCHER_OVERLAP)
     _preflight_darwin_apply(plan, vault, candidates, done, progressed, marks)
 
 
@@ -2980,10 +3031,8 @@ def apply_cleanup_legacy(
     """Apply or resume one independently confirmed private cleanup plan."""
     environ = dict(os.environ) if environ is None else environ
     try:
-        before_lock = None
-        if sys.platform == "darwin":
-            def before_lock(plan: Mapping[str, Any], vault: Path) -> None:
-                _check_darwin_apply_before_lock(plan, vault, cleanup_receipt_path, environ)
+        def before_lock(plan: Mapping[str, Any], vault: Path) -> None:
+            _check_cleanup_apply_before_lock(plan, vault, cleanup_receipt_path, environ)
 
         with _locked_cleanup_plan(plan_path, confirm_cleanup, "apply", before_lock=before_lock) as (plan, vault):
             return _apply_cleanup_locked(plan, vault, cleanup_receipt_path, environ)
@@ -3195,6 +3244,8 @@ def _apply_cleanup_locked(
         if reset:
             return
         try:
+            if _cleanup_removes_rollback_launcher(plan, [item], results, progressed):
+                _fail("rollback-launcher-overlap", _ROLLBACK_LAUNCHER_OVERLAP)
             if item["kind"] == "mcp-server-remove":
                 if _unproven_mcp_removal(plan, environ, done, progressed, target=item["path"]):
                     _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
@@ -3259,6 +3310,7 @@ def _apply_cleanup_locked(
                 _prepare_backup_parent(options["receipt_path"], vault)
                 row["writes"] = None
                 if standalone:
+                    recheck_write_scope(item)
                     outcome = _retirement().apply_candidate(item, **options)
                 else:
                     outcome = _composed_retirement(
@@ -3848,10 +3900,10 @@ def _preflight_restore_row(
             preflight_windows_permissions(path, retained)
 
 
-def _rollback_launchers(
-    plan: Mapping[str, Any], candidate: Mapping[str, Any], row: Mapping[str, Any],
+def _candidate_launchers(
+    plan: Mapping[str, Any], candidate: Mapping[str, Any], original_row: Mapping[str, Any] | None,
 ) -> tuple[tuple[str, str], ...]:
-    """Bind availability to each restored publisher entry, not a file-wide status."""
+    """Bind launcher availability to every publisher entry in the live or retained original."""
     graft = _graft_candidate(candidate)
     if graft is None:
         return ()
@@ -3863,8 +3915,8 @@ def _rollback_launchers(
     if plan["payload"].get("purpose") == "cleanup-legacy":
         report = report["merged"]
     entries = {(entry["role"], entry["entry"]) for entry in graft["entries"]}
-    backup = row["backup_ref"]
-    raw = read_file(Path(backup["path"]), backup["state"])
+    source = candidate["path"] if original_row is None else original_row["backup_ref"]["path"]
+    raw = read_file(Path(source), candidate["before"])
     recognized, _ = module._watch(raw, role, set())
     launchers = dict(recognized)
     matching = {}
@@ -3882,7 +3934,7 @@ def _rollback_launchers(
     for (_, key), item in matching.items():
         published = item["launcher"]
         if (
-            item["before"] != row["before"] or not isinstance(published, Mapping)
+            item["before"] != candidate["before"] or not isinstance(published, Mapping)
             or published.get("presence") not in {"absent", "present", "unknown"}
             or published.get("present") is not (published["presence"] == "present")
             or (item["status"] == "dangling") != (published["presence"] == "absent")
@@ -4038,7 +4090,7 @@ def _prepare_cleanup_rollback(
         _preflight_restore_row(
             row, candidate, vault, allowed, rehearse_permissions=rehearse, darwin_metadata=darwin_metadata,
         )
-        if launchers := _rollback_launchers(plan, candidate, row):
+        if launchers := _candidate_launchers(plan, candidate, row):
             _require_rollback_launchers(launchers)
             launchers_by_target[sealed_target] = launchers
         native = os.name == "nt" and _graft_candidate(candidate) is not None

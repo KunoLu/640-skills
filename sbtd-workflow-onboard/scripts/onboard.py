@@ -6873,7 +6873,11 @@ def inspect_project_setup(
 ) -> StateInspection:
     git = None
     if migration_context is not None or os.environ.get("SBTD_PROJECT_SMOKE") == "1":
-        git, _ = _native_git_location(project_root)
+        try:
+            git, _ = _native_git_location(project_root)
+        except OSError:
+            from sbtd_project import unavailable_project_git
+            return unavailable_project_git()
     inspection = inspect_project_state(project_root, migration_context=migration_context, git=git)
     if inspection["status"] == "success":
         scratch = None
@@ -7739,6 +7743,14 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
     args = build_parser().parse_args(["plan", *argv])
     if args.platform == "codex":
         try:
+            from sbtd_cleanup_targets import _codex_home
+            from sbtd_migration_files import _canonical
+
+            target = _canonical(_codex_home(Path.home(), os.environ) / "config.toml")
+        except (ContractError, ImportError, OSError, RuntimeError, ValueError):
+            print("The Codex MCP destination is not physical. No configuration was written.", file=sys.stderr)
+            return 2
+        try:
             from sbtd_retirement import _toml_document
 
             # The menu creates nonempty TOML even when a rootless preflight
@@ -7750,7 +7762,6 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 2
-        target = default_codex_home() / "config.toml"
     else:
         if args.platform == "claude":
             override = os.environ.get("CLAUDE_CONFIG_DIR")

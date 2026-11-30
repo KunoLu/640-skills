@@ -723,6 +723,39 @@ class MigrationFileTests(unittest.TestCase):
                 finally:
                     os.close(fd)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin file identity")
+    def test_guarded_directory_removal_preserves_late_byte_identical_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "owned"
+            target.mkdir()
+            first, later = target / "a.txt", target / "b.txt"
+            first.write_bytes(b"planned first deletion")
+            later.write_bytes(b"same bytes, separate object")
+            spare, held = root / "copy", root / "original"
+            shutil.copy2(later, spare)
+            foreign = spare.stat()
+            identities = {}
+            expected, modes, provenance = sbtd_migration_files._snapshot_posix_tree_permissions(
+                target, member_identities=identities,
+            )
+            rename = os.rename
+
+            def swap_after_capture(source, destination):
+                rename(source, destination)
+                if Path(source) == first:
+                    rename(later, held)
+                    rename(spare, later)
+
+            with mock.patch.object(os, "rename", side_effect=swap_after_capture), self.assertRaises(ContractError):
+                remove_reference(
+                    target, expected, scope=root, expected_posix_tree_permissions=modes,
+                    expected_posix_tree_provenance=provenance, expected_posix_tree_identities=identities,
+                )
+            self.assertFalse(first.exists())
+            self.assertTrue(os.path.samestat(foreign, later.stat()))
+            self.assertEqual(later.read_bytes(), held.read_bytes())
+
     def _remove_with_edit_and_failing_release(self, release_side_effect, inspect=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
