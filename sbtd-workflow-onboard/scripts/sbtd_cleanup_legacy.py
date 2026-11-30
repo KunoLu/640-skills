@@ -56,6 +56,8 @@ from sbtd_migration_files import (
 from sbtd_project import TaskDataError
 from sbtd_upgrade_paths import _directory_case_sensitive, path_contains
 
+INSTALLER_WRITE_CONTRACT = 1
+
 
 def _fail(code: str, message: str) -> NoReturn:
     raise contracts.ContractError(code, message, exit_code=2)
@@ -334,6 +336,7 @@ def _inspect_graft(
     *,
     environ: Mapping[str, str] | None = None,
     allow_observer_overlap: bool = False,
+    allow_unavailable_toml: bool = False,
 ) -> dict[str, Any]:
     module = _retirement()
     host = selections["host"]
@@ -348,6 +351,7 @@ def _inspect_graft(
         for row in selections["configs"]
     ]
     reports = []
+    observation = {"allow_unavailable_toml": True} if allow_unavailable_toml else {}
     if configs and projects:
         # An absent config has no footprint to overlap a project. Keep the
         # selected path sealed so a newly present overlap still blocks apply.
@@ -357,11 +361,13 @@ def _inspect_graft(
                 if _lstat(path) is not None and any(path_contains(path, root) for root in projects):
                     _fail("scope-conflict", "a selected retirement config overlaps a project")
         reports.extend([
-            module.inspect_retirement(selections={**selections, "configs": configs, "projects": []}, evidence=list(evidence)),
+            module.inspect_retirement(selections={**selections, "configs": configs, "projects": []},
+                                      evidence=list(evidence), **observation),
             module.inspect_retirement(selections={**selections, "configs": []}, evidence=list(evidence)),
         ])
     else:
-        reports.append(module.inspect_retirement(selections={**selections, "configs": configs}, evidence=list(evidence)))
+        reports.append(module.inspect_retirement(selections={**selections, "configs": configs},
+                                                 evidence=list(evidence), **observation))
     if len(reports) == 1:
         return reports[0]
     merged = module.merge_reports(reports)
@@ -704,6 +710,82 @@ def _hardlinked_gitnexus_commands(candidate: Mapping[str, Any], path: Path) -> b
     )
 
 
+def _vendor_codex_leaf_safe(
+    path: Path, role: str, resource: Mapping[str, Any], resources: Mapping[str, Mapping[str, Any]],
+    root: Path, environ: Mapping[str, str],
+) -> bool:
+    """The pinned vendor owns these direct transitions, never a registration by name."""
+    if resource["before"]["type"] != "file" or resource["kind"] not in {"vendor-delete", "vendor-scrub"}:
+        return False
+    module = _retirement()
+    raw = read_file(path, resource["before"])
+    try:
+        recognized, pointed = module._watch(
+            raw, role, set(), observe_named=True, codex_cwds=(str(root),),
+            codex_environ=_omp_launch_environment(_home(environ), environ),
+        )
+        if recognized or pointed:
+            return False
+        if role == "codex-mcp":
+            document = module._toml_document(raw)
+            # The vendor strips fallback assignments by line, even inside
+            # multiline strings. Don't allow a scrub to rewrite those bytes.
+            if module._servers(document, omp=False) or b'"""' in raw or b"'''" in raw:
+                return False
+            fallback = document.get("project_doc_fallback_filenames", ["AGENTS.md"])
+            if fallback != ["AGENTS.md"]:
+                return False
+            if resource["kind"] == "vendor-scrub":
+                return True
+            return (
+                document.keys() <= {"agents", "project_doc_fallback_filenames"}
+                and module._same_value(document.get("agents", {"max_depth": 1}), {"max_depth": 1})
+            )
+        document = module._json_document(raw)
+        if resource["kind"] == "vendor-delete" and document.keys() != {"hooks"}:
+            return False
+        # The released hook scrubber matches any manifest suffix. Only an
+        # exact published Trellis handler may itself be removed.
+        scripts = {
+            "UserPromptSubmit": ".codex/hooks/inject-workflow-state.py",
+            "SubagentStart": ".codex/hooks/inject-subagent-context.py",
+        }
+        deletions = [
+            effect["relative"] for effect in resources.values()
+            if effect["kind"] == "vendor-delete"
+        ]
+        found = False
+        for event, groups in module._hook_groups(document).items():
+            for group in groups:
+                handlers = group.get("hooks", [])
+                allowed_group = (
+                    set(group) == {"hooks"} if event == "UserPromptSubmit" else
+                    set(group) == {"matcher", "hooks"}
+                    and group.get("matcher") == "^(?:trellis-implement|trellis-check|trellis-research)$"
+                )
+                for handler in handlers:
+                    command = next((handler[key] for key in ("command", "bash", "powershell")
+                                    if isinstance(handler.get(key), str)), "")
+                    tail = command.split()[-1].strip("\"'") if command.strip() else ""
+                    matched = any(tail == name or tail.endswith("/" + name) for name in deletions)
+                    if matched:
+                        script = scripts.get(event)
+                        if (
+                            not script or tail != script or not allowed_group
+                            or command not in (f"python -X utf8 {script}", f"python3 -X utf8 {script}")
+                            or not module._same_value(handler, {"type": "command", "command": command, "timeout": 15})
+                        ):
+                            return False
+                        found = True
+                    elif resource["kind"] == "vendor-delete":
+                        return False
+        return found
+    except contracts.ContractError as error:
+        if error.code == "invalid-config":
+            return False
+        raise
+
+
 def _registration_footprint_overlap(
     plan: Mapping[str, Any],
     candidates: Sequence[Mapping[str, Any]],
@@ -713,9 +795,10 @@ def _registration_footprint_overlap(
     footprint = []
     for item in candidates:
         if item["kind"] == "trellis-uninstall":
-            footprint.extend(Path(target) for target in _vendor_resources(item))
+            resources = _vendor_resources(item)
+            footprint.extend((Path(path), item, resource, resources) for path, resource in resources.items())
         elif item["kind"] in {"skill-directory", "directory-remove"}:
-            footprint.append(Path(item["path"]))
+            footprint.append((Path(item["path"]), item, None, None))
     if not footprint:
         return False
 
@@ -733,10 +816,15 @@ def _registration_footprint_overlap(
             if config["role"] == "omp-mcp":
                 paths.add(str(Path(config["path"]).with_name(".mcp.json")))
     roots = [Path(project["root"]) for project in plan["payload"]["projects"]]
+    shared = paths.copy()
+    project_codex = {}
     for root in roots:
+        project_codex.update({
+            str(root / ".codex/config.toml"): ("codex-mcp", root),
+            str(root / ".codex/hooks.json"): ("codex-hooks", root),
+        })
         paths.update(str(root / name) for name in (
-            ".codex/config.toml", ".codex/hooks.json", ".claude/.mcp.json", ".claude/mcp.json",
-            ".omp/mcp.json", ".omp/.mcp.json", "mcp.json", ".mcp.json",
+            ".claude/.mcp.json", ".claude/mcp.json", ".omp/mcp.json", ".omp/.mcp.json", "mcp.json", ".mcp.json",
         ))
     # rc.2 also reads .claude.json inside an override. Neither Claude
     # fallback nor a disabled source becomes writable because it is observed.
@@ -745,19 +833,33 @@ def _registration_footprint_overlap(
         for base in (Path.cwd(), *roots):
             # rc.2 resolves links before walking '..' in an inherited provider path.
             resolved = _resolved(base / directory)
-            paths.update(str(resolved / name) for name in (".claude.json", "mcp.json"))
+            shared.update(str(resolved / name) for name in (".claude.json", "mcp.json"))
     else:
-        paths.update(str(path) for path in (home / ".claude.json", home / ".claude/mcp.json"))
+        shared.update(str(path) for path in (home / ".claude.json", home / ".claude/mcp.json"))
 
-    def overlaps(location: Path) -> bool:
-        return _lstat(location) is not None and any(
-            _same_entry(location, target) or path_contains(location.parent, target) for target in footprint
-        )
-
-    for path in map(Path, paths):
-        # Following aliases only for containment does not authorize writes.
-        if overlaps(path) or overlaps(_resolved(path.parent) / path.name) or overlaps(_resolved(path)):
-            return True
+    shared.update(str(_resolved(Path(path))) for path in tuple(shared))
+    checked = set()
+    for name in paths | project_codex.keys() | shared:
+        path = Path(name)
+        # Alias resolution is observation only and never supplies a target.
+        for location in dict.fromkeys((str(path), str(_resolved(path.parent) / path.name), str(_resolved(path)))):
+            location = Path(location)
+            if _lstat(location) is None:
+                continue
+            for target, item, resource, resources in footprint:
+                if path_contains(location.parent, target) or path_contains(target.parent, location):
+                    return True
+                if not _same_entry(location, target):
+                    continue
+                if name in shared or str(location) in shared or str(location) != name or name not in project_codex:
+                    return True
+                role, root = project_codex[name]
+                if resource is None or resource["path"] != name or item["root"] != str(root):
+                    return True
+                if name not in checked:
+                    if not _vendor_codex_leaf_safe(path, role, resource, resources, root, environ):
+                        return True
+                    checked.add(name)
     return False
 
 
@@ -2075,23 +2177,44 @@ def _composed_retirement(
         if not module._same_value(module._optional_document(intent_path, vault), document):
             _fail("binding-violation", "saved retirement intent differs from the sealed transition")
     committed = False
+    measured = None
+
+    def on_commit(observation: os.stat_result | str) -> None:
+        nonlocal measured
+        if not module._is_windows_commit_identity(observation):
+            _fail("state-conflict", "Windows retirement publication lacks its verified object identity")
+        measured = module._save_retirement_completion(
+            module._completion_body(intent, observation), receipt, vault, save_document,
+        )
+
     try:
         if not module._original_matches(target, publication, identity):
             module._interrupted(receipt)
         mode = publication["mode_before"]
         guard = module._publication_guard(target, observed, mode, binding.get("windows_acl_digest"))
         if os.name == "nt":
-            guard.update(windows_permissions=retained, windows_mode=int(mode, 8))
+            guard.update(windows_permissions=retained, windows_mode=int(mode, 8), on_commit=on_commit)
         elif os.name == "posix":
             guard["posix_owner"] = _posix_owner(publication["posix_owner"])
         if before_write is not None:
-            before_write()
+            guard["before_publish"] = before_write
         write_file(target, content, publication["before"], scope=options["scope"], **guard)
         committed = True
-        body = module._completion_body(intent)
+        if os.name == "nt" and measured is None:
+            _fail("retirement-interrupted", "Windows retirement has no native publication witness")
+        body = measured["completion_body"] if measured is not None else module._completion_body(intent)
         if not module._matches_after(target, body):
             _fail("state-conflict", "composed retirement did not preserve its intended bytes and permissions")
     except (contracts.ContractError, OSError) as error:
+        if measured is not None:
+            details = {**(getattr(error, "details", None) or {}), "writes": 1, "retirement_outcome": measured}
+            if isinstance(error, contracts.ContractError):
+                error.details = details
+                raise
+            raise contracts.ContractError(
+                "operation-failed", "retirement publication succeeded but cleanup failed",
+                exit_code=3, details=details,
+            ) from error
         writes = 1 if committed else 0 if module._original_matches(target, publication, identity) else None
         details = {**(getattr(error, "details", None) or {}), "writes": writes, "retirement_intent": str(intent_path)}
         if isinstance(error, contracts.ContractError):
@@ -2100,18 +2223,9 @@ def _composed_retirement(
         raise contracts.ContractError(
             "operation-failed", "composed retirement could not prove its outcome", exit_code=3, details=details,
         ) from error
-    document = module._record(body, "receipt_id")
-    try:
-        save_document(receipt, document, private_root=vault)
-    except (contracts.ContractError, OSError):
-        pass
-    try:
-        if module._same_value(module._optional_document(receipt, vault), document):
-            return module._apply_row(body, receipt, writes=1, result="retired")
-    except (contracts.ContractError, OSError):
-        pass
-    # A cumulative receipt can carry measured proof if the inner save fails.
-    return module._apply_row(body, None, writes=1, result="retired", completion=document)
+    if measured is not None:
+        return measured
+    return module._save_retirement_completion(body, receipt, vault, save_document)
 
 
 def _completed_retirement(
@@ -2128,6 +2242,7 @@ def _completed_retirement(
         **{key: outcome[key] for key in ("before", "after", "mode_before", "mode_after", "backup_ref")},
         **{key: outcome[key] for key in (
             "retirement_completion", "windows_acl_digest", "windows_acl_digest_after",
+            "windows_identity_after",
             "posix_owner", "posix_owner_after",
         ) if key in outcome},
     }
@@ -2381,6 +2496,12 @@ def _previous_receipt(
                     # Reconciliation already matched the embedded copy to any
                     # durable receipt. Preserve the original receipt row.
                     measured["retirement_completion"] = row["retirement_completion"]
+                if row is not None and "publication_error" in row:
+                    if "windows_identity_after" not in measured or not isinstance(row["publication_error"], str):
+                        _fail("binding-violation", "retirement disposal error has no verified publication")
+                    measured.update({
+                        key: row[key] for key in ("publication_error", "retained_refs") if key in row
+                    })
                 if row is not None and row["status"] == "succeeded" and row != measured:
                     _fail("binding-violation", "cleanup receipt does not match the measured retirement")
                 row = results[target] = measured
@@ -2581,6 +2702,12 @@ def _cleanup_apply_result(plan, receipt, destination, *, writes=False, retained=
     ):
         envelope["writes"] = writes
         envelope["reason"] = _RETIREMENT_JOURNAL_PENDING
+    elif status == "failed" and any("publication_error" in row for row in receipt["payload"]["results"]):
+        envelope["writes"] = writes
+        envelope["reason"] = (
+            "Retirement publication was verified, but disposal or final readback failed. "
+            "Preserve the private originals and resume with this receipt."
+        )
     return envelope, 0 if status == "cleaned" else 3
 
 
@@ -2633,7 +2760,7 @@ def _apply_cleanup_locked(
             )
             if len(done) == len(candidates) and (
                 previous["payload"]["status"] == "cleaned"
-                or any(row.get("retirement_completion") is not None for row in done.values())
+                or any("retirement_completion" in row or "publication_error" in row for row in done.values())
             ):
                 saved, _ = _bound_cleanup_artifact(cleanup_receipt_path, vault, "receipt")
                 if not _retirement()._same_value(saved, previous) or done != results:
@@ -2678,7 +2805,7 @@ def _apply_cleanup_locked(
                     _check_tree_permissions(Path(member), expected)
                     _preflight_posix_tree_permissions(Path(member), expected)
         _persist_measured_retirements(cleanup_receipt_path, previous, done, vault, explicit=explicit_receipt)
-        if any(row.get("retirement_completion") is not None for row in done.values()):
+        if any("retirement_completion" in row or "publication_error" in row for row in done.values()):
             results = _durable_cleanup_rows(results)
     except _CLEANUP_PREFLIGHT_ERRORS as error:
         if getattr(error, "code", None) == "retirement-interrupted":
@@ -2960,12 +3087,21 @@ def _apply_cleanup_locked(
             retained = getattr(error, "retained_refs", None)
             if retained:
                 row["retained_refs"] = retained
+            details = getattr(error, "details", None) or {}
+            if graft is not None and (measured := details.get("retirement_outcome")) is not None:
+                row = {
+                    **_completed_retirement(item, measured, options, index),
+                    "publication_error": row["error"],
+                    **({"retained_refs": retained} if retained else {}),
+                }
+                results[str(path)] = row
+                status = "failed"
+                break
             try:
                 row["after"] = snapshot(path)
             except (contracts.ContractError, OSError):
                 row["after"] = None
             if graft is not None and row["writes"] is None:
-                details = getattr(error, "details", None) or {}
                 if details.get("retirement_intent"):
                     row["retirement_intent"] = details["retirement_intent"]
                 if "writes" in details:
@@ -2983,7 +3119,12 @@ def _apply_cleanup_locked(
 
 def _durable_cleanup_rows(results: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     return {
-        target: {key: value for key, value in row.items() if key != "retirement_completion"}
+        target: {
+            key: value for key, value in row.items()
+            if key != "retirement_completion" and not (
+                "publication_error" in row and key in {"publication_error", "retained_refs"}
+            )
+        }
         for target, row in results.items()
     }
 

@@ -1710,6 +1710,7 @@ def validate_legacy_inputs(
     archived_no_touch_package: Path | None = None,
     historical_limits: list[str] | None = None,
     historical_ignore_issues: dict[str, str] | None = None,
+    retained_cleanup_targets: Collection[Path] = (),
 ) -> list[dict[str, Any]] | None:
     """Re-validate the complete legacy closure of a sealed manifest.
 
@@ -1919,6 +1920,9 @@ def validate_legacy_inputs(
         }
         if archived_package is None:
             _require_successor_ignore_protection(payload)
+        elif historical_ignore_issues is not None:
+            for root in successor_roots:
+                _observe_historical_ignore(Path(root), archived_package, historical_ignore_issues)
         prev_operations: dict[str, Mapping[str, Any]] = {}
         for project in payload["projects"]:
             root = Path(project["root"])
@@ -1997,6 +2001,19 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "an embedded result owns an unknown predecessor resource",
                 )
+            if archived_package is not None and historical_ignore_issues is not None and operation["owner_kind"] == "gitignore":
+                from sbtd_migration import _check_reference
+
+                if (original := result["backup_ref"]) is not None:
+                    _check_reference(original, 3)
+                target = Path(operation["target"])
+                root = operation["dependent_projects"][0]
+                try:
+                    if snapshot(target) != result["after"]:
+                        historical_ignore_issues[root] = "failed"
+                except (ContractError, OSError, RuntimeError):
+                    historical_ignore_issues.setdefault(root, "blocked")
+                continue
             if snapshot(Path(operation["target"])) != result["after"]:
                 _fail(
                     "state-conflict",
@@ -2029,7 +2046,7 @@ def validate_legacy_inputs(
         )
         original = project["sources"][0]
         inventory_root = Path(original["path"])
-        if snapshot(inventory_root) != original["state"]:
+        if inventory_root in retained_cleanup_targets or snapshot(inventory_root) != original["state"]:
             from sbtd_migration import _source_backup_paths
 
             require_private_directory(Path(payload["backup_root"]))
@@ -2457,19 +2474,7 @@ def _validate_project_operations(
         operation for operation in remaining if operation["owner_kind"] == "gitignore"
     ]
     if needs_protection and not protection and historical_ignore_issues is not None and archived_package is not None:
-        # The template is a trusted immutable identity; only the live file
-        # can become a per-project observation gap.
-        from onboard import missing_file_lines
-
-        asset = contracts.archived_file_reference(archived_package, "assets/migration-local-ignore.txt")
-        required = read_file(_IGNORE_ASSET, asset["state"]).decode("utf-8")
-        gitignore = root / ".gitignore"
-        try:
-            state = snapshot(gitignore)
-            if state["type"] != "file" or missing_file_lines(required, read_file(gitignore, state).decode("utf-8")):
-                historical_ignore_issues[str(root)] = "failed"
-        except (ContractError, OSError, RuntimeError, UnicodeError):
-            historical_ignore_issues[str(root)] = "blocked"
+        _observe_historical_ignore(root, archived_package, historical_ignore_issues)
     elif needs_protection and not protection and _ignore_operation(root, archived_package=archived_package) is not None:
         _fail("semantic-violation", "the required ignore protection is missing")
     if protection:
@@ -4924,6 +4929,21 @@ def _retains_historical_graph(root: Path) -> bool:
     from sbtd_retirement_paths import HISTORY_DIRS
 
     return any(_lstat(root / name) is not None for name in HISTORY_DIRS)
+
+
+def _observe_historical_ignore(root: Path, package: Path, issues: dict[str, str]) -> None:
+    from onboard import missing_file_lines
+
+    # Failure to prove the frozen rule is structural, not live drift.
+    asset = contracts.archived_file_reference(package, "assets/migration-local-ignore.txt")
+    required = read_file(_IGNORE_ASSET, asset["state"]).decode("utf-8")
+    gitignore = root / ".gitignore"
+    try:
+        state = snapshot(gitignore)
+        if state["type"] != "file" or missing_file_lines(required, read_file(gitignore, state).decode("utf-8")):
+            issues[str(root)] = "failed"
+    except (ContractError, OSError, RuntimeError, UnicodeError):
+        issues.setdefault(str(root), "blocked")
 
 
 def _ignore_operation(

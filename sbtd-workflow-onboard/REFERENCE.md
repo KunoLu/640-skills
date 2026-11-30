@@ -704,6 +704,12 @@ The transition preview binds permissions at cleanup time for the selected tree a
 
 On Windows this path is limited to local NTFS trees whose entries and access descriptors can be reproduced by the current account. Case-sensitive directories, reparse points, extra hard links, named streams, extended attributes and unsupported descriptors are not eligible. The check does not elevate privileges or certify audit SACLs or timestamps. On POSIX, matching file modes alone do not establish ownership or the ability to restore an ACL-bearing tree.
 
+On POSIX, keep a tree with an unmodelled extended attribute or macOS resource fork. A byte-only copy cannot restore it. Before removing any member of a v2 batch, the account must also be able to remove the contents of every selected directory, not just rename its root. A partial vendor removal with no per-member ownership proof is not permission to overwrite the remaining tree during recovery.
+
+On macOS the preview may bind the observed `com.apple.provenance` digest without creating a probe. It does not write that system label or promise it can be reproduced. After confirmation, fresh copies and the target-volume rehearsal must receive the same label from the OS, for every affected member, before the first removal. A mismatch leaves the live trees intact.
+
+**Linux v2 directory cleanup is refused in rc.3.** An empty `listxattr` result can omit attributes the caller cannot see, including `trusted.*`. The supported copy path cannot prove a restorable original. It preserves the directory, returns no transition ID, and does not invoke the vendor remover. Do not elevate privileges or alter mounts to bypass this refusal. Version 1 is unchanged.
+
 Only this transition emits the version 2 cleanup receipt. Its scoped recovery plan takes the original manifest, apply receipt and deployment evidence, the v2 `--cleanup-receipt`, `--verification`, `--cleanup-upgrade-plan` and `--cleanup-upgrade-receipt`. Review the saved recovery plan before `--confirm-recovery`. The inverse restores only proven non-Graft changes made by cleanup, not the old package, deployment, or registrations. Keep every private input. Do not edit an old verification or generate replacement signatures.
 
 
@@ -727,6 +733,8 @@ rc.3 does not install Graft, write a managed MCP entry, install hooks, build a p
 
 **Reset is not cleanup consent.** Preview with `plan --action reset` and the same platform, roots and options. A retirement write requires the displayed digest as `--confirm-retirement`, `--yes`, and an existing private `--retirement-backup-root` outside all installation targets. Supply the `--retirement-evidence` descriptor inside the vault. Select the affected host before replacing an old launcher. A proven project fence gets a selective retirement write instead of a whole-file template overwrite. Other overlapping writes stop the reset; exclude the target and preview again. Omitting `--action` previews `init` and authorizes no write.
 
+With `--skip-project-agents`, a preserved rules file is not an install target. When ordinary setup is allowed to replace a selected hard-linked rules file, it replaces that directory entry, not the contents of the separately named hard link. A real legacy fence still requires retirement evidence; quoting marker text in documentation does not establish one.
+
 **When domains share a live launcher, split retirement from installation.** In each known affected configuration domain, preview `plan --action reset --retirement-only` with that domain's `--platform`, private evidence and backup root. Run `reset --retirement-only` with the identical selection, `--yes`, and `--confirm-retirement` set to that preview's `graftRetirement.confirmationId`. The operation retires the displayed registrations or fences but leaves the Skill and launcher in place. Save `retirementResult.plan_path` and `retirementResult.receipt_path` for each domain.
 
 For the final replacement, repeat `--retirement-binding PLAN RECEIPT` once per affected domain on the preview and execution. `--retirement-domain codex|omp` explicitly selects a currently effective domain for observation; it does not approve deleting registrations there. Inspect `graftRetirement.launcherRetirements` and confirm the **new** preview ID. The check does not search other accounts or profiles. Missing proof, a rolled-back receipt, or a still-active dependency means the launcher stays.
@@ -739,7 +747,9 @@ After a confirmed reset, keep `retirementResult.plan_path`, `retirementResult.re
 
 `retirementResult.writes` is `true` for measured changes, `false` for measured no-write and `null` for unknown outcomes. An unchanged plan may reuse its byte-identical saved copy. After partial execution, use the original private plan and cumulative receipt for explicit `cleanup-legacy --phase apply` or conditional rollback. An intent plus matching current bytes alone does not prove the write happened; preserve the vault and reconcile an unknown result rather than rerunning ordinary reset.
 
-The root installers check source compatibility before normal or project-only onboarding. They also check before forwarding migration plan/apply/reconcile, upgrade plan/apply/authorize-link or verify with `--probe`, and recovery apply. These paths could otherwise run retired code or restore old wiring. Workflow help, recovery plan and supported legacy cleanup retain their own scope. A historical source's disk-only verification does not produce current D7 evidence.
+The root installers check the selected source before `init`, `reset` and any forwarded workflow that can modify a target or save a plan. Use a current Onboard source for `cleanup-legacy`, including its plan phase: rc.2 writes the plan to a vault and its apply path lacks the current ownership checks. Let the current implementation validate compatible old evidence. Help, disk-only verification and a recovery preview that does not save output are not authorization to write. Historical verification is not current D7 evidence.
+
+Run the root installers from their complete checkout: `installer_source_check.py` belongs to the installer, not to an alternate package chosen with `--source-root`.
 
 Before optional CLI or MCP writes, the installers validate the required Skill payloads and check for overlapping Caveman targets. A Codex MCP menu write needs a supported TOML reader; an empty menu with no configuration to read does not. `--no-mcp` only skips that menu. Source compatibility does not authenticate the source or grant retirement consent.
 
@@ -773,6 +783,8 @@ An upgrade plan includes `graftRetirement`. Confirm the displayed upgrade plan; 
 For a shared launcher, evidence of who wrote a registration does not prove another domain retired its registration. Supply the applicable completed transactions in `scope.retirement_bindings` as `[plan_path, receipt_path]` pairs. Upgrade binds them in `graftRetirement.launcher_bindings` and checks them again before removing the launcher. A receipt from another profile of the same host is not a substitute.
 
 If an upgrade preflight returns `retained_evidence_id`, inspect `upgrade-preflight-<id>.json` in the plan's private backup root. Keep any retained original there; the public error does not disclose its path or authorize deletion.
+
+Upgrade apply, retry and recovery share a writer lock for the same private plan through receipt publication. This is not a machine-wide lock. Do not start different plans that change the same targets concurrently. An existing lock is not stale just because it is old; keep the vault and establish which process owns it before attempting repair.
 
 Upgrade retirement uses the [upgrade recovery](#upgrade-alignment) plan and its confirmed recovery apply, not a standalone cleanup receipt. To request an initial migration deployment, select `--deployment-mode init` (or `init-projects`) and `--deployment-platform codex` (or `omp`) during `migration --phase plan`. Review and save that manifest, then perform the approved migration apply. Invoke the matching sealed mode with the same project roots, its apply receipt and a new private evidence output:
 

@@ -274,46 +274,11 @@ function Find-Python {
   Stop-WithMessage "python or py is required to run $SourceRoot\scripts\onboard.py"
 }
 
-# Require a current source for onboarding and workflows that can produce or
-# execute retired operations. Released read-only and legacy cleanup paths
-# keep forwarding with their own CLI validation.
 function Assert-SourceCompatibility {
   param([string]$Mode, [string[]]$Forwarded = @())
-  $probe = @'
-import runpy
-import sys
-from pathlib import Path
-
-script = Path(sys.argv[1]).resolve()
-mode, *forwarded = sys.argv[2:]
-if mode != "setup":
-    options = forwarded[:forwarded.index("--")] if "--" in forwarded else forwarded
-    if "-h" in options or "--help" in options:
-        raise SystemExit(0)
-    phases = []
-    for index, option in enumerate(options):
-        if option == "--phase":
-            phases.append(options[index + 1] if index + 1 < len(options) else "")
-        elif option.startswith("--phase="):
-            phases.append(option.partition("=")[2])
-    if len(phases) == 1:
-        phase = phases[0]
-        if (
-            (mode == "migration" and phase in {"verify", "cleanup"})
-            or (mode == "recovery" and phase == "plan")
-            or (mode == "cleanup-legacy" and phase in {"plan", "apply"})
-            or (mode == "upgrade" and phase == "verify"
-                and not any(option.partition("=")[0] == "--probe" for option in options))
-        ):
-            raise SystemExit(0)
-
-sys.path.insert(0, str(script.parent))
-module = runpy.run_path(str(script), run_name="_sbtd_installer_capability_probe")
-if not callable(module.get("installer_setup_preflight")):
-    raise SystemExit("onboard.py does not expose installer_setup_preflight().")
-'@
-  $arguments = $PythonPrefix + @("-IB", "-", (Get-OnboardPy), $Mode) + $Forwarded
-  $probe | & $PythonExe @arguments
+  $guard = Join-Path $PSScriptRoot "installer_source_check.py"
+  $arguments = $PythonPrefix + @("-IB", $guard, (Get-OnboardPy), $Mode) + $Forwarded
+  & $PythonExe @arguments
   if ($LASTEXITCODE -ne 0) {
     Stop-WithMessage "The selected Onboard source is not compatible with this action. Pass -SourceRoot for a current package. No onboarding or workflow actions were run."
   }
@@ -872,6 +837,9 @@ function Configure-StdioMcp {
         $cmdArgs += @("--env", "$key=$($ServerEnv[$key])")
       }
       $cmdArgs += @($Name, "--", $Command) + $Args
+      if (-not $DryRun) {
+        Invoke-InstallerPreflight mcp "-" @("--action", $Action)
+      }
       Invoke-External "claude" $cmdArgs
     }
     "kimi" {
@@ -1077,10 +1045,8 @@ Update-ProjectsCheck
 $onboardMode = if ($script:ProjectsOnly) { "init-projects" } else { $Action }
 Invoke-InstallerPreflight setup $onboardMode
 if (-not $script:ProjectsOnly) {
-  if ($Action -eq "reset") {
-    Write-Host "`nReset preflight:"
-    Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", "reset"))
-  }
+  Write-Host "`nOnboard preflight:"
+  Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))
   Write-Host ""
   Write-Colored "Preflight check" Cyan
   Show-Check -AllowProviderConflict

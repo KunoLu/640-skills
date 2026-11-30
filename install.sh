@@ -302,44 +302,11 @@ find_python() {
   fi
 }
 
-# Require a current source for onboarding and workflows that can produce or
-# execute retired operations. Released read-only and legacy cleanup paths
-# keep forwarding with their own CLI validation.
 assert_source_compatibility() {
-  if ! "$PYTHON_BIN" -IB - "$SOURCE_ROOT/scripts/onboard.py" "$@" <<'PY'
-import runpy
-import sys
-from pathlib import Path
-
-script = Path(sys.argv[1]).resolve()
-mode, *forwarded = sys.argv[2:]
-if mode != "setup":
-    options = forwarded[:forwarded.index("--")] if "--" in forwarded else forwarded
-    if "-h" in options or "--help" in options:
-        raise SystemExit(0)
-    phases = []
-    for index, option in enumerate(options):
-        if option == "--phase":
-            phases.append(options[index + 1] if index + 1 < len(options) else "")
-        elif option.startswith("--phase="):
-            phases.append(option.partition("=")[2])
-    if len(phases) == 1:
-        phase = phases[0]
-        if (
-            (mode == "migration" and phase in {"verify", "cleanup"})
-            or (mode == "recovery" and phase == "plan")
-            or (mode == "cleanup-legacy" and phase in {"plan", "apply"})
-            or (mode == "upgrade" and phase == "verify"
-                and not any(option.partition("=")[0] == "--probe" for option in options))
-        ):
-            raise SystemExit(0)
-
-sys.path.insert(0, str(script.parent))
-module = runpy.run_path(str(script), run_name="_sbtd_installer_capability_probe")
-if not callable(module.get("installer_setup_preflight")):
-    raise SystemExit("onboard.py does not expose installer_setup_preflight().")
-PY
-  then
+  local installer_root
+  installer_root="$(resolve_existing_dir "$(dirname "${BASH_SOURCE[0]}")")" ||
+    die "Unable to resolve the root installer directory."
+  if ! "$PYTHON_BIN" -IB "$installer_root/installer_source_check.py" "$SOURCE_ROOT/scripts/onboard.py" "$@"; then
     die "The selected Onboard source is not compatible with this action. Pass --source-root for a current package. No onboarding or workflow actions were run."
   fi
 }
@@ -1077,6 +1044,10 @@ PY
         cmd+=(--env "$pair")
       done
       cmd+=("$name" -- "$command")
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        run_installer_preflight mcp - --action "$ACTION" ||
+          die "Claude Code MCP configuration was not changed. Resolve the selected Onboard preflight above."
+      fi
       cmd+=(${args[@]+"${args[@]}"})
       run_cmd "${cmd[@]}"
       ;;
@@ -1290,11 +1261,9 @@ main() {
   run_installer_preflight setup "$ACTION" ||
     die "Onboard setup preflight failed. No installation or configuration changes were started."
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
-    if [[ "$ACTION" == "reset" ]]; then
-      printf '\nReset preflight:\n'
-      read_common_args
-      run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action reset
-    fi
+    printf '\nOnboard preflight:\n'
+    read_common_args
+    run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION"
     printf '\n'
     color '1;36' 'Preflight check'
     printf '\n'

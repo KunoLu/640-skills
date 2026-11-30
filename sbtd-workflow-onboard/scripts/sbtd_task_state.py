@@ -146,13 +146,14 @@ class TaskStore:
             if image and not Path(image).resolve().is_relative_to(self.root):
                 # Honor an operator's external wrapper; otherwise retain native Git discovery.
                 argv = (image, "-C", str(self.root), *arguments)
+                cwd = None  # Operator wrappers run in the caller's directory, as before rc.3.
             else:
                 argv = native_git_argv(self.root, *arguments, path=environment.get("PATH", ""))
+                cwd = Path(argv[0]).parent
                 if self.git_policy == "bounded":
                     # Do not discover or load an ancestor's repository settings.
                     environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
-            cwd = Path(argv[0]).parent
-            search.append(str(cwd))
+            search.append(str(Path(argv[0]).parent))
             environment["PATH"] = os.pathsep.join(dict.fromkeys(search))
             result = subprocess.run(
                 argv,

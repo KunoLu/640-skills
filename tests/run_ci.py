@@ -50,6 +50,12 @@ WINDOWS_CASES = (
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_cleanup_tree_refuses_mode_acl_and_identity_only_drift",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_cleanup_tree_rechecks_private_native_proof_at_restore_cutover",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_cleanup_tree_refuses_file_or_directory_named_streams",
+    "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_cleanup_tree_reports_commit_before_holder_disposal",
+    "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_cleanup_tree_probes_live_delete_sharing_without_withdrawal",
+    "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_cleanup_journals_verified_write_before_original_disposal",
+    "test_sbtd_migration_files.WindowsRetirementPermissionTests.test_native_attribute_only_drift_blocks_before_withdrawal",
+    "test_sbtd_migration_files.WindowsRetirementPermissionTests.test_unbound_or_unsupported_native_file_attributes_block_replay",
+    "test_sbtd_migration_rc3_graft.PublicVerifyTests.test_signed_verify_accepts_archived_omp_scope_casing",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_retained_package_transition_requires_preview_and_supports_limited_recovery",
     "test_sbtd_deployment_smoke.DeploymentSmokeTests.test_windows_smoke_rejects_both_configured_home_roots",
     "test_sbtd_deployment_smoke.DeploymentSmokeTests.test_windows_smoke_refuses_case_distinct_excludes_file",
@@ -251,6 +257,7 @@ def required_native_cases(target, identities):
         required.update((
             case_sensitive,
             "test_onboard_contracts.PathAliasContainmentTests.test_public_contract_keeps_distinct_case_sensitive_targets_separate",
+            "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_cleanup_refuses_unproven_linux_metadata",
         ))
     return required
 

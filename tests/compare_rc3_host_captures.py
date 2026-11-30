@@ -1,8 +1,9 @@
 """Compare isolated POSIX Codex/OMP check and plan captures at the same fixture paths.
 
-Use 'record' under an isolated HOME with the selected package at a fixed path,
-then 'compare' with both independently measured inventory baselines. Preserve
-stdout verbatim beside the invocation and its digest. No host model is run.
+Use 'record' with an isolated fixture containing home/, tmp/, the selected
+project and Skills, and a sibling package directory. Write captures to an
+existing directory outside the fixture, then 'compare' with independently
+measured inventory baselines. No host model is run.
 """
 from __future__ import annotations
 
@@ -18,17 +19,17 @@ import sys
 from pathlib import Path
 
 
-def fixture_state(roots: tuple[Path, ...], fixture: Path) -> str:
-    """Hash final fixture paths, contents, ownership and mode without following links."""
+def fixture_state(fixture: Path, *, exclude: Path | None = None) -> str:
+    """Hash the entire writable fixture, not the separate versioned package."""
     digest = hashlib.sha256()
-    pending = list(roots)
+    pending = [fixture]
     while pending:
         path = pending.pop()
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode):
             value = os.readlink(path)
         elif stat.S_ISDIR(info.st_mode):
-            pending.extend(sorted(path.iterdir(), reverse=True))
+            pending.extend(sorted((child for child in path.iterdir() if child != exclude), reverse=True))
             value = None
         elif stat.S_ISREG(info.st_mode):
             value = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -43,18 +44,17 @@ def record(directory: Path, version: str, cli: Path, project: Path, skills: Path
     if os.name != "posix":
         raise ValueError("read-only host parity captures currently support POSIX only")
     output = directory.resolve(strict=True)
-    package = cli.resolve(strict=True).parents[1]
-    if any(package.samefile(parent) for parent in (output, *output.parents)):
-        raise ValueError("capture output cannot be inside the package being measured")
-    fixture = output.parent
+    cli, project, skills = (path.resolve(strict=True) for path in (cli, project, skills))
+    package = cli.parents[1]
+    fixture = package.parent
+    if output.is_relative_to(fixture) or fixture.is_relative_to(output):
+        raise ValueError("capture output must be outside the measured fixture")
     home = (fixture / "home").resolve(strict=True)
     temporary = (fixture / "tmp").resolve(strict=True)
-    if not all(path.resolve(strict=True).is_relative_to(fixture) for path in (home, temporary, cli, project, skills)):
-        raise ValueError("all selected capture paths must be inside the same private fixture")
-    roots = tuple(sorted({p.resolve(strict=True) for p in (home, temporary, project, skills)}))
-    roots = tuple(p for p in roots if not any(parent in roots for parent in p.parents))
-    if any(output.is_relative_to(p) or p.is_relative_to(output) for p in roots):
-        raise ValueError("capture output must be separate from the measured fixture")
+    if not all(path != fixture and path.is_relative_to(fixture) and not path.is_relative_to(package)
+               for path in (home, temporary, project, skills)):
+        raise ValueError("all selected capture paths must be inside the fixture and outside the package")
+    package_before = fixture_state(package)
     environment = dict(
         HOME=str(home), USERPROFILE=str(home), PATH="/usr/bin:/bin", TEMP=str(temporary), TMPDIR=str(temporary),
         TMP=str(temporary), CODEX_HOME=str(home / ".codex"), XDG_CONFIG_HOME=str(home / ".config"),
@@ -63,34 +63,58 @@ def record(directory: Path, version: str, cli: Path, project: Path, skills: Path
     )
     for host in ("codex", "omp"):
         for action in ("check", "plan"):
-            argv = [sys.executable, "-B", "-X", "utf8", str(cli.resolve()), action, "--platform", host,
-                    "--projects-root", str(project.resolve()), "--global-skills-dir",
-                    str(skills.resolve()), "--json"]
-            before = fixture_state(roots, fixture)
-            completed = subprocess.run(argv, cwd=fixture, env=environment, stdout=subprocess.PIPE, check=True)
-            after = fixture_state(roots, fixture)
-            stem = directory / f"{version}-{host}-{action}"
+            argv = [sys.executable, "-B", "-X", "utf8", str(cli), action, "--platform", host,
+                    "--projects-root", str(project), "--global-skills-dir", str(skills), "--json"]
+            before = fixture_state(fixture, exclude=package)
+            completed = subprocess.run(argv, cwd=fixture, env=environment, capture_output=True, timeout=60)
+            after = fixture_state(fixture, exclude=package)
+            package_after = fixture_state(package)
+            stem = output / f"{version}-{host}-{action}"
             with stem.with_suffix(".json").open("xb") as stream:
                 stream.write(completed.stdout)
+            with stem.with_suffix(".stderr").open("xb") as stream:
+                stream.write(completed.stderr)
             with stem.with_suffix(".argv.json").open("x", encoding="utf-8") as stream:
-                json.dump({"argv": argv, "sha256": hashlib.sha256(completed.stdout).hexdigest(),
-                           "fixtureBefore": before, "fixtureAfter": after}, stream)
-            if before != after:
-                raise ValueError(f"{host} {action}: read-only invocation changed the fixture")
+                json.dump({
+                    "argv": argv, "sha256": hashlib.sha256(completed.stdout).hexdigest(),
+                    "stderr_sha256": hashlib.sha256(completed.stderr).hexdigest(),
+                    "returncode": completed.returncode, "fixture": str(fixture),
+                    "fixtureBefore": before, "fixtureAfter": after,
+                    "packageBefore": package_before, "packageAfter": package_after,
+                }, stream)
+            if completed.returncode:
+                raise ValueError(f"{host} {action}: CLI exited {completed.returncode}; see raw capture")
+            if before != after or package_before != package_after:
+                raise ValueError(f"{host} {action}: read-only invocation changed the fixture or package")
 
 
 def compare(directory: Path, host: str, action: str, baselines: tuple[str, str]) -> None:
     if os.name != "posix":
         raise ValueError("read-only host parity comparison currently supports POSIX only")
-    commands, results, endings, states = [], [], [], []
+    commands, results, endings, states, diagnostics = [], [], [], [], []
     for version in ("rc2", "rc3"):
         stem = directory / f"{version}-{host}-{action}"
         raw = stem.with_suffix(".json").read_bytes()
         receipt = json.loads(stem.with_suffix(".argv.json").read_bytes())
         argv = receipt["argv"]
         result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError(f"{version} {host} {action}: stdout is not a JSON object")
         if result.get("platform") == "Windows":
             raise ValueError("read-only host parity does not support Windows captures")
+        fixture = receipt.get("fixture")
+        rc = receipt.get("returncode")
+        package_before = receipt.get("packageBefore")
+        if (not isinstance(fixture, str) or not Path(fixture).is_absolute()
+                or not isinstance(argv, list) or len(argv) < 8 or not isinstance(argv[4], str)
+                or Path(argv[4]).parents[2:3] != (Path(fixture),) or type(rc) is not int or rc != 0
+                or not isinstance(package_before, str) or not re.fullmatch(r"[a-f0-9]{64}", package_before)
+                or receipt.get("packageAfter") != package_before):
+            raise ValueError(f"{version} {host} {action}: missing or changed whole-fixture capture provenance")
+        stderr = stem.with_suffix(".stderr").read_bytes()
+        if hashlib.sha256(stderr).hexdigest() != receipt.get("stderr_sha256"):
+            raise ValueError(f"{version} {host} {action}: stderr does not match the invocation")
+        diagnostics.append(stderr)
         before = receipt.get("fixtureBefore")
         if not isinstance(before, str) or not re.fullmatch(r"[a-f0-9]{64}", before) or receipt.get("fixtureAfter") != before:
             raise ValueError(f"{version} {host} {action}: missing or changed filesystem state")
@@ -109,8 +133,8 @@ def compare(directory: Path, host: str, action: str, baselines: tuple[str, str])
         commands.append(argv)
         results.append(result)
         endings.append(crlf)
-    if commands[0] != commands[1] or endings[0] != endings[1] or states[0] != states[1]:
-        raise ValueError("captures differ in invocation, line endings or fixture state")
+    if commands[0] != commands[1] or endings[0] != endings[1] or states[0] != states[1] or diagnostics[0] != diagnostics[1]:
+        raise ValueError("captures differ in invocation, line endings, stderr or fixture state")
     old, new = results
     # §7: the optional Graft tool and its wiring plan disappear. The replacement
     # report is additive and must not claim any targets in this empty fixture.
@@ -120,9 +144,11 @@ def compare(directory: Path, host: str, action: str, baselines: tuple[str, str])
     else:
         old.pop("graftWiring")
     if action == "check":
-        if old["tools"].count(tool) != 1 or tool["name"] != "graft":
+        matching = [index for index, entry in enumerate(old["tools"])
+                    if json.dumps(entry, sort_keys=True) == json.dumps(tool, sort_keys=True)]
+        if len(matching) != 1 or tool["name"] != "graft":
             raise ValueError("unexpected rc.2 tool inventory")
-        old["tools"].remove(tool)
+        old["tools"].pop(matching[0])
     retirement = new.pop("graftRetirement")
     expected_report = {
         "schema": "sbtd-retirement/1", "status": "reported", "items": [], "errors": [],
@@ -147,11 +173,10 @@ def compare(directory: Path, host: str, action: str, baselines: tuple[str, str])
             raise ValueError("capture does not identify its own package inventory")
         capture["contentAlignment"]["baseline"] = "<verified package inventory>"
     # Dict equality loses output order and treats JSON true as equal to 1.
-    before, after = (json.dumps(obj, ensure_ascii=False, indent=2) for obj in (old, new))
+    before, after = ((json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode() for obj in (old, new))
     if before != after:
-        raise ValueError("\n".join(difflib.unified_diff(
-            before.splitlines(), after.splitlines(), "rc.2", "rc.3", lineterm="",
-        )))
+        diff = difflib.unified_diff(before.decode().split("\n"), after.decode().split("\n"), "rc.2", "rc.3", lineterm="")
+        raise ValueError("\n".join(diff))
 
 
 if __name__ == "__main__":

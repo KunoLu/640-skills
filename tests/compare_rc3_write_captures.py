@@ -13,8 +13,9 @@ run in this Graft-free fixture.
 Each version receives the same absolute paths and starting user tree. Retain raw
 commands, stdout, stderr, and measured path/byte/owner/mode inventories. Compare
 confirmed write responses, authorization inputs, user trees, and private originals.
-Each apply uses its own validated plan. Private upgrade journals are captured by
-inventory, not compared as equal protocols. No live-host or Windows ACL claims.
+Each apply uses its own validated plan. Private upgrade evidence is measured
+and checked against its allowed artifact paths, not compared as equal
+protocols. No live-host or Windows ACL claims.
 """
 from __future__ import annotations
 
@@ -98,10 +99,11 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def same(old, new, label):
-    before, after = (encode(value, indent=2).decode().splitlines() for value in (old, new))
+def same(old, new, label, *, canonical=False, indent=2):
+    before, after = (encode(value, canonical=canonical, indent=indent) + b"\n" for value in (old, new))
     if before != after:
-        diff = difflib.unified_diff(before, after, "rc.2", "rc.3", lineterm="")
+        diff = difflib.unified_diff(*(encode(value, canonical=canonical, indent=2).decode().split("\n")
+                                      for value in (old, new)), "rc.2", "rc.3", lineterm="")
         raise ValueError(f"{label}: unexpected difference\n" + "\n".join(diff))
 
 
@@ -123,8 +125,34 @@ def tree(root):
     return dict(sorted(rows.items()))
 
 
-def user_tree(work):
-    return {name: tree(work / name) for name in ("home", "project", "skills", "tmp")}
+def user_tree(work, *private):
+    # Section the inventory by top-level entry, including paths that did not
+    # exist at seed time. Only exact separately checked evidence roots are skipped.
+    return {".": file_row(work), **{
+        path.name: tree(path) for path in sorted(work.iterdir()) if path not in private
+    }}
+
+
+def private_tree(root, files, *, subtrees=()):
+    """Refuse even unknown additions inside a private evidence directory."""
+    expected = {"."}
+    for path in (*files, *(path for path, _ in subtrees)):
+        relative = path.relative_to(root)
+        expected.add(relative.as_posix())
+        expected.update(parent.as_posix() for parent in relative.parents)
+    for path, contents in subtrees:
+        prefix = path.relative_to(root)
+        expected.update((prefix / child).as_posix() for child in contents)
+    actual = tree(root)
+    require(set(actual) == expected, f"{root.name}: unexpected private evidence entries: {sorted(set(actual) ^ expected)}")
+    require(all(stat.S_ISREG(actual[path.relative_to(root).as_posix()][0]) for path in files),
+            f"{root.name}: a private evidence file is not regular")
+
+
+def require_untouched_sections(before, after, *changed):
+    require({key: value for key, value in before.items() if key not in changed} ==
+            {key: value for key, value in after.items() if key not in changed},
+            "unexpected write outside the selected fixture targets")
 
 
 def timestamp(value, window):
@@ -134,12 +162,16 @@ def timestamp(value, window):
 
 
 def capture(out, name, argv, *, work, env, canonical=False, indent=None):
+    require(out.resolve() == out and not out.is_relative_to(work) and not work.is_relative_to(out),
+            "capture output must be outside the measured fixture")
+    outputs = [out / f"{name}{suffix}" for suffix in (".json", ".stderr", ".argv.json")]
+    require(not any(os.path.lexists(path) for path in outputs), "capture output already exists")
     started = dt.datetime.now(dt.timezone.utc)
     result = subprocess.run(argv, cwd=work, env=env, capture_output=True, timeout=60, umask=0o022)
     finished = dt.datetime.now(dt.timezone.utc)
-    (out / f"{name}.json").write_bytes(result.stdout)
-    (out / f"{name}.stderr").write_bytes(result.stderr)
-    (out / f"{name}.argv.json").write_bytes(encode({
+    write(outputs[0], result.stdout)
+    write(outputs[1], result.stderr)
+    write(outputs[2], encode({
         "argv": argv, "cwd": str(work), "returncode": result.returncode,
         "started_at": started.isoformat(), "finished_at": finished.isoformat(),
         "stdout_sha256": digest(result.stdout), "stderr_sha256": digest(result.stderr),
@@ -268,6 +300,7 @@ def setup_write(run, work, package, measured, version, host, action, before, rel
 
     after = user_tree(work)
     raw_after = encode(after, indent=2)
+    require_untouched_sections(before, after, "home", "project", "skills")
     expected_backups = {}
     for domain, relative, template in (
         ("home", ".codex/AGENTS.md", GLOBAL_RULES), ("home", ".omp/agent/AGENTS.md", GLOBAL_RULES),
@@ -367,7 +400,10 @@ def upgrade_write(run, work, package, measured, version, host, before):
     if codex is not None:
         scope_data["hosts"] = [codex]
         scope_data["decisions"][codex["config"]] = "preserve"
-    scope = write(work / "scope.json", encode(scope_data, canonical=True))
+    expected_scope = encode(scope_data, canonical=True)
+    scope = write(work / "scope.json", expected_scope)
+    vault_before = file_row(vault)
+    plan_before = user_tree(work, vault)
     envelope, _ = run("plan", ["upgrade", "--phase", "plan", "--scope", str(scope), "--backup-root", str(vault),
                                "--output", str(plan_path), "--json"])
     plan = envelope["plan"]
@@ -383,9 +419,12 @@ def upgrade_write(run, work, package, measured, version, host, before):
     desired = {"type": "file", "checksum": digest((package / GLOBAL_RULES).read_bytes())}
     require((resource["kind"], resource["target"], resource["decision"], resource["desired"]) ==
             ("agents", str(target), "replace", desired), "upgrade plan did not select the sole approved AGENTS write")
-    require(user_tree(work) == before, "upgrade plan modified a user or temporary path")
+    require(user_tree(work, vault) == plan_before and file_row(vault) == vault_before,
+            "upgrade plan modified a user or temporary path")
+    private_tree(vault, [plan_path])
     body, _ = run("apply", ["upgrade", "--phase", "apply", "--plan", str(plan_path),
                              "--confirm-plan", plan_id, "--yes", "--json"])
+    require(scope.read_bytes() == expected_scope, "upgrade changed its private scope input")
     receipt_id = sealed(body, "receipt_id")
     saved = vault / f"upgrade-receipt-{receipt_id}.json"
     receipt = body["payload"]
@@ -413,18 +452,20 @@ def upgrade_write(run, work, package, measured, version, host, before):
             and file_row(retained) == before["home"][".codex/AGENTS.md"], "upgrade original bytes or mode changed")
     executor = receipt["executor"]
     stage = vault / "self" / f"package-{binding['source']['state']['checksum']}"
-    require(executor == {"isolated": True, "runner": str(stage / "scripts/sbtd_upgrade.py"),
-                         "package_state": binding["source"]["state"]}, "upgrade executor binding differs")
-    require({key: row[3] for key, row in tree(stage).items()} == {key: row[3] for key, row in tree(package).items()},
-            "staged executor bytes differ from the measured package")
+    same(executor, {"isolated": True, "runner": str(stage / "scripts/sbtd_upgrade.py"),
+                    "package_state": binding["source"]["state"]},
+         "upgrade executor binding", canonical=True)
+    staged = tree(stage)
+    require(staged == tree(package), "staged executor paths, permissions or bytes differ from the measured package")
     intent = vault / "intents" / f"intent-{plan_id[:16]}-{digest(encode(row['id'], canonical=True))[:32]}.json"
+    proofs = []
     if version == "rc3":
         expected = {"schema": "sbtd-retirement/1", "purpose": "upgrade", "stop": False,
                     "stop_reason": None, "global_effects": [], "proof_gap": None,
                     "disclosure": "Removing a host configuration entry affects every project that uses this host account. The displayed plan is the confirmation for that global effect. Entries without write authority are not deleted by name.",
                     "candidates": [], "blocked": [], "preserved": [], "manual": MANUAL_RETIREMENT if codex else []}
-        require(receipt.pop("graftRetirement") == payload["graftRetirement"] == expected,
-                "fixture upgrade reported a retirement effect")
+        same(receipt.pop("graftRetirement"), expected, "upgrade receipt retirement disclosure", canonical=True)
+        same(payload["graftRetirement"], expected, "upgrade plan retirement disclosure", canonical=True)
         require(payload["scope"].pop("retirement_evidence") == [], "fixture upgrade selected retirement evidence")
         attempt = row.pop("attempt_id")
         require(re.fullmatch(r"[a-f0-9]{64}", attempt) is not None, "invalid upgrade write attempt binding")
@@ -433,12 +474,23 @@ def upgrade_write(run, work, package, measured, version, host, before):
         identity = digest(encode([info.st_dev, info.st_ino, info.st_ctime_ns], canonical=True))
         require(row.pop("commit_identity") == identity, "upgrade completion does not identify its written object")
         proof = intent.with_name(f"commit-{intent.name}")
-        require(json.loads(proof.read_bytes()) == {"schema_version": 1,
+        same(json.loads(proof.read_bytes()), {"schema_version": 1,
             "intent_id": digest(encode(json.loads(intent.read_bytes())["payload"], canonical=True)),
-            "identity": identity, "created_parents": row["created_parents"]}, "wrong upgrade intent completion proof")
+            "identity": identity, "created_parents": row["created_parents"]},
+            "upgrade intent completion proof", canonical=True)
+        proofs.append(proof)
     write_intent = json.loads(intent.read_bytes())["payload"]
     require((write_intent["plan_id"], write_intent["resource_id"], write_intent["target"], write_intent["backup_ref"]) ==
             (plan_id, row["id"], row["target"], row["backup_ref"]), "upgrade intent does not bind the live write")
+    checkpoint, = (path for path in vault.glob("upgrade-receipt-*.json") if path != saved)
+    checkpoint_doc = json.loads(checkpoint.read_bytes())
+    checkpoint_id = sealed(checkpoint_doc, "receipt_id")
+    require(checkpoint.name == f"upgrade-receipt-{checkpoint_id}.json"
+            and checkpoint.read_bytes() == encode(checkpoint_doc, canonical=True)
+            and checkpoint_doc["payload"]["plan_id"] == plan_id and checkpoint_doc["status"] == "partial",
+            "upgrade checkpoint does not identify this write batch")
+    private_tree(vault, [plan_path, vault / f"upgrade-plan-{plan_id}.json", checkpoint, saved, retained, intent, *proofs],
+                 subtrees=[(stage, staged)])
     for key in ("desired", "after", "mechanical_after"):
         require(row[key] == desired, f"upgrade {key} differs from the live template goal")
         row[key] = {"type": "file", "checksum": "<measured global rules template>"}
@@ -448,10 +500,11 @@ def upgrade_write(run, work, package, measured, version, host, before):
     body["receipt_id"] = "<sealed receipt>"
     body["receipt_path"] = str(vault / "upgrade-receipt-<sealed-receipt>.json")
     receipt["plan_id"], receipt["baseline_id"] = "<confirmed plan>", "<measured package baseline>"
-    after = user_tree(work)
-    require({key for key in before["home"] | after["home"] if before["home"].get(key) != after["home"].get(key)} ==
-            {".codex/AGENTS.md"} and all(before[key] == after[key] for key in ("project", "skills", "tmp")),
-            "upgrade changed more than its sole confirmed user target")
+    after = user_tree(work, vault)
+    require_untouched_sections(plan_before, after, "home")
+    require(file_row(vault) == vault_before and
+            {key for key in before["home"] | after["home"] if before["home"].get(key) != after["home"].get(key)} ==
+            {".codex/AGENTS.md"}, "upgrade changed more than its sole confirmed user target")
     raw_after = encode(after, indent=2)
     normalize_copy(after["home"][".codex/AGENTS.md"], package / GLOBAL_RULES, GLOBAL_RULES, version)
     # The full baseline is compared to this build's independent inventory above.
@@ -494,9 +547,11 @@ def migration_write(run, work, measured, version, host, before):
             ("graft" not in payload["tool_versions"]), "unexpected migration runtime contract")
     require(re.fullmatch(r"runtime-sha256:[a-f0-9]{64}", payload["tool_versions"]["onboard"]) is not None,
             "migration did not seal a native runtime identity")
-    require(user_tree(work) == before and not list(vault.iterdir()), "migration plan wrote to the fixture")
+    require(user_tree(work) == before, "migration plan wrote to the fixture")
     path = write(evidence / "manifest.json", encode(manifest, canonical=True))
     path.chmod(0o600)
+    evidence_before = file_row(evidence)
+    vault_before = file_row(vault)
     body, applied = run("apply", ["migration", "--phase", "apply", "--manifest", str(path),
                                    "--no-routing-approvals", "--yes", "--json"], canonical=True)
     receipt = body["migration"]["apply_receipt"]
@@ -514,6 +569,7 @@ def migration_write(run, work, measured, version, host, before):
             set(row["resource_id"] for row in rows) == set(operations) and not result["shared_results"],
             "wrong migration resource set")
     backups = {}
+    originals = []
     expected_originals = {".gitignore"}
     if host == "codex":
         expected_originals.add(CODEX_LEGACY_AGENT)
@@ -534,11 +590,16 @@ def migration_write(run, work, measured, version, host, before):
             require(ref["path"] == str(original) and ref["state"] == row["before"] and
                     file_row(original) == before["project"][relative], "migration original bytes or mode changed")
             backups[relative] = file_row(original)
+            originals.append(original)
             ref["path"] = str(vault / "<bound-manifest>" / "apply" / original.name)
     legacy = project / ".trellis"
     original = vault / manifest_id / "originals" / digest(str(legacy).encode())
     preserved = tree(original)
     require(preserved == tree(legacy), "retained migration tree differs from its live original")
+    private_tree(vault, originals, subtrees=[(original, preserved)])
+    private_tree(evidence, [path, saved])
+    require(file_row(vault) == vault_before and file_row(evidence) == evidence_before
+            and path.read_bytes() == encode(manifest, canonical=True), "migration changed its vault or evidence input")
     require(set(backups) == expected_originals, "migration did not retain every existing confirmed file")
     require((project / ".sbtd/developer").read_bytes() == b"name=dev01\n", "migration did not write the selected identity")
     for row in (result, body):
@@ -547,11 +608,12 @@ def migration_write(run, work, measured, version, host, before):
         result[field] = f"<measured {field}>"
     receipt["apply_id"] = "<sealed apply receipt>"
     body["nextStep"] = f"Cumulative receipt saved privately at {evidence}/apply-<sealed-apply-receipt>.json."
-    after = user_tree(work)
+    after = user_tree(work, vault, evidence)
+    require_untouched_sections({key: value for key, value in before.items() if key not in ("vault", "evidence")},
+                              after, "project")
     require({key for key in before["project"] | after["project"]
              if before["project"].get(key) != after["project"].get(key)} ==
-            ({".gitignore", ".sbtd", ".sbtd/developer"} | (expected_originals - {".gitignore"}))
-            and all(before[key] == after[key] for key in ("home", "skills", "tmp")),
+            ({".gitignore", ".sbtd", ".sbtd/developer"} | (expected_originals - {".gitignore"})),
             "migration changed something outside the declared project writes")
     payload["created_at"] = "<measured plan time>"
     payload["tool_versions"] = {"onboard": "<measured runtime>"}
@@ -610,8 +672,12 @@ def write_parity(output, candidate_ref):
     with tempfile.TemporaryDirectory(prefix="sbtd-parity-write-") as temporary:
         base = Path(temporary).resolve()
         search, work, package = (base / name for name in ("bin", "fixture", PACKAGE))
+        require(not output.is_relative_to(base) and not base.is_relative_to(output),
+                "capture output must be outside the measured scratch tree")
         search.mkdir()
         (search / "git").symlink_to(Path(git).resolve())
+        git_link = search / "git"
+        scratch_before = file_row(base), file_row(search), git_link.lstat().st_mode, os.readlink(git_link)
         home = work / "home"
         env = dict(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"), PATH=str(search),
                    PI_CONFIG_DIR=".omp", XDG_CONFIG_HOME=str(home / ".config"), TMPDIR=str(work / "tmp"),
@@ -662,14 +728,22 @@ def write_parity(output, candidate_ref):
                     for name in ("vault", "evidence"):
                         (folder / f"{name}-tree.json").write_bytes(encode(tree(work / name), indent=2))
                 require(tree(package) == package_before, "a write invocation mutated the source package")
-                require(encode(user_tree(work), indent=2) == raw, "fixture changed while comparing it")
-                measured_outcome = (before, stdout, {name: dict(sorted(rows.items())) for name, rows in after.items()}, retained)
+                require(set(base.iterdir()) == {search, work, package} and set(search.iterdir()) == {git_link}
+                        and (file_row(base), file_row(search), git_link.lstat().st_mode, os.readlink(git_link)) == scratch_before,
+                        "a write invocation changed the scratch boundary outside the CLI fixture")
+                private = {"upgrade": (work / "vault",), "migration": (work / "vault", work / "evidence")}.get(action, ())
+                require(encode(user_tree(work, *private), indent=2) == raw, "fixture changed while comparing it")
+                measured_outcome = (before, stdout, after, retained)
                 if version == "rc2":
                     old[label] = measured_outcome
                 else:
                     for earlier, current, part in zip(old[label], measured_outcome,
                                                       ("starting tree", "write stdout", "written tree", "plan and retained originals"), strict=True):
-                        same(earlier, current, f"{label} {part}")
+                        if part == "write stdout":
+                            same(earlier, current, f"{label} {part}", canonical=action == "migration",
+                                 indent=2 if action in ("init", "reset") else None)
+                        else:
+                            same(earlier, current, f"{label} {part}")
                     print(f"{label}: matched")
                 shutil.rmtree(work)
             shutil.rmtree(package)

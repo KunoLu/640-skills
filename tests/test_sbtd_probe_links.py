@@ -588,7 +588,7 @@ class IsolatedProbeProtocolTests(_LinksCase):
         host["project_roots"].append(str(second))
         rig = _Rig(self, ["alpha"]).install()
         for relative in ("mcp.json", ".mcp.json", ".omp/mcp.json", ".omp/.mcp.json",
-                         ".claude/.mcp.json", ".claude/mcp.json"):
+                         ".claude/.mcp.json", ".claude/mcp.json", ".cursor/mcp.json"):
             with self.subTest(source=relative):
                 config = second / relative
                 config.parent.mkdir(exist_ok=True)

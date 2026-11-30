@@ -157,6 +157,8 @@ If a retired registration originally pointed to an existing launcher, rollback a
 
 After a successful rollback, retain the rollback receipt. Start a new plan and confirm its new ID before retiring the same resource again. An unfinished rollback or an old confirmation does not authorize another write.
 
+Use a current Onboard installation for legacy cleanup, even when the private plan came from rc.2. A root installer will not forward a cleanup write to an older implementation that checks registrations by name.
+
 Windows blocks a mixed cleanup before writing if the selected retirement and ordinary cleanup cannot both be rolled back from the available evidence. Keep the original files; see [scoped retirement and separate cleanup](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment) before choosing a different plan.
 
 These are not deleted: project `graft/` and `.graft`, the user telemetry file, and the global npm package. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`. You decide.
@@ -365,6 +367,8 @@ Current-state acceptance completes semantic/lineage validation before its final 
 Already aligned project rules can remain untouched under exact-template evidence. Document-only legacy task folders are archived as documents, not fabricated tasks; historical task branches remain historical, with explicit deferred recovery instead of an automatic checkout or rebinding.
 
 Ordinary RC upgrades use content comparison and native receipts, not a new local lineage signature. After one Onboard replacement, a verified original migration can bind `--upgrade-plan`, `--upgrade-receipt` and the intact old package. If the old verification listed that package as retained, preview its replacement and confirm the transition separately. Only a version 2 cleanup receipt can authorize the inverse of those non-Graft cleanup writes. Neither version authorizes a followup or restores the old deployment. Proven unrelated discovery-input drift may remain untouched; unrelated retained assets, targets, profiles, tools, vendor footprints and provenance must still match. See [upgrade-backed batch cleanup](sbtd-workflow-onboard/REFERENCE.md#upgrade-backed-batch-cleanup).
+
+On Linux, rc.3 does not issue a v2 directory-cleanup confirmation. The ordinary filesystem API can hide extended attributes, so a byte copy cannot prove the original is restorable. Keep the directory and private evidence. This restriction does not change v1 cleanup.
 
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 

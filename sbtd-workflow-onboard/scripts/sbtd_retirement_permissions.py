@@ -1,8 +1,8 @@
 """Native Windows file permissions for scoped retirement and recovery only.
 
-The retained descriptor is self-relative, not an absolute pointer or SDDL.
-Only owner, group and a supported DACL are replayed. A caller must keep the
-bytes in private evidence and only apply them to its own unpublished file.
+Regular-file evidence binds basic attributes and a self-relative owner/group
+and DACL descriptor. Keep it in private evidence; replay only on an
+operation-owned, unpublished file.
 """
 
 from __future__ import annotations
@@ -58,6 +58,12 @@ _SD = struct.Struct("<BBHIIII")
 _ACL = struct.Struct("<BBHHH")
 _ACE = struct.Struct("<BBH")
 _MAX_DESCRIPTOR = 1 << 17
+_FILE_PERMISSION_TAG = b"sbtd-win32-file-permissions-v2\x00"
+_FILE_PERMISSION_HEADER = struct.Struct(f"<{len(_FILE_PERMISSION_TAG)}sI")
+_FILE_ATTRIBUTES = (
+    stat.FILE_ATTRIBUTE_READONLY | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM
+    | stat.FILE_ATTRIBUTE_ARCHIVE | stat.FILE_ATTRIBUTE_NORMAL | stat.FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+)
 
 
 def _unproved(message: str) -> NoReturn:
@@ -132,9 +138,31 @@ def _pack(control: int, owner: bytes, group: bytes, acl: bytes) -> bytes:
     return _SD.pack(1, 0, control, a, b, 0, c) + owner + group + acl
 
 
+def _require_file_attributes(attributes: int) -> None:
+    if attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
+        _unproved("retirement cannot preserve Windows file encryption")
+    normal = stat.FILE_ATTRIBUTE_NORMAL
+    if not attributes or attributes & ~_FILE_ATTRIBUTES or (attributes & normal and attributes != normal):
+        _unproved("retirement cannot preserve unsupported Windows file attributes")
+
+
+def _pack_file_permissions(attributes: int, descriptor: bytes) -> bytes:
+    return _FILE_PERMISSION_HEADER.pack(_FILE_PERMISSION_TAG, attributes) + descriptor
+
+
+def _file_permission_parts(raw: bytes) -> tuple[int, bytes]:
+    if not isinstance(raw, bytes) or not raw.startswith(_FILE_PERMISSION_TAG):
+        _unproved("Windows retirement evidence does not bind native file attributes")
+    if len(raw) < _FILE_PERMISSION_HEADER.size:
+        _unproved("Windows native file permission evidence is truncated")
+    _, attributes = _FILE_PERMISSION_HEADER.unpack_from(raw)
+    _require_file_attributes(attributes)
+    return attributes, _pack(*_parts(raw[_FILE_PERMISSION_HEADER.size:]))
+
+
 def digest(raw: bytes) -> str:
-    """Stable proof of owner, group, descriptor control and ordered ACEs."""
-    return hashlib.sha256(b"sbtd-win32-file-permissions-v1\x00" + _pack(*_parts(raw))).hexdigest()
+    """Stable proof of basic attributes, owner, group and supported DACL semantics."""
+    return hashlib.sha256(_pack_file_permissions(*_file_permission_parts(raw))).hexdigest()
 
 
 @functools.cache
@@ -311,10 +339,10 @@ def _require_no_extended_attributes(handle: int) -> None:
         _unproved("Windows extended attributes are unverified or cannot be preserved")
 
 
-def _require_preservable_file(handle: int) -> None:
-    """Reject metadata that an ordinary private backup cannot reproduce."""
-    if _basic_information(handle).Attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
-        _unproved("retirement cannot preserve Windows file encryption")
+def _require_preservable_file(handle: int) -> int:
+    """Prove basic attributes and absence of metadata our private backup cannot replay."""
+    attributes = _basic_information(handle).Attributes
+    _require_file_attributes(attributes)
     _require_no_extended_attributes(handle)
     # FILE_STREAM_INFO: next offset, name byte length, two LARGE_INTEGERs,
     # then a UTF-16 name. A short buffer or missing enumeration is not proof.
@@ -325,6 +353,7 @@ def _require_preservable_file(handle: int) -> None:
     default_name = "::$DATA".encode("utf-16-le")
     if following or name_bytes != len(default_name) or buffer.raw[24:24 + name_bytes] != default_name:
         _unproved("retirement cannot preserve additional Windows file streams")
+    return attributes
 
 
 def _file_identity(handle: int) -> str:
@@ -344,11 +373,18 @@ def file_identity(path: Path) -> str:
         return _file_identity(handle)
 
 
+def _capture_file_permissions(handle: int) -> bytes:
+    attributes = _require_preservable_file(handle)
+    descriptor = _read_handle(handle)
+    if _basic_information(handle).Attributes != attributes:
+        _unproved("Windows file attributes changed during permission observation")
+    return _pack_file_permissions(attributes, descriptor)
+
+
 def capture(path: Path) -> bytes:
     """Capture a replay candidate from an opened, no-follow Windows file."""
     with _file(path) as (handle, _):
-        _require_preservable_file(handle)
-        return _read_handle(handle)
+        return _capture_file_permissions(handle)
 
 
 def _apply_permissions(handle: int, fd: int, raw: bytes) -> None:
@@ -397,25 +433,29 @@ def _replay_descriptor(handle: int, raw: bytes) -> None:
 def _verify_staged(staged: Path, raw: bytes) -> None:
     # A previously granted handle would not prove the candidate can be reopened.
     with _file(staged, _READ_DATA) as (handle, _):
-        if _read_handle(handle) != _pack(*_parts(raw)):
-            _unproved("Windows staged file permission readback differs")
+        if _capture_file_permissions(handle) != raw:
+            _unproved("Windows staged file permissions or attributes differ on readback")
 
 
 def stage_permissions(staged: Path, raw: bytes) -> None:
     """Apply and verify permissions on a caller-owned, private empty file."""
+    attributes, descriptor = _file_permission_parts(raw)
     with _file(staged, _GENERIC_WRITE | _WRITE_DAC | _WRITE_OWNER) as (handle, fd):
-        _apply_permissions(handle, fd, raw)
-        _verify_staged(staged, raw)
+        _apply_permissions(handle, fd, descriptor)
+        _set_file_attributes(handle, attributes)
+        _verify_staged(staged, _pack_file_permissions(attributes, descriptor))
 
 
-def _set_read_only(handle: int, attrs: int, *, enabled: bool) -> None:
+def _set_file_attributes(handle: int, attributes: int) -> None:
+    current = _basic_information(handle).Attributes
+    _require_file_attributes(current)
+    if current == attributes:
+        return
     api = _win32()
     info = api.BasicInformation()
-    readonly = stat.FILE_ATTRIBUTE_READONLY
-    normal = stat.FILE_ATTRIBUTE_NORMAL
-    info.Attributes = ((attrs & ~normal) | readonly) if enabled else ((attrs & ~readonly) or normal)
+    info.Attributes = attributes
     if not api.SetFileInformation(handle, _FILE_INFORMATION_BASIC, ctypes.byref(info), ctypes.sizeof(info)):
-        _unproved("Windows staged read-only attribute could not be set")
+        _unproved("Windows staged file attributes could not be set")
 
 
 def _rename_handle(handle: int, target: Path) -> None:

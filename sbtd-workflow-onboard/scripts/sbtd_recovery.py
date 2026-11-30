@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import partial
@@ -27,12 +28,15 @@ from sbtd_migration import (
     _validate_context,
 )
 from sbtd_migration_files import (
-    RetainedObjectError,
     _canonical,
+    _lstat,
+    _require_absent_cleanup_destination,
+    assert_private_file,
     backup_reference,
     install_reference,
     read_file,
     remove_reference,
+    require_private_directory,
     save_document,
     snapshot,
 )
@@ -340,18 +344,15 @@ def plan_recovery(
     selected = {project["root"] for project in projects}
     if transition is not None:
         cleanup_results = stage_results.get("cleanup", {})
-        if any(
-            row["before"] is None or row["after"] is None
-            or row["status"] != "succeeded" and row["before"] != row["after"]
-            for row in cleanup_results.values()
-        ):
-            _fail("partial-cleanup", "unknown cleanup outcomes require manual reconciliation")
+        exclusions = contracts._cleanup_recovery_exclusions(documents["cleanup_receipt"])
         dependents = {
             rid: set(row["dependent_projects"]) for rid, row in cleanup_results.items()
             if row["status"] == "succeeded" and row["before"] != row["after"]
         }
         operations = {rid: [op for op in operations[rid] if op["phase"] == "cleanup"] for rid in dependents}
         stage_results = {"cleanup": cleanup_results}
+    else:
+        exclusions = {}
     required = {rid for rid, roots in dependents.items() if roots & selected}
     closure_conflicts = [
         f"{identity[rid][1]} requires dependents outside the selected recovery scope"
@@ -364,6 +365,13 @@ def plan_recovery(
     }
     if closure_conflicts:
         return _blocked_plan(manifest, projects, input_evidence, closure_conflicts)
+    if exclusions and (
+        not required or any(
+            contracts._publication_paths_overlap(identity[rid][1], path)
+            for rid in required for path in exclusions
+        )
+    ):
+        return _blocked_plan(manifest, projects, input_evidence, contracts._cleanup_recovery_risks(exclusions)[1:], cleanup_only=True)
 
     latest = {rid: initial.get(rid) for rid in required}
     required_steps: set[tuple[str, str]] = set()
@@ -457,9 +465,7 @@ def plan_recovery(
         "resources": resources,
         "steps": steps,
         "conflicts": [],
-        "risks": [] if transition is None else [
-            "Only measured non-Graft cleanup is restored. The native upgrade and all deployment outputs remain in place."
-        ],
+        "risks": [] if transition is None else contracts._cleanup_recovery_risks(exclusions),
         "target": "pre-apply" if transition is None else "pre-cleanup",
         "created_at": _now(),
     }
@@ -518,12 +524,14 @@ def _execute_step(
     *,
     before_transition_restore: Callable[[], None] | None = None,
     transition_permissions: Mapping[str, Any] | None = None,
+    record_publication: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     target = Path(operation["target"])
-    before = snapshot(target)
-    if before_transition_restore is not None and before != step["expected_current"]:
-        # This is not the attempt's before-state: no write was attempted.
-        _fail("state-conflict", "a cleanup recovery destination changed before execution")
+    if before_transition_restore is None:
+        before = snapshot(target)
+    else:
+        _require_absent_cleanup_destination(target)
+        before = step["expected_current"]
     result = {
         "step_id": step["step_id"],
         "resource_id": step["resource_id"],
@@ -536,6 +544,8 @@ def _execute_step(
         "after": before,
         "error": None,
     }
+    if before_transition_restore is not None:
+        result.update(publication=None, disposal_error=None)
     try:
         change = operation.get("change") or {}
         if change.get("kind") in {"build-graft", "configure-graft"} or operation.get(
@@ -562,17 +572,25 @@ def _execute_step(
         elif before_transition_restore is not None:
             from sbtd_cleanup_upgrade import restore_cleanup_tree
 
-            assert transition_permissions is not None
+            assert transition_permissions is not None and record_publication is not None
 
             def before_publish() -> None:
+                _require_absent_cleanup_destination(target)
                 before_transition_restore()
-                if snapshot(target) != step["expected_current"]:
-                    raise FileExistsError("the cleanup recovery destination is occupied")
+                _require_absent_cleanup_destination(target)
+
+            def on_commit(identity: str) -> None:
+                publication = record_publication(identity)
+                result.update(status="succeeded", after=step["restore_to"], publication=publication)
 
             restore_cleanup_tree(
                 step["backup_ref"], target, transition_permissions,
                 scope=scope, private_root=Path(manifest["payload"]["backup_root"]), before_publish=before_publish,
+                on_commit=on_commit,
             )
+            if result["publication"] is None:
+                _fail("preservation-failed", "native directory publication did not produce its witness", 3)
+            return result
         else:
             guard = (
                 {"before_publish": refresh}
@@ -595,24 +613,26 @@ def _execute_step(
             )
         result["status"] = "succeeded"
     except (contracts.ContractError, TaskDataError, OSError, RuntimeError) as error:
+        if result.get("publication") is not None:
+            result["disposal_error"] = _recovery_error(error)
+            return result
         if before_transition_restore is not None and isinstance(error, FileExistsError):
-            # Exclusive publication refused. A foreign tree is not our write
-            # state and must not become the baseline for a cumulative retry.
-            _fail("state-conflict", "a cleanup recovery destination became occupied before publication")
+            # This foreign destination cannot become a cumulative baseline.
+            raise
         try:
             result["after"] = snapshot(target)
         except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
             result["after"] = None
-        result["error"] = (
-            error.code
-            if isinstance(error, contracts.ContractError)
-            else "operation-io-failed"
-        )
-        if isinstance(error, RetainedObjectError):
-            result["error"] += "; retained=" + contracts.canonical_json_bytes(
-                error.retained_refs
-            ).decode("utf-8")
+        result["error"] = _recovery_error(error)
     return result
+
+
+def _recovery_error(error: BaseException) -> str:
+    code = error.code if isinstance(error, contracts.ContractError) else "operation-io-failed"
+    retained = getattr(error, "retained_refs", None)
+    if retained:
+        code += "; retained=" + contracts.canonical_json_bytes(retained).decode("utf-8")
+    return code
 
 
 def _check_recovery_protections(receipt: Mapping[str, Any]) -> None:
@@ -634,6 +654,8 @@ def _recovery_projects(
     results: Mapping[str, Mapping[str, Any]],
     previous: Mapping[str, Any] | None,
     global_error: str | None,
+    *,
+    unresolved: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     previous_projects = (
         {project["root"]: project for project in previous["payload"]["projects"]}
@@ -654,9 +676,10 @@ def _recovery_projects(
             if step["step_id"] in results
         }
         complete = all(step["step_id"] in results for step in relevant)
+        unresolved_reason = None if unresolved is None else unresolved.get(root)
         if "failed" in statuses:
             status = "failed"
-        elif not complete or "blocked" in statuses:
+        elif unresolved_reason is not None or not complete or "blocked" in statuses:
             status = "blocked"
         else:
             old = previous_projects.get(root)
@@ -673,7 +696,7 @@ def _recovery_projects(
                 "status": status,
                 "reason": "a declared recovery step failed"
                 if status == "failed"
-                else (global_error or "not every planned recovery step completed")
+                else (unresolved_reason or global_error or "not every planned recovery step completed")
                 if status == "blocked"
                 else "",
                 "nextStep": "Inspect the retained private receipt and resolve the failure before retrying."
@@ -845,6 +868,7 @@ def _apply_recovery(
                 )
     refresh = None
     transition_permissions: dict[str, Any] = {}
+    unresolved: dict[str, str] = {}
     if transition is None:
         _require_reconciliation_provenance(
             manifest, stage_documents.get("deployment_evidence")
@@ -860,6 +884,9 @@ def _apply_recovery(
 
         vault = Path(manifest["payload"]["backup_root"])
         transition_permissions = transition[2]
+        for path, roots in contracts._cleanup_recovery_exclusions(stage_documents["cleanup_receipt"]).items():
+            for root in roots:
+                unresolved[root] = contracts._cleanup_recovery_exclusion_reason(path)
         manifest_id = manifest["manifest_id"]
         cleanup_hash = contracts._raw_digest(raw_documents["cleanup_receipt"])
         gates.enter_context(cleanup_transition_gate(vault, manifest_id))
@@ -882,17 +909,30 @@ def _apply_recovery(
         if previous_ref is not None:
             _check_reference(previous_ref)
 
+        def publication_path(step_id: str) -> Path:
+            return contracts._recovery_publication_path(evidence["manifest"]["path"], plan["plan_id"], step_id)
+
         def check_targets(*, check_pending: bool = False) -> None:
+            require_private_directory(manifest_dir)
             for step in plan["payload"]["steps"]:
                 row = results.get(step["step_id"])
                 rid = step["resource_id"]
                 target = Path(operations[rid]["target"])
                 if row is not None and row["status"] == "succeeded":
-                    check_restored_cleanup_tree(target, step["backup_ref"], transition_permissions[rid], private_root=vault)
+                    publication = row["publication"]
+                    if os.name == "nt":
+                        assert_private_file(Path(publication["record_ref"]["path"]))
+                    _check_reference(publication["record_ref"])
+                    check_restored_cleanup_tree(
+                        target, step["backup_ref"], transition_permissions[rid],
+                        private_root=vault, expected_identity=publication["identity"],
+                    )
                 elif check_pending:
                     if row is not None and row["before"] != step["expected_current"]:
                         _fail("unsafe-retry", "a prior recovery attempt did not preserve the planned before-state")
                     _check_reference({"path": str(target), "state": step["expected_current"]})
+                    if _lstat(publication_path(step["step_id"])) is not None:
+                        _fail("state-conflict", "an unaccounted recovery publication record requires reconciliation")
 
         # Reject every changed pending target under the lock, without closing
         # the checkpoint or recording a foreign tree as this attempt's state.
@@ -901,6 +941,13 @@ def _apply_recovery(
             journal, journal_state, manifest_id, status="recovery-pending",
             cleanup_hash=cleanup_hash, plan_id=plan["plan_id"],
         )
+
+        def record_publication(step_id: str, target: str, identity: str) -> dict[str, Any]:
+            _check_reference({"path": str(journal), "state": state})
+            checkpoint = state["checksum"]
+            record = contracts._recovery_publication_record(plan["plan_id"], step_id, target, identity, checkpoint)
+            recorded = save_document(publication_path(step_id), record, private_root=manifest_dir)
+            return {"record_ref": recorded, "checkpoint": checkpoint, "identity": identity}
 
         def refresh() -> None:
             transition[1]()
@@ -930,15 +977,27 @@ def _apply_recovery(
                 **({
                     "before_transition_restore": refresh,
                     "transition_permissions": transition_permissions[step["resource_id"]],
+                    "record_publication": partial(record_publication, step["step_id"], operations[step["resource_id"]]["target"]),
                 } if refresh is not None else {}),
             )
             results[step["step_id"]] = result
             if result["status"] != "succeeded":
                 global_error = "a recovery step failed; later steps were not attempted"
                 break
-    except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
-        global_error = "recovery step execution failed"
-    projects = _recovery_projects(plan, results, previous, global_error)
+            if result.get("disposal_error") is not None:
+                global_error = "a directory was restored and verified, but its staging holder was retained"
+                unresolved.update({root: unresolved.get(root, global_error) for root in step["dependent_projects"]})
+                break
+    except (contracts.ContractError, TaskDataError, OSError, RuntimeError) as error:
+        if transition is not None and isinstance(error, FileExistsError):
+            global_error = "a recovery destination is occupied; no write to it was attributed"
+            if getattr(error, "retained_refs", None):
+                global_error += "; " + _recovery_error(error)
+        else:
+            global_error = "recovery step execution failed"
+    if global_error is None and unresolved:
+        global_error = "only independently proven removals were restored; unresolved cleanup was preserved"
+    projects = _recovery_projects(plan, results, previous, global_error, unresolved=unresolved)
     status = contracts._aggregate(
         [project["status"] for project in projects],
         ("failed", "blocked"),
@@ -998,7 +1057,7 @@ def _apply_recovery(
     }
 
     def seal_receipt() -> dict[str, Any]:
-        document = contracts.seal_document("recovery_receipt", payload)
+        document = contracts.seal_document("recovery_receipt", payload, schema_version=plan["schema_version"])
         contracts.validate_cumulative(previous, document, "recovery_receipt")
         contracts.validate_declared_bindings(
             manifest,

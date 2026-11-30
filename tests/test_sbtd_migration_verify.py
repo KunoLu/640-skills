@@ -809,6 +809,7 @@ class MigrationVerifyPathTests(unittest.TestCase):
         from io import StringIO
 
         from onboard import main
+        from onboard_contracts import validate_document
         from sbtd_deployment import execute_migration_deployment
         from tests.test_sbtd_migration_rc3_deploy import _Batch
 
@@ -836,6 +837,7 @@ class MigrationVerifyPathTests(unittest.TestCase):
                     ):
                         self.assertEqual(main(), 2)
                         response = json.loads(stdout.getvalue())
+                        validate_document(response, "migration_envelope")
                         self.assertEqual(response["status"], "blocked")
                         self.assertEqual(response["code"], "inapplicable-historical-proof")
                         self.assertIn("historical proof options", response["reason"])

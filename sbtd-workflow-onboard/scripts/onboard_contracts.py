@@ -151,13 +151,13 @@ def archived_codex_home(payload: Mapping[str, Any]) -> Path:
         # Existing OMP scope could already occupy the effective Codex HOME.
         # Select only an exact unambiguous recorded rules copy, never live paths.
         rules = {
-            op["target"] for op in payload["shared_operations"]
+            Path(op["target"]) for op in payload["shared_operations"]
             if op["phase"] == "deploy" and op["change"]["kind"] == "copy-file"
             and op["selector"] == "global-rules" and op["owner_kind"] == "markdown"
         }
         homes = [
             Path(scope["path"]) for scope in payload["shared_roots"]
-            if scope["kind"] == "omp-home" and str(Path(scope["path"]) / "AGENTS.md") in rules
+            if scope["kind"] == "omp-home" and Path(scope["path"]) / "AGENTS.md" in rules
         ]
     if len(homes) != 1:
         _fail("scope-conflict", "shared deployment must bind one sealed Codex HOME")
@@ -177,20 +177,20 @@ def archived_installation_references(
     if declaration is None or declaration["mode"] != "init":
         _fail("scope-conflict", "shared archived installations require an init deployment")
     codex_home = archived_codex_home(payload)
-    codex_rules = str(codex_home / "AGENTS.md")
+    codex_rules = codex_home / "AGENTS.md"
     omp_homes = {
-        scope["path"] for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
+        Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
     }
     # rc.2 kept the first shared root at a physical path. An explicit agent
     # directory could live under Codex HOME, and its rules target was resolved
     # before sealing. Recognize only a sealed copy, never a live alias.
-    mirror_homes = omp_homes or {str(codex_home)}
+    mirror_homes = omp_homes or {codex_home}
     declared_rules = {
-        operation["target"] for operation in operations if operation["selector"] == "global-rules"
+        Path(operation["target"]) for operation in operations if operation["selector"] == "global-rules"
     }
     mirrors = declared_rules - {codex_rules}
     if codex_rules not in declared_rules or len(mirrors) > 1 or any(
-        not any(target != home and _sealed_path_contains(home, target) for home in mirror_homes)
+        not any(target != home and target.is_relative_to(home) for home in mirror_homes)
         for target in mirrors
     ):
         _fail("semantic-violation", "the complete archived global rules set is missing or altered")
@@ -662,6 +662,12 @@ def _sealed_path_contains(parent: str, child: str) -> bool:
     return Path(child).parts[:len(parts)] == parts
 
 
+def _archived_path_contains(parent: str, child: str) -> bool:
+    # rc.2 used Path's platform comparison (case-insensitive on Windows).
+    # Reproduce that lexical check without resolving any historical location.
+    return Path(child).is_relative_to(Path(parent))
+
+
 def _manifest_containment(payload: Mapping[str, Any]) -> Callable[[str, str], bool]:
     # A manifest with retired operations can only supply historical evidence.
     # Metadata alone does not exempt any write-capable manifest from alias checks.
@@ -669,7 +675,7 @@ def _manifest_containment(payload: Mapping[str, Any]) -> Callable[[str, str], bo
         operation["change"]["kind"] in {"build-graft", "configure-graft"}
         for operation in _manifest_operations(payload)
     ):
-        return _sealed_path_contains
+        return _archived_path_contains
     return _path_contains
 
 
@@ -2054,6 +2060,9 @@ def _check_recovery_receipt_payload(payload: Mapping[str, Any]) -> None:
         if result["status"] == "succeeded" and result["step_id"] not in completed:
             _fail("semantic-violation", "a succeeded recovery step must be completed")
     report_paths = [reference["path"] for reference in payload["report_refs"]]
+    report_paths.extend(
+        row["publication"]["record_ref"]["path"] for row in results if row.get("publication") is not None
+    )
     evidence_paths = [
         reference["path"]
         for reference in payload["input_evidence"].values()
@@ -3258,6 +3267,32 @@ def _check_recovery_goal(
             )
 
 
+_CLEANUP_RECOVERY_SCOPE = "Only proven non-Graft cleanup removals are restored. The native upgrade and deployment outputs remain in place."
+
+
+def _cleanup_recovery_exclusions(cleanup: Mapping[str, Any] | None) -> dict[str, list[str]]:
+    if cleanup is None or cleanup["schema_version"] != 2:
+        return {}
+    payload = cleanup["payload"]
+    targets = {row["resource_id"]: row["target"] for row in payload["cleanup_transition"]["payload"]["effects"]}
+    return {
+        targets[row["resource_id"]]: row["dependent_projects"]
+        for row in _collect_stage_results(payload).values()
+        if row["status"] != "succeeded" and (
+            row["before"] is None or row["after"] != row["before"]
+            or (row["error"] or "").startswith(("foreign-content-conflict", "post-state-conflict", "vendor-uninstall-partial"))
+        )
+    }
+
+
+def _cleanup_recovery_exclusion_reason(target: str) -> str:
+    return f"{target} has a partial or unknown cleanup outcome; its live contents and retained original require manual reconciliation."
+
+
+def _cleanup_recovery_risks(exclusions: Mapping[str, Any]) -> list[str]:
+    return [_CLEANUP_RECOVERY_SCOPE, *(_cleanup_recovery_exclusion_reason(target) for target in sorted(exclusions))]
+
+
 def _bind_recovery_plan(
     manifest_payload: Mapping[str, Any],
     document: Mapping[str, Any],
@@ -3363,12 +3398,9 @@ def _bind_recovery_plan(
                 rid: row for rid, row in stage_results["cleanup"].items()
                 if set(row["dependent_projects"]) & selected
             }
-            if any(
-                row["before"] is None or row["after"] is None
-                or row["status"] != "succeeded" and row["before"] != row["after"]
-                for row in required.values()
-            ):
-                _fail("binding-violation", "transition recovery cannot reverse unknown or partial changes")
+            exclusions = _cleanup_recovery_exclusions(cleanup)
+            if payload["risks"] != _cleanup_recovery_risks(exclusions):
+                _fail("binding-violation", "transition recovery must disclose every unresolved cleanup effect")
             changed = {
                 rid: row for rid, row in required.items()
                 if row["status"] == "succeeded" and row["before"] != row["after"]
@@ -3376,6 +3408,11 @@ def _bind_recovery_plan(
             resources = {entry["resource_id"]: entry for entry in payload["resources"]}
             if set(resources) != changed.keys() or {step["resource_id"] for step in payload["steps"]} != changed.keys():
                 _fail("binding-violation", "transition recovery must cover exactly the proven cleanup changes")
+            if exclusions and (
+                not changed or any(_publication_paths_overlap(row["target"], unresolved)
+                for row in resources.values() for unresolved in exclusions)
+            ):
+                _fail("binding-violation", "transition recovery must keep unproven cleanup paths untouched")
             if any(
                 resources[rid]["state"] != row["after"] or not set(row["dependent_projects"]) <= selected
                 for rid, row in changed.items()
@@ -3385,6 +3422,15 @@ def _bind_recovery_plan(
         _check_recovery_goal(
             manifest_payload, payload, stage_results, dependents, resource_observations
         )
+
+
+def _recovery_publication_path(manifest_path: str, plan_id: str, step_id: str) -> Path:
+    key = _digest({"plan_id": plan_id, "step_id": step_id})
+    return Path(manifest_path).parent / f"recovery-publication-{key}.json"
+
+
+def _recovery_publication_record(plan_id: str, step_id: str, target: str, identity: str, checkpoint: str) -> dict[str, str]:
+    return {"plan_id": plan_id, "step_id": step_id, "target": target, "identity": identity, "checkpoint": checkpoint}
 
 
 def _bind_recovery_receipt(
@@ -3419,6 +3465,7 @@ def _bind_recovery_receipt(
             for result in payload["results"]
             if result["protection_ref"] is not None
         ),
+        (result["publication"]["record_ref"] for result in payload["results"] if result.get("publication") is not None),
     )
     for output in output_refs:
         if any(
@@ -3430,6 +3477,8 @@ def _bind_recovery_receipt(
         return
     if payload["plan_id"] != plan_document["plan_id"]:
         _fail("binding-violation", "recovery receipt plan_id does not match the plan")
+    if document["schema_version"] != plan_document["schema_version"]:
+        _fail("binding-violation", "recovery receipt version differs from its plan")
     plan_payload = plan_document["payload"]
     _bind_success_gate(plan_document, {"planned"})
     if {project["root"] for project in payload["projects"]} != {
@@ -3440,7 +3489,12 @@ def _bind_recovery_receipt(
             "recovery receipt scope or evidence differs from its plan",
         )
     plan_projects = {project["root"]: project for project in plan_payload["projects"]}
+    excluded_projects = {
+        root for roots in _cleanup_recovery_exclusions(source_documents.get("cleanup_receipt")).values() for root in roots
+    }
     for project in payload["projects"]:
+        if project["root"] in excluded_projects and project["status"] not in {"failed", "blocked"}:
+            _fail("binding-violation", "recovery receipt cannot claim restoration of unresolved cleanup")
         if project["status"] in {"restored", "already-complete"} and any(
             project[field] != plan_projects[project["root"]][field]
             for field in ("source_ref", "head")
@@ -3472,6 +3526,13 @@ def _bind_recovery_receipt(
         _fail(
             "binding-violation", "completed recovery step has an unfinished dependency"
         )
+    resource_targets = {row["resource_id"]: row["target"] for row in plan_payload["resources"]}
+    checkpoint = None
+    if document["schema_version"] == 2:
+        checkpoint = _digest({
+            "manifest_id": payload["manifest_id"], "status": "recovery-pending", "plan_id": payload["plan_id"],
+            "cleanup_hash": payload["input_evidence"]["cleanup_receipt"]["state"]["checksum"],
+        })
     for result in payload["results"]:
         step = plan_steps.get(result["step_id"])
         if step is None:
@@ -3497,6 +3558,18 @@ def _bind_recovery_receipt(
                 "binding-violation",
                 "successful recovery result differs from its planned states",
             )
+        publication = result.get("publication")
+        if publication is not None:
+            manifest_path = payload["input_evidence"]["manifest"]["path"]
+            record = publication["record_ref"]
+            target = resource_targets[step["resource_id"]]
+            if publication["checkpoint"] != checkpoint or record != {
+                "path": str(_recovery_publication_path(manifest_path, payload["plan_id"], step["step_id"])),
+                "state": {"type": "file", "checksum": _digest(_recovery_publication_record(
+                    payload["plan_id"], step["step_id"], target, publication["identity"], publication["checkpoint"],
+                ))},
+            }:
+                _fail("binding-violation", "recovery publication proof differs from its plan, step or checkpoint")
     shared_operations = set(plan_document["payload"]["shared_operation_ids"])
     expected_groups: dict[str, set[str]] = {}
     for result in payload["results"]:
@@ -3556,6 +3629,7 @@ def _check_cleanup_transition(transition: Mapping[str, Any]) -> None:
                 any(type(value) is not int for entry in members.values() for value in entry)
                 or not stat.S_ISDIR(members["."][2])
                 or any(not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) for _, _, mode in members.values())
+                or not proof["provenance"].keys() <= members.keys()
             ):
                 _fail("binding-violation", "POSIX permission evidence must describe an ordinary directory tree")
 
@@ -4193,6 +4267,8 @@ def validate_cumulative(previous: Any, current: Any, kind: str) -> Any:
             )
 
     if kind == "recovery_receipt":
+        if current["schema_version"] != previous["schema_version"]:
+            _fail("cumulative-violation", "retry changed its recovery receipt version", exit_code=3)
         previous_steps = set(previous["payload"]["completed_step_ids"]) | set(
             previous["payload"]["pending_step_ids"]
         )
@@ -4227,6 +4303,10 @@ def validate_cumulative(previous: Any, current: Any, kind: str) -> Any:
                     "retry changed preserved recovery identity/state or advanced an unsafe partial write",
                     exit_code=3,
                 )
+            if previous["schema_version"] == 2 and old["status"] == "succeeded" and any(
+                old[key] != new[key] for key in ("publication", "disposal_error")
+            ):
+                _fail("cumulative-violation", "retry changed its measured recovery publication or disposal evidence", exit_code=3)
         _check_cumulative_report_artifacts(
             previous["payload"]["report_refs"],
             current["payload"]["report_refs"],

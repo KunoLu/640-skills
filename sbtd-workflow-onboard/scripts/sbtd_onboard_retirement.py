@@ -5,16 +5,170 @@ configuration; launcher withdrawal can also use separately completed receipts.
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import errno
+import functools
 import hashlib
 import os
+import stat
+import sys
 from pathlib import Path
 from typing import Any, Mapping
 
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_launcher_retirement import bind_launcher_retirements, live_launchers, retirement_source_context
-from sbtd_migration_files import require_private_directory, snapshot
+from sbtd_migration_files import (
+    _canonical, _entry_at, _hash_stream, _is_reparse, _lstat, _open_observed_at,
+    _require_same_observation, _scan_directory, _search_directory_flags, _tree_entries, read_file,
+    require_private_directory,
+)
 from sbtd_upgrade_paths import path_contains
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
+
+def _skill_seal(value: Any) -> str:
+    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+
+@functools.cache
+def _darwin_acl_reader():
+    native = ctypes.CDLL(None, use_errno=True)
+    get_acl, to_text, free = native.acl_get_fd, native.acl_to_text, native.acl_free
+    get_acl.argtypes, get_acl.restype = [ctypes.c_int], ctypes.c_void_p
+    to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    to_text.restype = ctypes.c_void_p
+    free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_int
+    return get_acl, to_text, free
+
+
+def _posix_acl_stamp(fd: int) -> str | list[str] | None:
+    if sys.platform == "darwin":
+        get_acl, to_text, free = _darwin_acl_reader()
+        ctypes.set_errno(0)
+        acl = get_acl(fd)
+        if not acl:
+            if ctypes.get_errno() == errno.ENOENT:
+                return None
+            raise ContractError("permissions-unproven", "the selected Skill's ACL cannot be inspected")
+        try:
+            count = ctypes.c_ssize_t()
+            text = to_text(acl, ctypes.byref(count))
+            try:
+                if not text or count.value < 0:
+                    raise ContractError("permissions-unproven", "the selected Skill's ACL cannot be encoded")
+                return hashlib.sha256(ctypes.string_at(text, count.value)).hexdigest()
+            finally:
+                if text:
+                    free(text)
+        finally:
+            free(acl)
+    if sys.platform.startswith("linux"):
+        result = []
+        for name in ("system.posix_acl_access", "system.posix_acl_default"):
+            try:
+                result.append(hashlib.sha256(os.getxattr(fd, name)).hexdigest())
+            except OSError as error:
+                if error.errno not in {errno.ENODATA, errno.ENOTSUP}:
+                    raise
+                result.append("")
+        return result
+    raise ContractError("permissions-unproven", "cannot bind the selected Skill's native access metadata")
+
+
+def _posix_skill_observation(path: Path, before: os.stat_result) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+    security: dict[str, list[Any]] = {}
+
+    def record(fd: int, relative: str, info: os.stat_result) -> None:
+        security[relative] = [
+            info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_ctime_ns,
+            getattr(info, "st_flags", 0), _posix_acl_stamp(fd),
+        ]
+
+    with contextlib.ExitStack() as stack:
+        parent = os.open(path.anchor, _search_directory_flags())
+        stack.callback(os.close, parent)
+        for name in path.parts[1:-1]:
+            info = _entry_at(parent, name)
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                raise ContractError("state-conflict", "the selected Skill parent changed")
+            parent = stack.enter_context(_open_observed_at(parent, name, info, ancestor=True))
+        with _open_observed_at(parent, path.name, before) as fd:
+            record(fd, ".", before)
+            if stat.S_ISDIR(before.st_mode):
+                checksum, _ = _scan_directory(fd, member=record)
+                kind = "directory"
+            else:
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    checksum = _hash_stream(handle)
+                kind = "file"
+    return {"type": kind, "checksum": checksum}, security
+
+
+def _windows_skill_observation(path: Path, before: os.stat_result) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+    import sbtd_retirement_permissions as win
+
+    directory = stat.S_ISDIR(before.st_mode)
+    members = [(".", "directory" if directory else "file", path)]
+    if directory:
+        members.extend(_tree_entries(path))
+
+    def observe(member: Path, kind: str, info: os.stat_result, *, read_bytes: bool) -> tuple[list[Any], str | None]:
+        with win._file(member, win._READ_DATA if read_bytes else 0, directory=kind == "directory") as (handle, fd):
+            _require_same_observation(info, os.fstat(fd), identity_only=True)
+            basic = win._basic_information(handle)
+            observed = [win._file_identity(handle), basic.ChangeTime, basic.Attributes, win.digest(win._read_handle(handle))]
+            checksum = None
+            if read_bytes:
+                with os.fdopen(fd, "rb", closefd=False) as source:
+                    checksum = _hash_stream(source)
+            return observed, checksum
+
+    security = {}
+    entries = []
+    for relative, kind, member in members:
+        info = before if relative == "." else member.lstat()
+        value, checksum = observe(member, kind, info, read_bytes=kind == "file")
+        security[relative] = value
+        if relative != ".":
+            entries.append({"path": relative, "type": kind, "checksum": checksum})
+    for relative, kind, member in members:
+        info = before if relative == "." else member.lstat()
+        value, _ = observe(member, kind, info, read_bytes=False)
+        if value != security[relative]:
+            raise ContractError("state-conflict", "a selected Skill changed during access inspection")
+    if directory and _tree_entries(path) != members[1:]:
+        raise ContractError("state-conflict", "a selected Skill's membership changed during access inspection")
+    state = {"type": "directory", "checksum": _skill_seal(entries)} if directory else {"type": "file", "checksum": checksum}
+    return state, security
+
+
+def confirmed_skill_state(path: Path) -> tuple[dict[str, Any], str | None]:
+    """Observe native identity and access, without claiming backup or replay eligibility."""
+    path = _canonical(path)
+    before = _lstat(path)
+    if before is None:
+        return {"type": "absent", "checksum": None}, None
+    if not before.st_ino or _is_reparse(before) or not (stat.S_ISDIR(before.st_mode) or stat.S_ISREG(before.st_mode)):
+        raise ContractError("state-conflict", "a selected Skill has no verifiable regular identity")
+    state, security = (
+        _windows_skill_observation(path, before) if os.name == "nt" else _posix_skill_observation(path, before)
+    )
+    _require_same_observation(before, _lstat(_canonical(path)))
+    return state, _skill_seal(security)
+
+
+def project_agents_fenced(path: Path) -> bool:
+    """Read a selected rules name without following links or claiming ownership."""
+    from sbtd_retirement import has_legacy_fence
+
+    path = _canonical(path)
+    before = _lstat(path)
+    if before is None:
+        return False
+    if not stat.S_ISREG(before.st_mode):
+        raise ContractError("unsafe-path", "the selected project rules are not a regular file")
+    raw = read_file(path)
+    _require_same_observation(before, _lstat(_canonical(path)))
+    return has_legacy_fence(raw)
 
 
 def _private_path(value: str | None) -> Path | None:
@@ -64,7 +218,10 @@ def _launch_context(host, home, environ):
     return {}
 
 
-def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpose="reset", observation_roots=None):
+def _onboard_retirement_view(
+    selections, evidence, *, environ, home=None, purpose="reset", observation_roots=None,
+    allow_unavailable_toml=False,
+):
     from sbtd_cleanup_legacy import _home, _inspect_graft, _retirement
     from sbtd_upgrade_hosts import _has_live_launcher
 
@@ -79,16 +236,29 @@ def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpos
         ),
     )
     selected = {**selections, "configs": explicit, **context}
-    report = _inspect_graft(selected, evidence, allow_observer_overlap=True)
+    if purpose != "cleanup":
+        roots = []
+        for root in selected["projects"]:
+            rules = Path(root) / "AGENTS.md"
+            try:
+                info = rules.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1 and not project_agents_fenced(rules):
+                    continue  # Ordinary replacement detaches this name; it is not a retirement candidate.
+            except (ContractError, OSError):
+                pass  # Let the regular inspection report unsafe files.
+            roots.append(root)
+        selected["projects"] = roots
+    observation_options = {"allow_unavailable_toml": True} if allow_unavailable_toml else {}
+    report = _inspect_graft(selected, evidence, allow_observer_overlap=True, **observation_options)
     module = _retirement()
     if not isinstance(report, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
     if configs:
         observation = module.inspect_retirement(
             selections={**selected, "host": None, "configs": configs, "projects": []},
-            evidence=[],
+            evidence=[], **observation_options,
         )
-        if observation.get("items") or observation.get("errors"):
+        if observation.get("items") or observation.get("errors") or observation.get("unverifiedConfigs"):
             report = module.merge_reports([report, observation])
     view = module.render_candidates(report, purpose=purpose)
     if not isinstance(view, dict):
@@ -158,8 +328,8 @@ def preview(
         selected_domains = getattr(args, "retirement_domain", None) or ()
         withdrawing = not retirement_only and (action == "reset" or bool(pairs or selected_domains))
 
-        # A non-reset preflight skips excluded project rules, not host registrations.
-        include_rules = action == "reset" or not getattr(args, "skip_project_agents", False)
+        # Excluding a template does not exclude the project's registrations.
+        include_rules = not getattr(args, "skip_project_agents", False)
         platform = (getattr(args, "platform", None) or "").strip().lower().replace("_", "-")
         host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
         selected_projects = list(dict.fromkeys(
@@ -174,7 +344,7 @@ def preview(
         if descriptor is not None and (vault is None or not descriptor.is_relative_to(vault)):
             raise ValueError("retirement evidence must be inside the selected private backup root")
         if retirement_only:
-            _bound_projects(list(map(str, roots)), vault, _protected_homes(home, environ))
+            _bound_projects(list(map(str, selected_projects)), vault, _protected_homes(home, environ))
         write_targets = {
             index: op.target.resolve()
             for index, op in enumerate(operations)
@@ -209,11 +379,12 @@ def preview(
         report, render, observed_paths = _onboard_retirement_view(
             selections, evidence, environ=environ, home=home, purpose=purpose,
             observation_roots=list(map(str, selected_projects)),
+            allow_unavailable_toml=action in {"check", "init"} and not withdrawing and not evidence,
         )
         candidates = render["candidates"] if action == "reset" else []
         # A proven project fence is a selective write. Installing a whole
         # template afterwards would destroy both the user's rules and rollback.
-        project_rules = [root / "AGENTS.md" for root in roots]
+        project_rules = [root / "AGENTS.md" for root in selected_projects]
         watched = set(observed_paths) | {str(item["path"]) for item in (*configs, *report["items"])}
         if host == "omp":
             watched.update(str(Path(config["path"]).with_name(".mcp.json")) for config in configs)
@@ -296,12 +467,14 @@ def preview(
 
             check_skill_replacement_targets(list(directory_effects))
             for path, effect in sorted(directory_effects.items(), key=lambda item: str(item[0])):
-                before = snapshot(path)
+                before, identity_permissions = confirmed_skill_state(path)
                 if effect == "install" and before["type"] != "absent":
                     effect = "replace"
                 elif effect == "remove" and before["type"] == "absent":
                     effect = "skip-absent"
-                confirmed_effects.append({"target": str(path), "effect": effect, "before": before})
+                confirmed_effects.append({
+                    "target": str(path), "effect": effect, "before": before, "identityPermissions": identity_permissions,
+                })
             if candidates:
                 from sbtd_cleanup_legacy import plan_reset_retirement
 
@@ -327,6 +500,11 @@ def preview(
                   "directoryOverlaps": directory_overlaps,
                   "skipTemplateWrites": sorted({str(write_targets[index]) for index in suppressed}),
                   "confirmationId": plan_id}
+        if report.get("unverifiedConfigs") and not stop:
+            public.update(
+                status="unverified", reason="toml-reader-unavailable",
+                nextStep="Install the declared Python dependencies before inspecting or retiring registrations.",
+            )
         if candidates or action == "reset":
             actions = {
                 (candidate["path"], entry["role"], entry["entry"]): candidate["action"]
@@ -350,10 +528,6 @@ def preview(
         execution = (inputs, retirement_id) if action == "reset" and not stop else None
         return public, execution, suppressed
     except (ContractError, ValueError, OSError, RuntimeError) as error:
-        if (action == "init" and not getattr(args, "projects_root", None)
-                and isinstance(error, ContractError) and error.code == "toml-reader-unavailable"):
-            return {"status": "unverified", "blocked": False, "items": [], "reason": error.code,
-                    "nextStep": "Install the declared Python dependencies before inspecting or retiring registrations."}, None, set()
         return {"status": "blocked", "blocked": True, "items": [], "reason": getattr(error, "code", "unsafe-retirement-input"),
                 "nextStep": "Preserve existing files; check the selected physical paths and private evidence."}, None, set()
 
@@ -412,7 +586,7 @@ def print_report(payload: Mapping[str, Any]) -> None:
         detail = f"; ownership: {item['verification']}" if status == "dangling" else ""
         action = (item.get("action") or "preserve") if item["path"] in retiring else "preserve"
         print(f"- {item['path']!r}: {item['entry']!r}: {action} ({status}{detail})")
-    for error in report.get("errors", []):
+    for error in (*report.get("errors", []), *report.get("unverifiedConfigs", [])):
         print(f"- {error['path']!a}: {error['code']}: {error['reason']}")
     for overlap in report.get("directoryOverlaps", []):
         print(f"- {overlap['retirementPath']!r}: overlaps installation directory {overlap['installationTarget']!r}")

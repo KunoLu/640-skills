@@ -600,6 +600,41 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(batch.agents.read_bytes(), PROJECT_AGENTS_TEMPLATE.read_bytes())
                 self.assertEqual((other / "AGENTS.md").read_bytes(), other_agents)
 
+    def test_migration_blocks_skill_writes_inside_retained_graph(self):
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            graph = batch.root / "graft"
+            graph.mkdir()
+            (graph / "index.json").write_bytes(b'{"retained":true}\n')
+            skills = graph / "skills"
+            with mock.patch.dict(os.environ, batch.environment | {"AGENT_SKILLS_DIR": str(skills)}):
+                before = snapshot(base)
+                with self.assertRaises(ContractError) as planning:
+                    batch.plan(deployment_mode="init")
+                self.assertEqual(planning.exception.code, "scope-conflict")
+                self.assertEqual(snapshot(base), before)
+
+                output = batch.evidence / "deployment.json"
+                # Recreate the earlier producer's unguarded plan and apply.
+                with mock.patch("sbtd_deployment._require_skill_targets_outside_history"):
+                    manifest = batch.plan(deployment_mode="init")
+                    path, applied = batch.apply(manifest, "plan")
+                    context = batch.load(path, applied, output)
+                before = snapshot(base)
+                for action in (
+                    lambda: batch.load(path, applied, output),
+                    lambda: execute_migration_deployment(context),
+                ):
+                    with self.assertRaises(ContractError) as executing:
+                        action()
+                    self.assertEqual(executing.exception.code, "scope-conflict")
+                    self.assertEqual(snapshot(base), before)
+                    self.assertFalse(skills.exists())
+
     def test_project_only_seals_protection_for_retained_historical_data(self):
         with tempfile.TemporaryDirectory() as directory:
             batch = _Batch(Path(directory).resolve())
@@ -951,6 +986,65 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertFalse(unselected.exists())
             self.assertEqual({path: snapshot(path) for path in before}, before)
+
+    def test_zero_write_publication_rechecks_original_inputs_and_every_project_revision(self):
+        from onboard import native_git_argv, project_git_environment
+        from sbtd_deployment_smoke import run_project_smoke
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            sibling = legacy_project(base, "sibling")
+            roots = [batch.root, sibling]
+            mode = "init-projects"
+            with mock.patch.dict(os.environ, batch.environment):
+                def git(*args):
+                    subprocess.run(
+                        native_git_argv(batch.root, *args), env=project_git_environment(smoke=True),
+                        check=True, capture_output=True,
+                    )
+
+                git("init", "--quiet", "-b", "main")
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "base")
+                git("branch", "changed")
+                manifest = plan_migration(
+                    roots, batch.vault, "fixture", None,
+                    tool_versions=runtime_versions(), deployment_mode=mode,
+                )
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                raw = {path: path.read_bytes() for path in (manifest_path, apply_path)}
+                for changed in (manifest_path, apply_path, None):
+                    with self.subTest(changed=changed):
+                        output = batch.evidence / "deployment.json"
+                        context = load_deployment_context(
+                            manifest_path, apply_path, output, previous_path=None,
+                            mode=mode, roots=roots, hooks_authorized=False,
+                        )
+                        checked = []
+
+                        def change_after_later_smoke(root, *args, **kwargs):
+                            refs = run_project_smoke(root, *args, **kwargs)
+                            checked.append(root)
+                            if root == sibling:
+                                if changed is None:
+                                    git("symbolic-ref", "HEAD", "refs/heads/changed")
+                                else:
+                                    changed.write_bytes(raw[changed] + b"\n")
+                            return refs
+
+                        with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=change_after_later_smoke):
+                            refused, code = execute_migration_deployment(context)
+                        self.assertEqual(checked, roots)
+                        self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                        self.assertEqual(refused["operationResults"], [])
+                        self.assertIsNone(refused["deploymentEvidence"])
+                        self.assertFalse(output.exists())
+                        if changed is None:
+                            git("symbolic-ref", "HEAD", "refs/heads/main")
+                        else:
+                            self.assertEqual(changed.read_bytes(), raw[changed] + b"\n")
+                            changed.write_bytes(raw[changed])
 
     def test_deploy_rechecks_earlier_retained_tree_after_later_probe(self):
         from sbtd_deployment_smoke import run_project_smoke

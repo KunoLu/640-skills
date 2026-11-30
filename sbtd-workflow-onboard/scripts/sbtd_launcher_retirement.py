@@ -9,7 +9,7 @@ from typing import Any, Collection, Mapping, Sequence
 from onboard_contracts import ContractError
 from sbtd_migration_files import _canonical, _is_reparse, read_file, require_private_directory, snapshot_with_mode
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
-from sbtd_upgrade_paths import path_contains, paths_overlap, relative_to_directory, same_file_entry
+from sbtd_upgrade_paths import path_contains, paths_overlap, relative_to_directory, same_directory, same_file_entry
 
 _HOSTS = frozenset({"codex", "omp"})
 _HOME_SELECTORS = ("HOME", "USERPROFILE")
@@ -88,7 +88,7 @@ def retirement_source_context(host: str | None, home: Path, environ: Mapping[str
         profile, config_root = active["profile"], active["config_root"]
         assert isinstance(config_root, Path)
         context["OMP_PROFILE"] = profile if isinstance(profile, str) else ""
-        if profile is None and active["target"] != config_root / "agent" / "mcp.json":
+        if profile is None and not same_file_entry(active["target"], config_root / "agent" / "mcp.json"):
             context["PI_CODING_AGENT_DIR"] = str(active["agent_dir"])
             if value := environ.get("PI_PROFILE"):
                 context["PI_PROFILE"] = value
@@ -162,7 +162,8 @@ def launcher_domain_context(scope: Mapping[str, Any], environ: Mapping[str, str]
                     break
             else:
                 if (override := context.get("PI_CODING_AGENT_DIR", "")).strip():
-                    if Path(override).expanduser().absolute() != primary.parent:
+                    override_path = Path(override).expanduser().absolute()
+                    if str(override_path) != str(primary.parent) and not same_directory(primary.parent, override_path):
                         raise ContractError("launcher-scope-unproven", "the selected OMP override is not proven")
     expected = _domain_paths(host, home, context)
     if len(configs) != len(expected) or any(
@@ -247,6 +248,28 @@ def _scope_key(scope: Mapping[str, Any]) -> tuple[str, tuple[tuple[str, str], ..
     return scope["host"], tuple(sorted((row["role"], row["path"]) for row in scope["configs"]))
 
 
+def _same_scope(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    if left["host"] != right["host"] or len(left["configs"]) != len(right["configs"]):
+        return False
+    return all(
+        any(a["role"] == b["role"] and same_file_entry(Path(a["path"]), Path(b["path"])) for b in right["configs"])
+        for a in left["configs"]
+    )
+
+
+def bound_retirement_domains(
+    pairs: Sequence[Sequence[str]], *, environ: Mapping[str, str],
+) -> dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, Any]]:
+    """Load only explicitly supplied, independently completed retirement domains."""
+    receipts = {}
+    for pair in pairs:
+        proof = _completed_pair(pair, environ)
+        if any(_same_scope(proof, prior) for prior in receipts.values()):
+            raise ContractError("binding-violation", "bind one completed retirement pair per exact domain")
+        receipts[_scope_key(proof)] = proof
+    return receipts
+
+
 def _observe_domain(
     scope: Mapping[str, Any], environ: Mapping[str, str], *,
     launchers: Sequence[str], replacement_roots: Sequence[str],
@@ -325,35 +348,32 @@ def bind_launcher_retirements(
     projects: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """Seal exact selected scopes, live launchers, and independently completed receipts."""
-    targets = tuple(dict.fromkeys(targets))
+    # Windows Path equality folds distinct entries under case-sensitive parents.
+    targets = tuple(Path(name) for name in dict.fromkeys(map(str, targets)))
     live = [(target, paths) for target in targets if (paths := live_launchers(target))]
     if not live and not pairs:
         return []
-    scopes = {}
+    receipts = bound_retirement_domains(pairs, environ=environ)
+    scopes = {
+        key: {name: proof[name] for name in ("host", "configs", "context", "projects")}
+        for key, proof in receipts.items()
+    }
     for scope in selected:
         if scope["host"] not in _HOSTS:
             continue
-        home, context = launcher_domain_context(scope, environ)
-        active = retirement_source_context(scope["host"], home, context)
-        key = _scope_key(scope)
+        # A completed exact pair proves the source context for this selected
+        # config; no ambient account/override lookup may precede that match.
+        key = next((key for key, prior in scopes.items() if _same_scope(scope, prior)), _scope_key(scope))
         prior = scopes.get(key)
+        if key in receipts and scope.get("context") is None:
+            active = prior["context"]
+        else:
+            home, context = launcher_domain_context(scope, environ)
+            active = retirement_source_context(scope["host"], home, context)
         if prior is not None and prior["context"] != active:
             raise ContractError("launcher-scope-unproven", "a selected launcher domain has conflicting contexts")
         roots = set(prior["projects"] if prior is not None else ()) | set(scope["projects"])
-        scopes[key] = {**scope, "context": active, "projects": sorted(roots)}
-    receipts = {}
-    for pair in pairs:
-        proof = _completed_pair(pair, environ)
-        key = _scope_key(proof)
-        if key in receipts:
-            raise ContractError("binding-violation", "bind one completed retirement pair per exact domain")
-        receipts[key] = proof
-        prior = scopes.get(key)
-        if prior is not None and prior["context"] != proof["context"]:
-            raise ContractError("launcher-scope-unproven", "the selected live domain differs from its retirement context")
-        roots = set(prior["projects"] if prior is not None else ()) | set(proof["projects"])
-        scopes[key] = {name: proof[name] for name in ("host", "configs", "context")}
-        scopes[key]["projects"] = sorted(roots)
+        scopes[key] = {**(prior if prior is not None else scope), "context": active, "projects": sorted(roots)}
     for scope in scopes.values():
         scope["projects"] = sorted(set(scope["projects"]) | set(projects))
     # Either released onboarding writer could have used any selected Skills tree.

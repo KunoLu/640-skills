@@ -1517,7 +1517,8 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(receipt["payload"]["status"], "complete")
         executor = receipt["payload"]["executor"]
         self.assertTrue(executor["isolated"])
-        self.assertTrue(str(executor["runner"]).startswith(str(vault / "self")))
+        checksum = plan["payload"]["baseline"]["source"]["state"]["checksum"]
+        self.assertEqual(Path(executor["runner"]), vault / "self" / f"package-{checksum}" / "scripts/sbtd_upgrade.py")
         self.assertEqual(
             (target / "SKILL.md").read_text(encoding="utf-8"), "isolated\n"
         )

@@ -52,6 +52,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.env["FAKE_PROJECT_ROOT_JSON"] = json.dumps(str(self.project_root))
         self.write_fake_python()
         self.write_executable(self.bin_dir / "codex", '#!/bin/sh\n[ "$1 $2" = "mcp list" ]\n')
+        self.write_executable(self.bin_dir / "claude", '#!/bin/sh\nexit 99\n')
+        self.write_executable(self.bin_dir / "omp", '#!/bin/sh\nexit 99\n')
 
     def write_executable(self, path: Path, body: str) -> None:
         path.write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
@@ -94,9 +96,12 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             if [ "$1" = "-" ]; then
               exec "$REAL_PYTHON" "$@"
             fi
-            if { [ "$1" = "-B" ] || [ "$1" = "-IB" ]; } && [ "$2" = "-" ]; then
+            if [ "$1" = "-IB" ]; then
               printf '%s\n' "$*" >> "$FAKE_ONBOARD_CAPABILITY_LOG"
-              if [ "$1" = "-B" ] && [ -n "${FAKE_MCP_TOML_READERS:-}" ]; then
+              exec "$REAL_PYTHON" "$@"
+            fi
+            if [ "$1" = "-B" ] && [ "$2" = "-" ]; then
+              if [ -n "${FAKE_MCP_TOML_READERS:-}" ]; then
                 with_toml_readers "$@"
               fi
               exec "$REAL_PYTHON" "$@"
@@ -353,12 +358,18 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             (False, "upgrade", ("--phase=authorize-link", *upgrade, "--host", "fixture",
                                 "--skill-path", str(self.root), "--target-path", str(self.project_root))),
             (False, "recovery", ("--phase=apply", *upgrade, "--confirm-recovery", "fixture")),
+            (False, "upgrade", ("--phase", "verify", "--phase=apply", *upgrade)),
+            (False, "recovery", ("--phase=plan", "--upgrade-plan", document, "--upgrade-receipt", document,
+                                 f"--output={document}")),
             (True, "migration", ("--phase=verify", *verify)),
-            (True, "migration", ("--phase", "cleanup", *verify, "--verification", document)),
+            (False, "migration", ("--phase", "cleanup", *verify, "--verification", document,
+                                  "--confirm-cleanup", "fixture")),
             (True, "upgrade", ("--phase", "verify", *upgrade)),
             (True, "recovery", ("--phase=plan", "--manifest", document)),
-            (True, "cleanup-legacy", ("--phase", "plan", *selected)),
-            (True, "cleanup-legacy", ("--phase=apply", *upgrade, "--confirm-cleanup", "fixture")),
+            (False, "cleanup-legacy", ("--phase", "plan", *selected)),
+            (False, "cleanup-legacy", ("--phase=apply", *upgrade, "--confirm-cleanup", "fixture")),
+            (False, "cleanup-legacy", ("--phase", "rollback", *upgrade, "--cleanup-receipt", document,
+                                       "--confirm-cleanup", "fixture")),
             (True, "migration", ("--phase=reconcile", "--help")),
         )
         for allowed, mode, args in cases:
@@ -373,12 +384,69 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     self.assertIn("not compatible with this action", completed.stderr)
                     self.assertFalse(self.log_path.exists())
 
-        # The same reconcile request can reach a compatible source's CLI.
-        _, mode, args = cases[2]
-        self.log_path.unlink(missing_ok=True)
-        completed = self.run_workflow_mode(mode, *args, powershell=powershell)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(self.modes(), [mode])
+        # An updated entrypoint alone must not make an older cleanup writer eligible.
+        (source / "scripts/onboard.py").write_bytes((SOURCE_ROOT / "scripts/onboard.py").read_bytes())
+        for mode, module, args in (
+            ("migration", "sbtd_migration.py", ("--phase", "cleanup", *verify, "--verification", document)),
+            ("cleanup-legacy", "sbtd_cleanup_legacy.py", ("--phase=apply", *upgrade, "--confirm-cleanup", "fixture")),
+        ):
+            with self.subTest(mixed=mode):
+                (source / "scripts" / module).write_text("def old_writer(): pass\n", encoding="utf-8")
+                self.log_path.unlink(missing_ok=True)
+                completed = self.run_workflow_mode(mode, *args, source_root=source, powershell=powershell)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("not compatible with this action", completed.stderr)
+                self.assertFalse(self.log_path.exists())
+
+        # Compatible Onboard receives the same commands unchanged, including cleanup.
+        for allowed, mode, args in cases:
+            if allowed or (mode != "cleanup-legacy" and mode != "migration"):
+                continue
+            with self.subTest(current_mode=mode, args=args):
+                self.log_path.unlink(missing_ok=True)
+                completed = self.run_workflow_mode(mode, *args, powershell=powershell)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(self.modes(), [mode])
+
+    def assert_current_validator_handles_cleanup(
+        self, powershell: tuple[str, dict[str, str]] | None = None,
+    ) -> None:
+        from tests.test_sbtd_cleanup_legacy import require_private_directory
+
+        env = self.env if powershell is None else powershell[1]
+        self.write_executable(
+            self.bin_dir / ("python3" if powershell is None else "python"),
+            '#!/bin/sh\nexec "$REAL_PYTHON" "$@"\n',
+        )
+        config = Path(env["HOME"]) / ".claude.json"
+        original = b'{"mcpServers":{"gitnexus":{"command":"gitnexus"},"browser":{"command":"npx"}}}'
+        config.write_bytes(original)
+        vault = require_private_directory(self.root / "cleanup-vault", create=True)
+        planned = self.run_workflow_mode(
+            "cleanup-legacy", "--phase", "plan", "--projects-root", str(self.project_root),
+            "--backup-root", str(vault), "--global-skills-dir", str(self.root / "skills"), "--json",
+            powershell=powershell,
+        )
+        self.assertEqual(planned.returncode, 0, planned.stderr or planned.stdout)
+        plan = json.loads(planned.stdout)
+        self.assertEqual(plan["status"], "planned")
+        self.assertEqual(config.read_bytes(), original)
+        args = ("--phase=apply", "--plan", plan["cleanup_legacy"]["plan_path"], "--json")
+        refused = self.run_workflow_mode("cleanup-legacy", *args, powershell=powershell)
+        self.assertEqual((refused.returncode, json.loads(refused.stdout)["status"]), (2, "blocked"))
+        self.assertEqual(config.read_bytes(), original)
+        applied = self.run_workflow_mode(
+            "cleanup-legacy", *args, "--confirm-cleanup", plan["plan_id"], powershell=powershell,
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr or applied.stdout)
+        self.assertEqual(json.loads(applied.stdout)["status"], "cleaned")
+        self.assertEqual(json.loads(config.read_bytes()), {"mcpServers": {"browser": {"command": "npx"}}})
+
+    def test_bash_forwards_confirmed_cleanup_to_current_validator(self) -> None:
+        self.assert_current_validator_handles_cleanup()
+
+    def test_powershell_forwards_confirmed_cleanup_to_current_validator(self) -> None:
+        self.assert_current_validator_handles_cleanup(self.powershell_fake_onboard_environment())
 
     def test_bash_gates_workflows_by_phase_and_probe(self) -> None:
         self.assert_workflow_source_gate()
@@ -594,6 +662,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     "MCP configuration skipped by --no-mcp.", completed.stdout
                 )
                 modes = self.modes()
+                self.assertLess(modes.index("plan"), modes.index("check"))
                 if dry_run:
                     self.assertNotIn(action, modes)
                     self.assertIn("Dry run: skipped onboard reset writes.", completed.stdout)
@@ -1175,7 +1244,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 """
                 #!/bin/sh
                 if [ "$1" = "-" ]; then exec "$REAL_PYTHON" "$@"; fi
-                if { [ "$1" = "-B" ] || [ "$1" = "-IB" ]; } && [ "$2" = "-" ]; then exec "$REAL_PYTHON" "$@"; fi
+                if [ "$1" = "-IB" ] || { [ "$1" = "-B" ] && [ "$2" = "-" ]; }; then
+                  exec "$REAL_PYTHON" "$@"
+                fi
                 case "$2" in
                   check|check-projects|check-agent-cli|plan) exec "$REAL_PYTHON" "$@" ;;
                   *) : > "$MUTATION_LOG"; exit 99 ;;
@@ -1337,6 +1408,87 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             runtime, environment, action="reset", global_skills_dir=skills,
         )
         self.assert_reset_overlap_blocked(completed, config)
+
+    def assert_init_checks_launcher_before_optional_writes(self, run, environment) -> None:
+        skills = self.root / "selected-skills"
+        launcher = skills / "sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"Inert rc.2 launcher fixture; do not start.\n")
+        config = Path(environment["HOME"]) / ".codex/config.toml"
+        config.parent.mkdir()
+        registration = (
+            '[mcp_servers.fixture]\ncommand = "python"\nargs = '
+            + json.dumps([str(launcher), "mcp"]) + "\n"
+        ).encode()
+        config.write_bytes(registration)
+        environment.update(CODEX_HOME=str(config.parent), FAKE_RESET_REAL_PLAN="1")
+        (self.state_dir / "playwright-applicable").touch()
+
+        result = run(global_skills_dir=skills, no_mcp=False, user_input="1\n")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Refusing to withdraw", result.stderr)
+        self.assertEqual(self.modes(), ["check-agent-cli", "check-projects", "plan"])
+        self.assertFalse((self.state_dir / "agent").exists())
+        self.assertEqual(config.read_bytes(), registration)
+        self.assertTrue(launcher.is_file())
+        self.assertFalse((self.project_root / ".gitignore").exists())
+
+        # A valid installed shell is not in the init replacement set.
+        (launcher.parents[1] / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\n")
+        result = run(global_skills_dir=skills)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("install-playwright-cli", self.modes())
+        self.assertEqual(config.read_bytes(), registration)
+        self.assertTrue(launcher.is_file())
+
+    def test_bash_init_checks_launcher_before_optional_writes(self) -> None:
+        self.assert_init_checks_launcher_before_optional_writes(self.run_installer, self.env)
+
+    def test_powershell_init_checks_launcher_before_optional_writes(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_init_checks_launcher_before_optional_writes(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+            environment,
+        )
+
+    def assert_claude_menu_checks_selected_destination(self, run, environment) -> None:
+        skills = self.root / "skills"
+        domain = skills / "diagnosing-bugs" / "claude"
+        domain.mkdir(parents=True)
+        config = domain / ".claude.json"
+        environment["CLAUDE_CONFIG_DIR"] = str(domain)
+        marker = self.root / "claude-mcp-write"
+        environment["CLAUDE_MCP_LOG"] = str(marker)
+        self.write_executable(
+            self.bin_dir / "claude",
+            '#!/bin/sh\nif [ "$1 $2" = "mcp add" ]; then : > "$CLAUDE_MCP_LOG"; fi\nexit 0\n',
+        )
+        for state in ("npm", "agent"):
+            (self.state_dir / state).touch()
+        for action in ("init", "reset"):
+            with self.subTest(action=action):
+                result = run(action=action, platform="claude", global_skills_dir=skills,
+                             no_mcp=False, user_input="1\n")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(repr(str(config)), result.stdout + result.stderr)
+                self.assertIn("overlaps installation", result.stdout + result.stderr)
+                self.assertFalse(marker.exists())
+                self.assertFalse(config.exists())
+
+        (domain.parent / "SKILL.md").write_bytes(b"---\nname: diagnosing-bugs\n---\n")
+        result = run(platform="claude", global_skills_dir=skills, no_mcp=False, user_input="1\n")
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertTrue(marker.is_file())
+
+    def test_bash_claude_menu_checks_selected_destination(self) -> None:
+        self.assert_claude_menu_checks_selected_destination(self.run_installer, self.env)
+
+    def test_powershell_claude_menu_checks_selected_destination(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_claude_menu_checks_selected_destination(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+            environment,
+        )
 
     def menu_overlap_fixture(
         self, environment: dict[str, str], name: str = "diagnosing-bugs",
@@ -1648,6 +1800,49 @@ exit $LASTEXITCODE
         self.assertIn("init", self.modes())
         self.assertNotIn("check-projects", self.modes())
 
+    def assert_init_observes_missing_toml_reader_without_write(self, run, environment) -> None:
+        marker, config = self.codex_toml_reader_fixture(environment, "none")
+        config.parent.mkdir()
+        original = b'[mcp_servers.operator]\ncommand = "keep"\n'
+        config.write_bytes(original)
+        # Real check uses the fixture-only PATH when masking TOML readers.
+        # Model an existing RTK with read-only probes; never accept an install.
+        self.write_executable(
+            self.state_dir / "rtk",
+            '#!/bin/sh\ncase "$*" in\n'
+            '  --version) printf "rtk 0.1.0\\n" ;;\n'
+            '  gain) printf "Fixture statistics\\n" ;;\n'
+            '  *) exit 99 ;;\nesac\n',
+        )
+        for rootless in (True, False):
+            with self.subTest(rootless=rootless):
+                self.log_path.unlink(missing_ok=True)
+                completed = run(rootless=rootless, no_mcp=True)
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                self.assertIn("Legacy retirement: unverified", completed.stdout)
+                self.assertIn("toml-reader-unavailable", completed.stdout)
+                self.assertFalse(marker.exists())
+                self.assertEqual(config.read_bytes(), original)
+                self.assertIn("init", self.modes())
+                self.assertNotIn("install-rtk", self.modes())
+
+        hooks = config.with_name("hooks.json")
+        hooks.write_bytes(b"{")
+        blocked = run(rootless=True, no_mcp=True)
+        self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+        self.assertIn("invalid-config", blocked.stdout)
+        self.assertEqual(hooks.read_bytes(), b"{")
+        hooks.unlink()
+
+        completed = run(rootless=True, action="reset", no_mcp=True)
+        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+        self.assertIn("toml-reader-unavailable", completed.stdout)
+        self.assertFalse(marker.exists())
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_bash_init_observes_missing_toml_reader_without_write(self) -> None:
+        self.assert_init_observes_missing_toml_reader_without_write(self.run_installer, self.env)
+
     def test_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
         marker, config = self.codex_toml_reader_fixture(self.env, "none")
         result = self.run_installer(no_mcp=False, user_input="1\n", cwd=self.project_root)
@@ -1923,6 +2118,7 @@ exit $LASTEXITCODE
         global_agents_path: Path | None = None,
         rootless: bool = False,
         skip_project_agents: bool = True,
+        platform: str = "codex",
     ) -> subprocess.CompletedProcess[str]:
         if projects_only:
             scope = ["-InitProjects", str(self.project_root)]
@@ -1944,7 +2140,7 @@ exit $LASTEXITCODE
                 "-SourceRoot",
                 str(source_root),
                 "-Platform",
-                "codex",
+                platform,
                 *scope,
                 *(["-SkipProjectAgents"] if skip_project_agents else []),
                 *(["-NoMcp"] if no_mcp else []),
@@ -1992,8 +2188,7 @@ exit $LASTEXITCODE
                     "MCP configuration skipped by -NoMcp.", completed.stdout
                 )
                 modes = self.modes()
-                if action == "reset":
-                    self.assertLess(modes.index("plan"), modes.index("check"))
+                self.assertLess(modes.index("plan"), modes.index("check"))
                 if dry_run:
                     self.assertNotIn(action, modes)
                     self.assertIn("Dry run: skipped onboard reset writes.", completed.stdout)
@@ -2103,6 +2298,13 @@ exit $LASTEXITCODE
     def test_powershell_rootless_codex_needs_no_toml_reader_without_mcp_write(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
         self.assert_rootless_without_toml_reader(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+            environment,
+        )
+
+    def test_powershell_init_observes_missing_toml_reader_without_write(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_init_observes_missing_toml_reader_without_write(
             lambda **options: self.run_powershell_installer(runtime, environment, **options),
             environment,
         )

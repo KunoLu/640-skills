@@ -36,6 +36,8 @@ from sbtd_migration_legacy import (
 )
 from sbtd_project import TaskDataError
 
+INSTALLER_WRITE_CONTRACT = 1
+
 _PACKAGE = Path(__file__).resolve().parents[1]
 _ABSENT = {"type": "absent", "checksum": None}
 _LINEAGE_DOCUMENT = _PACKAGE / "assets" / "runtime-lineage.json"
@@ -788,6 +790,7 @@ def _require_runtime_lineage(
     cleanup: Mapping[str, Any] | None = None,
     previous_package: Path | None = None,
     for_recovery: bool = False,
+    excluded_cleanup: Collection[Path] = (),
 ) -> bool:
     """Consume one signed predecessor only for its paired successor.
 
@@ -882,8 +885,14 @@ def _require_runtime_lineage(
             "a predecessor runtime requires a complete matching apply receipt",
         )
     latest = dict(results)
+    excluded_ids = {
+        operation["resource_id"] for operation in _operations(manifest)
+        if operation["phase"] == "cleanup" and Path(operation["target"]) in excluded_cleanup
+    } if excluded_cleanup else set()
     for stage in (deployment, cleanup):
         for resource_id, outcome in _result_index(stage).items():
+            if stage is cleanup and resource_id in excluded_ids:
+                continue  # Unknown effects confer no authority over that resource.
             if outcome.get("before") is None or outcome.get("after") is None:
                 _fail(
                     "lineage-conflict",
@@ -1085,10 +1094,18 @@ def _validate_context(
     current_versions = runtime_versions()
     legacy_operations = _legacy_deploy_operations(manifest)
     observe_archive = readonly_legacy and bool(legacy_operations)
-    historical_targets = {Path(operation["target"]) for operation in legacy_operations} if observe_archive else ()
+    historical_targets = {Path(operation["target"]) for operation in legacy_operations} if observe_archive else set()
+    if observe_archive and historical_ignore_issues is not None:
+        # Prove edited historical ignore files from their retained originals,
+        # not the live post-state that verification reports separately.
+        historical_targets.update(
+            Path(operation["target"]) for operation in _operations(manifest)
+            if operation["phase"] == "apply" and operation["owner_kind"] == "gitignore"
+        )
     archived_package = None
     archived_no_touch_package = None
     archive_references: dict[str, Mapping[str, Any]] = {}
+    excluded_cleanup = frozenset(map(Path, contracts._cleanup_recovery_exclusions(cleanup))) if cleanup_only and for_recovery else frozenset()
     if not observe_archive and (previous_package is not None or sealed_versions != current_versions):
         recovering_archive = _require_runtime_lineage(
             manifest,
@@ -1100,6 +1117,7 @@ def _validate_context(
             cleanup=cleanup,
             previous_package=previous_package,
             for_recovery=for_recovery,
+            excluded_cleanup=excluded_cleanup,
         )
         if recovering_archive:
             from sbtd_migration_plan import _inherited_agents_package
@@ -1145,10 +1163,15 @@ def _validate_context(
         source_ref, head = _project_revision(root)
         if (source_ref, head) != (project["source_ref"], project["head"]):
             _fail("revision-conflict", "a project revision changed after planning")
+    def excluded(path: Path) -> bool:
+        return any(path.is_relative_to(root) for root in excluded_cleanup)
+
     # D7 observes historical targets individually. Their live inode state
     # cannot invalidate authenticated evidence or hide unrelated observations.
     for operation in () if observe_archive else _operations(manifest):
         target = Path(operation["target"])
+        if excluded(target):
+            continue
         state = snapshot(target)
         metadata = target.lstat() if state["type"] != "absent" else None
         if metadata is not None:
@@ -1161,6 +1184,8 @@ def _validate_context(
                     "managed resources have ambiguous physical ownership",
                 )
     checked_archive: set[str] = set()
+    sources = _source_backup_paths(manifest) if excluded_cleanup else {}
+
     def resolve_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
         if archive_references.get(reference["path"]) == reference:
             if previous_package is not None and reference["path"] not in checked_archive:
@@ -1171,6 +1196,16 @@ def _validate_context(
                 _check_reference({"path": str(retained), "state": reference["state"]}, 3)
                 checked_archive.add(reference["path"])
             return reference
+        source = Path(reference["path"])
+        if excluded(source):
+            # Revalidate declaration data from its exact retained original.
+            # Never inspect or infer ownership from the unresolved live tree.
+            for path, backup in sources.items():
+                if source.is_relative_to(path):
+                    retained_ref = {"path": str(backup / source.relative_to(path)), "state": reference["state"]}
+                    _check_reference(retained_ref, 3)
+                    return retained_ref
+            _fail("original-unavailable", "an unresolved cleanup source lacks its declared private original", 3)
         return _original_reference(
             reference, manifest, previous, deployment, cleanup,
             historical_targets=historical_targets,
@@ -1211,6 +1246,7 @@ def _validate_context(
         followup_issues=followup_issues,
         historical_limits=historical_limits,
         historical_ignore_issues=historical_ignore_issues if observe_archive else None,
+        retained_cleanup_targets=excluded_cleanup,
     )
     return tuple(no_touch_references)
 
@@ -2206,6 +2242,12 @@ def _cleanup_resource(
         )
         try:
             result["after"] = snapshot(target)
+            if transition_effect is not None and result["after"] == before and before["type"] == "directory":
+                from sbtd_cleanup_upgrade import check_cleanup_tree
+
+                # After an attempted vendor write, equal primary bytes alone
+                # cannot establish that its live directory stayed unchanged.
+                check_cleanup_tree(target, before, transition_effect["permissions_before"])
         except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
             result["after"] = None
         result["error"] = (
@@ -2400,7 +2442,9 @@ def _cleanup_transition_effects(
                 _fail("state-conflict", "a vendor cleanup target changed during the transition preview")
             action = "vendor-uninstall"
         if before["type"] != "absent" and action != "already-complete":
-            permissions = observe_cleanup_tree(Path(target), before)
+            permissions = observe_cleanup_tree(
+                Path(target), before, for_withdrawal=True, for_vendor=action == "vendor-uninstall",
+            )
         effects.append({
             "resource_id": rid, "target": target, "operation_ids": sorted(op["operation_id"] for op in group),
             "before": before, "after": _ABSENT, "action": action, "vendor_digest": vendor_digest,
@@ -2415,8 +2459,8 @@ def _cleanup_transition_preview(transition: Mapping[str, Any]) -> tuple[dict[str
         "mode": "migration", "phase": "cleanup", "status": "blocked",
         "manifest_id": payload["manifest_id"], "verification_id": payload["verification_id"],
         "projects": [],
-        "reason": "The retained package transition requires independent confirmation.",
-        "nextStep": "Review the private JSON effects and supply both --confirm-cleanup and --confirm-cleanup-transition.",
+        "reason": "The retained package transition requires independent confirmation; native replay is checked before removal.",
+        "nextStep": "Review the private effects and supply both --confirm-cleanup and --confirm-cleanup-transition. A failed native rehearsal leaves the live originals in place.",
         "migration": {"cleanup_transition": transition},
     }, "migration_envelope"), 2
 
@@ -2709,7 +2753,7 @@ def _cleanup_migration(
     transition_originals: dict[str, Mapping[str, Any]] = {}
     checkpoint = None
 
-    def check_transition_tree_states() -> None:
+    def check_transition_tree_states(*, for_publication: bool) -> None:
         from sbtd_cleanup_upgrade import check_cleanup_original, check_cleanup_tree
 
         for rid, effect in transition_effects.items():
@@ -2720,14 +2764,19 @@ def _cleanup_migration(
                 _check_reference({"path": str(target), "state": outcome["after"]})
                 if proof is not None:
                     check_cleanup_original(outcome["backup_ref"], proof, private_root=vault)
+            elif for_publication:
+                if outcome is not None and outcome["backup_ref"] is not None:
+                    check_cleanup_original(outcome["backup_ref"], proof, private_root=vault)
             elif proof is None:
                 _check_reference({"path": str(target), "state": effect["before"]})
             else:
-                check_cleanup_tree(target, effect["before"], proof)
+                check_cleanup_tree(
+                    target, effect["before"], proof, for_withdrawal=True, for_vendor=effect["action"] == "vendor-uninstall",
+                )
                 if rid in transition_originals:
                     check_cleanup_original(transition_originals[rid], proof, private_root=vault)
 
-    def last_cleanup_gate() -> None:
+    def last_cleanup_gate(*, for_publication: bool = False) -> None:
         nonlocal deployment_only_inputs
         _require_reconciliation_provenance(
             manifest, deployment, previous_package=previous_package
@@ -2756,7 +2805,7 @@ def _cleanup_migration(
 
         _refresh_followup_retirement(manifest)
         if transition_effects:
-            check_transition_tree_states()
+            check_transition_tree_states(for_publication=for_publication)
 
     last_cleanup_gate()
     if package_transition is not None:
@@ -2856,7 +2905,10 @@ def _cleanup_migration(
             if isinstance(error, contracts.ContractError) and error.exit_code == 3
             else 5
         )
-        global_error = "cleanup resource execution failed"
+        global_error = (
+            str(error) if transition is not None and isinstance(error, contracts.ContractError)
+            and error.code == "tree-permissions-unproven" else "cleanup resource execution failed"
+        )
     projects = _cleanup_projects(
         manifest, verification, results, previous, global_error
     )
@@ -2909,7 +2961,7 @@ def _cleanup_migration(
 
     receipt = seal_receipt()
     try:
-        last_cleanup_gate()
+        last_cleanup_gate(for_publication=True)
         if deployment_only_inputs:
             payload["deployment_only_inputs"] = deployment_only_inputs
         else:

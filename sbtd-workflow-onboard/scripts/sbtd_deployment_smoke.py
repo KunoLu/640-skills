@@ -82,6 +82,17 @@ def require_project_git_scopes(roots: Iterable[Path]) -> None:
             _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
 
 
+def require_project_smoke_revisions(projects: Iterable[Mapping[str, Any]]) -> None:
+    """Recheck every sealed revision after the last project smoke."""
+    from sbtd_migration import _project_revision
+
+    for project in projects:
+        root = Path(project["root"])
+        require_project_git_scopes((root,))
+        if _project_revision(root) != (project["source_ref"], project["head"]):
+            _fail("revision-conflict", "a selected project revision changed before evidence publication")
+
+
 def require_project_smoke_roots(roots: Iterable[Path]) -> None:
     """Reject a selected HOME project before any smoke or deployment writes."""
     from sbtd_upgrade_paths import same_directory

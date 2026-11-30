@@ -73,6 +73,7 @@ from sbtd_migration_files import (
     _canonical,
     _preflight_posix_tree_permissions,
     _replay_posix_tree_permissions,
+    _require_absent_cleanup_destination,
     _require_plain_posix_permissions,
     _restore_posix_directory,
     _snapshot_posix_tree_permissions,
@@ -566,23 +567,27 @@ def set_cleanup_transition_state(
     return {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}
 
 
-def observe_cleanup_tree(target: Path, state: Mapping[str, Any]) -> dict[str, Any]:
+def observe_cleanup_tree(
+    target: Path, state: Mapping[str, Any], *, for_withdrawal: bool = False, for_vendor: bool = False,
+) -> dict[str, Any]:
     if os.name == "nt":
         from sbtd_windows_cleanup_tree import observe_tree
 
-        current, permissions = observe_tree(target)
-        kind = "windows-dacl"
+        current, permissions = observe_tree(target, for_withdrawal=for_withdrawal, for_vendor=for_vendor)
+        proof = {"kind": "windows-dacl", "entries": permissions}
     else:
-        current, permissions = _snapshot_posix_tree_permissions(target)
-        kind = "posix-mode-owner"
+        current, permissions, provenance = _snapshot_posix_tree_permissions(target, for_withdrawal=for_withdrawal)
+        proof = {"kind": "posix-mode-owner", "entries": permissions, "provenance": provenance}
     if current != state:
         _fail("state-conflict", "cleanup bytes changed during permission observation")
-    return {"kind": kind, "entries": permissions}
+    return proof
 
 
-def check_cleanup_tree(target: Path, state: Mapping[str, Any], proof: Mapping[str, Any]) -> None:
-    if observe_cleanup_tree(target, state) != proof:
-        _fail("state-conflict", "cleanup directory owner, mode or native access changed after preview")
+def check_cleanup_tree(
+    target: Path, state: Mapping[str, Any], proof: Mapping[str, Any], *, for_withdrawal: bool = False, for_vendor: bool = False,
+) -> None:
+    if observe_cleanup_tree(target, state, for_withdrawal=for_withdrawal, for_vendor=for_vendor) != proof:
+        _fail("state-conflict", "cleanup directory owner, mode or native metadata changed after preview")
 
 
 def _private_posix_original_path(path: Path, private_root: Path) -> Path:
@@ -609,7 +614,7 @@ def check_cleanup_original(
         check_original(backup_ref, proof["entries"], private_root=private_root)
     elif os.name == "posix" and proof["kind"] == "posix-mode-owner":
         path = _private_posix_original_path(Path(backup_ref["path"]), private_root)
-        if _snapshot_posix_tree_permissions(path) != (backup_ref["state"], proof["entries"]):
+        if _snapshot_posix_tree_permissions(path) != (backup_ref["state"], proof["entries"], proof["provenance"]):
             _fail("preservation-failed", "the private pre-cleanup original bytes or permissions changed", exit_code=3)
     else:
         _fail("tree-permissions-unproven", "the pre-cleanup permission evidence is not native to this platform")
@@ -625,7 +630,7 @@ def create_cleanup_original(
         original = create_original(target, destination, state, proof["entries"], private_root=private_root)
     else:
         destination = _private_posix_original_path(destination, private_root)
-        _preflight_posix_tree_permissions(target, proof["entries"], plain_permissions=True)
+        _preflight_posix_tree_permissions(target, proof["entries"], provenance=proof["provenance"])
         original = backup_reference(
             {"path": str(target), "state": state}, destination, private_root=private_root, require_absent=True,
         )
@@ -650,26 +655,37 @@ def remove_cleanup_tree(
 
 def restore_cleanup_tree(
     backup_ref: Mapping[str, Any], target: Path, proof: Mapping[str, Any],
-    *, scope: Path, private_root: Path, before_publish: Callable[[], None],
+    *, scope: Path, private_root: Path, before_publish: Callable[[], None], on_commit: Callable[[str], None],
 ) -> None:
-    target = _target_in_scope(target, scope)
     check_cleanup_original(backup_ref, proof, private_root=private_root)
-    if snapshot(target)["type"] != "absent":
-        raise FileExistsError("the cleanup recovery destination is occupied")
+    _require_absent_cleanup_destination(target)
+    try:
+        target = _target_in_scope(target, scope)
+    except ContractError:
+        _require_absent_cleanup_destination(target)
+        raise
     if os.name == "nt":
         from sbtd_windows_cleanup_tree import restore_tree
 
-        restore_tree(backup_ref, target, proof["entries"], private_root=private_root, before_publish=before_publish)
+        restore_tree(
+            backup_ref, target, proof["entries"], private_root=private_root, before_publish=before_publish, on_commit=on_commit,
+        )
     else:
-        _restore_posix_directory(backup_ref, target, proof["entries"], before_publish=before_publish)
+        _restore_posix_directory(
+            backup_ref, target, proof["entries"], before_publish=before_publish, on_commit=on_commit,
+            provenance=proof["provenance"],
+        )
 
 
 def check_restored_cleanup_tree(
-    target: Path, backup_ref: Mapping[str, Any], proof: Mapping[str, Any], *, private_root: Path,
+    target: Path, backup_ref: Mapping[str, Any], proof: Mapping[str, Any], *,
+    private_root: Path, expected_identity: str,
 ) -> None:
     if os.name == "nt" and proof["kind"] == "windows-dacl":
         from sbtd_windows_cleanup_tree import check_restored
 
-        check_restored(target, backup_ref, proof["entries"], private_root=private_root)
-    else:
-        check_cleanup_tree(target, backup_ref["state"], proof)
+        check_restored(target, backup_ref, proof["entries"], private_root=private_root, expected_identity=expected_identity)
+    elif _snapshot_posix_tree_permissions(target, expected_identity=expected_identity) != (
+        backup_ref["state"], proof["entries"], proof["provenance"],
+    ):
+        _fail("state-conflict", "the previously restored cleanup directory bytes or permissions changed")

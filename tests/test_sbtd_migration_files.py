@@ -1638,25 +1638,29 @@ def _powershell_acl_proven(path: Path) -> bool:
 
 class WindowsRetirementDigestTests(unittest.TestCase):
     def test_semantic_digest_binds_order_flags_and_protection_not_offsets_or_slack(self):
+        from sbtd_retirement_permissions import _pack_file_permissions
+
         sid = bytes.fromhex("010100000000000512000000")
         allow = struct.pack("<BBHI", 0, 0, 20, 0x1F01FF) + sid
         deny = struct.pack("<BBHI", 1, 0, 20, 0x10) + sid
 
-        def descriptor(first, second, *, control=0x9404, gap=b"", slack=b""):
+        def evidence(first, second, *, control=0x9404, gap=b"", slack=b"", attributes=0x20):
             acl = struct.pack("<BBHHH", 2, 0, 48 + len(slack), 2, 0) + first + second + slack
-            return (
+            return _pack_file_permissions(attributes, (
                 struct.pack("<BBHIIII", 1, 0, control, 20, 32, 0, 44 + len(gap))
                 + sid + sid + gap + acl
-            )
+            ))
 
-        baseline = windows_permissions_digest(descriptor(allow, deny))
-        self.assertEqual(baseline, windows_permissions_digest(descriptor(allow, deny, gap=b"\0" * 4, slack=b"\0" * 4)))
-        self.assertNotEqual(baseline, windows_permissions_digest(descriptor(deny, allow)))
-        self.assertNotEqual(baseline, windows_permissions_digest(descriptor(allow, deny, control=0x8404)))
+        baseline = windows_permissions_digest(evidence(allow, deny))
+        self.assertEqual(baseline, windows_permissions_digest(evidence(allow, deny, gap=b"\0" * 4, slack=b"\0" * 4)))
+        self.assertNotEqual(baseline, windows_permissions_digest(evidence(deny, allow)))
+        self.assertNotEqual(baseline, windows_permissions_digest(evidence(allow, deny, control=0x8404)))
+        self.assertNotEqual(baseline, windows_permissions_digest(evidence(allow, deny, attributes=0x22)))
         inherited = allow[:1] + b"\x10" + allow[2:]
-        self.assertNotEqual(baseline, windows_permissions_digest(descriptor(inherited, deny)))
+        self.assertNotEqual(baseline, windows_permissions_digest(evidence(inherited, deny)))
         with self.assertRaisesRegex(ContractError, "absent DACL"):
-            windows_permissions_digest(struct.pack("<BBHIIII", 1, 0, 0x8000, 0, 0, 0, 0))
+            raw = struct.pack("<BBHIIII", 1, 0, 0x8000, 0, 0, 0, 0)
+            windows_permissions_digest(_pack_file_permissions(0x20, raw))
 
 
 def _approved_windows_file(path: Path, raw: bytes) -> dict:
@@ -1665,6 +1669,17 @@ def _approved_windows_file(path: Path, raw: bytes) -> dict:
         "expected_windows_identity": windows_file_identity(path),
         "expected_windows_mode": stat.S_IMODE(path.lstat().st_mode),
     }
+
+
+def _set_test_windows_attributes(path: Path, attributes: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    setter = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
+    setter.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
+    setter.restype = wintypes.BOOL
+    if not setter(str(path), attributes):
+        raise ctypes.WinError()
 
 
 def _set_test_windows_ea(handle):
@@ -1682,6 +1697,65 @@ def _set_test_windows_ea(handle):
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows file security")
 class WindowsRetirementPermissionTests(unittest.TestCase):
+    def test_native_attribute_only_drift_blocks_before_withdrawal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "selected.txt"
+            target.write_bytes(b"original")
+            before = snapshot(target)
+            raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
+            original = target.lstat().st_file_attributes
+            hidden = (original & ~stat.FILE_ATTRIBUTE_NORMAL) | stat.FILE_ATTRIBUTE_HIDDEN
+
+            with self.assertRaises(ContractError) as changed:
+                write_file(
+                    target, b"new", before, scope=root, windows_permissions=raw,
+                    windows_mode=approved["expected_windows_mode"], **approved,
+                    before_publish=lambda: _set_test_windows_attributes(target, hidden),
+                )
+            self.assertEqual(changed.exception.code, "state-conflict")
+            self.assertEqual(target.lstat().st_file_attributes, hidden)
+            self.assertEqual(stat.S_IMODE(target.lstat().st_mode), approved["expected_windows_mode"])
+            self.assertNotEqual(windows_permissions_digest(capture_windows_permissions(target)),
+                                approved["expected_windows_digest"])
+            with self.assertRaises(ContractError) as refused:
+                remove_reference(target, before, scope=root, **approved)
+            self.assertEqual(refused.exception.code, "state-conflict")
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(windows_file_identity(target), approved["expected_windows_identity"])
+            self.assertEqual(list(root.iterdir()), [target])
+
+    def test_unbound_or_unsupported_native_file_attributes_block_replay(self):
+        import sbtd_retirement_permissions as permissions
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "selected.txt"
+            target.write_bytes(b"original")
+            before = snapshot(target)
+            raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
+            with permissions._file(target) as (handle, _):
+                legacy_acl = permissions._read_handle(handle)
+            with self.assertRaisesRegex(ContractError, "does not bind native file attributes"):
+                write_file(root / "absent", b"unproven", ABSENT, scope=root, windows_permissions=legacy_acl,
+                           windows_mode=approved["expected_windows_mode"])
+            original = target.lstat().st_file_attributes
+            temporary = (original & ~stat.FILE_ATTRIBUTE_NORMAL) | stat.FILE_ATTRIBUTE_TEMPORARY
+            try:
+                _set_test_windows_attributes(target, temporary)
+                self.assertEqual(target.lstat().st_file_attributes, temporary)
+                with self.assertRaisesRegex(ContractError, "unsupported Windows file attributes") as refused:
+                    remove_reference(target, before, scope=root, **approved)
+                self.assertEqual(refused.exception.code, "permissions-unproven")
+                self.assertEqual(target.lstat().st_file_attributes, temporary)
+                self.assertEqual(snapshot(target), before)
+                self.assertEqual(windows_file_identity(target), approved["expected_windows_identity"])
+                self.assertEqual(list(root.iterdir()), [target])
+            finally:
+                _set_test_windows_attributes(target, original)
+
     def test_exclusive_republication_is_required_before_live_withdrawal(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory).resolve()
@@ -1986,6 +2060,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         for affected, drift in (
             ("held", "DACL"), ("held", "read-only"),
             ("published", "DACL"), ("published", "read-only"), ("published", "bytes"),
+            ("held", "hidden"), ("published", "hidden"),
             ("published", "identity"), ("published", "unreadable"), ("published", "extended attributes"),
         ):
             with self.subTest(affected=affected, drift=drift), tempfile.TemporaryDirectory() as directory:
@@ -2034,8 +2109,9 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     edited = editor if affected == "held" else handle
                     if drift == "DACL":
                         self.assertEqual(api.SetSecurityInfo(edited, 1, 0x80000004, None, None, dacl, None), 0)
-                    elif drift == "read-only":
-                        permissions._set_read_only(edited, attrs, enabled=True)
+                    elif drift in {"read-only", "hidden"}:
+                        flag = stat.FILE_ATTRIBUTE_READONLY if drift == "read-only" else stat.FILE_ATTRIBUTE_HIDDEN
+                        permissions._set_file_attributes(edited, (attrs & ~stat.FILE_ATTRIBUTE_NORMAL) | flag)
                     elif drift == "bytes":
                         os.lseek(candidate_fd, 0, os.SEEK_SET)
                         self.assertEqual(os.write(candidate_fd, b"bad"), 3)
@@ -2076,6 +2152,9 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 elif drift == "read-only":
                     self.assertFalse(edited.lstat().st_mode & stat.S_IWUSR)
                     edited.chmod(stat.S_IWRITE)
+                elif drift == "hidden":
+                    self.assertTrue(edited.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
+                    self.assertEqual(stat.S_IMODE(edited.lstat().st_mode), approved["expected_windows_mode"])
                 elif drift == "extended attributes":
                     with self.assertRaisesRegex(ContractError, "extended attributes"):
                         capture_windows_permissions(edited)
@@ -2145,6 +2224,11 @@ Set-Acl -LiteralPath $path -AclObject $acl
             self.assertEqual(before["order"], ["AccessDenied", "AccessAllowed", "AccessAllowed"])
             self.assertNotEqual(before["fingerprint"], inherited["fingerprint"])
 
+            writable_attributes = target.lstat().st_file_attributes
+            attributes = ((writable_attributes & ~stat.FILE_ATTRIBUTE_NORMAL)
+                          | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_READONLY)
+            _set_test_windows_attributes(target, attributes)
+            self.assertEqual(target.lstat().st_file_attributes, attributes)
             raw = capture_windows_permissions(target)
             fingerprint = windows_permissions_digest(raw)
             self.assertEqual(
@@ -2162,7 +2246,6 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 fingerprint,
             )
 
-            target.chmod(stat.S_IREAD)
             mode = stat.S_IMODE(target.stat().st_mode)
             vault = require_private_directory(root / "private", create=True)
             backup = vault / "original"
@@ -2180,6 +2263,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
             self.assertEqual(target.read_bytes(), b"after")
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
             self.assertEqual(_retirement_acl_oracle(target), before)
+            self.assertEqual(target.lstat().st_file_attributes, attributes)
             remove_reference(
                 target, file_state(b"after"), scope=root,
                 **_approved_windows_file(target, raw),
@@ -2189,13 +2273,14 @@ Set-Acl -LiteralPath $path -AclObject $acl
             self.assertEqual(target.read_bytes(), b"before")
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
             self.assertEqual(_retirement_acl_oracle(target), before)
+            self.assertEqual(target.lstat().st_file_attributes, attributes)
             self.assertEqual(_retirement_acl_oracle(sibling), inherited)
             assert_private_file(backup)
 
             import sbtd_retirement_permissions as permissions
 
             target.chmod(stat.S_IWRITE)
-            approved = _approved_windows_file(target, raw)
+            approved = _approved_windows_file(target, capture_windows_permissions(target))
             api = permissions._win32()
             observer = api.CreateFile(
                 permissions._native_path(target), permissions._READ_ATTRIBUTES,
@@ -2285,6 +2370,8 @@ Set-Acl -LiteralPath $path -AclObject $acl
 
 
     def test_unassignable_owner_cannot_publish_a_candidate(self):
+        from sbtd_retirement_permissions import _file_permission_parts, _pack_file_permissions
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             original = root / "selected.txt"
@@ -2293,10 +2380,11 @@ Set-Acl -LiteralPath $path -AclObject $acl
             identity = original.stat()
             raw = capture_windows_permissions(original)
             # Use a synthetic owner in the descriptor, not on the live file.
-            foreign = bytearray(raw)
+            attributes, descriptor = _file_permission_parts(raw)
+            foreign = bytearray(descriptor)
             struct.pack_into("<I", foreign, 4, len(foreign))
             foreign.extend(bytes.fromhex("010500000000000515000000ae040000c01000001d28000047430800"))
-            replacement = bytes(foreign)
+            replacement = _pack_file_permissions(attributes, bytes(foreign))
             self.assertNotEqual(windows_permissions_digest(replacement), windows_permissions_digest(raw))
             with self.assertRaisesRegex(ContractError, "owner cannot be replayed") as rejected:
                 preflight_windows_permissions(original, replacement)

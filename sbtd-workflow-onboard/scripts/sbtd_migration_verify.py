@@ -265,6 +265,30 @@ def _historical_target(path: Path) -> Path:
     return path
 
 
+def _matches_archived_signed_body(approved: bytes, live: bytes) -> bool:
+    """Compare the exact released renderer, including bytes outside the fence."""
+    from sbtd_retirement import _FENCE_END, _FENCE_START, _V22RC2_FENCE_BODY_SHA, _producer_prefix
+
+    before = approved.decode("utf-8")
+    counts = before.count(_FENCE_START), before.count(_FENCE_END)
+    if counts == (0, 0):
+        prefix, suffix = _producer_prefix(before), "\n"
+    elif counts == (1, 1):
+        left, right = before.index(_FENCE_START), before.index(_FENCE_END)
+        if right < left:
+            return False
+        prefix, suffix = before[:left], before[right + len(_FENCE_END):]
+    else:
+        return False
+    start = (prefix + _FENCE_START + "\n").encode()
+    end = ("\n" + _FENCE_END + suffix).encode()
+    return (
+        live.startswith(start)
+        and live.endswith(end)
+        and hashlib.sha256(live[len(start):-len(end)]).hexdigest() == _V22RC2_FENCE_BODY_SHA
+    )
+
+
 def _observe_legacy_resource(
     operation: Mapping[str, Any],
     result: Mapping[str, Any] | None,
@@ -312,10 +336,10 @@ def _observe_legacy_resource(
         return None, record
     signed_body_drift = False
     if approved_body is not None and state == after and after["type"] == "file":
-        from sbtd_retirement import _retire_fence
-
         try:
-            signed_body_drift = _retire_fence(approved_body, read_file(target, state)) is None
+            signed_body_drift = not _matches_archived_signed_body(approved_body, read_file(target, state))
+        except UnicodeDecodeError:
+            signed_body_drift = True
         except (contracts.ContractError, OSError, RuntimeError):
             state = None
             record["reason"] = "the signed project body could not be checked against the live file"
@@ -1443,7 +1467,7 @@ def verify_migration(
         except contracts.ContractError as error:
             if error.code != "retirement-required":
                 raise
-            profile_issue = " The bound OMP profile has a launcher dependency or could not be safely observed."
+            profile_issue = " A selected OMP profile has a launcher dependency or could not be safely observed."
             failed_roots.update(project["root"] for project in payload["projects"])
 
     cleanup_dependents: dict[str, set[str]] = {}

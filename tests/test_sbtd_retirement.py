@@ -1374,6 +1374,41 @@ class RetirementProofTests(unittest.TestCase):
                 self.assertEqual(self.launcher.read_bytes(), b"launcher")
                 path.unlink()
 
+    @unittest.skipUnless(os.name == "posix", "POSIX hook quoting")
+    def test_opaque_bash_options_do_not_clear_a_plausible_launcher(self):
+        from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
+
+        hooks = self.home / ".codex" / "hooks.json"
+        selections = {"host": "codex", "projects": [], "configs": [{"role": "codex-hooks", "path": str(hooks)}]}
+        target = self.launcher.parent.parent
+        launch = shlex.join(["python", str(self.launcher)])
+        literal = shlex.join(["echo", str(self.launcher)])
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
+            for options, body, blocked in (
+                (["-O", "extglob", "-c"], launch, True),
+                (["--noprofile", "-c"], literal, False),
+                (["-O", "extglob", "-c"], "echo ordinary", False),
+            ):
+                with self.subTest(options=options, blocked=blocked):
+                    command = shlex.join(["bash", *options, body])
+                    raw = self._write(hooks, {"hooks": {"SessionStart": [{"hooks": [{"command": command}]}]}})
+                    report = inspect_retirement(selections={**selections, "retiring_launchers": [str(self.launcher)]})
+                    view = render_candidates(report, purpose="reset")
+                    self.assertEqual(view["stop"], blocked)
+                    self.assertEqual(view["candidates"], [])
+                    if blocked:
+                        (item,) = view["blocked"]
+                        self.assertIsNone(item["launcher"])
+                        self.assertFalse(item["write_authority"])
+                        with self.assertRaises(ContractError) as denied:
+                            require_reset_launcher_dependencies_clear(target, selections=selections, home=self.home, environ={})
+                        self.assertEqual(denied.exception.code, "launcher-dependency")
+                    else:
+                        self.assertEqual(report["items"], [])
+                        require_reset_launcher_dependencies_clear(target, selections=selections, home=self.home, environ={})
+                    self.assertEqual(hooks.read_bytes(), raw)
+                    self.assertEqual(self.launcher.read_bytes(), b"launcher")
+
     def test_global_only_codex_literal_arguments_do_not_block_withdrawal(self):
         from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
 
@@ -1686,6 +1721,51 @@ class RetirementProofTests(unittest.TestCase):
         )
         self.assertEqual(rendered, body)
         self.assertIn(HISTORY_DIRS[0], ("graft", ".graft"))
+
+    def test_released_inline_fence_requires_bound_splice_and_preserves_wrapper_text(self):
+        project = self.home / "project"
+        project.mkdir()
+        agents = project / "AGENTS.md"
+        original = self.vault / "inline-fence-original.md"
+        left = b"# Local rules\n\n<div data-source='retained'>"
+        right = b"</div> trailing text\r\n"
+        before_raw = left + b"<!-- graft:start -->\nstale producer body\n<!-- graft:end -->" + right
+        live = left + RC2_GRAFT_FENCE.removesuffix(b"\n") + right
+        original.write_bytes(before_raw)
+        agents.write_bytes(live)
+        selections = {"projects": [str(project)], "vault": str(self.vault)}
+        report = inspect_retirement(selections=selections)
+        (item,) = report["items"]
+        self.assertEqual((item["entry"], item["write_authority"]), ("graft-fence", False))
+        before = snapshot(original)
+        receipt = self._evidence(_result(
+            str(agents), "markdown", "graft-agents", before, snapshot(agents), {"path": str(original), "state": before},
+        ))
+        report = inspect_retirement(selections=selections, evidence=receipt)
+        (candidate,) = render_candidates(report, purpose="cleanup")["candidates"]
+        self.assertEqual(render_candidate_bytes(live, candidate), left + right)
+        self.assertEqual(original.read_bytes(), before_raw)
+        self.assertEqual(agents.read_bytes(), live)
+
+        altered = live.replace(b"0.29.0", b"0.27.0")
+        agents.write_bytes(altered)
+        receipt = self._evidence(_result(
+            str(agents), "markdown", "graft-agents", before, snapshot(agents), {"path": str(original), "state": before},
+        ))
+        report = inspect_retirement(selections=selections, evidence=receipt)
+        self.assertEqual(render_candidates(report, purpose="cleanup")["candidates"], [])
+        self.assertEqual(agents.read_bytes(), altered)
+
+        ambiguous = live + b" See `<!-- graft:start -->` in the guide.\n"
+        agents.write_bytes(ambiguous)
+        receipt = self._evidence(_result(
+            str(agents), "markdown", "graft-agents", before, snapshot(agents), {"path": str(original), "state": before},
+        ))
+        report = inspect_retirement(selections=selections, evidence=receipt)
+        (item,) = report["items"]
+        self.assertFalse(item["write_authority"])
+        self.assertEqual(render_candidates(report, purpose="cleanup")["candidates"], [])
+        self.assertEqual(agents.read_bytes(), ambiguous)
 
     def test_released_v210_fence_needs_matching_receipt_and_exact_body(self):
         project = self.home / "project"

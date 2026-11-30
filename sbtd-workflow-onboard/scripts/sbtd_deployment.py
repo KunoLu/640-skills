@@ -532,6 +532,16 @@ def _installation_templates(
     return selected
 
 
+def _require_skill_targets_outside_history(roots: Iterable[str], targets: Iterable[Path]) -> None:
+    from sbtd_retirement_paths import HISTORY_DIRS
+    from sbtd_upgrade_paths import paths_overlap
+
+    history = [Path(root) / name for root in roots for name in HISTORY_DIRS]
+    for target in targets:
+        if any(target.is_relative_to(path) or paths_overlap(target, path) for path in history):
+            _fail("scope-conflict", "a Skill deployment target overlaps a retained graph path")
+
+
 def attach_deployment(
     payload: dict[str, Any],
     *,
@@ -686,9 +696,11 @@ def attach_deployment(
             if operation["phase"] == "apply"
             and operation["selector"] == "pause-legacy-routing"
         }
-        for selected in _installation_templates(
-            roots, omp_agents_target=omp_agents_target
-        ):
+        templates = _installation_templates(roots, omp_agents_target=omp_agents_target)
+        _require_skill_targets_outside_history(
+            roots, (item.target for item in templates if item.kind == "dir"),
+        )
+        for selected in templates:
             target = selected.target
             source = {"path": str(selected.source), "state": snapshot(selected.source)}
             before = snapshot(target)
@@ -1202,6 +1214,9 @@ def validate_deployment_declarations(
         _fail(
             "scope-conflict", "shared deployment requires the complete selected batch"
         )
+    _require_skill_targets_outside_history(
+        roots, (Path(op["target"]) for op in shared if op["change"]["kind"] == "copy-directory"),
+    )
     discovered = None
     if platform == "omp":
         from onboard import user_home
@@ -1827,6 +1842,14 @@ def _require_apply_outcomes(
                 _fail("state-conflict", "an applied resource no longer matches its receipt outcome")
 
 
+def _require_deployment_inputs_unchanged(context: DeploymentContext) -> None:
+    if (
+        read_file(context.context_paths[0]) != context.manifest_raw
+        or read_file(context.context_paths[1]) != context.apply_raw
+    ):
+        _fail("state-conflict", "the bound manifest or apply receipt changed during deployment")
+
+
 def save_deployment_evidence(
     context: DeploymentContext,
     results: Mapping[str, Mapping[str, Any]],
@@ -1847,6 +1870,7 @@ def save_deployment_evidence(
     result = contracts.validate_deployment_result(
         {"path": str(context.output_path), "evidence": evidence}
     )
+    from sbtd_deployment_smoke import require_project_smoke_revisions
     from sbtd_migration import (
         _check_reference,
         _check_source_backups,
@@ -1876,6 +1900,7 @@ def save_deployment_evidence(
                 continue
             _check_reference({"path": operation["target"], "state": observed["after"]})
         if has_success:
+            require_project_smoke_revisions(payload["projects"])
             _require_apply_outcomes(manifest, applied_results, results)
             _require_published_followup_profile_clear(payload, results)
         for project in evidence["payload"]["projects"]:
@@ -1883,6 +1908,7 @@ def save_deployment_evidence(
                 _check_reference(reference)
     for reference in (*provenance, *context.no_touch_refs):
         _check_reference(reference)
+    _require_deployment_inputs_unchanged(context)
     _require_followup_retirement_open(payload)
     save_document(
         context.output_path, evidence, private_root=context.manifest_path.parent
@@ -2070,7 +2096,7 @@ def _require_launcher_registrations_clear(
 def _require_published_followup_profile_clear(
     payload: Mapping[str, Any], results: Mapping[str, Mapping[str, Any]],
 ) -> None:
-    """Do not publish success if a bound profile now points to a withdrawn launcher."""
+    """Recheck the active and receipt-bound OMP profiles after withdrawal."""
     if not (payload.get("followup") or {}).get("retirement"):
         return
     replaced = [
@@ -2085,15 +2111,19 @@ def _require_published_followup_profile_clear(
         return
     from onboard import user_home
     from sbtd_cleanup_legacy import _omp_launch_environment
+    from sbtd_omp_sources import active_omp_paths
 
     roots = [project["root"] for project in payload["projects"]]
+    home = user_home()
+    active = active_omp_paths(home=home, environ=os.environ)["target"]
+    assert isinstance(active, Path)
+    paths = dict.fromkeys(map(str, (active, active.with_name(".mcp.json"), *_bound_retirement_omp_paths(payload))))
     _require_launcher_registrations_clear(
         {
             "configs": [
-                {"path": str(path), "role": "omp-mcp", "omp_cwds": roots}
-                for path in _bound_retirement_omp_paths(payload)
+                {"path": path, "role": "omp-mcp", "omp_cwds": roots} for path in paths
             ],
-            "omp_environ": _omp_launch_environment(user_home(), os.environ),
+            "omp_environ": _omp_launch_environment(home, os.environ),
         },
         replaced,
     )
@@ -2195,11 +2225,11 @@ def execute_migration_deployment(
             "provenance-conflict",
             "a different observer cannot retry unfinished reconciled deployment writes",
         )
-    if (
-        read_file(context.context_paths[0]) != context.manifest_raw
-        or read_file(context.context_paths[1]) != context.apply_raw
-    ):
-        _fail("state-conflict", "the bound deployment inputs changed before execution")
+    _require_deployment_inputs_unchanged(context)
+    _require_skill_targets_outside_history(
+        (project["root"] for project in projects),
+        (Path(op["target"]) for op in operations if op["change"]["kind"] == "copy-directory"),
+    )
     _require_disjoint_evidence_path(context.output_path, context.smoke_dirs.values())
     _check_smoke_directories((
         context.manifest_path.parent / "deployment-smoke", *context.smoke_dirs.values()

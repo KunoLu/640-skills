@@ -2019,10 +2019,11 @@
       "required": ["kind", "entries"],
       "properties": {
         "kind": {"enum": ["posix-mode-owner", "windows-dacl"]},
-        "entries": {"type": "object", "required": ["."]}
+        "entries": {"type": "object", "required": ["."]},
+        "provenance": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}}
       },
       "if": {"properties": {"kind": {"const": "posix-mode-owner"}}},
-      "then": {"properties": {"entries": {"additionalProperties": {
+      "then": {"required": ["provenance"], "properties": {"entries": {"additionalProperties": {
         "type": "array", "minItems": 3, "maxItems": 3,
         "prefixItems": [
           {"type": "integer", "minimum": 0, "maximum": 4294967294},
@@ -2031,7 +2032,10 @@
         ],
         "items": false
       }}}},
-      "else": {"properties": {"entries": {"additionalProperties": {"$ref": "#/$defs/digest"}}}}
+      "else": {
+        "not": {"required": ["provenance"]},
+        "properties": {"entries": {"additionalProperties": {"$ref": "#/$defs/digest"}}}
+      }
     },
     "cleanup_transition_effect": {
       "type": "object",
@@ -2490,6 +2494,22 @@
             }
           ]
         },
+        "publication": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["identity", "checkpoint", "record_ref"],
+              "properties": {
+                "identity": {"type": "string", "pattern": "^(?:[0-9a-f]{48}|[0-9a-f]+:[0-9a-f]+)$"},
+                "checkpoint": {"$ref": "#/$defs/digest"},
+                "record_ref": {"$ref": "#/$defs/file_ref"}
+              }
+            }
+          ]
+        },
+        "disposal_error": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/nonblank"}]},
         "error": {
           "anyOf": [
             {
@@ -2893,7 +2913,7 @@
       "properties": {
         "schema_version": {
           "type": "integer",
-          "const": 1
+          "enum": [1, 2]
         },
         "payload": {
           "$ref": "#/$defs/recovery_receipt_payload"
@@ -2901,7 +2921,18 @@
         "receipt_id": {
           "$ref": "#/$defs/digest"
         }
-      }
+      },
+      "if": {"properties": {"schema_version": {"const": 2}}},
+      "then": {"properties": {"payload": {"properties": {"results": {"items": {
+        "required": ["publication", "disposal_error"],
+        "properties": {"phase": {"const": "cleanup"}},
+        "if": {"properties": {"status": {"const": "succeeded"}}},
+        "then": {"properties": {"publication": {"type": "object"}}},
+        "else": {"properties": {"publication": {"type": "null"}, "disposal_error": {"type": "null"}}}
+      }}}}}},
+      "else": {"properties": {"payload": {"properties": {"results": {"items": {
+        "not": {"anyOf": [{"required": ["publication"]}, {"required": ["disposal_error"]}]}
+      }}}}}}
     },
     "deployment_result": {
       "anyOf": [
@@ -2976,7 +3007,7 @@
         "migration"
       ],
       "properties": {
-        "code": { "enum": ["unsupported-in-rc.3", "version-conflict"] },
+        "code": { "enum": ["unsupported-in-rc.3", "version-conflict", "inapplicable-historical-proof"] },
         "mode": {
           "const": "migration"
         },

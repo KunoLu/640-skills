@@ -137,7 +137,7 @@ def _digests(members: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
-def _collect(root: Path, *, private: bool = False) -> dict[str, Any]:
+def _collect(root: Path, *, private: bool = False, for_withdrawal: bool = False) -> dict[str, Any]:
     root = files._canonical(root)
     members: dict[str, Any] = {}
     stamps: dict[str, tuple[int, int, int, int, int, int]] = {}
@@ -146,6 +146,12 @@ def _collect(root: Path, *, private: bool = False) -> dict[str, Any]:
         trusted = stack.enter_context(files._win32_well_known_sids()) if private else []
 
         def visit(path: Path, relative: str, *, directory: bool, check: bool) -> None:
+            if check and for_withdrawal:
+                # Measure access to the actual member, not just the empty
+                # rehearsal copy. Close DELETE handles before enumeration.
+                with win._file(path, win._DELETE | win._READ_DATA, share=1, directory=directory) as (handle, fd):
+                    if stamps.get(relative) != _stamp(handle, fd) or members[relative]["identity"] != win._file_identity(handle):
+                        _fail("a Windows tree member changed before withdrawal proof", code="state-conflict")
             with win._file(path, win._READ_DATA, share=1, directory=directory) as (handle, fd):
                 stamp = _stamp(handle, fd)
                 if private and not files._win32_acl_private(handle, user, trusted):
@@ -185,9 +191,13 @@ def _collect(root: Path, *, private: bool = False) -> dict[str, Any]:
     return members
 
 
-def observe_tree(target: Path) -> tuple[dict[str, Any], dict[str, str]]:
-    """Read-only binding of every member's content, native ACL, attributes and identity."""
-    members = _collect(target)
+def observe_tree(
+    target: Path, *, for_withdrawal: bool = False, for_vendor: bool = False,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Read-only tree binding, optionally proving live DELETE access without disposition."""
+    members = _collect(target, for_withdrawal=for_withdrawal or for_vendor)
+    if for_vendor and any(item["attrs"] & _READONLY for item in members.values()):
+        _fail("Windows vendor cleanup cannot prove safe withdrawal of a read-only member")
     return _state(members), _digests(members)
 
 
@@ -255,16 +265,23 @@ def _matches_replay(actual: Mapping[str, Any], expected: Mapping[str, Any]) -> b
 
 
 def check_restored(
-    target: Path, backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], *, private_root: Path,
+    target: Path, backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], *,
+    private_root: Path, expected_identity: str | None = None,
 ) -> None:
     _, expected = _verified_original(backup_ref, expected_permissions, private_root)
-    if not _matches_replay(_collect(target), expected):
+    observed = _collect(target)
+    if (
+        expected_identity is not None and observed[_ROOT]["identity"] != expected_identity
+        or not _matches_replay(observed, expected)
+    ):
         _fail("the previously restored Windows tree differs from the retained original", code="state-conflict")
 
 
 def _delete_members(root: Path, members: Mapping[str, Any]) -> None:
     with _parents(root) as volume:
-        for relative in sorted(members, reverse=True):
+        # Dispose of all descendants before their parents, irrespective of
+        # whether a filename sorts before the root marker.
+        for relative in sorted(members, key=lambda name: 0 if name == _ROOT else 1 + name.count("/"), reverse=True):
             path = files._canonical(root / relative)
             item = members[relative]
             directory = item["checksum"] is None
@@ -281,7 +298,7 @@ def remove_tree(
     before_withdrawal: Callable[[], None],
 ) -> None:
     target = files._canonical(target)
-    members = _collect(target)
+    members = _collect(target, for_withdrawal=True)
     if _state(members) != state or _digests(members) != expected_permissions:
         _fail("the live Windows tree differs from the sealed cleanup", code="state-conflict")
     before_withdrawal()
@@ -423,7 +440,8 @@ def _replay(staged: Path, initial: Mapping[str, Any], expected: Mapping[str, Any
 
 
 def _stage_and_publish(
-    target: Path, expected: Mapping[str, Any], *, source: Path | None, before_publish: Callable[[], None] | None = None,
+    target: Path, expected: Mapping[str, Any], *, source: Path | None,
+    before_publish: Callable[[], None] | None = None, on_commit: Callable[[str], None] | None = None,
 ) -> None:
     with _parents(target) as volume, contextlib.ExitStack() as held:
         holder = files._private_sibling(target.parent, ".sbtd-cleanup-windows-")
@@ -461,7 +479,7 @@ def _stage_and_publish(
                 before_publish()
                 if _collect(stage) != owned:
                     _fail("staged Windows tree changed before publication", code="state-conflict")
-            if files._lstat(files._canonical(destination)) is not None:
+            if files._lstat(destination) is not None:
                 raise FileExistsError("the Windows tree publication name is occupied")
             with win._file(stage, win._DELETE | win._READ_DATA, share=1, directory=True) as (handle, fd):
                 if _member(stage, handle, fd, volume) != owned[_ROOT]:
@@ -473,8 +491,14 @@ def _stage_and_publish(
                         raise FileExistsError("the Windows tree publication name appeared") from None
                     raise
                 published = True
-            if _collect(destination) != owned:
-                _fail("published Windows tree failed native identity and permission readback")
+            # Reopen and hold the public root through complete native readback
+            # and witness delivery. The rename handle is closed for enumeration.
+            with win._file(destination, win._READ_DATA, share=1, directory=True) as (handle, _):
+                identity = win._file_identity(handle)
+                if _collect(destination) != owned or identity != owned[_ROOT]["identity"]:
+                    _fail("published Windows tree failed native identity and permission readback")
+                if on_commit is not None:
+                    on_commit(identity)
             if source is None:
                 _delete_members(destination, owned)
         except (ContractError, OSError, RuntimeError) as error:
@@ -485,12 +509,22 @@ def _stage_and_publish(
                     _delete_members(stage, owned)
                 held.close()
                 files._release_removal_holder(holder, holder_identity)
-            except (ContractError, OSError):
-                raise files.RetainedObjectError(holder) from error
+            except (ContractError, OSError, RuntimeError):
+                retained = files.RetainedObjectError(holder)
+                if not isinstance(error, FileExistsError):
+                    raise retained from error
+                # The cleanup failure cannot change which actor occupied the
+                # public name. Preserve the no-publication signal for retry.
+                error.retained_refs = retained.retained_refs
             raise
         else:
-            held.close()
-            files._release_removal_holder(holder, holder_identity)
+            try:
+                held.close()
+                files._release_removal_holder(holder, holder_identity)
+            except files.RetainedObjectError:
+                raise
+            except (ContractError, OSError, RuntimeError) as error:
+                raise files.RetainedObjectError(holder) from error
 
 
 def create_original(
@@ -521,8 +555,15 @@ def create_original(
 def restore_tree(
     backup_ref: Mapping[str, Any], target: Path, expected_permissions: Mapping[str, str], *,
     private_root: Path, before_publish: Callable[[], None],
+    on_commit: Callable[[str], None] | None = None,
 ) -> None:
-    target = files._canonical(target)
+    """Publish an absent tree and report its verified identity before stage disposal."""
+    target = Path(target)
+    if not target.name or target.name == "..":
+        _fail("Windows cleanup recovery requires a normalized target name", code="scope-conflict")
+    # Validate the parent without following a late occupant at the target itself.
+    target = files._canonical(target.parent) / target.name
+    win._native_path(target)
     source, members = _verified_original(backup_ref, expected_permissions, private_root)
     if target.is_relative_to(source) or source.is_relative_to(target):
         _fail("the Windows cleanup target overlaps its original", code="scope-conflict")
@@ -533,4 +574,4 @@ def restore_tree(
         before_publish()
         check_original(backup_ref, expected_permissions, private_root=private_root)
 
-    _stage_and_publish(target, members, source=source, before_publish=check)
+    _stage_and_publish(target, members, source=source, before_publish=check, on_commit=on_commit)

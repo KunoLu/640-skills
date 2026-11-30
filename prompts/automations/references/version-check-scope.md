@@ -13,7 +13,7 @@
 | Lessons | `docs/lessons.md`、`docs/lessons/index.md`；只按入口/索引命中读取 `docs/lessons/topics/*.md`、`docs/lessons/archive/*.md` |
 | 现行使用说明 | `docs/assets/onboard-skill-init.md`、`docs/assets/onboard-skill-reset.md`、`docs/assets/onboard-init-projects.md`、`docs/assets/sbtd-workflow-paths.md`、`docs/assets/codex-omp-host-mode-smoke.md` |
 | 历史问题与当前安全规格 | `docs/archive/sbtd-workflow-v2-findings.md`、`docs/prd/sbtd-cleanup-expansion-design.md`；`docs/prd/`仅可列路径确认已退役候选不存在，不因此读取其他历史PRD全文 |
-| 安装入口与目录 | `install.sh`、`install.ps1`、`sbtd-workflow-onboard/catalog.json`、`sbtd-workflow-onboard/catalog.schema.json`、`sbtd-workflow-onboard/SKILL.md`、`sbtd-workflow-onboard/REFERENCE.md`、`sbtd-workflow-onboard/requirements.txt` |
+| 安装入口与目录 | `install.sh`、`install.ps1`、`installer_source_check.py`、`sbtd-workflow-onboard/catalog.json`、`sbtd-workflow-onboard/catalog.schema.json`、`sbtd-workflow-onboard/SKILL.md`、`sbtd-workflow-onboard/REFERENCE.md`、`sbtd-workflow-onboard/requirements.txt` |
 | 入口/状态运行模块 | 下表“运行模块”中列出的文件 |
 | 迁移资产 | `sbtd-workflow-onboard/assets/migration-local-ignore.txt`、`migration-paused-agents.txt`、`migration-legacy-ownership.json`（后两项在同一assets目录） |
 | 交换schema | `sbtd-workflow-onboard/onboard-contracts.schema.json`、`sbtd-workflow-onboard/upgrade.schema.json` |

@@ -81,15 +81,17 @@ _V20_FENCE_BODY_SHAS = frozenset({
     _V202_FENCE_BODY_SHA,
 })
 _RC2_FENCE_PREFIX_SHA = "aad02ce66a32aa03dbaa793615ca0c34fd3730e67cd2adeb98b58dadec453f92"
+_V22RC2_FENCE_BODY_SHA = "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9"
 _RC2_FENCE_BODY_SHAS = frozenset({
     _V202_FENCE_BODY_SHA,  # v2.1.0-rc.2 reused the v2.0.2 body with the newer template.
     "8fae5c5517be8fd263af5443ac16918e9c9993c1af205cedfd4a4421a6ff12dd",  # v2.1.0
-    "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9",  # v2.2.0-rc.2
+    _V22RC2_FENCE_BODY_SHA,
 })
 _FENCE_START = "<!-- graft:start -->"
 _FENCE_END = "<!-- graft:end -->"
 _FENCE_LINE = rf"^[ \t]*(?:\ufeff)?({re.escape(_FENCE_START)}|{re.escape(_FENCE_END)})[ \t]*\r?$"
-_FENCE_LINES = re.compile(_FENCE_LINE, re.MULTILINE)
+_FENCE_START_BYTES = _FENCE_START.encode()
+_FENCE_END_BYTES = _FENCE_END.encode()
 _FENCE_BYTES = re.compile(_FENCE_LINE.replace(r"\ufeff", r"\xef\xbb\xbf").encode("ascii"), re.MULTILINE)
 _GLOBAL_KEY = "sbtd-graft"
 _LAUNCHER_NAME = Path(LEGACY_LAUNCHER_RELATIVE).name
@@ -123,6 +125,11 @@ _SHELL_CWD_COMMANDS = frozenset({"cd", "chdir", "pushd", "popd", "set-location",
 _SHELL_DYNAMIC_CONTEXT = frozenset({".", "source", "export", "unset", "readonly", "declare", "typeset"})
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"})
 _INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py|node(?:js)?|bun|deno")
+_SHELL_RUNTIME_HINT = re.compile(
+    r"(?<![\w.-])(?:sbtd_graft_entry(?:\.py)?|sbtd-graft|@nanonets/graft|graft(?:\.js|\.exe|\.cmd|\.bat|\.ps1)?)(?![\w.-])",
+    re.IGNORECASE,
+)
+_POSIX_COMMAND_FLAGS = re.compile(r"-(?:l?c|cl?)$")
 _HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
 _HOOK_EVENTS = {
     "session-start": "SessionStart",
@@ -143,6 +150,7 @@ __all__ = [
     "inspect_retirement",
     "render_candidates",
     "render_candidate_bytes",
+    "has_legacy_fence",
     "retirement_file_bytes",
     "backup_candidate",
     "capture_windows_permissions",
@@ -163,6 +171,7 @@ class _OmpObservation:
     config_dir: Path
     native_codex: bool
     claude_cwds: tuple[Path, ...] | None = None
+    cursor_cwds: tuple[Path, ...] | None = None
 
 
 def _fail(code: str, message: str) -> None:
@@ -404,7 +413,9 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         if (
             not isinstance(item, Mapping)
             or not {"role", "path"} <= set(item)
-            or set(item) - {"role", "path", "aliases", "project_local", "omp_cwds", "omp_claude_cwds", "codex_cwds"}
+            or set(item) - {
+                "role", "path", "aliases", "project_local", "omp_cwds", "omp_claude_cwds", "omp_cursor_cwds", "codex_cwds",
+            }
         ):
             _fail("invalid-argument", "a selected config must name its role and path")
         role = item.get("role")
@@ -422,11 +433,12 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         ):
             _fail("invalid-argument", "Codex observation needs absolute session directories")
         observation = None
-        if "omp_claude_cwds" in item and role != "omp-mcp":
-            _fail("invalid-argument", "Claude observation requires an OMP JSON input")
+        foreign_json_cwds = ("omp_claude_cwds", "omp_cursor_cwds")
+        if any(field in item for field in foreign_json_cwds) and role != "omp-mcp":
+            _fail("invalid-argument", "foreign MCP observation requires an OMP JSON input")
         if omp_environ is not None and (role == "omp-mcp" or role == "codex-mcp" and "omp_cwds" in item):
             cwd_groups = {}
-            for field in ("omp_cwds", "omp_claude_cwds"):
+            for field in ("omp_cwds", *foreign_json_cwds):
                 if field not in item:
                     continue
                 cwds = item[field]
@@ -436,8 +448,9 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
             observation = _OmpObservation(
                 omp_environ, cwd_groups.get("omp_cwds", None if cwd_groups else ()),
                 path.parent, host == "codex", claude_cwds=cwd_groups.get("omp_claude_cwds"),
+                cursor_cwds=cwd_groups.get("omp_cursor_cwds"),
             )
-        elif "omp_cwds" in item or "omp_claude_cwds" in item:
+        elif any(field in item for field in ("omp_cwds", *foreign_json_cwds)):
             _fail("invalid-argument", "OMP observation needs a selected environment")
         aliases = item.get("aliases", ())
         if isinstance(aliases, (str, bytes)) or not isinstance(aliases, Sequence):
@@ -1677,17 +1690,11 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
 
 
 def _fence_span(text: str) -> tuple[int, int] | None:
-    markers = iter(_FENCE_LINES.finditer(text))
-    first, last = next(markers, None), next(markers, None)
-    if first is None or last is None or next(markers, None) is not None:
+    # The released renderer counts exact marker substrings, not Markdown lines.
+    if text.count(_FENCE_START) != 1 or text.count(_FENCE_END) != 1:
         return None
-    if first.group(1) != _FENCE_START or last.group(1) != _FENCE_END:
-        return None
-    # Detect formatted boundary lines conservatively, but authorize removal
-    # only for the exact marker spelling written by the released producer.
-    if first.span() != first.span(1) or last.span() != last.span(1):
-        return None
-    return first.start(), last.end()
+    start, end = text.index(_FENCE_START), text.index(_FENCE_END)
+    return (start, end + len(_FENCE_END)) if start < end else None
 
 
 def _producer_prefix(text: str) -> str:
@@ -1717,6 +1724,27 @@ def _pinned_fence_span(text: str, *, archived_template: bool = False) -> tuple[i
     ):
         return span
     return None
+
+
+def has_legacy_fence(raw: bytes) -> bool:
+    """Preserve standalone boundary lines or exact released bytes embedded in other text."""
+    if _FENCE_BYTES.search(raw):
+        return True
+    # A copied or malformed duplicate is not retirement authority, but it
+    # cannot make an intact embedded block safe for ordinary replacement.
+    start = raw.find(_FENCE_START_BYTES)
+    if start == -1:
+        return False
+    view = memoryview(raw)
+    while start != -1:
+        inner = start + len(_FENCE_START_BYTES)
+        start = raw.find(_FENCE_START_BYTES, inner)
+        end = raw.find(_FENCE_END_BYTES, inner, len(raw) if start == -1 else start)
+        if end >= inner + 2 and raw[inner] == raw[end - 1] == 10:
+            digest = hashlib.sha256(view[inner + 1:end - 1]).hexdigest()
+            if digest in _V20_FENCE_BODY_SHAS or digest in _RC2_FENCE_BODY_SHAS:
+                return True
+    return False
 
 
 def _archived_fence_prefix(raw: bytes, before: bytes | None) -> bytes | None:
@@ -1757,7 +1785,7 @@ def _retire_fence(
         if left == start and original[:left] == text[:start] and original[right:] == text[end:]:
             return (text[:start] + text[end:]).encode(), False
         return None
-    if _FENCE_LINES.search(original):
+    if _FENCE_START in original or _FENCE_END in original:
         return None
     prefix = _producer_prefix(original)
     if start != len(prefix) or text[end:] != "\n" or not text.startswith(prefix):
@@ -2315,6 +2343,59 @@ def _shell_operands(
     yield from operands()
 
 
+def _shell_invocation_operands(
+    name: str, args: list[str], *, wrapper_args: bool, depth: int, uncertain_cwd: bool,
+    shell_environ: Mapping[str, str] | None,
+) -> Iterator[str | None]:
+    # Support only an unambiguous invocation prefix. In particular, a
+    # non-flag word after an unknown flag might be that flag's value, not a script.
+    cmd = name == "cmd"
+    powershell = name in {"powershell", "pwsh"}
+    i = 0
+    for arg in args:
+        flag = arg.casefold() if cmd or powershell else arg
+        if (cmd and flag in {"/d", "/s", "/q", "/v:on", "/v:off"}) or (
+            powershell and flag in {"-noprofile", "-nologo", "-noninteractive"}
+        ) or (name == "bash" and flag in {"--noprofile", "--norc"}):
+            i += 1
+            continue
+        if (
+            (cmd and flag in {"/c", "/k"})
+            or (powershell and flag in {"-command", "-c"})
+            or (not cmd and not powershell and _POSIX_COMMAND_FLAGS.fullmatch(flag))
+        ):
+            if i + 1 >= len(args) or depth >= 4:
+                yield None
+                return
+            expression = args[i + 1]
+            if (cmd or powershell) and i + 2 < len(args):
+                expression += " " + list2cmdline(args[i + 2:])
+            yield from _shell_operands(
+                expression, cmd=cmd, powershell=powershell, wrapper_args=wrapper_args,
+                depth=depth + 1, uncertain_cwd=uncertain_cwd,
+                shell_environ={} if flag in {"-lc", "-cl"} and shell_environ is not None else shell_environ,
+            )
+            return
+        if not cmd and not powershell:
+            if flag in {"--", "-"}:
+                i += 1
+                if i < len(args):
+                    yield args[i]
+                return
+            if not flag.startswith(("-", "+")):
+                yield arg
+                return
+        break
+
+    # Never reinterpret unknown flags' values as executable argv. An opaque
+    # invocation with a launcher hint (or encoded PowerShell) cannot clear a
+    # withdrawal, but unrelated flags alone are not evidence of a dependency.
+    if any(_SHELL_RUNTIME_HINT.search(arg) for arg in args[i:]) or (
+        powershell and i < len(args) and args[i].casefold() in {"-encodedcommand", "-enc", "-ec"}
+    ):
+        yield None
+
+
 def _launch_operands(
     argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0, uncertain_cwd: bool = False,
     shell_environ: Mapping[str, str] | None = None,
@@ -2385,39 +2466,23 @@ def _launch_operands(
                 yield arg
                 return
         return
-    shell = name in _SHELLS
+    if name in _SHELLS:
+        for operand in _shell_invocation_operands(
+            name, list(args), wrapper_args=wrapper_args, depth=depth,
+            uncertain_cwd=uncertain_cwd, shell_environ=shell_environ,
+        ):
+            yield at_cwd(operand, executable=True) if operand is not None else None
+        return
     # The released isolated launcher argv did not constrain the interpreter basename.
     produced = (
         len(argv) >= 5 and tuple(argv[1:3]) == _FLAGS and isinstance(argv[3], str)
         and _executable_name(argv[3]) == _LAUNCHER_NAME.casefold() and argv[4] in ("mcp", "hook")
     )
-    if not shell and not produced and not _INTERPRETER.fullmatch(name):
+    if not produced and not _INTERPRETER.fullmatch(name):
         if wrapper_args:
             yield from (at_cwd(arg) for arg in _omp_launch_args(tuple(args)))
         return
     for arg in args:
-        powershell = name in {"powershell", "pwsh"}
-        if powershell and arg.casefold() in {"-encodedcommand", "-enc", "-ec"}:
-            yield None
-            return
-        if shell and (
-            arg.casefold() in {"-c", "-lc", "/c", "/k", "-command"}
-            or (name != "cmd" and not powershell and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg))
-        ):
-            expression = next(args, None)
-            if expression is None or depth >= 4:
-                yield None
-            else:
-                if name == "cmd" or powershell:
-                    remainder = list(args)
-                    if remainder:
-                        expression += " " + list2cmdline(remainder)
-                yield from _shell_operands(
-                    expression, cmd=name == "cmd", powershell=powershell,
-                    wrapper_args=wrapper_args, depth=depth + 1, uncertain_cwd=uncertain_cwd,
-                    shell_environ=shell_environ,
-                )
-            return
         if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
             if arg == "-m" and next(args, None) == "sbtd_graft_entry":
                 yield _LAUNCHER_NAME
@@ -2430,7 +2495,7 @@ def _launch_operands(
                 return
         elif wrapper_args and arg.startswith("--entry="):
             yield at_cwd(arg.partition("=")[2], executable=True)
-        elif not arg.startswith("-") and (name != "cmd" or arg.casefold() not in {"/d", "/s", "/q", "/v:off", "/v:on"}):
+        elif not arg.startswith("-"):
             # An interpreter runs the script, not its trailing arguments.
             yield at_cwd(arg, executable=True)
             return
@@ -2541,7 +2606,11 @@ def _watch(
         if observation is not None:
             launcher = None
             unresolved = False
-            for cwds, ignore_cwd in ((observation.cwds, False), (observation.claude_cwds, True)):
+            for cwds, ignore_cwd in (
+                (observation.cwds, False),
+                (observation.claude_cwds, True),
+                (observation.cursor_cwds, True),
+            ):
                 if cwds is None:
                     continue
                 candidate, unknown = _omp_dependency(
@@ -2872,7 +2941,7 @@ def _classify_file(
     recognized_names.update(entry for entry, _launcher in recognized_live)
     for entry, launcher in entries:
         shown[entry] = launcher
-    if role == "agents-fence" and _FENCE_BYTES.search(raw):
+    if role == "agents-fence" and (fence is not None or has_legacy_fence(raw)):
         shown.setdefault("graft-fence", "")
     if not shown:
         return []
@@ -3001,6 +3070,7 @@ def inspect_retirement(
     *,
     selections: Mapping[str, Any],
     evidence: Sequence[Mapping[str, Any]] = (),
+    allow_unavailable_toml: bool = False,
 ) -> dict[str, Any]:
     """Read-only report. A missing file is absent; a link is not."""
     parsed = _selections(selections)
@@ -3021,6 +3091,7 @@ def inspect_retirement(
     live_replacement = any(_presence(path) != "absent" for path in possible_launchers)
     items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
+    unverified: list[dict[str, str]] = []
     for config in parsed["configs"]:
         raw = _inspect_path(config["path"], errors)
         if raw is None:
@@ -3035,6 +3106,12 @@ def inspect_retirement(
                 live_replacement=live_replacement,
             ))
         except ContractError as error:
+            if (
+                allow_unavailable_toml and error.code == "toml-reader-unavailable"
+                and not evidence and not retiring and not replacement_roots
+            ):
+                unverified.append({"path": str(config["path"]), "code": error.code, "reason": error.message})
+                continue
             if error.code != "invalid-config":
                 raise
             errors.append({"path": str(config["path"]), "code": error.code, "reason": error.message})
@@ -3056,6 +3133,8 @@ def inspect_retirement(
         retiring_launchers=list(parsed["retiring_launchers"]),
         **({"replacement_roots": parsed["replacement_roots"]} if replacement_roots else {}),
     )
+    if unverified:
+        report["unverifiedConfigs"] = unverified
     return report
 
 
@@ -3475,13 +3554,35 @@ def _record(document: Mapping[str, Any], key: str) -> dict[str, Any]:
     return {"schema_version": 1, "payload": document, key: _digest(document)}
 
 
-def _completion_body(intent: Mapping[str, Any]) -> dict[str, Any]:
+def _completion_body(intent: Mapping[str, Any], windows_identity_after: str | None = None) -> dict[str, Any]:
     return {
         "schema": RECEIPT_SCHEMA,
         **intent["transition"],
         "intent_id": _digest(intent),
+        **({"windows_identity_after": windows_identity_after} if windows_identity_after is not None else {}),
         "writes": 1,
     }
+
+
+def _is_windows_commit_identity(identity: Any) -> bool:
+    return isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{48}", identity) is not None
+
+
+def _save_retirement_completion(
+    body: Mapping[str, Any], receipt: Path, vault: Path, save: Callable[..., Any],
+) -> dict[str, Any]:
+    document = _record(body, "receipt_id")
+    try:
+        save(receipt, document, private_root=vault)
+    except (ContractError, OSError):
+        pass
+    try:
+        if _same_value(_optional_document(receipt, vault), document):
+            return _apply_row(body, receipt, writes=1, result="retired")
+    except (ContractError, OSError):
+        pass
+    # The private cumulative receipt can retain this measured transition.
+    return _apply_row(body, None, writes=1, result="retired", completion=document)
 
 
 def _journal(
@@ -3508,10 +3609,15 @@ def _journal(
     if document is None:
         return intent, None, False
     completed = _sealed(document, "receipt_id")
+    identity = completed.get("windows_identity_after")
     if (
         completed.get("schema") != RECEIPT_SCHEMA
         or type(completed.get("writes")) is not int or completed["writes"] != 1
-        or (intent is not None and not _same_value(completed, _completion_body(intent)))
+        or ("windows_identity_after" in completed and (
+            os.name != "nt" or intent is None or completed.get("action") != "edit"
+            or not _is_windows_commit_identity(identity)
+        ))
+        or (intent is not None and not _same_value(completed, _completion_body(intent, identity)))
         or (intent is None and (embedded is not None or "plan_id" in completed or "intent_id" in completed))
     ):
         _fail("binding-violation", "retirement receipt does not bind an executed transition")
@@ -3636,12 +3742,24 @@ def apply_candidate(
             _fail("binding-violation", "saved retirement intent differs from the sealed transition")
 
     committed = False
+    measured = None
+
+    def on_commit(observation: os.stat_result | str) -> None:
+        nonlocal measured
+        if not _is_windows_commit_identity(observation):
+            _fail("state-conflict", "Windows retirement publication lacks its verified object identity")
+        measured = _save_retirement_completion(
+            _completion_body(intent, observation), receipt, vault, files["save_document"],
+        )
+
     try:
         if not _original_matches(target, binding, identity):
             _interrupted(receipt)
         native_options = _publication_guard(target, observed, mode, binding.get("windows_acl_digest"))
         if os.name == "nt" and action == "edit":
-            native_options.update(windows_permissions=retained, windows_mode=int(mode, 8))
+            native_options.update(
+                windows_permissions=retained, windows_mode=int(mode, 8), on_commit=on_commit,
+            )
         elif os.name == "posix" and action == "edit":
             native_options["posix_owner"] = tuple(binding["posix_owner"])
         if action == "remove-file":
@@ -3649,10 +3767,19 @@ def apply_candidate(
         else:
             files["write_file"](target, rendered, state, scope=scope, **native_options)
         committed = True
-        body = _completion_body(intent)
+        if os.name == "nt" and action == "edit" and measured is None:
+            _fail("retirement-interrupted", "Windows retirement has no native publication witness")
+        body = measured["completion_body"] if measured is not None else _completion_body(intent)
         if not _matches_after(target, body):
             _fail("state-conflict", "retirement did not preserve its intended bytes and permissions")
     except (ContractError, OSError) as error:
+        if measured is not None:
+            details = {**(getattr(error, "details", None) or {}), "writes": 1, "retirement_outcome": measured}
+            if isinstance(error, ContractError):
+                error.details = details
+                raise
+            raise ContractError("operation-failed", "retirement publication succeeded but cleanup failed",
+                                exit_code=3, details=details) from error
         writes = 1 if committed else 0 if _original_matches(target, binding, identity) else None
         details = {**(getattr(error, "details", None) or {}), "writes": writes, "retirement_intent": str(_intent_path(receipt))}
         if isinstance(error, ContractError):
@@ -3660,19 +3787,9 @@ def apply_candidate(
             raise
         raise ContractError("operation-failed", "retirement could not prove its outcome", exit_code=3, details=details) from error
 
-    document = _record(body, "receipt_id")
-    try:
-        files["save_document"](receipt, document, private_root=vault)
-    except (ContractError, OSError):
-        # The caller can retain the measured completion in its private cumulative receipt.
-        # After a lost process, an intent and matching desired bytes alone are NOT enough.
-        pass
-    try:
-        if _same_value(_optional_document(receipt, vault), document):
-            return _apply_row(body, receipt, writes=1, result="retired")
-    except (ContractError, OSError):
-        pass
-    return _apply_row(body, None, writes=1, result="retired", completion=document)
+    if measured is not None:
+        return measured
+    return _save_retirement_completion(body, receipt, vault, files["save_document"])
 
 
 def _assert_backup(backup: Any, state: Any, mode: str | None, vault: Path, target: Path) -> None:
@@ -3728,6 +3845,9 @@ def _matches_after(target: Path, payload: Mapping[str, Any]) -> bool:
     ):
         return False
     if os.name == "nt":
+        identity = payload.get("windows_identity_after")
+        if identity is not None and windows_permissions.file_identity(target) != identity:
+            return False
         capture_windows_permissions(target, acl_digest)
     return _stat_identity(observed) == _file_identity(target)
 
@@ -3741,6 +3861,8 @@ def _apply_row(
         "writes": writes,
         "receipt_path": None if receipt is None else str(receipt),
         **({"retirement_completion": completion} if completion is not None else {}),
+        **({"windows_identity_after": payload["windows_identity_after"], "completion_body": payload}
+           if "windows_identity_after" in payload else {}),
         "target": payload["target"],
         "before": payload.get("before"),
         "after": payload.get("after"),
@@ -3875,6 +3997,8 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             elif item.get("at_risk") and not prior.get("at_risk"):
                 seen[item["id"]] = {**prior, "at_risk": True}
         merged["errors"].extend(report.get("errors") or [])
+        if report.get("unverifiedConfigs"):
+            merged.setdefault("unverifiedConfigs", []).extend(report["unverifiedConfigs"])
         merged["retiring_launchers"].extend(report.get("retiring_launchers") or [])
         if report.get("replacement_roots"):
             merged.setdefault("replacement_roots", []).extend(report["replacement_roots"])

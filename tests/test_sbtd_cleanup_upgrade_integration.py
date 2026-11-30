@@ -284,10 +284,19 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_released_batch_cleanup_after_native_hop_uses_existing_verification_only(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=False)
 
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
     def test_versioned_retained_package_transition_requires_preview_and_supports_limited_recovery(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True)
 
-    def _released_batch_cleanup_after_native_hop(self, *, retained_package: bool) -> None:
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
+    def test_versioned_cleanup_recovers_proven_sibling_without_touching_partial_vendor_tree(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, partial_vendor=True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux native xattr visibility gate")
+    def test_versioned_cleanup_refuses_unproven_linux_metadata(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True)
+
+    def _released_batch_cleanup_after_native_hop(self, *, retained_package: bool, partial_vendor: bool = False) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
         from onboard import main as onboard_main
@@ -471,8 +480,37 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertEqual((code, unsupported["status"], unsupported["migration"]), (2, "blocked", {}), unsupported)
                     self.assertIn("vendor-prune-dir", unsupported["reason"])
                     self.assertEqual(snapshot(base), before)
+                    if sys.platform.startswith("linux"):
+                        def no_cleanup(*args):
+                            self.fail("unproven Linux metadata must not reach vendor execution")
+
+                        with _fake_vendor_adapter(execute=no_cleanup):
+                            code, refused = cleanup(checked_path, None, *hop)
+                            self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                            self.assertIn("extended attributes", refused["reason"])
+                            self.assertEqual(snapshot(base), before)
+                            tree = built["roots"][1] / ".trellis"
+                            journal = tree / "workspace/dev01/journal-1.md"
+                            with journal.open("rb") as stream:
+                                name = b"user.sbtd-isolated-proof"
+                                original = b"isolated additional data"
+                                os.setxattr(stream.fileno(), name, original)
+                                try:
+                                    code, refused = cleanup(
+                                        checked_path, historical["verification_id"], *hop,
+                                        "--confirm-cleanup-transition", "0" * 64,
+                                    )
+                                    self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                                    self.assertIn("extended attributes", refused["reason"])
+                                    self.assertEqual(os.getxattr(stream.fileno(), name), original)
+                                    self.assertEqual(snapshot(base), before)
+                                finally:
+                                    os.removexattr(stream.fileno(), name)
+                        return
                     code, preview = cleanup(checked_path, None, *hop)
                     self.assertEqual((code, preview["status"]), (2, "blocked"), preview)
+                    self.assertIn("cleanup_transition", preview["migration"], preview)
+                    self.assertIn("before removal", preview["reason"])
                     proof = preview["migration"]["cleanup_transition"]
                     declared = proof["payload"]
                     self.assertEqual(declared["before"], {"path": str(installed), "state": old_package})
@@ -485,8 +523,75 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     first_tree = first_root / ".trellis"
                     old_original = migration._source_backup_paths(manifest)[str(first_tree)]
                     modes = {}
-                    if os.name == "posix":
+                    if sys.platform == "darwin":
                         journal = "workspace/dev01/journal-1.md"
+                        later_tree = second_root / ".trellis"
+                        nested = (later_tree / journal).parent
+                        with (later_tree / journal).open("rb") as stream:
+                            import ctypes
+
+                            libc = ctypes.CDLL(None, use_errno=True)
+                            libc.fsetxattr.argtypes = (
+                                ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+                            )
+                            libc.fremovexattr.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+                            libc.fgetxattr.argtypes = libc.fsetxattr.argtypes
+                            libc.fgetxattr.restype = ctypes.c_ssize_t
+                            name = b"com.apple.ResourceFork"
+                            contents = b"isolated resource fork"
+                            self.assertEqual(libc.fsetxattr(stream.fileno(), name, contents, len(contents), 0, 0), 0)
+                            try:
+                                self.assertEqual(snapshot(base), before)
+                                for confirmation, options in (
+                                    (None, hop),
+                                    (historical["verification_id"], [*hop, "--confirm-cleanup-transition", proof["transition_id"]]),
+                                ):
+                                    code, refused = cleanup(checked_path, confirmation, *options)
+                                    self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                                    self.assertIn("extended", refused["reason"])
+                                    readback = ctypes.create_string_buffer(len(contents))
+                                    self.assertEqual(libc.fgetxattr(stream.fileno(), name, readback, len(contents), 0, 0), len(contents))
+                                    self.assertEqual(readback.raw, contents)
+                                    self.assertEqual(snapshot(base), before)
+                            finally:
+                                self.assertEqual(libc.fremovexattr(stream.fileno(), name, 0), 0)
+                        original_mode = stat.S_IMODE(nested.stat().st_mode)
+                        nested.chmod(original_mode & ~0o222)
+                        try:
+                            for confirmation, options in (
+                                (None, hop),
+                                (historical["verification_id"], [*hop, "--confirm-cleanup-transition", proof["transition_id"]]),
+                            ):
+                                code, refused = cleanup(checked_path, confirmation, *options)
+                                self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                                self.assertIn("removal access", refused["reason"])
+                                self.assertEqual(snapshot(base), before)
+                        finally:
+                            nested.chmod(original_mode)
+
+                        def native_provenance(tree):
+                            import errno
+                            import hashlib
+
+                            marks = {}
+                            label = b"com.apple.provenance"
+                            for relative in (".", journal):
+                                fd = os.open(tree / relative, os.O_RDONLY | os.O_NOFOLLOW)
+                                try:
+                                    ctypes.set_errno(0)
+                                    size = libc.fgetxattr(fd, label, None, 0, 0, 0)
+                                    if size == -1:
+                                        self.assertEqual(ctypes.get_errno(), errno.ENOATTR)
+                                        continue
+                                    self.assertGreater(size, 0)
+                                    value = ctypes.create_string_buffer(size)
+                                    self.assertEqual(libc.fgetxattr(fd, label, value, size, 0, 0), size)
+                                    marks[relative] = hashlib.sha256(value.raw).hexdigest()
+                                finally:
+                                    os.close(fd)
+                            return marks
+
+                        original_provenance = native_provenance(first_tree)
                         for relative, mode in ((".", 0o750), (journal, 0o640)):
                             member = first_tree / relative
                             if stat.S_IMODE(member.stat().st_mode) == mode:
@@ -512,6 +617,10 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                             {name: stat.S_IMODE(first_effect["permissions_before"]["entries"][name][2]) for name in modes},
                             modes,
                         )
+                        self.assertEqual(
+                            {name: value for name, value in first_effect["permissions_before"]["provenance"].items() if name in modes},
+                            original_provenance,
+                        )
                     drift = built["roots"][0] / "AGENTS.md"
                     original = drift.read_bytes()
                     drift.write_bytes(original + b"\nUnrelated edit.\n")
@@ -524,6 +633,10 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
                     def interrupt_second(root, prepared, backup_root):
                         if root == second_root:
+                            if partial_vendor:
+                                (root / ".trellis/workspace/dev01/journal-1.md").unlink()
+                                (root / ".trellis/foreign-note.txt").write_bytes(b"not attributed to the cleanup")
+                                raise ContractError("vendor-uninstall-partial", "isolated incomplete vendor removal")
                             raise ContractError("write-failed", "fixture interruption before the second vendor write")
                         return _fake_execute_trellis_uninstall(root, prepared, backup_root)
 
@@ -535,6 +648,37 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertFalse((first_root / ".trellis").exists())
                     self.assertTrue((second_root / ".trellis").is_dir())
                     first_path = built["evidence"] / f"cleanup-{first_receipt['cleanup_id']}.json"
+                    if partial_vendor:
+                        second_tree = second_root / ".trellis"
+                        second_before_recovery = snapshot(second_tree)
+                        second_result, = next(row["private_results"] for row in first_receipt["payload"]["projects"] if row["root"] == str(second_root))
+                        self.assertEqual(second_result["status"], "failed")
+                        self.assertNotEqual(second_result["after"], second_result["before"])
+                        self.assertEqual(snapshot(Path(second_result["backup_ref"]["path"])), second_result["before"])
+                        plan_result, code = plan_recovery(
+                            built["manifest_path"], apply_receipt_path=built["apply_path"],
+                            deployment_evidence_path=built["deployment_path"], cleanup_receipt_path=first_path,
+                            verification_path=checked_path, cleanup_upgrade_plan_path=plan_path, cleanup_upgrade_receipt_path=receipt_path,
+                        )
+                        self.assertEqual((code, plan_result["status"]), (0, "planned"), plan_result)
+                        inverse = plan_result["recovery"]["plan"]
+                        self.assertEqual([row["target"] for row in inverse["payload"]["resources"]], [str(first_tree)])
+                        self.assertTrue(any(str(second_tree) in risk for risk in inverse["payload"]["risks"]))
+                        inverse_path = built["evidence"] / "partial-recovery.json"
+                        save_document(inverse_path, inverse, private_root=built["evidence"])
+                        restored, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                        self.assertEqual((code, restored["status"]), (2, "blocked"), restored)
+                        self.assertEqual(
+                            {row["root"]: row["status"] for row in restored["projects"]},
+                            {str(first_root): "restored", str(second_root): "blocked"},
+                        )
+                        self.assertTrue(first_tree.is_dir())
+                        if modes:
+                            self.assertEqual(native_provenance(first_tree), original_provenance)
+                        self.assertEqual(snapshot(second_tree), second_before_recovery)
+                        self.assertEqual(snapshot(installed), installed_after)
+                        self.assertEqual({path: snapshot(path) for path in retained}, retained)
+                        return
                     interrupted = snapshot(base)
                     code, duplicate = cleanup(checked_path, historical["verification_id"], *extra)
                     self.assertEqual((code, duplicate["status"], duplicate["migration"]), (2, "blocked", {}), duplicate)
@@ -651,14 +795,27 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         return restore_cleanup_tree(backup_ref, destination, permissions, before_publish=guard, **kwargs)
                     return mock.patch("sbtd_cleanup_upgrade.restore_cleanup_tree", side_effect=restore)
 
-                with after_staging(lambda: shutil.copytree(first["backup_ref"]["path"], target)):
+                foreign = base / "concurrent-original"
+                def occupy_after_stage() -> None:
+                    if os.name == "posix":
+                        target.symlink_to(foreign, target_is_directory=True)
+                    else:
+                        shutil.copytree(first["backup_ref"]["path"], target)
+
+                with after_staging(occupy_after_stage):
                     raced, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
                 self.assertEqual((code, raced["status"]), (2, "blocked"), raced)
                 unwritten = raced["recovery"]["receipt"]
                 self.assertEqual(unwritten["payload"]["results"], [])
-                self.assertEqual(snapshot(target), first["restore_to"])
+                if os.name == "posix":
+                    self.assertTrue(target.is_symlink())
+                    self.assertEqual(target.readlink(), foreign)
+                    target.unlink()  # Remove only the symlink our fixture introduced.
+                else:
+                    self.assertEqual(snapshot(target), first["restore_to"])
                 self.assertFalse(occupied.exists())
-                target.rename(base / "late-concurrent-original")
+                if os.name == "nt":
+                    target.rename(base / "late-concurrent-original")
 
                 with after_staging(lambda: receipt_path.write_bytes(hop_raw + b"\n")):
                     refused, code = apply_recovery(
@@ -673,13 +830,64 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     first["step_id"], "evidence-mismatch", first["expected_current"], first["expected_current"],
                 ))
                 receipt_path.write_bytes(hop_raw)
+                from sbtd_migration_files import RetainedObjectError, _release_removal_holder
+
+                def retain_published_holder(holder, identity):
+                    if holder.name.startswith((".sbtd-retirement-stage-", ".sbtd-cleanup-windows-")) and target.is_dir():
+                        witness, = built["evidence"].glob("recovery-publication-*.json")
+                        self.assertEqual(json.loads(witness.read_bytes())["target"], str(target))
+                        raise RetainedObjectError(holder)
+                    _release_removal_holder(holder, identity)
+
+                with mock.patch("sbtd_migration_files._release_removal_holder", side_effect=retain_published_holder):
+                    disposed, code = apply_recovery(
+                        inverse_path, confirm_recovery=inverse["plan_id"],
+                        previous_receipt_path=built["evidence"] / f"recovery-{failure['receipt_id']}.json",
+                    )
+                self.assertEqual((code, disposed["status"]), (2, "blocked"), disposed)
+                committed = disposed["recovery"]["receipt"]
+                row, = committed["payload"]["results"]
+                self.assertEqual((committed["schema_version"], row["status"]), (2, "succeeded"), committed)
+                self.assertTrue(row["publication"]["identity"])
+                self.assertIn("retained=", row["disposal_error"])
+                self.assertFalse(occupied.exists())
+                committed_path = built["evidence"] / f"recovery-{committed['receipt_id']}.json"
+                record = Path(row["publication"]["record_ref"]["path"])
+                raw_record = record.read_bytes()
+                record.write_bytes(raw_record + b"\n")
+                unchanged = checkpoint()
+                try:
+                    with self.assertRaises(ContractError) as altered_witness:
+                        apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=committed_path)
+                    self.assertEqual(altered_witness.exception.code, "state-conflict")
+                    self.assertEqual(checkpoint(), unchanged)
+                    self.assertFalse(occupied.exists())
+                finally:
+                    record.write_bytes(raw_record)
+                if os.name == "posix":
+                    original_target = base / "proven-published-target"
+                    target.rename(original_target)
+                    shutil.copytree(original_target, target)
+                    self.assertEqual(snapshot(target), first["restore_to"])
+                    unchanged = checkpoint()
+                    with self.assertRaises(ContractError) as replacement:
+                        apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=committed_path)
+                    self.assertEqual(replacement.exception.code, "state-conflict")
+                    self.assertEqual(checkpoint(), unchanged)
+                    self.assertFalse(occupied.exists())
+                    target.rename(base / "unattributed-replacement")
+                    original_target.rename(target)
                 restored, code = apply_recovery(
                     inverse_path, confirm_recovery=inverse["plan_id"],
-                    previous_receipt_path=built["evidence"] / f"recovery-{failure['receipt_id']}.json",
+                    previous_receipt_path=committed_path,
                 )
                 self.assertEqual((code, restored["status"]), (0, "restored"), restored)
+                self.assertIn(row, restored["recovery"]["receipt"]["payload"]["results"])
                 self.assertTrue(all((root / ".trellis").is_dir() for root in built["roots"]))
                 self.assertEqual({name: stat.S_IMODE((first_tree / name).stat().st_mode) for name in modes}, modes)
+                if modes:
+                    self.assertEqual(native_provenance(fresh_original), original_provenance)
+                    self.assertEqual(native_provenance(first_tree), original_provenance)
                 if modes:
                     latest_recovery = restored["recovery"]["receipt"]
                     latest_recovery_path = built["evidence"] / f"recovery-{latest_recovery['receipt_id']}.json"

@@ -82,7 +82,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
@@ -103,6 +104,7 @@ from sbtd_migration_files import (
     preflight_posix_permissions,
     read_file,
     remove_reference,
+    rename_directory_exclusive,
     require_private_directory,
     restore_directory_reference,
     save_document,
@@ -1032,6 +1034,10 @@ def _check_plan_fresh(
                 "plan-stale",
                 "a sealed resource identity differs from a fresh derivation",
             )
+        if sealed_resource["kind"] == "retirement" and _retired_registrations(sealed_resource) != (
+            _retired_registrations(fresh_map[resource_id])
+        ):
+            _fail("plan-stale", "the original registration observations differ from a fresh derivation")
 
 
 def _unfinished_resources(
@@ -1200,6 +1206,62 @@ def _check_decisions(payload: Mapping[str, Any]) -> None:
 
 def _ensure_private_subdir(vault: Path, name: str) -> Path:
     return require_private_directory(vault / name, create=True)
+
+
+def _upgrade_lock_path(vault: Path, plan_id: str) -> Path:
+    return vault / f"upgrade-execution-{plan_id}.lock"
+
+
+@contextmanager
+def _upgrade_execution_lock(vault: Path, plan_id: str) -> Iterator[str]:
+    """Exclusive creation serializes this transaction; never reclaim a stale lock."""
+    lock = _upgrade_lock_path(vault, plan_id)
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError:
+        _fail("upgrade-plan-busy", "another writer holds the private upgrade plan lock")
+    except OSError:
+        _fail("upgrade-lock-unavailable", "the private upgrade plan lock cannot be created")
+    owned = None
+    try:
+        try:
+            owned = lock.lstat()
+            if not owned.st_ino or not stat.S_ISDIR(owned.st_mode):
+                _fail("upgrade-lock-unavailable", "the private upgrade plan lock identity is unavailable")
+            if os.name == "nt":
+                from sbtd_migration_files import _windows_make_private
+
+                if not _windows_make_private(lock):
+                    _fail("upgrade-lock-unavailable", "the new upgrade plan lock cannot be made private")
+            require_private_directory(lock)
+            token = secrets.token_hex(32)
+            with (lock / "handoff").open("x", encoding="ascii") as handle:
+                handle.write(token)
+        except OSError:
+            _fail("upgrade-lock-unavailable", "the private upgrade plan lock cannot be prepared")
+        yield token
+    finally:
+        try:
+            if owned is not None and owned.st_ino and os.path.samestat(owned, lock.lstat()):
+                (lock / "handoff").unlink(missing_ok=True)
+                (lock / "claimed").unlink(missing_ok=True)
+                lock.rmdir()
+        except OSError:
+            # An unreleased lock blocks later writers; do not remove another lock.
+            pass
+
+
+def _claim_upgrade_lock(vault: Path, plan_id: str) -> None:
+    """Claim the publishing parent's one-use handoff without acquiring its lock again."""
+    handoff = require_private_directory(_upgrade_lock_path(vault, plan_id)) / "handoff"
+    try:
+        token = sys.stdin.read(65)
+        if len(token) == 64 and secrets.compare_digest(token.encode("utf-8"), handoff.read_bytes()):
+            handoff.rename(handoff.with_name("claimed"))
+            return
+    except (OSError, UnicodeError):
+        pass
+    _fail("upgrade-lock-unavailable", "the isolated executor has no valid upgrade lock handoff")
 
 
 def _save_once(
@@ -1569,32 +1631,50 @@ def _trusted_package_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+_STAGE_CACHE_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+_STAGE_CACHE_SUFFIXES = (".pyc", ".pyo")
+
+
 def _purge_stage_caches(staged: Path) -> None:
-    cache_names = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+    """Remove caches only from a copy that has not been published."""
     for directory, children, files in os.walk(staged, topdown=True, followlinks=False):
         parent = Path(directory)
         for name in list(children):
-            if name in cache_names:
+            if name in _STAGE_CACHE_DIRS:
                 target = parent / name
                 remove_reference(target, snapshot(target), scope=staged)
                 children.remove(name)
         for name in files:
-            if name.endswith((".pyc", ".pyo")):
+            if name.endswith(_STAGE_CACHE_SUFFIXES):
                 target = parent / name
                 remove_reference(target, snapshot(target), scope=staged)
+
+
+def _verify_self_stage(staged: Path, expected: Mapping[str, Any]) -> dict[str, Any]:
+    info = _lstat(staged)
+    if info is None or not stat.S_ISDIR(info.st_mode):
+        _fail("self-stage-conflict", "the staged package is not a directory", exit_code=3)
+    state, entries = directory_snapshot(staged)
+    # The payload digest excludes caches, and -B still lets Python read bytecode.
+    if any(
+        entry["path"].rsplit("/", 1)[-1] in _STAGE_CACHE_DIRS
+        if entry["type"] == "directory" else entry["path"].endswith(_STAGE_CACHE_SUFFIXES)
+        for entry in entries
+    ) or _inventory_module().payload_directory_state(staged) != expected:
+        _fail(
+            "self-stage-conflict",
+            "the staged package copy fails the baseline digest or cache binding",
+            exit_code=3,
+        )
+    if not any(entry["path"] == "scripts/sbtd_upgrade.py" and entry["type"] == "file" for entry in entries):
+        _fail("self-stage-invalid", "the staged package does not contain the upgrade runner", exit_code=3)
+    return state
 
 
 def _stage_self_package(
     baseline: Mapping[str, Any], vault: Path, *, package: Path | None = None
 ) -> dict[str, Any]:
-    """Complete validated copy of the current package inside the private vault.
-
-    The sealed baseline source state binds execution:
-    the live package and the staged copy must both match the recorded
-    payload digest, so a source package changed since planning fails before
-    anything runs. The staged directory name keys on that digest, which is
-    stable under cache churn, so retries reuse the verified copy.
-    """
+    """Publish one verified copy at the released digest path, without replacing it."""
     source = baseline["source"]
     package = _trusted_package_root() if package is None else package
     if snapshot(package)["type"] == "absent":
@@ -1607,33 +1687,34 @@ def _stage_self_package(
             "plan-stale", "the package source changed since the plan was sealed"
         )
     stage_root = _ensure_private_subdir(vault, "self")
-    destination = stage_root / f"package-{source['state']['checksum']}"
-    existing = snapshot(destination)
-    reference: dict[str, Any]
-    if existing["type"] == "absent":
-        reference = backup_reference(
-            {"path": str(package), "state": snapshot(package)},
-            destination,
-            private_root=vault,
-        )
-    else:
-        reference = {"path": str(destination), "state": existing}
-    staged = Path(reference["path"])
-    _purge_stage_caches(staged)
-    if _payload_state(staged) != source["state"]:
-        _fail(
-            "self-stage-conflict",
-            "the staged package copy fails the baseline digest binding",
-            exit_code=3,
-        )
-    runner = staged / "scripts" / "sbtd_upgrade.py"
-    if snapshot(runner)["type"] != "file":
-        _fail(
-            "self-stage-invalid",
-            "the staged package does not contain the upgrade runner",
-            exit_code=3,
-        )
-    return {"path": str(staged), "state": snapshot(staged), "runner": runner}
+    staged = stage_root / f"package-{source['state']['checksum']}"
+    if _lstat(staged) is None:
+        with tempfile.TemporaryDirectory(prefix=".sbtd-upgrade-stage-", dir=stage_root) as temporary:
+            scratch = Path(temporary)
+            if os.name == "nt":
+                from sbtd_migration_files import _windows_make_private
+
+                if not _windows_make_private(scratch):
+                    _fail("privacy-unproven", "the upgrade package scratch could not be made private")
+            candidate = scratch / "package"
+            backup_reference(
+                {"path": str(package), "state": snapshot(package)}, candidate,
+                private_root=scratch, require_absent=True,
+            )
+            _purge_stage_caches(candidate)
+            _verify_self_stage(candidate, source["state"])
+            try:
+                rename_directory_exclusive(candidate, staged)
+            except FileExistsError:
+                # Another transaction may have won; verify its copy without touching it.
+                pass
+            except OSError:
+                _fail("self-stage-invalid", "the verified upgrade package could not be published", exit_code=3)
+    return {
+        "path": str(staged),
+        "state": _verify_self_stage(staged, source["state"]),
+        "runner": staged / "scripts" / "sbtd_upgrade.py",
+    }
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -1645,7 +1726,7 @@ def _scrubbed_env() -> dict[str, str]:
     }
 
 
-def _run_isolated(runner: Path, argv: list[str]) -> dict[str, Any]:
+def _run_isolated(runner: Path, argv: list[str], *, handoff: str) -> dict[str, Any]:
     bootstrap = (
         "import pathlib,runpy,sys;"
         "runner=sys.argv.pop(1);"
@@ -1657,6 +1738,7 @@ def _run_isolated(runner: Path, argv: list[str]) -> dict[str, Any]:
     try:
         completed = subprocess.run(
             command,
+            input=handoff,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1896,6 +1978,14 @@ def apply_upgrade(
     vault = require_private_directory(Path(payload["backup_root"]))
     if paths_overlap(vault, trusted):
         _fail("backup-root-overlap", "the backup root overlaps the trusted package")
+    with _upgrade_execution_lock(vault, plan_id) as handoff:
+        return _apply_upgrade_locked(plan, plan_id, payload, trusted, vault, receipt, handoff)
+
+
+def _apply_upgrade_locked(
+    plan: Mapping[str, Any], plan_id: str, payload: Mapping[str, Any], trusted: Path,
+    vault: Path, receipt: Mapping[str, Any] | None, handoff: str,
+) -> dict[str, Any]:
     _preflight_set(payload["resources"], vault)
     previous, _intents, completed = _upgrade_continuation(plan, vault, receipt)
     _rederive_upgrade(payload, trusted, vault, completed)
@@ -1912,7 +2002,7 @@ def apply_upgrade(
         previous_id = previous["receipt_id"]
         argv += ["--receipt-file", str(vault / f"upgrade-receipt-{previous_id}.json")]
     try:
-        document = _run_isolated(stage["runner"], argv)
+        document = _run_isolated(stage["runner"], argv, handoff=handoff)
     except ContractError as error:
         raise _isolated_batch_evidence(
             error,
@@ -2556,11 +2646,10 @@ def _observe_retirement_file(path: Path) -> tuple[dict[str, Any], dict[str, Any]
         with native._file(target, native._READ_DATA, share=1) as (handle, fd):
             info = os.fstat(fd)
             identity = native._file_identity(handle)
-            native._require_preservable_file(handle)
-            raw = native._read_handle(handle)
+            raw = native._capture_file_permissions(handle)
             checksum = _windows_handle_checksum(fd)
-            if native._read_handle(handle) != raw:
-                _fail("state-conflict", "the file ACL changed during retirement observation")
+            if native._capture_file_permissions(handle) != raw:
+                _fail("state-conflict", "the file ACL or attributes changed during retirement observation")
             value = native.digest(raw)
             _require_same_observation(info, os.fstat(fd))
             _require_same_observation(before, _lstat(_canonical(target)))
@@ -3945,15 +4034,21 @@ def apply_recovery(
             "the recovery plan seals blocked steps; reconcile and re-plan first",
         )
     vault = require_private_directory(Path(payload["backup_root"]))
+    with _upgrade_execution_lock(vault, payload["plan_id"]) as handoff:
+        return _apply_recovery_locked(recovery_plan, recovery_id, payload, vault, receipt, handoff)
+
+
+def _apply_recovery_locked(
+    recovery_plan: Mapping[str, Any], recovery_id: str, payload: Mapping[str, Any],
+    vault: Path, receipt: Mapping[str, Any] | None, handoff: str,
+) -> dict[str, Any]:
     _check_recovery_binding(recovery_plan)
     previous: dict[str, Any] | None = None
     if receipt is not None:
         _validate_recovery_receipt(receipt)
         _require_saved(vault / f"upgrade-recovery-receipt-{receipt['recovery_receipt_id']}.json", receipt)
         previous = dict(receipt)
-    stage = _stage_self_package(
-        _recovery_executor_baseline(), vault
-    )
+    stage = _stage_self_package(_recovery_executor_baseline(), vault)
     plan_ref = _save_once(
         vault / f"upgrade-recovery-plan-{recovery_id}.json", recovery_plan, vault
     )
@@ -3971,7 +4066,7 @@ def apply_recovery(
         )
         argv += ["--receipt-file", receipt_ref["path"]]
     try:
-        document = _run_isolated(stage["runner"], argv)
+        document = _run_isolated(stage["runner"], argv, handoff=handoff)
     except ContractError as error:
         raise _isolated_batch_evidence(
             error,
@@ -4354,6 +4449,20 @@ def _reconcile_step(
     return {"verb": "write", "step": step, "mechanical_before": mechanical}
 
 
+def _retired_registrations(resource: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Per-entry observations for this file, without any unrelated report rows."""
+    report = resource["details"].get("report")
+    rows = report.get("items") if isinstance(report, Mapping) else None
+    if not isinstance(rows, list):
+        return []
+    return [
+        {key: item.get(key) for key in ("role", "entry", "action", "before", "status", "launcher")}
+        for item in rows
+        if isinstance(item, Mapping) and item.get("path") == resource["target"]
+        and item.get("write_authority") is True
+    ]
+
+
 def _require_recovery_launchers(
     resource: Mapping[str, Any], step: Mapping[str, Any], steps: Sequence[Mapping[str, Any]],
     *, allow_scheduled: bool = False,
@@ -4379,10 +4488,28 @@ def _require_recovery_launchers(
         _fail("launcher-dependency-conflict", "the recovery lacks a known launcher registration")
     raw = read_file(Path(step["backup_ref"]["path"]), step["backup_ref"]["state"])
     recognized, _ = _watch(raw, role, set())
-    entries = {item["entry"] for item in items}
-    launchers = {launcher for entry, launcher in recognized if entry in entries or "multiple" in entries}
-    if not launchers or not entries <= ({entry for entry, _ in recognized} | {"multiple"}):
-        _fail("launcher-dependency-conflict", "the recovered registration's launcher is not proven")
+    observations = _retired_registrations(resource)
+    entry_set = [{"role": row["role"], "entry": row["entry"]} for row in observations]
+    candidate_id = _digest([resource["target"], entry_set])
+    if not observations or any(item["id"] != candidate_id for item in items):
+        _fail("launcher-dependency-conflict", "the recovered registrations lack sealed entry observations")
+    recognized_by_entry = dict(recognized)
+    launchers = set()
+    for row in observations:
+        entry, launcher = row["entry"], row["launcher"]
+        presence = launcher.get("presence") if isinstance(launcher, Mapping) else None
+        if (
+            row["before"] != step["backup_ref"]["state"] or row["action"] != resource["details"]["action"]
+            or presence not in ("absent", "present", "unknown")
+            or launcher.get("present") is not (presence == "present")
+            or row["status"] != ("dangling" if presence == "absent" else "proven")
+            or not isinstance(entry, str) or entry not in recognized_by_entry
+            or launcher.get("path") != recognized_by_entry[entry]
+        ):
+            _fail("launcher-dependency-conflict", "the recovered registration's launcher is not proven")
+        # Restoring an originally dangling entry restores its prior state.
+        if presence != "absent":
+            launchers.add(recognized_by_entry[entry])
     for launcher in sorted(launchers):
         path = Path(launcher)
         provider = next((row for row in steps if row["kind"] == "skill"
@@ -4529,12 +4656,14 @@ def _internal_main(argv: list[str] | None = None) -> int:
             else None
         )
         if args.internal_apply:
-            _plan_id, plan_payload = _validate_plan(plan)
+            plan_id, plan_payload = _validate_plan(plan)
+            _require_confirmation(args.plan_id, plan_id)
             package_root = Path(plan_payload["baseline"]["source"]["path"])
             staged = _trusted_package_root()
             vault = require_private_directory(Path(plan_payload["backup_root"]))
             if staged.parent != vault / "self" or _payload_state(staged) != plan_payload["baseline"]["source"]["state"]:
                 _fail("source-untrusted", "the internal executor is not a validated vault stage")
+            _claim_upgrade_lock(vault, plan_id)
             document = _apply_upgrade_local(
                 plan,
                 confirmed=args.plan_id,
@@ -4543,6 +4672,12 @@ def _internal_main(argv: list[str] | None = None) -> int:
                 executor_isolated=True,
             )
         else:
+            recovery_id, recovery_payload = _validate_recovery_plan(plan)
+            _require_confirmation(args.recovery_id, recovery_id)
+            vault = require_private_directory(Path(recovery_payload["backup_root"]))
+            if _trusted_package_root().parent != vault / "self":
+                _fail("source-untrusted", "the internal executor is not a validated vault stage")
+            _claim_upgrade_lock(vault, recovery_payload["plan_id"])
             document = _apply_recovery_local(
                 plan,
                 confirmed=args.recovery_id,

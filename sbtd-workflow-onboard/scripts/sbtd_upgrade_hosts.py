@@ -769,6 +769,7 @@ def _omp_provider_policy(*layers: Mapping[str, Any]) -> tuple[dict[str, set[str]
 
 def _omp_project_policy(
     base: Mapping[str, Any], project: Path, home: Path | None, inputs: set[str],
+    *, include_cursor_settings: bool = False,
 ) -> tuple[dict[str, set[str]], bool]:
     # The native settings provider skips its project layer at HOME. Project
     # config.yml overrides the legacy settings.json, not the agent config.yaml.
@@ -777,13 +778,16 @@ def _omp_project_policy(
         for name in ("settings.json", "config.yml")
     ]
     claude = _omp_settings_file(project / ".claude" / "settings.json", inputs) or {}
-    switches, enabled_projects = _omp_provider_policy(base, *native, claude)
+    # Cursor's settings have lower discovery priority than native and Claude.
+    cursor = (_omp_settings_file(project / ".cursor" / "settings.json", inputs) or {}) if include_cursor_settings else {}
+    switches, enabled_projects = _omp_provider_policy(base, *native, claude, cursor)
     disabled = switches["disabled"]
-    if "native" in disabled or "claude" in disabled:
+    if disabled & {"native", "claude", "cursor"}:
         # OMP filters disabled settings providers after resolving their switches.
         switches, enabled_projects = _omp_provider_policy(
             base, *([] if "native" in disabled else native),
             {} if "claude" in disabled else claude,
+            {} if "cursor" in disabled else cursor,
         )
         switches["disabled"] = disabled
     return switches, enabled_projects
@@ -977,7 +981,7 @@ def _registration_observations(
     registrations: dict[str, dict[str, Any]] = {}
     disabled_extensions: set[str] = set()
 
-    def add(path: Path, role: str, cwd: Path | None, *, local: bool = False, claude: bool = False) -> None:
+    def add(path: Path, role: str, cwd: Path | None, *, local: bool = False, provider: str = "") -> None:
         key = str(path)
         row = registrations.setdefault(key, {
             "role": role, "path": key, **({"project_local": True} if local else {}),
@@ -986,7 +990,7 @@ def _registration_observations(
             if for_probe:
                 # A registration is active if any selected session can use it.
                 row.setdefault("probe_disabled_extensions", disabled_extensions.copy()).intersection_update(disabled_extensions)
-            cwds = row.setdefault("omp_claude_cwds" if claude else "omp_cwds", [])
+            cwds = row.setdefault(f"omp_{provider}_cwds" if provider else "omp_cwds", [])
         else:
             cwds = row.setdefault("codex_cwds", [])
         if cwd is not None and str(cwd) not in cwds:
@@ -1019,17 +1023,18 @@ def _registration_observations(
             if pair not in claude_sources:
                 claude_sources[pair] = _claude_registration_paths(primary, fallback, directory_faults)
             for path in claude_sources[pair]:
-                add(path, "omp-mcp", cwd, local=local, claude=True)
+                add(path, "omp-mcp", cwd, local=local, provider="claude")
 
         # Project overrides cannot deactivate the selected agent's global view.
         for project in (None, *projects):
             switches, enabled_projects = (
-                _omp_project_policy(base, project, home, paths) if project is not None
+                _omp_project_policy(base, project, home, paths, include_cursor_settings=replacing_launcher or for_probe)
+                if project is not None
                 else _omp_provider_policy(base)
             )
             disabled = switches["disabled"]
             disabled_extensions = switches["disabled_extensions"]
-            if for_probe and home is None and any(_user_enabled(name, switches, environ) for name in ("codex", "claude")):
+            if for_probe and home is None and any(_user_enabled(name, switches, environ) for name in ("codex", "claude", "cursor")):
                 _fail("scope-conflict", "the enabled inherited OMP account HOME is not proven")
             if plugin_root is not None:
                 assert home is not None
@@ -1057,6 +1062,8 @@ def _registration_observations(
                 else:
                     directory, primary = home / ".claude", home / ".claude.json"
                 add_claude(primary, directory / "mcp.json", project)
+            if home is not None and _user_enabled("cursor", switches, environ):
+                add(home / ".cursor" / "mcp.json", "omp-mcp", project, provider="cursor")
             if project is None or not enabled_projects:
                 continue
             if "native" not in disabled:
@@ -1067,6 +1074,9 @@ def _registration_observations(
                     add(project / name, "omp-mcp", project, local=True)
             if "codex" not in disabled:
                 add(project / ".codex" / "config.toml", "codex-mcp", project, local=True)
+            # OMP v19 discovers Cursor's project file at cwd even without user-level opt-in.
+            if "cursor" not in disabled:
+                add(project / ".cursor" / "mcp.json", "omp-mcp", project, local=True, provider="cursor")
             if "claude" not in disabled:
                 directory = project / ".claude"
                 add_claude(directory / ".mcp.json", directory / "mcp.json", project, local=True)
@@ -1079,7 +1089,7 @@ def _registration_observations(
 
 
 def _merge_registration_contexts(owner: dict[str, Any], observation: Mapping[str, Any]) -> None:
-    for key in ("codex_cwds", "omp_cwds", "omp_claude_cwds"):
+    for key in ("codex_cwds", "omp_cwds", "omp_claude_cwds", "omp_cursor_cwds"):
         if key in observation:
             owner[key] = sorted(set(owner.get(key, ())) | set(observation[key]))
 
@@ -1093,6 +1103,7 @@ def _selections(
     include_absent_configs: bool,
     directory_faults: set[str] | None,
     domain_faults: dict[str, tuple[str, str]] | None = None,
+    receipt_domains: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
@@ -1116,8 +1127,17 @@ def _selections(
         try:
             if platform == "omp":
                 from sbtd_cleanup_legacy import _omp_launch_environment
+                from sbtd_launcher_retirement import launcher_domain_context
 
-                home, environ = _omp_scope_context(host)
+                bound = next((
+                    domain for domain in receipt_domains if domain["host"] == "omp" and any(
+                        row["role"] == "omp-mcp" and _same_file_entry(Path(row["path"]), Path(observed_path))
+                        for row in domain["configs"]
+                    )
+                ), None)
+                home, environ = (
+                    launcher_domain_context(bound, os.environ) if bound is not None else _omp_scope_context(host)
+                )
                 if home is not None:
                     omp_environ = _omp_launch_environment(home, environ)
             projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
@@ -1338,10 +1358,16 @@ def plan_retirement(
             else _read_only_scope_hosts(scope, required_targets, domain_faults)
         )
     hosts = [host for host in observed_hosts if host["platform"] in _SUPPORTED]
+    receipt_domains = ()
+    if hosts and retiring_launchers and scope.get("retirement_bindings"):
+        from sbtd_launcher_retirement import bound_retirement_domains
+
+        receipt_domains = tuple(bound_retirement_domains(scope["retirement_bindings"], environ=os.environ).values())
     # Keep evidence scoped to the selected domain after an authorized file removal.
     selections, observations, config_paths = _selections(
         hosts, vault, retiring_launchers, replacement_roots, include_absent_configs=bool(bindings),
         directory_faults=directory_faults, domain_faults=domain_faults,
+        receipt_domains=receipt_domains,
     )
     projects = [root for selection in selections for root in selection["projects"]]
     if any(_protected_history(launcher, projects) for launcher in retiring_launchers):
@@ -1643,6 +1669,7 @@ def _omp_server_names(document: Mapping[str, Any], field: str) -> set[str]:
 
 def _registration_launches_removed_runtime(
     document: Mapping[str, Any], *, omp_json: bool, inherited_codex: bool = False,
+    cursor: bool = False,
     disabled: set[str] | frozenset[str] = frozenset(), forced: set[str] | frozenset[str] = frozenset(),
     extensions: set[str] | frozenset[str] = frozenset(), omp_environ: Mapping[str, str] | None = None,
 ) -> bool:
@@ -1656,7 +1683,9 @@ def _registration_launches_removed_runtime(
         if not isinstance(entry, Mapping):
             return True
         enabled = entry.get("enabled")
-        if omp_json and isinstance(enabled, str):
+        if cursor and type(enabled) is not bool:
+            enabled = None  # The released Cursor provider only forwards booleans.
+        elif omp_json and isinstance(enabled, str):
             enabled = {"true": True, "1": True, "false": False, "0": False}.get(enabled.lower(), enabled)
         if enabled is not None and type(enabled) is not bool:
             return True
@@ -1702,6 +1731,7 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
                     document = retirement._json_document(raw, omp=True) if omp_json else retirement._toml_document(raw)
                 if _registration_launches_removed_runtime(
                     document, omp_json=omp_json, inherited_codex=not omp_json, disabled=disabled,
+                    cursor="omp_cursor_cwds" in row and not {"omp_cwds", "omp_claude_cwds"} & row.keys(),
                     forced=forced, extensions=row["probe_disabled_extensions"], omp_environ=omp_environ,
                 ):
                     return True

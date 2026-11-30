@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import io
 import json
 import os
+import shlex
 import stat
 import struct
 import subprocess
@@ -18,7 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import sbtd_upgrade
 import sbtd_upgrade_hosts as hosts
-from onboard_contracts import ContractError, operation_id, resource_id
+from onboard_contracts import ContractError, canonical_json_bytes, operation_id, resource_id
 from sbtd_migration_files import (
     backup_reference,
     remove_reference,
@@ -1049,6 +1051,40 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertTrue(launcher.is_file())
             self.assertEqual(list(vault.iterdir()), [proof_path])
 
+    def test_upgrade_observes_selected_cursor_config_without_retirement_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            agent = base / ".omp" / "agent" / "mcp.json"
+            project = base / "selected"
+            cursor = project / ".cursor" / "mcp.json"
+            cursor.parent.mkdir(parents=True)
+            launcher = base / "skills" / "sbtd-workflow-onboard" / "scripts" / "sbtd_graft_entry.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# inert fixture launcher\n")
+            raw = canonical_json_bytes({"mcpServers": {"renamed": {
+                "command": sys.executable,
+                "args": [os.path.relpath(launcher, project)],
+                "cwd": str(base),  # Not forwarded by the released Cursor provider.
+            }}})
+            cursor.write_bytes(raw)
+            host = {**_host(base, agent), "platform": "omp", "config_home": str(agent.parent.parent),
+                    "onboard_root": str(launcher.parent.parent)}
+            scope = {"hosts": [{**host, "project_roots": [str(project)]}], "skills_roots": []}
+            vault = require_private_directory(base / "vault", create=True)
+            environment = {"HOME": str(base), "USERPROFILE": str(base)}
+            with mock.patch.dict(os.environ, environment, clear=True):
+                result = hosts.plan_retirement(scope, vault, retiring_launchers=[str(launcher)],
+                                               replacement_roots=[str(launcher.parent.parent)])
+            report = result["disclosure"]
+            self.assertTrue(report["stop"])
+            self.assertEqual(report["candidates"], [])
+            (blocked,) = report["blocked"]
+            self.assertEqual(blocked["path"], str(cursor))
+            self.assertFalse(blocked["write_authority"])
+            self.assertFalse(blocked["global_effect"])
+            self.assertEqual(cursor.read_bytes(), raw)
+            self.assertEqual(launcher.read_bytes(), b"# inert fixture launcher\n")
+
     def test_upgrade_apply_rechecks_new_reference_to_a_nested_launcher(self) -> None:
         from tests.test_sbtd_upgrade_inventory import build_package, skill_md
 
@@ -1500,6 +1536,77 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(launcher.read_bytes(), original_launcher)
             self.assertEqual(config.read_bytes(), installed)
 
+    def test_recovery_restores_originally_dangling_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, launcher, installed = _codex_retirement_fixture(
+                Path(directory).resolve(), remove_file=True,
+            )
+            launcher.unlink()
+            original_mode = stat.S_IMODE(config.stat().st_mode)
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            (candidate,) = plan["payload"]["graftRetirement"]["candidates"]
+            self.assertEqual((candidate["classification"], candidate["launcher"]["presence"]),
+                             ("dangling", "absent"))
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertFalse(config.exists())
+
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual(recovery["payload"]["status"], "planned")
+            restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            self.assertEqual(config.read_bytes(), installed)
+            self.assertEqual(stat.S_IMODE(config.stat().st_mode), original_mode)
+            self.assertFalse(launcher.exists())
+
+    def test_recovery_checks_each_launcher_in_a_mixed_original_file(self) -> None:
+        from tests.test_sbtd_retirement import _result
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            vault = require_private_directory(base / "vault", create=True)
+            config = base / ".codex/config.toml"
+            config.parent.mkdir()
+            hooks = config.with_name("hooks.json")
+            host = _host(base, config)
+            dangling, live = (base / name / "scripts/sbtd_graft_entry.py" for name in ("dangling", "live"))
+            live.parent.mkdir(parents=True)
+            live.write_bytes(b"# Inert fixture launcher\n")
+            join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+            installed = json.dumps({"hooks": {"SessionStart": [
+                {"hooks": [{"type": "command", "command": join([
+                    sys.executable, "-E", "-s", str(launcher), "hook", "--root", str(base),
+                    "--node", host["runtime"]["node"], "--entry", host["runtime"]["cli"],
+                    "--event", "session-start",
+                ])}]} for launcher in (dangling, live)
+            ]}}).encode("utf-8")
+            hooks.write_bytes(installed)
+            evidence = vault / "hook-results.json"
+            evidence.write_text(json.dumps({"operationResults": [
+                _result(str(hooks), "json", "graft-hooks", {"type": "absent", "checksum": None}, snapshot(hooks))
+            ]}), encoding="utf-8")
+            plan = sbtd_upgrade.plan_upgrade({
+                "schema_version": 1, "hosts": [host],
+                "retirement_evidence": [{"kind": "operation-results", "path": str(evidence)}],
+            }, vault)
+            (candidate,) = plan["payload"]["graftRetirement"]["candidates"]
+            self.assertEqual((candidate["entry"], candidate["classification"]), ("multiple", "dangling"))
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertFalse(hooks.exists())
+
+            held = live.with_suffix(".held")
+            live.rename(held)
+            denied = sbtd_upgrade.plan_recovery(plan, receipt)
+            self.assertEqual(denied["payload"]["steps"][0]["reason"], "launcher-dependency-conflict")
+            self.assertFalse(hooks.exists())
+            held.rename(live)
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            self.assertEqual(hooks.read_bytes(), installed)
+            self.assertFalse(dangling.exists())
+
     def test_recovery_rechecks_launcher_without_skill_restore_step(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, launcher, installed = _codex_retirement_fixture(
@@ -1561,7 +1668,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(applied["status"], "complete")
                 recovery = sbtd_upgrade.plan_recovery(plan, applied)
 
-                def execute_recovery(_runner, _argv):
+                def execute_recovery(_runner, _argv, **_options):
                     return sbtd_upgrade._apply_recovery_local(
                         recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=package,
                     )
@@ -1889,6 +1996,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 with (
                     mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=staged),
                     mock.patch.object(sbtd_upgrade, "_emit_internal", side_effect=messages.append),
+                    mock.patch.object(sys, "stdin", io.StringIO(options["input"])),
                 ):
                     code = sbtd_upgrade._internal_main(command[index:])
                 (message,) = messages
@@ -2432,7 +2540,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     raise OSError("fixture could not dispose of the held original")
                 return remove(handle, read_only=read_only)
 
-            def execute_upgrade(_runner, _argv):
+            def execute_upgrade(_runner, _argv, **_options):
                 return sbtd_upgrade._apply_upgrade_local(
                     plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
                 )
@@ -2476,6 +2584,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 scope, vault, config, _, installed = _codex_retirement_fixture(
                     Path(directory).resolve(), remove_file=action == "remove-file",
                 )
+                subprocess.run(["attrib.exe", "+H", str(config)], check=True, capture_output=True, timeout=10)
                 default_acl = _windows_acl_fingerprint(config)
                 _set_windows_fixture_acl(config)
                 original_acl = _windows_acl_fingerprint(config)
@@ -2484,6 +2593,8 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 if action == "remove-file":
                     config.chmod(stat.S_IREAD)
                 mode = format(stat.S_IMODE(config.lstat().st_mode), "04o")
+                attributes = config.lstat().st_file_attributes
+                self.assertTrue(attributes & stat.FILE_ATTRIBUTE_HIDDEN)
                 self.assertEqual(mode, "0444" if action == "remove-file" else "0666")
                 plan = sbtd_upgrade.plan_upgrade(scope, vault)
                 self.assertEqual(plan["payload"]["status"], "planned")
@@ -2537,6 +2648,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     self.assertEqual(row["mode_after"], mode)
                     self.assertEqual(row["windows_acl_digest_after"], sealed_acl)
                     self.assertEqual(_windows_acl_fingerprint(config), original_acl)
+                    self.assertEqual(config.lstat().st_file_attributes, attributes)
                     edited = config.read_bytes()
                     self.assertNotIn(b"sbtd-graft", edited)
                     _set_windows_fixture_acl(config, allow_execute=True)
@@ -2583,5 +2695,6 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(config.read_bytes(), installed)
                 self.assertEqual(_windows_acl_fingerprint(config), original_acl)
                 self.assertEqual(format(stat.S_IMODE(config.lstat().st_mode), "04o"), mode)
+                self.assertEqual(config.lstat().st_file_attributes, attributes)
                 for document in (plan, receipt, verification, recovery, recovered):
                     jsonschema.validate(document, schema)

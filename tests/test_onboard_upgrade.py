@@ -182,7 +182,7 @@ class UpgradeCliTests(unittest.TestCase):
             target.write_bytes(desired)
             return real_write(*args, **kwargs)
 
-        def in_process(_runner, _argv):
+        def in_process(_runner, _argv, **_options):
             return sbtd_upgrade._apply_upgrade_local(
                 plan, confirmed=plan["plan_id"], receipt=None, package_root=CLI.parents[1],
             )
@@ -238,7 +238,7 @@ class UpgradeCliTests(unittest.TestCase):
                         raise KeyboardInterrupt
                     return save(path, document, root)
 
-                def execute_retry(_runner, _argv):
+                def execute_retry(_runner, _argv, **_options):
                     return sbtd_upgrade._apply_upgrade_local(
                         plan, confirmed=plan["plan_id"], receipt=failed, package_root=CLI.parents[1],
                     )
@@ -589,7 +589,7 @@ class UpgradeCliTests(unittest.TestCase):
                 scope=None, backup_root=None, output=None,
             )
 
-            def in_process(runner, argv):
+            def in_process(runner, argv, **_options):
                 return sbtd_upgrade._apply_upgrade_local(
                     plan, confirmed=plan["plan_id"], receipt=None,
                     package_root=package,
@@ -710,6 +710,119 @@ class UpgradeCliTests(unittest.TestCase):
             self.assertEqual(verify.returncode, 2)
             self.assertEqual(json.loads(verify.stdout)["reason"], "invalid-input")
             self.assertFalse((root / "AGENTS.md").exists())
+
+    def test_retry_and_recovery_share_one_writer_through_receipt_publication(self):
+        import sbtd_upgrade
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            vault = require_private_directory(root / "vault", create=True)
+
+            def prepare(name):
+                target = root / name / "AGENTS.md"
+                target.parent.mkdir()
+                plan = sbtd_upgrade.plan_upgrade(
+                    {"schema_version": 1, "agents_targets": [str(target)]}, vault,
+                )
+                path = root / f"{name}.json"
+                path.write_text(json.dumps(plan), encoding="utf-8")
+                return target, plan, (
+                    "upgrade", "--phase", "apply", "--plan", str(path),
+                    "--confirm-plan", plan["plan_id"], "--yes",
+                )
+
+            def invoke(args, code=0, reason=None):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(CLI), *args, "--json"],
+                    cwd=root, capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                document = json.loads(result.stdout)
+                if reason is not None:
+                    self.assertEqual(document["reason"], reason)
+                return document
+
+            target, plan, initial_args = prepare("original")
+            independent, other, independent_args = prepare("independent")
+            abandoned = sbtd_upgrade._upgrade_lock_path(vault, plan["plan_id"])
+            abandoned.mkdir(mode=0o700)
+            invoke(initial_args, 2, "upgrade-plan-busy")
+            self.assertEqual(list(vault.iterdir()), [abandoned])
+            self.assertFalse(target.exists())
+            abandoned.rmdir()  # The test owns this deliberately abandoned lock.
+            checksum = plan["payload"]["baseline"]["source"]["state"]["checksum"]
+            stage = vault / "self" / f"package-{checksum}"
+            runner_path = stage / "scripts/sbtd_upgrade.py"
+            publish = sbtd_upgrade.rename_directory_exclusive
+            winners = []
+
+            def publish_competing_plan(candidate, destination):
+                self.assertEqual(destination, stage)
+                self.assertTrue((candidate / "scripts/sbtd_upgrade.py").is_file())
+                self.assertFalse(stage.exists(), "an incomplete copy was published")
+                concurrent = invoke(independent_args)
+                self.assertEqual(concurrent["status"], "complete")
+                self.assertEqual(concurrent["payload"]["plan_id"], other["plan_id"])
+                self.assertEqual(concurrent["payload"]["resources"][0]["target"], str(independent))
+                self.assertEqual(concurrent["payload"]["executor"]["runner"], str(runner_path))
+                self.assertTrue(independent.is_file())
+                self.assertFalse(target.exists(), "the competing plan touched an unselected target")
+                winners.append(stage.stat())
+                publish(candidate, destination)
+
+            with mock.patch.object(sbtd_upgrade, "rename_directory_exclusive", publish_competing_plan):
+                receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            (winner,) = winners
+            self.assertTrue(os.path.samestat(stage.stat(), winner))
+            self.assertEqual(receipt["status"], "complete")
+            self.assertEqual(receipt["payload"]["executor"]["runner"], str(runner_path))
+            self.assertEqual(list(stage.parent.iterdir()), [stage])
+
+            stale_cache = runner_path.with_name("fixture-cache.pyc")
+            stale_cache.write_bytes(b"inert fixture cache")
+            invoke((*initial_args, "--receipt", receipt["receipt_path"]), 3, "self-stage-conflict")
+            self.assertEqual(stale_cache.read_bytes(), b"inert fixture cache")
+            stale_cache.unlink()
+            isolated = sbtd_upgrade._run_isolated
+
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            recovery_path = root / "recovery.json"
+            recovery_path.write_text(json.dumps(recovery), encoding="utf-8")
+            early_recovery = ("recovery", "--phase", "apply", "--upgrade-recovery-plan", str(recovery_path),
+                              "--confirm-recovery", recovery["recovery_id"])
+
+            def hold_retry(runner, argv, *, handoff):
+                invoke(early_recovery, 2, "upgrade-plan-busy")
+                self.assertTrue(target.is_file())
+                self.assertTrue(independent.is_file())
+                document = isolated(runner, argv, handoff=handoff)
+                self.assertTrue(Path(document["receipt_path"]).is_file())
+                invoke(early_recovery, 2, "upgrade-plan-busy")
+                return document
+
+            with mock.patch.object(sbtd_upgrade, "_run_isolated", hold_retry):
+                retried = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=receipt)
+            self.assertEqual(retried["status"], "complete")
+            self.assertEqual(retried["payload"]["previous_receipt_id"], receipt["receipt_id"])
+            retry_args = (*initial_args, "--receipt", retried["receipt_path"])
+            recovery = sbtd_upgrade.plan_recovery(plan, retried)
+
+            def hold_recovery(runner, argv, *, handoff):
+                invoke(retry_args, 2, "upgrade-plan-busy")
+                self.assertTrue(target.is_file())
+                document = isolated(runner, argv, handoff=handoff)
+                self.assertFalse(target.exists())
+                self.assertTrue(Path(document["receipt_path"]).is_file())
+                invoke(retry_args, 2, "upgrade-plan-busy")
+                return document
+
+            with mock.patch.object(sbtd_upgrade, "_run_isolated", hold_recovery):
+                restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            invoke(retry_args, 2, "upgrade-plan-closed")
+            self.assertFalse(target.exists())
+            self.assertTrue(independent.is_file())
+            self.assertEqual(list(vault.glob("upgrade-execution-*.lock")), [])
 
     def test_installed_copy_retries_and_recovers_without_original_source(self):
         """U03/U07/U09: a real installed package owns the public lifecycle."""

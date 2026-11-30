@@ -157,6 +157,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 回退成功后保留回退回执。同一资源再次退役，须重新计划并确认新的计划 ID。未完成的回退或上次确认都不能授权再次写入。
 
+即使私有计划来自 rc.2，也要用当前 Onboard 执行旧资产清理。根安装器不把清理写入转发给按名称认领注册的旧实现。
+
 在 Windows 上，如果现有证据不足以回退本次选中的退役和普通清理两类操作，混合计划会在写入前停止。保留原文件；另选计划前请先阅读[限定范围的退役与单独清理](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)。
 
 下列对象不自动删除：项目 `graft/` 与 `.graft`、用户遥测文件，以及全局 npm 包。报告列出已存在的项目目录和手工命令，其中包括 `npm uninstall -g @nanonets/graft`。由你决定。
@@ -357,6 +359,8 @@ OMP 部署也接受由绑定的成功迁移回执及完整原件证明的配置�
 已与项目模板逐字对齐的规则可凭精确证据保持不动。只有文档的旧任务目录按历史文档归档，不伪造任务；历史任务分支保持原值，通过明确的延后恢复说明承接，不自动切分支或重绑定。
 
 普通 RC 升级使用内容比较和原生回执，不要求新增本机沿革签名。一次 Onboard 替换后，已验证的原始迁移批次可绑定 `--upgrade-plan`、`--upgrade-receipt` 和完整旧包。若旧验证把该包列为保留资产，须预览其替换并另行确认转换。只有第 2 版清理回执可授权逆转此次非 Graft 清理写入；两版均不授权 followup，也不恢复旧部署。已证明无关的发现输入漂移可保留，其余保留资产、目标、profile、工具、vendor 足迹和来源仍须匹配。见[原生升级后的批次清理](sbtd-workflow-onboard/REFERENCE.md#upgrade-backed-batch-cleanup)。
+
+在 Linux 上，rc.3 不签发 v2 目录清理确认。普通文件系统接口可能隐藏扩展属性，字节副本不能证明原件可完整恢复。请保留目录和私有凭证；该限制不改变 v1 清理。
 
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 

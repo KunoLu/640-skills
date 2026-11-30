@@ -2773,10 +2773,6 @@ def copy_operation(
         )
     ):
         return "skipped-already-valid"
-    sealed_before = (
-        _require_reset_skill_state(operation.target, sealed_states)
-        if operation.kind == "dir" and sealed_states is not None else None
-    )
     operation.target.parent.mkdir(parents=True, exist_ok=True)
     if operation.kind == "ensure-file-block":
         return ensure_file_contains(operation.source, operation.target)
@@ -2789,7 +2785,12 @@ def copy_operation(
         else:
             shutil.copy2(operation.source, operation.target)
         return "copied"
-    exists = sealed_before["type"] != "absent" if sealed_before is not None else operation.target.exists()
+    # An absent target must still use exclusive creation; the withdrawal
+    # callback rechecks sealed existing targets after observing dependencies.
+    expected = sealed_states.get(str(operation.target)) if sealed_states is not None else None
+    if sealed_states is not None and (expected is None or expected[0]["type"] == "absent"):
+        _require_reset_skill_state(operation.target, sealed_states)
+    exists = expected[0]["type"] != "absent" if expected is not None else operation.target.exists()
     if exists:
         _require_skill_withdrawal_clear(operation.target, reset=reset)
         remove_existing_target(operation.target)
@@ -4040,7 +4041,7 @@ def _record_external_cleanup(
     )
 
 
-_SealedSkillStates = dict[str, dict[str, object]]
+_SealedSkillStates = dict[str, tuple[dict[str, object], str | None]]
 
 
 class _ResetSkillStateChanged(RuntimeError):
@@ -4061,29 +4062,31 @@ class _ResetSkillCommit:
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
+        if self.sealed_states is not None:
+            _require_reset_skill_state(target, self.sealed_states)
 
 
 def _require_project_agents_clear(target: Path, project_rules: tuple[Path, ...]) -> bool:
     if not project_rules:
         return False
     from onboard_contracts import ContractError
-    from sbtd_retirement import inspect_retirement
+    from sbtd_onboard_retirement import project_agents_fenced
     from sbtd_upgrade_paths import path_contains
 
     try:
         physical = target.resolve()
         projects = [
-            str(rule.parent) for rule in project_rules
+            rule for rule in project_rules
             if str(target) == str(rule) or path_contains(physical, rule)
         ]
         if not projects:
             return False
-        report = inspect_retirement(selections={"projects": projects})
+        fenced = any(project_agents_fenced(rule) for rule in projects)
     except (ContractError, OSError, RuntimeError, ValueError) as exc:
         raise _ResetSkillStateChanged(f"Could not recheck project AGENTS.md at {target}") from exc
-    if report["status"] == "blocked" or report["items"]:
+    if fenced:
         raise _ResetSkillStateChanged(
-            f"Refusing to replace project AGENTS.md at {target}: the rules are unsafe or contain a Graft fence. "
+            f"Refusing to replace project AGENTS.md at {target}: the rules contain a Graft fence. "
             "Use --skip-project-agents or preview and confirm retirement separately."
         )
     return True
@@ -4116,12 +4119,12 @@ def _require_skill_withdrawal_clear(
 
 def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
     from onboard_contracts import ContractError
-    from sbtd_migration_files import snapshot
+    from sbtd_onboard_retirement import confirmed_skill_state
 
     expected = sealed_states.get(str(target))
     try:
-        if expected is not None and snapshot(target) == expected:
-            return expected
+        if expected is not None and confirmed_skill_state(target) == expected:
+            return expected[0]
     except (ContractError, OSError, RuntimeError):
         pass
     raise _ResetSkillStateChanged(f"confirmed reset Skill state changed or cannot be checked: {target}")
@@ -4245,13 +4248,11 @@ def _commit_external_skills(
             for name in dict.fromkeys((*sealed_states, *map(str, targets))):
                 _require_reset_skill_state(Path(name), sealed_states)
         for target in targets:
+            expected = sealed_states[str(target)][0] if sealed_states is not None else None
             identity = _lstat(target)
             if sealed_states is None and identity is None:
                 continue
-            before = (
-                _require_reset_skill_state(target, sealed_states)
-                if sealed_states is not None else snapshot(target)
-            )
+            before = expected if expected is not None else snapshot(target)
             absent = before["type"] == "absent"
             if identity is not None and not absent:
                 _require_skill_withdrawal_clear(target, reset=reset)
@@ -4423,8 +4424,9 @@ def remove_legacy_external_targets(
             )
             continue
         try:
-            if sealed_states is not None:
+            if sealed_states is not None and not filesystem_entry_exists(target):
                 _require_reset_skill_state(target, sealed_states)
+                continue
             _require_skill_withdrawal_clear(target, reset=reset)
             remove_existing_target(target)
             results.append(
@@ -6095,8 +6097,6 @@ def _install_caveman_payload_staged(
                 if sealed_states is not None:
                     _require_reset_caveman_states(global_skills_dir, caveman_family_dirs(global_skills_dir), sealed_states)
                 for target, before in original_states.items():
-                    if sealed_states is not None:
-                        _require_reset_skill_state(target, sealed_states)
                     _require_caveman_entry_state(target, before)
                     _require_skill_withdrawal_clear(target, reset=reset)
                     # Hold the exact original, including metadata not carried by copy2.
@@ -7324,8 +7324,6 @@ def run_bundled_skill_migration(
 
         for legacy_target in legacy_targets:
             try:
-                if sealed_states is not None:
-                    _require_reset_skill_state(legacy_target, sealed_states)
                 _require_skill_withdrawal_clear(legacy_target, reset=reset)
                 remove_existing_target(legacy_target)
             except (OSError, _ResetSkillStateChanged) as exc:
@@ -7638,6 +7636,10 @@ def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> 
             raise RuntimeError(f"Onboard target overlaps the Caveman Skill family: {target}. Select disjoint paths.")
 
 
+# Advertise the current mutation guards to the root installers, not to old plans.
+INSTALLER_WRITE_CONTRACT = 1
+
+
 def installer_setup_preflight(action: str, argv: list[str]) -> int:
     """Current-source installer contract; validate only required setup inputs."""
     from importlib import import_module
@@ -7710,7 +7712,11 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
             return 2
         target = default_codex_home() / "config.toml"
     else:
-        target = Path(menu_target).absolute()
+        if args.platform == "claude":
+            override = os.environ.get("CLAUDE_CONFIG_DIR")
+            target = (Path(override).absolute() if override else user_home()) / ".claude.json"
+        else:
+            target = Path(menu_target).absolute()
     skills_root = scoped_skills_root(args)
     try:
         _check_installer_caveman_overlap(skills_root, [target])
@@ -7955,7 +7961,9 @@ def run(mode: str, args: argparse.Namespace) -> int:
         plan_payload["graftRetirement"] = retirement
         if retirement.get("confirmationId") is not None:
             sealed_states = {
-                str(row["target"]): cast(dict[str, object], row["before"])
+                str(row["target"]): (
+                    cast(dict[str, object], row["before"]), cast(str | None, row["identityPermissions"]),
+                )
                 for row in cast(list[dict[str, object]], retirement.get("extraDirectoryEffects", []))
             }
         if suppressed:
@@ -8120,7 +8128,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
                 bindings=bindings,
-            ), sealed_states, tuple(Path(root) / "AGENTS.md" for root in inputs["selections"]["projects"]))
+            ), sealed_states, project_rules)
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
             target_dir=global_skills_dir if sealed_states is not None else None,
@@ -8143,7 +8151,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             # its original state to absent for the later legacy pass.
             for row in cast(list[dict[str, object]], external_install["results"]):
                 if row["phase"] == "remove-legacy-after-commit" and row["status"] == "removed":
-                    sealed_states[str(row["target"])] = {"type": "absent", "checksum": None}
+                    sealed_states[str(row["target"])] = ({"type": "absent", "checksum": None}, None)
 
     active_operations = [op for op in operations if not op.same_location]
     conflicts = [

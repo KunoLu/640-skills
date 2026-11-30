@@ -96,6 +96,7 @@ def _fake_vendor_prepare(root, *, environ=None):
 def _fake_vendor_execute(
     root, prepared, backup_root, *, environ=None, before_execute=None, partial=False,
     identity_paths=frozenset(),
+    scrubbed=None,
 ):
     """Run test-double vendor effects with real private backups and measures."""
     vault = Path(backup_root)
@@ -115,7 +116,10 @@ def _fake_vendor_execute(
     for resource in resources:
         path = Path(resource["path"])
         if resource["kind"] == "vendor-scrub":
-            path.write_bytes(_vendor_scrub(path.read_bytes()))  # Test double only.
+            if scrubbed is not None and resource["relative"] in scrubbed:
+                path.write_bytes(scrubbed[resource["relative"]])
+            else:
+                path.write_bytes(_vendor_scrub(path.read_bytes()))  # Test double only.
         elif not partial:
             if path.is_dir():
                 shutil.rmtree(path)  # Test double only; production never deletes .trellis.
@@ -1124,6 +1128,94 @@ class CleanupLegacyTests(unittest.TestCase):
         envelope, code = fixture.apply(path, plan_id)
         self.assertEqual((code, envelope["status"]), (2, "blocked"))
         self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
+
+    def test_trellis_0617_project_codex_file_effects_preserve_neighbors(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+        from sbtd_trellis_uninstall import _resources
+
+        # Published 0.6.17: templates/codex/{config.toml,hooks.json},
+        # utils/{managed-removal,uninstall-scrubbers}.js. No vendor process.
+        for case in ("pure-delete", "mixed-scrub", "foreign-graft", "foreign-manifest-hook"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                fixture = CleanupLegacyFixture(Path(directory))
+                project = fixture.project
+                (project / ".trellis").mkdir()
+                codex = project / ".codex"
+                (codex / "hooks").mkdir(parents=True)
+                config, hooks = codex / "config.toml", codex / "hooks.json"
+                relative_script = ".codex/hooks/inject-workflow-state.py"
+                script = project / relative_script
+                script.write_bytes(b"# fixture; never run\n")
+                config_raw = (
+                    b'# Project-scoped Codex defaults for Trellis workflows.\n'
+                    b'project_doc_fallback_filenames = ["AGENTS.md"]\n\n[agents]\nmax_depth = 1\n'
+                )
+                hook_groups = [{
+                    "hooks": [{"type": "command", "command": f"python3 -X utf8 {relative_script}", "timeout": 15}],
+                }]
+                config_after = b'[agents]\nreviewer = "keep me"\n'
+                foreign = {"hooks": [{"type": "command", "command": "ordinary-tool --check", "timeout": 8}]}
+                if case != "pure-delete":
+                    config_raw += b'reviewer = "keep me"\n'
+                    hook_groups.append(foreign)
+                if case == "foreign-graft":
+                    launcher = fixture.base / "sbtd_graft_entry.py"
+                    launcher.write_bytes(b"# fixture; never run\n")
+                    foreign["hooks"][0]["command"] = f'python "{launcher}"'
+                elif case == "foreign-manifest-hook":
+                    foreign["hooks"][0]["command"] = f"other-interpreter {relative_script}"
+                hook_raw = (json.dumps({"hooks": {"UserPromptSubmit": hook_groups}}, indent=2) + "\n").encode()
+                config.write_bytes(config_raw)
+                hooks.write_bytes(hook_raw)
+                hook_after = (json.dumps({"hooks": {"UserPromptSubmit": [foreign]}}, indent=2) + "\n").encode()
+                scrubbed = {} if case == "pure-delete" else {
+                    ".codex/config.toml": config_after, ".codex/hooks.json": hook_after,
+                }
+
+                def prepare(root, *, environ=None):
+                    document = _fake_vendor_prepare(root, environ=environ)
+                    names = [relative_script, *([] if scrubbed else [".codex/config.toml", ".codex/hooks.json"])]
+                    resources, _ = _resources(root, {
+                        "deletions": [{"path": name, "missing": False} for name in names],
+                        "modifications": [{"path": name, "content": body.decode(), "reason": "fixture"}
+                                          for name, body in scrubbed.items()],
+                        "remove_trellis_dir": True, "pruned_dirs": [],
+                    })
+                    payload = {**document["payload"], "resources": resources}
+                    return {**_seal_document(payload, "prepared_id"), "kind": document["kind"]}
+
+                with _fake_vendor(prepare=prepare, execute=lambda *args, **kwargs: _fake_vendor_execute(
+                    *args, scrubbed=scrubbed, **kwargs,
+                )):
+                    planned, code = fixture.plan()
+                    plan = Path(planned["cleanup_legacy"]["plan_path"])
+                    plan_id = planned["plan_id"]
+                    before = snapshot(project)
+                    if case.startswith("foreign-"):
+                        self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+                        refused, code = fixture.apply(plan, plan_id)
+                        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                        self.assertEqual(snapshot(project), before)
+                        continue
+                    self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                    applied, code = fixture.apply(plan, plan_id)
+                    self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+                self.assertFalse(script.exists())
+                if scrubbed:
+                    self.assertEqual(config.read_bytes(), config_after)
+                    self.assertEqual(hooks.read_bytes(), hook_after)
+                else:
+                    self.assertFalse(config.exists())
+                    self.assertFalse(hooks.exists())
+                if os.name == "posix":
+                    restored, code = rollback_cleanup_legacy(
+                        plan, confirm_cleanup=plan_id, environ=fixture.environ,
+                        cleanup_receipt_path=Path(applied["cleanup_legacy"]["receipt_path"]),
+                    )
+                    self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+                    self.assertEqual(config.read_bytes(), config_raw)
+                    self.assertEqual(hooks.read_bytes(), hook_raw)
+                    self.assertEqual(snapshot(project), before)
 
     def test_unavailable_vendor_is_blocked_not_an_executable_candidate(self):
         fixture = self.fixture
@@ -3692,6 +3784,108 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual(agents.read_bytes(), live)
         self.assertEqual(config.read_bytes(), config_before)
         self.assertTrue(native_file_acl(agents) == acl, "composed rollback changed Windows ACL")
+
+    @unittest.skipUnless(os.name == "nt", "Windows native publication evidence")
+    def test_windows_cleanup_journals_verified_write_before_original_disposal(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+        from sbtd_retirement_permissions import _delete_handle, _file_identity, file_identity
+
+        for composed in (False, True):
+            with self.subTest(composed=composed), tempfile.TemporaryDirectory() as directory:
+                fixture = CleanupLegacyFixture(Path(directory))
+                config = fixture.home / ".codex/config.toml"
+                if not composed:
+                    config.write_bytes(b'[mcp_servers.neighbor]\ncommand = "ordinary-tool"\n')
+                before, _ = _append_managed_server(config, fixture.home)
+                original = config.read_bytes()
+                identity_before = file_identity(config)
+                backup = fixture.vault / "codex-before.toml"
+                backup.write_bytes(before)
+                result = _operation_result(
+                    str(config), "toml", "graft-mcp", snapshot(backup), snapshot(config), backup,
+                )
+                descriptor = fixture.vault / "descriptor.json"
+                evidence_path = fixture.vault / "graft-evidence.json"
+                evidence_path.write_bytes(canonical_json_bytes({"graftWiring": {"operationResults": [result]}}))
+                _write_sealed(descriptor, {
+                    "schema": "sbtd-retirement-evidence/1",
+                    "items": [{"kind": "operation-results", "path": str(evidence_path)}],
+                }, "descriptor_id")
+                if composed:
+                    # Only the native composed edit remains; generic Windows
+                    # compensation is intentionally not authorized.
+                    (fixture.project / "AGENTS.md").write_bytes(b"# own rules\n")
+                    shutil.rmtree(fixture.project / ".gitnexus")
+                    shutil.rmtree(fixture.skills / "trellis-workflow")
+                    for name in (".claude.json", ".kimi-code/mcp.json", ".omp/agent/mcp.json"):
+                        (fixture.home / name).unlink()
+                    prepared, code = plan_cleanup_legacy(
+                        [fixture.project], fixture.vault, skills_root=fixture.skills,
+                        environ=fixture.environ, retirement_evidence=str(descriptor),
+                    )
+                    self.assertEqual((code, prepared["status"]), (0, "planned"), prepared)
+                    plan_id = prepared["plan_id"]
+                    plan = Path(prepared["cleanup_legacy"]["plan_path"])
+                else:
+                    options = {
+                        "selections": {
+                            "host": "codex", "configs": [{"role": "codex-mcp", "path": str(config)}],
+                            "projects": [], "vault": str(fixture.vault), "retiring_launchers": [],
+                        },
+                        "vault": fixture.vault, "environ": fixture.environ, "standalone": True,
+                        "evidence": [{"kind": "descriptor", "path": str(descriptor)}],
+                    }
+                    prepared = plan_reset_retirement(**options)
+                    self.assertEqual(prepared["status"], "planned", prepared)
+                    plan_id = prepared["plan_id"]
+                    plan = fixture.vault / f"cleanup-legacy-plan-{plan_id}.json"
+                journal = fixture.vault / plan_id / "retirement" / "000.json"
+                observed = []
+
+                def refuse_original_disposal(handle, *, read_only):
+                    if _file_identity(handle) != identity_before:
+                        return _delete_handle(handle, read_only=read_only)
+                    observed.append(json.loads(journal.read_bytes())["payload"])
+                    raise OSError("fixture: verified publication, original still held")
+
+                with mock.patch("sbtd_retirement_permissions._delete_handle", side_effect=refuse_original_disposal):
+                    if composed:
+                        applied, code = fixture.apply(plan, plan_id)
+                        self.assertEqual(code, 3, applied)
+                        context = applied["cleanup_legacy"]
+                    else:
+                        applied = plan_reset_retirement(**options, confirm=plan_id)
+                        context = applied
+                self.assertEqual((applied["status"], applied["writes"]), ("failed", True), applied)
+                (witness,) = observed
+                self.assertEqual(witness["windows_identity_after"], file_identity(config))
+                self.assertNotEqual(witness["windows_identity_after"], identity_before)
+                self.assertEqual(witness["after"], snapshot(config))
+                (held,) = (Path(ref["path"]) for ref in context["retained_refs"])
+                self.assertEqual(held.read_bytes(), original)
+                receipt = Path(context["receipt_path"])
+                with mock.patch("sbtd_migration_files.write_file", side_effect=AssertionError("no replay")):
+                    retried, code = fixture.apply(plan, plan_id, receipt)
+                self.assertEqual((code, retried["status"]), (0, "cleaned"), retried)
+                self.assertTrue(held.is_file())
+                current = Path(retried["cleanup_legacy"]["receipt_path"])
+                cleaned = config.read_bytes()
+                replacement = config.with_name("same-bytes.toml")
+                replacement.write_bytes(cleaned)
+                config.rename(config.with_name("measured.toml"))
+                replacement.rename(config)
+                before_drift = snapshot(fixture.base)
+                denied, code = fixture.apply(plan, plan_id, current)
+                self.assertEqual((code, denied["status"]), (2, "blocked"), denied)
+                self.assertEqual(snapshot(fixture.base), before_drift)
+                config.unlink()
+                config.with_name("measured.toml").rename(config)
+                restored, code = rollback_cleanup_legacy(
+                    plan, confirm_cleanup=plan_id, cleanup_receipt_path=current, environ=fixture.environ,
+                )
+                self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual(held.read_bytes(), original)
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_reset_retry_refuses_acl_only_drift(self):

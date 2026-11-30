@@ -150,6 +150,17 @@ def _lstat(path: Path) -> os.stat_result | None:
         _fail("read-failed", "path cannot be inspected")
 
 
+def _require_absent_cleanup_destination(path: Path) -> None:
+    # Canonicalize parents, not the final component: even a dangling symlink
+    # occupies this name. Never follow or record it as our write baseline.
+    target = Path(path)
+    if not target.is_absolute() or target.name in {"", ".."}:
+        _fail("unsafe-path", "cleanup recovery requires an absolute destination")
+    _canonical(target.parent)
+    if _lstat(target) is not None:
+        raise FileExistsError("the cleanup recovery destination is occupied")
+
+
 def _read_regular(path: Path) -> bytes:
     """Nofollow regular-file read; only for callers that need the bytes."""
     try:
@@ -1070,43 +1081,96 @@ def _posix_tree_permissions(root: Path) -> dict[str, list[int]]:
     return observed
 
 
+_DARWIN_PROVENANCE = b"com.apple.provenance"
+_DARWIN_SHOW_COMPRESSION = 0x0020
+
+
 @functools.cache
-def _darwin_acl_reader() -> tuple[Any, Any]:
+def _darwin_metadata_readers() -> tuple[Any, Any, Any, Any]:
     native = ctypes.CDLL(None, use_errno=True)
-    get_acl, free = native.acl_get_fd, native.acl_free
+    get_acl, free, list_xattrs = native.acl_get_fd, native.acl_free, native.flistxattr
     get_acl.argtypes, get_acl.restype = [ctypes.c_int], ctypes.c_void_p
     free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_int
-    return get_acl, free
+    list_xattrs.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    list_xattrs.restype = ctypes.c_ssize_t
+    get_xattr = native.fgetxattr
+    get_xattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    get_xattr.restype = ctypes.c_ssize_t
+    return get_acl, free, list_xattrs, get_xattr
 
 
-def _require_plain_posix_permissions(fd: int, info: os.stat_result) -> None:
-    """Fail closed when UID/GID/mode cannot describe these native permissions."""
+def _require_plain_posix_permissions(fd: int, info: os.stat_result) -> str | None:
+    """Reject unsupported metadata; bind Darwin's read-only provenance label if present."""
     if getattr(info, "st_flags", 0):
         _fail("tree-permissions-unproven", "directory file flags cannot be replayed by cleanup recovery")
     try:
         if sys.platform == "darwin":
-            get_acl, free = _darwin_acl_reader()
+            get_acl, free, list_xattrs, get_xattr = _darwin_metadata_readers()
             ctypes.set_errno(0)
             acl = get_acl(fd)
-            if not acl and ctypes.get_errno() == errno.ENOENT:
-                return  # Darwin's filesec reports ENOENT for a missing ACL.
+            missing_acl = not acl and ctypes.get_errno() == errno.ENOENT
             if acl:
                 free(acl)
-        elif sys.platform.startswith("linux") and not any(
-            name.startswith(("system.", "security.", "trusted.")) for name in os.listxattr(fd)
-        ):
-            return
+            if missing_acl:
+                # Include normally hidden compression metadata. Never write a
+                # provenance label: accept only exact ordinary creation/readback.
+                size = list_xattrs(fd, None, 0, _DARWIN_SHOW_COMPRESSION)
+                if size == 0:
+                    return None
+                if size > 0:
+                    name = _DARWIN_PROVENANCE + b"\0"
+                    if size == len(name):
+                        listed = ctypes.create_string_buffer(size)
+                        if list_xattrs(fd, listed, size, _DARWIN_SHOW_COMPRESSION) == size and listed.raw == name:
+                            count = get_xattr(fd, _DARWIN_PROVENANCE, None, 0, 0, 0)
+                            if 0 < count <= 4096:  # bound a small kernel annotation, never copy it
+                                label = ctypes.create_string_buffer(count)
+                                if get_xattr(fd, _DARWIN_PROVENANCE, label, count, 0, 0) == count:
+                                    return hashlib.sha256(label.raw).hexdigest()
+                    _fail("tree-permissions-unproven", "extended attributes or resource forks cannot be copied; preserve the directory")
+        elif sys.platform.startswith("linux"):
+            if os.listxattr(fd):
+                _fail("tree-permissions-unproven", "extended attributes cannot be copied; preserve the directory")
+            # A successful unprivileged listing omits names such as trusted.*.
+            # Copying only the visible primary stream cannot preserve an original.
+            _fail("tree-permissions-unproven", "Linux cleanup cannot prove privileged extended attributes absent; preserve the directory")
     except (AttributeError, OSError, TypeError):
         pass
     _fail("tree-permissions-unproven", "native access metadata cannot be proved or faithfully replayed; preserve the directory")
 
 
-def _snapshot_posix_tree_permissions(path: Path) -> tuple[dict[str, Any], dict[str, list[int]]]:
+def _posix_directory_identity(info: os.stat_result) -> str:
+    if not info.st_ino:
+        _fail("tree-permissions-unproven", "directory identity could not be proved")
+    return f"{info.st_dev:x}:{info.st_ino:x}"
+
+
+def _posix_directory_removal_access(
+    fd: int, info: os.stat_result, uid: int, groups: set[int],
+) -> bool:
+    shift = 6 if uid == info.st_uid else 3 if info.st_gid in groups else 0
+    # Require ordinary write/search rights even if this process has privileges
+    # that could bypass them; do not rely on the vendor inheriting a bypass.
+    if (info.st_mode >> shift) & 0o3 != 0o3 or os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+        return False
+    if os.access not in os.supports_dir_fd:
+        return False
+    if os.access in os.supports_effective_ids:
+        return os.access(".", os.W_OK | os.X_OK, dir_fd=fd, effective_ids=True)
+    if os.getuid() != uid or os.getgid() != os.getegid():
+        return False
+    return os.access(".", os.W_OK | os.X_OK, dir_fd=fd)
+
+
+def _snapshot_posix_tree_permissions(
+    path: Path, *, for_withdrawal: bool = False, expected_identity: str | None = None,
+) -> tuple[dict[str, Any], dict[str, list[int]], dict[str, str]]:
     """Bind tree bytes and plain POSIX permissions to the same opened members."""
     if os.name != "posix":
         _fail("tree-permissions-unproven", "native directory ACL replay is not proven on this platform; preserve the directory")
     target = _canonical(path)
     permissions: dict[str, list[int]] = {}
+    provenance: dict[str, str] = {}
     with contextlib.ExitStack() as stack:
         parent = os.open(target.anchor, _search_directory_flags())
         stack.callback(os.close, parent)
@@ -1119,17 +1183,44 @@ def _snapshot_posix_tree_permissions(path: Path) -> tuple[dict[str, Any], dict[s
         if info is None or not stat.S_ISDIR(info.st_mode):
             _fail("state-conflict", "the cleanup directory is absent or no longer a real directory")
         device = os.fstat(parent).st_dev
+        if expected_identity is not None and _posix_directory_identity(info) != expected_identity:
+            _fail("state-conflict", "the previously restored cleanup directory has a different identity")
+        uid = os.geteuid()
+        groups = {os.getegid(), *os.getgroups()} if for_withdrawal else set()
+        writable: dict[str, bool] = {}
+
+        def require_removal_access(parent_mode: int, parent_uid: int, child_uid: int, allowed: bool) -> None:
+            if not allowed or (parent_mode & stat.S_ISVTX and uid not in (parent_uid, child_uid)):
+                _fail("tree-permissions-unproven", "directory removal access or sticky ownership cannot be proved; preserve the directory")
+
+        if for_withdrawal:
+            parent_info = os.fstat(parent)
+            fd = stack.enter_context(_open_observed_at(parent, ".", parent_info))
+            _require_plain_posix_permissions(fd, parent_info)
+            require_removal_access(
+                parent_info.st_mode, parent_info.st_uid, info.st_uid,
+                _posix_directory_removal_access(fd, parent_info, uid, groups),
+            )
 
         def record(fd: int, relative: str, entry: os.stat_result) -> None:
             if entry.st_dev != device or stat.S_ISREG(entry.st_mode) and entry.st_nlink != 1:
                 _fail("tree-permissions-unproven", "mounted or hardlinked members cannot be faithfully restored")
-            _require_plain_posix_permissions(fd, entry)
+            mark = _require_plain_posix_permissions(fd, entry)
+            if mark is not None:
+                provenance[relative] = mark
             permissions[relative] = _posix_metadata(entry)
+            if for_withdrawal:
+                if relative != ".":
+                    container = relative.rpartition("/")[0] or "."
+                    owner, _, mode = permissions[container]
+                    require_removal_access(mode, owner, entry.st_uid, writable[container])
+                if stat.S_ISDIR(entry.st_mode):
+                    writable[relative] = _posix_directory_removal_access(fd, entry, uid, groups)
 
         with _open_observed_at(parent, target.name, info) as fd:
             record(fd, ".", info)
             checksum, _ = _scan_directory(fd, member=record)
-    return {"type": "directory", "checksum": checksum}, permissions
+    return {"type": "directory", "checksum": checksum}, permissions, provenance
 
 
 def _copy_tree_fresh(
@@ -1855,12 +1946,11 @@ def _windows_handle_checksum(fd: int) -> str:
 
 def _require_windows_original(handle: int, fd: int, identity: str, mode: int, raw: bytes) -> None:
     permissions = _retirement_permissions
-    permissions._require_preservable_file(handle)
     info = os.fstat(fd)
     if (
         permissions._file_identity(handle) != identity
         or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode) or _is_reparse(info)
-        or stat.S_IMODE(info.st_mode) != mode or permissions._read_handle(handle) != raw
+        or stat.S_IMODE(info.st_mode) != mode or permissions._capture_file_permissions(handle) != raw
     ):
         _fail("state-conflict", "live Windows file identity, mode or permissions changed")
 
@@ -1894,7 +1984,10 @@ def _windows_replay_stage(
     if before is None and content:
         _fail("invalid-argument", "Windows permission probes must be empty")
     permissions = _retirement_permissions
-    raw = permissions._pack(*permissions._parts(raw))
+    attributes, descriptor = permissions._file_permission_parts(raw)
+    raw = permissions._pack_file_permissions(attributes, descriptor)
+    if mode is not None and bool(attributes & stat.FILE_ATTRIBUTE_READONLY) != (not mode & stat.S_IWUSR):
+        _fail("state-conflict", "sealed Windows file mode and attributes disagree")
     checksum = _bytes_checksum(content)
     holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
     identity = holder.lstat()
@@ -1920,7 +2013,7 @@ def _windows_replay_stage(
             with permissions._file(staged, access, share=1) as (handle, fd):
                 opened = True
                 try:
-                    permissions._apply_permissions(handle, fd, raw)
+                    permissions._apply_permissions(handle, fd, descriptor)
                     os.lseek(fd, 0, os.SEEK_SET)
                     remaining = memoryview(content)
                     while remaining:
@@ -1928,24 +2021,21 @@ def _windows_replay_stage(
                         if not written:
                             _fail("write-failed", "Windows staged write made no progress")
                         remaining = remaining[written:]
-                    if mode is not None:
-                        permissions._set_read_only(
-                            handle, os.fstat(fd).st_file_attributes, enabled=not mode & stat.S_IWUSR,
-                        )
+                    # Data writes can set Archive; replay the recorded attributes after writing.
+                    permissions._set_file_attributes(handle, attributes)
                     os.fsync(fd)
                     if _windows_handle_checksum(fd) != checksum:
                         _fail("preservation-failed", "Windows staged file bytes differ", exit_code=3)
                     permissions._verify_staged(staged, raw)
                     if mode is not None and _windows_mode(staged) != mode:
                         _fail("preservation-failed", "Windows staged read-only attribute differs", exit_code=3)
-                    permissions._require_preservable_file(handle)
                     if before_publish is not None:
                         try:
                             before_publish()
                         except OSError as error:
                             guard_failure = error
                             raise
-                    if permissions._read_handle(handle) != raw:
+                    if permissions._capture_file_permissions(handle) != raw:
                         _fail("state-conflict", "staged Windows file permissions changed before publication")
                     candidate_identity = permissions._file_identity(handle)
                     held = holder / "original"
@@ -1980,10 +2070,9 @@ def _windows_replay_stage(
                                 published_identity != candidate_identity
                                 or _windows_handle_checksum(reopened_fd) != checksum
                                 or (mode is not None and stat.S_IMODE(os.fstat(reopened_fd).st_mode) != mode)
-                                or permissions._read_handle(reopened) != raw
+                                or permissions._capture_file_permissions(reopened) != raw
                             ):
                                 _fail("preservation-failed", "published Windows file readback differs", exit_code=3)
-                            permissions._require_preservable_file(reopened)
                         if published:
                             if on_commit is not None:
                                 on_commit(published_identity)
@@ -2055,15 +2144,19 @@ def preflight_posix_permissions(target: Path, owner: tuple[int, int], mode: int)
 
 
 def _preflight_posix_tree_permissions(
-    target: Path, expected: Mapping[str, list[int]], *, plain_permissions: bool = False,
+    target: Path, expected: Mapping[str, list[int]], *, provenance: Mapping[str, str] | None = None,
 ) -> None:
     """Rehearse permission replay and the actual rollback publication move."""
     parent = _canonical(target).parent
     holder = _private_sibling(parent, ".sbtd-retirement-proof-")
     identity = holder.lstat()
     probe = holder / "entry"
+    modes = {
+        (tuple(value), provenance.get(member) if provenance is not None else None)
+        for member, value in expected.items()
+    }
     try:
-        for uid, gid, mode in {tuple(value) for value in expected.values()}:
+        for (uid, gid, mode), mark in modes:
             permissions = [uid, gid, mode]
             published: tuple[Path, os.stat_result] | None = None
             directory = stat.S_ISDIR(mode)
@@ -2074,8 +2167,8 @@ def _preflight_posix_tree_permissions(
                 fd = os.open(probe, flags | os.O_NOFOLLOW, 0o600)
                 try:
                     _replay_posix_metadata(fd, permissions)
-                    if plain_permissions:
-                        _require_plain_posix_permissions(fd, os.fstat(fd))
+                    if provenance is not None and _require_plain_posix_permissions(fd, os.fstat(fd)) != mark:
+                        _fail("tree-permissions-unproven", "fresh native objects do not reproduce the original provenance label")
                     if permissions == expected["."]:
                         # Rollback moves the fully permissioned root from
                         # inside its private holder into the target parent.
@@ -2083,6 +2176,8 @@ def _preflight_posix_tree_permissions(
                         probe_identity = os.fstat(fd)
                         rename_directory_exclusive(probe, moved)
                         published = moved, probe_identity
+                        if provenance is not None and _require_plain_posix_permissions(fd, os.fstat(fd)) != mark:
+                            _fail("tree-permissions-unproven", "exclusive publication changed the native provenance label")
                 finally:
                     os.close(fd)
             finally:
@@ -2120,11 +2215,16 @@ def _replay_posix_tree_permissions(target: Path, expected: Mapping[str, list[int
 
 def _restore_posix_directory(
     backup_ref: Mapping[str, Any], target: Path, expected: Mapping[str, list[int]],
-    *, before_publish: Callable[[], None] | None = None,
+    *, before_publish: Callable[[], None] | None = None, on_commit: Callable[[str], None] | None = None,
+    provenance: Mapping[str, str] | None = None,
 ) -> None:
     """Publish an absent cleanup directory only after private replay and readback."""
     source_path, state = _reference(backup_ref)
-    source, target = _canonical(source_path), _canonical(target)
+    source = _canonical(source_path)
+    if before_publish is None:
+        target = _canonical(target)
+    else:
+        _require_absent_cleanup_destination(target)
     require_private_directory(source.parent)
     occupied = _lstat(target) is not None
     if before_publish is not None and occupied:
@@ -2142,23 +2242,40 @@ def _restore_posix_directory(
             if before_publish is not None:
                 before_publish()
                 staged_info = staged.lstat()
-                if _snapshot_posix_tree_permissions(staged) != (state, expected):
+                staged_identity = _posix_directory_identity(staged_info)
+                if _snapshot_posix_tree_permissions(staged, expected_identity=staged_identity) != (state, expected, provenance):
                     _fail("preservation-failed", "staged directory bytes or permissions differ from the pre-cleanup original", exit_code=3)
                 _require_same_observation(staged_info, _lstat(staged))
             rename_directory_exclusive(staged, target)
-        except BaseException:
-            _remove_staging(staged, created)
+        except BaseException as error:
+            try:
+                _remove_staging(staged, created)
+            except RetainedObjectError as leftover:
+                if before_publish is None or not isinstance(error, FileExistsError):
+                    raise
+                retained = True
+                error.retained_refs = leftover.retained_refs
             raise
         if before_publish is not None:
             try:
                 published = target.lstat()
-                if not os.path.samestat(staged_info, published) or _snapshot_posix_tree_permissions(target) != (state, expected):
+                if _snapshot_posix_tree_permissions(target, expected_identity=staged_identity) != (state, expected, provenance):
                     _fail("state-conflict", "published directory differs from the verified stage")
                 _require_same_observation(published, _lstat(target))
+                if on_commit is not None:
+                    on_commit(_posix_directory_identity(published))
             except (ContractError, OSError, RuntimeError) as error:
                 raise RetainedObjectError(target, holder) from error
     except RetainedObjectError:
         retained = True
+        raise
+    except FileExistsError as error:
+        if before_publish is not None and not retained:
+            retained = True  # Dispose once without losing an observed no-write collision.
+            try:
+                _release_removal_holder(holder, identity)
+            except RetainedObjectError as leftover:
+                error.retained_refs = leftover.retained_refs
         raise
     finally:
         if not retained:

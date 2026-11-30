@@ -1295,14 +1295,12 @@ class ExternalSkillInstallTests(unittest.TestCase):
                         self.assertEqual(backup.read_bytes(), ordinary_rules)
                         denied = [row for row in payload["operationResults"] if row["target"] == str(agents)]
                         self.assertEqual([row["status"] for row in denied], ["failed"])
-                elif changed in {"registration", "launcher"} and confirmed:
+                elif changed == "registration" and confirmed:
                     # External staging completed, but the bundled launcher was not withdrawn.
                     self.assertEqual(code, 3, payload)
                     self.assertEqual(transaction["status"], "committed")
                     denied = [row for row in payload["operationResults"] if row["target"] == str(target)]
                     self.assertEqual([row["status"] for row in denied], ["failed"])
-                    if changed == "launcher":
-                        self.assertIn("the selected launcher differs", denied[0]["reason"])
                 else:
                     self.assertEqual(code, 4, payload)
                     self.assertEqual(transaction["status"], "aborted-before-commit")

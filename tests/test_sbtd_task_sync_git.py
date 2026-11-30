@@ -152,13 +152,14 @@ class SyncGitTests(unittest.TestCase):
             shim = tools / "git"
             witness = tools / "calls"
             native = shlex.quote(native_git_argv(self.store.root)[0])
-            shim.write_text(f'#!/bin/sh\nprintf "call\\n" >> "$TEST_GIT_WITNESS"\nexec {native} "$@"\n', encoding="utf-8")
+            shim.write_text(f'#!/bin/sh\npwd -P >> "$TEST_GIT_WITNESS"\nexec {native} "$@"\n', encoding="utf-8")
             shim.chmod(0o700)
             with mock.patch.dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
                                  TEST_GIT_WITNESS=str(witness)):
                 self.assertEqual(TaskSync(self.store).check("sync").method, "B")
                 self.assertTrue(witness.is_file())
                 before = witness.read_bytes()
+                self.assertEqual(set(before.decode().splitlines()), {str(Path.cwd().resolve())})
                 sealed = TaskStore(self.store.root, read_only=True, git_policy="bounded")
                 self.assertEqual(sealed.current_binding(), "main")
                 self.assertEqual(witness.read_bytes(), before)
