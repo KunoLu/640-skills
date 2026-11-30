@@ -1333,6 +1333,109 @@ class UpgradeEngineTests(unittest.TestCase):
         )
         self.assertTrue(list(vault.glob("upgrade-recovery-receipt-*.json")))
 
+    def test_ordinary_recovery_requires_preflight_object_for_replacement_and_withdrawal(self):
+        import sbtd_migration_files as native
+
+        for kind in ("agents", "skill"):
+            for restore in (False, True):
+                for replace_live in (False, True):
+                    with self.subTest(kind=kind, restore=restore, replace_live=replace_live):
+                        case = self.base / f"{kind}-{int(restore)}-{int(replace_live)}"
+                        target = case / ("skill-a" if kind == "skill" else "AGENTS.md")
+                        case.mkdir()
+                        source = "payload/skill-a" if kind == "skill" else "payload/AGENTS.md"
+                        if restore:
+                            if kind == "skill":
+                                target.mkdir()
+                                (target / "SKILL.md").write_bytes(b"original\n")
+                            else:
+                                target.write_bytes(b"original\n")
+                        initial = snapshot(target)
+                        package = self._package(
+                            fixture={"baseline_id": "b1", "resources": [
+                                {"id": f"{kind}@{target}", "kind": kind, "source": source, "target": str(target)},
+                            ]},
+                            files={f"{source}/SKILL.md" if kind == "skill" else source: "updated\n"},
+                            name=f"package-{case.name}",
+                        )
+                        self._register(package)
+                        vault = self._vault(f"vault-{case.name}")
+                        scope = {"schema_version": 1, "decisions": {str(target): "replace"}}
+                        if kind == "skill":
+                            scope["skills_roots"] = [str(case)]
+                        else:
+                            scope["agents_targets"] = [str(target)]
+                        plan = self._plan(scope, vault, package)
+                        upgrade = self._apply_local(plan)
+                        (committed,) = upgrade["payload"]["resources"]
+                        self.assertRegex(committed["commit_identity"], r"^[0-9a-f]{64}$")
+                        recovery = sbtd_upgrade.plan_recovery(plan, upgrade)
+                        (step,) = recovery["payload"]["steps"]
+                        self.assertEqual(step["action"], "restore" if restore else "remove")
+                        installed = snapshot(target)
+                        foreign = []
+
+                        def substitute():
+                            kept = case / "kept-installed"
+                            target.rename(kept)
+                            if kind == "skill":
+                                shutil.copytree(kept, target)
+                            else:
+                                shutil.copy2(kept, target)
+                            self.assertEqual(snapshot(target), installed)
+                            self.assertFalse(os.path.samestat(kept.stat(), target.stat()))
+                            foreign.append(target.stat())
+
+                        if kind == "skill":
+                            boundary = "rename_directory_exclusive"
+                            native_rename = native.rename_directory_exclusive
+
+                            def at_cutover(src, dst):
+                                if src == target and dst == sbtd_upgrade._recovery_retired_path(step):
+                                    substitute()
+                                return native_rename(src, dst)
+                        elif restore:
+                            boundary = "_stage_copy"
+                            native_stage = native._stage_copy
+
+                            def at_cutover(src, parent):
+                                candidate = native_stage(src, parent)
+                                if parent == target.parent:
+                                    substitute()
+                                return candidate
+                        else:
+                            boundary = "_private_sibling"
+                            native_holder = native._private_sibling
+
+                            def at_cutover(parent, prefix):
+                                holder = native_holder(parent, prefix)
+                                if parent == target.parent and prefix == ".sbtd-migration-held-":
+                                    substitute()
+                                return holder
+
+                        def guarded_executor(_runner, _argv, **_options):
+                            if replace_live:
+                                with mock.patch.object(native, boundary, side_effect=at_cutover):
+                                    return self._apply_recovery_local(recovery)
+                            return self._apply_recovery_local(recovery)
+
+                        with mock.patch.object(sbtd_upgrade, "_run_isolated", guarded_executor):
+                            result = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                        (outcome,) = result["payload"]["steps"]
+                        if not replace_live:
+                            self.assertEqual((result["status"], outcome["result"]), ("complete", "succeeded"))
+                            self.assertRegex(outcome["publication_id"], r"^[0-9a-f]{64}$")
+                            self.assertEqual(snapshot(target), initial)
+                            continue
+                        self.assertEqual((result["status"], outcome["result"]), ("failed", "failed"))
+                        self.assertIn(outcome["reason"], {"state-conflict", "foreign-content-conflict"})
+                        self.assertNotIn("publication_id", outcome)
+                        self.assertEqual(list((vault / "intents").glob("commit-rintent-*.json")), [])
+                        (identity,) = foreign
+                        self.assertTrue(os.path.samestat(target.stat(), identity))
+                        self.assertEqual(snapshot(target), installed)
+                        self.assertEqual(snapshot(case / "kept-installed"), installed)
+
     def test_recovery_refuses_live_drift(self):
         plan, receipt, replaced, agents_file, _vault = self._recovery_batch()
         with agents_file.open("a", encoding="utf-8") as handle:
@@ -1419,6 +1522,38 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(document["retained_refs"], first["payload"]["failure"]["retained_refs"])
         self.assertNotIn(".sbtd-recovery-retired-", json.dumps(details))
         self.assertEqual((target / "SKILL.md").read_bytes(), b"original bytes\n")
+
+    def test_recovery_preserves_foreign_tree_swapped_into_disposal_after_publication(self):
+        import sbtd_migration_files as native
+
+        plan, receipt, target, _agents, vault = self._recovery_batch()
+        recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+        step = next(row for row in recovery["payload"]["steps"] if row["target"] == str(target))
+        hold = sbtd_upgrade._recovery_retired_path(step)
+        moved = self.base / "held-installed"
+        expected = snapshot(target)
+        discard = native.discard_withdrawn_directory
+        foreign = []
+
+        def swap_held(path, state, **options):
+            if path == hold:
+                self.assertEqual((target / "SKILL.md").read_bytes(), b"original bytes\n")
+                self.assertTrue(list((vault / "intents").glob("commit-rintent-*.json")))
+                hold.rename(moved)
+                shutil.copytree(moved, hold)
+                foreign.append(hold.stat())
+            return discard(path, state, **options)
+
+        with mock.patch.object(native, "discard_withdrawn_directory", side_effect=swap_held):
+            result = self._apply_recovery_local(recovery)
+        self.assertEqual(result["status"], "failed")
+        outcome = next(row for row in result["payload"]["steps"] if row["target"] == str(target))
+        self.assertRegex(outcome["publication_id"], r"^[0-9a-f]{64}$")
+        self.assertEqual(outcome["disposal_error"], "foreign-content-conflict")
+        (identity,) = foreign
+        self.assertTrue(os.path.samestat(hold.stat(), identity))
+        self.assertEqual(snapshot(hold), expected)
+        self.assertEqual(snapshot(moved), expected)
 
     def test_preflight_evidence_write_failure_returns_no_locator(self):
         plan, receipt, target, _agents, vault = self._recovery_batch()

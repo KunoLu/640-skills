@@ -218,6 +218,25 @@ def _read_darwin_fork(path: Path) -> bytes:
     return (path / "..namedfork/rsrc").read_bytes()
 
 
+@contextmanager
+def _linux_named_access_acl(path: Path):
+    import struct
+
+    named_uid = 65534 if os.geteuid() != 65534 else 65533
+    none = 0xFFFFFFFF
+    acl = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, mode, uid)
+        for tag, mode, uid in ((1, 6, none), (2, 4, named_uid), (4, 4, none), (16, 4, none), (32, 0, none))
+    )
+    with path.open("rb") as stream:
+        fd = stream.fileno()
+        os.setxattr(fd, "system.posix_acl_access", acl)
+        try:
+            yield acl
+        finally:
+            os.removexattr(fd, "system.posix_acl_access")
+
+
 def _refuse_gitnexus_removal(path, expected, *, scope, **options):
     if Path(path).name == ".gitnexus":
         raise OSError("simulated removal failure")
@@ -2902,6 +2921,97 @@ class RetirementArtifactTests(unittest.TestCase):
             "environ": fixture.environ,
         }
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux POSIX file ACLs")
+    def test_linux_standalone_retirement_refuses_named_access_acl_without_writes(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+
+        for workflow in ("reset", "composed"):
+            with self.subTest(workflow=workflow), tempfile.TemporaryDirectory() as directory:
+                fixture = self.fixture = CleanupLegacyFixture(Path(directory))
+                config = fixture.home / ".codex/config.toml"
+                neighbor = b'[mcp_servers.neighbor]\ncommand = "ordinary-tool"\n'
+                foreign = neighbor
+                if workflow == "composed":
+                    foreign += b'\n[mcp_servers.gitnexus]\ncommand = "gitnexus"\n'
+                config.write_bytes(foreign)
+                _append_managed_server(config, fixture.home)
+                config.chmod(0o640)
+                original = fixture.vault / "before.toml"
+                original.write_bytes(foreign)
+                before = config.read_bytes()
+                record = _operation_result(
+                    str(config), "toml", "graft-mcp", snapshot(original), snapshot(config), original,
+                )
+                options = self._reset_options(record)
+
+                def plan():
+                    if workflow == "reset":
+                        return plan_reset_retirement(**options, standalone=True)
+                    return plan_cleanup_legacy(
+                        [fixture.project], fixture.vault, skills_root=fixture.skills, environ=fixture.environ,
+                        retirement_evidence=options["evidence"][0]["path"],
+                    )[0]
+
+                with _linux_named_access_acl(config) as acl:
+                    before_targets = snapshot(fixture.home), snapshot(fixture.project)
+                    refused = plan()
+                    self.assertEqual(refused["status"], "blocked", refused)
+                    self.assertIn("POSIX ACL", refused["reason"])
+                    self.assertEqual((snapshot(fixture.home), snapshot(fixture.project)), before_targets)
+                    self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+                    self.assertEqual(os.getxattr(config, "system.posix_acl_access"), acl)
+                preview = plan()
+                self.assertEqual(preview["status"], "planned", preview)
+                with _linux_named_access_acl(config) as acl:
+                    before_apply = snapshot(fixture.base)
+                    with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                        if workflow == "reset":
+                            with self.assertRaises(ContractError) as refused:
+                                plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
+                            self.assertEqual(refused.exception.code, "linux-file-acl-unproven")
+                        else:
+                            stale = Path(preview["cleanup_legacy"]["plan_path"])
+                            refused, code = fixture.apply(stale, preview["plan_id"])
+                            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                            self.assertIn("POSIX ACL", refused["reason"])
+                    lock.assert_not_called()
+                    self.assertEqual(snapshot(fixture.base), before_apply)
+                    self.assertEqual(os.getxattr(config, "system.posix_acl_access"), acl)
+                preview = plan()
+                plan_id = preview["plan_id"]
+                if workflow == "reset":
+                    applied = plan_reset_retirement(**options, standalone=True, confirm=plan_id)
+                    plan_path, receipt = Path(applied["plan_path"]), Path(applied["receipt_path"])
+                else:
+                    plan_path = Path(preview["cleanup_legacy"]["plan_path"])
+                    applied, code = fixture.apply(plan_path, plan_id)
+                    self.assertEqual(code, 0, applied)
+                    receipt = Path(applied["cleanup_legacy"]["receipt_path"])
+                self.assertEqual(applied["status"], "cleaned", applied)
+                self.assertNotIn(b"sbtd-graft", config.read_bytes())
+                self.assertIn(neighbor.strip(), config.read_bytes())
+                row = next(row for row in json.loads(receipt.read_bytes())["payload"]["results"] if row["path"] == str(config))
+                backup = Path(row["backup_ref"]["path"])
+
+                def rollback():
+                    return rollback_cleanup_legacy(
+                        plan_path, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
+                    )
+
+                for drift in (config, backup):
+                    with _linux_named_access_acl(drift) as acl:
+                        before_rollback = snapshot(fixture.base)
+                        with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+                            refused, code = rollback()
+                        lock.assert_not_called()
+                        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                        self.assertEqual(snapshot(fixture.base), before_rollback)
+                        self.assertEqual(os.getxattr(drift, "system.posix_acl_access"), acl)
+                restored, code = rollback()
+                self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o640)
+
     def test_standalone_reset_receipt_requires_the_sealed_account(self):
         from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
         from sbtd_migration_files import save_document
@@ -3811,6 +3921,36 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual((code, resumed["status"]), (0, "cleaned"), resumed)
         self.assertTrue(os.path.samestat(published, agents.stat()))
         self.assertEqual((stage / "unrelated").read_bytes(), b"not disposable")
+
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux POSIX file ACLs")
+    def test_linux_composed_retirement_rechecks_file_acl_after_staging(self):
+        from sbtd_migration_files import _stage
+
+        fixture = self.fixture
+        agents = fixture.project / "AGENTS.md"
+        agents.chmod(0o640)
+        original = agents.read_bytes()
+        plan, plan_id = self._prepare_fence_cleanup()
+        before = snapshot(agents)
+        with ExitStack() as stack:
+            def stage_with_acl(parent, contents, **kwargs):
+                temporary = _stage(parent, contents, **kwargs)
+                if parent.name.startswith(".sbtd-retirement-stage-") and contents == b"\n\n# own rules\n\n":
+                    stack.enter_context(_linux_named_access_acl(agents))
+                return temporary
+
+            with mock.patch("sbtd_migration_files._stage", side_effect=stage_with_acl):
+                failed, code = fixture.apply(plan, plan_id)
+            self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+            self.assertEqual(snapshot(agents), before)
+            self.assertEqual(agents.read_bytes(), original)
+            self.assertEqual(stat.S_IMODE(agents.stat().st_mode), 0o640)
+            self.assertTrue(os.getxattr(agents, "system.posix_acl_access"))
+            (row,) = failed["cleanup_legacy"]["receipt"]["payload"]["results"]
+            self.assertEqual(row["status"], "failed")
+            self.assertNotIn("retirement_completion", row)
+            self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), original)
 
 
     def _prepare_fence_cleanup(self, *, only_fence=True):

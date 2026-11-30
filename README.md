@@ -370,6 +370,8 @@ Ordinary RC upgrades use content comparison and native receipts, not a new local
 
 On Linux, rc.3 does not issue a v2 directory-cleanup confirmation. The ordinary filesystem API can hide extended attributes, so a byte copy cannot prove the original is restorable. Keep the directory and private evidence. This restriction does not change v1 cleanup.
 
+Standalone retirement on Linux also leaves registration files with an extended POSIX access ACL untouched. Their mode bits alone cannot preserve named grants. This is a file check, not a ban on retiring ordinary files.
+
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

@@ -99,12 +99,14 @@ class GlobalRetirementTests(unittest.TestCase):
         return ("--platform", platform, "--retirement-backup-root", str(vault),
                 "--retirement-evidence", str(descriptor))
 
-    def retire_separately(self, config, owner, selector, *, host, vault_name):
+    def retire_separately(self, config, owner, selector, *, host, vault_name, projects=()):
         args = (
             "--retirement-only",
             *self.retirement_args(self.historical_result(config, owner, selector),
                                   platform=host, vault_name=vault_name),
         )
+        if projects:
+            args += ("--projects-root", ",".join(map(str, projects)))
         code, plan = self.cli("plan", "--action", "reset", *args)
         self.assertEqual(code, 0, plan)
         view = plan["graftRetirement"]
@@ -851,6 +853,56 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(local.read_bytes(), unrelated)
         self.assertEqual(rules.read_bytes(), RC2_GRAFT_FENCE)
 
+    def test_bound_retirement_project_cannot_be_replaced_with_a_skill(self):
+        self.set_server()
+        omp, _ = self.set_omp_server()
+        project = self.skills / "writing-for-agents" / "receipt-only-project"
+        disjoint = self.root / "receipt-only-project"
+        # Keep the two resolved provider paths identical across platforms.
+        self.env["PI_CODING_AGENT_DIR"] = str(omp.parent)
+        requested = self.root / "selected"
+        requested.mkdir()
+        codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
+        for directory in ("graft", ".graft"):
+            graph = project / directory / "history"
+            graph.parent.mkdir(parents=True)
+            graph.write_bytes(b"retained project data\n")
+        retired = self.retire_separately(
+            omp, "json", "graft-omp-mcp", host="omp", vault_name="overlap-vault", projects=(project,),
+        )
+        first = ("--retirement-binding", codex["plan_path"], codex["receipt_path"])
+        selected = ("--projects-root", str(requested))
+        args = (*first, "--retirement-binding", retired["plan_path"], retired["receipt_path"], *selected)
+        expected = snapshot(project)
+        for command in (("plan", "--action", "reset"), ("reset", "--yes")):
+            with self.subTest(command=command):
+                code, refused = self.cli(*command, *args)
+                self.assertEqual((code, refused["graftRetirement"]["reason"]), (2, "scope-conflict"))
+                self.assertIsNone(refused["graftRetirement"]["confirmationId"])
+                self.assertEqual(snapshot(project), expected)
+                self.assertTrue(self.launcher.is_file())
+                self.assertFalse((requested / ".gitignore").exists())
+                self.assertFalse((self.codex / "AGENTS.md").exists())
+
+        project.rename(disjoint)
+        self.set_omp_server(config=omp)
+        retired = self.retire_separately(
+            omp, "json", "graft-omp-mcp", host="omp", vault_name="disjoint-vault", projects=(disjoint,),
+        )
+        args = (*first, "--retirement-binding", retired["plan_path"], retired["receipt_path"], *selected)
+        code, planned = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, planned)
+        view = planned["graftRetirement"]
+        (coverage,) = view["launcherRetirements"]
+        self.assertIn(str(disjoint), next(row for row in coverage["domains"] if row["host"] == "omp")["projects"])
+        self.assertIsNotNone(view["confirmationId"])
+        code, applied = self.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *args)
+        self.assertEqual(code, 0, applied)
+        self.assertEqual(snapshot(disjoint), expected)
+        self.assertFalse(self.launcher.exists())
+        self.assertTrue((requested / "AGENTS.md").is_file())
+        self.assertTrue((requested / ".gitignore").is_file())
+
     @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
     def test_standalone_retirement_refuses_linked_home_before_creating_private_plan(self):
         original = self.set_server()
@@ -1272,6 +1324,35 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertTrue(self.launcher.exists())
                 self.assertFalse((project / "AGENTS.md").exists())
                 config.unlink()
+
+    def test_reset_observes_python_script_after_hash_validation_mode(self):
+        ordinary = self.root / "ordinary.py"
+        ordinary.write_bytes(b"# Inert fixture; never executed\n")
+        for argument, blocked in ((self.launcher, True), (ordinary, False)):
+            with self.subTest(blocked=blocked):
+                trailing = [str(self.launcher)] if not blocked else []
+                args = ["--check-hash-based-pycs", "always", str(argument), *trailing]
+                raw = (
+                    f"[mcp_servers.renamed]\ncommand = {json.dumps(sys.executable)}\n"
+                    f"args = {json.dumps(args)}\n"
+                ).encode()
+                self.config.write_bytes(raw)
+                code, planned = self.cli("plan", "--action", "reset", "--platform", "codex", "--retirement-domain", "omp")
+                report = planned["graftRetirement"]
+                self.assertEqual((code, report["blocked"]), (2 if blocked else 0, blocked), planned)
+                self.assertEqual(report["targetsToRetire"], [])
+                if blocked:
+                    (item,) = report["items"]
+                    self.assertEqual((item["entry"], item["launcher"]["path"]), ("renamed", str(self.launcher)))
+                    self.assertTrue(item["at_risk"])
+                    self.assertFalse(item["write_authority"])
+                    code, refused = self.cli("reset", "--yes", "--platform", "codex", "--retirement-domain", "omp")
+                    self.assertEqual((code, refused["graftRetirement"]["blocked"]), (2, True))
+                else:
+                    self.assertEqual(report["items"], [])
+                self.assertEqual(self.config.read_bytes(), raw)
+                self.assertTrue(self.launcher.is_file())
+                self.assertFalse((self.codex / "AGENTS.md").exists())
 
     def test_reset_approval_cannot_authorize_another_developer(self):
         original = self.set_server()
@@ -1816,6 +1897,43 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(code, 2, report)
         self.assertTrue(report["graftRetirement"]["blocked"])
         self.assertTrue(alias.is_symlink())
+
+    def test_check_and_init_preview_use_resolved_project_alias(self):
+        project = self.root / "selected"
+        local = project / ".codex/config.toml"
+        local.parent.mkdir(parents=True)
+        original = self.set_server()
+        self.config.unlink()
+        local.write_bytes(original)
+        alias = self.root / "selected-alias"
+        try:
+            alias.symlink_to(project, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                self.skipTest("the Windows test user cannot create symbolic links")
+            raise
+        self.launcher.unlink()
+        rules = project / "AGENTS.md"
+        rules.write_bytes(b"# Selected project rules\n")
+        for command in (("check",), ("plan", "--action", "init")):
+            with self.subTest(command=command):
+                args = (*command, "--platform", "codex", "--projects-root")
+                code, physical = self.cli(*args, str(project))
+                self.assertEqual(code, 0, physical)
+                code, result = self.cli(*args, f"{alias},{project}")
+                self.assertEqual(code, 0, result)
+                view = result["graftRetirement"]
+                self.assertEqual(view, physical["graftRetirement"])
+                self.assertFalse(view["blocked"])
+                (item,) = view["items"]
+                self.assertEqual((item["path"], item["status"]), (str(local), "dangling"))
+                self.assertFalse(item["write_authority"])
+                self.assertEqual(view["targetsToRetire"], [])
+                self.assertIsNone(view["confirmationId"])
+                self.assertTrue(alias.is_symlink())
+                self.assertEqual(rules.read_bytes(), b"# Selected project rules\n")
+                self.assertEqual(local.read_bytes(), original)
+                self.assertFalse((project / ".gitignore").exists())
 
     def test_unproven_project_fence_is_not_replaced_by_reset_template(self):
         project = self.root / "project"

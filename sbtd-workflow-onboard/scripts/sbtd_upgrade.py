@@ -3898,13 +3898,14 @@ def _legacy_absent_restore(
     return "attempt_id" not in intent
 
 
-def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
+def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> dict[str, os.stat_result]:
     payload = recovery_plan["payload"]
     original = payload.get("upgrade_plan")
     receipt = payload.get("upgrade_receipt")
     if not isinstance(original, Mapping) or not isinstance(receipt, Mapping):
         _fail("evidence-missing", "recovery requires its bound upgrade evidence")
-    expected = _plan_recovery(original, receipt)["payload"]
+    derived, observations = _plan_recovery(original, receipt)
+    expected = derived["payload"]
     vault = Path(payload["backup_root"])
     recovery_id = recovery_plan["recovery_id"]
     previous = _latest_receipt(
@@ -3942,6 +3943,7 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
         resources = {row["id"]: row for row in original["payload"]["resources"]}
         for step in restored_registrations:
             _require_recovery_launchers(resources[step["resource_id"]], step, payload["steps"])
+    return observations
 
 
 def plan_recovery(
@@ -3949,7 +3951,8 @@ def plan_recovery(
 ) -> dict[str, Any]:
     """Read-only recovery plan over measured writes, including interrupted intents."""
     _require_isolated_dependencies()
-    return _plan_recovery(plan, receipt)
+    document, _ = _plan_recovery(plan, receipt)
+    return document
 
 
 def _bound_recovery_rows(
@@ -4037,7 +4040,7 @@ def _recovery_rows(
 
 def _plan_recovery(
     plan: Mapping[str, Any], receipt: Mapping[str, Any],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, os.stat_result]]:
     plan_id, plan_payload = _validate_plan(plan)
     vault = require_private_directory(Path(plan_payload["backup_root"]))
     receipt_id = _bound_upgrade_receipt(plan, receipt, vault)
@@ -4046,6 +4049,7 @@ def _plan_recovery(
     _authorize_recovery_evidence(plan, recovery_rows, vault)
     allowed = {resource["id"]: resource for resource in plan_payload["resources"]}
     steps: list[dict[str, Any]] = []
+    observations: dict[str, os.stat_result] = {}
     blocked = False
     for row in recovery_rows:
         if row.get("result") not in ("succeeded", "reconciled", "skipped-complete", "failed"):
@@ -4059,7 +4063,10 @@ def _plan_recovery(
         resource = allowed[row["id"]]
         resource_id = row["id"]
         target = row["target"]
-        live = None if row["kind"] == "retirement" else _payload_state(Path(target))
+        path = Path(target)
+        retirement = row["kind"] == "retirement"
+        observed = _lstat(_canonical(path)) if row["kind"] in ("agents", "skill") else None
+        live = None if retirement else _payload_state(path)
         step_id = _digest(["upgrade-recovery-step", plan_id, receipt_id, resource_id])
         base = {
             "step_id": step_id,
@@ -4112,15 +4119,15 @@ def _plan_recovery(
             continue
         identity = row.get("commit_identity")
         if identity is not None:
-            if row["kind"] == "retirement":
+            if retirement:
                 current_identity = _digest(observed_identity) if observed_identity is not None else None
             else:
-                current_identity = _upgrade_object_identity(_lstat(_canonical(Path(target))))
+                current_identity = _upgrade_object_identity(observed)
         else:
             current_identity = None
-        if live != row["after"] or (
-            row["kind"] != "retirement" and snapshot(Path(target)) != row["mechanical_after"]
-        ) or identity != current_identity:
+        if live != row["after"] or identity != current_identity or (
+            not retirement and (observed is None or not observed.st_ino or snapshot(path) != row["mechanical_after"])
+        ):
             steps.append(
                 {
                     **base,
@@ -4133,6 +4140,11 @@ def _plan_recovery(
             )
             blocked = True
             continue
+        if observed is not None:
+            # Carry the exact object matched against the trusted endpoint into
+            # the executor, rather than re-adopting matching bytes at cutover.
+            _require_same_observation(observed, _lstat(_canonical(path)))
+            observations[step_id] = observed
         if not was_present:
             steps.append(
                 {
@@ -4195,7 +4207,7 @@ def _plan_recovery(
         "upgrade_plan": dict(plan),
         "upgrade_receipt": dict(receipt),
     }
-    return {"schema_version": 1, "recovery_id": _digest(payload), "payload": payload}
+    return {"schema_version": 1, "recovery_id": _digest(payload), "payload": payload}, observations
 
 
 def apply_recovery(
@@ -4300,7 +4312,7 @@ def _apply_recovery_local(
             "the recovery plan seals blocked steps; reconcile and re-plan first",
         )
     vault = require_private_directory(Path(payload["backup_root"]))
-    _check_recovery_binding(recovery_plan)
+    observations = _check_recovery_binding(recovery_plan)
     if receipt is not None:
         _validate_recovery_receipt(receipt)
         _require_saved(vault / f"upgrade-recovery-receipt-{receipt['recovery_receipt_id']}.json", receipt)
@@ -4332,7 +4344,9 @@ def _apply_recovery_local(
     results: list[dict[str, Any]] = []
     for step in payload["steps"]:
         try:
-            action = _reconcile_step(step, prior_steps.get(step["step_id"]), vault, recovery_id)
+            action = _reconcile_step(
+                step, prior_steps.get(step["step_id"]), vault, recovery_id, observations.get(step["step_id"]),
+            )
         except RetainedObjectError as error:
             _retain_preflight_error(error, vault, "recovery", plan_id=payload["plan_id"],
                                     recovery_id=recovery_id, step_id=step["step_id"])
@@ -4399,6 +4413,7 @@ def _apply_recovery_local(
             try:
                 _execute_step(
                     step, action["mechanical_before"], vault=vault, on_commit=published,
+                    expected_live=action.get("expected_live"),
                     before_publish=partial(_require_recovery_reactivation, recovery_plan, step)
                     if step["kind"] == "retirement" else None,
                 )
@@ -4557,6 +4572,7 @@ def _check_recovery_cutover(step: Mapping[str, Any], live: Mapping[str, Any]) ->
 
 def _reconcile_step(
     step: dict[str, Any], prior: dict[str, Any] | None, vault: Path, recovery_id: str,
+    expected_live: os.stat_result | None,
 ) -> dict[str, Any]:
     target = Path(step["target"])
     live = _payload_state(target)
@@ -4578,8 +4594,14 @@ def _reconcile_step(
     permissions = _recovery_permission_binding(step)
     if current and permissions:
         current = _retirement_permissions_match(target, live, permissions, after=True)
-    if current or _legacy_absent_restore(vault, recovery_id, step, prior):
-        return {"verb": "write", "step": step, "mechanical_before": mechanical}
+    if current:
+        if step["kind"] in ("agents", "skill"):
+            if expected_live is None:
+                _fail("state-conflict", "the recovery target has no bound live observation")
+            _require_same_observation(expected_live, _lstat(_canonical(target)))
+        return {"verb": "write", "step": step, "mechanical_before": mechanical, "expected_live": expected_live}
+    if _legacy_absent_restore(vault, recovery_id, step, prior):
+        return {"verb": "write", "step": step, "mechanical_before": dict(_ABSENT)}
     _fail("state-conflict", "a recovery target changed since the recovery plan was sealed")
 
 
@@ -4677,6 +4699,7 @@ def _require_recovery_reactivation(recovery_plan: Mapping[str, Any], step: Mappi
 
 def _execute_step(
     step: Mapping[str, Any], expected: Mapping[str, Any], *, vault: Path | None = None,
+    expected_live: os.stat_result | None = None,
     before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result | str | None], None] | None = None,
 ) -> None:
@@ -4684,6 +4707,8 @@ def _execute_step(
     scope = target.parent
     if snapshot(target) != expected:
         _fail("state-conflict", "a recovery target changed immediately before its write")
+    if expected_live is not None:
+        _require_same_observation(expected_live, _lstat(_canonical(target)))
     if step.get("kind") in {"mcp", "shell"}:
         _fail(
             "unsupported-in-rc.3",
@@ -4712,9 +4737,10 @@ def _execute_step(
         if expected["type"] == "directory":
             withdraw_directory_reference(
                 target, expected, scope=scope, retired_path=_recovery_retired_path(step), on_commit=withdrawn,
+                expected_live=expected_live,
             )
             return
-        remove_reference(target, expected, scope=scope, on_commit=withdrawn)
+        remove_reference(target, expected, scope=scope, on_commit=withdrawn, expected_live=expected_live)
         return
     backup_ref = step["backup_ref"]
     if backup_ref is None:
@@ -4751,15 +4777,15 @@ def _execute_step(
             before_publish=before_publish, on_commit=on_commit,
         )
     elif step["restore_state"]["type"] == "file":
-        install_reference(backup_ref, target, expected, scope=scope, on_commit=on_commit)
+        install_reference(backup_ref, target, expected, scope=scope, on_commit=on_commit, expected_live=expected_live)
     elif expected["type"] == "directory":
         restore_directory_reference(
             backup_ref, target, expected, scope=scope, retired_path=_recovery_retired_path(step),
-            on_commit=on_commit,
+            on_commit=on_commit, expected_live=expected_live,
         )
     else:
         if expected["type"] != "absent":
-            remove_reference(target, expected, scope=scope)
+            remove_reference(target, expected, scope=scope, expected_live=expected_live)
         install_reference(backup_ref, target, dict(_ABSENT), scope=scope, on_commit=on_commit)
 
 

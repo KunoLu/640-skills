@@ -219,6 +219,14 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
                 ".omp/config.yml", ".omp/config.yaml", ".omp/settings.json", ".omp/mcp.json", ".omp/.mcp.json",
             )):
                 _fail("scope-conflict", "the archived OMP inputs do not cover every selected project's sources")
+        # Profile, XDG, Claude overrides and project ancestry can move or
+        # coalesce the probes. rc.2 always sealed at least one, all absent.
+        registry_states = {
+            state for path, state in inputs.items()
+            if path.parts[-2:] == ("plugins", "installed_plugins.json")
+        }
+        if registry_states != {"absent"}:
+            _fail("scope-conflict", "the archived OMP inputs must bind absent plugin registries")
     # Check the recorded rules and installation sources without reading an old package.
     package = Path(policy["path"]).parent.parent
     tuple(contracts.archived_installation_references(payload, package))

@@ -1140,6 +1140,29 @@ def _require_plain_posix_permissions(fd: int, info: os.stat_result) -> str | Non
     _fail("tree-permissions-unproven", "native access metadata cannot be proved or faithfully replayed; preserve the directory")
 
 
+def _require_plain_linux_file_acl(path: Path, observed: os.stat_result | None = None) -> None:
+    """Prove the named POSIX access ACL is absent, not just absent from a listing."""
+    target = _canonical(path)
+    info = observed if observed is not None else _lstat(target)
+    if not sys.platform.startswith("linux") or info is None or not stat.S_ISREG(info.st_mode):
+        _fail("linux-file-acl-unproven", "Linux file POSIX ACL absence cannot be proved")
+    try:
+        parent = os.open(target.parent, _search_directory_flags())
+        try:
+            with _open_observed_at(parent, target.name, info) as fd:
+                try:
+                    os.getxattr(fd, "system.posix_acl_access")
+                except OSError as error:
+                    if error.errno != errno.ENODATA:
+                        raise
+                else:
+                    _fail("linux-file-acl-unproven", "a named POSIX ACL cannot be preserved by cleanup")
+        finally:
+            os.close(parent)
+    except (OSError, AttributeError):
+        _fail("linux-file-acl-unproven", "Linux file POSIX ACL absence cannot be proved")
+
+
 def _darwin_provenance_at(
     parent: int, name: str, info: os.stat_result, *, checksum: str | None = None,
 ) -> str | None:
@@ -1402,41 +1425,61 @@ def _retired_sibling(target: Path, retired: Path) -> Path:
 def withdraw_directory_reference(
     target: Path, expected: Mapping[str, Any], *, scope: Path, retired_path: Path,
     on_commit: Callable[[], None] | None = None,
+    expected_live: os.stat_result | None = None,
 ) -> None:
     """Withdraw a verified directory; report publication before discarding it."""
     target = _target_in_scope(target, scope)
     before = _expect_state(expected)
     retired = _retired_sibling(target, retired_path)
-    identity = target.lstat()
+    identity = expected_live if expected_live is not None else target.lstat()
     if before["type"] != "directory" or snapshot(target) != before:
         _fail("state-conflict", "the directory changed before recovery removal")
+    if expected_live is not None:
+        _require_same_observation(expected_live, _lstat(target))
     rename_directory_exclusive(target, retired)
     try:
         captured = retired.lstat()
         if not os.path.samestat(identity, captured):
-            raise RetainedObjectError(retired)
-        if on_commit is not None:
-            if snapshot(retired) != before or _lstat(target) is not None:
+            if expected_live is None:
                 raise RetainedObjectError(retired)
-            _require_same_observation(captured, _lstat(retired))
-            on_commit()
-        discard_withdrawn_directory(retired, before, scope=scope)
+            # Restore a raced-in directory without displacing a new public name.
+            rename_directory_exclusive(retired, target)
+        else:
+            if on_commit is not None:
+                if snapshot(retired) != before or _lstat(target) is not None:
+                    raise RetainedObjectError(retired)
+                _require_same_observation(captured, _lstat(retired))
+                on_commit()
+            discard_withdrawn_directory(
+                retired, before, scope=scope, expected_live=captured if expected_live is not None else None,
+            )
+            return
     except (OSError, ContractError) as error:
         if isinstance(error, RetainedObjectError):
             raise
         raise RetainedObjectError(retired) from error
+    _fail("state-conflict", "a replacement directory was preserved at its original path")
 
 
-def discard_withdrawn_directory(path: Path, expected: Mapping[str, Any], *, scope: Path) -> None:
+def discard_withdrawn_directory(
+    path: Path, expected: Mapping[str, Any], *, scope: Path, expected_live: os.stat_result | None = None,
+) -> None:
     """Dispose of a private stage or set-aside directory, never a live install.
 
     Verify the complete tree first. Pin read-only directories by descriptor
     so failure restores the same inode, not a new occupant of its path.
     """
     root = _target_in_scope(path, scope)
+
+    def guard(*, identity_only: bool = False) -> None:
+        if expected_live is not None:
+            _require_same_observation(expected_live, _lstat(root), identity_only=identity_only)
+
+    guard()
     observed, entries = directory_snapshot(root)
     if observed != expected or observed["type"] != "directory":
         raise RetainedObjectError(root)
+    guard()
     with contextlib.ExitStack() as restore:
         if os.name == "posix":
             dirs = [root, *(root / e["path"] for e in entries if e["type"] == "directory")]
@@ -1444,6 +1487,7 @@ def discard_withdrawn_directory(path: Path, expected: Mapping[str, Any], *, scop
                 info = _canonical(directory).lstat()
                 if info.st_mode & stat.S_IWUSR:
                     continue
+                guard(identity_only=True)
                 fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 restore.callback(os.close, fd)
                 if info.st_uid != os.geteuid() or not os.path.samestat(info, os.fstat(fd)):
@@ -1451,7 +1495,10 @@ def discard_withdrawn_directory(path: Path, expected: Mapping[str, Any], *, scop
                 mode = stat.S_IMODE(info.st_mode)
                 os.fchmod(fd, mode | stat.S_IWUSR)
                 restore.callback(os.fchmod, fd, mode)
-        remove_reference(root, expected, scope=scope)
+        remove_reference(
+            root, expected, scope=scope,
+            before_withdrawal=functools.partial(guard, identity_only=True) if expected_live is not None else None,
+        )
 
 
 def _remove_staging(staging: Path, created: list[CreatedEntry]) -> None:
@@ -1532,10 +1579,15 @@ def _stage_tree(
 def _capture_and_remove_file(
     target: Path, before: Mapping[str, Any], *, holder: Path | None = None,
     expected_posix_identity: os.stat_result | None = None,
+    expected_live: os.stat_result | None = None,
     check_captured: Callable[[Path, os.stat_result], bool] | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
     """Capture the name before verification so a public-name swap is retained."""
+    if expected_live is not None:
+        if expected_posix_identity is not None:
+            _require_same_observation(expected_live, expected_posix_identity)
+        expected_posix_identity = expected_live
     if expected_posix_identity is not None:
         _require_same_observation(expected_posix_identity, _lstat(target))
     identity = _lstat(target) if on_commit is not None else None
@@ -1546,10 +1598,14 @@ def _capture_and_remove_file(
     if _lstat(held) is not None:
         raise RetainedObjectError(holder)
     try:
+        if expected_live is not None:
+            _require_same_observation(expected_live, _lstat(target))
         os.rename(target, held)
-    except OSError:
+    except (ContractError, OSError) as error:
         if own_holder:
             holder.rmdir()
+        if isinstance(error, ContractError):
+            raise
         _fail("write-failed", "the owned file could not be captured for removal")
     try:
         if expected_posix_identity is None:
@@ -1581,15 +1637,19 @@ def _capture_and_remove_file(
     if not unchanged or _lstat(target) is not None:
         # A hard link restores the captured object without overwriting a new
         # public name. Once restored, discard only our extra link.
+        captured = _lstat(held) if expected_live is not None else None
         try:
             os.link(held, target, follow_symlinks=False)
         except (OSError, NotImplementedError):
             raise RetainedObjectError(held) from None
         try:
+            if expected_live is not None:
+                _require_same_observation(captured, _lstat(held), identity_only=True)
+                _require_same_observation(captured, _lstat(target), identity_only=True)
             held.unlink()
             if own_holder:
                 holder.rmdir()
-        except OSError:
+        except (ContractError, OSError):
             raise RetainedObjectError(holder) from None
         _fail(
             "foreign-content-conflict",
@@ -1598,11 +1658,13 @@ def _capture_and_remove_file(
     try:
         if on_commit is not None:
             on_commit()
+        if expected_live is not None:
+            _require_same_observation(held_info, _lstat(held))
         held.unlink()
         if own_holder:
             holder.rmdir()
     except (ContractError, OSError) as error:
-        if on_commit is not None:
+        if on_commit is not None or expected_live is not None:
             raise RetainedObjectError(holder) from error
         raise
 
@@ -1742,10 +1804,12 @@ def remove_reference(
     expected_windows_mode: int | None = None,
     expected_windows_identity: str | None = None,
     expected_posix_identity: os.stat_result | None = None,
+    expected_live: os.stat_result | None = None,
     expected_posix_tree_permissions: Mapping[str, list[int]] | None = None,
     expected_posix_tree_provenance: Mapping[str, str] | None = None,
     expected_posix_tree_identities: Mapping[str, str] | None = None,
     expected_darwin_provenance: tuple[str | None] | None = None,
+    require_plain_linux_acl: bool = False,
     before_withdrawal: Callable[[], None] | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
@@ -1762,6 +1826,14 @@ def remove_reference(
     if on_commit is not None and before["type"] != "file":
         _fail("invalid-argument", "a removal witness requires an existing file")
     _check_posix_identity(expected_posix_identity, before, single_link=True)
+    if expected_live is not None and (
+        before["type"] != "file" or not isinstance(expected_live, os.stat_result)
+        or not expected_live.st_ino or not stat.S_ISREG(expected_live.st_mode)
+        or expected_windows_identity is not None
+    ):
+        _fail("invalid-argument", "a live file identity requires an ordinary file withdrawal")
+    if require_plain_linux_acl and (not sys.platform.startswith("linux") or expected_posix_identity is None):
+        _fail("invalid-argument", "Linux ACL validation requires the approved original identity")
     if expected_darwin_provenance is not None and (
         sys.platform != "darwin" or before["type"] != "file" or expected_posix_identity is None
     ):
@@ -1816,19 +1888,33 @@ def remove_reference(
             _fail("state-conflict", "owned removal target changed before withdrawal")
     try:
         if before["type"] == "file":
-            if expected_darwin_provenance is None:
+            if require_plain_linux_acl:
+                assert expected_posix_identity is not None
+                _require_plain_linux_file_acl(target, expected_posix_identity)
+
+                def check_captured(held: Path, info: os.stat_result) -> bool:
+                    _require_plain_linux_file_acl(held, info)
+                    return _hash_file(held) == before["checksum"]
+
                 _capture_and_remove_file(
-                    target, before, expected_posix_identity=expected_posix_identity, on_commit=on_commit,
+                    target, before, expected_live=expected_live if expected_live is not None else expected_posix_identity,
+                    check_captured=check_captured, on_commit=on_commit,
                 )
-            else:
+            elif expected_darwin_provenance is not None:
                 assert expected_posix_identity is not None
                 mark, = expected_darwin_provenance
                 if _darwin_member_provenance(target, expected_posix_identity) != mark:
                     _fail("state-conflict", "file provenance changed before removal")
                 _capture_and_remove_file(
                     target, before, expected_posix_identity=expected_posix_identity,
+                    expected_live=expected_live,
                     check_captured=lambda held, info: _darwin_member_provenance(held, info, checksum=before["checksum"]) == mark,
                     on_commit=on_commit,
+                )
+            else:
+                _capture_and_remove_file(
+                    target, before, expected_posix_identity=expected_posix_identity,
+                    expected_live=expected_live, on_commit=on_commit,
                 )
             return
         if expected_posix_tree_identities is not None:
@@ -1893,6 +1979,7 @@ def _replace_directory(
     *,
     restore_root_mode: bool = False,
     retired_path: Path | None = None,
+    expected_live: os.stat_result | None = None,
     before_withdrawal: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
@@ -1921,6 +2008,8 @@ def _replace_directory(
             )
         if before_withdrawal is not None:
             before_withdrawal()
+        if expected_live is not None:
+            _require_same_observation(expected_live, _lstat(destination))
     except (ContractError, OSError, RuntimeError):
         _remove_staging(staging, created)
         raise
@@ -1935,12 +2024,18 @@ def _replace_directory(
             "write-failed",
             "directory replacement could not set the original aside; the original was preserved",
         )
+    captured = None
     try:
+        if expected_live is not None:
+            captured = _lstat(retired)
+            _require_same_observation(expected_live, captured, identity_only=True)
         if snapshot(retired) != before:
             _fail(
                 "foreign-content-conflict",
                 "the set-aside original changed during replacement",
             )
+        if captured is not None:
+            _require_same_observation(captured, _lstat(retired))
     except ContractError:
         if _lstat(destination) is None:
             try:
@@ -1997,7 +2092,7 @@ def _replace_directory(
     # Recheck and remove only the captured old entries. A changed set-aside
     # tree is retained and reported; recursive deletion would erase new work.
     try:
-        discard_withdrawn_directory(retired, before, scope=parent)
+        discard_withdrawn_directory(retired, before, scope=parent, expected_live=captured)
     except (ContractError, OSError) as error:
         if isinstance(error, RetainedObjectError):
             raise
@@ -2303,12 +2398,15 @@ def preflight_windows_permissions(target: Path, raw: bytes) -> None:
 def preflight_posix_permissions(
     target: Path, owner: tuple[int, int] | None, mode: int | None, *,
     expected_darwin_provenance: tuple[str | None] | None = None,
+    require_plain_linux_acl: bool = False,
 ) -> None:
     """Rehearse ordinary file creation and any bound permissions before retirement."""
     if os.name != "posix":
         _fail("invalid-argument", "POSIX permission preflight requires a POSIX filesystem")
     if expected_darwin_provenance is not None and sys.platform != "darwin":
         _fail("invalid-argument", "Darwin provenance preflight requires a Darwin filesystem")
+    if require_plain_linux_acl and not sys.platform.startswith("linux"):
+        _fail("invalid-argument", "Linux POSIX ACL preflight requires a Linux filesystem")
     parent = _canonical(target).parent
     holder = _private_sibling(parent, ".sbtd-retirement-proof-")
     identity = holder.lstat()
@@ -2319,6 +2417,8 @@ def preflight_posix_permissions(
                 staged, staged.lstat(),
             ) != expected_darwin_provenance[0]:
                 _fail("tree-permissions-unproven", "ordinary file creation cannot reproduce the original Darwin provenance")
+            if require_plain_linux_acl:
+                _require_plain_linux_file_acl(staged)
         finally:
             staged.unlink()
     finally:
@@ -2497,9 +2597,11 @@ def _commit_staged(
     expected_checksum: str,
     *,
     expected_posix_identity: os.stat_result | None = None,
+    expected_live: os.stat_result | None = None,
     staged_mode: int | None = None,
     staged_owner: tuple[int, int] | None = None,
     expected_darwin_provenance: tuple[str | None] | None = None,
+    require_plain_linux_acl: bool = False,
     before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
@@ -2539,7 +2641,11 @@ def _commit_staged(
             before_publish()
             if snapshot(target) != before:
                 _fail("state-conflict", "target changed before file publication")
-        staged_identity = _lstat(Path(pending)) if on_commit is not None or expected_darwin_provenance is not None else None
+        staged_identity = (
+            _lstat(Path(pending))
+            if on_commit is not None or expected_darwin_provenance is not None or require_plain_linux_acl
+            else None
+        )
         if expected_darwin_provenance is not None:
             mark, = expected_darwin_provenance
             if staged_identity is None or staged_identity.st_nlink != 1:
@@ -2549,6 +2655,10 @@ def _commit_staged(
                 _verify_posix_permissions(staged_identity, staged_owner, staged_mode)
             if _darwin_member_provenance(Path(pending), staged_identity, checksum=expected_checksum) != mark:
                 _fail("tree-permissions-unproven", "the staged file cannot reproduce the original Darwin provenance")
+        if require_plain_linux_acl:
+            if staged_identity is None or staged_identity.st_nlink != 1:
+                _fail("state-conflict", "the staged Linux file is not a fresh file")
+            _require_plain_linux_file_acl(Path(pending), staged_identity)
         try:
             if before["type"] == "absent":
                 os.link(pending, target)
@@ -2556,11 +2666,16 @@ def _commit_staged(
                 # Check after staging, at the last possible point before rename.
                 # POSIX replace does not provide a compare-and-swap syscall.
                 if expected_posix_identity is not None:
+                    if require_plain_linux_acl:
+                        _require_plain_linux_file_acl(target, expected_posix_identity)
+                        _require_same_observation(staged_identity, _lstat(Path(pending)))
                     if expected_darwin_provenance is not None and _darwin_member_provenance(
                         target, expected_posix_identity, checksum=before["checksum"],
                     ) != mark:
                         _fail("state-conflict", "the existing file's Darwin provenance changed before replacement")
                     _require_same_observation(expected_posix_identity, _lstat(_canonical(target)))
+                if expected_live is not None:
+                    _require_same_observation(expected_live, _lstat(_canonical(target)))
                 os.replace(pending, target)
                 pending = None
         except FileExistsError:
@@ -2588,6 +2703,13 @@ def _commit_staged(
             "committed content failed readback verification",
             exit_code=3,
         )
+    if require_plain_linux_acl:
+        try:
+            published = _lstat(_canonical(target))
+            _require_same_observation(staged_identity, published, identity_only=True)
+            _require_plain_linux_file_acl(target, published)
+        except (ContractError, OSError) as error:
+            raise RetainedObjectError(target) from error
     if staged_owner is not None:
         assert staged_mode is not None
         _verify_posix_permissions(_lstat(target), staged_owner, staged_mode)
@@ -2673,6 +2795,7 @@ def write_file(
     posix_mode: int | None = None,
     posix_owner: tuple[int, int] | None = None,
     expected_darwin_provenance: tuple[str | None] | None = None,
+    require_plain_linux_acl: bool = False,
     windows_permissions: bytes | None = None,
     expected_windows_digest: str | None = None,
     expected_windows_identity: str | None = None,
@@ -2704,6 +2827,10 @@ def write_file(
         sys.platform != "darwin" or before["type"] == "file" and expected_posix_identity is None
     ):
         _fail("invalid-argument", "Darwin replacement requires the approved original identity")
+    if require_plain_linux_acl and (
+        not sys.platform.startswith("linux") or before["type"] == "file" and expected_posix_identity is None
+    ):
+        _fail("invalid-argument", "Linux ACL validation requires a Linux file and the approved original identity")
     target = _target_in_scope(path, scope)
     if snapshot(target) != before:
         _fail("state-conflict", "write target changed before the authorized write")
@@ -2749,7 +2876,7 @@ def write_file(
         if posix_mode is None and expected_posix_identity is None:
             _fail("invalid-argument", "POSIX restore requires a recorded original mode")
         mode = posix_mode if posix_mode is not None else stat.S_IMODE(expected_posix_identity.st_mode)
-    if posix_owner is not None or expected_darwin_provenance is not None:
+    if posix_owner is not None or expected_darwin_provenance is not None or require_plain_linux_acl:
         holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
         identity = holder.lstat()
         try:
@@ -2758,6 +2885,7 @@ def write_file(
                 target, temporary, before, None, _bytes_checksum(payload),
                 expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
                 expected_darwin_provenance=expected_darwin_provenance,
+                require_plain_linux_acl=require_plain_linux_acl,
                 before_publish=before_publish, on_commit=on_commit,
             )
         finally:
@@ -2773,6 +2901,7 @@ def write_file(
 def restore_directory_reference(
     backup_ref: Mapping[str, Any], target: Path, expected: Mapping[str, Any], *, scope: Path,
     retired_path: Path | None = None,
+    expected_live: os.stat_result | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
     """Replace the sealed installed tree with a verified private original.
@@ -2794,7 +2923,8 @@ def restore_directory_reference(
     if snapshot(destination) != before:
         _fail("state-conflict", "the installed directory changed before restoration")
     _replace_directory(
-        source, original, destination, before, restore_root_mode=True, retired_path=retired_path, on_commit=on_commit,
+        source, original, destination, before, restore_root_mode=True, retired_path=retired_path,
+        expected_live=expected_live, on_commit=on_commit,
     )
 
 
@@ -2805,6 +2935,7 @@ def install_reference(
     *,
     scope: Path,
     backup_ref: Mapping[str, Any] | None = None,
+    expected_live: os.stat_result | None = None,
     before_withdrawal: Callable[[], None] | None = None,
     before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
@@ -2825,6 +2956,7 @@ def install_reference(
     the original directory. Multi-resource transactions are not claimed.
     ``on_commit`` receives the verified published object's stat after
     readback, before disposal of any directory stage or set-aside original.
+    ``expected_live`` binds replacement to the caller's validated live object.
     """
     source_path, source_state = _reference(source_ref)
     source = _canonical(source_path)
@@ -2834,13 +2966,15 @@ def install_reference(
     destination = _target_in_scope(target, scope)
     if snapshot(destination) != before:
         _fail("state-conflict", "install target changed before the authorized install")
+    if expected_live is not None:
+        _require_same_observation(expected_live, _lstat(destination))
     if source_state["type"] == "file":
         if before["type"] == "directory":
             _fail("state-conflict", "a file cannot replace an existing directory")
         temporary = _stage_copy(source, destination.parent)
         _commit_staged(
             destination, temporary, before, source, source_state["checksum"], before_publish=before_publish,
-            on_commit=on_commit,
+            expected_live=expected_live, on_commit=on_commit,
         )
         return
     if before["type"] == "file":
@@ -2852,7 +2986,8 @@ def install_reference(
             _fail("invalid-argument", "install destination lies inside its source")
         _verified_replacement_backup(backup_ref, before, destination)
         _replace_directory(
-            source, source_state, destination, before, before_withdrawal=before_withdrawal, on_commit=on_commit,
+            source, source_state, destination, before, expected_live=expected_live,
+            before_withdrawal=before_withdrawal, on_commit=on_commit,
         )
         return
     if destination.is_relative_to(source):

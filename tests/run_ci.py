@@ -47,6 +47,7 @@ MACOS_CASES = (
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_reset_rollback_rechecks_launcher_after_registration_staging",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_darwin_composed_retirement_rechecks_live_and_backup_after_staging",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_darwin_composed_retirement_preserves_witness_when_stage_disposal_fails",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_retained_package_transition_requires_preview_and_supports_limited_recovery",
 )
 
 WINDOWS_CASES = (
@@ -276,6 +277,8 @@ def required_native_cases(target, identities):
             case_sensitive,
             "test_onboard_contracts.PathAliasContainmentTests.test_public_contract_keeps_distinct_case_sensitive_targets_separate",
             "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_cleanup_refuses_unproven_linux_metadata",
+            "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_linux_standalone_retirement_refuses_named_access_acl_without_writes",
+            "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_linux_composed_retirement_rechecks_file_acl_after_staging",
         ))
     return required
 

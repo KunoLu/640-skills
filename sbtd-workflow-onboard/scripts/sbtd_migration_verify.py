@@ -98,8 +98,7 @@ _ONBOARD_CLI_SMOKE_KEYS = frozenset(
         "projectionSha256",
     }
 )
-_ONBOARD_CLI_SMOKE_BOUND_KEYS = _ONBOARD_CLI_SMOKE_KEYS | {"manifestId", "applyId"}
-_ONBOARD_CLI_SMOKE_STAMPED_KEYS = _ONBOARD_CLI_SMOKE_BOUND_KEYS | {"producer"}
+_ONBOARD_CLI_SMOKE_BOUND_KEYS = _ONBOARD_CLI_SMOKE_KEYS | {"manifestId", "applyId", "producer"}
 
 
 def onboard_cli_smoke_command(
@@ -822,28 +821,17 @@ def _matches_onboard_cli_command(
     context_paths: tuple[Path, Path] | None,
     historical: bool,
     context_digests: Mapping[str, str],
-    reconciliation: Mapping[str, Any] | None,
 ) -> bool:
     command = document["command"]
-    if document["schema"] == ONBOARD_CLI_SMOKE_SCHEMA:
-        # V1 did not record the image. An unknown interpreter cannot be
-        # authenticated retroactively by walking a path from its report.
-        return command == onboard_cli_smoke_command(root, context_paths=context_paths)
+    if context_paths is None:
+        # Unbound V1 has no recorded image and must match the current argv.
+        return command == onboard_cli_smoke_command(root)
     producer = document["producer"]
-    if not isinstance(producer, Mapping) or len(context_digests) != len(_SMOKE_INPUT_DIGESTS):
-        return False
-    input_digests = {key: producer[key] for key in _SMOKE_INPUT_DIGESTS if key in producer}
-    sealed_digests = input_digests
-    if not input_digests and historical and reconciliation is not None:
-        # Older completed reconciliation already seals both original digests.
-        try:
-            sealed_digests = {
-                key: reconciliation[reference]["state"]["checksum"]
-                for key, reference in zip(_SMOKE_INPUT_DIGESTS, ("manifest_ref", "apply_receipt_ref"))
-            }
-        except (KeyError, TypeError):
-            return False
-    if sealed_digests != context_digests:
+    if (
+        not isinstance(producer, Mapping)
+        or len(context_digests) != len(_SMOKE_INPUT_DIGESTS)
+        or any(producer.get(key) != digest for key, digest in context_digests.items())
+    ):
         return False
     if (
         not isinstance(command, list) or not command
@@ -856,7 +844,7 @@ def _matches_onboard_cli_command(
     expected = onboard_cli_smoke_command(root, context_paths=context_paths, executable=command[0])
     if len(command) != len(expected):
         return False
-    if historical and context_paths is not None:
+    if historical:
         recorded_paths = (command[-3], command[-1])
         script = command[_ONBOARD_CLI_ENTRYPOINT]
         try:
@@ -874,7 +862,7 @@ def _matches_onboard_cli_command(
     # found in that invocation is opened, even when the caller uses copies.
     return producer == _onboard_cli_stamp(
         command, document["onboardVersion"], document["manifestId"], document["applyId"],
-        input_digests,
+        context_digests,
     )
 
 
@@ -892,15 +880,11 @@ def _accept_onboard_cli_smoke(
     context_digests: Mapping[str, str],
 ) -> None:
     """Trusted local check-projects capture. Not a business API pass."""
-    schema = document.get("schema")
-    expected_keys = None
-    if schema == ONBOARD_CLI_SMOKE_SCHEMA:
-        expected_keys = (
-            _ONBOARD_CLI_SMOKE_BOUND_KEYS if context_paths is not None else _ONBOARD_CLI_SMOKE_KEYS
-        )
-    elif schema == ONBOARD_CLI_SMOKE_BOUND_SCHEMA and context_paths is not None:
-        expected_keys = _ONBOARD_CLI_SMOKE_STAMPED_KEYS
-    if set(document) != expected_keys:
+    schema, expected_keys = (
+        (ONBOARD_CLI_SMOKE_SCHEMA, _ONBOARD_CLI_SMOKE_KEYS)
+        if context_paths is None else (ONBOARD_CLI_SMOKE_BOUND_SCHEMA, _ONBOARD_CLI_SMOKE_BOUND_KEYS)
+    )
+    if document.get("schema") != schema or set(document) != expected_keys:
         _fail(
             "report-acceptance",
             "an Onboard CLI smoke record is not the trusted check-projects identity",
@@ -965,7 +949,6 @@ def _accept_onboard_cli_smoke(
         context_paths=context_paths,
         historical=verified_manifest is not None,
         context_digests=context_digests,
-        reconciliation=deployment_payload.get("reconciliation"),
     ):
         _fail(
             "report-acceptance",
@@ -1015,12 +998,10 @@ def validate_deployment_reports(
     genuine non-mock API smoke for this root, revision and window.
     Extra references must be explained by a validated envelope or the CLI
     capture and its same-stem Markdown summary.
-    When ``context_paths`` is supplied, the CLI record must also carry this
-    payload's manifest/apply IDs and exact argv. A completed V2 report may
-    cite different input paths only when the caller's raw bytes match the
-    recorded digests. Fresh acceptance matches the caller paths exactly.
-    V2 requires both raw input digests, from the producer or an authenticated
-    older reconciliation record.
+    Bound CLI smoke requires the V2 producer stamp, manifest/apply IDs, and
+    both raw input digests. A completed report may cite different input paths
+    only when the caller's raw bytes match those digests. Fresh acceptance
+    matches the caller paths exactly. V1 applies only to unbound CLI checks.
     No interpreter or input path from a report is opened.
     Fresh acceptance requires the installed runtime, which must also match
     the reconciliation observer when present. Pass ``verified_manifest`` only

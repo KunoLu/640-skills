@@ -2612,8 +2612,6 @@ def _cleanup_migration(
         None if upgrade_context is None else upgrade_context.provenance
     ):
         _fail("upgrade-lineage-conflict", "cleanup retry changed its upgrade provenance")
-    if contracts._cleanup_recovery_exclusions(previous):
-        _fail("unsafe-retry", "unresolved cleanup effects require independent recovery or manual reconciliation")
     followup_deployed = None
     if manifest["payload"].get("followup") is not None:
         from sbtd_migration_plan import _verify_followup_predecessor
@@ -2687,8 +2685,11 @@ def _cleanup_migration(
     if previous is not None and (previous["schema_version"] == 2) != (package_transition is not None):
         _fail("upgrade-lineage-conflict", "cleanup retry cannot change its retained transition contract")
     transition_after = None if package_transition is None else package_transition["after"]
+    finalizing_receipt = False
     if package_transition is not None:
-        from sbtd_cleanup_upgrade import cleanup_transition_gate, cleanup_transition_state, set_cleanup_transition_state
+        from sbtd_cleanup_upgrade import (
+            cleanup_transition_gate, cleanup_transition_state, matches_pending_transition_receipt, set_cleanup_transition_state,
+        )
 
         vault = Path(manifest["payload"]["backup_root"])
         manifest_id = manifest["manifest_id"]
@@ -2696,8 +2697,15 @@ def _cleanup_migration(
         expected = None if previous_raw is None else {
             "manifest_id": manifest_id, "status": "ready", "cleanup_hash": contracts._raw_digest(previous_raw),
         }
-        if saved != expected:
-            _fail("cleanup-transition-closed", "the last cleanup receipt is missing, changed, or closed by recovery")
+        if previous is not None:
+            assert previous_receipt_path is not None
+            candidate_transition = previous["payload"]["cleanup_transition"]
+            finalizing_receipt = matches_pending_transition_receipt(
+                saved, previous_raw, manifest_id=manifest_id, status="pending",
+                transition_id=candidate_transition["transition_id"],
+            ) and Path(previous_receipt_path) == manifest_path.parent / f"cleanup-{previous['cleanup_id']}.json"
+        if saved != expected and not finalizing_receipt:
+            _fail("cleanup-transition-closed", "cleanup cannot resume without its exact checkpointed receipt")
         if previous is not None:
             original_evidence = previous["payload"]["cleanup_transition"]["payload"]["evidence"]
             if any(
@@ -2708,6 +2716,8 @@ def _cleanup_migration(
                 )
             ):
                 _fail("binding-violation", "cleanup retry changed its original transition paths")
+    if not finalizing_receipt and contracts._cleanup_recovery_exclusions(previous):
+        _fail("unsafe-retry", "unresolved cleanup effects require independent recovery or manual reconciliation")
 
     def check_retained_project_state() -> None:
         if package_transition is not None:
@@ -2727,7 +2737,7 @@ def _cleanup_migration(
     check_retained_project_state()
     groups = _groups(manifest, "cleanup")
     results = dict(_result_index(previous))
-    for group in groups:
+    for group in () if finalizing_receipt else groups:
         first = group[0]
         rid = first["resource_id"]
         candidate = candidates.get(rid)
@@ -2820,6 +2830,48 @@ def _cleanup_migration(
         _refresh_followup_retirement(manifest)
         if transition_effects:
             check_transition_tree_states(for_publication=for_publication)
+
+    if finalizing_receipt:
+        from sbtd_cleanup_upgrade import check_cleanup_tree
+
+        assert previous is not None and previous_receipt_path is not None and previous_raw is not None
+        assert saved is not None
+        candidate_transition = previous["payload"]["cleanup_transition"]
+        if confirm_cleanup != verification["verification_id"] or confirm_cleanup_transition != candidate_transition["transition_id"]:
+            _fail("confirmation-required", "finalizing the saved cleanup receipt requires its original confirmations")
+        gates.enter_context(cleanup_transition_gate(vault, manifest_id))
+        require_private_directory(manifest_path.parent)
+        checkpoint = {"path": str(journal), "state": journal_state}
+        _check_reference(checkpoint)
+        _check_source_backups(manifest)
+        _check_stage_backups(stage_results)
+        transition_effects = {row["resource_id"]: row for row in candidate_transition["payload"]["effects"]}
+        last_cleanup_gate(for_publication=True)
+        if deployment_only_inputs != previous["payload"].get("deployment_only_inputs", []):
+            _fail("state-conflict", "live deployment inputs differ from the checkpointed cleanup receipt")
+        for rid, effect in transition_effects.items():
+            outcome = results.get(rid)
+            if outcome is not None and (
+                outcome["before"] != effect["before"] or outcome["after"] is None
+            ):
+                _fail("state-conflict", "an unmeasured cleanup outcome cannot finalize the pending receipt")
+            expected = effect["before"] if outcome is None else outcome["after"]
+            target = Path(effect["target"])
+            _check_reference({"path": str(target), "state": expected})
+            proof = effect["permissions_before"]
+            if proof is not None and expected == effect["before"]:
+                check_cleanup_tree(target, expected, proof)
+        receipt_hash = saved["receipt_hash"]
+        _check_reference({"path": str(previous_receipt_path), "state": {"type": "file", "checksum": receipt_hash}})
+        status = previous["payload"]["status"]
+        envelope = contracts.make_envelope(
+            "migration", "cleanup", status, _summary_projects(previous),
+            "The checkpointed cleanup reported an incomplete batch." if status in {"blocked", "failed"} else "",
+            f"Previously saved receipt finalized without repeating cleanup: {previous_receipt_path}.",
+            previous, {"manifest_id": manifest_id, "verification_id": verification["verification_id"]},
+        )
+        set_cleanup_transition_state(journal, journal_state, manifest_id, status="ready", cleanup_hash=receipt_hash)
+        return envelope, {"failed": 5, "blocked": 2}.get(status, 0)
 
     last_cleanup_gate()
     if package_transition is not None:
@@ -3015,14 +3067,23 @@ def _cleanup_migration(
                 project["retained_assets"] = []
         receipt = seal_receipt()
     destination = manifest_path.parent / f"cleanup-{receipt['cleanup_id']}.json"
+    saved_receipt = None
     try:
+        if checkpoint is not None:
+            assert transition is not None
+            pending = set_cleanup_transition_state(
+                journal, checkpoint["state"], manifest_id, status="pending",
+                transition_id=transition["transition_id"], receipt_hash=contracts._digest(receipt),
+            )
         saved_receipt = save_document(destination, receipt, private_root=manifest_path.parent)
         if checkpoint is not None:
+            _check_reference(saved_receipt)
             set_cleanup_transition_state(
-                journal, checkpoint["state"], manifest_id,
+                journal, pending, manifest_id,
                 status="ready", cleanup_hash=saved_receipt["state"]["checksum"],
             )
     except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
+        reason = "cumulative evidence persistence failed" if saved_receipt is None else "receipt saved; cleanup journal finalization failed"
         summaries = []
         for project in projects:
             diagnostics = [
@@ -3034,8 +3095,8 @@ def _cleanup_migration(
                 {
                     "root": project["root"],
                     "status": "failed",
-                    "reason": "cumulative receipt could not be saved; "
-                    + "; ".join(diagnostics),
+                    "reason": ("cumulative receipt could not be saved" if saved_receipt is None else reason)
+                    + "; " + "; ".join(diagnostics),
                     "nextStep": "Preserve originals and all reported retained objects; do not claim automatic recovery.",
                 }
             )
@@ -3044,8 +3105,10 @@ def _cleanup_migration(
             "cleanup",
             "failed",
             summaries,
-            "cumulative evidence persistence failed",
-            "Inspect the declared private evidence directory and reconcile before proceeding.",
+            reason,
+            ("Inspect the declared private evidence directory and reconcile before proceeding."
+             if saved_receipt is None else
+             f"Resupply --cleanup-receipt {destination} with the original confirmations to finalize this receipt."),
             identifiers={
                 "manifest_id": manifest["manifest_id"],
                 "verification_id": verification["verification_id"],

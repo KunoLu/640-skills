@@ -270,19 +270,26 @@ class HistoricalObserverLineageTests(unittest.TestCase):
         self.assertFalse(produced.missing_path.exists())
 
     def test_bound_report_must_match_observer_window_and_checksum(self):
+        from sbtd_migration_verify import _onboard_cli_stamp
+
         produced = _produce_cross_runtime_observation(self)
         original_report = produced.report_path.read_bytes()
         original_evidence = produced.output_path.read_bytes()
+        report = json.loads(original_report)
+        without_input_digests = _onboard_cli_stamp(
+            report["command"], report["onboardVersion"], report["manifestId"], report["applyId"], {},
+        )
         mutations = {
             "consumer instead of observer": {"onboardVersion": produced.sealed["onboard"]},
             "stale report": {"startedAt": "2000-01-01T00:00:00+00:00"},
+            "reconciliation refs cannot replace producer digests": {"producer": without_input_digests},
             "changed bound bytes": {},
         }
         with _installed(produced.authority):
             for case, changes in mutations.items():
                 with self.subTest(case=case):
-                    report = {**json.loads(original_report), **changes}
-                    changed = canonical_json_bytes(report) if changes else original_report + b"\n"
+                    candidate = {**report, **changes}
+                    changed = canonical_json_bytes(candidate) if changes else original_report + b"\n"
                     produced.report_path.write_bytes(changed)
                     produced.output_path.write_bytes(original_evidence)
                     if changes:
@@ -299,6 +306,7 @@ class HistoricalObserverLineageTests(unittest.TestCase):
                                     payload,
                                     payload["projects"][0],
                                     context_paths=(produced.manifest_path, produced.apply_path),
+                                    context_bytes=(produced.manifest_path.read_bytes(), produced.apply_path.read_bytes()),
                                 )
                     submitted = produced.output_path.read_bytes()
                     verified, code = _verify(

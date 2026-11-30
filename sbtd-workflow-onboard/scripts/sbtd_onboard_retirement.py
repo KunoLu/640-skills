@@ -360,10 +360,17 @@ def preview(
         include_rules = not getattr(args, "skip_project_agents", False)
         platform = (getattr(args, "platform", None) or "").strip().lower().replace("_", "-")
         host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
-        selected_projects = list(dict.fromkeys(
-            _safe_path(Path(value.strip()).expanduser())
-            for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
-        )) if host is not None or include_rules or withdrawing else []
+        selected_projects = []
+        if host is not None or include_rules or withdrawing:
+            if not (withdrawing or retirement_only or getattr(args, "confirm_retirement", None)):
+                from onboard import resolve_project_roots
+
+                selected_projects = resolve_project_roots(args)
+            else:
+                selected_projects = list(dict.fromkeys(
+                    _safe_path(Path(value.strip()).expanduser())
+                    for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
+                ))
         roots = selected_projects if include_rules else []
         vault = _private_path(getattr(args, "retirement_backup_root", None))
         descriptor = _private_path(getattr(args, "retirement_evidence", None))
@@ -481,6 +488,14 @@ def preview(
                     allowed_paths={candidate["path"] for candidate in candidates},
                     projects=list(map(str, selected_projects)),
                 )
+                # Protect complete project roots from replacement, not ordinary
+                # requested file writes within a selected project.
+                if any(
+                    path_contains(Path(root), target)
+                    for binding in launcher_bindings for domain in binding["domains"]
+                    for root in domain["projects"] for target in directories
+                ):
+                    raise ContractError("scope-conflict", "a Skill replacement contains a bound retirement project")
                 installation = (*directories, *(target for index, target in write_targets.items() if index not in suppressed))
                 for binding in launcher_bindings:
                     for domain in binding["domains"]:

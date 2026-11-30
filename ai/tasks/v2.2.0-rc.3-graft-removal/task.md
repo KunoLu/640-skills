@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-11-30T19:12:51.842022+08:00"
+updated_at: "2026-11-30T21:00:06.820115+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -307,3 +307,5 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-11-30T17:37:28.364155+08:00 | in-progress | checking | OMP：完成五个清理失败与 e2fb77a 返修的本机核对，冻结候选等待同 SHA CI 和内审。 | unit-t3-five-cleanup-20261130T165924.xml/md，unit-t3-e2fb77a-repair-final.xml/md；隔离验证 128 passed、11 skipped、81 subtests passed，四读十写与 rc.2 对照通过。 |
 | 2026-11-30T18:48:53.650345+08:00 | checking | in-progress | OMP：开始核销 c3acc6b 同 SHA 内审发现；已通过的五项清理回归保持。 | CI 46392308056 13/13；完整内审 CHANGES_REQUESTED，9 项 P1。先处理可能删除第三方文件的失败部署回执等实际风险，不提前交 agy。 |
 | 2026-11-30T19:12:51.842022+08:00 | in-progress | checking | OMP：完成 c3acc6b 内审返修；冻结新候选，先 CI 再同 SHA 完整内审。 | 隔离集成覆盖清理、恢复、迁移及宿主调用方；失败原件保留，修正夹具和契约断言后定点复跑 3 passed、6 subtests passed；真实写入对照 10/10。尚未外审。 |
+| 2026-11-30T20:41:42.569919+08:00 | checking | in-progress | OMP：开始修复 0ea2efe 完整内审的确证阻断项。 | 原生 CI 46411392763 13/13，同 SHA 内审 CHANGES_REQUESTED（7 P1、5 P2）；未交 agy。 |
+| 2026-11-30T21:00:06.820115+08:00 | in-progress | checking | OMP：完成 0ea2efe 内审所列范围、权限、回退和证据修正；冻结新候选。 | 0ea2efe 内审原文及本机 XML／中文摘要已保留。受影响用例与清理全文件已验证；修正 checkpoint 名称冲突和夹具的回执/发布记录区别后，最终断点续接用例 1 passed、6 subtests passed。公开写入对照 10/10。Linux ACL 与 Windows 原生行为以新 SHA CI 为准；未交 agy。 |

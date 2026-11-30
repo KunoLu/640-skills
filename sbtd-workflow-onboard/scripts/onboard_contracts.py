@@ -3676,7 +3676,8 @@ def _check_cleanup_transition(transition: Mapping[str, Any]) -> None:
             members = proof["entries"]
             if any(
                 member != "." and (
-                    "\\" in member or "\x00" in member or ":" in member
+                    "\x00" in member
+                    or (proof["kind"] == "windows-dacl" and ("\\" in member or ":" in member))
                     or any(part in {"", ".", ".."} for part in member.split("/"))
                 )
                 for member in members

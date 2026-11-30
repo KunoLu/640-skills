@@ -125,7 +125,8 @@ _CMD_OPAQUE = frozenset({"if", "else", "for", "goto", "shift", "set", "endlocal"
 _SHELL_CWD_COMMANDS = frozenset({"cd", "chdir", "pushd", "popd", "set-location", "push-location", "pop-location", "sl"})
 _SHELL_DYNAMIC_CONTEXT = frozenset({".", "source", "export", "unset", "readonly", "declare", "typeset"})
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"})
-_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py|node(?:js)?|bun|deno")
+_PYTHON_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py")
+_JS_INTERPRETER = frozenset({"node", "nodejs", "bun", "deno"})
 _POSIX_SHORT_FLAGS = re.compile(r"-[abCcefhiklmnpqrstuvxBHIPT]+")
 _LITERAL_SHELL_MESSAGE = re.compile(r"(?:echo|printf)(?:[ \t]+[\w.,:/%=-]+)*[ \t]*")
 _HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
@@ -2606,7 +2607,8 @@ def _launch_operands(
         len(argv) >= 5 and tuple(argv[1:3]) == _FLAGS and isinstance(argv[3], str)
         and _executable_name(argv[3]) == _LAUNCHER_NAME.casefold() and argv[4] in ("mcp", "hook")
     )
-    if not produced and not _INTERPRETER.fullmatch(name):
+    python = produced or _PYTHON_INTERPRETER.fullmatch(name) is not None
+    if not python and name not in _JS_INTERPRETER:
         if wrapper_args:
             yield from (at_cwd(arg) for arg in _omp_launch_args(tuple(args)))
         return
@@ -2617,7 +2619,9 @@ def _launch_operands(
             elif depth and arg != "-m":
                 yield None  # Do not interpret executable source passed through a shell.
             return
-        if arg in {"-W", "-X", "--port", "--inspect-port"}:
+        if arg in {"-W", "-X", "--port", "--inspect-port"} or (
+            python and arg == "--check-hash-based-pycs"
+        ):
             next(args, None)
         elif arg in {"-r", "--require", "--import", "--"}:
             yield at_cwd(next(args, ""), executable=True)
@@ -3528,7 +3532,11 @@ def backup_candidate(
         owner = _require_posix_owner(candidate.get("posix_owner"))
         if owner != [observed.st_uid, observed.st_gid]:
             _fail("state-conflict", "captured owner or group changed since planning")
-        files["preflight_posix_permissions"](target, tuple(owner), int(mode, 8))
+        if sys.platform.startswith("linux"):
+            from sbtd_migration_files import _require_plain_linux_file_acl
+
+            _require_plain_linux_file_acl(target, observed)
+        files["preflight_posix_permissions"](target, tuple(owner), int(mode, 8), **_native_file_write_options({}))
     _candidate_stat(candidate, target)
     backup = files["backup_reference"]({"path": str(target), "state": state}, destination, private_root=vault)
     _assert_backup(backup, state, mode, vault, target)
@@ -3613,6 +3621,7 @@ def _candidate_binding(
             "posix_owner_after": None if action == "remove-file" else owner,
         } if owner is not None else {}),
         **({"darwin_provenance": provenance} if "darwin_provenance" in expected else {}),
+        **({"linux_plain_file_acl": True} if sys.platform.startswith("linux") else {}),
         "backup_ref": {"path": str(backup_path), "state": state},
         "action": action,
     }
@@ -3802,7 +3811,7 @@ def _original_matches(target: Path, binding: Mapping[str, Any], identity: list[i
             return False
         if os.name == "nt":
             capture_windows_permissions(target, binding["windows_acl_digest"])
-        if not _darwin_metadata_matches(target, binding["before"], binding):
+        if not _native_file_metadata_matches(target, binding["before"], binding):
             return False
         return _file_identity(target) == identity
     except (ContractError, OSError):
@@ -3894,14 +3903,14 @@ def apply_candidate(
         or not _original_matches(target, binding, identity)
     ):
         _fail("state-conflict", "captured bytes or mode changed since planning")
-    darwin_options = _darwin_write_options(binding)
+    metadata_options = _native_file_write_options(binding)
     if intent is None and backup_path is None:
         backup_candidate(candidate, destination=Path(binding["backup_ref"]["path"]), vault=vault)
-    if darwin_options or os.name == "posix" and binding["action"] == "remove-file" and (
+    if metadata_options or os.name == "posix" and binding["action"] == "remove-file" and (
         intent is not None or backup_path is not None
     ):
         files["preflight_posix_permissions"](
-            target, tuple(binding["posix_owner"]), int(binding["mode_before"], 8), **darwin_options,
+            target, tuple(binding["posix_owner"]), int(binding["mode_before"], 8), **metadata_options,
         )
     retained = _verified_backup(binding, vault, target)
     action, state, mode = (binding[key] for key in ("action", "before", "mode_before"))
@@ -3932,8 +3941,8 @@ def apply_candidate(
             )
         elif os.name == "posix" and action == "edit":
             native_options.update(posix_owner=tuple(binding["posix_owner"]), on_commit=on_commit)
-        if darwin_options:
-            native_options.update(darwin_options)
+        if metadata_options:
+            native_options.update(metadata_options)
             guard = "before_withdrawal" if action == "remove-file" else "before_publish"
             native_options[guard] = lambda: _verified_backup(binding, vault, target)
         if action == "remove-file":
@@ -3983,13 +3992,19 @@ def _assert_backup(backup: Any, state: Any, mode: str | None, vault: Path, targe
         _fail("state-conflict", "retained original mode differs from the recorded mode")
 
 
-def _darwin_write_options(binding: Mapping[str, Any]) -> dict[str, Any]:
+def _native_file_write_options(binding: Mapping[str, Any]) -> dict[str, Any]:
+    if sys.platform.startswith("linux"):
+        return {"require_plain_linux_acl": True}
     if "darwin_provenance" not in binding:
         return {}
     return {"expected_darwin_provenance": (binding["darwin_provenance"],)}
 
 
-def _darwin_metadata_matches(path: Path, state: Mapping[str, Any], binding: Mapping[str, Any]) -> bool:
+def _native_file_metadata_matches(path: Path, state: Mapping[str, Any], binding: Mapping[str, Any]) -> bool:
+    if sys.platform.startswith("linux"):
+        from sbtd_migration_files import _require_plain_linux_file_acl
+
+        _require_plain_linux_file_acl(path)
     if "darwin_provenance" not in binding:
         return True
     from sbtd_migration_files import _snapshot_darwin_file_provenance
@@ -4000,7 +4015,7 @@ def _darwin_metadata_matches(path: Path, state: Mapping[str, Any], binding: Mapp
 def _verified_backup(payload: Mapping[str, Any], vault: Path, target: Path) -> bytes | None:
     backup = payload.get("backup_ref")
     _assert_backup(backup, payload.get("before"), payload.get("mode_before"), vault, target)
-    if not _darwin_metadata_matches(Path(backup["path"]), payload["before"], payload):
+    if not _native_file_metadata_matches(Path(backup["path"]), payload["before"], payload):
         _fail("backup-conflict", "retained original Darwin metadata differs from the sealed plan")
     if os.name == "nt":
         return retained_windows_permissions(backup, payload.get("windows_acl_digest"), vault=vault)
@@ -4041,7 +4056,7 @@ def _matches_after(target: Path, payload: Mapping[str, Any]) -> bool:
         capture_windows_permissions(target, acl_digest)
     elif "posix_identity_after" in payload and [observed.st_dev, observed.st_ino] != payload["posix_identity_after"]:
         return False
-    return _darwin_metadata_matches(target, after, payload) and _stat_identity(observed) == _file_identity(target)
+    return _native_file_metadata_matches(target, after, payload) and _stat_identity(observed) == _file_identity(target)
 
 
 def _apply_row(
@@ -4102,6 +4117,8 @@ def restore_candidate(
         or (backup_path is not None and (not isinstance(backup, dict) or backup.get("path") != str(backup_path)))
     ):
         _fail("binding-violation", "retirement receipt is not bound to the allowed resource")
+    if sys.platform.startswith("linux") and payload.get("linux_plain_file_acl") is not True:
+        _fail("linux-file-acl-unproven", "retirement recovery requires a proven plain Linux file ACL")
     if not isinstance(payload.get("mode_before"), str):
         _fail("state-conflict", "retirement recovery has no recorded mode")
     owner = _require_posix_owner(payload.get("posix_owner")) if os.name == "posix" else None
@@ -4114,7 +4131,7 @@ def restore_candidate(
         or expected.get("mode") != payload.get("mode_after")
         or (os.name == "nt" and expected.get("windows_acl_digest") != payload.get("windows_acl_digest_after"))
         or (owner is not None and "posix_owner" in expected and not _same_value(expected["posix_owner"], owner))
-        or _darwin_write_options(expected) != _darwin_write_options(payload)
+        or _native_file_write_options(expected) != _native_file_write_options(payload)
     ):
         _fail("state-conflict", "restore expected state does not match the receipt")
     native_options = {}
@@ -4130,10 +4147,10 @@ def restore_candidate(
         native_options.update(windows_permissions=retained, windows_mode=mode)
     elif owner is not None:
         native_options.update(posix_mode=mode, posix_owner=tuple(owner))
-    darwin_options = _darwin_write_options(payload)
-    native_options.update(darwin_options)
+    metadata_options = _native_file_write_options(payload)
+    native_options.update(metadata_options)
     original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"])
-    if darwin_options:
+    if metadata_options:
         def recheck_original() -> None:
             _verified_backup(payload, vault, allowed)
             if before_publish is not None:
@@ -4151,7 +4168,7 @@ def restore_candidate(
         observed = _file_stat(allowed)
         if observed is None or [observed.st_uid, observed.st_gid] != owner:
             _fail("state-conflict", "restored owner or group differs from the retained original")
-    if restored != payload["before"] or restored_mode != payload["mode_before"] or not _darwin_metadata_matches(
+    if restored != payload["before"] or restored_mode != payload["mode_before"] or not _native_file_metadata_matches(
         allowed, payload["before"], payload,
     ):
         _fail("state-conflict", "restored bytes or mode differ from the retained original")

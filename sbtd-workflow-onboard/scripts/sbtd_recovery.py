@@ -186,7 +186,9 @@ def _transition_recovery_proof(
         if explicit is not None and any(path is not None for path in explicit):
             _fail("upgrade-lineage-conflict", "cleanup recovery upgrade inputs require a version 2 cleanup receipt")
         return None
-    from sbtd_cleanup_upgrade import check_cleanup_original, cleanup_transition_state, validate_cleanup_upgrade
+    from sbtd_cleanup_upgrade import (
+        check_cleanup_original, cleanup_transition_state, matches_pending_transition_receipt, validate_cleanup_upgrade,
+    )
     from sbtd_migration import _PACKAGE
 
     # Only the original private batch checkpoint can cite new evidence
@@ -194,8 +196,14 @@ def _transition_recovery_proof(
     vault = Path(manifest["payload"]["backup_root"])
     _, _, saved = cleanup_transition_state(vault, manifest["manifest_id"])
     cleanup_hash = contracts._raw_digest(raw_documents["cleanup_receipt"])
-    if saved is None or saved.get("status") not in {"ready", "recovery"} or saved.get("cleanup_hash") != cleanup_hash:
-        _fail("cleanup-transition-closed", "the supplied cleanup receipt is not the latest proven transition")
+    resume = "recovery_plan" in documents and matches_pending_transition_receipt(
+        saved, raw_documents.get("recovery_receipt"), manifest_id=manifest["manifest_id"],
+        status="recovery-pending", cleanup_hash=cleanup_hash, plan_id=documents["recovery_plan"]["plan_id"],
+    )
+    if saved is None or saved.get("cleanup_hash") != cleanup_hash or (
+        saved["status"] not in {"ready", "recovery"} and not resume
+    ):
+        _fail("cleanup-transition-closed", "recovery requires the exact latest checkpointed receipt")
 
     transition = cleanup["payload"]["cleanup_transition"]["payload"]
     permissions = {row["resource_id"]: row["permissions_before"] for row in transition["effects"]}
@@ -757,6 +765,13 @@ def _latest_succeeded_step_ids(
     return set(latest.values())
 
 
+def _check_failed_recovery_retry(row: Mapping[str, Any]) -> None:
+    if (row["error"] or "").startswith(("foreign-content-conflict", "post-state-conflict")):
+        _fail("unsafe-retry", "unapproved changed objects require explicit manual reconciliation")
+    if row["before"] is None or row["before"] != row["after"]:
+        _fail("unsafe-retry", "a partial or unknown recovery write requires manual reconciliation")
+
+
 def apply_recovery(
     plan_path: Path,
     *,
@@ -876,10 +891,10 @@ def _apply_recovery(
         if "publication" in result
     }
 
-    for step in plan["payload"]["steps"]:
+    for step in plan["payload"]["steps"] if transition is None else ():
         old = previous_results.get(step["step_id"])
         if old is not None and old["status"] == "succeeded":
-            if transition is not None or step["step_id"] not in latest_succeeded:
+            if step["step_id"] not in latest_succeeded:
                 continue
             if (
                 old["after"] is None
@@ -892,18 +907,7 @@ def _apply_recovery(
                 )
             continue
         if old is not None:
-            if (old["error"] or "").startswith(
-                ("foreign-content-conflict", "post-state-conflict")
-            ):
-                _fail(
-                    "unsafe-retry",
-                    "unapproved changed objects require explicit manual reconciliation",
-                )
-            if old["before"] is None or old["before"] != old["after"]:
-                _fail(
-                    "unsafe-retry",
-                    "a partial or unknown recovery write requires manual reconciliation",
-                )
+            _check_failed_recovery_retry(old)
         if step["phase"] == "deploy" and (publication := deploy_publications.get(step["resource_id"])) is not None:
             _check_deployment_publication(Path(operations[step["resource_id"]]["target"]), publication)
     refresh = None
@@ -919,6 +923,7 @@ def _apply_recovery(
             check_restored_cleanup_tree,
             cleanup_transition_gate,
             cleanup_transition_state,
+            matches_pending_transition_receipt,
             set_cleanup_transition_state,
         )
 
@@ -936,8 +941,13 @@ def _apply_recovery(
             expected.update(
                 status="recovery", plan_id=plan["plan_id"], recovery_hash=contracts._raw_digest(previous_raw),
             )
-        if saved != expected:
-            _fail("cleanup-transition-closed", "recovery cannot use an older, incomplete, or different transition")
+        pending_checkpoint = {"status": "recovery-pending", "cleanup_hash": cleanup_hash, "plan_id": plan["plan_id"]}
+        previous_path = None if previous_receipt_path is None else Path(previous_receipt_path)
+        finalizing = previous is not None and matches_pending_transition_receipt(
+            saved, previous_raw, manifest_id=manifest_id, **pending_checkpoint,
+        ) and previous_path == manifest_dir / f"recovery-{previous['receipt_id']}.json"
+        if saved != expected and not finalizing:
+            _fail("cleanup-transition-closed", "recovery cannot resume without its exact checkpointed receipt")
         transition[1]()
         plan_ref = {
             "path": str(plan_path), "state": {"type": "file", "checksum": contracts._raw_digest(plan_raw)},
@@ -952,7 +962,7 @@ def _apply_recovery(
         def publication_path(step_id: str) -> Path:
             return contracts._recovery_publication_path(evidence["manifest"]["path"], plan["plan_id"], step_id)
 
-        def check_targets(*, check_pending: bool = False) -> None:
+        def check_targets(*, check_pending: bool = False, for_finalization: bool = False) -> None:
             require_private_directory(manifest_dir)
             for step in plan["payload"]["steps"]:
                 row = results.get(step["step_id"])
@@ -968,21 +978,45 @@ def _apply_recovery(
                         private_root=vault, expected_identity=publication["identity"],
                     )
                 elif check_pending:
-                    if row is not None and row["before"] != step["expected_current"]:
-                        _fail("unsafe-retry", "a prior recovery attempt did not preserve the planned before-state")
-                    _check_reference({"path": str(target), "state": step["expected_current"]})
+                    expected_current = step["expected_current"]
+                    if row is not None:
+                        if row["before"] != expected_current:
+                            _fail("unsafe-retry", "a prior recovery attempt did not preserve the planned before-state")
+                        if for_finalization:
+                            if row["after"] is None:
+                                _fail("state-conflict", "an unmeasured recovery outcome cannot finalize the pending receipt")
+                            expected_current = row["after"]
+                        else:
+                            _check_failed_recovery_retry(row)
+                    _check_reference({"path": str(target), "state": expected_current})
                     if _lstat(publication_path(step["step_id"])) is not None:
                         _fail("state-conflict", "an unaccounted recovery publication record requires reconciliation")
+
+        if finalizing:
+            assert previous is not None and previous_ref is not None and previous_receipt_path is not None
+            _check_recovery_protections(previous)
+            check_targets(check_pending=True, for_finalization=True)
+            for reference in (*no_touch_refs, plan_ref, previous_ref):
+                _check_reference(reference)
+            status = previous["payload"]["status"]
+            envelope = contracts.make_envelope(
+                "recovery", "apply", status, _summary_projects(previous),
+                previous["payload"]["reason"] or ("The checkpointed recovery is incomplete." if status in _RECOVERY_EXIT else ""),
+                f"Previously saved receipt finalized without repeating recovery: {previous_receipt_path}.",
+                previous, {"manifest_id": manifest_id, "plan_id": plan["plan_id"], "receipt_id": previous["receipt_id"]},
+            )
+            set_cleanup_transition_state(
+                journal, journal_state, manifest_id, status="recovery", cleanup_hash=cleanup_hash,
+                plan_id=plan["plan_id"], recovery_hash=previous_ref["state"]["checksum"],
+            )
+            return envelope, _RECOVERY_EXIT.get(status, 0)
 
         # Reject every changed pending target under the lock, without closing
         # the checkpoint or recording a foreign tree as this attempt's state.
         check_targets(check_pending=True)
         for reference in no_touch_refs:
             _check_reference(reference)
-        state = set_cleanup_transition_state(
-            journal, journal_state, manifest_id, status="recovery-pending",
-            cleanup_hash=cleanup_hash, plan_id=plan["plan_id"],
-        )
+        state = set_cleanup_transition_state(journal, journal_state, manifest_id, **pending_checkpoint)
 
         def record_publication(step_id: str, target: str, identity: str) -> dict[str, Any]:
             _check_reference({"path": str(journal), "state": state})
@@ -1147,14 +1181,21 @@ def _apply_recovery(
         payload.update(status=status, reason=global_error, finished_at=_now())
         receipt = seal_receipt()
     destination = plan_path.parent / f"recovery-{receipt['receipt_id']}.json"
+    saved_receipt = None
     try:
+        if refresh is not None:
+            receipt_checkpoint = set_cleanup_transition_state(
+                journal, state, manifest_id, **pending_checkpoint, receipt_hash=contracts._digest(receipt),
+            )
         saved_receipt = save_document(destination, receipt, private_root=plan_path.parent)
         if refresh is not None:
+            _check_reference(saved_receipt)
             set_cleanup_transition_state(
-                journal, state, manifest_id, status="recovery", cleanup_hash=cleanup_hash,
+                journal, receipt_checkpoint, manifest_id, status="recovery", cleanup_hash=cleanup_hash,
                 plan_id=plan["plan_id"], recovery_hash=saved_receipt["state"]["checksum"],
             )
     except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
+        reason = "cumulative evidence persistence failed" if saved_receipt is None else "receipt saved; recovery journal finalization failed"
         summaries = []
         for project in projects:
             diagnostics = [
@@ -1166,8 +1207,8 @@ def _apply_recovery(
                 {
                     "root": project["root"],
                     "status": "failed",
-                    "reason": "cumulative receipt could not be saved; "
-                    + "; ".join(diagnostics),
+                    "reason": ("cumulative receipt could not be saved" if saved_receipt is None else reason)
+                    + "; " + "; ".join(diagnostics),
                     "nextStep": "Preserve originals and all reported retained objects; do not claim automatic recovery.",
                 }
             )
@@ -1176,8 +1217,10 @@ def _apply_recovery(
             "apply",
             "failed",
             summaries,
-            "cumulative evidence persistence failed",
-            "Inspect the declared private evidence directory and reconcile before proceeding.",
+            reason,
+            ("Inspect the declared private evidence directory and reconcile before proceeding."
+             if saved_receipt is None else
+             f"Resupply --recovery-receipt {destination} with the original confirmation to finalize this receipt."),
             identifiers={
                 "manifest_id": manifest["manifest_id"],
                 "plan_id": plan["plan_id"],

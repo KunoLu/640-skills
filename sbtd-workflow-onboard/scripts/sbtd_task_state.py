@@ -105,8 +105,7 @@ class TaskStore:
                 raise TaskStateError("task parent path is not a directory")
         return current
 
-    @staticmethod
-    def _git_environment() -> dict[str, str]:
+    def _git_environment(self) -> dict[str, str]:
         environment = {
             key: value
             for key, value in os.environ.items()
@@ -115,6 +114,12 @@ class TaskStore:
         environment.update(
             LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
         )
+        if self.git_policy == "operator" and "PATH" in environment:
+            # check-ignore runs in the checkout; resolve the operator's explicit
+            # PATH entries in the caller's directory for both Git consumers.
+            environment["PATH"] = os.pathsep.join(
+                os.path.abspath(entry) for entry in environment["PATH"].split(os.pathsep) if entry
+            )
         return environment
 
     def _ensure_git(self) -> Path:
@@ -150,33 +155,21 @@ class TaskStore:
             else:
                 environment = self._git_environment()
                 environment["GIT_TERMINAL_PROMPT"] = "0"
-            search = []
-            if transport or self.git_policy == "operator":
-                for entry in environment.get("PATH", "").split(os.pathsep):
-                    if not entry:
-                        continue
-                    try:
-                        folder = Path(entry).resolve()
-                    except (OSError, RuntimeError):
-                        continue
-                    if not folder.is_relative_to(self.root):
-                        search.append(str(folder))
-            image = shutil.which("git", path=os.pathsep.join(search)) if self.git_policy == "operator" and search else None
-            if image and not Path(image).resolve().is_relative_to(self.root):
-                # Honor an operator's external wrapper; otherwise retain native Git discovery.
+            if self.git_policy == "operator":
+                image = shutil.which("git", path=environment.get("PATH", os.defpath))
+                if not image:
+                    raise FileNotFoundError("git")
                 argv = (image, "-C", str(self.root), *arguments)
-                cwd = None  # Operator wrappers run in the caller's directory, as before rc.3.
+                cwd = None
             else:
                 argv = native_git_argv(
                     self.root, *arguments, path=environment.get("PATH", ""), git=self._git_image,
                 )
                 cwd = Path(argv[0]).parent
-                if self.git_policy == "bounded":
-                    # Do not discover or load an ancestor's repository settings.
-                    environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
-                    self._git_image = Path(argv[0])
-            search.append(str(Path(argv[0]).parent))
-            environment["PATH"] = os.pathsep.join(dict.fromkeys(search))
+                # Do not discover or load an ancestor's repository settings.
+                environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
+                self._git_image = Path(argv[0])
+                environment["PATH"] = str(cwd)
             result = subprocess.run(
                 argv,
                 cwd=cwd,

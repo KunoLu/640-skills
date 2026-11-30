@@ -846,7 +846,7 @@ class MigrationVerifyPathTests(unittest.TestCase):
 
     def test_malformed_bound_smoke_paths_fail_only_their_project(self):
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
-        from sbtd_migration_verify import _onboard_cli_stamp
+        from sbtd_migration_verify import ONBOARD_CLI_SMOKE_SCHEMA, _onboard_cli_stamp
         from tests.test_sbtd_migration_rc3_deploy import _Batch
 
         with tempfile.TemporaryDirectory() as directory:
@@ -892,9 +892,15 @@ class MigrationVerifyPathTests(unittest.TestCase):
                     argv = list(report["command"])
                     argv[-3] = malformed
                     variants[f"malformed path {malformed!r}"] = {"command": argv}
-                for case, mutation in variants.items():
+                # Keep the exact argv and both IDs; changing only the schema
+                # and dropping its producer must not pass bound verification.
+                downgraded = {key: value for key, value in report.items() if key != "producer"}
+                downgraded["schema"] = ONBOARD_CLI_SMOKE_SCHEMA
+                candidates = {case: {**report, **changes} for case, changes in variants.items()}
+                candidates["bound V1 downgrade"] = downgraded
+                for case, document in candidates.items():
                     with self.subTest(case=case):
-                        report_path.write_bytes(canonical_json_bytes({**report, **mutation}))
+                        report_path.write_bytes(canonical_json_bytes(document))
                         reference["state"] = snapshot(report_path)
                         output.write_bytes(canonical_json_bytes(seal_document("deployment_evidence", payload)))
                         with self.assertRaises(ContractError) as fresh:

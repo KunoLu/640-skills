@@ -545,6 +545,10 @@ def cleanup_transition_state(vault: Path, manifest_id: str) -> tuple[Path, dict[
         "recovery": {"cleanup_hash", "plan_id", "recovery_hash"},
     }
     status = data.get("status") if isinstance(data, dict) else None
+    # The receipt digest is armed before saving it, after any native
+    # publication witnesses have bound the original pending state.
+    if status in ("pending", "recovery-pending") and "receipt_hash" in data:
+        fields[status].add("receipt_hash")
     if not isinstance(status, str) or status not in fields or (
         data.get("manifest_id") != manifest_id
         or set(data) != {"manifest_id", "status", *fields[status]}
@@ -556,6 +560,15 @@ def cleanup_transition_state(vault: Path, manifest_id: str) -> tuple[Path, dict[
     ):
         _fail("binding-violation", "the cleanup transition journal is not bound to its manifest")
     return journal, state, data
+
+
+def matches_pending_transition_receipt(
+    saved: Mapping[str, Any] | None, raw: bytes | None, **pending: str,
+) -> bool:
+    """Accept only the bytes pinned before this pending receipt was published."""
+    if saved is None or "receipt_hash" not in saved:
+        return False
+    return raw is not None and saved == {**pending, "receipt_hash": hashlib.sha256(raw).hexdigest()}
 
 
 def set_cleanup_transition_state(

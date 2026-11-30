@@ -310,6 +310,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         from sbtd_cleanup_legacy import plan_reset_retirement
         from sbtd_recovery import apply_recovery, plan_recovery
         from onboard_contracts import load_document
+        from sbtd_cleanup_upgrade import cleanup_transition_state, set_cleanup_transition_state
         from tests.test_sbtd_migration_rc3_graft import build_completed_historical, released_verification, _verify
 
         with tempfile.TemporaryDirectory(prefix="rc2-cleanup-hop-") as raw:
@@ -426,6 +427,19 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 ):
                     code = onboard_main()
                 return code, json.loads(output.getvalue())
+
+            def interrupt_journal(final_status):
+                def write_state(journal, state, manifest_id, **data):
+                    if data["status"] == final_status:
+                        raise OSError("fixture interrupted journal promotion after saving its receipt")
+                    return set_cleanup_transition_state(journal, state, manifest_id, **data)
+
+                return mock.patch("sbtd_cleanup_upgrade.set_cleanup_transition_state", side_effect=write_state)
+
+            transition_vault = Path(manifest["payload"]["backup_root"])
+
+            def checkpoint():
+                return cleanup_transition_state(transition_vault, manifest["manifest_id"])[1:]
 
             with (
                 mock.patch.object(migration, "_PACKAGE", installed),
@@ -544,6 +558,36 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         later_tree = second_root / ".trellis"
                         nested = (later_tree / journal).parent
                         if not partial_vendor and not partial_shared:
+                            from sbtd_cleanup_upgrade import observe_cleanup_tree
+
+                            with tempfile.TemporaryDirectory(dir=base.parent) as scratch:
+                                directory = Path(scratch).resolve()
+                                name = r"draft:team\notes.md"
+                                (directory / name).write_bytes(b"a valid POSIX directory member")
+                                state = snapshot(directory)
+                                permissions = observe_cleanup_tree(directory, state)
+                                effect = {**declared["effects"][0], "before": state, "permissions_before": permissions}
+                                named = contracts.seal_document("cleanup_transition", {**declared, "effects": [effect]})
+                                self.assertIn(name, named["payload"]["effects"][0]["permissions_before"]["entries"])
+                                windows = {"kind": "windows-dacl", "entries": {".": "0" * 64, name: "1" * 64}}
+                                with self.assertRaisesRegex(ContractError, "unsafe directory member"):
+                                    contracts.seal_document(
+                                        "cleanup_transition",
+                                        {**declared, "effects": [{**effect, "permissions_before": windows}]},
+                                    )
+                                for unsafe in ("../outside", "/absolute", "empty//component", "nul\x00name"):
+                                    with self.subTest(unsafe=unsafe), self.assertRaises(ContractError):
+                                        changed = {
+                                            **permissions,
+                                            **{key: {".": permissions[key]["."], unsafe: permissions[key][name]}
+                                               for key in ("entries", "identities")},
+                                            "provenance": {},
+                                        }
+                                        contracts.seal_document(
+                                            "cleanup_transition",
+                                            {**declared, "effects": [{**effect, "permissions_before": changed}]},
+                                        )
+
                             for relative in (".", journal):
                                 with self.subTest(replaced=relative), tempfile.TemporaryDirectory(dir=base.parent) as scratch:
                                     member = first_tree / relative
@@ -800,7 +844,45 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     extra = [*resume, "--confirm-cleanup-transition", proof["transition_id"]]
                 else:
                     extra = hop
-                code, cleaned = cleanup(checked_path, historical["verification_id"], *extra)
+                if retained_package:
+                    prior_paths = set(built["evidence"].glob("cleanup-*.json"))
+                    with interrupt_journal("ready"):
+                        failed_code, interrupted = cleanup(checked_path, historical["verification_id"], *extra)
+                    self.assertEqual((failed_code, interrupted["status"]), (5, "failed"), interrupted)
+                    self.assertIn("journal finalization failed", interrupted["reason"])
+                    saved_path, = set(built["evidence"].glob("cleanup-*.json")) - prior_paths
+                    saved_raw = saved_path.read_bytes()
+                    saved = load_document(saved_raw, "cleanup_receipt")
+                    self.assertIn(str(saved_path), interrupted["nextStep"])
+                    pending_checkpoint = checkpoint()
+                    self.assertEqual(pending_checkpoint[1]["status"], "pending")
+                    self.assertEqual(pending_checkpoint[1]["receipt_hash"], snapshot(saved_path)["checksum"])
+                    final_confirm = ["--confirm-cleanup-transition", proof["transition_id"]]
+                    resume_saved = [*hop, "--cleanup-receipt", str(saved_path), *final_confirm]
+                    target_tree = first_root / ".trellis"
+                    self.assertFalse(target_tree.exists())
+                    with mock.patch.object(migration, "_cleanup_resource", side_effect=AssertionError("cleanup was repeated")):
+                        for missing in (True, False):
+                            if missing:
+                                saved_path.unlink()
+                            else:
+                                saved_path.write_bytes(saved_raw + b"\n")
+                            refused_code, refused = cleanup(checked_path, historical["verification_id"], *resume_saved)
+                            self.assertEqual((refused_code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                            self.assertEqual(checkpoint(), pending_checkpoint)
+                        saved_path.write_bytes(saved_raw)
+                        target_tree.mkdir()
+                        refused_code, refused = cleanup(checked_path, historical["verification_id"], *resume_saved)
+                        self.assertEqual((refused_code, refused["status"]), (2, "blocked"), refused)
+                        self.assertTrue(target_tree.is_dir())
+                        self.assertEqual(checkpoint(), pending_checkpoint)
+                        target_tree.rmdir()
+                        code, cleaned = cleanup(checked_path, historical["verification_id"], *resume_saved)
+                    self.assertEqual(cleaned["migration"]["cleanup_receipt"], saved)
+                    self.assertEqual(set(built["evidence"].glob("cleanup-*.json")), {*prior_paths, saved_path})
+                    self.assertEqual(checkpoint()[1]["status"], "ready")
+                else:
+                    code, cleaned = cleanup(checked_path, historical["verification_id"], *extra)
                 self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
                 cleanup_receipt = cleaned["migration"]["cleanup_receipt"]
                 self.assertEqual(cleanup_receipt["schema_version"], 2 if retained_package else 1)
@@ -859,16 +941,11 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertEqual({step["phase"] for step in inverse["payload"]["steps"]}, {"cleanup"})
                 inverse_path = built["evidence"] / "cleanup-recovery.json"
                 save_document(inverse_path, inverse, private_root=built["evidence"])
-                from sbtd_cleanup_upgrade import cleanup_transition_state, restore_cleanup_tree
+                from sbtd_cleanup_upgrade import restore_cleanup_tree
 
                 first, later = inverse["payload"]["steps"]
                 targets = {row["resource_id"]: Path(row["target"]) for row in retry["payload"]["effects"]}
                 target, occupied = targets[first["resource_id"]], targets[later["resource_id"]]
-                transition_vault = Path(manifest["payload"]["backup_root"])
-
-                def checkpoint():
-                    return cleanup_transition_state(transition_vault, manifest["manifest_id"])[1:]
-
                 unchanged = checkpoint()
                 shutil.copytree(later["backup_ref"]["path"], occupied)
                 self.assertEqual(snapshot(occupied), later["restore_to"])
@@ -968,21 +1045,49 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         raise RetainedObjectError(holder)
                     _release_removal_holder(holder, identity)
 
-                with mock.patch("sbtd_migration_files._release_removal_holder", side_effect=retain_published_holder):
-                    disposed, code = apply_recovery(
+                prior_paths = set(built["evidence"].glob("recovery-*.json"))
+                with (
+                    mock.patch("sbtd_migration_files._release_removal_holder", side_effect=retain_published_holder),
+                    interrupt_journal("recovery"),
+                ):
+                    interrupted, code = apply_recovery(
                         inverse_path, confirm_recovery=inverse["plan_id"],
                         previous_receipt_path=built["evidence"] / f"recovery-{failure['receipt_id']}.json",
                     )
-                self.assertEqual((code, disposed["status"]), (2, "blocked"), disposed)
-                committed = disposed["recovery"]["receipt"]
+                self.assertEqual((code, interrupted["status"]), (5, "failed"), interrupted)
+                new_paths = set(built["evidence"].glob("recovery-*.json")) - prior_paths
+                committed_path, = (path for path in new_paths if not path.name.startswith("recovery-publication-"))
+                committed_raw = committed_path.read_bytes()
+                committed = load_document(committed_raw, "recovery_receipt")
+                self.assertIn("journal finalization failed", interrupted["reason"])
+                self.assertIn(str(committed_path), interrupted["nextStep"])
+                pending_checkpoint = checkpoint()
+                self.assertEqual(pending_checkpoint[1]["status"], "recovery-pending")
+                self.assertEqual(pending_checkpoint[1]["receipt_hash"], snapshot(committed_path)["checksum"])
+                for missing in (True, False):
+                    if missing:
+                        committed_path.unlink()
+                    else:
+                        committed_path.write_bytes(committed_raw + b"\n")
+                    with self.assertRaises(ContractError):
+                        apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=committed_path)
+                    self.assertEqual(checkpoint(), pending_checkpoint)
+                    self.assertFalse(occupied.exists())
+                committed_path.write_bytes(committed_raw)
                 row, = committed["payload"]["results"]
                 self.assertEqual((committed["schema_version"], row["status"]), (2, "succeeded"), committed)
                 self.assertTrue(row["publication"]["identity"])
                 self.assertIn("retained=", row["disposal_error"])
                 self.assertFalse(occupied.exists())
-                committed_path = built["evidence"] / f"recovery-{committed['receipt_id']}.json"
                 record = Path(row["publication"]["record_ref"]["path"])
+                self.assertEqual(new_paths, {committed_path, record})
                 raw_record = record.read_bytes()
+                record.unlink()
+                with self.assertRaises(ContractError) as missing_witness:
+                    apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=committed_path)
+                self.assertEqual(missing_witness.exception.code, "state-conflict")
+                self.assertEqual(checkpoint(), pending_checkpoint)
+                self.assertFalse(occupied.exists())
                 record.write_bytes(raw_record + b"\n")
                 unchanged = checkpoint()
                 try:
@@ -1006,6 +1111,15 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertFalse(occupied.exists())
                     target.rename(base / "unattributed-replacement")
                     original_target.rename(target)
+                with mock.patch("sbtd_cleanup_upgrade.restore_cleanup_tree", side_effect=AssertionError("recovery was repeated")):
+                    finalized, code = apply_recovery(
+                        inverse_path, confirm_recovery=inverse["plan_id"], previous_receipt_path=committed_path,
+                    )
+                self.assertEqual((code, finalized["status"]), (2, "blocked"), finalized)
+                self.assertEqual(finalized["recovery"]["receipt"], committed)
+                self.assertEqual(set(built["evidence"].glob("recovery-*.json")), prior_paths | new_paths)
+                self.assertEqual(checkpoint()[1]["status"], "recovery")
+                self.assertFalse(occupied.exists())
                 restored, code = apply_recovery(
                     inverse_path, confirm_recovery=inverse["plan_id"],
                     previous_receipt_path=committed_path,

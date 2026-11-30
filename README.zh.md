@@ -362,6 +362,8 @@ OMP 部署也接受由绑定的成功迁移回执及完整原件证明的配置�
 
 在 Linux 上，rc.3 不签发 v2 目录清理确认。普通文件系统接口可能隐藏扩展属性，字节副本不能证明原件可完整恢复。请保留目录和私有凭证；该限制不改变 v1 清理。
 
+Linux 独立退役也会保留带扩展 POSIX 访问 ACL 的注册文件。仅凭文件模式位不能保全指定用户或组的授权。这是逐文件检查，不禁止退役普通文件。
+
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

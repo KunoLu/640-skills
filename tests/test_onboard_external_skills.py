@@ -508,6 +508,60 @@ class ExternalSkillInstallTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
         self.assertFalse((config.parents[1] / "SKILL.md").exists())
 
+    def test_external_install_protects_both_effective_omp_directories(self) -> None:
+        # OMP's MCP resolver expands "~"; its rules resolver uses a literal
+        # directory under the current working directory.
+        self.skills_dir = self.home / "skills"
+        skill = self.write_valid_skill(self.skills_dir / "diagnosing-bugs", "diagnosing-bugs", "old payload")
+        work = self.root / "work"
+        work.mkdir()
+        rules = work / "~" / "skills" / skill.name / "agent"
+        mcp = skill / "agent"
+        rules.mkdir(parents=True)
+        mcp.mkdir()
+        originals = {
+            rules / "AGENTS.md": b"operator rules\n",
+            mcp / "mcp.json": b'{"mcpServers":{}}\n',
+            mcp / ".mcp.json": b'{"mcpServers":{"operator":{"command":"fixture-only"}}}\n',
+        }
+        for path, raw in originals.items():
+            path.write_bytes(raw)
+        env = {
+            key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP", "COMSPEC")
+            if key in os.environ
+        }
+        env.update(
+            HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(self.home / ".codex"),
+            PI_CODING_AGENT_DIR=f"~/skills/{skill.name}/agent", PATH=str(self.bin_dir),
+        )
+        old_skill = (skill / "SKILL.md").read_bytes()
+        for target_root, name, blocked in (
+            (self.skills_dir, skill.name, True),
+            (rules.parent.parent, skill.name, True),
+            (self.skills_dir, "tdd", False),
+        ):
+            with self.subTest(target_root=target_root, name=name):
+                before = {path: path.stat() for path in originals}
+                completed = subprocess.run(
+                    (sys.executable, "-B", str(ONBOARD), "install-external-skills",
+                     "--scope", "global", "--global-skills-dir", str(target_root),
+                     "--skills", name, "--source", "stable", "--yes", "--json"),
+                    cwd=work, env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                self.assertEqual(completed.returncode, 1 if blocked else 0, completed.stderr or completed.stdout)
+                result = json.loads(completed.stdout)
+                self.assertEqual(result["transaction"]["status"], "aborted-before-commit" if blocked else "committed")
+                if blocked:
+                    self.assertIn("overlaps the active host configuration directory", result["results"][0]["error"])
+                    self.assertEqual(list(target_root.glob(".sbtd-external-*")), [])
+                else:
+                    self.assertTrue((target_root / name / "SKILL.md").is_file())
+                self.assertEqual((skill / "SKILL.md").read_bytes(), old_skill)
+                for path, raw in originals.items():
+                    self.assertEqual(path.read_bytes(), raw)
+                    self.assertTrue(os.path.samestat(before[path], path.stat()))
+                    self.assertEqual(before[path].st_mtime_ns, path.stat().st_mtime_ns)
+
     def test_explicit_install_keeps_launcher_in_replaced_skill_tree(self) -> None:
         target = self.write_valid_skill(self.skills_dir / "diagnosing-bugs", "diagnosing-bugs")
         launcher = target / "nested/sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"

@@ -41,6 +41,7 @@ from sbtd_migration_files import (
     _lstat,
     _posix_tree_permissions,
     _preflight_posix_tree_permissions,
+    _require_plain_linux_file_acl,
     _restore_posix_directory,
     _snapshot_darwin_file_provenance,
     _snapshot_posix_tree_permissions,
@@ -158,6 +159,7 @@ _PREFLIGHT_REFUSALS = {
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
     "posix-tree-permissions-unproven": _POSIX_TREE_UNPROVEN,
     "tree-permissions-unproven": _DARWIN_METADATA_UNPROVEN,
+    "linux-file-acl-unproven": "A Linux file has a named POSIX ACL or its absence is unproven. Preserve the originals.",
     "descendant-modes-unproven": "Directory rollback lacks bound descendant modes; preserve the private backups.",
     "legacy-cleanup-rollback-unproven": "Historical cleanup receipts only support forward retry. Preserve the private backups.",
 }
@@ -1158,8 +1160,36 @@ def _check_cleanup_darwin_metadata(
     return observed
 
 
-def _darwin_file_options(marks: Mapping[str, Any] | None, path: str) -> dict[str, Any]:
+def _cleanup_file_options(marks: Mapping[str, Any] | None, path: str) -> dict[str, Any]:
+    if sys.platform.startswith("linux"):
+        return {"require_plain_linux_acl": True}
     return {} if marks is None else {"expected_darwin_provenance": (marks[path],)}
+
+
+def _check_linux_file_acl(path: Path, state: Mapping[str, Any]) -> None:
+    if sys.platform.startswith("linux") and state["type"] == "file":
+        _require_plain_linux_file_acl(path)
+
+
+def _check_linux_cleanup_acls(
+    candidates: Sequence[Mapping[str, Any]], *, done: Collection[str] = (),
+    progressed: Mapping[str, Any] | None = None,
+) -> bool:
+    """Check direct file effects; this is not the Linux v2 directory proof."""
+    if not sys.platform.startswith("linux"):
+        return False
+    checked: set[str] = set()
+    for item in candidates:
+        if item["path"] in done:
+            continue
+        resources = _vendor_resources(item) if item["kind"] == "trellis-uninstall" else {item["path"]: item}
+        for path, resource in resources.items():
+            advance = (progressed or {}).get(path)
+            state = advance["after"] if advance is not None else resource["before"]
+            if path not in checked and state["type"] == "file":
+                _require_plain_linux_file_acl(Path(path))
+                checked.add(path)
+    return bool(checked)
 
 
 def plan_cleanup_legacy(
@@ -1264,13 +1294,15 @@ def plan_cleanup_legacy(
     elif any(item["reason"] == "vendor-mode-unproven" for item in _blocked(payload)):
         retirement_block = _VENDOR_MODE_UNPROVEN
     else:
-        if sys.platform == "darwin":
-            try:
+        try:
+            if sys.platform == "darwin":
                 payload["darwin_metadata_before"] = _seal_cleanup_darwin_metadata(candidates)
-            except contracts.ContractError as error:
-                if error.code != "tree-permissions-unproven":
-                    raise
-                retirement_block = _DARWIN_METADATA_UNPROVEN
+            elif _check_linux_cleanup_acls(candidates):
+                payload["linux_plain_file_acls"] = True
+        except contracts.ContractError as error:
+            if error.code not in {"tree-permissions-unproven", "linux-file-acl-unproven"}:
+                raise
+            retirement_block = _PREFLIGHT_REFUSALS[error.code]
         if retirement_block is None:
             retirement_block = _cleanup_retirement_block(plan, view, environ)
         if retirement_block is not None:
@@ -2138,6 +2170,7 @@ def _preflight_vendor(
         if path in tree_permissions:
             _check_tree_permissions(target, tree_permissions[path])
         _check_cleanup_darwin_metadata(target, resource["before"], darwin_metadata)
+        _check_linux_file_acl(target, resource["before"])
         subtree = {}
         if descendant_modes is not None and path in descendant_modes:
             digest = descendant_modes[path]
@@ -2156,7 +2189,7 @@ def _preflight_vendor(
             if rehearse_permissions:
                 preflight_posix_permissions(
                     target, _posix_owner(owners[path]), int(modes[path], 8),
-                    **_darwin_file_options(darwin_metadata, path),
+                    **_cleanup_file_options(darwin_metadata, path),
                 )
         if composed is not None and path in composed:
             _retirement()._candidate_stat(composed[path], target)
@@ -2380,14 +2413,14 @@ def _composed_retirement(
             guard.update(windows_permissions=retained, windows_mode=int(mode, 8), on_commit=on_commit)
         elif os.name == "posix":
             guard.update(posix_owner=_posix_owner(publication["posix_owner"]), on_commit=on_commit)
-        darwin_options = module._darwin_write_options(binding)
-        if darwin_options:
+        metadata_options = module._native_file_write_options(binding)
+        if metadata_options:
             def recheck_preservation() -> None:
                 if before_write is not None:
                     before_write()
                 module._verified_backup(binding, vault, target)
 
-            guard.update(darwin_options, before_publish=recheck_preservation)
+            guard.update(metadata_options, before_publish=recheck_preservation)
         elif before_write is not None:
             guard["before_publish"] = before_write
         write_file(target, content, publication["before"], scope=options["scope"], **guard)
@@ -2860,14 +2893,15 @@ def _preflight_ordinary_posix_file(
     path: Path, advance: Mapping[str, Any] | None, *, legacy_retry: bool,
     darwin_metadata: Mapping[str, Any] | None,
 ) -> tuple[str, list[int]] | None:
+    native_options = _cleanup_file_options(darwin_metadata, str(path))
     if advance is not None and advance["after"]["type"] == "absent":
         mode, owner = advance.get("mode_before"), advance.get("posix_owner")
         if not legacy_retry or mode is not None or owner is not None:
             preflight_posix_permissions(
-                path, _posix_owner(owner), int(mode, 8), **_darwin_file_options(darwin_metadata, str(path)),
+                path, _posix_owner(owner), int(mode, 8), **native_options,
             )
-        elif darwin_metadata is not None:
-            preflight_posix_permissions(path, None, None, **_darwin_file_options(darwin_metadata, str(path)))
+        elif native_options:
+            preflight_posix_permissions(path, None, None, **native_options)
         # An rc.2 transition without metadata permits forward creation, not permission replay.
         return None
     observed = _posix_live_file(
@@ -2876,7 +2910,7 @@ def _preflight_ordinary_posix_file(
     )
     mode = stat.S_IMODE(observed.st_mode)
     owner = (observed.st_uid, observed.st_gid)
-    preflight_posix_permissions(path, owner, mode, **_darwin_file_options(darwin_metadata, str(path)))
+    preflight_posix_permissions(path, owner, mode, **native_options)
     return f"{mode:04o}", list(owner)
 
 
@@ -2984,7 +3018,9 @@ def _check_cleanup_apply_before_lock(
 ) -> None:
     candidates = _all_candidates(plan)
     reset = plan["payload"].get("purpose") == "retirement-reset"
-    if sys.platform != "darwin" and (reset or not any(_graft_candidate(item) is not None for item in candidates)):
+    if not (sys.platform == "darwin" or sys.platform.startswith("linux")) and (
+        reset or not any(_graft_candidate(item) is not None for item in candidates)
+    ):
         return
     _require_open_execution(vault, _rollback_key(plan))
     receipt_path = _cleanup_apply_receipt(plan, vault, candidates, receipt_path)
@@ -3005,6 +3041,7 @@ def _check_cleanup_apply_before_lock(
     pending = [item for item in candidates if item["path"] not in done]
     if not reset and _cleanup_removes_rollback_launcher(plan, pending, done, progressed):
         _fail("rollback-launcher-overlap", _ROLLBACK_LAUNCHER_OVERLAP)
+    _check_linux_cleanup_acls(candidates, done=done, progressed=progressed)
     _preflight_darwin_apply(plan, vault, candidates, done, progressed, marks)
 
 
@@ -3094,6 +3131,7 @@ def _apply_cleanup_locked(
         darwin_metadata, retry_tree_proofs = _preflight_darwin_apply(
             plan, vault, candidates, done, progressed, sealed_metadata,
         )
+        _check_linux_cleanup_acls(candidates, done=done, progressed=progressed)
         _validate_scope(
             plan, done, progressed, environ, legacy_retry=legacy_retry, rehearse_permissions=True,
             darwin_metadata=darwin_metadata,
@@ -3111,10 +3149,10 @@ def _apply_cleanup_locked(
                 )
                 if replay is not None:
                     preflighted_files[path] = replay
-            elif graft is not None and darwin_metadata is not None:
+            elif graft is not None and (native_options := _cleanup_file_options(darwin_metadata, path)):
                 preflight_posix_permissions(
                     Path(path), _posix_owner(graft["posix_owner"]), int(graft["mode"], 8),
-                    **_darwin_file_options(darwin_metadata, path),
+                    **native_options,
                 )
             if item["before"]["type"] != "directory":
                 continue
@@ -3170,6 +3208,7 @@ def _apply_cleanup_locked(
                 continue
             destination = vault / plan["plan_id"] / "cleanup" / f"{index:03d}"
             _check_cleanup_darwin_metadata(Path(item["path"]), item["before"], darwin_metadata)
+            _check_linux_file_acl(Path(item["path"]), item["before"])
             _prepare_backup_parent(destination, vault)
             graft = _graft_candidate(item)
             mode = _mode_text(Path(item["path"]))
@@ -3399,8 +3438,8 @@ def _apply_cleanup_locked(
                         )
                     elif not legacy_retry or owner is not None or row["mode_before"] is not None:
                         file_options.update(posix_owner=_posix_owner(owner), posix_mode=int(row["mode_before"], 8))
-                if darwin_metadata is not None:
-                    file_options.update(_darwin_file_options(darwin_metadata, str(path)), before_publish=recheck_backup)
+                if native_options := _cleanup_file_options(darwin_metadata, str(path)):
+                    file_options.update(native_options, before_publish=recheck_backup)
                 content = _render(item, original, vault=vault)
                 recheck_write_scope(item)
                 write_file(
@@ -3420,6 +3459,7 @@ def _apply_cleanup_locked(
                     "cleanup result differs from the intended state",
                 )
             _check_cleanup_darwin_metadata(path, row["after"], darwin_metadata, for_withdrawal=False)
+            _check_linux_file_acl(path, row["after"])
             if "posix_owner" in row and row["after"]["type"] == "file":
                 _posix_live_file(path, row["mode_after"], row["posix_owner"])
                 row["posix_owner_after"] = row["posix_owner"]
@@ -3582,14 +3622,17 @@ def plan_reset_retirement(
     payload = _retirement_payload(
         selected, bound, fresh, view, sealed, vault=vault_path, stop=stop
     )
-    native_block = False
-    if sys.platform == "darwin" and sealed:
-        try:
+    native_error = None
+    try:
+        if sys.platform == "darwin" and sealed:
             payload["darwin_metadata_before"] = _seal_cleanup_darwin_metadata(sealed)
-        except contracts.ContractError as error:
-            if error.code != "tree-permissions-unproven":
-                raise
-            native_block = stop = payload["stop"] = True
+        elif _check_linux_cleanup_acls(sealed):
+            payload["linux_plain_file_acls"] = True
+    except contracts.ContractError as error:
+        if error.code not in {"tree-permissions-unproven", "linux-file-acl-unproven"}:
+            raise
+        native_error = error.code
+        stop = payload["stop"] = True
     if standalone:
         from sbtd_launcher_retirement import retirement_source_context
 
@@ -3610,12 +3653,12 @@ def plan_reset_retirement(
         "plan": plan,
         "graftRetirement": view,
         "writes": False,
-        **({"reason": _DARWIN_METADATA_UNPROVEN} if native_block else {}),
+        **({"reason": _PREFLIGHT_REFUSALS[native_error]} if native_error is not None else {}),
     }
     if confirm is None:
         return preview
-    if native_block:
-        _fail("tree-permissions-unproven", _DARWIN_METADATA_UNPROVEN)
+    if native_error is not None:
+        _fail(native_error, _PREFLIGHT_REFUSALS[native_error])
     if confirm != plan_id:
         _fail("confirmation-required", "confirm the sealed retirement-only plan_id")
     if stop or vault_path is None:
@@ -3682,6 +3725,7 @@ def _retired_matches(
     if snapshot(path) != row["after"]:
         _fail("state-conflict", "retired target no longer matches its receipt")
     mark = _check_cleanup_darwin_metadata(path, row["after"], darwin_metadata, for_withdrawal=False)
+    _check_linux_file_acl(path, row["after"])
     if not check_mode:
         return mark
     owner = row.get("posix_owner")
@@ -3728,6 +3772,7 @@ def _preflight_backup(
     mark = _check_cleanup_darwin_metadata(
         backup_path, row["before"], darwin_metadata, source=str(live), for_withdrawal=False, backup=True,
     )
+    _check_linux_file_acl(backup_path, row["before"])
     if "descendant_modes_digest_before" in row and (
         row["before"]["type"] != "directory"
         or _descendant_modes_digest(backup_path) != row["descendant_modes_digest_before"]
@@ -4006,8 +4051,9 @@ def _restore_retired(
         }
         if row["after"]["type"] == "file":
             file_options["expected_posix_identity"] = _posix_live_file(path, row["mode_after"], row["posix_owner_after"])
-        if darwin_metadata is not None:
-            file_options.update(_darwin_file_options(darwin_metadata, str(path)), before_publish=verify_backup)
+        if native_options := _cleanup_file_options(darwin_metadata, str(path)):
+            verify_backup()
+            file_options.update(native_options, before_publish=verify_backup)
         write_file(
             path,
             read_file(Path(row["backup_ref"]["path"]), row["before"]),
@@ -4047,7 +4093,7 @@ def rollback_cleanup_legacy(
     environ = dict(os.environ) if environ is None else environ
     try:
         before_lock = None
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
             def before_lock(plan: Mapping[str, Any], vault: Path) -> None:
                 _prepare_cleanup_rollback(plan_path, plan, vault, cleanup_receipt_path, environ, rehearse=False)
 
@@ -4107,6 +4153,11 @@ def _prepare_cleanup_rollback(
                 tree_permissions = _bound_tree_permissions(candidate)[row["path"]]
                 row = dict(row, posix_tree_permissions_before=tree_permissions)
             rows.append((row, sealed_target, native))
+    if sys.platform.startswith("linux") and (
+        any(row["before"]["type"] == "file" for row, _, _ in rows)
+        and plan["payload"].get("linux_plain_file_acls") is not True
+    ):
+        _fail("linux-file-acl-unproven", _PREFLIGHT_REFUSALS["linux-file-acl-unproven"])
     directories = {}
     for row, target, _native in rows:
         if row["before"]["type"] != "directory":
@@ -4162,7 +4213,7 @@ def _prepare_cleanup_rollback(
             if os.name == "posix" and row["before"]["type"] == "file":
                 preflight_posix_permissions(
                     target, _posix_owner(row.get("posix_owner")), int(row["mode_before"], 8),
-                    **_darwin_file_options(darwin_metadata, str(target)),
+                    **_cleanup_file_options(darwin_metadata, str(target)),
                 )
             elif row["before"]["type"] == "directory":
                 _preflight_posix_tree_permissions(

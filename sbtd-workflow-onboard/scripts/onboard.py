@@ -4662,16 +4662,20 @@ def run_external_migration(
 def check_skill_replacement_targets(targets: list[Path]) -> None:
     """A replaceable Skill must not contain a host's active configuration."""
     from onboard_contracts import ContractError, _path_contains
-    from sbtd_omp_sources import active_omp_agent_dir
+    from sbtd_omp_sources import active_omp_agent_dir, active_omp_paths
 
     try:
         existing = [str(target.resolve()) for target in targets if target.is_dir()]
         if not existing:
             return
-        omp = Path(str(active_omp_agent_dir(home=user_home(), environ=os.environ)["agent_dir"]))
+        home = user_home()
+        rules = Path(str(active_omp_agent_dir(home=home, environ=os.environ)["agent_dir"]))
+        mcp = Path(str(active_omp_paths(home=home, environ=os.environ)["agent_dir"]))
         codex = default_codex_home()
         protected = {str(path.resolve()) for path in (
-            codex, codex / "config.toml", codex / "hooks.json", omp, omp / "mcp.json", omp / ".mcp.json",
+            codex, codex / "config.toml", codex / "hooks.json",
+            rules, rules / "mcp.json", rules / ".mcp.json",
+            mcp, mcp / "mcp.json", mcp / ".mcp.json",
         )}
     except (ContractError, OSError, RuntimeError, ValueError):
         raise OSError("Active host configuration paths could not be checked before Skill replacement.") from None

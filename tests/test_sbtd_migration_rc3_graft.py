@@ -1009,24 +1009,35 @@ class ArchivedDeclarationTests(unittest.TestCase):
             )
             agent = omp_home / "agent"
             absent = {"type": "absent", "checksum": None}
-            # The rc.2 discovery pass records absent inputs as well as present ones.
-            source_paths = [agent / name for name in ("config.yml", "config.yaml", ".mcp.json", ".env", "settings.json")]
-            for root in built["roots"]:
-                source_paths.extend(root / name for name in (
-                    ".codex/config.toml", ".claude/.mcp.json", ".claude/mcp.json", ".claude/settings.json",
-                    ".omp/config.yml", ".omp/config.yaml", ".omp/settings.json", ".omp/mcp.json", ".omp/.mcp.json",
-                ))
-            discovery = [{"path": str(path), "state": absent} for path in sorted(source_paths)]
+            registry_suffix = "plugins/installed_plugins.json"
+            omp_registry = str(omp_home / registry_suffix)
+            claude_registry = str(base / "archived-claude-override" / registry_suffix)
+            profile = omp_home / "profiles/night"
+            profile_agent = profile / "agent"
+            xdg_registry = str(base / "custom-xdg/omp/profiles/night" / registry_suffix)
+
+            def discovered(agent_dir, *registries):
+                paths = {Path(path) for path in registries}
+                paths.update(agent_dir / name for name in ("config.yml", "config.yaml", ".mcp.json", ".env", "settings.json"))
+                for root in built["roots"]:
+                    paths.update(root / name for name in (
+                        ".codex/config.toml", ".claude/.mcp.json", ".claude/mcp.json", ".claude/settings.json",
+                        ".omp/config.yml", ".omp/config.yaml", ".omp/settings.json", ".omp/mcp.json", ".omp/.mcp.json",
+                    ))
+                return [{"path": str(path), "state": absent} for path in sorted(paths)]
+
+            discovery = discovered(agent, omp_registry, claude_registry)
             missing_selected_sibling = [
                 reference for reference in discovery
                 if reference["path"] != str(agent / "config.yaml")
             ]
             separate_agent = base / "different-mcp-agent"
-            split_discovery = [
-                {"path": str(separate_agent / Path(ref["path"]).name), "state": ref["state"]}
-                if Path(ref["path"]).parent == agent else ref
-                for ref in discovery
-            ]
+            split_discovery = discovered(separate_agent, omp_registry, claude_registry)
+            profile_discovery = discovered(
+                profile_agent, omp_registry, claude_registry, profile / registry_suffix,
+                xdg_registry,
+                built["roots"][0] / omp_home.name / registry_suffix,
+            )
 
             def scope(kind, path):
                 return {"kind": kind, "path": str(path), "dependent_projects": dependents}
@@ -1045,6 +1056,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
             hooks = configure(codex_home / "hooks.json", "json", "graft-hooks")
             omp_mcp = configure(agent / "mcp.json", "json", "graft-omp-mcp")
             split_mcp = configure(separate_agent / "mcp.json", "json", "graft-omp-mcp")
+            profile_mcp = configure(profile_agent / "mcp.json", "json", "graft-omp-mcp")
             wrong_omp = configure(omp_home / "profiles/other/agent/mcp.json", "json", "graft-omp-mcp")
             rules = configure(codex_home / "AGENTS.md", "markdown", "global-rules")
             source = contracts.archived_file_reference(
@@ -1152,9 +1164,12 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 mock.patch("onboard.default_codex_home", side_effect=AssertionError("live Codex HOME")),
                 mock.patch("sbtd_omp_sources.discover_omp_sources", side_effect=AssertionError("live OMP inputs")),
                 mock.patch("sbtd_deployment._installation_templates", side_effect=AssertionError("live templates")),
+                mock.patch("sbtd_deployment.snapshot", side_effect=AssertionError("live archived inputs")),
+                mock.patch("sbtd_deployment.read_file", side_effect=AssertionError("live archived bytes")),
             ):
                 dedicated_skills = scope("skills", skills_root)
                 omp_scope = scope("omp-home", omp_home)
+                profile_scopes = [scope("codex-home", codex_home), dedicated_skills, scope("omp-home", profile)]
                 folded_skills = omp_home / "codex-skills"
                 retired = retired_skill_at(skills_root)
                 skills_rules = rules_at(skills_root / "AGENTS.md")
@@ -1169,6 +1184,12 @@ class ArchivedDeclarationTests(unittest.TestCase):
                     sealed("codex", (mcp, rules, nested_rules)),
                     sealed("omp", (omp_mcp, rules, omp_rules)),
                     sealed("omp", (omp_mcp, rules)),
+                    # All mandatory probes can coalesce when Claude uses the OMP config root.
+                    sealed("omp", (omp_mcp, rules, omp_rules), bindings=discovered(agent, omp_registry)),
+                    sealed(
+                        "omp", (profile_mcp, rules, rules_at(profile_agent / "AGENTS.md")),
+                        scopes=profile_scopes, bindings=profile_discovery,
+                    ),
                     sealed(
                         "omp", (split_mcp, rules, nested_rules), bindings=split_discovery,
                         extra_scope=(scope("omp-home", separate_agent),),
@@ -1223,6 +1244,19 @@ class ArchivedDeclarationTests(unittest.TestCase):
                             ref for ref in discovery if ref["path"] != str(built["roots"][0] / ".codex/config.toml")
                         ]),
                         "scope-conflict", "selected project's sources",
+                    ),
+                    (
+                        sealed("omp", (omp_mcp, rules), bindings=discovered(
+                            agent, base / "not-plugins/installed_plugins.json",
+                        )),
+                        "scope-conflict", "absent plugin registries",
+                    ),
+                    (
+                        sealed("omp", (profile_mcp, rules), scopes=profile_scopes, bindings=[
+                            {**ref, "state": {"type": "file", "checksum": "a" * 64}}
+                            if ref["path"] == xdg_registry else ref for ref in profile_discovery
+                        ]),
+                        "scope-conflict", "absent plugin registries",
                     ),
                     (sealed("omp", (omp_mcp, rules, omp_rules), bindings=[]), "scope-conflict", "selected MCP siblings"),
                     (

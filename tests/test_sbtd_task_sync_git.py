@@ -166,6 +166,28 @@ class SyncGitTests(unittest.TestCase):
                 self.assertEqual(sealed.current_binding(), "main")
                 self.assertEqual(witness.read_bytes(), before)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX operator Git shim")
+    def test_operator_checkout_git_index_protects_tracked_local_state(self):
+        self.git("init", "-b", "main")
+        tools = self.root / "operator-bin"
+        tools.mkdir()
+        native = native_git_argv(self.root)[0]
+        index = str(tools / "selected-index")
+        shim = tools / "git"
+        shim.write_text(f'#!/bin/sh\nexport GIT_INDEX_FILE={shlex.quote(index)}\nexec {shlex.quote(native)} "$@"\n')
+        shim.chmod(0o700)
+        local = self.root / ".sbtd"
+        local.mkdir(exist_ok=True)
+        marker = local / "already-tracked"
+        marker.write_text("preserve")
+        subprocess.run([native, "-C", str(self.root), "add", "-f", "--", ".sbtd/already-tracked"],
+                       env={**os.environ, "GIT_INDEX_FILE": index}, check=True)
+        with mock.patch.dict(os.environ, PATH=os.path.relpath(tools) + os.pathsep + os.environ["PATH"]):
+            with self.assertRaises(TaskStateError):
+                self.store.create("refused", body="任务", confirmed=True)
+        self.assertEqual(marker.read_text(), "preserve")
+        self.assertFalse((local / "active-task.json").exists())
+
     @unittest.skipUnless(os.name == "posix", "POSIX local SSH transport fixture")
     def test_task_sync_retains_explicit_transport_authentication(self):
         self.git("init", "-b", "main")
