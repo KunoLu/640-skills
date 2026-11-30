@@ -1126,6 +1126,7 @@
             "identity": {"$ref": "#/$defs/digest"}
           }
         },
+        "disposal_error": {"$ref": "#/$defs/nonblank"},
         "error": {
           "anyOf": [
             {
@@ -1137,6 +1138,7 @@
           ]
         }
       },
+      "dependentRequired": {"disposal_error": ["publication"]},
       "allOf": [
         {
           "if": {
@@ -1176,6 +1178,10 @@
               "before": {"$ref": "#/$defs/state"}
             }
           }
+        },
+        {
+          "if": {"required": ["disposal_error"]},
+          "then": {"properties": {"phase": {"const": "deploy"}}}
         }
       ]
     },

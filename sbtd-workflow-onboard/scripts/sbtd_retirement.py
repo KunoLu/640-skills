@@ -94,6 +94,8 @@ _FENCE_LINE = rf"^[ \t]*(?:\ufeff)?({re.escape(_FENCE_START)}|{re.escape(_FENCE_
 _FENCE_START_BYTES = _FENCE_START.encode()
 _FENCE_END_BYTES = _FENCE_END.encode()
 _FENCE_BYTES = re.compile(_FENCE_LINE.replace(r"\ufeff", r"\xef\xbb\xbf").encode("ascii"), re.MULTILINE)
+_INLINE_FENCE_START = re.compile(re.escape(_FENCE_START_BYTES) + rb"\r?\n")
+_INLINE_FENCE_END = re.compile(rb"\n" + re.escape(_FENCE_END_BYTES))
 _GLOBAL_KEY = "sbtd-graft"
 _LAUNCHER_NAME = Path(LEGACY_LAUNCHER_RELATIVE).name
 _PACKAGE_BIN = ("node_modules", "@nanonets", "graft", "dist", "bin", "graft.js")
@@ -170,6 +172,7 @@ class _OmpObservation:
     native_codex: bool
     claude_cwds: tuple[Path, ...] | None = None
     cursor_cwds: tuple[Path, ...] | None = None
+    gemini_cwds: tuple[Path, ...] | None = None
 
 
 def _fail(code: str, message: str) -> None:
@@ -292,6 +295,7 @@ def capture_windows_permissions(path: Path, expected_digest: str) -> bytes:
     """Read current native access only if it matches the sealed authority."""
     _require_windows_digest(expected_digest)
     raw = windows_permissions.capture(path)
+    windows_permissions.require_private_file_replay(raw)
     if windows_permissions.digest(raw) != expected_digest:
         _fail("state-conflict", "the Windows ACL differs from the recorded state")
     return raw
@@ -417,7 +421,8 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
             not isinstance(item, Mapping)
             or not {"role", "path"} <= set(item)
             or set(item) - {
-                "role", "path", "aliases", "project_local", "omp_cwds", "omp_claude_cwds", "omp_cursor_cwds", "codex_cwds",
+                "role", "path", "aliases", "project_local", "omp_cwds", "omp_claude_cwds", "omp_cursor_cwds",
+                "omp_gemini_cwds", "codex_cwds",
             }
         ):
             _fail("invalid-argument", "a selected config must name its role and path")
@@ -436,7 +441,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
         ):
             _fail("invalid-argument", "Codex observation needs absolute session directories")
         observation = None
-        foreign_json_cwds = ("omp_claude_cwds", "omp_cursor_cwds")
+        foreign_json_cwds = ("omp_claude_cwds", "omp_cursor_cwds", "omp_gemini_cwds")
         if any(field in item for field in foreign_json_cwds) and role != "omp-mcp":
             _fail("invalid-argument", "foreign MCP observation requires an OMP JSON input")
         if omp_environ is not None and (role == "omp-mcp" or role == "codex-mcp" and "omp_cwds" in item):
@@ -452,6 +457,7 @@ def _selections(value: Mapping[str, Any]) -> dict[str, Any]:
                 omp_environ, cwd_groups.get("omp_cwds", None if cwd_groups else ()),
                 path.parent, host == "codex", claude_cwds=cwd_groups.get("omp_claude_cwds"),
                 cursor_cwds=cwd_groups.get("omp_cursor_cwds"),
+                gemini_cwds=cwd_groups.get("omp_gemini_cwds"),
             )
         elif any(field in item for field in ("omp_cwds", *foreign_json_cwds)):
             _fail("invalid-argument", "OMP observation needs a selected environment")
@@ -566,6 +572,7 @@ def read_windows_permissions(path: Path, expected_digest: str, *, private_root: 
     raw = _read_bytes(path)
     if windows_permissions.digest(raw) != expected_digest:
         _fail("backup-conflict", "the Windows ACL backup differs from its recorded state")
+    windows_permissions.require_private_file_replay(raw)
     return raw
 
 
@@ -574,6 +581,7 @@ def retain_windows_permissions(path: Path, raw: bytes, expected_digest: str, *, 
     _require_windows_digest(expected_digest)
     if windows_permissions.digest(raw) != expected_digest:
         _fail("state-conflict", "the captured Windows ACL differs from the recorded state")
+    windows_permissions.require_private_file_replay(raw)
     path = _private_permissions_path(path, private_root)
     if _walk(path) == "absent":
         _files()["write_file"](path, raw, {"type": "absent", "checksum": None}, scope=private_root)
@@ -1849,17 +1857,10 @@ def has_legacy_fence(raw: bytes) -> bool:
     """Preserve standalone markers or the released multiline boundary shape."""
     if _FENCE_BYTES.search(raw):
         return True
-    # Inline wrappers were preserved by the writer. Body edits or duplicate
-    # markers can defeat ownership, but must not permit ordinary overwrite.
-    start = raw.find(_FENCE_START_BYTES)
-    # Single-line marker mentions are not the multiline producer boundary.
-    while start != -1:
-        inner = start + len(_FENCE_START_BYTES)
-        start = raw.find(_FENCE_START_BYTES, inner)
-        end = raw.find(_FENCE_END_BYTES, inner, len(raw) if start == -1 else start)
-        if end > inner and raw.startswith((b"\n", b"\r\n"), inner) and raw[end - 1] == 10:
-            return True
-    return False
+    # Quoted markers inside the block cannot defeat preservation; ownership
+    # still requires a unique pair.
+    start = _INLINE_FENCE_START.search(raw)
+    return start is not None and _INLINE_FENCE_END.search(raw, start.end() - 1) is not None
 
 
 def _archived_fence_prefix(raw: bytes, before: bytes | None) -> bytes | None:
@@ -2174,13 +2175,14 @@ def _matching_launcher_path(paths: set[str], retiring: set[str]) -> bool:
 def _in_replacement(launcher: str, paths: set[str], roots: Sequence[Path]) -> bool:
     if not roots or not paths:
         return False
-    # Check both a removed alias and any physical launcher reached through it.
-    spellings = paths | {os.path.normpath(launcher)}
-    if not any(Path(path).name.casefold() == _LAUNCHER_NAME.casefold() for path in spellings):
+    # An alias and its backing file can carry different, nonstandard names.
+    lexical = os.path.normpath(launcher)
+    spelling = Path(launcher)
+    if paths == {lexical} and ".." not in spelling.parts and spelling.name.casefold() != _LAUNCHER_NAME.casefold():
         return False
     from sbtd_upgrade_paths import path_contains
 
-    return any(path_contains(Path(path), root) for path in spellings for root in roots)
+    return any(path_contains(Path(path), root) for path in paths | {launcher, lexical} for root in roots)
 
 
 def _launcher_token(
@@ -2460,7 +2462,7 @@ def _shell_operands(
 
 def _shell_invocation_operands(
     name: str, args: list[str], *, wrapper_args: bool, depth: int, uncertain_cwd: bool,
-    shell_environ: Mapping[str, str] | None,
+    shell_environ: Mapping[str, str] | None, resolve_script: Callable[[str], str | None],
 ) -> Iterator[str | None]:
     # Support only an unambiguous invocation prefix. In particular, a
     # non-flag word after an unknown flag might be that flag's value, not a script.
@@ -2503,7 +2505,7 @@ def _shell_invocation_operands(
                 expression += " " + list2cmdline(args[i + 2:])
             yield from _shell_operands(
                 expression, cmd=cmd, powershell=powershell, wrapper_args=wrapper_args,
-                depth=depth + 1, uncertain_cwd=uncertain_cwd,
+                depth=depth + 1, uncertain_cwd=uncertain_cwd or login,
                 shell_environ={} if login or shell_environ is None else shell_environ,
             )
             return
@@ -2512,10 +2514,10 @@ def _shell_invocation_operands(
             continue
         if posix and not stdin and not opaque_options:
             if flag in {"--", "-"} and i + 1 < len(args):
-                yield args[i + 1]
+                yield resolve_script(args[i + 1])
                 return
             if not flag.startswith(("-", "+")):
-                yield arg
+                yield resolve_script(arg)
                 return
         break
 
@@ -2552,21 +2554,15 @@ def _python_launch_operands(args: Iterator[Any], *, wrapper_args: bool) -> Itera
                 continue
             if flag in "hV?":
                 return
-            if flag in "WXm":
+            if flag in "WX":
                 # A value-taking option consumes the rest of the group or the
                 # next token. Its value is never reinterpreted as an option.
-                value = arg[index + 1:] or next(args, None)
-                if not isinstance(value, str):
+                if not arg[index + 1:] and not isinstance(next(args, None), str):
                     yield None
                     return
-                if flag in "WX":
-                    break
-                if value == "sbtd_graft_entry":
-                    yield _LAUNCHER_NAME
-                elif not all(part.isidentifier() for part in value.split(".")):
-                    yield None
-                return
-            # Inline source (-c) and unknown option arity are opaque.
+                break
+            # Neither inline source nor import-based execution has a proven
+            # script path. In particular -m searches configurable sys.path.
             yield None
             return
     # An invocation without a script operand does not name a launcher path.
@@ -2579,19 +2575,19 @@ def _launch_operands(
     if not argv or not isinstance(command := argv[0], str) or not command:
         return
 
-    def at_cwd(value: str, *, executable: bool = False) -> str | None:
+    def at_cwd(value: str, *, file_operand: bool = False) -> str | None:
         if shell_environ is not None:
             if (resolved := _codex_path(value, shell_environ)) is None:
                 return None
             value = resolved
         if (
             uncertain_cwd and value and not Path(value).is_absolute()
-            and (Path(value).name != value or (executable and value.casefold() == _LAUNCHER_NAME))
+            and (file_operand or Path(value).name != value or value.casefold() == _LAUNCHER_NAME)
         ):
             return None
         return value
 
-    yield at_cwd(command, executable=True)
+    yield at_cwd(command)
     name = _executable_name(command)
     if name in {"echo", "printf", "write-host", "write-output"}:
         return
@@ -2600,7 +2596,7 @@ def _launch_operands(
         return
     if name in {".", "source"}:
         if len(argv) > 1 and isinstance(argv[1], str):
-            yield at_cwd(argv[1], executable=True)
+            yield at_cwd(argv[1], file_operand=True)
         return
     args = (arg for arg in argv[1:] if isinstance(arg, str))
     if name in {"exec", "env", "command", "call"}:
@@ -2643,11 +2639,11 @@ def _launch_operands(
                 return
         return
     if name in _SHELLS:
-        for operand in _shell_invocation_operands(
+        yield from _shell_invocation_operands(
             name, list(args), wrapper_args=wrapper_args, depth=depth,
             uncertain_cwd=uncertain_cwd, shell_environ=shell_environ,
-        ):
-            yield at_cwd(operand, executable=True) if operand is not None else None
+            resolve_script=lambda path: at_cwd(path, file_operand=True),
+        )
         return
     # The released isolated launcher argv did not constrain the interpreter basename.
     produced = (
@@ -2656,7 +2652,7 @@ def _launch_operands(
     )
     if produced or _PYTHON_INTERPRETER.fullmatch(name):
         for operand in _python_launch_operands(iter(argv[1:]), wrapper_args=wrapper_args):
-            yield at_cwd(operand, executable=True) if operand is not None else None
+            yield at_cwd(operand, file_operand=True) if operand is not None else None
         return
     if name not in _JS_INTERPRETER:
         if wrapper_args:
@@ -2672,14 +2668,14 @@ def _launch_operands(
         if arg in {"-W", "-X", "--port", "--inspect-port"}:
             next(args, None)
         elif arg in {"-r", "--require", "--import", "--"}:
-            yield at_cwd(next(args, ""), executable=True)
+            yield at_cwd(next(args, ""), file_operand=True)
             if arg == "--":
                 return
         elif wrapper_args and arg.startswith("--entry="):
-            yield at_cwd(arg.partition("=")[2], executable=True)
+            yield at_cwd(arg.partition("=")[2], file_operand=True)
         elif not arg.startswith("-"):
             # An interpreter runs the script, not its trailing arguments.
-            yield at_cwd(arg, executable=True)
+            yield at_cwd(arg, file_operand=True)
             return
 
 
@@ -2735,6 +2731,7 @@ def _watch(
     codex_cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
     codex_environ: Mapping[str, str] | None = None,
     observe_named: bool = False,
+    mcp_slot: str | None = None, mcp_case_insensitive: bool = False,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     """Separate producer shapes from dependency observations; keep unknowns alongside path hits."""
     recognized: list[tuple[str, str]] = []
@@ -2777,7 +2774,17 @@ def _watch(
         return recognized, pointed
     omp = role == "omp-mcp"
     document = _toml_document(raw) if role == "codex-mcp" else _json_document(raw, omp=omp)
+    if mcp_case_insensitive:
+        aliases = [key for key in document if key.casefold() == "mcpservers"]
+        if len(aliases) > 1:
+            _fail("invalid-config", "the selected MCP document has ambiguous server tables")
+        if aliases:
+            document["mcpServers"] = document[aliases[0]]
+        if mcp_slot is not None:
+            mcp_slot = mcp_slot.casefold()
     for key, entry in _servers(document, omp=omp).items():
+        if mcp_slot is not None and (key.casefold() if mcp_case_insensitive else key) != mcp_slot:
+            continue
         if not isinstance(entry, Mapping):
             continue
         plain = _plain(entry)
@@ -2792,6 +2799,7 @@ def _watch(
                 (observation.cwds, False),
                 (observation.claude_cwds, True),
                 (observation.cursor_cwds, True),
+                (observation.gemini_cwds, True),
             ):
                 if cwds is None:
                     continue
@@ -3151,12 +3159,18 @@ def _classify_file(
     acl_digest = None
     if os.name == "nt" and writable and whole_file_writable:
         try:
-            acl_digest = windows_permissions.digest(windows_permissions.capture(path))
-        except (ContractError, OSError):
+            raw_permissions = windows_permissions.capture(path)
+            windows_permissions.require_private_file_replay(raw_permissions)
+            acl_digest = windows_permissions.digest(raw_permissions)
+        except (ContractError, OSError) as error:
+            privacy = getattr(error, "code", None) == windows_permissions.WINDOWS_STAGE_PRIVACY_CODE
             errors.append({
                 "path": str(path),
-                "code": "windows-permissions-unproven",
-                "reason": "Windows owner, group and DACL could not be verified; preserve this file.",
+                "code": windows_permissions.WINDOWS_STAGE_PRIVACY_CODE if privacy else "windows-permissions-unproven",
+                "reason": (
+                    windows_permissions.WINDOWS_STAGE_PRIVACY_REASON if privacy else
+                    "Windows owner, group and DACL could not be verified; preserve this file."
+                ),
             })
     items = []
     for entry, launcher in sorted(shown.items()):
@@ -3457,7 +3471,9 @@ def render_candidates(report: Mapping[str, Any], *, purpose: str) -> dict[str, A
             "reason": "A selected path could not be inspected safely.",
             "guidance": "Do not delete this entry by name.",
         })
-    if purpose in {"reset", "upgrade"} and at_risk and stop:
+    if stop and any(error.get("code") == windows_permissions.WINDOWS_STAGE_PRIVACY_CODE for error in errors):
+        reason = windows_permissions.WINDOWS_STAGE_PRIVACY_REASON
+    elif purpose in {"reset", "upgrade"} and at_risk and stop:
         reason = "An unproven entry points at a retiring or missing launcher."
     elif drifted and stop:
         reason = "The inspected file changed before a candidate was sealed."
@@ -3991,6 +4007,7 @@ def apply_candidate(
             native_options.update(posix_owner=tuple(binding["posix_owner"]), on_commit=on_commit)
         if metadata_options:
             native_options.update(metadata_options)
+        if metadata_options or os.name == "nt":
             guard = "before_withdrawal" if action == "remove-file" else "before_publish"
             native_options[guard] = lambda: _verified_backup(binding, vault, target)
         if action == "remove-file":
@@ -4198,7 +4215,7 @@ def restore_candidate(
     metadata_options = _native_file_write_options(payload)
     native_options.update(metadata_options)
     original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"])
-    if metadata_options:
+    if metadata_options or os.name == "nt":
         def recheck_original() -> None:
             _verified_backup(payload, vault, allowed)
             if before_publish is not None:

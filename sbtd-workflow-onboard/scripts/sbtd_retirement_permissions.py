@@ -65,6 +65,12 @@ _FILE_ATTRIBUTES = (
     | stat.FILE_ATTRIBUTE_ARCHIVE | stat.FILE_ATTRIBUTE_NORMAL | stat.FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
 )
 
+WINDOWS_STAGE_PRIVACY_CODE = "windows-staging-privacy-unproven"
+WINDOWS_STAGE_PRIVACY_REASON = "Windows staging privacy cannot be proved; preserve the originals and use a disjoint plan."
+_STAGED_METADATA_ACCESS = _READ_ATTRIBUTES | _READ_CONTROL | 0x00100000  # SYNCHRONIZE
+_DescriptorParts = tuple[int, bytes, bytes, bytes]
+_StagePrincipals = tuple[bytes, frozenset[bytes]]
+
 
 def _unproved(message: str) -> NoReturn:
     raise ContractError("permissions-unproven", message, exit_code=3)
@@ -150,14 +156,53 @@ def _pack_file_permissions(attributes: int, descriptor: bytes) -> bytes:
     return _FILE_PERMISSION_HEADER.pack(_FILE_PERMISSION_TAG, attributes) + descriptor
 
 
-def _file_permission_parts(raw: bytes) -> tuple[int, bytes]:
+def _file_permission_parts(raw: bytes, *, private_replay: bool = False) -> tuple[int, bytes]:
     if not isinstance(raw, bytes) or not raw.startswith(_FILE_PERMISSION_TAG):
         _unproved("Windows retirement evidence does not bind native file attributes")
     if len(raw) < _FILE_PERMISSION_HEADER.size:
         _unproved("Windows native file permission evidence is truncated")
     _, attributes = _FILE_PERMISSION_HEADER.unpack_from(raw)
     _require_file_attributes(attributes)
-    return attributes, _pack(*_parts(raw[_FILE_PERMISSION_HEADER.size:]))
+    parts = _parts(raw[_FILE_PERMISSION_HEADER.size:])
+    if private_replay:
+        _require_private_replay_acl(parts)
+    return attributes, _pack(*parts)
+
+
+def _stage_principals() -> _StagePrincipals:
+    from sbtd_migration_files import _win32 as privacy_api, _win32_well_known_sids
+
+    if os.name != "nt":
+        _unproved("native Windows staging privacy is unavailable on this platform")
+    try:
+        with _current_user_sid() as user, _win32_well_known_sids() as trusted:
+            length = privacy_api().GetLengthSid
+            owner = ctypes.string_at(user, length(user))
+            return owner, frozenset((owner, *(ctypes.string_at(sid, length(sid)) for sid in trusted)))
+    except (OSError, ctypes.ArgumentError):
+        raise ContractError(WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON) from None
+
+
+def _require_private_replay_acl(parts: _DescriptorParts, principals: _StagePrincipals | None = None) -> None:
+    user, trusted = _stage_principals() if principals is None else principals
+    _, owner, _, acl = parts
+    if owner != user:
+        raise ContractError(WINDOWS_STAGE_PRIVACY_CODE, "Windows file owner cannot be replayed while keeping staging private")
+    cursor = _ACL.size
+    while cursor < len(acl):
+        kind, _, size = _ACE.unpack_from(acl, cursor)
+        end = cursor + size
+        mask, = struct.unpack_from("<I", acl, cursor + _ACE.size)
+        # Never infer safety from deny ordering or the parent directory.
+        # Inherit-only grants can reach a child in a staged directory tree.
+        if kind == 0 and mask & ~_STAGED_METADATA_ACCESS and acl[cursor + 8:end] not in trusted:
+            raise ContractError(WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON)
+        cursor = end
+
+
+def require_private_file_replay(raw: bytes) -> None:
+    """Prove the captured file DACL cannot expose staged content or let others alter it."""
+    _file_permission_parts(raw, private_replay=True)
 
 
 def digest(raw: bytes) -> str:
@@ -396,16 +441,12 @@ def _apply_permissions(handle: int, fd: int, raw: bytes) -> None:
 def _replay_descriptor(handle: int, raw: bytes) -> None:
     """Replay on an unpublished, operation-owned candidate only."""
     desired = _parts(raw)
+    _require_private_replay_acl(desired)
     control, owner, group, acl = desired
     current = _read_handle_parts(handle)
     api = _win32()
-    # Successful replay on a privileged runner does not prove ordinary authority.
-    try:
-        with _current_user_sid() as user:
-            matches_user = api.EqualSid(user, owner)
-    except OSError:
-        _unproved("Windows current user could not be identified for permission replay")
-    if not matches_user or owner != current[1]:
+    # A successful security write on a privileged runner is not ordinary replay.
+    if owner != current[1]:
         _unproved("Windows file owner cannot be replayed within current user authority")
     if current == desired:
         return
@@ -439,7 +480,7 @@ def _verify_staged(staged: Path, raw: bytes) -> None:
 
 def stage_permissions(staged: Path, raw: bytes) -> None:
     """Apply and verify permissions on a caller-owned, private empty file."""
-    attributes, descriptor = _file_permission_parts(raw)
+    attributes, descriptor = _file_permission_parts(raw, private_replay=True)
     with _file(staged, _GENERIC_WRITE | _WRITE_DAC | _WRITE_OWNER) as (handle, fd):
         _apply_permissions(handle, fd, descriptor)
         _set_file_attributes(handle, attributes)

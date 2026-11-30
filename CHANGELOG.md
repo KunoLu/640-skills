@@ -30,6 +30,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Regenerate migration plans that contain retired operations. Historical `verify` requires a signed hop from the exact predecessor to the executing successor (`version-conflict` otherwise). It reports byte or trusted permission drift per resource without rerunning smoke or authorizing writes. Matching bytes alone do not prove unchanged permissions.
 - Fresh deployment and reconciliation use a local, read-only `check-projects` and recheck the sealed write targets. For a migration awaiting separate cleanup, this check recognizes only the `.trellis` tree bound to the selected project by its manifest and successful apply receipt. It does not prove business API, host or model acceptance.
 - Recovery no longer deletes or overwrites a file solely because current-state reconciliation found the expected bytes. It preserves that file without invalidating independently proven writes.
+- Windows retirement preview now also requires proof that staged contents remain private until publication, not just that the original access descriptor can be restored.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

@@ -304,9 +304,13 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_versioned_cleanup_refuses_unproven_linux_metadata(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True)
 
+    @unittest.skipUnless(os.name == "nt", "Windows native tree staging privacy")
+    def test_windows_versioned_cleanup_withholds_confirmation_for_nonprivate_tree(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, check_windows_privacy=True)
+
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
-        check_no_touch: bool = False,
+        check_no_touch: bool = False, check_windows_privacy: bool = False,
     ) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
@@ -546,6 +550,25 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertIn("cleanup_transition", preview["migration"], preview)
                     self.assertIn("before removal", preview["reason"])
                     proof = preview["migration"]["cleanup_transition"]
+                    if check_windows_privacy:
+                        from tests.test_sbtd_retirement import native_file_acl
+
+                        member = built["roots"][1] / ".trellis/workspace/dev01/journal-1.md"
+                        acl = native_file_acl(member, world_rights="ReadData")
+                        baseline = snapshot(base)
+                        with mock.patch("sbtd_cleanup_upgrade.cleanup_transition_gate") as gate:
+                            for consent, args in (
+                                (None, hop),
+                                (historical["verification_id"], [*hop, "--confirm-cleanup-transition", proof["transition_id"]]),
+                            ):
+                                code, refused = cleanup(checked_path, consent, *args)
+                                self.assertEqual((code, refused["status"], refused["migration"]), (2, "blocked", {}), refused)
+                                self.assertIn("staging privacy", refused["reason"])
+                        gate.assert_not_called()
+                        self.assertEqual(snapshot(base), baseline)
+                        self.assertEqual(native_file_acl(member), acl)
+                        self.assertTrue(all(path.is_dir() for path in cleanup_targets))
+                        return
                     declared = proof["payload"]
                     self.assertEqual(declared["before"], {"path": str(installed), "state": old_package})
                     self.assertEqual(declared["after"], {"path": str(installed), "state": installed_after})

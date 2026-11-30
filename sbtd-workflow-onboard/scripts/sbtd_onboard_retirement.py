@@ -286,18 +286,22 @@ def _onboard_retirement_view(
     return report, view, paths
 
 
-def require_reset_launcher_dependencies_clear(target: Path, *, selections, home: Path, environ, bindings=None) -> None:
+def require_reset_launcher_dependencies_clear(
+    target: Path, *, selections, home: Path, environ, bindings=None, ordinary_skill_links=None,
+) -> None:
     """Observe only selected registrations, for one live withdrawal. Not a cross-process CAS."""
-    if bindings is not None:
+    link = (ordinary_skill_links or {}).get(str(target))
+    if link is not None:
+        _require_same_observation(link, _lstat(_canonical(target.parent) / target.name))
+    elif bindings is not None:
         from sbtd_launcher_retirement import require_launcher_retirements
 
         require_launcher_retirements(bindings, target=target, environ=environ)
         if any(row["target"] == str(target) for row in bindings):
             return
     from sbtd_cleanup_legacy import _retirement
-    launchers = live_launchers(target)
-
-    if not target.is_dir():
+    launchers = () if link is not None else live_launchers(target)
+    if link is None and not target.is_dir():
         return
     host = selections["host"]
     live_launcher = bool(launchers)
@@ -329,6 +333,8 @@ def require_reset_launcher_dependencies_clear(target: Path, *, selections, home:
         for item in report["items"]
     ):
         raise ContractError("launcher-dependency", "a selected registration still depends on a legacy launcher in this Skill; preview reset again")
+    if link is not None:
+        _require_same_observation(link, _lstat(_canonical(target.parent) / target.name))
 
 
 def _rootless_codex_check_configs(home: Path, environ: Mapping[str, str]):
@@ -402,7 +408,23 @@ def preview(
             for target in (*directories, *write_targets.values())
         ):
             raise ValueError("retirement backup root overlaps an installation target")
-        live = {str(path) for target in directories for path in live_launchers(target)} if withdrawing else set()
+        ordinary_skill_links = {}
+        if action == "reset" and not (
+            retirement_only or pairs or selected_domains or vault or getattr(args, "confirm_retirement", None)
+        ):
+            for index in write_targets:
+                op = operations[index]
+                if op.kind != "dir" or op.target.name.casefold() == "sbtd-workflow-onboard":
+                    continue
+                info = _lstat(_canonical(op.target.parent) / op.target.name)
+                if info is not None and info.st_ino and stat.S_ISLNK(info.st_mode):
+                    ordinary_skill_links[str(op.target)] = info
+        live = {
+            str(path) for target in directories if str(target) not in ordinary_skill_links
+            for path in live_launchers(target)
+        } if withdrawing else set()
+        if live and ordinary_skill_links:
+            raise ContractError("launcher-scope-unproven", "a linked Skill is not eligible for a combined launcher withdrawal")
         physical_projects = bool(retirement_only or pairs or selected_domains or live or getattr(args, "confirm_retirement", None))
         selected_projects = []
         if host is not None or include_rules or withdrawing:
@@ -462,8 +484,7 @@ def preview(
             for target in directories
             for name in sorted(watched_files)
             if action == "reset" and (
-                path_contains(Path(name).resolve(), target)
-                or name == str(menu_target) and path_contains(Path(name), target)
+                path_contains(Path(name), target) or path_contains(Path(name).resolve(), target)
             )
         ]
         fences = {
@@ -609,6 +630,8 @@ def preview(
                 "Keep the original files. Review the selected scope and overlap first; for unproven "
                 "retirement provide the matching trusted write receipt in a private vault, then preview again."
             )
+        if ordinary_skill_links:
+            inputs["ordinary_skill_links"] = ordinary_skill_links
         execution = (inputs, retirement_id) if action == "reset" and not stop else None
         return public, execution, suppressed
     except (ContractError, ValueError, OSError, RuntimeError) as error:

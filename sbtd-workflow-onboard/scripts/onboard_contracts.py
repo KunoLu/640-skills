@@ -131,15 +131,29 @@ def _archived_skill_source(package: Path, name: str) -> Path:
     return package if name == "sbtd-workflow-onboard" else package / "templates" / "skills" / name
 
 
+def _archived_installation_target_covered(payload: Mapping[str, Any], target: Path) -> bool:
+    # Only the original plan supplies historical scope, not a current alias.
+    covering = [
+        root for scope in payload["shared_roots"]
+        if target.is_relative_to(root := Path(scope["path"]))
+    ]
+    return len(covering) == 1 and target != covering[0]
+
+
 def _archived_skills_root(payload: Mapping[str, Any], targets: set[Path]) -> Path | None:
     logical_roots = {
         Path(scope["path"] if scope["kind"] == "skills" else scope["skills_root"])
         for scope in payload["shared_roots"]
         if scope["kind"] == "skills" or "skills_root" in scope
     }
-    parents = {target.parent for target in targets}
-    roots = logical_roots or parents
-    if len(roots) > 1 or not parents <= roots:
+    # A successor could carry an old retirement namespace and install under
+    # a different covering HOME without adding a second logical Skills root.
+    roots = (logical_roots - _archived_coalesced_skills_roots(payload)) | {
+        target.parent for target in targets
+    }
+    if len(roots) > 1 or any(
+        not _archived_installation_target_covered(payload, target) for target in targets
+    ):
         _fail("semantic-violation", "the archived installation targets do not bind one Skills root")
     return next(iter(roots), None)
 
@@ -161,6 +175,9 @@ def _archived_coalesced_skills_roots(payload: Mapping[str, Any]) -> set[Path]:
         and op["ownership"]["kind"] == "skill-identity"
         if (target := Path(op["target"])).parent in recorded
         and target.name == op["ownership"]["name"]
+        and target.name in {"trellis-channel", "trellis-workflow"}
+        and op["ownership"]["reference"]["path"] == op["target"]
+        and op["before_requirement"] == {"kind": "state", "state": op["ownership"]["reference"]["state"]}
     }
 
 
@@ -201,10 +218,9 @@ def archived_installation_references(
     omp_homes = {
         Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
     }
-    # rc.2 kept the first shared root at a physical path. An explicit agent
-    # directory could live under Codex HOME, and its rules target was resolved
-    # before sealing. Recognize only a sealed copy, never a live alias.
-    mirror_homes = omp_homes or {codex_home}
+    # rc.2 resolved the mirror file before sealing, so it could reside under
+    # Codex HOME even while the logical OMP root was separately recorded.
+    mirror_homes = omp_homes | {codex_home}
     coalesced_homes = {
         Path(scope["path"]) for scope in payload["shared_roots"] if scope["kind"] == "codex-home"
     } | _archived_coalesced_skills_roots(payload)
@@ -213,8 +229,11 @@ def archived_installation_references(
     }
     mirrors = declared_rules - {codex_rules}
     if codex_rules not in declared_rules or len(mirrors) > 1 or any(
-        not any(target != home and target.is_relative_to(home) for home in mirror_homes)
-        and not (target == target.with_name("AGENTS.md") and target.parent.parent in coalesced_homes)
+        not _archived_installation_target_covered(payload, target)
+        or (
+            not any(target != home and target.is_relative_to(home) for home in mirror_homes)
+            and not (target == target.with_name("AGENTS.md") and target.parent.parent in coalesced_homes)
+        )
         for target in mirrors
     ):
         _fail("semantic-violation", "the complete archived global rules set is missing or altered")
@@ -272,7 +291,10 @@ def archived_onboard_self_installation(payload: Mapping[str, Any]) -> dict[str, 
     target = root / name
     policy = archived_graft_policy_for(payload)
     state = _ARCHIVED_SKILL_TREES.get(name)
-    if state is None or str(target) != str(Path(policy["path"]).parents[1]) or target in copies:
+    if (
+        state is None or str(target) != str(Path(policy["path"]).parents[1])
+        or target in copies or not _archived_installation_target_covered(payload, target)
+    ):
         return None
     return {
         "path": str(target), "state": {"type": "directory", "checksum": state},

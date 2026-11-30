@@ -1885,7 +1885,7 @@ class RetirementProofTests(unittest.TestCase):
         self.assertEqual(render_candidates(report, purpose="cleanup")["candidates"], [])
         self.assertEqual(agents.read_bytes(), altered)
 
-        ambiguous = live + b" See `<!-- graft:start -->` in the guide.\n"
+        ambiguous = altered.replace(b"\n\n", b"\n\nSee `<!-- graft:start -->` in the guide.\n", 1)
         agents.write_bytes(ambiguous)
         receipt = self._evidence(_result(
             str(agents), "markdown", "graft-agents", before, snapshot(agents), {"path": str(original), "state": before},
@@ -2744,13 +2744,19 @@ class RetirementProofTests(unittest.TestCase):
         change = f'{cd} "{self.launcher.parent}" && '
         missing = self.home / "unrelated-missing" / self.launcher.name
         unknown = 'python "${UNBOUND_LAUNCHER}"'
+        ordinary = self.home / "ordinary.py"
+        ordinary.write_bytes(b"# Inert fixture; never executed\n")
         cases = [
             ("relative-after-cd", change + f'python "{self.launcher.name}"', True, None),
+            ("ordinary-absolute-after-cd", change + f'python "{ordinary}"', False, None),
             ("missing-plus-unknown", f'python "{missing}" {separator} {unknown}', True, None),
             ("known-plus-unknown", f'python "{self.launcher}" {separator} {unknown}', True, self.launcher),
             ("literal-after-cd", change + f'echo "{self.launcher.name}"', False, None),
         ]
         if os.name == "posix":
+            alias = self.home / "worker.py"
+            alias.symlink_to(self.launcher)
+            cases.append(("bare-alias-after-cd", f'cd "{alias.parent}" && python "{alias.name}"', True, None))
             cases.extend((
                 ("relative-in-brace-group", "{ " + change + f'python "{self.launcher.name}"; ' + "}", True, None),
                 ("literal-in-brace-group", "{ echo " + f'"{self.launcher.name}"; ' + "}", False, None),
@@ -2788,13 +2794,15 @@ class RetirementProofTests(unittest.TestCase):
         config = self.home / "mcp.json"
         project = self.home / "project"
         project.mkdir()
+        ordinary = project / "ordinary.py"
+        ordinary.write_bytes(b"# Inert fixture; never executed\n")
         selections = {**self._select(config), "omp_environ": {"HOME": str(self.home)}}
         selections["configs"][0]["omp_cwds"] = [str(project)]
         with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
             for command, blocked in (
                 (f'if true; then python "{self.launcher.name}"; fi', True),
                 (f'if true; then echo "{self.launcher.name}"; fi', False),
-                ("if true; then python ordinary.py; fi", False),
+                (f'if true; then python "{ordinary}"; fi', False),
             ):
                 with self.subTest(command=command):
                     raw = self._write(config, {"mcpServers": {"wrapper": {"command": "sh", "args": ["-c", command]}}})

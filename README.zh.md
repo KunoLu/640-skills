@@ -366,6 +366,8 @@ OMP 部署也接受由绑定的成功迁移回执及完整原件证明的配置�
 
 Linux 独立退役也会保留带扩展 POSIX 访问 ACL 的注册文件。仅凭文件模式位不能保全指定用户或组的授权。这是逐文件检查，不禁止退役普通文件。
 
+在 Windows 上，若无法证明文件或目录树的暂存内容在发布前始终私密，预览不签发确认，原件保留。不要为了让计划通过而删改原件权限。
+
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

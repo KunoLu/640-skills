@@ -85,7 +85,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
@@ -100,7 +100,9 @@ from sbtd_migration_files import (
     _hash_stream,
     _lstat,
     _require_plain_linux_file_acl,
+    _require_plain_posix_permissions,
     _require_same_observation,
+    _snapshot_darwin_file_provenance,
     backup_reference,
     directory_snapshot,
     install_reference,
@@ -140,11 +142,18 @@ RECOVERY_RECEIPT_SCHEMA = "upgrade-recovery-receipt"
 _HEX = frozenset("0123456789abcdef")
 _ABSENT = {"type": "absent", "checksum": None}
 _STATE_TYPES = ("absent", "file", "directory")
-_RETIREMENT_WRITES = ("succeeded", "skipped-complete")
+_RETIREMENT_WRITES = ("succeeded", "reconciled", "skipped-complete")
 _POSIX_OWNER = "posix_owner"
 _POSIX_OWNER_AFTER = "posix_owner_after"
 _WINDOWS_ACL = "windows_acl_digest"
 _WINDOWS_ACL_AFTER = "windows_acl_digest_after"
+_DARWIN_PROVENANCE = "darwin_provenance"
+_DARWIN_PROVENANCE_AFTER = "darwin_provenance_after"
+_RETIREMENT_ACCESS = (
+    (_WINDOWS_ACL, _WINDOWS_ACL_AFTER),
+    (_POSIX_OWNER, _POSIX_OWNER_AFTER),
+    (_DARWIN_PROVENANCE, _DARWIN_PROVENANCE_AFTER),
+)
 _RESOURCE_KINDS = ("skill", "agents", "mcp", "shell", "retirement")
 _CLASSIFICATIONS = (
     "missing",
@@ -257,6 +266,9 @@ def _validate_file_permission_fields(row: Mapping[str, Any], what: str) -> None:
             continue
         if not isinstance(owner, list) or len(owner) != 2 or any(type(value) is not int or value < 0 for value in owner):
             _fail("invalid-document", f"{what} POSIX owner and group must be a pair of IDs")
+    for key in (_DARWIN_PROVENANCE, _DARWIN_PROVENANCE_AFTER):
+        if row.get(key) is not None:
+            _expect_hex(row[key], f"{what} Darwin provenance")
 
 
 def _expect_file_identity(value: Any) -> list[int] | str:
@@ -651,6 +663,10 @@ def _validate_step(step: Any, what: str) -> dict[str, Any]:
             f"{what} expected_current must describe the batch outcome",
         )
     _validate_file_permission_fields(row, what)
+    if row.get("kind") == "retirement" and row["status"] == "actionable" and sys.platform == "darwin" and (
+        {_DARWIN_PROVENANCE, _DARWIN_PROVENANCE_AFTER} - row.keys()
+    ):
+        _fail("darwin-metadata-unrecorded", "Darwin recovery requires the sealed original's native metadata")
     if row.get("kind") == "retirement" and row["status"] == "actionable" and expected["type"] == "file":
         _expect_file_identity(row.get("expected_file_identity"))
     return row
@@ -1204,6 +1220,35 @@ def _require_upgrade_withdrawal_clear(
     )
 
 
+def _lock_upgrade_retirement_dependencies(
+    payload: Mapping[str, Any], targets: set[str], gates: ExitStack,
+) -> None:
+    bindings = payload.get("graftRetirement", {}).get("launcher_bindings", ())
+    plan_refs = {
+        reference["path"]: reference
+        for binding in bindings if binding["target"] in targets
+        for domain in binding["domains"] if (retirement := domain["retirement"]) is not None
+        for reference in (retirement["plan_ref"],)
+    }
+    if not plan_refs:
+        return
+    from sbtd_cleanup_legacy import _bound_cleanup_artifact, _cleanup_execution_lock, _require_open_execution, _rollback_key
+
+    keys: set[tuple[str, str]] = set()
+    for name, reference in plan_refs.items():
+        path = Path(name)
+        vault = require_private_directory(path.parent)
+        plan, actual = _bound_cleanup_artifact(path, vault, "plan")
+        if actual != reference or plan["payload"].get("purpose") != "retirement-reset":
+            _fail("binding-violation", "the bound launcher retirement plan changed before locking")
+        keys.add((str(vault), _rollback_key(plan)))
+    # Rollback uses the reset scope key, which need not equal the plan ID.
+    for name, key in sorted(keys):
+        vault = Path(name)
+        gates.enter_context(_cleanup_execution_lock(vault, key))
+        _require_open_execution(vault, key)
+
+
 def _check_decisions(payload: Mapping[str, Any]) -> None:
     decisions = _scope_decisions(payload["scope"])
     for resource in payload["resources"]:
@@ -1402,36 +1447,100 @@ def _upgrade_object_identity(info: os.stat_result | None) -> str | None:
 
 def _read_upgrade_commit(
     vault: Path, plan_id: str, row: Mapping[str, Any], intent: Mapping[str, Any],
-) -> dict[str, Any] | None:
+    *, permissions: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     if "attempt_id" not in row:
         return None
     path = _upgrade_commit_path(_upgrade_intent_path(vault, plan_id, row))
     if _lstat(path) is None:
         return None
+    require_private_directory(path.parent)
+    if os.name == "nt":
+        _assert_private_upgrade_original(path)
     proof = _load_document_file(path)
-    if proof.get("schema_version") != 1 or proof.get("intent_id") != _digest(intent):
-        _fail("intent-mismatch", "a write completion proof does not match its attempt")
-    if row["kind"] == "retirement" and (
-        row["mutated"] is not True or row.get("mechanical_after") != intent["mechanical_desired"]
+    if (
+        set(proof) - {"schema_version", "intent_id", "identity", "created_parents", "disposal_failure"}
+        or type(proof.get("schema_version")) is not int or proof["schema_version"] != 1
+        or proof.get("intent_id") != _digest(intent)
     ):
-        return None
-    identity = _expect_hex(proof.get("identity"), "committed object identity")
+        _fail("intent-mismatch", "a write completion proof does not match its attempt")
+    if row["result"] != "pending" and (
+        row["mutated"] is not True or row["mechanical_after"] != intent["mechanical_desired"]
+    ):
+        _fail("receipt-mismatch", "an unwritten upgrade row has a publication witness")
+    if not _matches_binding(row, {
+        key: intent[key] for key in ("target", "before", "desired", "mechanical_before", "backup_ref", "attempt_id")
+    }) or ("commit_identity" in row and row["commit_identity"] != proof.get("identity")):
+        _fail("intent-mismatch", "an upgrade publication contradicts its checkpoint or receipt")
+    identity = (
+        _digest(None) if intent["mechanical_desired"]["type"] == "absent"
+        else _expect_hex(proof.get("identity"), "committed object identity")
+    )
+    if identity != proof.get("identity") or (
+        intent["mechanical_desired"]["type"] == "absent" and row["kind"] != "retirement"
+    ):
+        _fail("intent-mismatch", "an upgrade withdrawal witness does not bind the absent endpoint")
+    parents = proof.get("created_parents")
+    if not isinstance(parents, list) or any(
+        Path(_expect_abs_path(parent, "created parent")) not in Path(row["target"]).parents for parent in parents
+    ):
+        _fail("intent-mismatch", "an upgrade publication has invalid created parents")
+    failure = proof.get("disposal_failure")
+    if failure is not None:
+        failure = _expect_mapping(failure, "upgrade disposal failure")
+        if (
+            failure.get("resource_id") != row["id"] or not isinstance(failure.get("code"), str)
+            or row["result"] == "failed" and row.get("reason") != failure["code"]
+        ):
+            _fail("intent-mismatch", "the disposal failure belongs to a different publication")
+    elif row["result"] == "failed":
+        # Older witnesses omit disposal details; failure is not clean disposal.
+        if not isinstance(row.get("reason"), str):
+            _fail("receipt-mismatch", "a failed upgrade outcome lacks its recorded reason")
+        failure = {"resource_id": row["id"], "code": row["reason"]}
     return {
-        **row, "result": "reconciled",
-        "after": intent["desired"], "mutated": True,
-        "mechanical_after": intent["mechanical_desired"], "reason": None,
-        "commit_identity": identity, "created_parents": proof["created_parents"],
-    }
+        **row, **permissions, "result": "failed" if failure else "reconciled",
+        "after": intent["desired"], "mutated": True, "mechanical_after": intent["mechanical_desired"],
+        "reason": None if failure is None else failure["code"],
+        "commit_identity": identity, "created_parents": parents,
+    }, failure
+
+
+def _require_upgrade_disposal(
+    failure: Mapping[str, Any], target: Path, vault: Path, plan_id: str,
+) -> None:
+    refs = failure.get("retained_refs")
+    if not isinstance(refs, list) or not refs:
+        _fail("state-conflict", "upgrade publication is verified but disposal requires manual reconciliation")
+    held = []
+    for item in refs:
+        ref = _expect_mapping(item, "retained upgrade reference")
+        path = Path(_expect_abs_path(ref.get("path"), "retained upgrade path"))
+        parts = relative_to_directory(path, target.parent)
+        if same_file_entry(path, target) or not parts or not parts[0].startswith(
+            (".sbtd-retirement-stage-", ".sbtd-migration-retired-", ".sbtd-migration-held-", ".sbtd-migration-stage-")
+        ):
+            _fail("receipt-mismatch", "a retained upgrade path is outside its staging scope")
+        if _lstat(_canonical(path)) is not None:
+            held.append(path)
+    if held:
+        _retain_preflight_error(
+            RetainedObjectError(*held), vault, "upgrade", plan_id=plan_id, resource_id=failure["resource_id"],
+        )
 
 
 def _observed_commit_identity(
-    target: Path, witness: os.stat_result | str, state: Mapping[str, Any], permissions: Mapping[str, Any],
+    target: Path, witness: os.stat_result | str | None, state: Mapping[str, Any], permissions: Mapping[str, Any],
 ) -> str | None:
+    if witness is None and (not permissions or state["type"] != "absent"):
+        return None
     try:
         if permissions:
             measured, access, identity = _observe_retirement_file(target)
             if measured != state or not _matches_binding(access, _expected_retirement_access(permissions, after=True)):
                 return None
+            if witness is None:
+                return _digest(None) if identity is None else None
             if not isinstance(witness, str):
                 # Check the whole observation during commit, but keep the
                 # recorded file identity stable across later in-place edits.
@@ -1916,6 +2025,11 @@ def plan_upgrade(
     _require_isolated_dependencies()
     root = None if package_root is None else Path(package_root)
     baseline, resources, domains, disclosure, config_paths = _derive_resources(sealed_scope, root, vault=vault)
+    if os.name == "nt":
+        from sbtd_retirement_permissions import WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON
+
+        if any(row.get("reason") == WINDOWS_STAGE_PRIVACY_REASON for row in disclosure["blocked"]):
+            _fail(WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON)
     if not resources and not _selects_supported_host(sealed_scope):
         _fail("invalid-scope", "the scope selects no resources")
     if paths_overlap(vault, Path(baseline["source"]["path"])):
@@ -2186,11 +2300,13 @@ def _apply_upgrade_local(
             identity = resource["details"]["identity_before"]
             owner = permissions.get(_POSIX_OWNER)
             _require_retirement_identity(target, identity, permissions["mode_before"], owner)
+            if _DARWIN_PROVENANCE in permissions:
+                _require_retirement_original_metadata(target, resource["before"], permissions)
             if owner is not None:
                 try:
                     preflight_posix_permissions(
                         target, tuple(owner), int(permissions["mode_before"], 8),
-                        require_plain_linux_acl=sys.platform.startswith("linux"),
+                        **_retirement_posix_options(permissions),
                     )
                 except RetainedObjectError as error:
                     _retain_preflight_error(error, vault, "upgrade", plan_id=plan_id, resource_id=resource["id"])
@@ -2211,8 +2327,7 @@ def _apply_upgrade_local(
                     or _posix_mode(destination) != permissions["mode_before"]
                 ):
                     _fail("state-conflict", "retirement bytes or permissions changed before preservation")
-                if sys.platform.startswith("linux"):
-                    _require_plain_linux_file_acl(destination)
+                _require_retirement_original_metadata(destination, resource["before"], permissions)
             if _WINDOWS_ACL in permissions:
                 from sbtd_migration_files import preflight_windows_permissions
                 from sbtd_retirement import retain_windows_permissions
@@ -2244,7 +2359,12 @@ def _apply_upgrade_local(
             **_result_row(action["resource"], "pending", None, action["backup_ref"], action["created_parents"]),
             "attempt_id": attempt_id,
         })
+    retirement_locks = ExitStack()
     try:
+        _lock_upgrade_retirement_dependencies(payload, {
+            action["resource"]["target"] for action in actions
+            if action["resource"]["kind"] == "skill" and action["mechanical_before"]["type"] == "directory"
+        }, retirement_locks)
         initial_payload = _receipt_payload(
             plan_id, payload, vault, previous_id, sequence, results, None, executor
         )
@@ -2361,7 +2481,7 @@ def _apply_upgrade_local(
                 failure = {"resource_id": resource["id"], "code": row["reason"]}
                 stopped = True
             witness = action.get("published")
-            if witness is not None and row["after"] == intent["desired"] and (
+            if "published" in action and row["after"] == intent["desired"] and (
                 row["mechanical_after"] == intent["mechanical_desired"]
             ) and _matches_binding(row, permissions):
                 identity = _observed_commit_identity(Path(resource["target"]), witness, intent["mechanical_desired"], permissions)
@@ -2369,11 +2489,10 @@ def _apply_upgrade_local(
                     _save_once(_upgrade_commit_path(intent_path), {
                         "schema_version": 1, "intent_id": _digest(intent), "identity": identity,
                         "created_parents": action["created_parents"],
+                        **({"disposal_failure": failure} if failure is not None else {}),
                     }, vault)
                     row["commit_identity"] = identity
-            if row["result"] == "succeeded" and intent["mechanical_desired"]["type"] != "absent" and (
-                "commit_identity" not in row
-            ):
+            if row["result"] == "succeeded" and "commit_identity" not in row:
                 row.update(result="failed", reason="state-conflict")
                 failure = {"resource_id": resource["id"], "code": "state-conflict"}
                 stopped = True
@@ -2404,6 +2523,8 @@ def _apply_upgrade_local(
             intent_prefix=f"intent-{plan_id[:16]}-",
             id_field="resource_id",
         ) from error
+    finally:
+        retirement_locks.close()
     return document
 
 
@@ -2593,10 +2714,15 @@ def _reconcile_resource(
         _check_retirement_row(resource, prior, intent, permissions)
         _check_retirement_original(resource, intent["backup_ref"], vault, plan_id, permissions)
     if prior is not None and prior.get("result") in _COMPLETED_TOKENS:
-        if permissions and not _retirement_permissions_match(
-            target, live, permissions, after=True,
-        ):
-            _fail("state-conflict", "completed retirement permissions changed before retry")
+        if permissions:
+            measured, access, identity = _observe_retirement_file(target)
+            if measured != live or not _matches_binding(access, _expected_retirement_access(permissions, after=True)):
+                _fail("state-conflict", "completed retirement permissions changed before retry")
+            if (recorded := prior.get("commit_identity")) is not None and (
+                _digest(identity) != recorded
+                or _read_upgrade_commit(vault, plan_id, prior, intent, permissions=permissions) is None
+            ):
+                _fail("state-conflict", "completed retirement no longer matches its native publication")
         backup = prior.get("backup_ref")
         if not permissions and backup is not None and snapshot(Path(backup["path"])) != backup["state"]:
             _fail("preservation-failed", "an original backup changed before retry", exit_code=3)
@@ -2622,24 +2748,32 @@ def _reconcile_resource(
             "desired"
         ) != resource["desired"]:
             _fail("corrupt-evidence", "a vault intent contradicts the sealed plan")
+        if prior is not None and (prior["result"] == "pending" or prior.get("commit_identity") is not None):
+            proof = _read_upgrade_commit(vault, plan_id, prior, intent, permissions=permissions)
+            if proof is not None:
+                recorded, disposal = proof
+                if permissions:
+                    checked, access, file_identity = _observe_retirement_file(target)
+                    actual_identity = (
+                        _digest(file_identity) if checked["type"] == "absent" or file_identity is not None else None
+                    )
+                    if checked != mechanical or not _matches_binding(access, _expected_retirement_access(permissions, after=True)):
+                        _fail("state-conflict", "the interrupted retirement's native permissions changed")
+                else:
+                    actual_identity = _upgrade_object_identity(_lstat(_canonical(target)))
+                if (
+                    live != resource["desired"] or mechanical != recorded["mechanical_after"]
+                    or actual_identity != recorded["commit_identity"]
+                ):
+                    _fail("state-conflict", "an interrupted target differs from its proven write outcome")
+                backup_ref = intent.get("backup_ref")
+                if not permissions and backup_ref is not None and snapshot(Path(backup_ref["path"])) != backup_ref["state"]:
+                    _fail("preservation-failed", "an original backup no longer matches its recorded state", exit_code=3)
+                if disposal is not None:
+                    _require_upgrade_disposal(disposal, target, vault, plan_id)
+                return {"verb": "record", "row": {**recorded, "result": "reconciled", "reason": None}}
         if live == resource["desired"]:
-            recorded = None
-            if prior is not None and not permissions:
-                if prior["result"] == "pending":
-                    recorded = _read_upgrade_commit(vault, plan_id, prior, intent)
-                elif prior.get("mutated") is True:
-                    recorded = {**prior, "result": "reconciled", "reason": None}
-            if recorded is None:
-                _fail("state-conflict", "an interrupted target has no proven write outcome")
-            identity = recorded.get("commit_identity")
-            if mechanical != recorded["mechanical_after"] or (
-                identity is not None and identity != _upgrade_object_identity(_lstat(_canonical(target)))
-            ):
-                _fail("state-conflict", "an interrupted target differs from its proven write outcome")
-            backup_ref = intent.get("backup_ref")
-            if backup_ref is not None and snapshot(Path(backup_ref["path"])) != backup_ref["state"]:
-                _fail("preservation-failed", "an original backup no longer matches its recorded state", exit_code=3)
-            return {"verb": "record", "row": recorded}
+            _fail("state-conflict", "an interrupted target has no proven write outcome")
         if live != resource["before"]:
             _fail(
                 "state-conflict",
@@ -2686,9 +2820,13 @@ def _observe_retirement_file(path: Path) -> tuple[dict[str, Any], dict[str, Any]
     access_key = _WINDOWS_ACL_AFTER if os.name == "nt" else _POSIX_OWNER_AFTER
     if before is None:
         _require_same_observation(before, _lstat(_canonical(target)))
-        return dict(_ABSENT), {"mode_after": None, access_key: None}, None
+        access = {"mode_after": None, access_key: None}
+        if sys.platform == "darwin":
+            access[_DARWIN_PROVENANCE_AFTER] = None
+        return dict(_ABSENT), access, None
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or (os.name != "nt" and not before.st_ino):
         _fail("unsafe-path", "the selected retirement target is not a singly linked regular file")
+    provenance = {}
     if os.name == "nt":
         from sbtd_migration_files import _windows_handle_checksum
         import sbtd_retirement_permissions as native
@@ -2709,7 +2847,9 @@ def _observe_retirement_file(path: Path) -> tuple[dict[str, Any], dict[str, Any]
                 info = os.fstat(handle.fileno())
                 _require_same_observation(before, info)
                 checksum = _hash_stream(handle)
-                if sys.platform.startswith("linux"):
+                if sys.platform == "darwin":
+                    provenance[_DARWIN_PROVENANCE_AFTER] = _require_plain_posix_permissions(handle.fileno(), info)
+                elif sys.platform.startswith("linux"):
                     _require_plain_linux_file_acl(target, info)
                 _require_same_observation(info, os.fstat(handle.fileno()))
                 _require_same_observation(info, _lstat(_canonical(target)))
@@ -2718,7 +2858,7 @@ def _observe_retirement_file(path: Path) -> tuple[dict[str, Any], dict[str, Any]
         identity = [info.st_dev, info.st_ino]
         value = [info.st_uid, info.st_gid]
     return {"type": "file", "checksum": checksum}, {
-        "mode_after": f"{stat.S_IMODE(info.st_mode):04o}", access_key: value,
+        "mode_after": f"{stat.S_IMODE(info.st_mode):04o}", access_key: value, **provenance,
     }, identity
 
 
@@ -2776,6 +2916,14 @@ def _retirement_binding(
             binding.update({_POSIX_OWNER: owner, _POSIX_OWNER_AFTER: owner if action == "edit" else None})
         elif not allow_unrecorded_posix:
             _fail("posix-ownership-unrecorded", "POSIX retirement requires a new plan recording owner and group")
+        if sys.platform == "darwin":
+            if _DARWIN_PROVENANCE in details:
+                mark = details[_DARWIN_PROVENANCE]
+                if mark is not None:
+                    _expect_hex(mark, "retirement Darwin provenance")
+                binding.update({_DARWIN_PROVENANCE: mark, _DARWIN_PROVENANCE_AFTER: mark if action == "edit" else None})
+            elif not allow_unrecorded_posix:
+                _fail("darwin-metadata-unrecorded", "Darwin retirement requires a plan with bound native file metadata")
     return binding
 
 
@@ -2802,8 +2950,8 @@ def _check_retirement_row(
         "backup_ref": intent["backup_ref"], "mechanical_before": intent["mechanical_before"],
     }):
         _fail("receipt-mismatch", "retirement outcome is not bound to its plan and intent")
-    if row["result"] == "reconciled" or row["result"] in _RETIREMENT_WRITES and (
-        row["mutated"] is not True
+    if row["result"] in _RETIREMENT_WRITES and (
+        row["mutated"] is not True or (row["result"] == "reconciled" and "commit_identity" not in row)
         or not _matches_binding(row, {"after": resource["desired"], "mechanical_after": resource["desired"], **binding})
     ):
         _fail("receipt-mismatch", "completed retirement lacks its sealed outcome")
@@ -2821,14 +2969,18 @@ def _windows_recovery_binding(step: Mapping[str, Any]) -> dict[str, Any]:
 def _recovery_permission_binding(step: Mapping[str, Any]) -> dict[str, Any]:
     if step.get("kind") != "retirement":
         return {}
-    return _windows_recovery_binding(step) or {
-        key: step[key] for key in ("mode_before", "mode_after", _POSIX_OWNER, _POSIX_OWNER_AFTER)
-    }
+    windows = _windows_recovery_binding(step)
+    if windows:
+        return windows
+    keys = ("mode_before", "mode_after", _POSIX_OWNER, _POSIX_OWNER_AFTER)
+    if sys.platform == "darwin":
+        keys += (_DARWIN_PROVENANCE, _DARWIN_PROVENANCE_AFTER)
+    return {key: step[key] for key in keys}
 
 
 def _expected_retirement_access(permissions: Mapping[str, Any], *, after: bool) -> dict[str, Any]:
     result = {"mode_after": permissions["mode_after" if after else "mode_before"]}
-    for before_key, after_key in ((_WINDOWS_ACL, _WINDOWS_ACL_AFTER), (_POSIX_OWNER, _POSIX_OWNER_AFTER)):
+    for before_key, after_key in _RETIREMENT_ACCESS:
         if before_key in permissions:
             result[after_key] = permissions[after_key if after else before_key]
     return result
@@ -2847,7 +2999,7 @@ def _retirement_permissions_match(
 def _record_retirement_access(
     row: dict[str, Any], after: Mapping[str, Any] | None, permissions: Mapping[str, Any],
 ) -> None:
-    for key in (_WINDOWS_ACL, _POSIX_OWNER):
+    for key, _ in _RETIREMENT_ACCESS:
         if key in permissions:
             row[key] = permissions[key]
     if not permissions or after is None:
@@ -2864,7 +3016,24 @@ def _record_retirement_access(
 def _retirement_permission_drift(row: Mapping[str, Any], permissions: Mapping[str, Any]) -> str:
     if _WINDOWS_ACL in permissions:
         return "windows-acl-drift"
+    if _DARWIN_PROVENANCE_AFTER in permissions and row.get(_DARWIN_PROVENANCE_AFTER) != permissions[_DARWIN_PROVENANCE_AFTER]:
+        return "darwin-metadata-drift"
     return "mode-drift" if row.get("mode_after") != permissions["mode_after"] else "posix-ownership-drift"
+
+
+def _retirement_posix_options(permissions: Mapping[str, Any]) -> dict[str, Any]:
+    if sys.platform.startswith("linux"):
+        return {"require_plain_linux_acl": True}
+    if _DARWIN_PROVENANCE in permissions:
+        return {"expected_darwin_provenance": (permissions[_DARWIN_PROVENANCE],)}
+    return {}
+
+
+def _require_retirement_original_metadata(path: Path, state: Mapping[str, Any], binding: Mapping[str, Any]) -> None:
+    if sys.platform.startswith("linux"):
+        _require_plain_linux_file_acl(path)
+    if _DARWIN_PROVENANCE in binding and _snapshot_darwin_file_provenance(path, state) != binding[_DARWIN_PROVENANCE]:
+        _fail("tree-permissions-unproven", "the retirement original's Darwin metadata differs from its sealed state")
 
 
 def _upgrade_original_path(vault: Path, plan_id: str, resource_id: str) -> Path:
@@ -2903,8 +3072,7 @@ def _check_retirement_original(
         _read_upgrade_acl(backup, vault, binding[_WINDOWS_ACL])
     if _retirement_file_state(path) != resource["before"] or _posix_mode(path) != binding["mode_before"]:
         _fail("preservation-failed", "retirement original bytes or mode changed", exit_code=3)
-    if sys.platform.startswith("linux"):
-        _require_plain_linux_file_acl(path)
+    _require_retirement_original_metadata(path, resource["before"], binding)
 
 
 def _removed_graft_operation(resource: Mapping[str, Any]) -> bool:
@@ -2933,12 +3101,13 @@ def _attributed_mutation(
     if "mode_before" in intent:
         if not action.get("mutation_started"):
             return False
-        if action.get("published") is not None:
+        if "published" in action:
             return True if "commit_identity" in row else None
         if row.get("mechanical_after") == intent["mechanical_before"] and (
             row.get("mode_after") == intent["mode_before"]
             and (_WINDOWS_ACL not in intent or row.get(_WINDOWS_ACL_AFTER) == intent[_WINDOWS_ACL])
             and (_POSIX_OWNER not in intent or row.get(_POSIX_OWNER_AFTER) == intent[_POSIX_OWNER])
+            and (_DARWIN_PROVENANCE not in intent or row.get(_DARWIN_PROVENANCE_AFTER) == intent[_DARWIN_PROVENANCE])
         ):
             try:
                 _require_retirement_identity(
@@ -2947,10 +3116,6 @@ def _attributed_mutation(
             except ContractError:
                 return None
             return False
-        if action.get("mutation_committed") and row.get("mechanical_after") == intent["mechanical_desired"] and _matches_binding(
-            row, _retirement_binding(action["resource"]),
-        ):
-            return True
         return None
     if not action.get("mutation_started"):
         return False
@@ -3001,12 +3166,21 @@ def _write_resource(
             }
         else:
             replay = {"posix_mode": int(mode_before, 8), "posix_owner": tuple(permissions[_POSIX_OWNER])}
-            if sys.platform.startswith("linux"):
-                guard["require_plain_linux_acl"] = True
+            guard.update(_retirement_posix_options(permissions))
+        preserve = None
+        if _DARWIN_PROVENANCE in permissions:
+            if backup_ref is None:
+                _fail("preservation-failed", "retirement requires its private original", exit_code=3)
+            preserve = partial(
+                _require_retirement_original_metadata, Path(backup_ref["path"]), expected, permissions,
+            )
         if sealed["details"].get("action") == "remove-file":
             mutation["mutation_started"] = True
-            remove_reference(target, expected, scope=scope, **guard)
-            mutation["mutation_committed"] = True
+            remove_reference(
+                target, expected, scope=scope, **guard,
+                before_withdrawal=preserve,
+                on_commit=lambda: mutation.update(published=None),
+            )
             return
         content = _hosts_module().render_resource(fresh, package_root=package_root)
         if not isinstance(content, (bytes, bytearray)):
@@ -3014,8 +3188,10 @@ def _write_resource(
         if _bytes_digest(bytes(content)) != sealed["desired"]["checksum"]:
             _fail("render-drift", "freshly rendered retirement content differs from the sealed desired state")
         mutation["mutation_started"] = True
-        write_file(target, bytes(content), expected, scope=scope, **guard, **replay,
-                   on_commit=lambda observation: mutation.update(published=observation))
+        write_file(
+            target, bytes(content), expected, scope=scope, **guard, **replay, before_publish=preserve,
+            on_commit=lambda observation: mutation.update(published=observation),
+        )
         return
     if _removed_graft_operation(sealed):
         _fail(
@@ -3237,7 +3413,10 @@ def verify_upgrade(
             for row in hosts_report.get("hosts", []) if isinstance(row, Mapping)
         )
     for resource in payload["resources"]:
-        row = _verify_resource(resource, receipt_rows.get(resource["id"]), proven=resource["id"] not in unverified)
+        row = _verify_resource(
+            resource, completed.get(resource["id"], receipt_rows.get(resource["id"])),
+            proven=resource["id"] not in unverified,
+        )
         resources.append(row)
         if row["result"] == "preserved":
             exceptions.append(row["id"])
@@ -3443,7 +3622,7 @@ def _verify_completed_retirements(
         resource["id"]: resource for resource in plan["payload"]["resources"]
         if resource["kind"] == "retirement" and resource["decision"] in _WRITABLE
         and (row := rows.get(resource["id"])) is not None and (
-            row["result"] in _RETIREMENT_WRITES or row["mutated"] is True and "commit_identity" in row
+            row["result"] in (*_RETIREMENT_WRITES, "pending") or row["mutated"] is True and "commit_identity" in row
         )
     }
     if receipt is None or not selected:
@@ -3455,12 +3634,18 @@ def _verify_completed_retirements(
         row = rows[identifier]
         binding = _retirement_binding(resource, allow_unrecorded_posix=True)
         intent = intents.get(identifier)
+        if row["result"] == "pending" and intent is None:
+            continue
         _check_retirement_intent(resource, intent, binding, plan["plan_id"])
         _check_retirement_row(resource, row, intent, binding)
-        if "commit_identity" in row:
-            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent)
-            if proof is None or not _matches_binding(row, {
-                "commit_identity": proof["commit_identity"], "after": resource["desired"],
+        if row["result"] == "pending" or "commit_identity" in row:
+            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent, permissions=binding)
+            if row["result"] == "pending":
+                if proof is None:
+                    continue
+                row = proof[0]
+            elif proof is None or not _matches_binding(row, {
+                "commit_identity": proof[0]["commit_identity"], "after": resource["desired"],
                 "mechanical_after": resource["desired"], **binding,
             }):
                 _fail("receipt-mismatch", "retirement outcome does not bind its verified publication")
@@ -3470,7 +3655,7 @@ def _verify_completed_retirements(
 
 
 def _verify_resource(
-    resource: Mapping[str, Any], receipt_row: dict[str, Any] | None, *, proven: bool = True,
+    resource: Mapping[str, Any], receipt_row: Mapping[str, Any] | None, *, proven: bool = True,
 ) -> dict[str, Any]:
     base = {
         "id": resource["id"],
@@ -3497,7 +3682,7 @@ def _verify_resource(
         target = Path(resource["target"])
         access = {}
         if permissions:
-            measured, access, _identity = _observe_retirement_file(target)
+            measured, access, identity = _observe_retirement_file(target)
         else:
             measured = _retirement_file_state(target) if resource["kind"] == "retirement" else _payload_state(target)
     except (ContractError, OSError) as error:
@@ -3522,10 +3707,16 @@ def _verify_resource(
     if result == "aligned" and permissions:
         if os.name == "posix" and _POSIX_OWNER not in permissions:
             reason, result = "posix-ownership-unrecorded", "blocked"
+        elif sys.platform == "darwin" and _DARWIN_PROVENANCE not in permissions:
+            reason, result = "darwin-metadata-unrecorded", "blocked"
         elif not _matches_binding(access, _expected_retirement_access(permissions, after=True)):
             reason = ("windows-permissions-drift" if _WINDOWS_ACL in permissions
                       else _retirement_permission_drift(access, permissions))
             result = "drift"
+        elif receipt_row is not None and (recorded := receipt_row.get("commit_identity")) is not None and (
+            (identity is None and measured["type"] != "absent") or _digest(identity) != recorded
+        ):
+            reason, result = "receipt-outcome-diverged", "drift"
     if (
         result == "aligned" and permissions and receipt_row is not None
         and receipt_row.get("result") == "failed" and receipt_row.get("commit_identity") is not None
@@ -3727,8 +3918,8 @@ def _authorize_recovery_evidence(
         ):
             _fail("receipt-mismatch", "a completed write does not match its intended canonical goal")
         if "commit_identity" in row:
-            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent)
-            if proof is None or proof["commit_identity"] != row["commit_identity"]:
+            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent, permissions=permissions)
+            if proof is None or proof[0]["commit_identity"] != row["commit_identity"]:
                 _fail("receipt-mismatch", "the receipt does not bind its write completion proof")
         initial = _digest([
             row["id"], resource["before"], resource["desired"], intent.get("backup_ref"), intent.get(_WINDOWS_ACL),
@@ -4041,9 +4232,9 @@ def _recovery_rows(
             permissions = _retirement_binding(resource)
             if permissions:
                 _check_retirement_intent(resource, intent, permissions, plan["plan_id"])
-            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent)
+            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent, permissions=permissions)
             if proof is not None:
-                rows.append(proof)
+                rows.append(proof[0])
                 continue
             measured = _retirement_file_state(target) if permissions else snapshot(target)
             if measured != intent["mechanical_before"] or (
@@ -4143,7 +4334,7 @@ def _plan_recovery(
         identity = row.get("commit_identity")
         if identity is not None:
             if retirement:
-                current_identity = _digest(observed_identity) if observed_identity is not None else None
+                current_identity = _digest(observed_identity) if live["type"] == "absent" or observed_identity is not None else None
             else:
                 current_identity = _upgrade_object_identity(observed)
         else:
@@ -4384,7 +4575,7 @@ def _apply_recovery_local(
             try:
                 preflight_posix_permissions(
                     Path(step["target"]), tuple(step[_POSIX_OWNER]), int(step["mode_before"], 8),
-                    require_plain_linux_acl=sys.platform.startswith("linux"),
+                    **_retirement_posix_options(step),
                 )
             except RetainedObjectError as error:
                 _retain_preflight_error(error, vault, "recovery", plan_id=payload["plan_id"],
@@ -4796,14 +4987,13 @@ def _execute_step(
     elif step.get("kind") == "retirement":
         original_path = Path(backup_ref["path"])
         original = read_file(original_path, backup_ref["state"])
-        if sys.platform.startswith("linux"):
-            _require_plain_linux_file_acl(original_path)
+        _require_retirement_original_metadata(original_path, backup_ref["state"], permissions)
         if _posix_mode(original_path) != step["mode_before"]:
             _fail("preservation-failed", "original retirement mode changed before recovery", exit_code=3)
         write_file(
             target, original, expected, scope=scope, expected_posix_identity=observed,
             posix_mode=int(step["mode_before"], 8), posix_owner=tuple(step[_POSIX_OWNER]),
-            require_plain_linux_acl=sys.platform.startswith("linux"),
+            **_retirement_posix_options(permissions),
             before_publish=before_publish, on_commit=on_commit,
         )
     elif step["restore_state"]["type"] == "file":

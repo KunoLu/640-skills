@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-11-30T23:55:05.797594+08:00"
+updated_at: "2026-12-01T07:51:35.435699+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -313,3 +313,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-11-30T23:26:48.761424+08:00 | blocked | checking | 用户批准 require_publication。 | 现态匹配不单独授权恢复删除或覆盖，未取得发布见证则保留；不影响验证。 |
 | 2026-11-30T23:27:00.714920+08:00 | checking | in-progress | OMP：开始 2b3857c 内审核销。 | 用户批准窄兼容例外；其余闸门保持，未交 agy。 |
 | 2026-11-30T23:55:05.797594+08:00 | in-progress | checking | OMP：完成 require_publication 窄兼容例外与 2b3857c 内审返修。 | 本机隔离集成的 4 个失败原件均保留；修正资源步骤集合、无脚本参数和链接拒绝断言后定点通过 138 项、2 项跳过、182 个子测试通过。加强权限检查后 10 组实际写入仍匹配。尚未取得新 SHA CI、内审和外审。 |
+| 2026-12-01T01:29:55.603320+08:00 | checking | blocked | OMP：内审未放行，待确定 Windows 跨主体共享文件和树能否收紧自动退役支持范围。 | 334eff4 CI 46462702968 13/13，完整内审 CHANGES_REQUESTED，8 P1、6 组 P2。Windows 文件、树在最终发布检查前重放原访问权限；未进行真实用户访问测试。上一轮 require_publication 和未知回执收尾两项已由本次内审核销。 |
+| 2026-12-01T07:22:22.587210+08:00 | blocked | checking | 用户选择 Windows refuse_unproven。 | 预览拒绝不能证明暂存全程私密的对象，不签发确认；保留可证明安全的自动退役。 |
+| 2026-12-01T07:22:34.612091+08:00 | checking | in-progress | OMP：开始修复 334eff4 完整内审发现。 | 仅收紧未证私密的 Windows 暂存；不绕过 CI、内审、外审，不执行真实退役。 |
+| 2026-12-01T07:51:35.435699+08:00 | in-progress | checking | OMP：完成 windows_policy=refuse_unproven 与 334eff4 内审返修，冻结候选。 | 本机 44 项失败均来自同一 Darwin 分支缺少 sys 导入，另一个旧凭证夹具残留新版字段。修正后升级和恢复调用方 83 passed、11 skipped、69 subtests passed。五组原件保留；十组写入对照匹配，三种升级均由各版真实只读 recovery planner 验收。Windows 不以本机静态或跳过代替原生 CI。 |

@@ -1004,12 +1004,14 @@ def execute_trellis_uninstall(
     scope exactly. An ``unavailable`` prepared document is refused before
     anything runs; an ``absent`` one is a verified no-op. Only after every
     potential vendor mutation is preserved inside ``backup_root`` — and every
-    ``skipped_missing`` path is re-proven absent — does the
-    absolute ``tl uninstall -y`` run with the project root as its working
-    when nothing changed, ``partial`` when any resource mutated) — never
-    raised and never claimed harmless. The full outcome, including
-    ANSI-stripped bounded vendor stdout/stderr, is persisted once as the
-    private content-addressed outcome evidence document beside the backups.
+    ``skipped_missing`` path is re-proven absent — does the absolute
+    ``tl uninstall -y`` run in the project root. The caller guard precedes
+    the final footprint and target checks. These checks cannot make the
+    vendor process atomic with respect to other project writers.
+    Failures after launch are measured (``failed`` when nothing changed,
+    ``partial`` when effects are changed or unknown), never claimed harmless.
+    The full outcome, including ANSI-stripped bounded vendor stdout/stderr,
+    is persisted once as private content-addressed evidence beside the backups.
     Selected composed scrubs also record the identity and mode measured
     alongside their expected post-state; an unstable observation is unknown.
     """
@@ -1048,17 +1050,18 @@ def execute_trellis_uninstall(
             _fail("state-conflict", "the project changed after preparation")
         outcome["status"] = "removed"
         return outcome
+
+    def replay_footprint(tool: Mapping[str, Any]) -> None:
+        replay = _run_planner(checked, tool, runner, environment)
+        replay_resources, replay_skipped = _resources(checked, replay)
+        if (
+            _scope_fingerprint(replay_resources, replay_skipped) != payload["scope"]
+            or [_bound_resource_path(checked, resource) for resource in replay_resources] != resource_paths
+        ):
+            _fail("scope-conflict", "the vendor plan changed after preparation")
+
     tool = _recheck_tool(payload["tool"])
-    replay = _run_planner(checked, tool, runner, environment)
-    replay_resources, replay_skipped = _resources(checked, replay)
-    replay_paths = [
-        _bound_resource_path(checked, resource) for resource in replay_resources
-    ]
-    if (
-        _scope_fingerprint(replay_resources, replay_skipped) != payload["scope"]
-        or replay_paths != resource_paths
-    ):
-        _fail("scope-conflict", "the vendor plan changed after preparation")
+    replay_footprint(tool)
     for resource, path in zip(resources, resource_paths):
         if snapshot(path) != resource["before"]:
             _fail(
@@ -1079,8 +1082,13 @@ def execute_trellis_uninstall(
             private_root=vault,
         )
         backup_refs.append(reference)
+    if before_execute is not None:
+        before_execute()
+    tool = _recheck_tool(payload["tool"])
+    vendor_environ = _bound_vendor_environ(environment, tool)
     if _checked_root(checked, environment) != checked:
         _fail("scope-conflict", "the project root changed during backup")
+    replay_footprint(tool)
     for resource, path in zip(resources, resource_paths):
         if snapshot(path) != resource["before"]:
             _fail(
@@ -1102,8 +1110,6 @@ def execute_trellis_uninstall(
     start_error: str | None = None
     stdout: str | None = None
     stderr: str | None = None
-    if before_execute is not None:
-        before_execute()
     try:
         completed = runner(
             command,
@@ -1111,7 +1117,7 @@ def execute_trellis_uninstall(
             capture_output=True,
             text=True,
             timeout=_VENDOR_TIMEOUT,
-            env=_bound_vendor_environ(environment, tool),
+            env=vendor_environ,
         )
         exit_code = completed.returncode
         stdout = completed.stdout

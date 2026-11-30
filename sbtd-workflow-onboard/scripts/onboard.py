@@ -2835,12 +2835,16 @@ def copy_operation(
     # An absent target must still use exclusive creation; the withdrawal
     # callback rechecks sealed existing targets after observing dependencies.
     expected = sealed_states.get(str(operation.target)) if sealed_states is not None else None
+    detach_link = reset is not None and str(operation.target) in reset.ordinary_skill_links
     if sealed_states is not None and (expected is None or expected[0]["type"] == "absent"):
         _require_reset_skill_state(operation.target, sealed_states)
-    exists = expected[0]["type"] != "absent" if expected is not None else operation.target.exists()
+    exists = detach_link or (expected[0]["type"] != "absent" if expected is not None else operation.target.exists())
     if exists:
         _require_skill_withdrawal_clear(operation.target, reset=reset)
-        remove_existing_target(operation.target)
+        if detach_link:
+            operation.target.unlink()  # Replace the link entry, never its referent.
+        else:
+            remove_existing_target(operation.target)
         action = "overwritten-without-backup"
     else:
         action = "copied"
@@ -4104,6 +4108,7 @@ class _ResetSkillCommit:
     check_registrations: Callable[[Path], None]
     sealed_states: _SealedSkillStates | None
     project_rules: tuple[Path, ...] = ()
+    ordinary_skill_links: frozenset[str] = frozenset()
 
     def require_clear(self, target: Path) -> None:
         from onboard_contracts import ContractError
@@ -4128,7 +4133,7 @@ def _require_project_agents_clear(target: Path, project_rules: tuple[Path, ...])
         physical = target.resolve()
         projects = [
             rule for rule in project_rules
-            if str(target) == str(rule) or path_contains(physical, rule)
+            if str(target) == str(rule) or path_contains(physical, rule) or path_contains(physical, rule.resolve())
         ]
         if not projects:
             return False
@@ -7663,7 +7668,7 @@ def _setup_directory_effects(
     operations: list[Operation],
     bundled_plan: dict[str, object],
     migration_plan: dict[str, object],
-    caveman_plan: dict[str, object],
+    caveman_plan: dict[str, object] | None,
     *,
     overwrite: bool,
 ) -> dict[Path, str]:
@@ -7678,10 +7683,18 @@ def _setup_directory_effects(
     effects.update((skills_root / name, "install") for name in required)
     for item in cast(list[dict[str, list[str]]], bundled_plan["migrations"]):
         effects.update((Path(path), "remove") for path in item["legacyTargets"])
-    if caveman_plan["plannedAction"] in {"repair", "upgrade"}:
-        effects.update((path, "remove") for path in caveman_family_dirs(skills_root))
-        effects.update((skills_root / name, "install") for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
+    if caveman_plan is not None:
+        effects.update(_caveman_directory_effects(skills_root, caveman_plan))
     return effects
+
+
+def _caveman_directory_effects(skills_root: Path, plan: dict[str, object]) -> dict[Path, str]:
+    if plan["plannedAction"] not in {"repair", "upgrade"}:
+        return {}
+    return {
+        **dict.fromkeys(caveman_family_dirs(skills_root), "remove"),
+        **dict.fromkeys((skills_root / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF]), "install"),
+    }
 
 
 def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> None:
@@ -7754,7 +7767,9 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
     return 0
 
 
-def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
+def installer_mcp_preflight(
+    menu_target: str, argv: list[str], *, server_name: str, case_insensitive_omp: bool = False,
+) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
     from onboard_contracts import ContractError
     from sbtd_upgrade_paths import path_contains, paths_overlap
@@ -7828,18 +7843,58 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
                     file=sys.stderr,
                 )
                 return 2
+    else:
+        from sbtd_onboard_retirement import preview, print_report
+
+        view, _, _ = preview(
+            args, action="reset", operations=operations, skills_root=skills_root,
+            home=user_home(), environ=os.environ, plan_entries=(), directory_effects=directory_effects,
+            menu_target=target,
+        )
+        if view["blocked"]:
+            print_report({"graftRetirement": view})
+            return 2
+
+    # PowerShell's Add-Member -Force can replace a differently cased property.
+    direct_write = args.platform == "oh-my-pi"
+    fold = case_insensitive_omp and direct_write
+    try:
+        physical_target.lstat()
+    except FileNotFoundError:
+        if direct_write:
+            print("absent")
         return 0
-
-    from sbtd_onboard_retirement import preview, print_report
-
-    view, _, _ = preview(
-        args, action="reset", operations=operations, skills_root=skills_root,
-        home=user_home(), environ=os.environ, plan_entries=(), directory_effects=directory_effects,
-        menu_target=target,
-    )
-    if view["blocked"]:
-        print_report({"graftRetirement": view})
+    except OSError:
+        print("The selected MCP configuration cannot be inspected. No configuration was written.", file=sys.stderr)
         return 2
+    try:
+        from sbtd_cleanup_legacy import _omp_launch_environment
+        from sbtd_retirement import _OmpObservation, _watch
+
+        home_paths = _omp_launch_environment(user_home(), os.environ)
+        roots = tuple(resolve_project_roots(args))
+        codex = args.platform == "codex"
+        observation = None if codex else _OmpObservation(home_paths, roots, physical_target.parent, False)
+        with open_regular_file(physical_target, "selected MCP configuration") as stream:
+            raw = stream.read()
+            recognized, observed = _watch(
+                raw, "codex-mcp" if codex else "omp-mcp", set(),
+                observation=observation, codex_environ=home_paths, codex_cwds=tuple(map(str, roots)),
+                observe_named=True, mcp_slot=server_name, mcp_case_insensitive=fold,
+            )
+    except (ContractError, TaskDataError, ImportError, OSError, RuntimeError, ValueError):
+        print("The selected MCP configuration cannot be inspected. No configuration was written.", file=sys.stderr)
+        return 2
+
+    if recognized or observed:
+        print(
+            "The MCP menu cannot replace an existing legacy registration. "
+            "Use the separate retirement workflow first. No configuration was written.",
+            file=sys.stderr,
+        )
+        return 2
+    if direct_write:
+        print(hashlib.sha256(raw).hexdigest())
     return 0
 
 
@@ -8012,10 +8067,13 @@ def run(mode: str, args: argparse.Namespace) -> int:
     bound_init = planned_action == "init" and any(
         getattr(args, name, None) for name in ("retirement_binding", "retirement_domain", "confirm_retirement")
     )
+    ordinary_init = planned_action == "init" and not bound_init
+    caveman_plan = cast(dict[str, object], plan_payload.get("cavemanMaintenance", {}))
+    caveman_refusal: dict[str, object] | None = None
     directory_effects = (
         _setup_directory_effects(
             global_skills_dir, operations, bundled_migration_plan, external_migration_plan,
-            cast(dict[str, object], plan_payload["cavemanMaintenance"]), overwrite=planned_action == "reset",
+            None if ordinary_init else caveman_plan, overwrite=planned_action == "reset",
         ) if planned_action in {"init", "reset"} else {}
     )
     if mode in {"plan", "reset"} or bound_init:
@@ -8081,6 +8139,15 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 preflight_error = str(exc)
                 plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": preflight_error}
                 print(preflight_error, file=sys.stderr)
+            if ordinary_init and preflight_error is None:
+                try:
+                    for target in _caveman_directory_effects(global_skills_dir, caveman_plan):
+                        _require_skill_withdrawal_clear(target)
+                except (_ResetSkillStateChanged, OSError) as exc:
+                    caveman_refusal = {
+                        **caveman_plan, "plannedAction": "blocked", "status": "failed", "error": str(exc),
+                    }
+                    plan_payload["cavemanMaintenance"] = caveman_refusal
     if mode in {"init", "reset"}:
         plan_payload["requiredExternalInstall"] = None
     plan_json_emitted = False
@@ -8199,11 +8266,12 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 if code:
                     emit_plan_json()
                     return code
+            ordinary_skill_links = inputs.get("ordinary_skill_links", {})
             reset = _ResetSkillCommit(partial(
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
-                bindings=bindings,
-            ), sealed_states, project_rules)
+                bindings=bindings, ordinary_skill_links=ordinary_skill_links,
+            ), sealed_states, project_rules, frozenset(ordinary_skill_links))
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
             target_dir=global_skills_dir if sealed_states is not None else None,
@@ -8420,7 +8488,9 @@ def run(mode: str, args: argparse.Namespace) -> int:
         "status": "skipped",
         "scope": "workflow-skill-payload-only",
     }
-    if mode in {"init", "reset"}:
+    if caveman_refusal is not None:
+        caveman_maintenance = caveman_refusal
+    elif mode in {"init", "reset"}:
         try:
             caveman_maintenance = maintain_caveman_payload(global_skills_dir, reset=reset)
         except Exception as exc:  # noqa: BLE001 - optional payload maintenance must not abort init/reset.
@@ -8433,14 +8503,14 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 "status": "failed",
                 "error": str(exc),
             }
-        if not args.json:
-            print("\nCaveman maintenance:")
-            print(
-                f"- state: {caveman_maintenance['state']}, "
-                f"action: {caveman_maintenance['plannedAction']}, "
-                f"status: {caveman_maintenance['status']}"
-            )
-            print_caveman_maintenance_details(caveman_maintenance)
+    if mode in {"init", "reset"} and not args.json:
+        print("\nCaveman maintenance:")
+        print(
+            f"- state: {caveman_maintenance['state']}, "
+            f"action: {caveman_maintenance['plannedAction']}, "
+            f"status: {caveman_maintenance['status']}"
+        )
+        print_caveman_maintenance_details(caveman_maintenance)
 
     sbtd_report = build_sbtd_project_setup(mode, args)
     language_tooling = run_language_tooling_step(mode, args)

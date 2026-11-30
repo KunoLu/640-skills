@@ -508,6 +508,16 @@ class BoundMigrationSmokeTests(unittest.TestCase):
                     code = onboard.main()
                 return code, json.loads(stdout.getvalue())
 
+            def verify(evidence):
+                code, verified = cli(
+                    "migration", "--phase", "verify", "--manifest", str(manifest_path),
+                    "--apply-receipt", str(apply_path), "--deployment-evidence", str(evidence),
+                )
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                self.assertEqual(discoveries, [batch.root])
+                self.assertTrue(any("ls-files" in args for args in git_calls))
+                self.assertFalse(children, "verification must not rerun smoke")
+
             output = batch.evidence / "deployment.json"
             reconciled = batch.evidence / "reconciled.json"
             context = _migration_arguments(manifest_path, apply_path)
@@ -524,6 +534,7 @@ class BoundMigrationSmokeTests(unittest.TestCase):
                 self.assertTrue(any("config" in args for args in git_calls))
                 self.assertTrue(any("ls-files" in args for args in git_calls))
                 self.assertTrue(any("symbolic-ref" in args for args in git_calls))
+                verify(output)
 
                 output.unlink()
                 code, observation = cli(
@@ -534,6 +545,7 @@ class BoundMigrationSmokeTests(unittest.TestCase):
                 self.assertEqual((code, observation["status"]), (0, "reconciled"), observation)
                 self.assertEqual(discoveries, [batch.root])
                 self.assertEqual(len(children), 2)
+                verify(reconciled)
 
                 check = ("check-projects", "--projects-root", str(batch.root), *context)
                 code, project = cli(*check)

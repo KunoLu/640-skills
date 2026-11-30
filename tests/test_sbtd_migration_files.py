@@ -1942,6 +1942,76 @@ Set-Acl -LiteralPath $path -AclObject $acl
             self.assertEqual(snapshot(target), before)
             self.assertEqual(windows_file_identity(target), approved["expected_windows_identity"])
 
+    def test_windows_stage_refuses_content_readers_before_materializing_candidate(self):
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "selected.txt"
+            restored = root / "restored.txt"
+            target.write_bytes(b"synthetic original")
+            acl = native_file_acl(target, world_rights="ReadData")
+            before = snapshot(target)
+            raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
+            with mock.patch.object(sbtd_migration_files, "_private_sibling") as stage:
+                for operation in (
+                    lambda: preflight_windows_permissions(target, raw),
+                    lambda: remove_reference(target, before, scope=root, **approved),
+                    lambda: write_file(target, b"new", before, scope=root,
+                                       windows_permissions=raw, windows_mode=approved["expected_windows_mode"], **approved),
+                    lambda: write_file(restored, b"synthetic restore", ABSENT, scope=root,
+                                       windows_permissions=raw, windows_mode=approved["expected_windows_mode"]),
+                ):
+                    with self.assertRaises(ContractError) as refused:
+                        operation()
+                    self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")
+            stage.assert_not_called()
+            self.assertEqual(list(root.iterdir()), [target])
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(native_file_acl(target), acl)
+
+    def test_windows_staged_acl_readback_drift_cannot_publish_or_witness(self):
+        import sbtd_retirement_permissions as permissions
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target, unrelated = root / "live.txt", root / "unrelated.txt"
+            target.write_bytes(b"synthetic original")
+            unrelated.write_bytes(b"synthetic descriptor fixture")
+            acl = native_file_acl(target, world_rights="ReadAttributes")
+            native_file_acl(unrelated, world_rights="ReadData")
+            unsafe = capture_windows_permissions(unrelated)
+            raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
+            before = snapshot(root)
+            capture = permissions._capture_file_permissions
+            committed = mock.Mock()
+            armed = False
+
+            def final_guard():
+                nonlocal armed
+                armed = True
+
+            def observe(handle):
+                # Inject a different readback; never widen the staged file's actual DACL.
+                if armed and permissions._file_identity(handle) != approved["expected_windows_identity"]:
+                    return unsafe
+                return capture(handle)
+
+            with mock.patch.object(permissions, "_capture_file_permissions", side_effect=observe):
+                with self.assertRaises(ContractError) as refused:
+                    write_file(
+                        target, b"candidate", snapshot(target), scope=root,
+                        windows_permissions=raw, windows_mode=approved["expected_windows_mode"],
+                        before_publish=final_guard, on_commit=committed, **approved,
+                    )
+            self.assertEqual(refused.exception.code, "state-conflict")
+            committed.assert_not_called()
+            self.assertEqual(snapshot(root), before)
+            self.assertEqual(native_file_acl(target), acl)
+
     def test_native_file_guard_refuses_before_withdrawing_original(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -2481,13 +2551,13 @@ Set-Acl -LiteralPath $path -AclObject $acl
             self.assertNotEqual(windows_permissions_digest(replacement), windows_permissions_digest(raw))
             with self.assertRaisesRegex(ContractError, "owner cannot be replayed") as rejected:
                 preflight_windows_permissions(original, replacement)
-            self.assertEqual(rejected.exception.code, "permissions-unproven")
+            self.assertEqual(rejected.exception.code, "windows-staging-privacy-unproven")
             with self.assertRaisesRegex(ContractError, "owner cannot be replayed") as rejected:
                 write_file(
                     target, b"not published", ABSENT, scope=root, windows_permissions=replacement,
                     windows_mode=stat.S_IMODE(original.stat().st_mode),
                 )
-            self.assertEqual(rejected.exception.code, "permissions-unproven")
+            self.assertEqual(rejected.exception.code, "windows-staging-privacy-unproven")
             self.assertEqual(list(root.iterdir()), [original])
             self.assertTrue(os.path.samestat(identity, original.stat()))
             self.assertEqual(original.read_bytes(), b"unchanged")
@@ -2499,7 +2569,7 @@ $ErrorActionPreference = 'Stop'
 $path = $env:SBTD_PRIVATE_PATH
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $acl = Get-Acl -LiteralPath $path
-$acl.SetSecurityDescriptorSddlForm("D:P(D;;0x10;;;WD)(A;;FA;;;$me)(A;;FR;;;WD)", 'Access')
+$acl.SetSecurityDescriptorSddlForm("D:P(D;;0x10;;;WD)(A;;FA;;;$me)(A;;0x80;;;WD)", 'Access')
 Set-Acl -LiteralPath $path -AclObject $acl
 [Console]::Out.Write('ok')
 """

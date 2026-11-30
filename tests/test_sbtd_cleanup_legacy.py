@@ -789,16 +789,23 @@ class CleanupLegacyTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX launcher observation fixture")
     def test_cleanup_preserves_unproven_launchers_in_selected_domains(self):
-        for source in ("codex-project", "omp-inherited", "late-alias"):
+        for source in (
+            "codex-project", "omp-inherited", "late-alias", "renamed-backing", "late-renamed-alias", "disjoint-module",
+        ):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
                 fixture = CleanupLegacyFixture(Path(directory))
                 tree = fixture.project / ".gitnexus"
-                launcher = tree / "index/sbtd_graft_entry.py"
+                renamed = source in {"renamed-backing", "late-renamed-alias", "disjoint-module"}
+                launcher = tree / "index" / ("worker.py" if renamed else "sbtd_graft_entry.py")
                 launcher.write_bytes(b"never execute this fixture")
                 chosen = launcher
-                if source == "late-alias":
+                late = source in {"late-alias", "late-renamed-alias"}
+                if source in {"late-alias", "late-renamed-alias", "renamed-backing"}:
                     chosen = fixture.home / "live-launcher.py"
-                    chosen.write_bytes(launcher.read_bytes())
+                    if late:
+                        chosen.write_bytes(launcher.read_bytes())
+                    else:
+                        chosen.symlink_to(launcher)
                 if source == "omp-inherited":
                     config = fixture.project / ".cursor/mcp.json"
                     config.parent.mkdir()
@@ -808,12 +815,20 @@ class CleanupLegacyTests(unittest.TestCase):
                 else:
                     config = fixture.project / ".codex/config.toml"
                     config.parent.mkdir()
-                    arg = str(chosen) if source == "late-alias" else "./.gitnexus/index/sbtd_graft_entry.py"
-                    config.write_text(f'[mcp_servers.user-owned]\ncommand = "python3"\nargs = [{json.dumps(arg)}, "mcp"]\n')
+                    operand = str(chosen) if chosen != launcher else "./.gitnexus/index/sbtd_graft_entry.py"
+                    args = ["-m", "fixture_module"] if source == "disjoint-module" else [operand, "mcp"]
+                    config.write_text(f'[mcp_servers.user-owned]\ncommand = "python3"\nargs = {json.dumps(args)}\n')
                 raw = config.read_bytes()
                 preview, code = fixture.plan()
                 plan = Path(preview["cleanup_legacy"]["plan_path"])
-                if source == "late-alias":
+                if source == "disjoint-module":
+                    self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+                    applied, code = fixture.apply(plan, preview["plan_id"])
+                    self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+                    self.assertFalse(tree.exists())
+                    self.assertEqual(config.read_bytes(), raw)
+                    continue
+                if late:
                     self.assertEqual((code, preview["status"]), (0, "planned"), preview)
                     chosen.unlink()
                     chosen.symlink_to(launcher)
@@ -4402,6 +4417,53 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(config.read_bytes(), live)
         self.assertTrue(config.samefile(alias))
+
+    @unittest.skipUnless(os.name == "nt", "Windows staged ACL privacy")
+    def test_windows_retirement_refuses_content_read_acl_before_confirmation(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+        from tests.test_sbtd_retirement import native_file_acl
+
+        fixture = self.fixture
+        config, record = self._created_codex_config()
+        raw = config.read_bytes()
+        options = self._reset_options(record)
+        private = native_file_acl(config, world_rights="ReadAttributes")
+        approved = plan_reset_retirement(**options, standalone=True)
+        self.assertEqual(approved["status"], "planned", approved)
+        acl = native_file_acl(config, world_rights="ReadData")
+        baseline = snapshot(fixture.base)
+
+        with mock.patch("sbtd_cleanup_legacy._cleanup_execution_lock") as lock:
+            forbidden, code = plan_cleanup_legacy(
+                [fixture.project], fixture.vault, skills_root=fixture.skills, environ=fixture.environ,
+                retirement_evidence=options["evidence"][0]["path"],
+            )
+            self.assertEqual(code, 2, forbidden)
+            self.assertNotIn("plan_path", forbidden["cleanup_legacy"])
+            for confirmation in (None, approved["plan_id"]):
+                refused = plan_reset_retirement(**options, standalone=True, confirm=confirmation)
+                self.assertIsNone(refused["retirement_plan_id"])
+                self.assertIsNone(refused["receipt_path"])
+                self.assertEqual((refused["status"], refused["writes"]), ("blocked", False), refused)
+                self.assertIsNone(refused["plan_id"])
+                self.assertIn("staging privacy", refused["reason"])
+        lock.assert_not_called()
+        self.assertEqual((forbidden["status"], forbidden["plan_id"], forbidden["writes"]), ("blocked", None, False))
+        self.assertEqual(snapshot(fixture.base), baseline)
+        self.assertEqual(native_file_acl(config), acl)
+
+        self.assertEqual(native_file_acl(config, world_rights="ReadAttributes"), private)
+        approved = plan_reset_retirement(**options, standalone=True)
+        applied = plan_reset_retirement(**options, standalone=True, confirm=approved["plan_id"])
+        self.assertEqual((applied["status"], applied["writes"]), ("cleaned", True), applied)
+        self.assertFalse(config.exists())
+        restored, code = rollback_cleanup_legacy(
+            Path(applied["plan_path"]), confirm_cleanup=approved["plan_id"],
+            cleanup_receipt_path=Path(applied["receipt_path"]), environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertEqual(native_file_acl(config), private)
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_composed_cleanup_binds_acl_on_apply_retry_and_rollback(self):

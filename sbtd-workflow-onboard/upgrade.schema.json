@@ -221,7 +221,9 @@
         "posix_owner": { "$ref": "#/$defs/posixOwner" },
         "posix_owner_after": { "$ref": "#/$defs/optionalPosixOwner" },
         "windows_acl_digest": { "$ref": "#/$defs/hex" },
-        "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" }
+        "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" },
+        "darwin_provenance": { "$ref": "#/$defs/optionalAclDigest" },
+        "darwin_provenance_after": { "$ref": "#/$defs/optionalAclDigest" }
       }
     },
     "planDocument": {
@@ -387,7 +389,9 @@
         "posix_owner": { "$ref": "#/$defs/posixOwner" },
         "posix_owner_after": { "$ref": "#/$defs/optionalPosixOwner" },
         "windows_acl_digest": { "$ref": "#/$defs/hex" },
-        "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" }
+        "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" },
+        "darwin_provenance": { "$ref": "#/$defs/optionalAclDigest" },
+        "darwin_provenance_after": { "$ref": "#/$defs/optionalAclDigest" }
       }
     },
     "recoveryPlanDocument": {
@@ -479,6 +483,8 @@
                   "posix_owner_after": { "$ref": "#/$defs/optionalPosixOwner" },
                   "windows_acl_digest": { "$ref": "#/$defs/hex" },
                   "windows_acl_digest_after": { "$ref": "#/$defs/optionalAclDigest" },
+                  "darwin_provenance": { "$ref": "#/$defs/optionalAclDigest" },
+                  "darwin_provenance_after": { "$ref": "#/$defs/optionalAclDigest" },
                   "reason": { "type": ["string", "null"] }
                 }
               }

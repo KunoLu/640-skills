@@ -374,6 +374,8 @@ On Linux, rc.3 does not issue a v2 directory-cleanup confirmation. The ordinary 
 
 Standalone retirement on Linux also leaves registration files with an extended POSIX access ACL untouched. Their mode bits alone cannot preserve named grants. This is a file check, not a ban on retiring ordinary files.
 
+On Windows, preview withholds confirmation if staged file or tree contents could become readable outside the private staging boundary before publication. The original remains in place. Do not change its permissions to make the plan pass.
+
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

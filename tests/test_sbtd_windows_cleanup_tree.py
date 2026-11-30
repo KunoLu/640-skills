@@ -34,7 +34,7 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         (self.target / "empty").mkdir()
         self.content = b"synthetic retired data\x00\r\n"
         self.member.write_bytes(self.content)
-        self.protected = native_file_acl(self.member, world_rights="Read")
+        self.protected = native_file_acl(self.member, world_rights="ReadAttributes")
         self.assertIn("D:P", self.protected)
 
     def _guard(self):
@@ -112,14 +112,14 @@ class WindowsCleanupTreeTests(unittest.TestCase):
             refuse()
             self.member.chmod(stat.S_IREAD | stat.S_IWRITE)
         with self.subTest(drift="acl"):
-            self.assertNotEqual(native_file_acl(self.member, world_rights="ReadAndExecute"), self.protected)
+            self.assertNotEqual(native_file_acl(self.member, world_rights="ReadPermissions"), self.protected)
             refuse()
-            self.assertEqual(native_file_acl(self.member, world_rights="Read"), self.protected)
+            self.assertEqual(native_file_acl(self.member, world_rights="ReadAttributes"), self.protected)
         with self.subTest(drift="identity"):
             prior = self.base / "retained.txt"
             self.member.rename(prior)
             self.member.write_bytes(self.content)
-            self.assertEqual(native_file_acl(self.member, world_rights="Read"), self.protected)
+            self.assertEqual(native_file_acl(self.member, world_rights="ReadAttributes"), self.protected)
             refuse()
             self.assertEqual(prior.read_bytes(), self.content)
 
@@ -145,6 +145,55 @@ class WindowsCleanupTreeTests(unittest.TestCase):
                 self.assertEqual(snapshot(self.base), before)
         self.assertEqual(observe_tree(self.target, for_withdrawal=True), (state, permissions))
 
+    def test_windows_tree_refuses_ineligible_member_before_original_or_restore_staging(self):
+        import sbtd_windows_cleanup_tree as trees
+
+        state, approved = observe_tree(self.target, for_withdrawal=True)
+        acl = native_file_acl(self.member, world_rights="ReadData")
+        self.assertNotEqual(acl, self.protected)
+        captured = trees._collect(self.target)
+        unsafe = trees._digests(captured)
+        guard = mock.Mock(side_effect=AssertionError("unsafe replay reached withdrawal"))
+        baseline = snapshot(self.base)
+        with mock.patch.object(files, "_private_sibling") as stage:
+            with self.assertRaises(ContractError) as refused:
+                observe_tree(self.target, for_withdrawal=True)
+            self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")
+            for permission_evidence in (approved, unsafe):
+                with self.assertRaises(ContractError):
+                    create_original(self.target, self.original, state, permission_evidence, private_root=self.vault)
+            with self.assertRaises(ContractError) as refused:
+                remove_tree(self.target, state, unsafe, before_withdrawal=guard)
+            self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")
+        stage.assert_not_called()
+        guard.assert_not_called()
+        self.assertEqual(snapshot(self.base), baseline)
+        self.assertEqual(native_file_acl(self.member), acl)
+        self.assertFalse(self.original.exists())
+
+        # Model a retained original from an older writer without staging an unsafe tree.
+        copied = self.original / self.member.relative_to(self.target)
+        require_private_directory(self.original, create=True)
+        require_private_directory(copied.parent, create=True)
+        require_private_directory(self.original / "empty", create=True)
+        copied.write_bytes(self.content)
+        sidecar = self.original.with_name(self.original.name + ".windows-tree.json")
+        trees._save_private_proof(sidecar, {"state": state, "members": captured})
+        baseline = snapshot(self.base)
+        new_target = self.base / "not-published"
+        committed = mock.Mock()
+        with mock.patch.object(files, "_private_sibling") as stage, self.assertRaises(ContractError) as refused:
+            restore_tree(
+                {"path": str(self.original), "state": state}, new_target, unsafe,
+                private_root=self.vault, before_publish=guard, on_commit=committed,
+            )
+        self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")
+        stage.assert_not_called()
+        guard.assert_not_called()
+        committed.assert_not_called()
+        self.assertFalse(new_target.exists())
+        self.assertEqual(snapshot(self.base), baseline)
+
     def test_windows_cleanup_tree_rechecks_private_native_proof_at_restore_cutover(self):
         state, permissions = observe_tree(self.target)
         backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)
@@ -164,6 +213,35 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         self.assertEqual(snapshot(self.original), state)
         self.assertEqual(set(self.base.iterdir()), {self.vault})
         sidecar.write_bytes(original_proof)
+
+        # The last stage observation must still match the proved ACLs after
+        # the final guard. Inject only the observation, not new access rights.
+        import sbtd_windows_cleanup_tree as native_tree
+
+        collect = native_tree._collect
+        guarded = False
+        no_witness = mock.Mock()
+
+        def arm():
+            nonlocal guarded
+            guarded = True
+
+        def stage_drift(path, **kwargs):
+            observed = collect(path, **kwargs)
+            if guarded and Path(path).name == "tree":
+                observed["nested/approved.txt"]["descriptor"] = observed["."]["descriptor"]
+            return observed
+
+        with (
+            mock.patch.object(native_tree, "_collect", side_effect=stage_drift),
+            self.assertRaises(ContractError) as caught,
+        ):
+            restore_tree(backup, self.target, permissions, private_root=self.vault,
+                         before_publish=arm, on_commit=no_witness)
+        self.assertEqual(caught.exception.code, "state-conflict")
+        no_witness.assert_not_called()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(set(self.base.iterdir()), {self.vault})
 
         def occupy():
             self.target.mkdir()

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 import onboard_contracts as contracts
-from sbtd_migration import _LEGACY_TREE, _prepare_target_parents
+from sbtd_migration import _LEGACY_TREE, _check_stage_publication, _prepare_target_parents
 from sbtd_migration_files import (
     _canonical,
     _lstat,
@@ -479,6 +479,7 @@ def execute_resource(
     }
     target = Path(operation["target"])
     started = False
+    cutover_finished = False
     approved = _is_approved_agents(operation)
     approved_after = None
     published: os.stat_result | None = None
@@ -542,6 +543,7 @@ def execute_resource(
                 before_publish=before_publish,
                 on_commit=on_commit,
             )
+        cutover_finished = True
         after = snapshot(target)
         if after != goal:
             _fail("state-conflict", "the deployment output differs from its approved state")
@@ -561,8 +563,15 @@ def execute_resource(
             result["error"] = _LAUNCHER_DEPENDENCY[1]
         if published is not None:
             result["publication"] = {"state": goal, "identity": contracts._stage_publication_identity(published)}
+            if not cutover_finished:
+                disposal = error.code if isinstance(error, contracts.ContractError) else "operation-io-failed"
+                if retained := getattr(error, "retained_refs", None):
+                    disposal += "; retained=" + contracts.canonical_json_bytes(retained).decode("utf-8")
+                result["disposal_error"] = disposal
         try:
             after = snapshot(target)
+            if published is not None and after == goal:
+                _require_same_observation(published, _lstat(_canonical(target)))
             # An exception-path observation diagnoses drift; it does not prove a write.
             result["after"] = (
                 None if approved and after not in (result["before"], approved_after)
@@ -1937,8 +1946,9 @@ def _require_apply_outcomes(
     observed: Mapping[str, Mapping[str, Any]],
     *,
     origin: Mapping[str, Any] | None = None,
+    for_evidence: bool = False,
 ) -> None:
-    """Keep receipt-proven apply outcomes unless a successful deploy supersedes them."""
+    """Keep apply outcomes unless a bound deployment superseded them."""
     payload = manifest["payload"]
     if origin is None and payload.get("successor") is not None:
         from sbtd_migration_plan import _verify_successor_predecessor
@@ -1951,12 +1961,25 @@ def _require_apply_outcomes(
             if operation["phase"] != "apply":
                 continue
             rid = operation["resource_id"]
-            if observed.get(rid, {}).get("status") == "succeeded":
+            deployment = observed.get(rid, {})
+            if deployment.get("status") == "succeeded":
                 continue
             result = resolution["apply"].get(rid)
             if result is None or result["status"] != "succeeded" or result["after"] is None:
                 _fail("state-conflict", "a declared apply resource lacks a complete successful receipt outcome")
-            if snapshot(Path(operation["target"])) != result["after"]:
+            target = Path(operation["target"])
+            if for_evidence and (publication := deployment.get("publication")) is not None:
+                if deployment["status"] != "failed" or deployment["before"] != result["after"]:
+                    _fail("state-conflict", "a failed deployment publication is not bound to its applied predecessor")
+                after = deployment["after"]
+                if after == publication["state"]:
+                    _check_stage_publication(target, publication)
+                elif after is not None and snapshot(target) != after:
+                    _fail("state-conflict", "a failed deployment's measured outcome changed before receipt publication")
+                # Its witness explains why the previous apply state may no
+                # longer hold. Unknown current state stays unknown, not owned.
+                continue
+            if snapshot(target) != result["after"]:
                 _fail("state-conflict", "an applied resource no longer matches its receipt outcome")
 
 
@@ -2018,7 +2041,7 @@ def save_deployment_evidence(
             _check_reference({"path": operation["target"], "state": observed["after"]})
         if has_success:
             require_project_smoke_revisions(payload["projects"], git=context.smoke_git)
-            _require_apply_outcomes(manifest, applied_results, results)
+            _require_apply_outcomes(manifest, applied_results, results, for_evidence=True)
         for project in evidence["payload"]["projects"]:
             for reference in project["report_refs"]:
                 _check_reference(reference)

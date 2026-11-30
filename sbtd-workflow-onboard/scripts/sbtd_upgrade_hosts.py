@@ -23,6 +23,7 @@ import queue
 import re
 import shutil
 import stat
+import sys
 import subprocess
 import tempfile
 import threading
@@ -39,6 +40,7 @@ from sbtd_migration_files import (
     _canonical,
     _is_reparse,
     _lstat,
+    _snapshot_darwin_file_provenance,
     backup_reference,
     read_file,
     require_private_directory,
@@ -993,19 +995,30 @@ def _omp_plugin_root_for_replacement(
     return config_root
 
 
-def _claude_override_directory(home: Path, environ: Mapping[str, str]) -> Path | None:
-    override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    if not override:
-        return None
+def _claude_override_directories(
+    home: Path, override: str, project: Path | None, *, require_cwd: bool,
+) -> tuple[Path, ...]:
     directory = Path(override)
+    if directory.is_absolute():
+        return (directory,)
+    if directory.anchor:
+        _fail("invalid-config", "a Claude override cannot name a drive-relative path")
+    released = ()
     if override.startswith("~"):
-        # rc.2 expands ~ for user sources. Bind it to the already selected
-        # account rather than consulting the current process or other users.
+        # rc.2 expands ~ under the selected account. Native OMP resolves the
+        # same spelling literally relative to each selected session cwd.
         relative = Path(*directory.parts[1:])
         if directory.parts[0] != "~" or relative.anchor or ".." in relative.parts:
             _fail("invalid-config", "a Claude home override must stay in its selected account")
-        directory = home / relative
-    return directory
+        released = (home / relative,)
+    if project is None:
+        if require_cwd:
+            _fail("invalid-config", "a relative Claude config override needs a selected project")
+        return released
+    native = Path(os.path.normpath(project / directory))
+    if native.parts[:len(project.parts)] != project.parts:
+        _fail("invalid-config", "a relative Claude config override leaves its selected project")
+    return (*released, native) if native not in released else released
 
 
 def _guard_omp_plugin_registries(
@@ -1022,13 +1035,12 @@ def _guard_omp_plugin_registries(
     registry = Path("plugins") / "installed_plugins.json"
     candidates = {plugin_root / registry}
     if portable or any(_user_enabled(name, switches, environ) for name in ("claude", "claude-plugins")):
-        directory = _claude_override_directory(home, environ) or home / ".claude"
-        if directory.is_absolute():
-            candidates.add(directory / registry)
-        elif project is not None:
-            candidates.add(Path(os.path.normpath(project / directory)) / registry)
-        elif not enabled_projects:
-            _fail("invalid-config", "a relative Claude plugin source needs a selected project")
+        override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        directories = (
+            _claude_override_directories(home, override, project, require_cwd=not enabled_projects)
+            if override else (home / ".claude",)
+        )
+        candidates.update(directory / registry for directory in directories)
     if project is not None and enabled_projects:
         anchor = _workspace_plugin_anchor(project, environ.get("PI_CONFIG_DIR") or ".omp")
         if anchor is not None:
@@ -1109,7 +1121,9 @@ def _registration_observations(
             )
             disabled = switches["disabled"]
             disabled_extensions = switches["disabled_extensions"]
-            if for_probe and home is None and any(_user_enabled(name, switches, environ) for name in ("codex", "claude", "cursor")):
+            if for_probe and home is None and any(
+                _user_enabled(name, switches, environ) for name in ("codex", "claude", "cursor", "gemini")
+            ):
                 _fail("scope-conflict", "the enabled inherited OMP account HOME is not proven")
             if plugin_root is not None:
                 assert home is not None
@@ -1124,18 +1138,19 @@ def _registration_observations(
             if home is not None and _user_enabled("codex", switches, environ):
                 add(home / ".codex" / "config.toml", "codex-mcp", project)
             if home is not None and _user_enabled("claude", switches, environ):
-                directory = _claude_override_directory(home, environ)
-                if directory is None:
+                override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+                if not override:
                     add_claude(home / ".claude.json", home / ".claude" / "mcp.json", project)
-                elif directory.is_absolute():
-                    add_claude(directory / ".claude.json", directory / "mcp.json", project)
-                elif project is not None:
-                    directory = Path(os.path.normpath(project / directory))
-                    add_claude(directory / ".claude.json", directory / "mcp.json", project)
-                elif not projects:
-                    _fail("invalid-config", "a relative Claude config override needs a selected project")
+                else:
+                    for directory in _claude_override_directories(
+                        home, override, project,
+                        require_cwd=not projects and (replacing_launcher or for_probe or not override.startswith("~")),
+                    ):
+                        add_claude(directory / ".claude.json", directory / "mcp.json", project)
             if home is not None and _user_enabled("cursor", switches, environ):
                 add(home / ".cursor" / "mcp.json", "omp-mcp", project, provider="cursor")
+            if home is not None and _user_enabled("gemini", switches, environ):
+                add(home / ".gemini/settings.json", "omp-mcp", project, provider="gemini")
             if project is None or not enabled_projects:
                 continue
             if "native" not in disabled:
@@ -1149,6 +1164,8 @@ def _registration_observations(
             # OMP v19 discovers Cursor's project file at cwd even without user-level opt-in.
             if "cursor" not in disabled:
                 add(project / ".cursor" / "mcp.json", "omp-mcp", project, local=True, provider="cursor")
+            if "gemini" not in disabled:
+                add(project / ".gemini/settings.json", "omp-mcp", project, local=True, provider="gemini")
             if "claude" not in disabled:
                 directory = project / ".claude"
                 add_claude(directory / ".mcp.json", directory / "mcp.json", project, local=True)
@@ -1161,7 +1178,7 @@ def _registration_observations(
 
 
 def _merge_registration_contexts(owner: dict[str, Any], observation: Mapping[str, Any]) -> None:
-    for key in ("codex_cwds", "omp_cwds", "omp_claude_cwds", "omp_cursor_cwds"):
+    for key in ("codex_cwds", "omp_cwds", "omp_claude_cwds", "omp_cursor_cwds", "omp_gemini_cwds"):
         if key in observation:
             owner[key] = sorted(set(owner.get(key, ())) | set(observation[key]))
 
@@ -1600,6 +1617,14 @@ def _resources(
             if any(item.get("posix_owner") != owner for item in items):
                 _fail("state-conflict", "retirement candidates do not bind the live POSIX owner and group")
             details["posix_owner"] = owner
+            if sys.platform == "darwin":
+                try:
+                    details["darwin_provenance"] = _snapshot_darwin_file_provenance(path, before)
+                except ContractError as error:
+                    if directory_faults is None or error.code != "tree-permissions-unproven":
+                        raise
+                    # Verification can still measure independent resources.
+                    continue
         desired = (
             {"type": "absent", "checksum": None} if action == "remove-file" else
             {"type": "file", "checksum": hashlib.sha256(
@@ -1794,7 +1819,8 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
                     document = retirement._json_document(raw, omp=True) if omp_json else retirement._toml_document(raw)
                 if _registration_launches_removed_runtime(
                     document, omp_json=omp_json, inherited_codex=not omp_json, disabled=disabled,
-                    cursor="omp_cursor_cwds" in row and not {"omp_cwds", "omp_claude_cwds"} & row.keys(),
+                    cursor=bool({"omp_cursor_cwds", "omp_gemini_cwds"} & row.keys())
+                    and not {"omp_cwds", "omp_claude_cwds"} & row.keys(),
                     forced=forced, extensions=row["probe_disabled_extensions"], omp_environ=omp_environ,
                 ):
                     return True

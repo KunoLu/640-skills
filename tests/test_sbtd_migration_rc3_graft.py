@@ -1093,7 +1093,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
                     },
                 }
             unrecognized_rule = configure(
-                codex_home / "agent" / "rules.md", "markdown", "global-rules",
+                skills_root / "agent" / "rules.md", "markdown", "global-rules",
             )
             unrecognized_rule.update(change=rules["change"], ownership=rules["ownership"])
             # The rc.2 catalog resolved AGENTS.md before sealing the copy;
@@ -1168,6 +1168,8 @@ class ArchivedDeclarationTests(unittest.TestCase):
             before = snapshot(base)
             with (
                 mock.patch("onboard.default_codex_home", side_effect=AssertionError("live Codex HOME")),
+                mock.patch("onboard.resolve_global_skills_dir", side_effect=AssertionError("live Skills root")),
+                mock.patch.object(Path, "resolve", side_effect=AssertionError("live archive alias")),
                 mock.patch("sbtd_omp_sources.discover_omp_sources", side_effect=AssertionError("live OMP inputs")),
                 mock.patch("sbtd_deployment._installation_templates", side_effect=AssertionError("live templates")),
                 mock.patch("sbtd_deployment.snapshot", side_effect=AssertionError("live archived inputs")),
@@ -1180,6 +1182,15 @@ class ArchivedDeclarationTests(unittest.TestCase):
                 retired = retired_skill_at(skills_root)
                 skills_rules = rules_at(skills_root / "AGENTS.md")
                 skills_mirror = rules_at(skills_root / "custom-agent" / "AGENTS.md")
+                codex_scope = scope("codex-home", codex_home)
+                installed_under_codex = install_skills_at(codex_home / "selected/skills")
+                codex_mirror = rules_at(codex_home / "resolved/omp/rules.md")
+                unbound_skills = install_skills_at(base / "unbound")
+                with self.assertRaisesRegex(ContractError, "one declared root"):
+                    sealed(
+                        "codex", (mcp, rules, codex_mirror, retired), copies=unbound_skills,
+                        scopes=[codex_scope, omp_scope, dedicated_skills],
+                    )
                 for valid in (
                     sealed("codex", (mcp, rules)),
                     sealed("codex", (mcp, rules), copies=[]),
@@ -1188,6 +1199,17 @@ class ArchivedDeclarationTests(unittest.TestCase):
                     sealed("codex", (mcp, hooks, rules)),
                     sealed("codex", (mcp, rules, omp_rules)),
                     sealed("codex", (mcp, rules, nested_rules)),
+                    # A carried cleanup root and a newly selected install root
+                    # describe different namespaces even in the same batch.
+                    sealed(
+                        "codex", (mcp, rules, codex_mirror, retired), copies=installed_under_codex,
+                        scopes=[codex_scope, omp_scope, dedicated_skills],
+                    ),
+                    sealed(
+                        "omp", (omp_mcp, rules, codex_mirror, retired_skill_at(folded_skills)),
+                        copies=installed_under_codex,
+                        scopes=[codex_scope, {**omp_scope, "skills_root": str(folded_skills)}],
+                    ),
                     sealed("omp", (omp_mcp, rules, omp_rules)),
                     sealed("omp", (omp_mcp, rules)),
                     # All mandatory probes can coalesce when Claude uses the OMP config root.
@@ -1272,6 +1294,11 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         ),
                         "scope-conflict", "selected MCP siblings",
                     ),
+                    (
+                        sealed("codex", (mcp, rules, codex_mirror), copies=installed_under_codex,
+                               scopes=[codex_scope, omp_scope, dedicated_skills]),
+                        "semantic-violation", "installation",
+                    ),
                     (sealed("codex", (mcp, custom_rules)), "ownership-conflict", "unrecognized customized content"),
                     (
                         sealed("omp", (omp_mcp, {**rules, "change": unpinned_rules["change"],
@@ -1296,6 +1323,32 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         with self.assertRaisesRegex(ContractError, reason) as rejected:
                             validate_deployment_declarations(invalid, readonly_legacy=True)
                         self.assertEqual(rejected.exception.code, error)
+            self.assertEqual(snapshot(base), before)
+
+    def test_cleanup_scope_alone_does_not_prove_omitted_onboard_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(
+                base, drift=False, codex_registration=True, retained_legacy_skills=True, self_installation="exact",
+            )
+            payload = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")["payload"]
+            package = built["launcher"].parents[1]
+            self.assertTrue(any(
+                op["phase"] == "cleanup" and Path(op["target"]).parent == package.parent
+                for op in payload["shared_operations"]
+            ))
+            self.assertFalse(any(op["change"]["kind"] == "copy-directory" for op in payload["shared_operations"]))
+            before = snapshot(base)
+            with (
+                mock.patch.dict(contracts._ARCHIVED_FILES, built["archive_digests"]),
+                mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True),
+            ):
+                validate_deployment_declarations(payload, readonly_legacy=True)
+                self.assertIsNone(contracts.archived_onboard_self_installation(payload))
+                self.assertIn(
+                    "No copy was recorded for archived Skills: sbtd-workflow-onboard. Their state is not verified.",
+                    contracts.archived_installation_omissions(payload, allow_self_install=True),
+                )
             self.assertEqual(snapshot(base), before)
 
 
@@ -1506,6 +1559,9 @@ class HistoricalFollowupTests(unittest.TestCase):
     def test_followup_recovery_rechecks_binding_at_final_file_publication(self):
         self._complete_historical_followup(codex_registration=True, drift_during_file_restore=True)
 
+    def test_followup_recovery_holds_retirement_lock_through_receipt(self):
+        self._complete_historical_followup(codex_registration=True, check_recovery_lock=True)
+
     def test_current_followup_rechecks_ignore_at_final_verify(self):
         from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates
 
@@ -1566,7 +1622,7 @@ class HistoricalFollowupTests(unittest.TestCase):
 
     def _complete_historical_followup(
         self, *, codex_registration, drift_during_deploy=False, drift_during_file_restore=False,
-        watch_bound_omp=False, self_installation=None,
+        watch_bound_omp=False, self_installation=None, check_recovery_lock=False,
     ):
         from sbtd_cleanup_legacy import _rollback_paths, apply_cleanup_legacy, plan_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
@@ -1970,6 +2026,12 @@ class HistoricalFollowupTests(unittest.TestCase):
                         recovery_plan = planned["recovery"]["plan"]
                         recovery_path = output_dir / "recovery-plan.json"
                         recovery_path.write_bytes(canonical_json_bytes(recovery_plan))
+                        if check_recovery_lock:
+                            self._assert_followup_recovery_retirement_lock(
+                                recovery_path, recovery_plan, followup["payload"]["followup"]["retirement"],
+                                built["launcher"], config, retirement_env,
+                            )
+                            return
                         if drift_during_file_restore:
                             self._assert_recovery_preserves_file_after_staging(
                                 recovery_path, recovery_plan, receipt_path,
@@ -2338,6 +2400,51 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertEqual(failed["after"], failed["before"])
         moved_graph.rename(graph)
         return path.parent / f"recovery-{receipt['receipt_id']}.json"
+
+    def _assert_followup_recovery_retirement_lock(self, path, plan, bound, launcher, config, environ):
+        import sbtd_recovery as recovery
+        from sbtd_cleanup_legacy import _CLEANUP_BUSY, _rollback_paths, rollback_cleanup_legacy
+        from sbtd_migration_files import rename_directory_exclusive
+
+        cleanup_plan = Path(bound["plan_ref"]["path"])
+        cleanup_receipt = Path(bound["receipt_ref"]["path"])
+        intent, completion = _rollback_paths(cleanup_plan.parent, bound["plan_id"])
+        target = launcher.parent.parent
+        retired = config.read_bytes()
+        seen = set()
+        save = recovery.save_document
+
+        def require_busy(phase):
+            rejected, code = rollback_cleanup_legacy(
+                cleanup_plan, confirm_cleanup=bound["plan_id"], cleanup_receipt_path=cleanup_receipt,
+                environ=environ,
+            )
+            self.assertEqual((code, rejected["status"], rejected["reason"]), (2, "blocked", _CLEANUP_BUSY))
+            self.assertFalse(intent.exists())
+            self.assertFalse(completion.exists())
+            self.assertEqual(config.read_bytes(), retired)
+            seen.add(phase)
+
+        def swap(source, destination):
+            if destination == target:
+                require_busy("withdrawal")
+            return rename_directory_exclusive(source, destination)
+
+        def publish(destination, document, *, private_root):
+            if destination.name.startswith("recovery-"):
+                self.assertTrue(launcher.is_file())
+                require_busy("publication")
+            return save(destination, document, private_root=private_root)
+
+        with (
+            mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=swap),
+            mock.patch.object(recovery, "save_document", side_effect=publish),
+        ):
+            result, code = recovery.apply_recovery(path, confirm_recovery=plan["plan_id"])
+        self.assertEqual((code, result["status"]), (0, "restored"), result)
+        self.assertEqual(seen, {"withdrawal", "publication"})
+        self.assertFalse((cleanup_plan.parent / f"cleanup-legacy-lock-{bound['plan_id']}").exists())
+        self.assertEqual(config.read_bytes(), retired)
 
     def _assert_recovery_preserves_file_after_staging(self, path, plan, retirement_receipt):
         import sbtd_recovery as recovery

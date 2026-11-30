@@ -2437,6 +2437,71 @@ class MigrationPlanBatchTests(unittest.TestCase):
             self.assertEqual(record["source_ref"], "main")
             self.assertEqual(record["head"], head)
 
+    @unittest.skipUnless(os.name == "posix", "executable operator Git wrapper")
+    def test_ordinary_migration_inventory_uses_operator_git_ignore_rules(self):
+        from sbtd_migration import _backup_sources, _source_backup_paths
+        from onboard import native_git_argv, project_git_environment
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            project, vault, home, decisions = _full_fixture(base)
+            image = native_git_argv(project)[0]
+            shim = base / "bin" / "git"
+            shim.parent.mkdir()
+            shim.write_text(
+                '#!/bin/sh\nexec "$FIXTURE_GIT" -c "core.excludesFile=$FIXTURE_EXCLUDES" "$@"\n',
+                encoding="utf-8",
+            )
+            shim.chmod(0o700)
+            excludes = base / "operator-excludes"
+            excludes.write_text("/.trellis/operator-cache.bin\n", encoding="utf-8")
+            noise = project / ".trellis/operator-cache.bin"
+            noise.write_bytes(b"synthetic ignored cache")
+            environment = project_git_environment(
+                {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "USERPROFILE": str(home)},
+                smoke=True,
+            )
+            with mock.patch.dict(os.environ, environment, clear=True):
+                for args in (
+                    ("init", "--quiet", "-b", "main"),
+                    ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "fixture"),
+                ):
+                    subprocess.run(
+                        native_git_argv(project, *args, git=Path(image)), check=True, capture_output=True,
+                    )
+                with self.assertRaises(ContractError) as refused:
+                    _plan(project, vault, decisions, home)
+                self.assertEqual(refused.exception.code, "unknown-content")
+                before = _tree_bytes(project)
+                with mock.patch.dict(
+                    os.environ, PATH=os.pathsep.join((str(shim.parent), environment["PATH"])),
+                    FIXTURE_GIT=image, FIXTURE_EXCLUDES=str(excludes),
+                ):
+                    manifest = _plan(project, vault, decisions, home)
+                    with _home_env(home):
+                        validate_legacy_inputs(manifest, _reader)
+                self.assertEqual(_tree_bytes(project), before)
+
+                source = project / ".trellis"
+                backup = _source_backup_paths(manifest)[str(source)]
+                _backup_sources(manifest)
+                source.rename(base / "retired-source")
+
+                def retained(reference):
+                    path = Path(reference["path"])
+                    if path.is_relative_to(source):
+                        path = backup / path.relative_to(source)
+                    return read_file(path, reference["state"])
+
+                before = _tree_bytes(base)
+                with mock.patch.dict(
+                    os.environ, PATH=os.pathsep.join((str(shim.parent), environment["PATH"])),
+                    FIXTURE_GIT=image, FIXTURE_EXCLUDES=str(excludes),
+                ), _home_env(home):
+                    validate_legacy_inputs(manifest, retained)
+                self.assertEqual(_tree_bytes(base), before)
+
     def test_validate_rejects_tampered_originals_and_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

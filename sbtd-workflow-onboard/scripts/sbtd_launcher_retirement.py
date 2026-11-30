@@ -377,8 +377,10 @@ def bind_launcher_retirements(
             raise ContractError("launcher-scope-unproven", "a selected launcher domain has conflicting contexts")
         roots = set(prior["projects"] if prior is not None else ()) | set(scope["projects"])
         scopes[key] = {**(prior if prior is not None else scope), "context": active, "projects": sorted(roots)}
+    # A receipt selects project working directories for observation, not writes.
+    observed_projects = sorted(set(projects).union(*(scope["projects"] for scope in scopes.values())))
     for scope in scopes.values():
-        scope["projects"] = sorted(set(scope["projects"]) | set(projects))
+        scope["projects"] = observed_projects
     # Either released onboarding writer could have used any selected Skills tree.
     # Neither an installation location nor an omitted host is negative evidence.
     if not _HOSTS <= {scope["host"] for scope in scopes.values()}:

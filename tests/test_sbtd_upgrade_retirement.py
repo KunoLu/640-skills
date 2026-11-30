@@ -429,7 +429,7 @@ def _project_fence_fixture(scope: dict, vault: Path, base: Path) -> tuple[Path, 
     return agents, original, installed
 
 
-def _set_windows_fixture_acl(path: Path, *, allow_execute: bool = False) -> None:
+def _set_windows_fixture_acl(path: Path, *, extra_metadata_access: bool = False) -> None:
     # Replace the whole DACL, not a rule in an inherited DACL.
     script = r"""
 $ErrorActionPreference = 'Stop'
@@ -445,7 +445,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
         env={
             **os.environ, "SBTD_FIXTURE_PATH": str(path),
-            "SBTD_FIXTURE_WORLD_RIGHTS": "FRFX" if allow_execute else "FR",
+            "SBTD_FIXTURE_WORLD_RIGHTS": "0x20080" if extra_metadata_access else "0x80",
         },
         capture_output=True, timeout=15, check=True,
     )
@@ -1422,6 +1422,81 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(snapshot(config), before)
                 self.assertEqual(list(config.parent.glob(".sbtd-retirement-stage-*")), [])
 
+    @unittest.skipUnless(sys.platform == "darwin", "native Darwin extended file ACLs")
+    def test_darwin_upgrade_retirement_blocks_extended_file_acl_without_dropping_it(self) -> None:
+        from contextlib import contextmanager
+        from sbtd_migration_files import _stage
+
+        rule = "everyone allow readattr"
+
+        def set_acl(path, operator):
+            result = subprocess.run(["/bin/chmod", operator, rule, str(path)], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        @contextmanager
+        def added_acl(path):
+            set_acl(path, "+a")
+            try:
+                yield
+                listing = subprocess.run(["/bin/ls", "-le", str(path)], check=True, capture_output=True, timeout=5)
+                self.assertIn(rule.encode(), listing.stdout)
+            finally:
+                set_acl(path, "-a")
+
+        for remove_file in (False, True):
+            with self.subTest(remove_file=remove_file), tempfile.TemporaryDirectory() as directory:
+                scope, vault, config, _, installed = _codex_retirement_fixture(
+                    Path(directory).resolve(), remove_file=remove_file,
+                )
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                before = snapshot(vault)
+                with added_acl(config):
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.plan_upgrade(scope, vault)
+                    self.assertEqual(refused.exception.code, "tree-permissions-unproven")
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                    self.assertEqual(refused.exception.code, "tree-permissions-unproven")
+                    self.assertEqual(config.read_bytes(), installed)
+                    self.assertEqual(snapshot(vault), before)
+                    verified = sbtd_upgrade.verify_upgrade(plan)
+                    self.assertEqual(verified["payload"]["resources"][0]["result"], "blocked")
+
+                upgrade = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                self.assertEqual(upgrade["status"], "complete")
+                recovery = sbtd_upgrade.plan_recovery(plan, upgrade)
+                (step,) = recovery["payload"]["steps"]
+                self.assertIn("darwin_provenance", step)
+                backup = Path(step["backup_ref"]["path"])
+                retired = snapshot(config)
+                before = snapshot(vault)
+                for protected in (backup,) if remove_file else (config, backup):
+                    with added_acl(protected):
+                        with self.assertRaises(ContractError) as denied:
+                            sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                        self.assertEqual(denied.exception.code,
+                                         "plan-stale" if protected == config else "tree-permissions-unproven")
+                        self.assertEqual(snapshot(vault), before)
+                        self.assertEqual(snapshot(config), retired)
+                if remove_file:
+                    def stage_with_acl(parent, content, **options):
+                        pending = _stage(parent, content, **options)
+                        if parent.parent == config.parent and parent.name.startswith(".sbtd-retirement-stage-"):
+                            set_acl(pending, "+a")
+                        return pending
+
+                    with mock.patch("sbtd_migration_files._stage", side_effect=stage_with_acl):
+                        refused = sbtd_upgrade._apply_recovery_local(
+                            recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                    self.assertEqual((refused["status"], refused["payload"]["failure"]["code"]),
+                                     ("failed", "tree-permissions-unproven"))
+                    self.assertFalse(config.exists())
+                    self.assertEqual(backup.read_bytes(), installed)
+                restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                self.assertEqual(restored["status"], "complete")
+                self.assertEqual(config.read_bytes(), installed)
+
     def test_case_alias_receipt_binds_the_canonical_config_cutover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, alias, _, installed = _codex_retirement_fixture(
@@ -2125,6 +2200,93 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(verification["status"], "aligned")
             self.assertEqual(verification["payload"]["receipt_id"], retry["receipt_id"])
 
+    @unittest.skipUnless(os.name == "posix", "native POSIX retirement publication")
+    def test_upgrade_resumes_witnessed_retirement_after_receipt_loss(self) -> None:
+        import sbtd_migration_files as native
+
+        for outcome in ("retry", "remove", "foreign", "disposal"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                scope, vault, config, _, installed = _codex_retirement_fixture(
+                    Path(directory).resolve(), remove_file=outcome == "remove",
+                )
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                release = native._release_removal_holder
+                save = sbtd_upgrade._save_once
+                retained = []
+
+                def fail_disposal(holder, identity):
+                    if (
+                        outcome == "disposal" and holder.name.startswith(".sbtd-retirement-stage-")
+                        and config.read_bytes() != installed
+                    ):
+                        retained.append(holder)
+                        raise native.RetainedObjectError(holder)
+                    return release(holder, identity)
+
+                def lose_terminal_receipt(path, document, root):
+                    if (
+                        path.name.startswith("upgrade-receipt-")
+                        and document["payload"]["resources"][0]["result"] != "pending"
+                    ):
+                        raise OSError("fixture lost the cumulative retirement receipt")
+                    return save(path, document, root)
+
+                with (
+                    mock.patch.object(native, "_release_removal_holder", fail_disposal),
+                    mock.patch.object(sbtd_upgrade, "_save_once", lose_terminal_receipt),
+                    self.assertRaises(ContractError) as interrupted,
+                ):
+                    sbtd_upgrade._apply_upgrade_local(
+                        plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                    )
+                checkpoint = json.loads(Path(interrupted.exception.details["batch"]["checkpoint"]["path"]).read_bytes())
+                self.assertEqual(checkpoint["payload"]["resources"][0]["result"], "pending")
+                (commit_path,) = (vault / "intents").glob("commit-intent-*.json")
+                proof = json.loads(commit_path.read_bytes())
+                self.assertRegex(proof["identity"], r"^[0-9a-f]{64}$")
+                retired = snapshot(config)
+                backup = Path(checkpoint["payload"]["resources"][0]["backup_ref"]["path"])
+                self.assertNotEqual(retired, snapshot(backup))
+                identity = config.stat() if config.exists() else None
+
+                if outcome == "foreign":
+                    replacement = config.with_suffix(".replacement")
+                    self.assertIsNotNone(identity)
+                    replacement.write_bytes(config.read_bytes())
+                    replacement.chmod(stat.S_IMODE(identity.st_mode))
+                    replacement.replace(config)
+                    with self.assertRaises(ContractError) as denied:
+                        sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=checkpoint)
+                    self.assertEqual(denied.exception.code, "state-conflict")
+                    recovery = sbtd_upgrade.plan_recovery(plan, checkpoint)
+                    self.assertEqual(recovery["payload"]["steps"][0]["reason"], "live-drift")
+                    self.assertEqual(snapshot(config), retired)
+                    continue
+
+                recovery = sbtd_upgrade.plan_recovery(plan, checkpoint)
+                self.assertEqual(recovery["payload"]["status"], "planned")
+                if outcome == "disposal":
+                    (holder,) = retained
+                    self.assertEqual(proof["disposal_failure"]["code"], "foreign-content-conflict")
+                    verified = sbtd_upgrade.verify_upgrade(plan, receipt=checkpoint)
+                    self.assertEqual(verified["payload"]["resources"][0]["reason"], "foreign-content-conflict")
+                    with self.assertRaises(ContractError) as denied:
+                        sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=checkpoint)
+                    self.assertEqual(denied.exception.code, "foreign-content-conflict")
+                    self.assertTrue(holder.is_dir())
+                    self.assertTrue(os.path.samestat(config.stat(), identity))
+                    holder.rmdir()  # Explicit reconciliation by this test; retry does not remove held objects.
+                retried = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=checkpoint)
+                self.assertEqual(retried["status"], "complete")
+                self.assertEqual(retried["payload"]["resources"][0]["result"], "reconciled")
+                if identity is None:
+                    self.assertFalse(config.exists())
+                else:
+                    self.assertTrue(os.path.samestat(config.stat(), identity))
+                restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                self.assertEqual(restored["status"], "complete")
+                self.assertEqual(config.read_bytes(), installed)
+
     @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
     def test_interrupted_posix_retirement_without_completion_stays_unproven(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2818,6 +2980,21 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), original)
             self.assertFalse(list(vault.glob("upgrade-*.json")))
 
+    @unittest.skipUnless(os.name == "nt", "native Windows retirement permissions")
+    def test_windows_upgrade_preview_refuses_content_readable_retirement_without_plan(self) -> None:
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            acl = native_file_acl(config, world_rights="ReadData")
+            before = snapshot(vault)
+            with self.assertRaises(ContractError) as refused:
+                sbtd_upgrade.plan_upgrade(scope, vault)
+            self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")
+            self.assertEqual(snapshot(vault), before)
+            self.assertEqual(config.read_bytes(), installed)
+            self.assertEqual(native_file_acl(config), acl)
+
     @unittest.skipUnless(os.name == "nt", "native Windows publication witness")
     def test_windows_upgrade_recovers_verified_edit_when_original_disposal_fails(self) -> None:
         import sbtd_retirement_permissions as native
@@ -2904,7 +3081,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 original_descriptor = capture(config)
                 self.assertEqual(digest(original_descriptor), sealed_acl)
 
-                _set_windows_fixture_acl(config, allow_execute=True)
+                _set_windows_fixture_acl(config, extra_metadata_access=True)
                 changed_acl = _windows_acl_fingerprint(config)
                 changed_descriptor = capture(config)
                 self.assertNotEqual(changed_acl, original_acl)
@@ -2948,7 +3125,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     self.assertEqual(config.lstat().st_file_attributes, attributes)
                     edited = config.read_bytes()
                     self.assertNotIn(b"sbtd-graft", edited)
-                    _set_windows_fixture_acl(config, allow_execute=True)
+                    _set_windows_fixture_acl(config, extra_metadata_access=True)
                     self.assertEqual(_windows_acl_fingerprint(config), changed_acl)
                     self.assertEqual(format(stat.S_IMODE(config.lstat().st_mode), "04o"), mode)
                     verify_drift = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)

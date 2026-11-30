@@ -1361,6 +1361,12 @@ def verify_migration(
     if not legacy_ops and (post_write_attestation is not None or previous_deployment_evidence):
         _fail("inapplicable-historical-proof", "historical proof options only apply to an archived Graft deployment")
     contracts._bind_success_gate(deployment, {"succeeded"})
+    git = None
+    if not legacy_ops:
+        from sbtd_deployment_smoke import require_project_git_scopes
+
+        roots = tuple(Path(project["root"]) for project in manifest["payload"]["projects"])
+        git = require_project_git_scopes(roots)
     legacy_by_id = {operation["resource_id"]: operation for operation in legacy_ops}
     legacy_observations: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any]]] = {}
     followup_issues: dict[str, str] = {}
@@ -1375,6 +1381,7 @@ def verify_migration(
         followup_issues=followup_issues,
         historical_limits=archive_limits,
         historical_ignore_issues=historical_ignore_issues,
+        git=git,
     )
     migration._check_source_backups(manifest)
     stage_results = {

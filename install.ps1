@@ -795,16 +795,21 @@ name = f"installer_{kind}_preflight"
 preflight = module.get(name)
 if not callable(preflight):
     raise SystemExit(f"onboard.py does not expose {name}().")
+if kind == "mcp":
+    server_name, *args = args
+    raise SystemExit(preflight(target, args, server_name=server_name, case_insensitive_omp=True))
 raise SystemExit(preflight(target, args))
 '@
-  $probeArgs = $PythonPrefix + @("-B", "-", (Get-OnboardPy), $Kind, $Target) + (Get-CommonArgs) + $Extra
-  $probe | & $PythonExe @probeArgs
+  $probeArgs = $PythonPrefix + @("-B", "-", (Get-OnboardPy), $Kind, $Target) + $Extra + (Get-CommonArgs)
+  $result = $probe | & $PythonExe @probeArgs
   if ($LASTEXITCODE -ne 0) {
+    if ($result) { Write-Host ($result -join [Environment]::NewLine) }
     if ($Kind -eq "setup") {
       Stop-WithMessage "Onboard setup preflight failed. No installation or configuration changes were started."
     }
     Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
   }
+  $result
 }
 
 function Configure-StdioMcp {
@@ -827,7 +832,7 @@ function Configure-StdioMcp {
       }
       $cmdArgs += @("--", $Command) + $Args
       if (-not $DryRun) {
-        Invoke-InstallerPreflight mcp "-" @("--action", $Action)
+        Invoke-InstallerPreflight mcp "-" @($Name, "--action", $Action)
       }
       Invoke-External "codex" $cmdArgs
     }
@@ -842,7 +847,7 @@ function Configure-StdioMcp {
       }
       $cmdArgs += @($Name, "--", $Command) + $Args
       if (-not $DryRun) {
-        Invoke-InstallerPreflight mcp "-" @("--action", $Action)
+        Invoke-InstallerPreflight mcp "-" @($Name, "--action", $Action)
       }
       Invoke-External "claude" $cmdArgs
     }
@@ -877,12 +882,26 @@ function Configure-OmpStdio {
     Write-Host "+ write Oh My Pi MCP server $Name to $target"
     return
   }
-  Invoke-InstallerPreflight mcp $target @("--action", $Action)
+  $checked = Invoke-InstallerPreflight mcp $target @($Name, "--action", $Action)
 
   if (Test-Path -LiteralPath $target) {
-    $config = Get-Content -LiteralPath $target -Raw -Encoding UTF8 | ConvertFrom-Json
+    $raw = [System.IO.File]::ReadAllBytes($target)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $digest = [System.BitConverter]::ToString($sha256.ComputeHash($raw)).Replace("-", "").ToLowerInvariant()
+    }
+    finally {
+      $sha256.Dispose()
+    }
+    if ($digest -cne $checked) {
+      Stop-WithMessage "The MCP configuration changed after preflight. No configuration was written."
+    }
+    $config = [System.Text.Encoding]::UTF8.GetString($raw).TrimStart([char]0xFEFF) | ConvertFrom-Json
   }
   else {
+    if ($checked -cne "absent") {
+      Stop-WithMessage "The MCP configuration changed after preflight. No configuration was written."
+    }
     $config = [pscustomobject]@{}
   }
   if (-not $config.PSObject.Properties["mcpServers"]) {

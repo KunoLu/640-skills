@@ -594,6 +594,51 @@ class ExecuteTests(unittest.TestCase):
             self.assertEqual(runner.uninstall_calls(), [])
             self.assertEqual(snapshot(fixture.project), original_tree)
 
+    def test_vendor_launch_rechecks_footprint_and_paths_after_batch_guard(self) -> None:
+        for change in ("tree-member", "missing-path", "new-footprint"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                fixture = AdapterFixture(Path(directory))
+                (fixture.project / ".codex").mkdir()
+                plan = _plan_payload(deletions=[
+                    {"path": ".claude/settings.json", "missing": False},
+                    {"path": ".codex/hooks.json", "missing": True},
+                ])
+                prepared, _ = self._prepared(fixture, plan)
+                original_rules = (fixture.project / "AGENTS.md").read_bytes()
+                expected_error = "state-conflict"
+                replay = plan
+                if change == "tree-member":
+                    added = fixture.project / ".trellis/workspace/dev01/late.md"
+                elif change == "missing-path":
+                    added = fixture.project / ".codex/hooks.json"
+                else:
+                    added = fixture.project / ".cursor"
+                    replay = {**plan, "pruned_dirs": [*plan["pruned_dirs"], ".cursor"]}
+                    expected_error = "scope-conflict"
+                runner = FakeRunner([plan, replay])
+
+                def batch_guard():
+                    if change == "new-footprint":
+                        added.mkdir()
+                    else:
+                        added.write_bytes(b"operator work saved after backup\n")
+
+                with self.assertRaises(contracts.ContractError) as refusal:
+                    execute_trellis_uninstall(
+                        fixture.project, prepared, fixture.vault,
+                        environ=fixture.environ, runner=runner, before_execute=batch_guard,
+                    )
+                self.assertEqual(refusal.exception.code, expected_error)
+                self.assertEqual(runner.uninstall_calls(), [])
+                self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), original_rules)
+                if change == "new-footprint":
+                    self.assertTrue(added.is_dir())
+                else:
+                    self.assertEqual(added.read_bytes(), b"operator work saved after backup\n")
+                for index, resource in enumerate(prepared["payload"]["resources"]):
+                    original = fixture.vault / prepared["prepared_id"] / "resources" / f"{index:03d}"
+                    self.assertEqual(snapshot(original), resource["before"])
+
     def test_execute_runs_vendor_and_records_everything(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = AdapterFixture(Path(directory))

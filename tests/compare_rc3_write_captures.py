@@ -494,6 +494,18 @@ def upgrade_write(run, work, package, measured, version, host, before):
     require(body["receipt_path"] == str(saved) and saved.read_bytes() == encode(body, canonical=True)
             and receipt["plan_id"] == plan_id and receipt["baseline_id"] == binding["baseline_id"]
             and body["status"] == receipt["status"] == "complete", "upgrade returned an unbound completion receipt")
+    # Consume the unmodified on-disk artifacts with this release's own reader.
+    # Do not confirm recovery or ask the planner to write its result.
+    recovery, _ = run("recovery-plan", [
+        "recovery", "--phase", "plan", "--upgrade-plan", str(plan_path),
+        "--upgrade-receipt", str(saved), "--json",
+    ])
+    inverse = recovery["plan"]
+    sealed(inverse, "recovery_id")
+    require(inverse["payload"]["status"] == "planned" and recovery["plan_path"] is None
+            and inverse["payload"]["plan_id"] == plan_id and inverse["payload"]["receipt_id"] == receipt_id
+            and inverse["payload"]["upgrade_plan"] == plan and inverse["payload"]["upgrade_receipt"] == body,
+            "the native recovery planner did not accept the exact completed upgrade")
     if preserved_mcp is not None:
         resource_id, state = preserved_mcp
         index = next(i for i, row in enumerate(receipt["resources"]) if row["id"] == resource_id)

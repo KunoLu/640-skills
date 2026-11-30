@@ -144,10 +144,14 @@ class GlobalRetirementTests(unittest.TestCase):
         agent = other / "selected-agent"
         provider = other / "explicit-claude"
         provider.mkdir(parents=True)
+        selected_project = self.root / "selected-project"
+        selected_project.mkdir()
         self.env.update(HOME=str(other), USERPROFILE=str(other), PI_CODING_AGENT_DIR=str(agent),
                         CLAUDE_CONFIG_DIR="~/explicit-claude")
         omp, _ = self.set_omp_server(config=agent / "mcp.json")
-        retired = self.retire_separately(omp, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault")
+        retired = self.retire_separately(
+            omp, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault", projects=(selected_project,),
+        )
         self.env = previous
         unselected = self.home / ".omp/agent/mcp.json"
         unselected.parent.mkdir(parents=True)
@@ -320,6 +324,81 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse(observed["write_authority"])
         self.assertEqual(omp.read_bytes(), omp_raw)
         self.assertEqual(snapshot(vault), before)
+
+    def test_upgrade_holds_exact_retirement_locks_through_withdrawal_and_receipt(self):
+        import sbtd_cleanup_legacy as cleanup
+        import sbtd_upgrade as upgrade
+        from sbtd_migration_files import rename_directory_exclusive
+        from tests.test_sbtd_upgrade_inventory import skill_names
+
+        onboard = self.launcher.parent.parent
+        (onboard / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+        self.set_server()
+        omp, _ = self.set_omp_server()
+        pairs = [
+            self.retire_separately(omp, "json", "graft-omp-mcp", host="omp", vault_name="z-omp-retirement"),
+            self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="a-codex-retirement"),
+        ]
+        vault = require_private_directory(self.root / "upgrade", create=True)
+        scope = {
+            "schema_version": 1, "skills_roots": [str(self.skills)],
+            "decisions": {str(self.skills / name): "replace" if name == onboard.name else "preserve"
+                          for name in skill_names(SCRIPTS.parent)},
+            "retirement_bindings": [[pair["plan_path"], pair["receipt_path"]] for pair in pairs],
+        }
+        retirement_paths = []
+        for pair in pairs:
+            path = Path(pair["plan_path"])
+            retirement = cleanup._read_document(path, "plan_id", vault=path.parent)
+            retirement_paths.append((path, Path(pair["receipt_path"]), retirement["plan_id"], cleanup._rollback_key(retirement)))
+        exact_locks = sorted((str(path.parent), key) for path, _, _, key in retirement_paths)
+        seen = set()
+        save = upgrade._save_once
+        lock = cleanup._cleanup_execution_lock
+
+        def require_busy(phase):
+            for path, receipt, confirmation, key in retirement_paths:
+                response, code = cleanup.rollback_cleanup_legacy(
+                    path, confirm_cleanup=confirmation, cleanup_receipt_path=receipt, environ=self.env,
+                )
+                self.assertEqual((code, response["status"], response["reason"]), (2, "blocked", cleanup._CLEANUP_BUSY))
+                self.assertTrue(all(not marker.exists() for marker in cleanup._rollback_paths(path.parent, key)))
+            seen.add(phase)
+
+        def withdraw(source, destination):
+            if source == onboard:
+                self.assertTrue(self.launcher.is_file())
+                require_busy("withdrawal")
+            return rename_directory_exclusive(source, destination)
+
+        def publish(path, document, private_root):
+            if path.name.startswith("upgrade-receipt-") and document["payload"]["status"] == "complete":
+                self.assertFalse(self.launcher.exists())
+                require_busy("publication")
+            return save(path, document, private_root)
+
+        unrelated_key = "1" * 64
+        unrelated_vault = Path(exact_locks[0][0])
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            lock(unrelated_vault, unrelated_key),
+            patch.object(cleanup, "_cleanup_execution_lock", wraps=lock) as acquired,
+            patch("sbtd_migration_files.rename_directory_exclusive", side_effect=withdraw),
+            patch.object(upgrade, "_save_once", side_effect=publish),
+        ):
+            plan = upgrade.plan_upgrade(scope, vault)
+            receipt = upgrade._apply_upgrade_local(
+                plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+            )
+            self.assertEqual(receipt["status"], "complete")
+            self.assertEqual(seen, {"withdrawal", "publication"})
+            self.assertEqual([(str(call.args[0]), call.args[1]) for call in acquired.call_args_list[:2]], exact_locks)
+            self.assertTrue((unrelated_vault / f"cleanup-legacy-lock-{unrelated_key}").exists())
+        for directory, key in exact_locks:
+            self.assertFalse((Path(directory) / f"cleanup-legacy-lock-{key}").exists())
+        self.assertFalse(self.launcher.exists())
+        self.assertFalse(self.config.exists())
+        self.assertFalse(omp.exists())
 
     def test_shared_launcher_needs_exact_independently_completed_reset_receipts(self):
         codex_raw = self.set_server()
@@ -572,6 +651,77 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse(self.launcher.exists())
         self.assertFalse(config.exists())
         self.assertEqual(unselected.read_bytes(), b"inert invalid ambient registration")
+
+    def test_upgrade_rechecks_gemini_and_both_claude_source_interpretations(self):
+        from tests.test_sbtd_upgrade_inventory import skill_names
+
+        installed = self.launcher.parent.parent
+        (installed / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
+        agent = self.home / ".omp/agent"
+        agent.mkdir(parents=True)
+        project = self.root / "selected-project"
+        project.mkdir()
+        unselected = self.root / "unselected-project/.gemini/settings.json"
+        unselected.parent.mkdir(parents=True)
+        unselected.write_bytes(b"inert invalid unselected settings")
+        self.env["CLAUDE_CONFIG_DIR"] = "~/claude-test"
+        vault = require_private_directory(self.root / "upgrade", create=True)
+        scope_path = self.root / "upgrade-scope.json"
+        plan_path = vault / "upgrade-plan.json"
+        scope_path.write_bytes(canonical_json_bytes({
+            "schema_version": 1, "skills_roots": [str(self.skills)],
+            "decisions": {str(self.skills / name): "replace" if name == installed.name else "preserve"
+                          for name in skill_names(SCRIPTS.parent)},
+            "hosts": [
+                {"id": host, "platform": host, "config_home": str(home), "config": str(config),
+                 "runtime": {"python": None, "node": None, "cli": None}, "onboard_root": str(installed),
+                 "skills_roots": [str(self.skills)], "project_roots": [str(project)]}
+                for host, home, config in (("codex", self.codex, self.config),
+                                           ("omp", agent.parent, agent / "mcp.json"))
+            ],
+        }))
+        plan_args = ("--phase", "plan", "--scope", str(scope_path), "--backup-root", str(vault))
+        code, preview = self.cli("upgrade", *plan_args, "--output", str(plan_path))
+        self.assertEqual(code, 0, preview)
+        plan = preview["plan"]
+        apply_args = ("--phase", "apply", "--plan", str(plan_path), "--confirm-plan", plan["plan_id"], "--yes")
+        before = snapshot(vault)
+        for config in (self.home / "claude-test/mcp.json", project / "~/claude-test/mcp.json",
+                       project / ".gemini/settings.json"):
+            with self.subTest(provider=config):
+                config.parent.mkdir(parents=True)
+                # Native Gemini ignores the registration's cwd field; the
+                # relative launch argument is interpreted in the selected project.
+                args = [os.path.relpath(self.launcher, project)] if config.parent.name == ".gemini" else [str(self.launcher)]
+                raw = canonical_json_bytes({"mcpServers": {"observed": {
+                    "command": sys.executable, "args": args, "cwd": str(unselected.parent.parent),
+                }}})
+                config.write_bytes(raw)
+                code, denied = self.cli("upgrade", *plan_args)
+                self.assertEqual(code, 2, denied)
+                (dependency,) = denied["plan"]["payload"]["graftRetirement"]["blocked"]
+                self.assertEqual(dependency["path"], str(config))
+                self.assertFalse(dependency["write_authority"])
+                code, denied = self.cli("upgrade", *apply_args)
+                self.assertEqual((code, denied["reason"]), (2, "plan-stale"))
+                self.assertEqual(config.read_bytes(), raw)
+                self.assertEqual(snapshot(vault), before)
+                self.assertTrue(self.launcher.is_file())
+                config.unlink()
+        for base in (self.home / "claude-test", project / "~/claude-test"):
+            registry = base / "plugins/installed_plugins.json"
+            registry.parent.mkdir()
+            registry.write_bytes(b"inert selected plugin registry")
+            code, denied = self.cli("upgrade", *apply_args)
+            self.assertEqual((code, denied["reason"]), (2, "invalid-config"))
+            self.assertEqual(registry.read_bytes(), b"inert selected plugin registry")
+            self.assertEqual(snapshot(vault), before)
+            self.assertTrue(self.launcher.is_file())
+            registry.unlink()
+        code, applied = self.cli("upgrade", *apply_args)
+        self.assertEqual((code, applied["status"]), (0, "complete"), applied)
+        self.assertFalse(self.launcher.exists())
+        self.assertEqual(unselected.read_bytes(), b"inert invalid unselected settings")
 
     def test_upgrade_active_omp_agent_case_alias_retains_claude_and_overlay_settings(self):
         from tests.test_sbtd_upgrade_inventory import skill_names
@@ -859,12 +1009,52 @@ class GlobalRetirementTests(unittest.TestCase):
         local.write_bytes(unrelated)
         code, planned = self.cli("plan", "--action", "reset", *bound)
         self.assertEqual(code, 0, planned)
+        (coverage,) = planned["graftRetirement"]["launcherRetirements"]
+        self.assertEqual({tuple(row["projects"]) for row in coverage["domains"]}, {(str(project),)})
         code, installed = self.cli("reset", "--yes", "--confirm-retirement",
                                    planned["graftRetirement"]["confirmationId"], *bound)
         self.assertEqual(code, 0, installed)
         self.assertFalse(self.launcher.exists())
         self.assertEqual(local.read_bytes(), unrelated)
         self.assertEqual(rules.read_bytes(), RC2_GRAFT_FENCE)
+
+    def test_receipt_selected_project_is_observed_by_other_launcher_domain(self):
+        self.set_server()
+        project = self.root / "receipt-project"
+        project.mkdir()
+        retired = self.retire_separately(
+            self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault", projects=(project,),
+        )
+        self.env["PI_CODING_AGENT_DIR"] = str(self.home / ".omp/agent")
+        local, dependent = self.set_omp_server(config=project / ".omp/mcp.json")
+        args = ("--retirement-binding", retired["plan_path"], retired["receipt_path"], "--retirement-domain", "omp")
+        code, refused = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual((code, refused["graftRetirement"]["reason"]), (2, "launcher-dependency"))
+        self.assertIsNone(refused["graftRetirement"]["confirmationId"])
+        self.assertEqual(local.read_bytes(), dependent)
+        self.assertTrue(self.launcher.is_file())
+
+        independent = canonical_json_bytes({"mcpServers": {"ordinary": {"command": "fixture-tool"}}})
+        local.write_bytes(independent)
+        code, planned = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, planned)
+        view = planned["graftRetirement"]
+        (coverage,) = view["launcherRetirements"]
+        self.assertEqual({tuple(row["projects"]) for row in coverage["domains"]}, {(str(project),)})
+        self.assertEqual(view["targetsToRetire"], [])
+        apply = ("--yes", "--confirm-retirement", view["confirmationId"], *args)
+        local.write_bytes(dependent)
+        code, refused = self.cli("reset", *apply)
+        self.assertEqual((code, refused["graftRetirement"]["reason"]), (2, "launcher-dependency"))
+        self.assertEqual(local.read_bytes(), dependent)
+        self.assertTrue(self.launcher.is_file())
+
+        local.write_bytes(independent)
+        code, applied = self.cli("reset", *apply)
+        self.assertEqual(code, 0, applied)
+        self.assertEqual(local.read_bytes(), independent)
+        self.assertFalse(self.launcher.exists())
+        self.assertFalse((project / "AGENTS.md").exists())
 
     def test_global_rules_preserve_a_receipt_only_project_fence_at_preview_and_apply(self):
         import onboard
@@ -889,6 +1079,23 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertIsNone(refused["graftRetirement"]["confirmationId"])
                 self.assertEqual(rules.read_bytes(), fenced)
                 self.assertEqual(snapshot(self.skills), skills_before)
+
+        if os.name == "posix":
+            physical = self.root / "shared-rules.md"
+            rules.rename(physical)
+            rules.symlink_to(physical)
+            code, refused = self.cli("plan", "--action", "reset", *args[:-1], str(physical))
+            self.assertEqual((code, refused["graftRetirement"]["reason"]), (2, "scope-conflict"))
+            self.assertIsNone(refused["graftRetirement"]["confirmationId"])
+            self.assertTrue(rules.is_symlink())
+            self.assertEqual(physical.read_bytes(), fenced)
+            self.assertEqual(snapshot(self.skills), skills_before)
+            code, disjoint = self.cli("plan", "--action", "reset", *args[:-1], str(self.root / "disjoint-rules.md"))
+            self.assertEqual(code, 0, disjoint)
+            self.assertTrue(rules.is_symlink())
+            self.assertEqual(physical.read_bytes(), fenced)
+            rules.unlink()
+            physical.rename(rules)
 
         rules.write_bytes(b"# Ordinary project rules\n")
         code, planned = self.cli("plan", "--action", "reset", *args)
@@ -1091,6 +1298,46 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), raw)
                 self.assertFalse((self.codex / "AGENTS.md").exists())
 
+    @unittest.skipUnless(os.name == "posix", "directory symlink fixture")
+    def test_ordinary_reset_detaches_only_unrelated_bundled_skill_link(self):
+        self.launcher.unlink()
+        retained = self.root / "retained"
+        retained.mkdir()
+        script = retained / "worker.py"
+        script.write_bytes(b"# Inert fixture; never executed\n")
+        link = self.skills / "sbtd-task"
+        link.symlink_to(retained, target_is_directory=True)
+        before = snapshot(retained)
+        config = (
+            f"[mcp_servers.retained]\ncommand = {json.dumps(sys.executable)}\n"
+            f"args = [{json.dumps(str(link / script.name))}]\n"
+        ).encode()
+        self.config.write_bytes(config)
+        args = ("--platform", "codex")
+        code, refused = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 2, refused)
+        report = refused["graftRetirement"]
+        self.assertTrue(report["blocked"])
+        (item,) = report["items"]
+        self.assertFalse(item["write_authority"])
+        self.assertEqual(item["launcher"]["path"], str(link / script.name))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(snapshot(retained), before)
+
+        independent = config.replace(
+            json.dumps(str(link / script.name)).encode(), json.dumps(str(script)).encode(),
+        )
+        self.config.write_bytes(independent)
+        code, planned = self.cli("plan", "--action", "reset", *args)
+        self.assertEqual(code, 0, planned)
+        self.assertIsNone(planned["graftRetirement"]["confirmationId"])
+        code, installed = self.cli("reset", "--yes", *args)
+        self.assertEqual(code, 0, installed)
+        self.assertFalse(link.is_symlink())
+        self.assertTrue((link / "SKILL.md").is_file())
+        self.assertEqual(snapshot(retained), before)
+        self.assertEqual(self.config.read_bytes(), independent)
+
     def test_ordinary_init_preserves_fenced_rules_before_any_writes_unless_skipped(self):
         target = self.root / "selected"
         target.mkdir()
@@ -1149,7 +1396,9 @@ class GlobalRetirementTests(unittest.TestCase):
         agents = project / "AGENTS.md"
         args = ("--platform", "codex", "--projects-root", str(project))
         installed = RC2_GRAFT_FENCE.removesuffix(b"\n")
-        for body in (installed, installed.replace(b"0.29.0", b"0.29.1").replace(b"\n", b"\r\n")):
+        edited = installed.replace(b"0.29.0", b"0.29.1")
+        duplicate_in_body = edited.replace(b"\n\n", b"\n\nUse `<!-- graft:start -->` in examples.\n", 1)
+        for body in (installed, edited.replace(b"\n", b"\r\n"), duplicate_in_body):
             with self.subTest(edited=body != installed):
                 raw = b"<section>" + body + b"</section>\n"
                 agents.write_bytes(raw)
@@ -1399,6 +1648,9 @@ class GlobalRetirementTests(unittest.TestCase):
     def test_reset_observes_python_script_operands_after_options(self):
         ordinary = self.root / "ordinary.py"
         ordinary.write_bytes(b"# Inert fixture; never executed\n")
+        project = self.root / "selected"
+        project.mkdir()
+        scope = ("--platform", "codex", "--retirement-domain", "omp", "--projects-root", str(project))
         for label, options, script, blocked in (
             ("hash validation mode", ["--check-hash-based-pycs", "always"], self.launcher, True),
             ("combined short options", ["-EsW", "ignore"], self.launcher, True),
@@ -1406,7 +1658,9 @@ class GlobalRetirementTests(unittest.TestCase):
             ("unknown script position", ["-EsZ"], None, True),
             ("inline source", ["-Escpass"], None, True),
             ("ordinary script", ["-EsW", "ignore"], ordinary, False),
-            ("ordinary module", ["-Esm", "json.tool"], None, False),
+            ("module lookup", ["-Esm", "fixture_module"], None, True),
+            ("managed module lookup", ["-m", "sbtd_graft_entry"], None, True),
+            ("informational switch", ["-EsV"], None, False),
         ):
             with self.subTest(label=label):
                 args = [*options, *([str(script)] if script is not None else []), str(self.launcher)]
@@ -1415,7 +1669,7 @@ class GlobalRetirementTests(unittest.TestCase):
                     f"args = {json.dumps(args)}\n"
                 ).encode()
                 self.config.write_bytes(raw)
-                code, planned = self.cli("plan", "--action", "reset", "--platform", "codex", "--retirement-domain", "omp")
+                code, planned = self.cli("plan", "--action", "reset", *scope)
                 report = planned["graftRetirement"]
                 self.assertEqual((code, report["blocked"]), (2 if blocked else 0, blocked), planned)
                 self.assertEqual(report["targetsToRetire"], [])
@@ -1427,7 +1681,7 @@ class GlobalRetirementTests(unittest.TestCase):
                     self.assertTrue(item["at_risk"])
                     self.assertFalse(item["write_authority"])
                     if label == "combined short options":
-                        code, refused = self.cli("reset", "--yes", "--platform", "codex", "--retirement-domain", "omp")
+                        code, refused = self.cli("reset", "--yes", *scope)
                         self.assertEqual((code, refused["graftRetirement"]["blocked"]), (2, True))
                 else:
                     self.assertEqual(report["items"], [])

@@ -393,6 +393,58 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
             self.assertEqual(reconcile.exception.code, "scope-conflict")
             self.assertEqual(snapshot(batch.base), before)
 
+    def test_mixed_batch_keeps_successful_sibling_receipt_after_witnessed_deploy_failure(self):
+        from sbtd_migration_files import RetainedObjectError
+
+        for drift in (False, True):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as directory:
+                batch = _SignedBatch(Path(directory).resolve())
+                other = legacy_project(batch.base, "unrelated")
+                roots = [batch.root, other]
+                mode = "init-projects"
+                manifest_path = batch.write_manifest(batch.plan(roots=roots, deployment_mode=mode), "manifest.json")
+                _receipt, apply_path = batch.apply(manifest_path, routing_approvals=batch.approval)
+                output = batch.evidence / "deployment.json"
+                holder = batch.vault / "retained-stage"
+                holder.mkdir()
+                staged = holder / "previous.md"
+                staged.write_bytes(batch.paused)
+                foreign = b"# Concurrent editor after native commit\n"
+
+                def interrupt_after_publication(target, content, expected, **options):
+                    write_file(target, content, expected, **options)
+                    if target == batch.agents:
+                        if drift:
+                            target.write_bytes(foreign)
+                        raise RetainedObjectError(holder)
+
+                with mock.patch.dict(os.environ, batch.environment):
+                    context = load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None,
+                        mode=mode, roots=roots, hooks_authorized=False,
+                    )
+                    with mock.patch("sbtd_deployment.write_file", side_effect=interrupt_after_publication):
+                        deployed, code = execute_migration_deployment(context)
+                    self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                    saved = contracts.load_document(output.read_bytes(), "deployment_evidence")
+                    self.assertEqual(saved, deployed["deploymentEvidence"]["evidence"])
+                    projects = {row["root"]: row for row in saved["payload"]["projects"]}
+                    failed, succeeded = projects[str(batch.root)], projects[str(other)]
+                    self.assertEqual((failed["status"], succeeded["status"]), ("failed", "succeeded"))
+                    self.assertEqual(len(succeeded["report_refs"]), 2)
+                    self.assertEqual(failed["report_refs"], [])
+                    (row,) = failed["private_results"]
+                    self.assertEqual(row["publication"]["state"], _file_state(batch.body))
+                    self.assertEqual(row["after"], None if drift else _file_state(batch.body))
+                    self.assertIn(str(holder), row["disposal_error"])
+                    recovery, code = plan_recovery(
+                        manifest_path, apply_receipt_path=apply_path, deployment_evidence_path=output,
+                    )
+                self.assertEqual((code, recovery["status"]), (2, "blocked") if drift else (0, "planned"), recovery)
+                self.assertEqual(batch.agents.read_bytes(), foreign if drift else batch.body)
+                self.assertEqual(staged.read_bytes(), batch.paused)
+                self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), batch.paused)
+
     def test_mixed_project_batch_requires_two_real_smokes_for_deploy_and_reconcile(self):
         with tempfile.TemporaryDirectory() as directory:
             batch = _SignedBatch(Path(directory).resolve())

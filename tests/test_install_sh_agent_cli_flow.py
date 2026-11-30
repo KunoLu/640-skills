@@ -469,19 +469,19 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def assert_upgrade_probe_requires_current_engine_and_adapter(
         self, powershell: tuple[str, dict[str, str]] | None = None,
     ) -> None:
-        # Both current modules must be present; neither can vouch for its sibling.
+        modules = ("sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_upgrade_hosts.py")
         source = self.make_legacy_plan_action_source()
         scripts = source / "scripts"
         fallback = self.root / "fallback-scripts"
         fallback.mkdir()
         environment = self.env if powershell is None else powershell[1]
         environment.update(PYTHONSAFEPATH="1", PYTHONPATH=str(fallback))
-        for name in ("onboard.py", "sbtd_upgrade.py", "sbtd_upgrade_hosts.py"):
+        for name in ("onboard.py", *modules):
             shutil.copyfile(SOURCE_ROOT / "scripts" / name, scripts / name)
             shutil.copyfile(SOURCE_ROOT / "scripts" / name, fallback / name)
         plan = str(self.root / "plan.json")
         verify = ("--phase=verify", "--plan", plan, "--json")
-        for name in ("sbtd_upgrade.py", "sbtd_upgrade_hosts.py"):
+        for name in modules:
             with self.subTest(old_module=name):
                 path = scripts / name
                 original = path.read_bytes()
@@ -511,6 +511,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         # Invoke the real, complete current CLI. It must not import the
         # fallback module even when Python does not prepend the script path.
         (fallback / "sbtd_upgrade.py").write_text("raise AssertionError('wrong upgrade engine')\n", encoding="utf-8")
+        (fallback / "sbtd_upgrade_cli.py").write_text("raise AssertionError('wrong upgrade adapter')\n", encoding="utf-8")
         (fallback / "onboard_arguments.py").write_text("raise AssertionError('wrong argument parser')\n", encoding="utf-8")
         Path(plan).write_text("{}", encoding="utf-8")
         self.write_executable(
@@ -521,6 +522,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 2, refused.stderr or refused.stdout)
         self.assertEqual(json.loads(refused.stdout)["status"], "blocked")
         self.assertNotIn("wrong upgrade engine", refused.stderr)
+        self.assertNotIn("wrong upgrade adapter", refused.stderr)
 
     def test_bash_upgrade_probe_requires_current_engine_and_adapter(self) -> None:
         self.assert_upgrade_probe_requires_current_engine_and_adapter()
@@ -1796,7 +1798,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             self.env,
         )
 
-    def run_powershell_omp_menu(self, runtime, environment, skills, rootless=False, *, action="init"):
+    def run_powershell_omp_menu(
+        self, runtime, environment, skills, rootless=False, *, action="init", user_input="1\n",
+        source_root=SOURCE_ROOT,
+    ):
         # Windows PowerShell may initialize $HOME from a native profile lookup.
         return subprocess.run(
             [runtime, "-NoProfile", "-Command", """
@@ -1808,13 +1813,85 @@ if ($env:FIXTURE_PROJECT) { $scope.ProjectsRoot = $env:FIXTURE_PROJECT }
   -GlobalSkillsDir $env:FIXTURE_SKILLS -Action $env:FIXTURE_ACTION -SkipProjectAgents -Yes -NoColor
 exit $LASTEXITCODE
 """],
-            input="1\n", env={
+            input=user_input, env={
                 **environment,
-                "FIXTURE_INSTALL_PS1": str(INSTALL_PS1), "FIXTURE_SOURCE_ROOT": str(SOURCE_ROOT),
+                "FIXTURE_INSTALL_PS1": str(INSTALL_PS1), "FIXTURE_SOURCE_ROOT": str(source_root),
                 "FIXTURE_PROJECT": "" if rootless else str(self.project_root),
                 "FIXTURE_SKILLS": str(skills), "FIXTURE_ACTION": action,
             },
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
+        )
+
+    def assert_omp_menu_preserves_legacy_registration(self, run, environment, *, case_alias=False) -> None:
+        for state in ("npm", "agent"):
+            (self.state_dir / state).touch()
+        home = Path(environment["HOME"])
+        environment.update(PI_CONFIG_DIR=".omp", PI_CODING_AGENT_DIR="", OMP_PROFILE="", PI_PROFILE="")
+        config = home / ".omp/agent/mcp.json"
+        config.parent.mkdir(parents=True)
+        # A renamed registration still launches the retired wrapper, even
+        # though neither its name nor its bytes can authorize retirement.
+        legacy = {
+            "type": "stdio", "command": sys.executable,
+            "args": [str(home / "retained/scripts/sbtd_graft_entry.py"), "mcp"],
+        }
+        table = "McpServers" if case_alias else "mcpServers"
+        fixture = {
+            table: {"legacy-alias": legacy, "ordinary": {"command": "keep"}},
+            "operatorSetting": {"retain": True},
+        }
+        raw = json.dumps(fixture, ensure_ascii=False).encode("utf-8-sig")
+        config.write_bytes(raw)
+
+        def answers(name):
+            return f"4\n{name}\nfixture-new-command\n\n\n"
+
+        conflicting = "LEGACY-ALIAS" if case_alias else "legacy-alias"
+        refused = run(answers(conflicting))
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("cannot replace an existing legacy registration", refused.stderr)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertNotIn("init", self.modes())
+
+        completed = run(answers("ordinary"))
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        merged = json.loads(config.read_bytes())
+        self.assertEqual(merged[table]["legacy-alias"], legacy)
+        self.assertEqual(merged[table]["ordinary"]["command"], "fixture-new-command")
+        self.assertEqual(merged["operatorSetting"], fixture["operatorSetting"])
+
+        source = self.copy_onboard_source()
+        changed = config.read_bytes() + b"\n"
+        with (source / "scripts/onboard.py").open("a", encoding="utf-8") as script:
+            script.write(
+                "\n_check_mcp = installer_mcp_preflight\n"
+                "def installer_mcp_preflight(target, argv, **options):\n"
+                "    status = _check_mcp(target, argv, **options)\n"
+                "    if status == 0:\n"
+                f"        Path(target).write_bytes({changed!r})\n"
+                "    return status\n"
+            )
+        refused = run(answers("ordinary"), source_root=source)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("configuration changed after preflight", refused.stderr)
+        self.assertEqual(config.read_bytes(), changed)
+
+    def test_bash_omp_menu_preserves_legacy_registration(self) -> None:
+        self.assert_omp_menu_preserves_legacy_registration(
+            lambda answers, **options: self.run_installer(
+                platform="oh-my-pi", global_skills_dir=self.root / "skills",
+                no_mcp=False, user_input=answers, **options,
+            ),
+            self.env,
+        )
+
+    def test_powershell_omp_menu_preserves_legacy_registration(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_omp_menu_preserves_legacy_registration(
+            lambda answers, **options: self.run_powershell_omp_menu(
+                runtime, environment, self.root / "skills", user_input=answers, **options,
+            ),
+            environment, case_alias=True,
         )
 
     def test_powershell_init_menu_respects_skill_write_set(self) -> None:
@@ -1944,6 +2021,33 @@ exit $LASTEXITCODE
             """,
         )
         return marker, codex / "config.toml"
+
+    def assert_codex_menu_preserves_legacy_registration(self, run, environment) -> None:
+        marker, config = self.codex_toml_reader_fixture(environment, "tomlkit")
+        # Fake normal setup; exercise the actual TOML guard before the CLI write.
+        environment.pop("FAKE_MCP_TOML_READERS")
+        config.parent.mkdir()
+        launcher = config.parent / "retained/scripts/sbtd_graft_entry.py"
+        original = (
+            f"[mcp_servers.sbtd-graft]\ncommand = {json.dumps(sys.executable)}\n"
+            f'args = [{json.dumps(str(launcher))}, "mcp"]\n'
+        ).encode()
+        config.write_bytes(original)
+        refused = run(no_mcp=False, user_input="4\nsbtd-graft\nfixture-new-command\n\n\n")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("cannot replace an existing legacy registration", refused.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_bash_codex_menu_preserves_legacy_registration(self) -> None:
+        self.assert_codex_menu_preserves_legacy_registration(self.run_installer, self.env)
+
+    def test_powershell_codex_menu_preserves_legacy_registration(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_codex_menu_preserves_legacy_registration(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+            environment,
+        )
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "native tomllib reader")
     def test_codex_init_menu_and_late_checks_accept_tomllib_without_tomlkit(self) -> None:

@@ -983,7 +983,7 @@ run_installer_preflight() {
   shift 2
   read_common_args
   "$PYTHON_BIN" -B - "$SOURCE_ROOT/scripts/onboard.py" "$kind" "$target" \
-    ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} "$@" <<'PY'
+    "$@" ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} <<'PY'
 import os
 import sys
 
@@ -1001,6 +1001,9 @@ name = f"installer_{kind}_preflight"
 preflight = module.get(name)
 if not callable(preflight):
     raise SystemExit(f"onboard.py does not expose {name}().")
+if kind == "mcp":
+    server_name, *args = args
+    raise SystemExit(preflight(target, args, server_name=server_name))
 raise SystemExit(preflight(target, args))
 PY
 }
@@ -1035,7 +1038,7 @@ PY
       cmd+=(-- "$command")
       cmd+=(${args[@]+"${args[@]}"})
       if [[ "$DRY_RUN" -eq 0 ]]; then
-        run_installer_preflight mcp - --action "$ACTION" ||
+        run_installer_preflight mcp - "$name" --action "$ACTION" ||
           die "Codex MCP configuration was not changed. Resolve the selected Onboard preflight above."
       fi
       run_cmd "${cmd[@]}"
@@ -1049,7 +1052,7 @@ PY
       done
       cmd+=("$name" -- "$command")
       if [[ "$DRY_RUN" -eq 0 ]]; then
-        run_installer_preflight mcp - --action "$ACTION" ||
+        run_installer_preflight mcp - "$name" --action "$ACTION" ||
           die "Claude Code MCP configuration was not changed. Resolve the selected Onboard preflight above."
       fi
       cmd+=(${args[@]+"${args[@]}"})
@@ -1083,10 +1086,14 @@ configure_omp_stdio() {
     printf '+ write Oh My Pi MCP server %s to %s\n' "$name" "$target"
     return 0
   fi
-  run_installer_preflight mcp "$target" --action "$ACTION" ||
+  local checked
+  if ! checked="$(run_installer_preflight mcp "$target" "$name" --action "$ACTION")"; then
+    if [[ -n "$checked" ]]; then printf '%s\n' "$checked"; fi
     die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
+  fi
 
-  "$PYTHON_BIN" - "$target" "$name" "$command" "$args_json" "$env_json" <<'PY'
+  if ! "$PYTHON_BIN" - "$target" "$name" "$command" "$args_json" "$env_json" "$checked" <<'PY'
+import hashlib
 import json
 import pathlib
 import sys
@@ -1097,10 +1104,13 @@ command = sys.argv[3]
 args = json.loads(sys.argv[4])
 env = json.loads(sys.argv[5])
 
-if target.exists():
-    data = json.loads(target.read_text(encoding="utf-8-sig"))
-else:
-    data = {}
+try:
+    raw = target.read_bytes()
+except FileNotFoundError:
+    raw = None
+if ("absent" if raw is None else hashlib.sha256(raw).hexdigest()) != sys.argv[6]:
+    raise SystemExit("The MCP configuration changed after preflight. No configuration was written.")
+data = {} if raw is None else json.loads(raw.decode("utf-8-sig"))
 servers = data.setdefault("mcpServers", {})
 servers[name] = {
     "type": "stdio",
@@ -1112,6 +1122,9 @@ target.parent.mkdir(parents=True, exist_ok=True)
 target.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 print(f"wrote {name} MCP server to {target}")
 PY
+  then
+    die "Oh My Pi MCP configuration could not be safely updated."
+  fi
 }
 
 select_and_configure_mcp() {

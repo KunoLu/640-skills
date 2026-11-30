@@ -4,11 +4,11 @@ import ast
 import sys
 from pathlib import Path
 
-# Require the selected writer and, for upgrade, the actual probe adapter.
+# Require the selected writer and, for upgrade, its CLI and host adapters.
 _WORKFLOW_VALIDATORS = {
     "cleanup-legacy": ("sbtd_cleanup_legacy.py",),
     "migration": ("sbtd_migration.py",),
-    "upgrade": ("sbtd_upgrade.py", "sbtd_upgrade_hosts.py"),
+    "upgrade": ("sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_upgrade_hosts.py"),
 }
 
 

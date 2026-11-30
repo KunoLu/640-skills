@@ -191,11 +191,22 @@ def _collect(root: Path, *, private: bool = False, for_withdrawal: bool = False)
     return members
 
 
+def _require_private_replay(members: Mapping[str, Any]) -> None:
+    principals = win._stage_principals()
+    for item in members.values():
+        try:
+            descriptor = bytes.fromhex(item["descriptor"])
+        except (KeyError, TypeError, ValueError):
+            _fail("Windows staged permission evidence is malformed", code="binding-violation")
+        win._require_private_replay_acl(win._parts(descriptor), principals)
+
+
 def observe_tree(
     target: Path, *, for_withdrawal: bool = False, for_vendor: bool = False,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Read-only tree binding, optionally proving live DELETE access without disposition."""
     members = _collect(target, for_withdrawal=for_withdrawal or for_vendor)
+    _require_private_replay(members)
     if for_vendor and any(item["attrs"] & _READONLY for item in members.values()):
         _fail("Windows vendor cleanup cannot prove safe withdrawal of a read-only member")
     return _state(members), _digests(members)
@@ -244,6 +255,7 @@ def _verified_original(
     ):
         _fail("the private native descriptor evidence differs from the sealed cleanup", code="binding-violation")
     members = document["members"]
+    _require_private_replay(members)
     backup_members = _collect(source, private=True)
     if _state(backup_members) != state or backup_members.keys() != members.keys() or any(
         item["checksum"] != members[relative]["checksum"] for relative, item in backup_members.items()
@@ -301,6 +313,7 @@ def remove_tree(
     members = _collect(target, for_withdrawal=True)
     if _state(members) != state or _digests(members) != expected_permissions:
         _fail("the live Windows tree differs from the sealed cleanup", code="state-conflict")
+    _require_private_replay(members)
     before_withdrawal()
     _delete_members(target, members)
 
@@ -443,6 +456,7 @@ def _stage_and_publish(
     target: Path, expected: Mapping[str, Any], *, source: Path | None,
     before_publish: Callable[[], None] | None = None, on_commit: Callable[[str], None] | None = None,
 ) -> None:
+    _require_private_replay(expected)
     with _parents(target) as volume, contextlib.ExitStack() as held:
         holder = files._private_sibling(target.parent, ".sbtd-cleanup-windows-")
         holder_identity = holder.lstat()

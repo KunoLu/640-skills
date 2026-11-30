@@ -4245,15 +4245,19 @@ def _git_bytes(
     environment: Mapping[str, str] | None = None,
     git: Path | None = None,
 ) -> bytes | None:
-    from onboard import native_git_argv, project_git_environment
-
     try:
-        env = project_git_environment()
-        if environment is not None:
-            env.update(environment)
-        argv = native_git_argv(root, *args, path=env.get("PATH", ""), git=git)
-        cwd = Path(argv[0]).parent
-        env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
+        if git is None:
+            # Ordinary migration retains the operator's Git command and index.
+            argv, cwd, env = ("git", *args), root, environment
+        else:
+            from onboard import native_git_argv, project_git_environment
+
+            env = project_git_environment()
+            if environment is not None:
+                env.update(environment)
+            argv = native_git_argv(root, *args, git=git)
+            cwd = Path(argv[0]).parent
+            env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
         completed = subprocess.run(
             argv, cwd=cwd, input=stdin, capture_output=True, check=False, env=env,
         )
@@ -4411,8 +4415,10 @@ def _retained_legacy_ignored(
             ["check-ignore", "--no-index", "-z", "--stdin"],
             b"\0".join(os.fsencode(path) for path in queries) + b"\0",
             environment={
+                **(os.environ if git is None else {}),
                 "GIT_DIR": str(directory),
                 "GIT_WORK_TREE": str(sandbox),
+                "GIT_OPTIONAL_LOCKS": "0",
             },
             git=git,
         )

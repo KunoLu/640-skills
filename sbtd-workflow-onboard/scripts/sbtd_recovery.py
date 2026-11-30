@@ -42,7 +42,7 @@ from sbtd_migration_files import (
     snapshot,
     withdraw_directory_reference,
 )
-from sbtd_migration_plan import _refresh_followup_retirement
+from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement
 from sbtd_project import TaskDataError
 
 INSTALLER_WRITE_CONTRACT = 1
@@ -933,6 +933,7 @@ def _apply_recovery(
         _require_reconciliation_provenance(
             manifest, stage_documents.get("deployment_evidence")
         )
+        gates.enter_context(_lock_followup_retirement(manifest["payload"]))
         _refresh_followup_retirement(manifest)
     else:
         from sbtd_cleanup_upgrade import (

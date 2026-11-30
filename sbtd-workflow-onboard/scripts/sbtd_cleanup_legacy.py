@@ -58,6 +58,7 @@ from sbtd_migration_files import (
     write_file,
 )
 from sbtd_project import TaskDataError
+from sbtd_retirement_permissions import WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON
 from sbtd_upgrade_paths import _directory_case_sensitive, path_contains
 
 INSTALLER_WRITE_CONTRACT = 1
@@ -164,6 +165,7 @@ _PREFLIGHT_REFUSALS = {
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
     "posix-tree-permissions-unproven": _POSIX_TREE_UNPROVEN,
     "tree-permissions-unproven": _DARWIN_METADATA_UNPROVEN,
+    WINDOWS_STAGE_PRIVACY_CODE: WINDOWS_STAGE_PRIVACY_REASON,
     "linux-file-acl-unproven": "Linux POSIX ACLs cannot be preserved or proved absent. Preserve the originals.",
     "descendant-modes-unproven": "Directory rollback lacks bound descendant modes; preserve the private backups.",
     "legacy-cleanup-rollback-unproven": "Historical cleanup receipts only support forward retry. Preserve the private backups.",
@@ -995,7 +997,7 @@ def _cleanup_removals(pending: Sequence[Mapping[str, Any]]) -> list[tuple[Path, 
 
 
 def _launcher_in_cleanup(launcher: str, removals: Sequence[tuple[Path, str, bool]]) -> bool:
-    for spelling in _retirement()._launcher_paths(launcher) | {os.path.normpath(launcher)}:
+    for spelling in _retirement()._launcher_paths(launcher) | {launcher, os.path.normpath(launcher)}:
         path = Path(spelling)
         if any(
             _same_entry(path, target) or (kind == "directory" and recursive and path_contains(path.parent, target))
@@ -1019,8 +1021,8 @@ def _cleanup_removes_preserved_launcher(
         if kind == "file" and path.name.casefold() == module._LAUNCHER_NAME.casefold()
         and module.launcher_availability_matches(str(path), "present")
     )
-    if not names:
-        return False
+    # A retained registration may reach a differently named file through an alias.
+    footprints = [str(path) for path, kind, recursive in removals if kind == "file" or recursive]
     home = _home(environ)
     roots = [Path(project["root"]) for project in plan["payload"]["projects"]]
     exact = list(map(str, names))
@@ -1029,17 +1031,19 @@ def _cleanup_removes_preserved_launcher(
             "host": host, "configs": _domain_paths(host, home, environ), "projects": list(map(str, roots)),
         }
         explicit, observed, _ = _observe_registrations(
-            selection, home=home, environ=environ, replacing_launcher=host == "omp",
+            selection, home=home, environ=environ, replacing_launcher=host == "omp" and bool(names),
         )
         report = module.inspect_retirement(selections={
             "configs": [*explicit, *observed],
             "retiring_launchers": exact,
-            "replacement_roots": list(map(str, directories)),
+            "replacement_roots": footprints,
             **_launch_context(host, home, environ),
         })
-        if report["status"] == "blocked" or any(
-            row["at_risk"] if row["launcher"] is None else
-            _launcher_in_cleanup(row["launcher"]["path"], removals)
+        # An opaque observation does not make a disjoint legacy-only cleanup unsafe.
+        # A proven footprint intersection is checked even without a named launcher.
+        if (names and report["status"] == "blocked") or any(
+            (bool(names) and row["at_risk"]) if row["launcher"] is None
+            else _launcher_in_cleanup(row["launcher"]["path"], removals)
             for row in report["items"]
         ):
             return True
@@ -1325,6 +1329,9 @@ def plan_cleanup_legacy(
     }
     evidence = _descriptor_evidence(retirement_evidence, vault)
     _report, view, grafts = _merged_graft(selections, evidence, environ=environ)
+    if view.get("stop_reason") == WINDOWS_STAGE_PRIVACY_REASON:
+        refused, code = _rejection("plan", WINDOWS_STAGE_PRIVACY_REASON)
+        return {**refused, "graftRetirement": view, "writes": False}, code
     standalone = _attach_graft(
         [project["candidates"] for project in projects]
         + [shared["skills"]["candidates"], shared["mcp"]["candidates"]],
@@ -2485,7 +2492,7 @@ def _composed_retirement(
         elif os.name == "posix":
             guard.update(posix_owner=_posix_owner(publication["posix_owner"]), on_commit=on_commit)
         metadata_options = module._native_file_write_options(binding)
-        if metadata_options:
+        if metadata_options or os.name == "nt":
             def recheck_preservation() -> None:
                 if before_write is not None:
                     before_write()
@@ -3089,8 +3096,6 @@ def _check_cleanup_apply_before_lock(
 ) -> None:
     candidates = _all_candidates(plan)
     reset = plan["payload"].get("purpose") == "retirement-reset"
-    if reset and sys.platform != "darwin" and not sys.platform.startswith("linux"):
-        return
     _require_open_execution(vault, _rollback_key(plan))
     receipt_path = _cleanup_apply_receipt(plan, vault, candidates, receipt_path)
     legacy_retry = receipt_path is not None and "graftRetirement" not in plan["payload"]
@@ -3108,6 +3113,10 @@ def _check_cleanup_apply_before_lock(
         receipt_path, plan, vault, environ, legacy_retry=legacy_retry, darwin_metadata=marks,
     )
     pending = [item for item in candidates if item["path"] not in done]
+    if os.name == "nt":
+        for item in pending:
+            if (graft := _graft_candidate(item)) is not None:
+                _retirement().capture_windows_permissions(Path(item["path"]), graft["windows_acl_digest"])
     if not reset and (conflict := _cleanup_launcher_conflict(plan, pending, done, progressed, environ)):
         _fail(conflict, _PREFLIGHT_REFUSALS[conflict])
     _check_linux_cleanup_acls(candidates, done=done, progressed=progressed)
@@ -3682,6 +3691,13 @@ def plan_reset_retirement(
     fresh, view, _ = _onboard_retirement_view(selected, bound, environ=environ)
     if report is not None and _canonical_report(report) != _canonical_report(fresh):
         _fail("binding-violation", "retirement report does not match a fresh inspection")
+    if view.get("stop_reason") == WINDOWS_STAGE_PRIVACY_REASON:
+        return {
+            "mode": "cleanup-legacy", "phase": "plan" if confirm is None else "apply",
+            "purpose": "retirement-reset", "status": "blocked", "plan_id": None,
+            "retirement_plan_id": None, "plan_path": None, "receipt_path": None, "receipt_id": None,
+            "reason": WINDOWS_STAGE_PRIVACY_REASON, "graftRetirement": view, "writes": False,
+        }
     stop = bool(view.get("stop"))
     grafts = [] if stop else _actionable_graft(view)
     sealed = [] if stop else _seal_candidates({
@@ -4168,10 +4184,8 @@ def rollback_cleanup_legacy(
     """Restore succeeded rows only after plan, domain, state and backup checks."""
     environ = dict(os.environ) if environ is None else environ
     try:
-        before_lock = None
-        if sys.platform == "darwin" or sys.platform.startswith("linux"):
-            def before_lock(plan: Mapping[str, Any], vault: Path) -> None:
-                _prepare_cleanup_rollback(plan_path, plan, vault, cleanup_receipt_path, environ, rehearse=False)
+        def before_lock(plan: Mapping[str, Any], vault: Path) -> None:
+            _prepare_cleanup_rollback(plan_path, plan, vault, cleanup_receipt_path, environ, rehearse=False)
 
         with _locked_cleanup_plan(plan_path, confirm_cleanup, "rollback", before_lock=before_lock) as (plan, vault):
             return _rollback_cleanup_locked(plan_path, plan, vault, cleanup_receipt_path, environ)

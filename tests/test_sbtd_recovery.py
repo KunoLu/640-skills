@@ -955,7 +955,9 @@ class RecoveryApplyTests(unittest.TestCase):
                             self.assertEqual(row["status"], "failed")
                             self.assertEqual(row["publication"]["state"], deployed_state)
                             unproven = copy.deepcopy(stage["payload"])
-                            unproven["projects"][0]["private_results"][0].pop("publication")
+                            legacy_row = unproven["projects"][0]["private_results"][0]
+                            legacy_row.pop("publication")
+                            legacy_row.pop("disposal_error")
                             legacy_path = evidence / "legacy-observed-failure.json"
                             save_document(legacy_path, seal_document("deployment_evidence", unproven), private_root=evidence)
                             blocked, blocked_code = plan_recovery(

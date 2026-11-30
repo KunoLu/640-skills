@@ -2298,7 +2298,7 @@ def _windows_replay_stage(
     if before is None and content:
         _fail("invalid-argument", "Windows permission probes must be empty")
     permissions = _retirement_permissions
-    attributes, descriptor = permissions._file_permission_parts(raw)
+    attributes, descriptor = permissions._file_permission_parts(raw, private_replay=True)
     raw = permissions._pack_file_permissions(attributes, descriptor)
     if mode is not None and bool(attributes & stat.FILE_ATTRIBUTE_READONLY) != (not mode & stat.S_IWUSR):
         _fail("state-conflict", "sealed Windows file mode and attributes disagree")
@@ -2362,6 +2362,8 @@ def _windows_replay_stage(
                         guard = contextlib.nullcontext()
                     with guard as original:
                         try:
+                            if original is not None and permissions._capture_file_permissions(handle) != raw:
+                                _fail("state-conflict", "staged Windows file permissions changed while verifying the original")
                             permissions._rename_handle(handle, _canonical(destination))
                         except BaseException:
                             if original is not None:

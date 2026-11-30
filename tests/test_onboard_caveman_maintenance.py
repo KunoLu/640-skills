@@ -914,6 +914,50 @@ class CavemanMaintenanceTests(unittest.TestCase):
             (backups[0] / "caveman" / "SKILL.md").read_bytes(), OLDER_SKILL
         )
 
+    def test_ordinary_init_keeps_required_installation_when_optional_caveman_is_unsafe(self) -> None:
+        module = self.load_onboard_module()
+        core = self.write_skill("caveman", OLDER_SKILL)
+        relative = "scripts/sbtd_graft_entry.py"
+        launcher = core.parent / relative
+        launcher.parent.mkdir()
+        launcher_bytes = b"# Inert historical fixture; never execute\n"
+        launcher.write_bytes(launcher_bytes)
+        families = core_only_known_families()
+        families["v2.5.0"]["caveman"][relative] = launcher_bytes
+        home = self.root / "home"
+        home.mkdir()
+        rules = home / "global.md"
+        args = module.build_parser().parse_args([
+            "init", "--global-skills-dir", str(self.skills_dir), "--global-agents-path", str(rules),
+            "--yes", "--json",
+        ])
+        environment = {
+            key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP")
+            if key in os.environ
+        }
+        environment.update(HOME=str(home), USERPROFILE=str(home), PATH=str(home / "bin"), CODEX_HOME=str(home / ".codex"))
+        out = io.StringIO()
+        with (
+            self.baseline_context(module, families),
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(module, "clone_repo_at_revision", side_effect=AssertionError("optional repair must not stage")),
+            contextlib.redirect_stdout(out),
+        ):
+            code = module.run("init", args)
+        self.assertEqual(code, 0, out.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["requiredExternalInstall"]["transaction"]["status"], "committed")
+        self.assertTrue((self.skills_dir / "diagnosing-bugs" / "SKILL.md").is_file())
+        self.assertTrue((self.skills_dir / "sbtd-task" / "SKILL.md").is_file())
+        self.assertTrue(rules.is_file())
+        self.assertNotIn("skillWithdrawal", payload)
+        optional = payload["cavemanMaintenance"]
+        self.assertEqual((optional["state"], optional["plannedAction"], optional["status"]), ("outdated", "blocked", "failed"))
+        self.assertIn("affected Codex or OMP domain", optional["error"])
+        self.assertEqual(core.read_bytes(), OLDER_SKILL)
+        self.assertEqual(launcher.read_bytes(), launcher_bytes)
+        self.assertEqual(list(self.root.glob("skills.caveman.bak-*")), [])
+
     def test_reset_caveman_failure_restores_only_attempt_owned_targets(self) -> None:
         from sbtd_migration_files import rename_directory_exclusive
 
