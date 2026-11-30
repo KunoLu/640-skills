@@ -69,10 +69,6 @@ _HOST_SHUTDOWN = 10.0
 _HOST_LOAD_EVIDENCE_SCOPE = "isolated-host/selected-projection"
 _LIVE_RELOAD = {"status": "unverified", "reason": "original-domain-not-authorized"}
 _REMOVED_EXECUTABLES = frozenset({"graft", "sbtd-graft", Path(LEGACY_LAUNCHER_RELATIVE).name})
-_REMOVED_RUNTIME_TOKEN = re.compile(
-    r"""(?:^|[/\\\s"'`=;|&()<>])(?:sbtd_graft_entry\.py|sbtd-graft|graft(?:\.(?:exe|cmd|bat|ps1))?)(?=$|[\s"'`;|&()<>])""",
-    re.IGNORECASE,
-)
 
 
 def validate_project(root: Path) -> dict[str, Any]:
@@ -133,57 +129,17 @@ def _graft_package(value: str) -> bool:
     return value.casefold().split("@", 2)[:2] == ["", "nanonets/graft"]
 
 
-def _hook_invokes_removed_runtime(command: str) -> bool:
+def _removed_operand(value: str | None) -> bool:
+    return value is None or _removed_executable(value) or _graft_package(value)
+
+
+def _argv_invokes_removed_runtime(argv: Sequence[str], *, omp_environ: Mapping[str, str] | None = None) -> bool:
     retirement = _retirement()
-    if retirement.literal_hook_message(command):
-        return False
-    tokens = retirement._hook_dependency_tokens(command)
-    if tokens is None:
-        return True
-    return any(
-        _REMOVED_RUNTIME_TOKEN.search(token) or _removed_executable(token) or _graft_package(token)
-        for token in tokens
+    operands = (
+        retirement._launch_operands(argv) if omp_environ is None
+        else retirement._omp_launch_operands(argv, omp_environ)
     )
-
-
-def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
-    if not argv:
-        return False
-    command = _executable_name(argv[0])
-    if _removed_executable(argv[0]):
-        return True
-    args = iter(argv[1:])
-    if command in {"npm", "npx"}:
-        if command == "npm" and next(args, None) not in {"exec", "x"}:
-            return False
-        for arg in args:
-            if arg in {"--package", "-p"}:
-                if _graft_package(next(args, "")):
-                    return True
-            elif arg.startswith("--package="):
-                if _graft_package(arg.removeprefix("--package=")):
-                    return True
-            elif not arg.startswith("-"):
-                return _graft_package(arg) or _removed_executable(arg)
-        return False
-    shell = command in {"sh", "bash", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"}
-    if not shell and not re.fullmatch(r"python\d*(?:\.\d+)?|py|node(?:js)?|bun|deno", command):
-        return False
-    for arg in args:
-        if shell and arg.casefold() in {"-c", "-lc", "/c", "/k", "-command"}:
-            return _hook_invokes_removed_runtime(next(args, ""))
-        if arg in {"-W", "-X", "-r", "--require", "--import"}:
-            operand = next(args, "")
-            if arg in {"-r", "--require", "--import"} and _removed_executable(operand):
-                return True
-        elif arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
-            return arg == "-m" and next(args, "") == "sbtd_graft_entry"
-        elif arg == "--":
-            return _removed_executable(next(args, ""))
-        elif not arg.startswith("-") and (command != "cmd" or arg.casefold() not in {"/d", "/s", "/q"}):
-            # Only the script operand is executable; subsequent arguments are data.
-            return _removed_executable(arg)
-    return False
+    return any(_removed_operand(value) for value in operands)
 
 
 class _JsonLines:
@@ -789,9 +745,12 @@ def _omp_settings_file(path: Path, inputs: set[str]) -> dict[str, Any] | None:
 
 def _omp_provider_policy(*layers: Mapping[str, Any]) -> tuple[dict[str, set[str]], bool]:
     enabled_projects = True
-    switches = {"enabled": set(), "disabled": set()}
+    switches = {"enabled": set(), "disabled": set(), "disabled_extensions": set()}
     for layer in layers:
-        for name, key in (("enabledProviders", "enabled"), ("disabledProviders", "disabled")):
+        for name, key in (
+            ("enabledProviders", "enabled"), ("disabledProviders", "disabled"),
+            ("disabledExtensions", "disabled_extensions"),
+        ):
             if name not in layer:
                 continue
             values = layer[name]
@@ -870,11 +829,12 @@ def _omp_scope_context(host: Mapping[str, Any]) -> tuple[Path | None, Mapping[st
     environ = os.environ
     home = _home(environ)
     root = omp_config_root(home, environ)
-    override = Path(environ.get("PI_CODING_AGENT_DIR", ""))
+    raw_override = environ.get("PI_CODING_AGENT_DIR", "")
+    override = Path(os.path.abspath(raw_override)) / "mcp.json" if raw_override.strip() else None
     if (
         target.parts[:len(root.parts)] == root.parts
         or (alias_spelling(config_home) == alias_spelling(root) and same_directory(config_home, root))
-        or (override.is_absolute() and _same_file_entry(target, override / "mcp.json"))
+        or (override is not None and alias_spelling(target) == alias_spelling(override))
     ):
         try:
             active = active_omp_paths(home=home, environ=environ)
@@ -984,11 +944,13 @@ def _registration_observations(
     environ: Mapping[str, str],
     replacing_launcher: bool = False,
     directory_faults: set[str] | None = None,
+    for_probe: bool = False,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Only selected projects and user providers enabled by the selected OMP agent."""
     paths: set[str] = set()
     # Windows Path equality folds case even in case-sensitive directories.
     registrations: dict[str, dict[str, Any]] = {}
+    disabled_extensions: set[str] = set()
 
     def add(path: Path, role: str, cwd: Path | None, *, local: bool = False, claude: bool = False) -> None:
         key = str(path)
@@ -996,6 +958,9 @@ def _registration_observations(
             "role": role, "path": key, **({"project_local": True} if local else {}),
         })
         if platform == "omp":
+            if for_probe:
+                # A registration is active if any selected session can use it.
+                row.setdefault("probe_disabled_extensions", disabled_extensions.copy()).intersection_update(disabled_extensions)
             cwds = row.setdefault("omp_claude_cwds" if claude else "omp_cwds", [])
         else:
             cwds = row.setdefault("codex_cwds", [])
@@ -1038,6 +1003,9 @@ def _registration_observations(
                 else _omp_provider_policy(base)
             )
             disabled = switches["disabled"]
+            disabled_extensions = switches["disabled_extensions"]
+            if for_probe and home is None and any(_user_enabled(name, switches, environ) for name in ("codex", "claude")):
+                _fail("scope-conflict", "the enabled inherited OMP account HOME is not proven")
             if plugin_root is not None:
                 assert home is not None
                 _guard_omp_plugin_registries(
@@ -1045,6 +1013,8 @@ def _registration_observations(
                     enabled_projects=enabled_projects if project is not None else bool(projects),
                 )
             if "native" not in disabled:
+                if for_probe:
+                    add(omp_target, "omp-mcp", project)
                 add(omp_target.with_name(".mcp.json"), "omp-mcp", project)
             if home is not None and _user_enabled("codex", switches, environ):
                 add(home / ".codex" / "config.toml", "codex-mcp", project)
@@ -1603,52 +1573,104 @@ def _require_live_mode(path: Path, items: Sequence[Mapping[str, Any]]) -> str:
     return mode
 
 
-def _file_registers_removed_server(path: Path, role: str) -> bool:
-    try:
-        if _regular_or_absent(str(path)) == "absent":
-            return False
-        raw = read_file(path)
-        retirement = _retirement()
-        if role == "codex-hooks":
-            commands = retirement._hook_commands(retirement._json_document(raw))
-            return any(
-                _hook_invokes_removed_runtime(command)
-                for values in commands.values() for command in values
-            )
-        omp = role == "omp-mcp"
-        document = retirement._json_document(raw, omp=True) if omp else retirement._toml_document(raw)
-        for entry in retirement._servers(document, omp=omp).values():
-            if not isinstance(entry, Mapping):
-                return True
-            if omp and entry.get("type") in ("http", "sse"):
-                continue
-            command, args = entry.get("command", ""), entry.get("args", [])
-            if not isinstance(command, str) or not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
-                return True
-            if _argv_invokes_removed_runtime((command, *args)):
-                return True
-    except (ContractError, OSError):
-        return True
+def _probe_registration_bytes(path: Path) -> bytes:
+    return b"" if _regular_or_absent(str(path)) == "absent" else read_file(path)
+
+
+def _omp_server_names(document: Mapping[str, Any], field: str) -> set[str]:
+    names = document.get(field)
+    if names is None:
+        return set()
+    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+        _fail("invalid-config", "OMP MCP enablement cannot be safely analyzed")
+    return set(names)
+
+
+def _registration_launches_removed_runtime(
+    document: Mapping[str, Any], *, omp_json: bool, inherited_codex: bool = False,
+    disabled: set[str] | frozenset[str] = frozenset(), forced: set[str] | frozenset[str] = frozenset(),
+    extensions: set[str] | frozenset[str] = frozenset(), omp_environ: Mapping[str, str] | None = None,
+) -> bool:
+    retirement = _retirement()
+    servers = retirement._servers(document, omp=omp_json)
+    if inherited_codex and "mcp_servers" not in document:
+        return False
+    for name, entry in servers.items():
+        if name in disabled or f"mcp:{name}" in extensions:
+            continue
+        if not isinstance(entry, Mapping):
+            return True
+        enabled = entry.get("enabled")
+        if omp_json and isinstance(enabled, str):
+            enabled = {"true": True, "1": True, "false": False, "0": False}.get(enabled.lower(), enabled)
+        if enabled is not None and type(enabled) is not bool:
+            return True
+        if enabled is False and name not in forced:
+            continue
+        if (omp_json or inherited_codex) and retirement._mcp_remote(entry, omp_json=omp_json):
+            continue
+        command, args = entry.get("command", ""), entry.get("args", [])
+        if not isinstance(command, str) or not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+            return True
+        if retirement._mcp_launcher(name, entry, omp=omp_json) or _argv_invokes_removed_runtime(
+            (command, *args), omp_environ=omp_environ,
+        ):
+            return True
     return False
 
 
 def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
     """Check effective registration files in the selected host and every selected project."""
+    from sbtd_cleanup_legacy import _omp_launch_environment
+
     platform = host["platform"]
     config = Path(host["config"])
     projects = [Path(root) for root in host["project_roots"]]
-    home, environ = _omp_scope_context(host) if platform == "omp" else (None, {})
-    if _file_registers_removed_server(config, f"{platform}-mcp"):
-        return True
-    if platform == "codex" and _file_registers_removed_server(config.with_name("hooks.json"), "codex-hooks"):
-        return True
+    retirement = _retirement()
     try:
-        configs, _ = _registration_observations(
-            platform, config if platform == "omp" else None, projects, home=home, environ=environ,
-        )
+        if platform == "omp":
+            home, environ = _omp_scope_context(host)
+            omp_environ = _omp_launch_environment(home, environ) if home is not None else {}
+            active = retirement._json_document(_probe_registration_bytes(config), omp=True)
+            disabled = _omp_server_names(active, "disabledServers")
+            forced = _omp_server_names(active, "enabledServers")
+            configs, _ = _registration_observations(
+                "omp", config, projects, home=home, environ=environ, for_probe=True,
+            )
+            for row in configs:
+                path = Path(row["path"])
+                omp_json = row["role"] == "omp-mcp"
+                if row["path"] == str(config):
+                    document = active
+                else:
+                    raw = read_file(path)
+                    document = retirement._json_document(raw, omp=True) if omp_json else retirement._toml_document(raw)
+                if _registration_launches_removed_runtime(
+                    document, omp_json=omp_json, inherited_codex=not omp_json, disabled=disabled,
+                    forced=forced, extensions=row["probe_disabled_extensions"], omp_environ=omp_environ,
+                ):
+                    return True
+            return False
+        configs, _ = _registration_observations("codex", None, projects, home=None, environ={})
+        for row in (
+            {"path": str(config), "role": "codex-mcp"},
+            {"path": str(config.with_name("hooks.json")), "role": "codex-hooks"},
+            *configs,
+        ):
+            raw = _probe_registration_bytes(Path(row["path"]))
+            if row["role"] == "codex-hooks":
+                commands = retirement._hook_commands(retirement._json_document(raw))
+                if any(
+                    _removed_operand(value)
+                    for values in commands.values() for command in values
+                    for value in retirement._shell_operands(command, cmd=os.name == "nt")
+                ):
+                    return True
+            elif _registration_launches_removed_runtime(retirement._toml_document(raw), omp_json=False):
+                return True
     except (ContractError, OSError):
         return True
-    return any(_file_registers_removed_server(Path(row["path"]), row["role"]) for row in configs)
+    return False
 
 
 def _proven_project_root(host: Mapping[str, Any]) -> Path | None:

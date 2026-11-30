@@ -200,10 +200,13 @@ def validate_archived_graft_declarations(payload: Mapping[str, Any]) -> None:
         if len(hooks) > 1 or (hooks and hooks[0] != str(codex_home / "hooks.json")):
             _fail("scope-conflict", "at most one hook resource may bind the sealed Codex HOME")
     else:
-        # MCP discovery uses its own agent directory. The rc.2 installer
-        # could resolve the rule mirror under a separately recorded OMP HOME.
+        # The rules mirror and MCP reader could bind separate agent dirs.
+        # rc.2 could also coalesce the selected OMP root with Codex HOME.
         target = Path(mcp[0])
-        if target.name != "mcp.json" or not any(target.parent.is_relative_to(home) for home in omp_homes):
+        if target.name != "mcp.json" or (
+            target.parent.parent != codex_home
+            and not any(target.parent.is_relative_to(home) for home in omp_homes)
+        ):
             _fail("scope-conflict", "the MCP resource leaves the sealed OMP agent directory")
         inputs = {Path(reference["path"]) for reference in declaration["inputs"]}
         if not all(target.with_name(name) in inputs for name in ("config.yml", "config.yaml", ".mcp.json")):
@@ -552,7 +555,7 @@ def attach_deployment(
         user_home,
     )
     from onboard import omp_agents_target as resolve_omp_agents_target
-    from sbtd_migration_plan import _ignore_operation, _requires_local_protection
+    from sbtd_migration_plan import _ignore_operation, _requires_local_protection, _retains_historical_graph
 
     if platform not in {"codex", "omp"}:
         _fail(
@@ -586,16 +589,16 @@ def attach_deployment(
         "inputs": list(discovery["inputs"]) if discovery is not None else [],
     }
     _declare_project_agents(payload, private, check_live=True)
-    full_original = (
-        not project_only and payload.get("successor") is None and payload.get("followup") is None
-    )
+    original = payload.get("successor") is None and payload.get("followup") is None
     for project in payload["projects"]:
         operations = project["private_operations"]
         operations.extend(private[project["root"]])
-        if (full_original or _requires_local_protection(operations)) and not any(
-            operation["owner_kind"] == "gitignore" for operation in operations
-        ):
-            protection = _ignore_operation(Path(project["root"]))
+        root = Path(project["root"])
+        if (
+            (original and (not project_only or _retains_historical_graph(root)))
+            or _requires_local_protection(operations)
+        ) and not any(operation["owner_kind"] == "gitignore" for operation in operations):
+            protection = _ignore_operation(root)
             if protection is not None:
                 operations.insert(0, protection)
     if codex_home is not None:
@@ -1157,6 +1160,31 @@ def validate_deployment_declarations(
         for operation in shared_deploy:
             if not graft_operation(operation):
                 _check_installation_prestate(payload, operation, successor_embedded, followup_owned)
+        if cleanup_only and shared_deploy:
+            # Re-prove the active host boundary without rebuilding the old
+            # installation from today's templates.
+            from onboard import default_codex_home, user_home
+
+            if declaration["platform"] == "codex":
+                active = str(default_codex_home())
+                if not any(
+                    scope["kind"] == "codex-home" and scope["path"] == active
+                    for scope in payload["shared_roots"]
+                ):
+                    _fail("scope-conflict", "deployment must bind the current active Codex HOME")
+            else:
+                from sbtd_omp_sources import discover_omp_sources
+
+                discovered = discover_omp_sources(
+                    [Path(root) for root in roots], home=user_home(), environ=os.environ,
+                )
+                mcp = next(operation for operation in shared_deploy if operation["selector"] == "graft-omp-mcp")
+                if mcp["target"] != discovered["target"]:
+                    _fail("scope-conflict", "the MCP resource leaves the active OMP profile")
+                if declaration["inputs"] != discovered["inputs"]:
+                    ignored = _cleanup_safe_input_drift(
+                        payload, declaration["inputs"], discovered["inputs"], stage_results,
+                    )
         return ignored if cleanup_only else None
     platform = _deployment_platform(declaration, shared=bool(shared_deploy))
     if legacy:
@@ -1465,6 +1493,8 @@ def load_deployment_context(
         _fail(*_UNSUPPORTED)
     if mode == "init-projects":
         _require_project_only_evidence_name(output_path, private)
+    from sbtd_deployment_smoke import require_project_git_scopes
+    require_project_git_scopes(roots)
     managed = _deployment_protected_paths(manifest, applied, previous)
     protected = _protected_followup_ancestry(manifest)
     evidence_inputs = {manifest_path, apply_path}
@@ -1719,14 +1749,37 @@ def _assemble_deployment_evidence(
     return evidence
 
 
+def _check_deployment_ignore_protection(payload: Mapping[str, Any]) -> None:
+    from sbtd_migration_plan import (
+        _ignore_operation,
+        _require_followup_ignore_protection,
+        _require_successor_ignore_protection,
+        _requires_local_protection,
+        _retains_historical_graph,
+    )
+
+    projects = payload["projects"]
+    roots = (Path(project["root"]) for project in projects)
+    full = payload["deployment"]["mode"] == "init"
+    if payload.get("followup") is not None:
+        _require_followup_ignore_protection(roots)
+    elif payload.get("successor") is not None:
+        _require_successor_ignore_protection(root for root in roots if full or _retains_historical_graph(root))
+    else:
+        for root, project in zip(roots, projects):
+            if (
+                full or _requires_local_protection(project["private_operations"])
+                or _retains_historical_graph(root)
+            ) and _ignore_operation(root) is not None:
+                _fail("state-conflict", "required project ignore protection is no longer present")
+
+
 def _check_publication_declarations(payload: Mapping[str, Any]) -> None:
     from sbtd_deployment_smoke import require_retained_batch_trees
-    from sbtd_migration_plan import _require_followup_ignore_protection
 
     require_retained_batch_trees(payload)
     _check_project_agents_declarations(payload)
-    if payload.get("followup") is not None:
-        _require_followup_ignore_protection(Path(project["root"]) for project in payload["projects"])
+    _check_deployment_ignore_protection(payload)
 
 
 def save_deployment_evidence(
@@ -1921,11 +1974,12 @@ def _require_followup_launcher_dependencies_clear(
     from sbtd_upgrade_hosts import _has_live_launcher, _registration_observations
 
     # rc.2 placed its MCP entry and optional hooks under the sealed Codex HOME.
-    # Watch both batches' Codex homes, including registrations not written by
-    # either batch. Observation grants no retirement authority.
+    # Watch both batches' Codex homes and the selected projects. Observation
+    # grants no retirement authority, regardless of OMP inheritance.
     reference = payload["followup"]["manifest_ref"]
     predecessor = contracts.load_document(read_file(Path(reference["path"]), reference["state"]), "manifest")
     roots = [project["root"] for project in payload["projects"]]
+    projects = [Path(root) for root in roots]
     codex_homes = {
         scope["path"]
         for batch in (predecessor["payload"], payload)
@@ -1939,17 +1993,20 @@ def _require_followup_launcher_dependencies_clear(
     ]
     home = user_home()
     launch_environment = _omp_launch_environment(home, os.environ)
+    codex_project_configs, _ = _registration_observations(
+        "codex", None, projects, home=home, environ=os.environ,
+    )
     target = active_omp_paths(home=home, environ=os.environ)["target"]
     assert isinstance(target, Path)
     observed, _paths = _registration_observations(
-        "omp", target, [Path(root) for root in roots], home=home, environ=os.environ,
+        "omp", target, projects, home=home, environ=os.environ,
         replacing_launcher=_has_live_launcher([
             str(root / LEGACY_LAUNCHER_RELATIVE) for root in replacement_roots
         ]),
     )
     # Codex and OMP can consume the same TOML file with different launch semantics.
     for selections in (
-        {"host": "codex", "configs": configs, "codex_environ": launch_environment},
+        {"host": "codex", "configs": [*configs, *codex_project_configs], "codex_environ": launch_environment},
         {
             "configs": [{"path": str(target), "role": "omp-mcp", "omp_cwds": roots}, *observed],
             "omp_environ": launch_environment,
@@ -1972,7 +2029,7 @@ def execute_migration_deployment(
 ) -> tuple[dict[str, Any], int]:
     """Execute only the sealed deploy closure and save truthful cumulative results."""
     from sbtd_migration import _check_reference, _result_index, runtime_versions
-    from sbtd_migration_plan import _refresh_followup_retirement, _require_followup_ignore_protection
+    from sbtd_migration_plan import _refresh_followup_retirement
 
     manifest = context.manifest
     payload = manifest["payload"]
@@ -2043,11 +2100,11 @@ def execute_migration_deployment(
                 "a shared deployment target has no unique approved root",
             )
         scopes[operation["resource_id"]] = candidates[0]
-    if followup:
-        _require_followup_ignore_protection(Path(project["root"]) for project in projects)
+    _check_deployment_ignore_protection(payload)
     if not carry_observer_reports:
-        from sbtd_deployment_smoke import require_project_smoke_runtime
+        from sbtd_deployment_smoke import require_project_git_scopes, require_project_smoke_runtime
 
+        require_project_git_scopes(Path(project["root"]) for project in projects[1:])
         require_project_smoke_runtime(Path(projects[0]["root"]), context.manifest_path.parent)
     replacements: dict[str, Path] = {}
     if followup:

@@ -14,7 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -74,6 +74,14 @@ def _safe_directory(path: Path, label: str) -> Path:
     return path
 
 
+def require_project_git_scopes(roots: Iterable[Path]) -> None:
+    from onboard import _smoke_git_config_scope
+
+    for root in roots:
+        if not _smoke_git_config_scope(_safe_directory(root, "project root")):
+            _fail("unsafe-path", "the selected repository's Git configuration is outside the smoke scope")
+
+
 def _source_identity(root: Path) -> tuple[str, str | None]:
     from onboard import _smoke_git_config_scope
     from sbtd_migration import _project_revision
@@ -92,12 +100,12 @@ def _source_identity(root: Path) -> tuple[str, str | None]:
     return branch, head
 
 
-def _child_environment(home: Path, git: Path) -> dict[str, str]:
+def _child_environment(home: Path, git: Path, search_dir: Path) -> dict[str, str]:
     environment = {
         key: value for key, value in os.environ.items() if key in _KEEP_ENV
     }
     environment.update(
-        PATH=str(git.parent),
+        PATH=str(search_dir),
         TMPDIR=str(home),
         TMP=str(home),
         TEMP=str(home),
@@ -119,7 +127,7 @@ def _child_environment(home: Path, git: Path) -> dict[str, str]:
 
 def require_project_smoke_runtime(root: Path, private: Path) -> None:
     """Prove the isolated check-projects interpreter matches the selected runtime."""
-    from onboard import _smoke_git_config_scope, native_git_argv
+    from onboard import _smoke_git_config_scope, _native_git_location
     from sbtd_migration import _PACKAGE
 
     if not _smoke_git_config_scope(root):
@@ -127,7 +135,7 @@ def require_project_smoke_runtime(root: Path, private: Path) -> None:
     expected = _installed_runtime_versions()
 
     try:
-        git = Path(native_git_argv(root)[0])
+        git, search_dir = _native_git_location(root)
         result = subprocess.run(
             [
                 sys.executable, *_ONBOARD_CLI_PYTHON_FLAGS, "-c",
@@ -139,7 +147,7 @@ def require_project_smoke_runtime(root: Path, private: Path) -> None:
                 str((_PACKAGE / "scripts").resolve()),
             ],
             cwd=private,
-            env=_child_environment(private, git),
+            env=_child_environment(private, git, search_dir),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -411,7 +419,7 @@ def run_project_smoke(
     context_paths: tuple[Path, Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Run trusted check-projects and seal the closed projection. Raise on failure."""
-    from onboard import native_git_argv
+    from onboard import _native_git_location
     from sbtd_migration_files import require_private_directory, save_document, snapshot, write_file
 
     selected = _safe_directory(Path(root), "project root")
@@ -441,13 +449,13 @@ def run_project_smoke(
     timed_out = False
     completed = None
     try:
-        git = Path(native_git_argv(selected)[0])
+        git, search_dir = _native_git_location(selected)
         with tempfile.TemporaryDirectory(prefix="sbtd-smoke-home-", dir=vault) as raw_home:
             child_home = require_private_directory(Path(raw_home))
             completed = subprocess.run(
                 command,
                 cwd=child_home,
-                env=_child_environment(child_home, git),
+                env=_child_environment(child_home, git, search_dir),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

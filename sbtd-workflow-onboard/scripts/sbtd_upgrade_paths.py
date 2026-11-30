@@ -45,11 +45,14 @@ def same_file_entry(left: Path, right: Path) -> bool:
     """Compare namespace entries, not just file inodes or folded path strings."""
     if str(left) == str(right):
         return True
-    if alias_spelling(left) != alias_spelling(right) or not same_directory(left.parent, right.parent):
+    same_name = left.name == right.name
+    if not same_name and alias_spelling(Path(left.name)) != alias_spelling(Path(right.name)):
+        return False
+    if not same_directory(left.parent, right.parent):
         return False
     # Under the same directory, the canonical basename still identifies the
     # effective entry after an authorized removal has unlinked the file.
-    if left.name == right.name:
+    if same_name:
         return True
     first, second = (_lstat(_canonical(path)) for path in (left, right))
     return (

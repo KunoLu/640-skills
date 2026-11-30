@@ -37,11 +37,24 @@ __all__ = [
     "open_regular_file",
     "parse_active_pointer",
     "parse_task_frontmatter",
+    "project_metadata_path",
     "require_dependency",
     "validate_json_compatible",
     "validate_task_data",
     "validate_task_timestamps",
 ]
+
+
+def project_metadata_path(root: Path | None, relative: str, *, contained: bool) -> Path | None:
+    """Resolve a project marker. Isolated smoke only accepts targets inside the project."""
+    if root is None:
+        return None
+    try:
+        root = root.resolve(strict=True)
+        marker = (root / relative).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return marker if not contained or marker.is_relative_to(root) else None
 
 
 class TaskSummary(TypedDict):

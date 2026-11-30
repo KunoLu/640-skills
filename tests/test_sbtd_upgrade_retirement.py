@@ -480,6 +480,24 @@ def _windows_acl_fingerprint(path: Path) -> str:
 
 
 class RealRetirementUpgradeTests(unittest.TestCase):
+    def _select_empty_counterpart(self, scope: dict, home: Path) -> None:
+        selected = scope["hosts"][0]["platform"]
+        platform = "omp" if selected == "codex" else "codex"
+        config = home / (".omp/agent/mcp.json" if platform == "omp" else ".codex/config.toml")
+        scope["hosts"].append({
+            "id": platform, "platform": platform, "config": str(config),
+            "config_home": str(home / f".{platform}"), "skills_roots": [], "project_roots": [],
+            "runtime": dict(scope["hosts"][0]["runtime"]),
+        })
+        environment = mock.patch.dict(os.environ, {
+            "HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(home / ".codex"),
+            "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PI_CONFIG_DIR": ".omp",
+            "PI_CODING_AGENT_DIR": "", "PI_CONFIG_FILES": "", "OMP_PROFILE": "", "PI_PROFILE": "",
+            "XDG_DATA_HOME": "", "NODE_ENV": "development",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_preserve_conflict_refuses_before_plan_or_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, _, installed = _codex_retirement_fixture(
@@ -673,7 +691,12 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(unselected.read_bytes(), original)
             self.assertEqual(list(vault.iterdir()), [])
             affected = {**unrelated, "onboard_root": str(onboard)}
-            bound = sbtd_upgrade.plan_upgrade({**scope, "hosts": [affected]}, vault)
+            with self.assertRaises(ContractError) as missing:
+                sbtd_upgrade.plan_upgrade({**scope, "hosts": [affected]}, vault)
+            self.assertEqual(missing.exception.code, "launcher-scope-unproven")
+            selected_scope = {**scope, "hosts": [affected]}
+            self._select_empty_counterpart(selected_scope, base)
+            bound = sbtd_upgrade.plan_upgrade(selected_scope, vault)
             self.assertEqual(bound["payload"]["status"], "planned")
 
             preserved = sbtd_upgrade.plan_upgrade(
@@ -773,17 +796,26 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 ):
                     with self.subTest(settings=provider_settings):
                         settings.write_text(provider_settings, encoding="utf-8")
-                        plan = sbtd_upgrade.plan_upgrade(scope, vault)
-                        report = plan["payload"]["graftRetirement"]
+                        if blocked:
+                            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                            report = plan["payload"]["graftRetirement"]
+                            self.assertEqual(plan["payload"]["status"], "blocked")
+                            with self.assertRaises(ContractError) as denied:
+                                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                            self.assertEqual(denied.exception.code, "blocked-resource")
+                        else:
+                            read_only = hosts.plan_retirement(
+                                scope, vault, retiring_launchers=[str(launcher)], replacement_roots=[str(onboard)],
+                                evidence=scope["retirement_evidence"],
+                            )
+                            report = read_only["disclosure"]
+                            with self.assertRaises(ContractError) as denied:
+                                sbtd_upgrade.plan_upgrade(scope, vault)
+                            self.assertEqual(denied.exception.code, "launcher-scope-unproven")
                         self.assertEqual(report["stop"], bool(blocked), report)
                         self.assertEqual([row["path"] for row in report["blocked"]], blocked)
                         self.assertFalse(any(row["write_authority"] for row in report["blocked"]))
                         self.assertEqual(report["candidates"], [])
-                        self.assertEqual(plan["payload"]["status"], "blocked" if blocked else "planned")
-                        if blocked:
-                            with self.assertRaises(ContractError) as denied:
-                                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
-                            self.assertEqual(denied.exception.code, "blocked-resource")
                         self.assertEqual(codex.read_bytes(), original)
                         self.assertEqual(claude.read_bytes(), claude_bytes)
                         self.assertEqual(launcher.read_bytes(), b"# inert legacy launcher fixture\n")
@@ -1033,6 +1065,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             host = {**_host(base, config), "onboard_root": str(older)}
             scope = {"schema_version": 1, "skills_roots": [str(skills)], "hosts": [host],
                      "decisions": {str(onboard): "replace"}}
+            self._select_empty_counterpart(scope, base)
             plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
             self.assertEqual(plan["payload"]["status"], "planned")
             original = (
@@ -1069,6 +1102,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 str(onboard.parent / name): "replace" if name == onboard.name else "preserve"
                 for name in skill_names(package)
             }
+            self._select_empty_counterpart(scope, base)
             plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
             self.assertEqual(plan["payload"]["status"], "planned")
             before = snapshot(onboard)
@@ -1266,6 +1300,24 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(restored["status"], "complete")
             self.assertEqual(config.read_bytes(), installed)
 
+    @unittest.skipUnless(os.name == "nt", "Windows directory short-name alias")
+    def test_upgrade_accepts_physical_config_parent_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, _, original = _codex_retirement_fixture(Path(directory).resolve())
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetShortPathNameW(str(config.parent), buffer, len(buffer))
+            self.assertLess(length, len(buffer))
+            if not length or buffer.value.casefold() == str(config.parent).casefold():
+                self.skipTest("requires an available directory short name")
+            alternate = Path(buffer.value) / config.name
+            self.assertTrue(alternate.parent.samefile(config.parent))
+            scope["hosts"][0]["config"] = str(alternate)
+
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            self.assertEqual(plan["payload"]["status"], "planned")
+            self.assertEqual([row["target"] for row in plan["payload"]["resources"]], [str(config)])
+            self.assertEqual(config.read_bytes(), original)
+
     def test_omp_case_alias_withdrawal_survives_completed_removal(self) -> None:
         from onboard_contracts import canonical_json_bytes
         from tests.test_sbtd_retirement import _result
@@ -1316,6 +1368,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 "retirement_evidence": [{"kind": "operation-results", "path": str(evidence)}],
             }
             scope["decisions"][str(declared)] = "replace"
+            self._select_empty_counterpart(scope, home)
             with (
                 mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package),
                 mock.patch.dict(os.environ, {
@@ -1409,6 +1462,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             (onboard / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
             scope["skills_roots"] = [str(onboard.parent)]
             scope["decisions"] = {str(onboard): "replace"}
+            self._select_empty_counterpart(scope, base)
 
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
@@ -1440,6 +1494,54 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(launcher.read_bytes(), original_launcher)
             self.assertEqual(config.read_bytes(), installed)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX retirement staging")
+    def test_recovery_rechecks_restored_skill_at_config_publication(self) -> None:
+        from sbtd_migration_files import _stage
+        from tests.test_sbtd_upgrade_inventory import build_runtime_package, skill_md, skill_names
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            package = build_runtime_package(base)
+            onboard = base / "skills/sbtd-workflow-onboard"
+            scope, vault, config, launcher, _ = _codex_retirement_fixture(base, remove_file=True, onboard=onboard)
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# Original fixture launcher\n")
+            (onboard / "SKILL.md").write_text(skill_md(onboard.name, "old"), encoding="utf-8")
+            scope.update(skills_roots=[str(onboard.parent)], decisions={
+                str(onboard.parent / name): "replace" if name == onboard.name else "preserve"
+                for name in skill_names(package)
+            })
+            self._select_empty_counterpart(scope, base)
+
+            def stage_then_change_launcher(parent, content, **options):
+                staged = _stage(parent, content, **options)
+                if parent.parent == config.parent and parent.name.startswith(".sbtd-retirement-stage-"):
+                    self.assertEqual(launcher.read_bytes(), b"# Original fixture launcher\n")
+                    launcher.write_bytes(b"# Changed after successful Skill restore\n")
+                return staged
+
+            with mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package):
+                plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+                applied = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+                self.assertEqual(applied["status"], "complete")
+                recovery = sbtd_upgrade.plan_recovery(plan, applied)
+
+                def execute_recovery(_runner, _argv):
+                    return sbtd_upgrade._apply_recovery_local(
+                        recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=package,
+                    )
+
+                with (
+                    mock.patch.object(sbtd_upgrade, "_run_isolated", execute_recovery),
+                    mock.patch("sbtd_migration_files._stage", side_effect=stage_then_change_launcher),
+                ):
+                    failed = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            outcomes = {row["target"]: row for row in failed["payload"]["steps"]}
+            self.assertEqual(outcomes[str(onboard)]["result"], "succeeded")
+            self.assertEqual(outcomes[str(config)]["result"], "failed")
+            self.assertFalse(config.exists())
+            self.assertEqual(launcher.read_bytes(), b"# Changed after successful Skill restore\n")
+
     def test_recovery_refuses_old_partial_plan_after_launcher_skill_retry(self) -> None:
         from tests.test_sbtd_upgrade_inventory import build_package, skill_names, skill_md
 
@@ -1459,6 +1561,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 str(onboard.parent / name): "replace" if name == onboard.name else "preserve"
                 for name in skill_names(package)
             }
+            self._select_empty_counterpart(scope, base)
             plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
             real_write = sbtd_upgrade._write_resource
 
@@ -1676,16 +1779,106 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             changed.write_bytes(b"# Independent user edit\n")
             before = snapshot(vault)
 
-            verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
-            self.assertEqual(verified["status"], "blocked")
-            rows = {row["target"]: row for row in verified["payload"]["resources"]}
-            self.assertEqual(rows[str(config)]["reason"], "receipt-outcome-diverged")
-            self.assertEqual(rows[str(changed)]["result"], "drift")
-            self.assertEqual(rows[str(unchanged)]["result"], "aligned")
-            self.assertTrue(verified["payload"]["graftRetirement"]["stop"])
+            for probe in (False, True):
+                with (
+                    self.subTest(probe=probe),
+                    mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")),
+                ):
+                    verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt, probe=probe)
+                    self.assertEqual(verified["status"], "blocked")
+                    rows = {row["target"]: row for row in verified["payload"]["resources"]}
+                    self.assertEqual(rows[str(config)]["reason"], "receipt-outcome-diverged")
+                    self.assertEqual(rows[str(changed)]["result"], "drift")
+                    self.assertEqual(rows[str(unchanged)]["result"], "aligned")
+                    self.assertTrue(verified["payload"]["graftRetirement"]["stop"])
             self.assertEqual(config.read_bytes(), reappeared)
             self.assertEqual(changed.read_bytes(), b"# Independent user edit\n")
             self.assertEqual(snapshot(vault), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file observation")
+    def test_verify_binds_config_bytes_and_permissions_to_one_object(self) -> None:
+        from sbtd_migration_files import _hash_stream
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            scope, vault, config, _, _ = _codex_retirement_fixture(base)
+            rules = base / "global/AGENTS.md"
+            scope["agents_targets"] = [str(rules)]
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            before = config.stat()
+            replacement = config.with_name("replacement")
+            replacement.write_bytes(b"# Foreign bytes\n")
+            replacement.chmod(stat.S_IMODE(before.st_mode))
+
+            def swap_after_bytes(handle):
+                checksum = _hash_stream(handle)
+                if os.path.samestat(before, os.fstat(handle.fileno())):
+                    replacement.replace(config)
+                return checksum
+
+            with mock.patch.object(sbtd_upgrade, "_hash_stream", side_effect=swap_after_bytes):
+                observation = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
+            self.assertEqual(observation["status"], "blocked")
+            rows = {row["target"]: row for row in observation["payload"]["resources"]}
+            self.assertEqual((rows[str(config)]["result"], rows[str(config)]["reason"]),
+                             ("blocked", "state-conflict"))
+            self.assertEqual(rows[str(rules)]["result"], "aligned")
+            self.assertEqual(config.read_bytes(), b"# Foreign bytes\n")
+
+    def test_upgrade_ipc_reports_only_a_private_retained_preflight_locator(self) -> None:
+        from types import SimpleNamespace
+
+        from sbtd_migration_files import RetainedObjectError
+        from sbtd_upgrade_cli import run_upgrade
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            scope, vault, config, _, original = _codex_retirement_fixture(base)
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            plan_path = base / "plan.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            retained = base / "retained-private-object"
+            retained.write_bytes(b"preserve me")
+            run = subprocess.run
+
+            def dispatch(command, **options):
+                if "--internal-apply" not in command:
+                    return run(command, **options)
+                index = command.index("--internal-apply")
+                staged = Path(command[index - 1]).parents[1]
+                messages = []
+                with (
+                    mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=staged),
+                    mock.patch.object(sbtd_upgrade, "_emit_internal", side_effect=messages.append),
+                ):
+                    code = sbtd_upgrade._internal_main(command[index:])
+                (message,) = messages
+                return subprocess.CompletedProcess(command, code, json.dumps(message), "")
+
+            primitive = ("sbtd_migration_files.preflight_windows_permissions" if os.name == "nt"
+                         else "sbtd_upgrade.preflight_posix_permissions")
+            with (
+                mock.patch.object(subprocess, "run", side_effect=dispatch),
+                mock.patch(primitive, side_effect=RetainedObjectError(retained)),
+                mock.patch("builtins.print") as emit,
+            ):
+                code = run_upgrade(SimpleNamespace(
+                    phase="apply", probe=False, yes=True, json=True, plan=str(plan_path),
+                    receipt=None, confirm_plan=plan["plan_id"],
+                ))
+            self.assertEqual(code, 2)
+            emit.assert_called_once()
+            surface = emit.call_args.args[0]
+            self.assertNotIn(str(retained), surface)
+            document = json.loads(surface)
+            self.assertEqual(document["reason"], "foreign-content-conflict")
+            evidence = vault / f"upgrade-preflight-{document['retained_evidence_id']}.json"
+            self.assertIn(evidence.name, document["nextStep"])
+            self.assertEqual(json.loads(evidence.read_bytes())["retained_refs"],
+                             [{"path": str(retained), "state": snapshot(retained)}])
+            self.assertEqual(config.read_bytes(), original)
 
     def test_verify_reports_config_directory_and_independent_targets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1700,7 +1893,8 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             })
             project = base / "project"
             project.mkdir()
-            scope["hosts"][0]["project_roots"] = [str(project)]
+            for host in scope["hosts"]:
+                host["project_roots"] = [str(project)]
             skill = base / "skills" / "sbtd-workflow-onboard"
             skill.mkdir(parents=True)
             (skill / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\nold\n")
@@ -1717,7 +1911,11 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 if saved:
                     sbtd_upgrade.save_plan(plan, vault / f"upgrade-plan-{plan['plan_id']}.json")
                 for probe in (False, True):
-                    with self.subTest(saved=saved, probe=probe), mock.patch.object(hosts, "_spawn") as spawn:
+                    with (
+                        self.subTest(saved=saved, probe=probe),
+                        mock.patch.object(hosts, "_which", return_value=None),
+                        mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")) as spawn,
+                    ):
                         measured = sbtd_upgrade.verify_upgrade(plan, probe=probe)
                         spawn.assert_not_called()
                         self.assertEqual(measured["status"], "blocked")
@@ -1726,6 +1924,9 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                         self.assertEqual(reports["codex"]["disk"]["status"], "blocked")
                         self.assertEqual(reports["codex"]["legacy"]["status"], "unknown")
                         self.assertEqual(reports["healthy"]["disk"]["status"], "not-applicable")
+                        if probe:
+                            self.assertEqual(reports["healthy"]["host"]["checks"]["host_load"]["reason"],
+                                             "host-cli-not-found")
                         self.assertEqual([row["path"] for row in payload["graftRetirement"]["blocked"]], [str(config)])
                         rows = {row["target"]: row["result"] for row in payload["resources"]}
                         self.assertEqual((rows[str(config)], rows[str(skill)], rows[str(rules)]),

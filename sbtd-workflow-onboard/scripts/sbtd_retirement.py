@@ -32,6 +32,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from codecs import BOM_UTF8
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import list2cmdline
 from typing import Any
 
 from onboard_contracts import (
@@ -72,30 +73,42 @@ _ROW_OPTIONAL = frozenset({
     "mode_before", "mode_after", "windows_acl_digest", "windows_acl_digest_after",
     "posix_owner", "posix_owner_after",
 })
-# Exact bodies read from the released producer assets and stripped by the producer.
-_FENCE_BODY_SHAS = frozenset({
+# Exact released bodies and their producer templates plus the separating newline.
+_V20_FENCE_PREFIX_SHA = "67fe66b275abfd881352487d1d974a9a507ad1a5839beef756e103b240547964"
+_V20_FENCE_BODY_SHAS = frozenset({
+    "bb248f94f87e023fb399137cc44d55eca9b330c8020d5f0c465fdf03ca7d6e34",  # v2.0.0
+    "965b809409260a285d7c4b1083ba72a60e65db02a1707599632925ed2fcf968c",  # v2.0.2
+})
+_RC2_FENCE_PREFIX_SHA = "aad02ce66a32aa03dbaa793615ca0c34fd3730e67cd2adeb98b58dadec453f92"
+_RC2_FENCE_BODY_SHAS = frozenset({
     "8fae5c5517be8fd263af5443ac16918e9c9993c1af205cedfd4a4421a6ff12dd",  # v2.1.0
     "7a697bc2a19853aa0c63ea89198b656adb055e7d0a4cad6989f4cb70a241f3e9",  # v2.2.0-rc.2
 })
-# v2.2.0-rc.2 AGENTS.project.md plus the producer's separating newline.
-_RC2_FENCE_PREFIX_SHA = "aad02ce66a32aa03dbaa793615ca0c34fd3730e67cd2adeb98b58dadec453f92"
 _FENCE_START = "<!-- graft:start -->"
 _FENCE_END = "<!-- graft:end -->"
 _GLOBAL_KEY = "sbtd-graft"
 _LAUNCHER_NAME = Path(LEGACY_LAUNCHER_RELATIVE).name
+_PACKAGE_BIN = ("node_modules", "@nanonets", "graft", "dist", "bin", "graft.js")
 _ENV = {"DO_NOT_TRACK": "1", "DNT": "1"}
 _FLAGS = ("-E", "-s")
 _HOME_PATH_VARS = frozenset({"HOME", "USERPROFILE"})
 _OMP_VAR = re.compile(r"\$\{([^}:]+)(?::-([^}]*))?\}")
 _HOOK_OPERATORS = "();<>|&"
-# shlex does not distinguish literal punctuation arguments from shell operators.
-_LITERAL_POSIX_MESSAGE = re.compile(
-    r"""[ \t]*(?:echo|printf)(?=[ \t]|$)(?:[^'"`$\\;&|()<>\r\n\0]|'[^'\r\n\0]*'|"(?:[^"$`\\\r\n\0]|\\[^\r\n\0])*"|\\[^\r\n\0])*"""
+# Keep quoted punctuation in its word; shlex's punctuation tokens lose this distinction.
+_POSIX_SHELL_WORD = re.compile(
+    r"""(?:[^'"\\`$();<>|&\0 \t\r\n]|\$(?!\()|'[^'\0]*'|"(?:[^"\\`$\0]|\$(?!\()|\\[^\0])*"|\\[^\0])+"""
 )
-_LITERAL_WINDOWS_MESSAGE = re.compile(
-    r'[ \t]*echo(?=[ \t]|$)(?:[^"%!$`^;&|()<>\r\n\0]|"[^"%!$`^\r\n\0]*")*',
-    re.IGNORECASE,
+_CMD_SHELL_WORD = re.compile(r'(?:[^"^()<>&|\0 \t\r\n]|"[^"\0]*"|\^[^\r\n\0])+')
+_CMD_LITERAL = re.compile(r'"[^"]*"|\^[^\r\n]')
+_POWERSHELL_WORD = re.compile(
+    r"""(?:[^'"`$();{}<>|&\0 \t\r\n]|\$(?!\()|'(?:''|[^'\0])*'|"(?:[^"`$\0]|\$(?!\())*")+"""
 )
+_POWERSHELL_LITERAL = re.compile(r"""'(?:''|[^'])*'|"[^"]*" """, re.VERBOSE)
+_REDIRECTION = re.compile(r">>|<>|>&|<&|[<>]")
+_SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"})
+_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py|node(?:js)?|bun|deno")
+_HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
 _HOOK_EVENTS = {
     "session-start": "SessionStart",
     "prompt": "UserPromptSubmit",
@@ -1161,7 +1174,8 @@ def _abs(value: object) -> bool:
 def _producer_payload(launcher: str, node: str, cli: str) -> bool:
     return (
         all(_abs(path) and "\x00" not in path and ".." not in Path(path).parts for path in (launcher, node, cli))
-        and Path(launcher).name == _LAUNCHER_NAME and Path(cli).name == "cli.js"
+        and Path(launcher).name == _LAUNCHER_NAME
+        and (Path(cli).name == "cli.js" or Path(cli).parts[-len(_PACKAGE_BIN):] == _PACKAGE_BIN)
     )
 
 
@@ -1236,11 +1250,6 @@ def _hook_argv(command: str) -> list[str] | None:
         return None
 
 
-def literal_hook_message(command: str) -> bool:
-    pattern = _LITERAL_WINDOWS_MESSAGE if os.name == "nt" else _LITERAL_POSIX_MESSAGE
-    return pattern.fullmatch(command) is not None
-
-
 def _hook_dependency_tokens(command: str) -> list[str] | None:
     """Read shell words and operators without interpreting or executing them."""
     if os.name == "nt":
@@ -1254,29 +1263,33 @@ def _hook_dependency_tokens(command: str) -> list[str] | None:
         return None
 
 
-def _hook_identity(command: str) -> tuple[str, str] | None:
+def _hook_binding(command: str, *, reordered: bool = False) -> tuple[bool, str, str, str, str, str, str] | None:
     argv = _hook_argv(command)
     if argv is None:
         return None
-    if len(argv) == 13 and argv[1:3] == list(_FLAGS) and argv[4] == "hook":
-        flags = argv[5:]
-        launcher = argv[3]
+    isolated = len(argv) == 13 and argv[1:3] == list(_FLAGS) and argv[4] == "hook"
+    if isolated:
+        flags, launcher = argv[5:], argv[3]
     elif len(argv) == 11 and argv[2] == "hook":
-        flags = argv[3:]
-        launcher = argv[1]
+        flags, launcher = argv[3:], argv[1]
     else:
         return None
-    if flags[0::2] != ["--root", "--node", "--entry", "--event"]:
+    names = flags[::2]
+    if set(names) != set(_HOOK_FLAGS) or (not reordered and tuple(names) != _HOOK_FLAGS):
         return None
-    event = flags[7]
+    values = dict(zip(names, flags[1::2], strict=True))
+    root, node, cli, event = (values[name] for name in _HOOK_FLAGS)
     if (
-        event not in _HOOK_EVENTS or not _abs(argv[0]) or not _abs(flags[1])
-        or not _producer_payload(launcher, flags[3], flags[5])
+        event not in _HOOK_EVENTS or not _abs(argv[0]) or not _abs(root)
+        or not _producer_payload(launcher, node, cli) or _hook_dependency_tokens(command) != argv
     ):
         return None
-    if _hook_dependency_tokens(command) != argv:
-        return None
-    return _HOOK_EVENTS[event], launcher
+    return isolated, argv[0], launcher, root, node, cli, event
+
+
+def _hook_identity(command: str, *, reordered: bool = False) -> tuple[str, str] | None:
+    binding = _hook_binding(command, reordered=reordered)
+    return (_HOOK_EVENTS[binding[-1]], binding[2]) if binding is not None else None
 
 
 def _hook_entry(event: str, command: str) -> str:
@@ -1440,15 +1453,21 @@ def _group_hooks(group: Any) -> list[dict[str, Any]] | None:
 
 
 def _hook_groups(document: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    hooks = document.get("hooks", {})
+    hooks = document.get("hooks")
+    if hooks is None:
+        return {}
     if not isinstance(hooks, dict):
         _fail("invalid-config", "a selected Codex hooks table is malformed")
-    for groups in hooks.values():
+    normalized = {}
+    for event, groups in hooks.items():
+        if groups is None and event in _RC2_HOOK_METADATA:
+            groups = []
         if not isinstance(groups, list):
             _fail("invalid-config", "a selected Codex hook event is malformed")
         if any(_group_hooks(group) is None for group in groups):
             _fail("invalid-config", "a selected Codex hook group is malformed")
-    return hooks
+        normalized[event] = groups
+    return normalized
 
 
 def _effective_hook_command(hook: Mapping[str, Any]) -> str | None:
@@ -1499,13 +1518,24 @@ def _retained_hook_groups(groups: list, commands: set[str], *, keep_slots: bool 
 
 def _rc2_normalized_hook(
     event: str, old_handler: Mapping[str, Any], new_group: Mapping[str, Any], command: str,
+    previous_hooks: Counter[tuple[str, str, str]],
 ) -> bool:
+    previous = old_handler.get("command")
     if (
         event not in _RC2_HOOK_METADATA or old_handler.get("type") != "command"
-        or old_handler.get("command") != command
-        or old_handler.keys() - {"type", "command", "commandWindows", "timeout"}
-        or (_hook_argv(command) or [])[1:3] != list(_FLAGS)
+        or not isinstance(previous, str) or old_handler.keys() - {"type", "command", "commandWindows", "timeout"}
     ):
+        return False
+    binding = _hook_binding(command)
+    if (
+        binding is None or not binding[0] or _HOOK_EVENTS[binding[-1]] != event
+        or previous_hooks[binding[2], binding[3], binding[-1]] != 1
+        or _hook_binding(previous, reordered=True) != binding
+    ):
+        return False
+    _, python, launcher, root, node, cli, event_flag = binding
+    argv = [python, *_FLAGS, launcher, "hook", "--root", root, "--node", node, "--entry", cli, "--event", event_flag]
+    if command != (list2cmdline(argv) if os.name == "nt" else shlex.join(argv)):
         return False
     matcher, timeout = _RC2_HOOK_METADATA[event]
     desired: dict[str, Any] = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
@@ -1540,7 +1570,9 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
     before_document = _json_document(before)
     if not _foreign_same(before_document, after_document, "hooks"):
         return None
-    before_hooks = before_document.get("hooks", {})
+    before_hooks = before_document.get("hooks")
+    if before_hooks is None:
+        before_hooks = {}
     after_hooks = after_document.get("hooks", {})
     if not isinstance(before_hooks, dict) or not isinstance(after_hooks, dict):
         return None
@@ -1552,6 +1584,8 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
             if (event in before_hooks) != (event in after_hooks):
                 return None
             continue
+        if previous is None and event in _RC2_HOOK_METADATA:
+            previous = []
         previous_commands = _strict_groups(previous)
         current_commands = _strict_groups(current)
         if previous_commands is None or current_commands is None:
@@ -1565,11 +1599,15 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
         ):
             return None
         # rc.2 can rewrite the matcher and normalize a single owned handler in place.
-        rewrites = set()
+        rewrites = {}
         old_commands = Counter(
             command for group in previous for hook in group.get("hooks", [])
             if isinstance(command := hook.get("command"), str)
         )
+        old_bindings: Counter[tuple[str, str, str]] = Counter()
+        for command, count in old_commands.items():
+            if (binding := _hook_binding(command, reordered=True)) is not None:
+                old_bindings[binding[2], binding[3], binding[-1]] += count
         compared_previous = list(previous)
         for index, (old_group, new_group) in enumerate(zip(previous, current)):
             old_handlers = old_group.get("hooks", [])
@@ -1577,14 +1615,17 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
             if len(old_handlers) != 1 or len(handlers) != 1 or _same_value(old_group, new_group):
                 continue
             command = _owned_hook_command(handlers[0])
+            old_command = old_handlers[0].get("command")
             if (
-                command is not None and old_commands[command] == current_counts[command] == 1
-                and (_same_value(old_handlers, handlers) or _rc2_normalized_hook(event, old_handlers[0], new_group, command))
+                command is not None and isinstance(old_command, str)
+                and old_commands[old_command] == current_counts[command] == 1
+                and (_same_value(old_handlers, handlers)
+                     or _rc2_normalized_hook(event, old_handlers[0], new_group, command, old_bindings))
             ):
-                rewrites.add(command)
+                rewrites[command] = old_command
                 # An override was foreign until this exact recorded rewrite.
                 compared_previous[index] = new_group
-        unchanged = shared - rewrites
+        unchanged = shared - rewrites.keys()
         if not _same_value(_retained_hook_groups(compared_previous, unchanged), _retained_hook_groups(current, unchanged)):
             return None
         for command in current_commands:
@@ -1594,8 +1635,9 @@ def _attribute_hooks(before: bytes | None, after: bytes) -> tuple[list[tuple[str
             if identity is None or identity[0] != event:
                 return None
             attributable.append((_hook_entry(event, command), identity[1]))
+        rewritten = set(rewrites.values())
         for command in previous_commands:
-            if command not in shared:
+            if command not in shared and command not in rewritten:
                 identity = _hook_identity(command)
                 if identity is None or identity[0] != event:
                     return None
@@ -1623,15 +1665,22 @@ def _producer_prefix(text: str) -> str:
     return prefix
 
 
-def _pinned_fence_span(text: str) -> tuple[int, int] | None:
+def _pinned_fence_span(text: str, *, archived_template: bool = False) -> tuple[int, int] | None:
     span = _fence_span(text)
     if span is None:
         return None
     start, end = span
     inner = text[start + len(_FENCE_START):end - len(_FENCE_END)]
-    if inner.startswith("\n") and inner.endswith("\n") and _sha(inner[1:-1].encode()) in _FENCE_BODY_SHAS:
-        return span
-    return None
+    if not inner.startswith("\n") or not inner.endswith("\n"):
+        return None
+    body = _sha(inner[1:-1].encode())
+    if body in _V20_FENCE_BODY_SHAS:
+        prefix = _V20_FENCE_PREFIX_SHA
+    elif body in _RC2_FENCE_BODY_SHAS:
+        prefix = _RC2_FENCE_PREFIX_SHA
+    else:
+        return None
+    return span if not archived_template or _sha(text[:start].encode()) == prefix else None
 
 
 def _archived_fence_prefix(raw: bytes, before: bytes | None) -> bytes | None:
@@ -1639,13 +1688,12 @@ def _archived_fence_prefix(raw: bytes, before: bytes | None) -> bytes | None:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    span = _pinned_fence_span(text)
+    span = _pinned_fence_span(text, archived_template=True)
     if span is None or text[span[1]:] != "\n":
         return None
     if before is not None and text[span[0]:span[1]].encode() in before:
         return None
-    prefix = text[:span[0]].encode()
-    return prefix if _sha(prefix) == _RC2_FENCE_PREFIX_SHA else None
+    return text[:span[0]].encode()
 
 
 def _retire_fence(
@@ -2005,6 +2053,11 @@ def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
     except ValueError:
         return None
 
+def _mcp_remote(entry: Mapping[str, Any], *, omp_json: bool) -> bool:
+    # The released Codex TOML provider ignores type and derives transport from url.
+    return entry.get("type") in ("http", "sse") if omp_json else bool(entry.get("url"))
+
+
 
 def _omp_launch_args(args: Sequence[Any]) -> Iterator[str]:
     # Port values are data, not launcher operands. Unknown options may select paths.
@@ -2037,44 +2090,35 @@ def _omp_dependency(
     entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *,
     inherited_codex: bool, replacement_roots: Sequence[Path], session_cwds: Sequence[Path], ignore_cwd: bool,
 ) -> tuple[str | None, bool]:
-    """Resolve only launch tokens, using no ambient environment or shell."""
-    if entry.get("type") in ("http", "sse") or (inherited_codex and entry.get("url")):
+    """Resolve launch operands without loading environment files or running a shell."""
+    if _mcp_remote(entry, omp_json=not inherited_codex):
         return None, False
     args = entry.get("args")
-    args = args if isinstance(args, list) else ()
-    command = entry.get("command")
-    values = [command, *(args if inherited_codex else _omp_launch_args(args))]
+    argv = [entry.get("command"), *(args if isinstance(args, list) else ())]
+    # Claude passes the actual session cwd rather than consuming entry.cwd.
     cwd = None if ignore_cwd else entry.get("cwd")
-    unresolved = False
-    cwd_unresolved = False
     if inherited_codex:
-        # This provider roots relative cwd and ./ commands at the TOML file,
-        # but passes args through to the actual session cwd.
-        if isinstance(cwd, str):
+        # The released provider bases relative cwd and commands at config.toml;
+        # relative args without an explicit cwd still depend on the session.
+        if isinstance(cwd, str) and cwd:
             cwd = os.path.normpath(observation.config_dir / cwd)
-        if isinstance(command, str) and command.startswith(("./", "../", ".\\", "..\\")):
-            values[0] = os.path.normpath(Path(cwd or observation.config_dir) / command)
+        command = argv[0]
+        if isinstance(command, str) and command and not _abs(command):
+            argv[0] = os.path.normpath(Path(cwd or observation.config_dir) / command)
+        operands = _launch_operands(argv, wrapper_args=True)
     else:
-        expanded = [_omp_path(value, observation.environ) for value in values]
-        unresolved = any(value is None and isinstance(raw, str) for value, raw in zip(expanded, values, strict=True))
-        values = expanded
+        operands = _omp_launch_operands(argv, observation.environ, wrapper_args=True)
         if isinstance(cwd, str):
-            cwd = _omp_path(cwd, observation.environ)
-            cwd_unresolved = cwd is None
-            unresolved |= cwd_unresolved and any(isinstance(value, str) and not _abs(value) for value in values)
-
-    cwds = ()
-    if _abs(cwd):
-        cwds = (cwd,)
-    elif not cwd_unresolved:
-        relative = cwd if isinstance(cwd, str) else ""
-        cwds = tuple(os.path.normpath(root / relative) for root in session_cwds)
-    return _launcher_token(
-        values, retiring, cwds=cwds, replacement_roots=replacement_roots,
-        # Standalone cleanup must preserve a matching registration even when no
-        # launcher replacement is planned. Observation confers no ownership.
-        observe_named=not inherited_codex and not (retiring or replacement_roots),
-    ), unresolved
+            expanded = _omp_path(cwd, observation.environ)
+            if expanded is None:
+                session_cwds = ()
+            cwd = expanded
+    return _codex_dependency(
+        operands, retiring, {}, cwds=tuple(map(str, session_cwds)), cwd=cwd,
+        replacement_roots=replacement_roots,
+        # Standalone cleanup observes stored launchers without write authority.
+        observe_named=not (retiring or replacement_roots),
+    )
 
 
 def _codex_path(value: str, environ: Mapping[str, str]) -> str | None:
@@ -2100,70 +2144,180 @@ def _codex_path(value: str, environ: Mapping[str, str]) -> str | None:
     return environ[name] + value[len(prefix):]
 
 
-def _codex_launch_operands(
-    argv: Sequence[Any], *, shell_words: bool = False, inspect_shell: bool = True,
-) -> Iterator[str]:
-    if not argv or not isinstance(argv[0], str) or not argv[0]:
+def _executable_name(command: str) -> str:
+    return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", re.split(r"[/\\]", command)[-1].casefold())
+
+
+def _shell_operands(
+    command: str, *, cmd: bool, powershell: bool = False, wrapper_args: bool = False, depth: int = 0,
+) -> Iterator[str | None]:
+    """Recognize simple shell invocations; opaque syntax is not negative evidence."""
+    words = _CMD_SHELL_WORD if cmd else _POWERSHELL_WORD if powershell else _POSIX_SHELL_WORD
+    separators = "();|&\n\r" if not cmd else "()|&\n\r"
+    argv: list[str] = []
+    redirect = False
+    offset = 0
+    while offset < len(command):
+        char = command[offset]
+        if char in " \t":
+            offset += 1
+            continue
+        if not cmd and char == "#":
+            end = command.find("\n", offset)
+            offset = len(command) if end < 0 else end
+            continue
+        if char in separators:
+            yield from _launch_operands(argv, wrapper_args=wrapper_args, depth=depth)
+            argv.clear()
+            redirect = False
+            offset += 1
+            continue
+        if char in "<>":
+            op = _REDIRECTION.match(command, offset)
+            if command.startswith(("<<", "<(", ">("), offset):
+                yield None
+                return
+            redirect = True
+            assert op is not None
+            offset = op.end()
+            continue
+        match = words.match(command, offset)
+        if match is None:
+            yield None
+            return
+        raw = match[0]
+        offset = match.end()
+        if redirect:
+            redirect = False
+        elif raw.isascii() and raw.isdigit() and command[offset:offset + 1] in ("<", ">"):
+            continue  # An adjacent descriptor is not an argument.
+        else:
+            if not cmd and not powershell and not argv:
+                if raw in {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"} or _SHELL_ASSIGNMENT.match(raw):
+                    continue
+                if raw in {"for", "case", "select", "function"}:
+                    yield None
+                    return
+            if cmd:
+                argv.append(_CMD_LITERAL.sub(lambda part: part[0][1:-1] if part[0][0] == '"' else part[0][1:], raw))
+            elif powershell:
+                argv.append(_POWERSHELL_LITERAL.sub(
+                    lambda part: part[0][1:-1].replace("''", "'") if part[0][0] == "'" else part[0][1:-1], raw,
+                ))
+            else:
+                argv.extend(shlex.split(raw))
+    yield from _launch_operands(argv, wrapper_args=wrapper_args, depth=depth)
+
+
+def _launch_operands(
+    argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0,
+) -> Iterator[str | None]:
+    if not argv or not isinstance(command := argv[0], str) or not command:
         return
-    command = argv[0]
     yield command
-    name = re.sub(r"\.(exe|cmd|bat)$", "", Path(command).name.casefold())
-    if not shell_words and name in {"echo", "printf"}:
+    name = _executable_name(command)
+    if name in {"echo", "printf", "write-host", "write-output"}:
         return
-    args = iter(argv[1:])
-    shell = name in {"sh", "bash", "dash", "zsh", "ksh", "cmd", "powershell", "pwsh"}
-    if not shell and not re.fullmatch(r"python[\d.]*|py|node(?:js)?|bun|deno", name):
-        # A custom wrapper can use a launcher path, but options are not paths.
-        yield from (arg for arg in args if isinstance(arg, str) and not arg.startswith("-"))
+    if name in {"eval", "invoke-expression", "iex"}:
+        yield None
+        return
+    if name in {".", "source"}:
+        if len(argv) > 1 and isinstance(argv[1], str):
+            yield argv[1]
+        return
+    args = (arg for arg in argv[1:] if isinstance(arg, str))
+    if name in {"exec", "env", "command", "call"}:
+        for arg in args:
+            if name == "command" and arg in {"-v", "-V"}:
+                return
+            if arg == "--" or name == "env" and (arg in {"-i", "--ignore-environment"} or _SHELL_ASSIGNMENT.match(arg)):
+                continue
+            if depth < 4 and not arg.startswith("-"):
+                yield from _launch_operands((arg, *args), wrapper_args=wrapper_args, depth=depth + 1)
+            else:
+                yield None
+            return
+        return
+    if name in {"npm", "npx"}:
+        if name == "npm" and next(args, None) not in {"exec", "x"}:
+            return
+        for arg in args:
+            if arg in {"--package", "-p"}:
+                yield next(args, "")
+            elif arg.startswith("--package="):
+                yield arg.partition("=")[2]
+            elif not arg.startswith("-"):
+                yield arg
+                return
+        return
+    shell = name in _SHELLS
+    # The released isolated launcher argv did not constrain the interpreter basename.
+    produced = (
+        len(argv) >= 5 and tuple(argv[1:3]) == _FLAGS and isinstance(argv[3], str)
+        and _executable_name(argv[3]) == _LAUNCHER_NAME.casefold() and argv[4] in ("mcp", "hook")
+    )
+    if not shell and not produced and not _INTERPRETER.fullmatch(name):
+        if wrapper_args:
+            yield from _omp_launch_args(tuple(args))
         return
     for arg in args:
-        if not isinstance(arg, str):
-            continue
-        if shell and arg.casefold() in {"-c", "-lc", "/c", "/k", "-command"}:
+        powershell = name in {"powershell", "pwsh"}
+        if powershell and arg.casefold() in {"-encodedcommand", "-enc", "-ec"}:
+            yield None
+            return
+        if shell and (
+            arg.casefold() in {"-c", "-lc", "/c", "/k", "-command"}
+            or (name != "cmd" and not powershell and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg))
+        ):
             expression = next(args, None)
-            if inspect_shell and isinstance(expression, str):
-                yield from _codex_hook_operands(expression, inspect_shell=False)
+            if expression is None or depth >= 4:
+                yield None
+            else:
+                if name == "cmd" or powershell:
+                    remainder = list(args)
+                    if remainder:
+                        expression += " " + list2cmdline(remainder)
+                yield from _shell_operands(
+                    expression, cmd=name == "cmd", powershell=powershell,
+                    wrapper_args=wrapper_args, depth=depth + 1,
+                )
             return
         if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
+            if arg == "-m" and next(args, None) == "sbtd_graft_entry":
+                yield _LAUNCHER_NAME
             return
         if arg in {"-W", "-X", "--port", "--inspect-port"}:
             next(args, None)
         elif arg in {"-r", "--require", "--import", "--"}:
-            operand = next(args, None)
-            if isinstance(operand, str):
-                yield operand
+            yield next(args, "")
             if arg == "--":
                 return
-        elif not arg.startswith("-"):
-            # A script's later arguments are not themselves launched.
+        elif wrapper_args and arg.startswith("--entry="):
+            yield arg.partition("=")[2]
+        elif not arg.startswith("-") and (name != "cmd" or arg.casefold() not in {"/d", "/s", "/q", "/v:off", "/v:on"}):
+            # An interpreter runs the script, not its trailing arguments.
             yield arg
             return
 
 
-def _codex_hook_operands(command: str, *, inspect_shell: bool = True) -> Iterator[str]:
-    if literal_hook_message(command):
-        return
-    argv: list[str] = []
-    redirect = False
-    for token in _hook_dependency_tokens(command) or ():
-        if token and not token.strip(_HOOK_OPERATORS):
-            if token.startswith(("<", ">")):
-                redirect = True
-            else:
-                yield from _codex_launch_operands(argv, shell_words=True, inspect_shell=inspect_shell)
-                argv.clear()
-                redirect = False
-        elif redirect:
-            redirect = False
-        else:
-            if inspect_shell and os.name != "nt" and token.startswith("$(") and token.endswith(")"):
-                yield from _codex_hook_operands(token[2:-1], inspect_shell=False)
-            argv.append(token)
-    yield from _codex_launch_operands(argv, shell_words=True, inspect_shell=inspect_shell)
+def _omp_launch_operands(
+    argv: Sequence[Any], environ: Mapping[str, str], *, wrapper_args: bool = False,
+) -> Iterator[str | None]:
+    # Substitute only selected home paths. Unbound placeholders in data
+    # arguments do not matter, but an indeterminate executable operand does.
+    expanded = [value if (path := _omp_path(value, environ)) is None else path for value in argv]
+    shell = expanded and isinstance(expanded[0], str) and _executable_name(expanded[0]) in _SHELLS
+    for operand in _launch_operands(expanded, wrapper_args=wrapper_args):
+        resolved = _omp_path(operand, environ)
+        yield _codex_path(resolved, environ) if shell and resolved is not None else resolved
+
+
+def _codex_hook_operands(command: str) -> Iterator[str | None]:
+    yield from _shell_operands(command, cmd=os.name == "nt", wrapper_args=True)
 
 
 def _codex_dependency(
-    operands: Iterator[str], retiring: set[str], context: Mapping[str, str], *,
+    operands: Iterator[str | None], retiring: set[str], context: Mapping[str, str], *,
     cwds: Sequence[str], replacement_roots: Sequence[Path], cwd: Any = None,
     observe_named: bool = False,
 ) -> tuple[str | None, bool]:
@@ -2175,6 +2329,9 @@ def _codex_dependency(
     values = []
     unresolved = False
     for operand in operands:
+        if operand is None:
+            unresolved = True
+            continue
         if "\x00" in operand:
             continue
         path = _codex_path(operand, context)
@@ -2211,7 +2368,7 @@ def _watch(
                     if command is None:
                         continue
                     owned_command = _owned_hook_command(hook)
-                    identity = _hook_identity(owned_command) if owned_command is not None else None
+                    identity = _hook_identity(owned_command, reordered=True) if owned_command is not None else None
                     if identity and identity[0] == event:
                         recognized.append((_hook_entry(event, command), identity[1]))
                         continue
@@ -2253,28 +2410,16 @@ def _watch(
                 pointed.append((key, launcher))
             if launcher is not None or unresolved or not observation.native_codex:
                 continue
-        if not omp:
-            args = plain.get("args")
-            launcher, unresolved = _codex_dependency(
-                _codex_launch_operands([plain.get("command"), *(args if isinstance(args, list) else ())]),
-                retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
-                replacement_roots=replacement_roots, observe_named=observe_named,
-            )
-            if launcher is not None or unresolved:
-                pointed.append((key, launcher))
+        if omp and _mcp_remote(plain, omp_json=True):
             continue
-        values = [plain.get("command")]
         args = plain.get("args")
-        if isinstance(args, list):
-            values.extend(args)
-        cwd = plain.get("cwd")
-        cwds = (cwd,) if _abs(cwd) else codex_cwds
-        if isinstance(cwd, str) and cwd and not _abs(cwd):
-            cwds = tuple(os.path.join(root, cwd) for root in cwds)
-        launcher = _launcher_token(
-            values, retiring, cwds=cwds, replacement_roots=replacement_roots, observe_named=observe_named,
+        argv = [plain.get("command"), *(args if isinstance(args, list) else ())]
+        operands = _omp_launch_operands(argv, {}, wrapper_args=True) if omp else _launch_operands(argv, wrapper_args=True)
+        launcher, unresolved = _codex_dependency(
+            operands, retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
+            replacement_roots=replacement_roots, observe_named=observe_named,
         )
-        if launcher:
+        if launcher is not None or unresolved:
             pointed.append((key, launcher))
     return recognized, pointed
 
@@ -2356,7 +2501,9 @@ def _drop_hooks(raw: bytes, keys: Sequence[str]) -> bytes | None:
             return None
         kept = {command for command in commands if _hook_entry(event, command) not in removed}
         # Empty groups retain the positions of later foreign groups.
-        edited["hooks"][event] = _retained_hook_groups(groups, kept, keep_slots=True)
+        edited["hooks"][event] = (
+            _retained_hook_groups(groups, kept, keep_slots=True) if document["hooks"][event] is not None else None
+        )
     return _json_like(raw, document, edited)
 
 
@@ -2429,6 +2576,8 @@ def _safe_retired(
                     return None
                 # Match rc.2's prior-record constraints before ignoring fields
                 # it already replaced. These fields never confer live ownership.
+                # Null envPolicy uses the default; "literal" changes the
+                # exact key set and the released prior-record check rejected it.
                 enabled = old.get("enabled")
                 if isinstance(enabled, str):
                     enabled = {"true": True, "1": True, "false": False, "0": False}.get(enabled.lower(), enabled)
@@ -2447,7 +2596,8 @@ def _safe_retired(
                     **{field: old.get(field) for field in ("command", "args", "env")},
                 }
             old_launcher = _mcp_launcher(_GLOBAL_KEY, old, omp=omp)
-            if not old_launcher or (not omp and (
+            # Unlike the writer, rc.2's prior-record predicates accepted only cli.js.
+            if not old_launcher or Path(old["args"][-1]).name != "cli.js" or (not omp and (
                 Path(launcher).parent.name != "scripts"
                 or not Path(old_launcher).is_relative_to(Path(launcher).parent.parent)
             )):

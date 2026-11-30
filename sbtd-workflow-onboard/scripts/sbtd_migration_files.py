@@ -193,9 +193,11 @@ def _require_same_observation(
         or not identity_only and (
             before.st_mode, before.st_uid, before.st_gid, before.st_nlink,
             before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+            getattr(before, "st_file_attributes", None),
         ) != (
             after.st_mode, after.st_uid, after.st_gid, after.st_nlink,
             after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+            getattr(after, "st_file_attributes", None),
         )
     ):
         _fail("state-conflict", "the resource changed during its read-only observation")
@@ -229,6 +231,31 @@ def _open_observed_at(
         os.close(fd)
 
 
+@contextlib.contextmanager
+def _open_windows_observed(
+    path: Path, info: os.stat_result, *, read_bytes: bool,
+) -> Iterator[tuple[int, int]]:
+    if not info.st_ino:
+        _fail("read-failed", "Windows object identity could not be observed")
+    access = _retirement_permissions._READ_ATTRIBUTES
+    if read_bytes:
+        access |= _retirement_permissions._READ_DATA
+    with _win32_open_entry(_canonical(path), access, directory=stat.S_ISDIR(info.st_mode)) as (handle, fd):
+        opened = os.fstat(fd)
+        _require_same_observation(info, opened, identity_only=True)
+        if _is_reparse(opened) or stat.S_IFMT(opened.st_mode) != stat.S_IFMT(info.st_mode):
+            _fail("state-conflict", "the Windows object changed before observation")
+        # Windows st_ctime can report creation time instead of metadata changes.
+        change_time = _retirement_permissions._basic_information(handle).ChangeTime
+        if not change_time:
+            _fail("read-failed", "Windows object change time could not be observed")
+        yield fd, change_time
+        if _retirement_permissions._basic_information(handle).ChangeTime != change_time:
+            _fail("state-conflict", "the Windows object changed during observation")
+        _require_same_observation(opened, os.fstat(fd))
+        _require_same_observation(info, _lstat(_canonical(path)))
+
+
 def _contained(path: Path, root: Path) -> bool:
     return path.is_relative_to(root)
 
@@ -256,27 +283,40 @@ def _scan_into(
     directory: Path | int,
     prefix: str,
     entries: list[dict[str, Any]] | None,
-    observed: dict[str, os.stat_result] | None = None,
+    observed: dict[str, tuple[os.stat_result, int | None]] | None = None,
 ) -> None:
     for child in _list_children(directory):
         name = child.name
         relative = name if not prefix else f"{prefix}/{name}"
         try:
-            info = (
-                _entry_at(directory, name) if isinstance(directory, int)
-                else child.stat(follow_symlinks=False)
-            )
+            if isinstance(directory, int):
+                info = _entry_at(directory, name)
+            elif observed is not None:
+                # DirEntry.stat on Windows does not provide fresh file IDs.
+                info = _lstat(Path(child.path))
+            else:
+                info = child.stat(follow_symlinks=False)
         except OSError:
             _fail("read-failed", "directory entry cannot be inspected")
         if info is None:
             _fail("state-conflict", "directory entry disappeared during observation")
+        if _is_reparse(info) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            _fail("unsafe-path", "directory contains a link or special entry")
+        change_time = checksum = None
+        if observed is not None and not isinstance(directory, int):
+            hash_bytes = entries is not None and stat.S_ISREG(info.st_mode)
+            with _open_windows_observed(Path(child.path), info, read_bytes=hash_bytes) as (fd, change_time):
+                if hash_bytes:
+                    with os.fdopen(fd, "rb", closefd=False) as handle:
+                        checksum = _hash_stream(handle)
         if observed is not None:
             if entries is None:
-                _require_same_observation(observed.pop(relative, None), info)
+                previous = observed.pop(relative, None)
+                if previous is None or previous[1] != change_time:
+                    _fail("state-conflict", "directory entries changed during observation")
+                _require_same_observation(previous[0], info)
             else:
-                observed[relative] = info
-        if _is_reparse(info):
-            _fail("unsafe-path", "directory contains a link or special entry")
+                observed[relative] = info, change_time
         if stat.S_ISDIR(info.st_mode):
             if entries is not None:
                 entries.append({"path": relative, "type": "directory", "checksum": None})
@@ -284,16 +324,17 @@ def _scan_into(
                 with _open_observed_at(directory, name, info) as fd:
                     _scan_into(fd, relative, entries, observed)
             else:
-                _scan_into(Path(child.path), relative, entries)
-        elif stat.S_ISREG(info.st_mode):
+                _scan_into(Path(child.path), relative, entries, observed)
+        else:
             if entries is None:
                 continue
             if isinstance(directory, int):
                 with _open_observed_at(directory, name, info) as fd:
                     with os.fdopen(fd, "rb", closefd=False) as handle:
                         checksum = _hash_stream(handle)
-            else:
+            elif observed is None:
                 checksum = _hash_file(Path(child.path))
+            assert checksum is not None
             entries.append(
                 {
                     "path": relative,
@@ -301,11 +342,9 @@ def _scan_into(
                     "checksum": checksum,
                 }
             )
-        else:
-            _fail("unsafe-path", "directory contains a link or special entry")
 
 
-def _scan_directory(root: Path | int) -> tuple[str, list[dict[str, Any]]]:
+def _scan_directory(root: Path | int, *, recheck_windows: bool = False) -> tuple[str, list[dict[str, Any]]]:
     """One walk producing the PRD flat wire digest and every canonical entry.
 
     The directory checksum is the SHA-256 of the canonical JSON of the
@@ -316,7 +355,7 @@ def _scan_directory(root: Path | int) -> tuple[str, list[dict[str, Any]]]:
     """
     entries: list[dict[str, Any]] = []
     try:
-        observed = {} if isinstance(root, int) else None
+        observed = {} if isinstance(root, int) or recheck_windows else None
         _scan_into(root, "", entries, observed)
         if observed is not None:
             # Recheck earlier entries after measuring later ones, without rehashing.
@@ -412,32 +451,43 @@ def snapshot_with_mode(
     """Observe contract bytes and POSIX mode of the same no-follow object.
 
     If requested, an object of the specified type may return only its
-    rechecked mode when its contents cannot be read safely.
+    independently rechecked mode when its contents cannot be observed safely.
     A stable, different type whose content could not be read returns
     ``(None, None)`` only when the caller supplies ``expected_type``.
     """
     target = _canonical(path)
     if os.name != "posix":
-        before = _lstat(target)
+        info = _lstat(target)
+        if info is None:
+            _require_same_observation(None, _lstat(_canonical(target)))
+            return dict(_ABSENT), None
+        if stat.S_ISDIR(info.st_mode):
+            kind = "directory"
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            kind = "file"
+        else:
+            _fail("unsafe-path", "a historical resource has an unsafe or ambiguous identity")
+        type_drift = expected_type is not None and kind != expected_type
         try:
-            state = snapshot(target)
+            with _open_windows_observed(target, info, read_bytes=kind == "file") as (fd, _):
+                if kind == "directory":
+                    try:
+                        checksum, _ = _scan_directory(target, recheck_windows=True)
+                    except ContractError as error:
+                        if error.code != "state-conflict" or not type_drift:
+                            raise
+                        return None, None  # The opened root is still rechecked.
+                else:
+                    with os.fdopen(fd, "rb", closefd=False) as handle:
+                        checksum = _hash_stream(handle)
         except (OSError, ContractError) as error:
-            if expected_type is None or before is None or _is_reparse(before):
-                raise
-            if stat.S_ISDIR(before.st_mode):
-                kind = "directory"
-            elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
-                kind = "file"
-            else:
-                raise
-            if kind == expected_type or not _observation_read_failed(
+            if not info.st_ino or not type_drift or not _observation_read_failed(
                 error, unsafe_directory_contents=kind == "directory",
             ):
                 raise
-            _require_same_observation(before, _lstat(_canonical(target)))
+            _require_same_observation(info, _lstat(_canonical(target)))
             return None, None
-        _require_same_observation(before, _lstat(_canonical(target)))
-        return state, None  # Windows st_mode does not prove a DACL.
+        return {"type": kind, "checksum": checksum}, None  # Windows st_mode cannot prove a DACL.
     with contextlib.ExitStack() as stack:
         parent = os.open(target.anchor, _search_directory_flags())
         stack.callback(os.close, parent)
@@ -459,15 +509,22 @@ def snapshot_with_mode(
             kind = "file"
         else:
             _fail("unsafe-path", "a historical resource has an unsafe or ambiguous identity")
+        mode = f"{stat.S_IMODE(info.st_mode):04o}"
+        type_drift = expected_type is not None and kind != expected_type
         try:
             with _open_observed_at(parent, target.name, info) as fd:
                 if kind == "directory":
-                    checksum, _ = _scan_directory(fd)
+                    try:
+                        checksum, _ = _scan_directory(fd)
+                    except ContractError as error:
+                        if error.code != "state-conflict" or not (type_drift or kind == mode_only_for):
+                            raise
+                        # Exiting normally rechecks the opened root independently of the children.
+                        return None, None if type_drift else mode
                 else:
                     with os.fdopen(fd, "rb", closefd=False) as handle:
                         checksum = _hash_stream(handle)
         except (OSError, ContractError) as error:
-            type_drift = expected_type is not None and kind != expected_type
             if not (type_drift or kind == mode_only_for) or not _observation_read_failed(
                 error, unsafe_directory_contents=kind == "directory",
             ):
@@ -475,8 +532,8 @@ def snapshot_with_mode(
             _require_same_observation(info, _entry_at(parent, target.name))
             if type_drift:
                 return None, None
-            return None, f"{stat.S_IMODE(info.st_mode):04o}"
-        return {"type": kind, "checksum": checksum}, f"{stat.S_IMODE(info.st_mode):04o}"
+            return None, mode
+        return {"type": kind, "checksum": checksum}, mode
 
 
 def directory_snapshot(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -652,27 +709,36 @@ def _win32_check(succeeded: Any) -> None:
 
 
 @contextlib.contextmanager
-def _win32_directory(path: Path, access: int) -> Iterator[int]:
-    """Handle to exactly the real directory ``path`` names right now."""
+def _win32_open_entry(path: Path, access: int, *, directory: bool) -> Iterator[tuple[int, int]]:
     api = _win32()
-    expected = os.lstat(path)
+    flags = _FILE_FLAG_OPEN_REPARSE_POINT | (_FILE_FLAG_BACKUP_SEMANTICS if directory else 0)
     handle = api.CreateFileW(
         str(path),
         access,
         _FILE_SHARE_ALL,
         None,
         _OPEN_EXISTING,
-        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
+        flags,
         None,
     )
     if handle is None or handle == ctypes.c_void_p(-1).value:
-        raise OSError("directory cannot be opened")
+        raise ctypes.WinError()
     try:
-        descriptor = api.msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        descriptor = api.msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except OSError:
         api.CloseHandle(handle)
         raise
     try:
+        yield handle, descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
+def _win32_directory(path: Path, access: int) -> Iterator[int]:
+    """Handle to exactly the real directory ``path`` names right now."""
+    expected = os.lstat(path)
+    with _win32_open_entry(path, access, directory=True) as (handle, descriptor):
         opened = os.fstat(descriptor)
         if (
             not stat.S_ISDIR(opened.st_mode)
@@ -681,8 +747,6 @@ def _win32_directory(path: Path, access: int) -> Iterator[int]:
         ):
             raise OSError("opened object is not the named real directory")
         yield handle
-    finally:
-        os.close(descriptor)
 
 
 @contextlib.contextmanager
@@ -1287,7 +1351,10 @@ def _add_note(error: BaseException, note: str) -> None:
 
 def _release_removal_holder(holder: Path, identity: os.stat_result) -> None:
     """Remove only the same empty directory we created, never unknown entries."""
-    observed = _lstat(_canonical(holder))
+    try:
+        observed = _lstat(_canonical(holder))
+    except ContractError:
+        raise RetainedObjectError(holder) from None
     if observed is None or not os.path.samestat(identity, observed):
         raise RetainedObjectError(holder)
     try:
@@ -1398,7 +1465,7 @@ def remove_reference(
     """Remove only the captured entries; concurrent additions are retained.
 
     Callers preserve the original first. The read-only ``before_withdrawal``
-    guard runs only for directories, after validation and before removal.
+    guard runs after validation and before withdrawal.
     This is a single-controller operation, not a cross-process transaction:
     partial removal is reported, never hidden.
     """
@@ -1416,6 +1483,7 @@ def remove_reference(
         _check_windows_mode(expected_windows_mode)
         _remove_windows_file(
             target, before["checksum"], expected_windows_digest, expected_windows_mode, expected_windows_identity,
+            before_withdrawal=before_withdrawal,
         )
         return
     if before["type"] == "directory":
@@ -1431,8 +1499,10 @@ def remove_reference(
         and _posix_tree_permissions(target) != expected_posix_tree_permissions
     ):
         _fail("state-conflict", "directory permissions changed before removal")
-    if before["type"] == "directory" and before_withdrawal is not None:
+    if before_withdrawal is not None:
         before_withdrawal()
+        if before["type"] == "file" and snapshot(target) != before:
+            _fail("state-conflict", "owned removal target changed before withdrawal")
     try:
         if before["type"] == "file":
             _capture_and_remove_file(target, before, expected_posix_identity=expected_posix_identity)
@@ -1728,7 +1798,10 @@ def _windows_replay_stage(
     before: dict[str, Any] | None = None,
     expected_identity: str | None = None,
     expected_mode: int | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
+    if before is None and content:
+        _fail("invalid-argument", "Windows permission probes must be empty")
     permissions = _retirement_permissions
     raw = permissions._pack(*permissions._parts(raw))
     checksum = _bytes_checksum(content)
@@ -1736,12 +1809,17 @@ def _windows_replay_stage(
     identity = holder.lstat()
     retained: list[Path] = []
     try:
+        # Rehearse in the actual target parent, but never using the live name.
+        destination = target if before is not None else target.with_name(holder.name + "-probe")
+        if before is None and destination == target:
+            _fail("state-conflict", "Windows permission probe name conflicts with its target")
         staged = holder / "candidate"
         try:
             os.close(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         except OSError:
             _fail("write-failed", "a private empty Windows candidate could not be created")
         opened = published = False
+        guard_failure: OSError | None = None
         try:
             assert_private_file(staged)
             access = (
@@ -1770,13 +1848,17 @@ def _windows_replay_stage(
                     if mode is not None and _windows_mode(staged) != mode:
                         _fail("preservation-failed", "Windows staged read-only attribute differs", exit_code=3)
                     permissions._require_preservable_file(handle)
-                    if before is None:
-                        return
+                    if before_publish is not None:
+                        try:
+                            before_publish()
+                        except OSError as error:
+                            guard_failure = error
+                            raise
                     if permissions._read_handle(handle) != raw:
                         _fail("state-conflict", "staged Windows file permissions changed before publication")
                     candidate_identity = permissions._file_identity(handle)
                     held = holder / "original"
-                    if before["type"] == "file":
+                    if before is not None and before["type"] == "file":
                         assert expected_identity is not None and expected_mode is not None
                         guard = _hold_windows_original(
                             target, held, before["checksum"], raw, expected_mode, expected_identity,
@@ -1785,7 +1867,7 @@ def _windows_replay_stage(
                         guard = contextlib.nullcontext()
                     with guard as original:
                         try:
-                            permissions._rename_handle(handle, target)
+                            permissions._rename_handle(handle, _canonical(destination))
                         except BaseException:
                             if original is not None:
                                 try:
@@ -1794,12 +1876,14 @@ def _windows_replay_stage(
                                 except OSError:
                                     retained.append(held)
                             raise
-                        published = True
+                        staged = destination  # Cleanup must follow the held handle to its new name.
+                        published = before is not None
                         if original is not None:
                             retained.append(held)
-                        retained.append(target)
+                        if published:
+                            retained.append(destination)
                         # Reopen the public name while the staging handle still denies writes and deletes.
-                        with permissions._file(target, permissions._READ_DATA) as (reopened, reopened_fd):
+                        with permissions._file(destination, permissions._READ_DATA) as (reopened, reopened_fd):
                             if (
                                 permissions._file_identity(reopened) != candidate_identity
                                 or _windows_handle_checksum(reopened_fd) != checksum
@@ -1821,23 +1905,40 @@ def _windows_replay_stage(
                         except OSError:
                             retained.append(staged)
                             raise
-            retained.clear()
-        except FileExistsError:
-            _fail("state-conflict", "target appeared during a no-overwrite Windows create")
-        except OSError:
+            if before is None:
+                try:
+                    if _lstat(destination) is not None:
+                        retained.append(destination)
+                except ContractError:
+                    retained.append(destination)
+            else:
+                retained.clear()
+        except OSError as error:
+            if error is guard_failure:
+                raise
+            if before is None:
+                _fail("permissions-unproven", "exclusive Windows publication could not be proved", exit_code=3)
+            if isinstance(error, FileExistsError):
+                _fail("state-conflict", "target appeared during a no-overwrite Windows create")
             _fail("write-failed", "Windows file staging or publication failed")
         finally:
             if not opened:
                 _unlink_quiet(staged)
     finally:
-        # Measure both paths only after their handles release the sharing guards.
+        # Record retained paths only after native sharing guards close.
+        if all(path.parent != holder for path in retained):
+            try:
+                _release_removal_holder(holder, identity)
+            except RetainedObjectError:
+                if not retained:
+                    raise
+                retained.append(holder)
         if retained:
             raise RetainedObjectError(*retained) from None
-        _release_removal_holder(holder, identity)
 
 
 def preflight_windows_permissions(target: Path, raw: bytes) -> None:
-    """Prove a descriptor replays on a private sibling, without publishing."""
+    """Prove native ACL replay and exclusive sibling publication without touching the target."""
     if os.name != "nt":
         _fail("invalid-argument", "native Windows replay requires Windows")
     _windows_replay_stage(_canonical(target), b"", raw, None)
@@ -1943,6 +2044,7 @@ def _restore_posix_directory(
 
 def _remove_windows_file(
     target: Path, checksum: str, expected_digest: str, expected_mode: int, expected_identity: str,
+    *, before_withdrawal: Callable[[], None] | None = None,
 ) -> None:
     permissions = _retirement_permissions
     raw = permissions.capture(target)
@@ -1951,6 +2053,8 @@ def _remove_windows_file(
     if _windows_mode(target) != expected_mode:
         _fail("state-conflict", "live Windows file mode changed before removal")
     _windows_replay_stage(target, b"", raw, expected_mode)
+    if before_withdrawal is not None:
+        before_withdrawal()
     with permissions._file(target, permissions._DELETE | permissions._READ_DATA, share=0) as (handle, fd):
         try:
             if _windows_handle_checksum(fd) != checksum:
@@ -1973,6 +2077,7 @@ def _commit_staged(
     expected_posix_identity: os.stat_result | None = None,
     staged_mode: int | None = None,
     staged_owner: tuple[int, int] | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
     """Atomic commit of a staged file against an expected before-state.
 
@@ -2006,6 +2111,10 @@ def _commit_staged(
                     "write-failed",
                     "file mode cannot be carried onto the staged write",
                 )
+        if before_publish is not None:
+            before_publish()
+            if snapshot(target) != before:
+                _fail("state-conflict", "target changed before file publication")
         try:
             if before["type"] == "absent":
                 os.link(pending, target)
@@ -2118,6 +2227,7 @@ def write_file(
     expected_windows_identity: str | None = None,
     expected_windows_mode: int | None = None,
     windows_mode: int | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
     """Write one file inside ``scope`` against its expected before-state.
 
@@ -2126,6 +2236,8 @@ def write_file(
     retirement binds the approved live file identity and replays owner, group
     and mode on POSIX. A POSIX restore to an absent name needs the original
     owner and group explicitly; the staging directory is not evidence.
+    A read-only ``before_publish`` guard runs after staging and before the
+    final target checks and publication.
     """
     if not isinstance(content, (bytes, bytearray)):
         _fail("invalid-argument", "write content must be bytes")
@@ -2149,11 +2261,13 @@ def write_file(
                 _fail("invalid-argument", "Windows replacement requires the approved file ID, mode and ACL")
             if desired != expected_windows_digest:
                 _fail("state-conflict", "retained Windows permissions do not match the approved live digest")
+            _windows_replay_stage(target, b"", windows_permissions, expected_windows_mode)
         elif any(item is not None for item in live_windows):
             _fail("invalid-argument", "an absent Windows target cannot have a live identity, mode or ACL")
         _windows_replay_stage(
             target, payload, windows_permissions, windows_mode, before=before,
             expected_identity=expected_windows_identity, expected_mode=expected_windows_mode,
+            before_publish=before_publish,
         )
         return
     if expected_posix_identity is not None or posix_mode is not None or posix_owner is not None:
@@ -2183,12 +2297,13 @@ def write_file(
             _commit_staged(
                 target, temporary, before, None, _bytes_checksum(payload),
                 expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
+                before_publish=before_publish,
             )
         finally:
             _release_removal_holder(holder, identity)
         return
     temporary = _stage(target.parent, payload)
-    _commit_staged(target, temporary, before, None, _bytes_checksum(payload))
+    _commit_staged(target, temporary, before, None, _bytes_checksum(payload), before_publish=before_publish)
 
 
 def restore_directory_reference(
@@ -2223,12 +2338,14 @@ def install_reference(
     scope: Path,
     backup_ref: Mapping[str, Any] | None = None,
     before_withdrawal: Callable[[], None] | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
     """Install one verified source file or directory at ``target``.
 
     The complete source is re-verified against its reference first. File
     targets stage a streamed copy and commit atomically against
-    ``expected``. Directory targets are created entry-by-entry (partial
+    ``expected`` after the optional ``before_publish`` guard. Directory
+    targets are created entry-by-entry (partial
     failure is reported honestly, never as atomic). An existing directory
     identical to the source is already installed; a differing one is
     replaced only behind ``backup_ref`` — a caller-taken complete backup
@@ -2250,7 +2367,9 @@ def install_reference(
         if before["type"] == "directory":
             _fail("state-conflict", "a file cannot replace an existing directory")
         temporary = _stage_copy(source, destination.parent)
-        _commit_staged(destination, temporary, before, source, source_state["checksum"])
+        _commit_staged(
+            destination, temporary, before, source, source_state["checksum"], before_publish=before_publish,
+        )
         return
     if before["type"] == "file":
         _fail("state-conflict", "a directory cannot replace an existing file")

@@ -34,6 +34,13 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.args_log_path = self.root / "onboard-args.log"
         self.capability_log_path = self.root / "onboard-capability.log"
         self.env = os.environ.copy()
+        home = self.root / "home"
+        home.mkdir()
+        for name in ("CODEX_HOME", "AGENT_SKILLS_DIR", "CLAUDE_CONFIG_DIR", "PI_CONFIG_DIR",
+                     "PI_CODING_AGENT_DIR", "PI_CONFIG_FILES", "PI_PROFILE", "OMP_PROFILE",
+                     "REACTBITS_LICENSE_KEY"):
+            self.env.pop(name, None)
+        self.env.update(HOME=str(home), USERPROFILE=str(home))
         self.env["PATH"] = os.pathsep.join(
             (str(self.bin_dir), os.environ.get("PATH", ""))
         )
@@ -98,10 +105,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             mode="$2"
             printf '%s\n' "$mode" >> "$FAKE_ONBOARD_LOG"
             printf '%s\n' "$*" >> "$FAKE_ONBOARD_ARGS_LOG"
-            if [ -n "${FAKE_MCP_TOML_READERS:-}" ] && [ -f "$CODEX_HOME/config.toml" ]; then
-              case "$mode" in
-                check|plan) with_toml_readers "$@" ;;
-              esac
+            if [ -n "${FAKE_MCP_TOML_READERS:-}" ]; then
+              if [ "$mode" = "plan" ] || { [ "$mode" = "check" ] && [ -f "$CODEX_HOME/config.toml" ]; }; then
+                with_toml_readers "$@"
+              fi
             fi
             npm_installed=false
             agent_installed=false
@@ -179,7 +186,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
               init|reset|init-projects)
                 printf '%s complete\n' "$mode"
                 ;;
-              migration|recovery)
+              migration|recovery|cleanup-legacy|upgrade)
                 printf '{"mode":"%s","status":"forwarded"}\n' "$mode"
                 if [ -n "${FAKE_FORWARD_RC:-}" ]; then
                   exit "$FAKE_FORWARD_RC"
@@ -234,13 +241,15 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         )
         return source
 
-    def make_source_without_menu_preflight(self) -> Path:
-        source = self.make_legacy_plan_action_source()
-        (source / "scripts/onboard.py").write_text(
-            f"import sys\nsys.path.insert(0, {str(SOURCE_ROOT / 'scripts')!r})\n"
-            "from onboard import build_parser\ninstaller_mcp_preflight = None\n",
-            encoding="utf-8",
+    def copy_onboard_source(self) -> Path:
+        return shutil.copytree(
+            SOURCE_ROOT, self.root / "selected-source", ignore=shutil.ignore_patterns("__pycache__"),
         )
+
+    def make_source_without_menu_preflight(self) -> Path:
+        source = self.copy_onboard_source()
+        with (source / "scripts/onboard.py").open("a", encoding="utf-8") as script:
+            script.write("\ninstaller_mcp_preflight = None\n")
         return source
 
     def run_installer(
@@ -255,17 +264,15 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         source_root: Path = SOURCE_ROOT,
         cwd: Path | None = None,
         global_skills_dir: Path | None = None,
+        global_agents_path: Path | None = None,
+        rootless: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        project_args = (
-            ("--init-projects", str(self.project_root))
-            if projects_only
-            else (
-                "--projects-root",
-                str(self.project_root),
-                "--action",
-                action,
-            )
-        )
+        if projects_only:
+            project_args = ("--init-projects", str(self.project_root))
+        elif rootless:
+            project_args = ("--action", action)
+        else:
+            project_args = ("--projects-root", str(self.project_root), "--action", action)
         optional_args = []
         if yes:
             optional_args.append("--yes")
@@ -275,6 +282,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             optional_args.append("--dry-run")
         if global_skills_dir is not None:
             optional_args.extend(("--global-skills-dir", str(global_skills_dir)))
+        if global_agents_path is not None:
+            optional_args.extend(("--global-agents-path", str(global_agents_path)))
         return subprocess.run(
             (
                 "/bin/bash",
@@ -304,23 +313,77 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         return self.args_log_path.read_text(encoding="utf-8").splitlines()
 
     def run_workflow_mode(
-        self, mode: str, *args: str, source_root: Path = SOURCE_ROOT
+        self, mode: str, *args: str, source_root: Path = SOURCE_ROOT,
+        powershell: tuple[str, dict[str, str]] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        if powershell is None:
+            command = ("/bin/bash", str(INSTALL_SH), mode, "--source-root", str(source_root))
+            environment = self.env
+        else:
+            runtime, environment = powershell
+            command = (runtime, "-NoProfile", "-NonInteractive", "-File", str(INSTALL_PS1),
+                       "-WorkflowMode", mode, "-SourceRoot", str(source_root))
         return subprocess.run(
-            (
-                "/bin/bash",
-                str(INSTALL_SH),
-                mode,
-                "--source-root",
-                str(source_root),
-                *args,
-            ),
+            (*command, *args),
             check=False,
             capture_output=True,
             text=True,
-            env=self.env,
+            env=environment,
             timeout=30,
         )
+
+    def assert_workflow_source_gate(
+        self, *, powershell: tuple[str, dict[str, str]] | None = None,
+    ) -> None:
+        source = self.make_legacy_plan_action_source()
+        document = str(self.root / "evidence.json")
+        previous = ("--manifest", document, "--apply-receipt", document)
+        verify = (*previous, "--deployment-evidence", document)
+        upgrade = ("--plan", document)
+        selected = ("--projects-root", str(self.project_root), "--backup-root", str(self.root))
+        cases = (
+            (False, "migration", ("--phase=plan", *selected, "--custodian", "fixture")),
+            (False, "migration", ("--phase", "apply", "--manifest", document, "--yes", "--no-routing-approvals")),
+            (False, "migration", ("--phase=reconcile", *previous, "--missing-deployment-evidence", document,
+                                  "--deployment-evidence-out", document, "--yes")),
+            (False, "upgrade", ("--phase=plan", "--scope", document, "--backup-root", str(self.root))),
+            (False, "upgrade", ("--phase", "apply", *upgrade, "--confirm-plan", "fixture", "--yes")),
+            (False, "upgrade", ("--phase=verify", *upgrade, "--probe", "--yes")),
+            (False, "upgrade", ("--phase=authorize-link", *upgrade, "--host", "fixture",
+                                "--skill-path", str(self.root), "--target-path", str(self.project_root))),
+            (False, "recovery", ("--phase=apply", *upgrade, "--confirm-recovery", "fixture")),
+            (True, "migration", ("--phase=verify", *verify)),
+            (True, "migration", ("--phase", "cleanup", *verify, "--verification", document)),
+            (True, "upgrade", ("--phase", "verify", *upgrade)),
+            (True, "recovery", ("--phase=plan", "--manifest", document)),
+            (True, "cleanup-legacy", ("--phase", "plan", *selected)),
+            (True, "cleanup-legacy", ("--phase=apply", *upgrade, "--confirm-cleanup", "fixture")),
+            (True, "migration", ("--phase=reconcile", "--help")),
+        )
+        for allowed, mode, args in cases:
+            with self.subTest(mode=mode, args=args):
+                self.log_path.unlink(missing_ok=True)
+                completed = self.run_workflow_mode(mode, *args, source_root=source, powershell=powershell)
+                if allowed:
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self.assertEqual(self.modes(), [mode])
+                else:
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertIn("not compatible with this action", completed.stderr)
+                    self.assertFalse(self.log_path.exists())
+
+        # The same reconcile request can reach a compatible source's CLI.
+        _, mode, args = cases[2]
+        self.log_path.unlink(missing_ok=True)
+        completed = self.run_workflow_mode(mode, *args, powershell=powershell)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self.modes(), [mode])
+
+    def test_bash_gates_workflows_by_phase_and_probe(self) -> None:
+        self.assert_workflow_source_gate()
+
+    def test_powershell_gates_workflows_by_phase_and_probe(self) -> None:
+        self.assert_workflow_source_gate(powershell=self.powershell_fake_onboard_environment())
 
     def test_migration_and_recovery_forward_without_installer_side_effects(
         self,
@@ -588,27 +651,78 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             self.capability_log_path.read_text(encoding="utf-8"),
         )
 
-    def test_bash_source_probe_requires_menu_callable_before_actions(self) -> None:
-        completed = self.run_installer(
-            source_root=self.make_source_without_menu_preflight(), no_mcp=False, user_input="1\n",
-        )
+    def assert_menu_preflight_is_conditional(self, run) -> None:
+        source = self.make_source_without_menu_preflight()
+        (self.state_dir / "agent").touch()
+        for options in (
+            {"no_mcp": True}, {"no_mcp": False, "user_input": "\n"},
+            {"no_mcp": False, "user_input": "1\n", "dry_run": True},
+        ):
+            with self.subTest(options=options):
+                completed = run(source_root=source, **options)
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.log_path.unlink()
+        completed = run(source_root=source, no_mcp=False, user_input="1\n")
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("installer_mcp_preflight()", completed.stderr)
-        self.assertFalse(self.log_path.exists())
+        self.assertNotIn("init", self.modes())
+        self.assertNotIn("mcp add", completed.stdout)
 
-    def test_project_only_rejects_pre_retirement_source_without_changing_workflow_forwarding(self) -> None:
-        source = self.make_legacy_plan_action_source()
-        completed = self.run_installer(projects_only=True, source_root=source)
+    def test_bash_menu_preflight_is_conditional(self) -> None:
+        self.assert_menu_preflight_is_conditional(self.run_installer)
 
+    def test_project_only_rejects_pre_retirement_source(self) -> None:
+        completed = self.run_installer(projects_only=True, source_root=self.make_legacy_plan_action_source())
         self.assertNotEqual(completed.returncode, 0)
         self.assertFalse(self.log_path.exists())
         self.assertTrue(self.capability_log_path.is_file())
-        self.capability_log_path.unlink()
-        completed = self.run_workflow_mode("migration", "--json", source_root=source)
 
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(self.modes(), ["migration"])
-        self.assertFalse(self.capability_log_path.exists())
+    def assert_required_setup_inputs_before_optional_writes(self, run) -> None:
+        source = self.copy_onboard_source()
+        for relative, options, reason in (
+            ("scripts/sbtd_retirement.py", {"rootless": True}, "sbtd_retirement.py"),
+            ("scripts/sbtd_launcher_retirement.py", {"rootless": True}, "sbtd_launcher_retirement.py"),
+            ("scripts/sbtd_launcher_retirement.py", {"projects_only": True}, "sbtd_launcher_retirement.py"),
+            ("assets/external-skills/stable/MANIFEST.json", {"rootless": True},
+             "cannot read stable External Skills manifest"),
+        ):
+            with self.subTest(relative=relative, options=options):
+                self.log_path.unlink(missing_ok=True)
+                target = source / relative
+                original = target.read_bytes()
+                if target.suffix == ".json":
+                    target.write_text("{", encoding="utf-8")
+                else:
+                    target.unlink()
+                try:
+                    completed = run(source_root=source, no_mcp=False, user_input="1\n", **options)
+                finally:
+                    target.write_bytes(original)
+                self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                self.assertIn(reason, completed.stderr)
+                self.assertFalse((self.state_dir / "npm").exists())
+                self.assertFalse((self.state_dir / "agent").exists())
+                self.assertNotIn("mcp add", completed.stdout)
+                self.assertFalse((self.project_root / ".gitignore").exists())
+
+    def test_bash_required_setup_inputs_precede_cli_or_mcp_writes(self) -> None:
+        self.assert_required_setup_inputs_before_optional_writes(self.run_installer)
+
+    def assert_caveman_overlap_before_optional_writes(self, run) -> None:
+        skills = self.root / "skills"
+        rules = skills / "caveman" / "AGENTS.md"
+        completed = run(
+            rootless=True, no_mcp=False, user_input="1\n",
+            global_skills_dir=skills, global_agents_path=rules,
+        )
+        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+        self.assertIn("overlaps the Caveman Skill family", completed.stderr)
+        self.assertEqual(self.modes(), ["check-agent-cli"])
+        self.assertFalse(skills.exists())
+        self.assertFalse((self.state_dir / "agent").exists())
+
+    def test_bash_caveman_overlap_precedes_cli_or_mcp_writes(self) -> None:
+        self.assert_caveman_overlap_before_optional_writes(self.run_installer)
 
     def test_agent_platform_is_forwarded_to_onboarding_operations(
         self,
@@ -1405,6 +1519,20 @@ exit $LASTEXITCODE
         self.assertFalse(marker.exists())
         self.assertFalse(config.exists())
 
+    def test_bash_rootless_codex_needs_no_toml_reader_without_mcp_write(self) -> None:
+        self.assert_rootless_without_toml_reader(self.run_installer, self.env)
+
+    def assert_rootless_without_toml_reader(self, run, environment) -> None:
+        marker, config = self.codex_toml_reader_fixture(environment, "none")
+        for no_mcp in (True, False):
+            with self.subTest(no_mcp=no_mcp):
+                completed = run(rootless=True, no_mcp=no_mcp, user_input="\n")
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                self.assertFalse(marker.exists())
+                self.assertFalse(config.exists())
+        self.assertIn("init", self.modes())
+        self.assertNotIn("check-projects", self.modes())
+
     def test_missing_toml_parser_stops_before_codex_mcp_setup(self) -> None:
         marker, config = self.codex_toml_reader_fixture(self.env, "none")
         result = self.run_installer(no_mcp=False, user_input="1\n", cwd=self.project_root)
@@ -1677,14 +1805,19 @@ exit $LASTEXITCODE
         global_skills_dir: Path | None = None,
         no_mcp: bool = True,
         user_input: str = "",
+        global_agents_path: Path | None = None,
+        rootless: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        scope = (
-            ["-InitProjects", str(self.project_root)]
-            if projects_only
-            else ["-ProjectsRoot", str(self.project_root), "-Action", action]
-        )
+        if projects_only:
+            scope = ["-InitProjects", str(self.project_root)]
+        elif rootless:
+            scope = ["-Action", action]
+        else:
+            scope = ["-ProjectsRoot", str(self.project_root), "-Action", action]
         if global_skills_dir is not None:
             scope.extend(("-GlobalSkillsDir", str(global_skills_dir)))
+        if global_agents_path is not None:
+            scope.extend(("-GlobalAgentsPath", str(global_agents_path)))
         return subprocess.run(
             [
                 runtime,
@@ -1811,54 +1944,39 @@ exit $LASTEXITCODE
             self.capability_log_path.read_text(encoding="utf-8"),
         )
 
-    def test_powershell_source_probe_requires_menu_callable_before_actions(self) -> None:
+    def test_powershell_menu_preflight_is_conditional(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
-        completed = self.run_powershell_installer(
-            runtime, environment, source_root=self.make_source_without_menu_preflight(),
-            no_mcp=False, user_input="1\n",
-        )
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("installer_mcp_preflight()", completed.stderr)
-        self.assertFalse(self.log_path.exists())
-
-    def test_powershell_project_only_rejects_pre_retirement_source_before_workflow_forwarding(
-        self,
-    ) -> None:
-        runtime, environment = self.powershell_fake_onboard_environment()
-        source = self.make_legacy_plan_action_source()
-        completed = self.run_powershell_installer(
-            runtime, environment, source_root=source, projects_only=True
+        self.assert_menu_preflight_is_conditional(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
         )
 
+    def test_powershell_project_only_rejects_pre_retirement_source(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        completed = self.run_powershell_installer(
+            runtime, environment, source_root=self.make_legacy_plan_action_source(), projects_only=True,
+        )
         self.assertNotEqual(completed.returncode, 0)
         self.assertFalse(self.log_path.exists())
         self.assertTrue(self.capability_log_path.is_file())
-        self.capability_log_path.unlink()
-        completed = subprocess.run(
-            [
-                runtime,
-                "-NoProfile",
-                "-NonInteractive",
-                "-File",
-                str(INSTALL_PS1),
-                "-WorkflowMode",
-                "migration",
-                "-SourceRoot",
-                str(source),
-                "--json",
-            ],
-            env=environment,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
+
+    def test_powershell_required_setup_inputs_precede_cli_or_mcp_writes(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_required_setup_inputs_before_optional_writes(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
         )
 
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(self.modes(), ["migration"])
-        self.assertFalse(self.capability_log_path.exists())
+    def test_powershell_caveman_overlap_precedes_cli_or_mcp_writes(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_caveman_overlap_before_optional_writes(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+        )
+
+    def test_powershell_rootless_codex_needs_no_toml_reader_without_mcp_write(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.assert_rootless_without_toml_reader(
+            lambda **options: self.run_powershell_installer(runtime, environment, **options),
+            environment,
+        )
 
     def test_powershell_blocks_on_ponytail_provider_conflict(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()

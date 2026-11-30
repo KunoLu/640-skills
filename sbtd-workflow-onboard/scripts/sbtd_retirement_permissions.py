@@ -36,8 +36,8 @@ _OPEN_REPARSE_POINT = 0x00200000
 _OWNER_INFORMATION = 1
 _GROUP_INFORMATION = 2
 _DACL_INFORMATION = 4
-# Integrity labels, resource attributes and central access policy identifiers.
-_ACCESS_QUALIFIERS = 0x10 | 0x20 | 0x40
+# Non-audit SACL qualifiers: integrity, attributes, policy, trust label, access filter.
+_ACCESS_QUALIFIERS = 0x10 | 0x20 | 0x40 | 0x80 | 0x100
 _DACL_PRESENT = 0x0004
 _DACL_AUTO_INHERIT_REQ = 0x0100
 _DACL_AUTO_INHERITED = 0x0400
@@ -285,12 +285,18 @@ def _read_handle(handle: int) -> bytes:
     return _pack(*_read_handle_parts(handle))
 
 
-def _require_preservable_file(handle: int) -> None:
-    """Reject metadata that an ordinary private backup cannot reproduce."""
+def _basic_information(handle: int) -> Any:
     api = _win32()
     info = api.BasicInformation()
     if not api.GetFileInformation(handle, _FILE_INFORMATION_BASIC, ctypes.byref(info), ctypes.sizeof(info)):
-        _unproved("Windows encryption attributes could not be verified")
+        _unproved("Windows file attributes could not be verified")
+    return info
+
+
+def _require_preservable_file(handle: int) -> None:
+    """Reject metadata that an ordinary private backup cannot reproduce."""
+    api = _win32()
+    info = _basic_information(handle)
     if info.Attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
         _unproved("retirement cannot preserve Windows file encryption")
     # FILE_EA_INFORMATION reports total extended-attribute bytes. The status

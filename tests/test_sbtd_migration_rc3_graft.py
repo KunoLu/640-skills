@@ -451,7 +451,9 @@ def build_completed_historical(
     graph_mode: int | None = None,
     codex_registration: bool = False,
     deduped_installation: bool = False,
+    omp_mirror_name: str = "agent",
     coalesced_home: bool = False,
+    released_fence: bool = False,
 ) -> dict:
     """Model a completed rc.2 deployment without running Graft."""
     import sbtd_migration_plan as migration_plan
@@ -499,8 +501,8 @@ def build_completed_historical(
         "USERPROFILE": str(home),
         "CODEX_HOME": str(home / ".codex"),
         "AGENT_SKILLS_DIR": str(home / ".agent/skills"),
-        "PI_CODING_AGENT_DIR": "",
-        "PI_CONFIG_DIR": ".codex" if coalesced_home else ".omp",
+        "PI_CODING_AGENT_DIR": str(home / ".codex" / omp_mirror_name) if coalesced_home else "",
+        "PI_CONFIG_DIR": ".omp",
         "PI_CONFIG_FILES": "",
         "OMP_PROFILE": "default",
         "PI_PROFILE": "default",
@@ -589,7 +591,7 @@ def build_completed_historical(
         if coalesced_home:
             # rc.2 build_operations selected both copies while attach_deployment
             # kept only the first shared root for the same physical path.
-            omp_mirror = codex / "agent" / "AGENTS.md"
+            omp_mirror = codex / omp_mirror_name / "AGENTS.md"
             omp_mirror.parent.mkdir()
             omp_mirror.write_bytes(globals_target.read_bytes())
             rule_targets.append(omp_mirror)
@@ -702,6 +704,9 @@ def build_completed_historical(
             if operation["selector"] == "graft-agents":
                 if signed_route:
                     target.write_bytes(b"Approved body.\n\n" + RC2_GRAFT_FENCE)
+                elif released_fence:
+                    with target.open("ab") as stream:
+                        stream.write(b"\n" + RC2_GRAFT_FENCE)
                 else:
                     with target.open("ab") as stream:
                         stream.write(b"\n<!-- graft:start -->\nhistorical fixture\n<!-- graft:end -->\n")
@@ -812,7 +817,7 @@ def build_completed_historical(
     }
 
 
-def _verify(built: dict):
+def _verify(built: dict, **options):
     import sbtd_migration as migration
     import sbtd_migration_plan as migration_plan
 
@@ -829,7 +834,51 @@ def _verify(built: dict):
             built["apply_path"],
             built["deployment_path"],
             post_write_attestation=built.get("attestation"),
+            **options,
         )
+
+
+def released_verification(manifest, applied, deployed, deployment_raw, *, verified_at):
+    """Existing rc.2 receipt shape, before D7's independent permission gate."""
+    from sbtd_migration import _result_index
+
+    results = {"apply": _result_index(applied), "deploy": _result_index(deployed)}
+    projects = []
+    for project in manifest["payload"]["projects"]:
+        root = project["root"]
+        retained = {}
+        candidates = []
+        for op in (*project["private_operations"], *manifest["payload"]["shared_operations"]):
+            rid, target = op["resource_id"], op["target"]
+            if root not in op["dependent_projects"]:
+                continue
+            if op["phase"] == "cleanup":
+                assert op in project["private_operations"]  # These fixtures have no shared cleanup.
+                candidates.append({
+                    "resource_id": rid, "target": target,
+                    "state": contracts._expected_before(op["before_requirement"], results),
+                    "operation_ids": [op["operation_id"]],
+                    "dependent_projects": op["dependent_projects"],
+                })
+            else:
+                result = results["deploy"].get(rid) or results["apply"][rid]
+                if result["after"]["type"] != "absent":
+                    retained[target] = {"path": target, "state": result["after"]}
+        projects.append({
+            **{key: project[key] for key in ("root", "source_ref", "head")},
+            "status": "verified", "reason": "", "nextStep": "",
+            "retained_assets": list(retained.values()), "cleanup_candidates": candidates,
+        })
+    payload = {
+        "manifest_id": manifest["manifest_id"],
+        "apply_id": applied["apply_id"],
+        "deployment_evidence_hash": hashlib.sha256(deployment_raw).hexdigest(),
+        "status": "verified", "projects": projects,
+        "shared_cleanup_candidates": [], "verified_at": verified_at,
+    }
+    if deployed["payload"].get("reconciliation") is not None:
+        payload["acceptance_basis"] = "current-state"
+    return seal_document("verification", payload)
 
 
 class ArchivedDeclarationTests(unittest.TestCase):
@@ -1022,7 +1071,7 @@ class ArchivedDeclarationTests(unittest.TestCase):
                         "semantic-violation", "global rules set",
                     ),
                     (
-                        sealed("codex", (mcp, rules, unrecognized_rule)),
+                        sealed("codex", (mcp, rules, unrecognized_rule), extra_scope=(scope("omp-home", omp_home),)),
                         "semantic-violation", "global rules set",
                     ),
                 ):
@@ -1034,6 +1083,167 @@ class ArchivedDeclarationTests(unittest.TestCase):
 
 
 class HistoricalFollowupTests(unittest.TestCase):
+    def test_completed_rc2_followup_observes_reconciled_and_omitted_predecessor(self):
+        from sbtd_migration import _cleanup_projects, _prepare_backup_parent
+        from sbtd_migration_files import backup_reference
+        from tests.test_sbtd_migration_cleanup import _fake_execute_trellis_uninstall, _fake_prepare_trellis_uninstall
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False, codex_registration=True, released_fence=True)
+            evidence = built["evidence"]
+            manifest = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
+            applied = contracts.load_document(built["apply_path"].read_bytes(), "apply_receipt")
+            previous = manifest["payload"]
+            vault = Path(previous["backup_root"])
+            missing = evidence / "missing-historical.json"
+            deployed_payload = json.loads(built["deployment_path"].read_bytes())["payload"]
+            finished = datetime.fromisoformat(deployed_payload["finished_at"])
+
+            def at(seconds):
+                return _iso(finished + timedelta(seconds=seconds))
+
+            def ref(path):
+                return {"path": str(path), "state": snapshot(path)}
+
+            deployed_payload["reconciliation"] = {
+                "kind": "current-state", "historical_execution": "unknown",
+                "manifest_ref": ref(built["manifest_path"]), "apply_receipt_ref": ref(built["apply_path"]),
+                "missing_deployment_evidence": ref(missing), "runtime_versions": previous["tool_versions"],
+            }
+            deployed = seal_document("deployment_evidence", deployed_payload)
+            raw = canonical_json_bytes(deployed)
+            built["deployment_path"].write_bytes(raw)
+            verified = released_verification(manifest, applied, deployed, raw, verified_at=at(1))
+            checked = evidence / "historical-verify.json"
+            checked.write_bytes(canonical_json_bytes(verified))
+            cleanup_results = {}
+            for op in contracts._manifest_operations(previous):
+                if op["phase"] != "cleanup":
+                    continue
+                root = Path(op["target"]).parent
+                (row,) = _fake_execute_trellis_uninstall(root, _fake_prepare_trellis_uninstall(root), vault)["results"]
+                cleanup_results[op["resource_id"]] = _stage_result(op, row["before"], row["after"], row["backup_ref"])
+            retained = {asset["path"]: asset for project in verified["payload"]["projects"]
+                        for asset in project["retained_assets"]}
+            cleanup = seal_document("cleanup_receipt", {
+                **{key: verified["payload"][key] for key in ("manifest_id", "apply_id", "deployment_evidence_hash")},
+                "verification_id": verified["verification_id"], "previous_receipt_id": None, "status": "cleaned",
+                "projects": _cleanup_projects(manifest, verified, cleanup_results, None, None),
+                "shared_results": [], "retained_assets": list(retained.values()),
+                "started_at": at(2), "finished_at": at(3),
+            })
+            cleaned = evidence / "historical-cleanup.json"
+            cleaned.write_bytes(canonical_json_bytes(cleanup))
+
+            def fixed(operation):
+                return {**operation, "before_requirement": {"kind": "state", "state": snapshot(Path(operation["target"]))}}
+
+            roots = list(map(str, built["roots"]))
+            agent = Path(built["environment"]["HOME"]) / ".omp" / "agent"
+            omp_target = agent / "mcp.json"
+            mcp = _graft_operation(built["roots"][0], omp_target, "json", "graft-omp-mcp", "configure-graft",
+                                   [], package=built["old_package"])
+            mcp["dependent_projects"] = roots
+            rules = next(op for op in previous["shared_operations"] if op["selector"] == "global-rules")
+            mirror_target = agent / "AGENTS.md"
+            mirror_id = resource_id("markdown", str(mirror_target))
+            mirror = fixed({
+                **rules, "target": str(mirror_target), "resource_id": mirror_id,
+                "operation_id": operation_id("deploy", mirror_id, "global-rules"),
+            })
+            shared = [fixed(op) for op in previous["shared_operations"] if op["selector"] != "graft-mcp"]
+            shared += [mcp, mirror]
+            shared_ids = sorted(op["operation_id"] for op in shared)
+            followup = seal_document("manifest", {
+                **previous, "created_at": at(4),
+                "followup": {
+                    "manifest_id": manifest["manifest_id"], "manifest_ref": ref(built["manifest_path"]),
+                    "apply_id": applied["apply_id"], "apply_receipt_ref": ref(built["apply_path"]),
+                    "deployment_id": deployed["deployment_id"], "deployment_evidence_ref": ref(built["deployment_path"]),
+                    "verification_id": verified["verification_id"], "verification_ref": ref(checked),
+                    "cleanup_id": cleanup["cleanup_id"], "cleanup_receipt_ref": ref(cleaned),
+                },
+                "deployment": {"mode": "init", "platform": "omp", "inputs": [
+                    ref(parent / name)
+                    for parent in (agent, *(root / ".omp" for root in built["roots"]))
+                    for name in ("config.yml", "config.yaml", ".mcp.json")
+                ]},
+                "shared_roots": sorted([
+                    *previous["shared_roots"],
+                    {"kind": "omp-home", "path": str(agent.parent), "dependent_projects": roots},
+                ], key=lambda scope: scope["path"]),
+                "shared_operations": shared,
+                "projects": [{
+                    **project, "sources": [], "shared_operation_ids": shared_ids,
+                    "private_operations": [
+                        fixed(op) for op in project["private_operations"] if op["phase"] == "deploy"
+                    ],
+                } for project in previous["projects"]],
+            })
+            next_id = followup["manifest_id"]
+            agent.mkdir(parents=True)
+            mirror_target.write_bytes(Path(rules["target"]).read_bytes())
+            omp_target.write_bytes(canonical_json_bytes({"mcpServers": {"sbtd-graft": {
+                "command": sys.executable,
+                "args": ["-E", "-s", str(built["launcher"]), "mcp", "--node", str(base / "node"),
+                         "--entry", str(base / "cli.js")],
+                "env": {"DO_NOT_TRACK": "1", "DNT": "1"},
+            }}}))
+
+            def outcome(op):
+                before = op["before_requirement"]["state"]
+                target = Path(op["target"])
+                backup = None
+                if before["type"] != "absent":
+                    destination = vault / next_id / "deploy" / op["resource_id"]
+                    _prepare_backup_parent(destination, vault)
+                    backup = backup_reference({"path": str(target), "state": before}, destination, private_root=vault)
+                return _stage_result(op, before, snapshot(target), backup)
+
+            output = base / "historical-followup"
+            output.mkdir(mode=0o700)
+            rows = [
+                {**{key: project[key] for key in ("root", "head", "source_ref")},
+                 "status": "applied", "private_results": [], "shared_operation_ids": [], "reason": "", "nextStep": ""}
+                for project in followup["payload"]["projects"]
+            ]
+            second_apply = seal_document("apply_receipt", {
+                "manifest_id": next_id, "previous_receipt_id": None, "status": "applied", "projects": rows,
+                "shared_results": [], "started_at": at(5), "finished_at": at(6),
+            })
+            second_deploy = seal_document("deployment_evidence", {
+                "manifest_id": next_id, "apply_id": second_apply["apply_id"], "previous_deployment_id": None,
+                "status": "succeeded", "started_at": at(7), "finished_at": at(10),
+                "projects": [{
+                    **row, "status": "succeeded", "shared_operation_ids": shared_ids,
+                    "private_results": [outcome(op) for op in project["private_operations"]],
+                    "report_refs": _smoke_refs(output, Path(row["root"]), _z(finished + timedelta(seconds=8)),
+                                               _z(finished + timedelta(seconds=9))),
+                } for row, project in zip(rows, followup["payload"]["projects"])],
+                "shared_results": [outcome(op) for op in shared],
+            })
+            for slot, document in (("manifest", followup), ("apply", second_apply), ("deployment", second_deploy)):
+                built[slot + "_path"] = output / (slot + ".json")
+                built[slot + "_path"].write_bytes(canonical_json_bytes(document))
+            built["attestation"] = None
+            archive = {**built["archive_skill_trees"], "seo-geo": contracts._ARCHIVED_SKILL_TREES["seo-geo"]}
+            with mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, archive, clear=True):
+                before = snapshot(base)
+                result, code = _verify(built)
+                self.assertEqual((code, result["status"]), (2, "not-verified"), result)
+                for project in result["projects"]:
+                    self.assertIn("predecessor deployment was reconciled", project["reason"])
+                    self.assertIn("seo-geo", project["reason"])
+                self.assertEqual(snapshot(base), before)
+                (built["roots"][1] / "graft/INDEX.md").write_bytes(b"independent drift\n")
+                changed = snapshot(base)
+                result, code = _verify(built)
+                self.assertEqual((code, result["status"]), (3, "failed"), result)
+                self.assertEqual([row["status"] for row in result["projects"]], ["not-verified", "failed"])
+                self.assertEqual(snapshot(base), changed)
+                self.assertFalse(missing.exists())
+
     def test_signed_codex_history_can_plan_omp_followup_and_reports_retained_drift(self):
         self._complete_historical_followup(codex_registration=False)
 
@@ -1043,7 +1253,12 @@ class HistoricalFollowupTests(unittest.TestCase):
     def test_signed_followup_rechecks_retained_outcomes_at_directory_withdrawal(self):
         self._complete_historical_followup(codex_registration=True, drift_during_deploy=True)
 
-    def _complete_historical_followup(self, *, codex_registration, drift_during_deploy=False):
+    def test_followup_recovery_rechecks_binding_at_final_file_publication(self):
+        self._complete_historical_followup(codex_registration=True, drift_during_file_restore=True)
+
+    def _complete_historical_followup(
+        self, *, codex_registration, drift_during_deploy=False, drift_during_file_restore=False,
+    ):
         from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy, rollback_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from sbtd_migration import _cleanup_projects, _now, _result_index
@@ -1065,47 +1280,11 @@ class HistoricalFollowupTests(unittest.TestCase):
             apply_document = contracts.load_document(built["apply_path"].read_bytes(), "apply_receipt")
             deploy_raw = built["deployment_path"].read_bytes()
             deploy_document = contracts.load_document(deploy_raw, "deployment_evidence")
-            applied_and_deployed = _result_index(apply_document) | _result_index(deploy_document)
-            verified_projects = []
-            cleanup_operations = []
-            for project in manifest["payload"]["projects"]:
-                retained = {}
-                candidates = []
-                for operation in project["private_operations"]:
-                    rid = operation["resource_id"]
-                    target = operation["target"]
-                    if operation["phase"] == "cleanup":
-                        cleanup_operations.append(operation)
-                        candidates.append({
-                            "resource_id": rid,
-                            "target": target,
-                            "state": operation["before_requirement"]["state"],
-                            "operation_ids": [operation["operation_id"]],
-                            "dependent_projects": operation["dependent_projects"],
-                        })
-                    elif (after := applied_and_deployed[rid]["after"])["type"] != "absent":
-                        retained[target] = {"path": target, "state": after}
-                for operation in manifest["payload"]["shared_operations"]:
-                    target = operation["target"]
-                    retained[target] = {"path": target, "state": applied_and_deployed[operation["resource_id"]]["after"]}
-                verified_projects.append({
-                    **{field: project[field] for field in ("root", "source_ref", "head")},
-                    "status": "verified",
-                    "reason": "",
-                    "nextStep": "",
-                    "retained_assets": list(retained.values()),
-                    "cleanup_candidates": candidates,
-                })
-            verification_payload = {
-                "manifest_id": manifest["manifest_id"],
-                "apply_id": apply_document["apply_id"],
-                "deployment_evidence_hash": hashlib.sha256(deploy_raw).hexdigest(),
-                "status": "verified",
-                "projects": verified_projects,
-                "shared_cleanup_candidates": [],
-                "verified_at": _now(),
-            }
-            checked = seal_document("verification", verification_payload)
+            checked = released_verification(manifest, apply_document, deploy_document, deploy_raw, verified_at=_now())
+            verification_payload = checked["payload"]
+            cleanup_operations = [
+                op for op in contracts._manifest_operations(manifest["payload"]) if op["phase"] == "cleanup"
+            ]
             evidence = built["evidence"]
             checked_path = evidence / "verification.json"
             checked_path.write_bytes(canonical_json_bytes(checked))
@@ -1132,7 +1311,7 @@ class HistoricalFollowupTests(unittest.TestCase):
                 "shared_results": [],
                 "retained_assets": list({
                     asset["path"]: asset
-                    for project in verified_projects for asset in project["retained_assets"]
+                    for project in verification_payload["projects"] for asset in project["retained_assets"]
                 }.values()),
                 "started_at": started,
                 "finished_at": _now(),
@@ -1403,6 +1582,11 @@ class HistoricalFollowupTests(unittest.TestCase):
                         recovery_plan = planned["recovery"]["plan"]
                         recovery_path = output_dir / "recovery-plan.json"
                         recovery_path.write_bytes(canonical_json_bytes(recovery_plan))
+                        if drift_during_file_restore:
+                            self._assert_recovery_preserves_file_after_staging(
+                                recovery_path, recovery_plan, receipt_path,
+                            )
+                            return
                         stable = snapshot(base)
                         changed_receipt = original_receipt + b"\n"
                         cases = (
@@ -1564,6 +1748,40 @@ class HistoricalFollowupTests(unittest.TestCase):
         moved_graph.rename(graph)
         return path.parent / f"recovery-{receipt['receipt_id']}.json"
 
+    def _assert_recovery_preserves_file_after_staging(self, path, plan, retirement_receipt):
+        import sbtd_recovery as recovery
+        from sbtd_migration_files import _stage_copy
+
+        step = next(
+            step for step in plan["payload"]["steps"]
+            if step["expected_current"]["type"] == step["restore_to"]["type"] == "file"
+        )
+        target = next(
+            Path(row["target"]) for row in plan["payload"]["resources"]
+            if row["resource_id"] == step["resource_id"]
+        )
+        original = Path(step["backup_ref"]["path"])
+        retired = retirement_receipt.read_bytes()
+
+        def stage_then_drift(source, parent):
+            staged = _stage_copy(source, parent)
+            if source == original and parent == target.parent:
+                retirement_receipt.write_bytes(retired + b"\n")
+            return staged
+
+        with mock.patch("sbtd_migration_files._stage_copy", side_effect=stage_then_drift):
+            result, code = recovery.apply_recovery(path, confirm_recovery=plan["plan_id"])
+        self.assertEqual((code, result["status"]), (5, "failed"), result)
+        self.assertEqual(retirement_receipt.read_bytes(), retired + b"\n")
+        failed = result["recovery"]["receipt"]["payload"]["results"][-1]
+        self.assertEqual(failed["step_id"], step["step_id"])
+        self.assertEqual((failed["status"], failed["before"], failed["after"]), (
+            "failed", step["expected_current"], step["expected_current"],
+        ))
+        self.assertEqual(snapshot(target), step["expected_current"])
+        self.assertEqual(snapshot(original), step["restore_to"])
+
+
     def _assert_partial_shared_recovery(self, path, plan, shared_target, close_retirement, *, previous):
         import sbtd_recovery as recovery
         from sbtd_migration_files import _stage_tree
@@ -1616,9 +1834,11 @@ class PublicVerifyTests(unittest.TestCase):
     def test_signed_verify_accepts_rc2_coalesced_codex_and_omp_home_rules(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            built = build_completed_historical(base, drift=False, codex_registration=True, coalesced_home=True)
+            built = build_completed_historical(
+                base, drift=False, codex_registration=True, coalesced_home=True, omp_mirror_name="custom-agent",
+            )
             home = Path(built["environment"]["CODEX_HOME"])
-            mirror = home / "agent" / "AGENTS.md"
+            mirror = home / "custom-agent" / "AGENTS.md"
             built["environment"].update(CODEX_HOME=str(base / "unrelated"), PI_CONFIG_DIR=".elsewhere")
             with mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True):
                 before = snapshot(base)
@@ -1802,6 +2022,82 @@ class PublicVerifyTests(unittest.TestCase):
                 str(alpha): "blocked", str(beta): "not-verified",
             })
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX permission evidence")
+    def test_cumulative_verify_binds_mode_to_the_first_successful_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, drift=False)
+            alpha, beta = built["roots"]
+            latest_path = built["deployment_path"]
+            completed = json.loads(latest_path.read_bytes())["payload"]
+            first_payload = json.loads(latest_path.read_bytes())["payload"]
+            first_payload["status"] = "blocked"
+            first_payload["projects"][1].update(
+                status="blocked", reason="prior attempt ended before this project",
+                nextStep="Retry the batch.", private_results=[], report_refs=[],
+            )
+            first = seal_document("deployment_evidence", first_payload)
+            first_path = built["evidence"] / "operator-chosen-prior.json"
+            first_path.write_bytes(canonical_json_bytes(first))
+            finished = datetime.fromisoformat(first_payload["finished_at"])
+            completed.update(
+                previous_deployment_id=first["deployment_id"],
+                started_at=_iso(finished + timedelta(seconds=1)),
+                finished_at=_iso(finished + timedelta(seconds=20)),
+            )
+            retry_reports = built["evidence"] / "retry-reports"
+            retry_reports.mkdir(mode=0o700)
+            for project in completed["projects"]:
+                project["report_refs"] = _smoke_refs(
+                    retry_reports, Path(project["root"]), _z(finished + timedelta(seconds=5)),
+                    _z(finished + timedelta(seconds=8)),
+                )
+            latest = seal_document("deployment_evidence", completed)
+            latest_path.write_bytes(canonical_json_bytes(latest))
+            sidecar = built["attestation"]
+            data = json.loads(sidecar.read_bytes())
+            alpha_proof, = (proof for proof in data["attestations"] if proof["resource_id"] in {
+                row["resource_id"] for row in first_payload["projects"][0]["private_results"]
+            })
+            original_proof = _mode_proof(
+                built["private"], first["deployment_id"], alpha_proof, alpha_proof["mode"],
+                alpha_proof["after"], alpha_proof["observed_at"],
+            )
+            carried_proof = _mode_proof(
+                built["private"], latest["deployment_id"], alpha_proof, alpha_proof["mode"],
+                alpha_proof["after"], _iso(finished + timedelta(seconds=10)),
+            )
+            beta_proof, = (proof for proof in data["attestations"] if proof != alpha_proof)
+            new_proof = _mode_proof(
+                built["private"], latest["deployment_id"], beta_proof, beta_proof["mode"],
+                beta_proof["after"], _iso(finished + timedelta(seconds=10)),
+            )
+            (beta / "graft/INDEX.md").write_bytes(b"later unrelated byte drift")
+            for proof, attempt, chain, expected in (
+                (original_proof, first, [first_path], "verified"),
+                (original_proof, first, [], "not-verified"),
+                (original_proof, first, [base / "absent" / "unavailable.json"], "not-verified"),
+                (original_proof, first, [latest_path], "not-verified"),
+                (carried_proof, latest, [first_path], "not-verified"),
+                (new_proof, latest, [first_path], "not-verified"),
+            ):
+                with self.subTest(chain=chain, expected=expected):
+                    sidecar.write_bytes(canonical_json_bytes({
+                        **data, "deployment_id": attempt["deployment_id"], "attestations": [proof],
+                    }))
+                    before = snapshot(base)
+                    envelope, code = _verify(built, previous_deployment_evidence=chain)
+                    self.assertEqual((code, envelope["status"]), (3, "failed"), envelope)
+                    rows = {
+                        row["target"]: row
+                        for row in envelope["migration"]["verification"]["payload"]["legacy_resources"]
+                    }
+                    self.assertEqual(rows[str(alpha / "AGENTS.md")]["status"], expected)
+                    self.assertEqual(rows[str(beta / "AGENTS.md")]["status"],
+                                     "verified" if proof == new_proof else "not-verified")
+                    self.assertEqual(rows[str(beta / "graft")]["status"], "drifted")
+                    self.assertEqual(snapshot(base), before)
+
     def test_sidecar_for_another_deployment_is_not_mode_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             built = build_completed_historical(Path(directory).resolve(), drift=False)
@@ -1969,6 +2265,37 @@ class PublicVerifyTests(unittest.TestCase):
                     self.assertEqual(rows[str(retained)]["status"], "verified")
             self.assertEqual(link.readlink(), retained)
             self.assertEqual(retained.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX permission evidence")
+    def test_changing_graph_child_keeps_stable_attested_root_mode_drift(self):
+        from sbtd_migration_files import _hash_stream
+
+        with tempfile.TemporaryDirectory() as directory:
+            built = build_completed_historical(Path(directory).resolve(), drift=False, graph_mode=0o750)
+            alpha, beta = built["roots"]
+            graph = alpha / "graft"
+            graph.chmod(0o700)
+            leaf = graph / "INDEX.md"
+            identity = leaf.stat()
+
+            def change_leaf_during_hash(handle):
+                digest = _hash_stream(handle)
+                if os.path.samestat(identity, os.fstat(handle.fileno())):
+                    leaf.write_bytes(b"a different graph leaf")
+                return digest
+
+            with mock.patch("sbtd_migration_files._hash_stream", side_effect=change_leaf_during_hash):
+                envelope, code = _verify(built)
+            self.assertEqual((code, envelope["status"]), (3, "failed"), envelope)
+            rows = {
+                row["target"]: row
+                for row in envelope["migration"]["verification"]["payload"]["legacy_resources"]
+            }
+            self.assertEqual((rows[str(graph)]["status"], rows[str(graph)]["bytes"], rows[str(graph)]["mode"]), (
+                "drifted", "unreadable", "differ",
+            ))
+            self.assertEqual(rows[str(beta / "AGENTS.md")]["status"], "verified")
+            self.assertEqual(leaf.read_bytes(), b"a different graph leaf")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires raw POSIX filenames")
     def test_graph_root_mode_drift_survives_a_non_utf8_child(self):

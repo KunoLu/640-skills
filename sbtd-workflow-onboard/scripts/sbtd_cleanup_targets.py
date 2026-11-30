@@ -379,7 +379,7 @@ def strict_json_object(raw: bytes) -> dict[str, Any]:
     return document
 
 
-def _command_operand(args: list[str], *, node: bool) -> str:
+def _command_operand(args: list[str], *, node: bool) -> int:
     values = (
         {"-r", "--require", "--import", "--loader", "--inspect-port"}
         if node
@@ -400,17 +400,48 @@ def _command_operand(args: list[str], *, node: bool) -> str:
     while index < len(args):
         arg = args[index]
         if arg == "--":
-            return args[index + 1] if index + 1 < len(args) else ""
+            return index + 1
         if not arg.startswith("-"):
-            return arg
+            return index
         option = arg.split("=", 1)[0]
         if option in values:
             index += 1 if "=" in arg else 2
         elif option in flags:
             index += 1
         else:
-            return ""  # Unknown option arity is not a deletion identity.
-    return ""
+            break  # Unknown option arity is not a deletion identity.
+    return len(args)
+
+
+_GITNEXUS_COMMANDS = frozenset({"gitnexus", "gitnexus-mcp"})
+
+
+def _gitnexus_launch_args(server: Mapping[str, Any]) -> list[str] | None:
+    """Return the launch prefix for a command-proven GitNexus server."""
+    command = server.get("command")
+    args = server.get("args", [])
+    if not isinstance(command, str) or not isinstance(args, list) or any(
+        not isinstance(arg, str) for arg in args
+    ):
+        return None
+    command = command.replace("\\", "/").rsplit("/", 1)[-1]
+    if command.removesuffix(".cmd") in _GITNEXUS_COMMANDS:
+        return [] if not args or args[0] == "mcp" else None
+    if command in {"npx", "npx.cmd"}:
+        index = _command_operand(args, node=False)
+        if index < len(args):
+            name, suffix, version = args[index].partition("@")
+            if name in _GITNEXUS_COMMANDS and (
+                not suffix or bool(version) and not any(char in version for char in "/\\:")
+            ):
+                return args[:index + 1]
+    elif command in {"node", "node.exe"}:
+        index = _command_operand(args, node=True)
+        if index < len(args):
+            script = args[index].replace("\\", "/")
+            if "/node_modules/gitnexus/" in script and ".." not in script.split("/"):
+                return args[:index + 1]
+    return None
 
 
 def _gitnexus_names(servers: dict[str, Any], key: str) -> list[str]:
@@ -429,13 +460,15 @@ def _gitnexus_names(servers: dict[str, Any], key: str) -> list[str]:
             "gitnexus-mcp.cmd",
         }
         if command in {"npx", "npx.cmd"}:
-            package = _command_operand(args, node=False)
+            index = _command_operand(args, node=False)
+            package = args[index] if index < len(args) else ""
             package_argument = package in {
                 "gitnexus",
                 "gitnexus-mcp",
             } or package.startswith(("gitnexus@", "gitnexus-mcp@"))
         else:
-            script = _command_operand(args, node=True).replace("\\", "/")
+            index = _command_operand(args, node=True)
+            script = args[index].replace("\\", "/") if index < len(args) else ""
             package_argument = (
                 command in {"node", "node.exe"} and "/node_modules/gitnexus/" in script
             )
@@ -444,26 +477,32 @@ def _gitnexus_names(servers: dict[str, Any], key: str) -> list[str]:
     return sorted(names)
 
 
-def _json_server_present(path: Path, key: str) -> list[str]:
-    document = strict_json_object(path.read_bytes())
-    servers = document.get("mcpServers", {})
+def _legacy_server_table(raw: bytes, fmt: str) -> dict[str, Any]:
+    if fmt == "toml":
+        import tomlkit
+
+        servers = tomlkit.parse(raw.decode("utf-8")).unwrap().get("mcp_servers", {})
+    elif fmt == "json":
+        servers = strict_json_object(raw).get("mcpServers", {})
+    else:
+        raise ValueError("unknown MCP configuration format")
     if not isinstance(servers, dict):
-        raise TypeError("mcpServers must be an object")
-    return _gitnexus_names(servers, key)
+        raise TypeError("MCP server section must be an object")
+    return servers
+
+
+def _json_server_present(path: Path, key: str) -> list[str]:
+    return _gitnexus_names(_legacy_server_table(path.read_bytes(), "json"), key)
 
 
 def _toml_server_present(path: Path, key: str) -> list[str]:
-    import tomlkit
-
-    document = tomlkit.parse(path.read_text(encoding="utf-8"))
-    servers = document.unwrap().get("mcp_servers", {})
-    if not isinstance(servers, dict):
-        raise TypeError("mcp_servers must be a table")
-    return _gitnexus_names(servers, key)
+    return _gitnexus_names(_legacy_server_table(path.read_bytes(), "toml"), key)
 
 
-def legacy_mcp_locations(environ: Mapping[str, str]):
-    """Known legacy cleanup locations, including ones already cleaned."""
+def legacy_mcp_locations(
+    environ: Mapping[str, str], *, profile_targets: Iterable[Path] | None = None,
+):
+    """Legacy locations; limit profile enumeration to detection, not proof of sealed paths."""
     from sbtd_omp_sources import active_omp_paths
 
     home = _home(environ)
@@ -501,13 +540,17 @@ def legacy_mcp_locations(environ: Mapping[str, str]):
             )
         )
     profiles = home / ".omp" / "profiles"
-    if profiles.is_symlink():
-        raise ValueError("OMP profiles directory is a symlink")
-    if profiles.is_dir():
-        for profile in sorted(profiles.iterdir()):
-            probes.append(
-                ("omp", profile / "agent" / "mcp.json", "json", _json_server_present)
-            )
+    if profile_targets is None:
+        if profiles.is_symlink():
+            raise ValueError("OMP profiles directory is a symlink")
+        selected = sorted(profiles.iterdir()) if profiles.is_dir() else []
+    else:
+        selected = sorted({
+            path.parent.parent for path in profile_targets
+            if path.name == "mcp.json" and path.parent.name == "agent"
+            and str(path.parent.parent.parent) == str(profiles)
+        })
+    probes.extend(("omp", profile / "agent" / "mcp.json", "json", _json_server_present) for profile in selected)
     return probes
 
 

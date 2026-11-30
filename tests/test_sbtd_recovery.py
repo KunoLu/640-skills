@@ -327,16 +327,12 @@ class RecoveryApplyTests(unittest.TestCase):
             import sbtd_recovery
             from sbtd_migration_files import install_reference as real_install
 
-            def refuse_gitignore_restore(
-                source, target, expected, *, scope, backup_ref=None
-            ):
+            def refuse_gitignore_restore(source, target, expected, **options):
                 if Path(target).name == ".gitignore":
                     raise ContractError(
                         "write-failed", "injected restore failure", exit_code=5
                     )
-                return real_install(
-                    source, target, expected, scope=scope, backup_ref=backup_ref
-                )
+                return real_install(source, target, expected, **options)
 
             with mock.patch.object(
                 sbtd_recovery, "install_reference", side_effect=refuse_gitignore_restore

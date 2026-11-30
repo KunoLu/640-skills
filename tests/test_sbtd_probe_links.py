@@ -45,14 +45,6 @@ SCHEMA = json.loads(
     (ROOT / "sbtd-workflow-onboard" / "upgrade.schema.json").read_text(encoding="utf-8")
 )
 
-# Fixed protocol fixture standing in for the currently pinned runtime;
-# the probe compares the mock server version against GRAFT_PINNED_VERSION,
-# so this constant must track the pin.
-PINNED_TOOLS = [
-    "graft_check_freshness", "graft_file_api", "graft_find_all",
-    "graft_find_code", "graft_repo_map", "graft_trace_calls",
-]
-GRAFT_VERSION = "0.29.0"
 HOST_ID = "codex-account"
 
 
@@ -278,29 +270,6 @@ class _Rig:
         self.omp_agent: Path | None = None
         self.omp_commands_skills: list[str] | None = None
 
-    def _mcp_handler(self, request: dict):
-        method = request.get("method")
-        request_id = request.get("id")
-        if request_id is None:
-            return None
-        if method == "initialize":
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "serverInfo": {"name": "graft", "version": GRAFT_VERSION},
-                },
-            }
-        if method == "tools/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {"tools": [{"name": name} for name in PINNED_TOOLS]},
-            }
-        return None
-
     def _codex_handler(self, request: dict):
         method = request.get("method")
         request_id = request.get("id")
@@ -310,23 +279,6 @@ class _Rig:
             return {"jsonrpc": "2.0", "id": request_id, "result": {"codexHome": "/fixture"}}
         if method == "thread/start":
             return {"jsonrpc": "2.0", "id": request_id, "result": {"thread": {"id": "t-1"}}}
-        if method == "config/mcpServer/reload":
-            return {"jsonrpc": "2.0", "id": request_id, "result": {}}
-        if method == "mcpServerStatus/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {
-                    "data": [
-                        {
-                            "name": "sbtd-graft",
-                            "runtimeStatus": "connected",
-                            "tools": {name: {} for name in PINNED_TOOLS},
-                            "serverInfo": {"name": "graft", "version": GRAFT_VERSION},
-                        }
-                    ]
-                },
-            }
         if method == "skills/extraRoots/set":
             self.extra_roots = list(request["params"]["extraRoots"])
             return {"jsonrpc": "2.0", "id": request_id, "result": {}}
@@ -357,21 +309,6 @@ class _Rig:
         }
         if rtype == "negotiate_protocol":
             return {**envelope, "data": {}}
-        if rtype == "get_state":
-            return {
-                **envelope,
-                "data": {
-                    "systemPrompt": ["probe fixture prompt"],
-                    "dumpTools": [
-                        {
-                            "name": f"mcp__sbtd_graft_{name}",
-                            "description": f"pinned graft tool {name}",
-                            "parameters": {"type": "object", "properties": {}},
-                        }
-                        for name in PINNED_TOOLS
-                    ],
-                },
-            }
         if rtype == "get_available_commands":
             assert self.omp_agent is not None
             active = self.omp_agent / "skills"
@@ -391,12 +328,12 @@ class _Rig:
 
     def _spawn(self, argv, *, env, cwd):
         self.spawns.append(list(argv))
-        if "app-server" in argv:
+        if argv[1:] == ["app-server", "--listen", "stdio://"]:
             return _Proc(self._codex_handler)
-        if "--mode" in argv:
+        if argv[1:] == ["--mode", "rpc", "--no-ui", "--no-extensions", "--no-rules"]:
             self.omp_agent = Path(env["PI_CODING_AGENT_DIR"])
             return _Proc(self._omp_handler)
-        return _Proc(self._mcp_handler)
+        raise AssertionError(f"unexpected probe spawn: {argv!r}")
 
     def install(self) -> "_Rig":
         self.testcase.addCleanup(self._restore)
@@ -570,7 +507,11 @@ class IsolatedProbeProtocolTests(_LinksCase):
             ('echo graft ";"', "pass"),
             ("printf '%s' 'graft $(literal) `text`'" if os.name != "nt" else 'echo graft "&"', "pass"),
             (r'echo "graft \"quoted\""' if os.name != "nt" else 'echo "graft (quoted)"', "pass"),
+            (f'echo "{launcher}" {"&" if os.name == "nt" else ";"} echo ready', "pass"),
+            (f'pwsh -Command "Write-Output \'{launcher}\'"', "pass"),
+            (f'python ordinary.py "{self.base / "graft"}"', "pass"),
             (f'{text} {"&" if os.name == "nt" else ";"} "{launcher}"', "fail"),
+            (f'pwsh -Command "python \'{launcher}\'"', "fail"),
         ):
             with self.subTest(command=command):
                 raw = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{
@@ -585,6 +526,29 @@ class IsolatedProbeProtocolTests(_LinksCase):
                     calls += 1
                 self.assertEqual(len(rig.host_spawns()), calls)
                 self.assertEqual(hooks.read_bytes(), raw)
+
+    def test_probe_refuses_released_python_mcp_only_when_enabled(self) -> None:
+        scope = self._scope()
+        config = Path(scope["hosts"][0]["config"])
+        config.parent.mkdir(parents=True)
+        launcher = self.base / "skills/sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+        interpreter = self.base / ("python3.13t.exe" if os.name == "nt" else "python3.13t")
+        args = ["-E", "-s", str(launcher), "mcp", "--node", str(self.base / "node"), "--entry", str(self.base / "cli.js")]
+        command = f'[mcp_servers.sbtd-graft]\ncommand = {json.dumps(str(interpreter))}\nargs = {json.dumps(args)}\n'
+        release_env = '\n[mcp_servers.sbtd-graft.env]\nDO_NOT_TRACK = "1"\nDNT = "1"\n'
+        rig = _Rig(self, ["alpha"]).install()
+        for enabled, expected in ((False, "pass"), (True, "fail")):
+            with self.subTest(enabled=enabled):
+                # A producer record does not set enabled; test the default on the active case.
+                switch = "" if enabled else "enabled = false\n"
+                raw = (command + switch + release_env).encode()
+                config.write_bytes(raw)
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if enabled:
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                self.assertEqual(len(rig.spawns), 1)
+                self.assertEqual(config.read_bytes(), raw)
 
     def test_omp_probe_reuses_identical_skills_without_overwriting_conflicts(self) -> None:
         primary = self.base / "skills"
@@ -631,9 +595,55 @@ class IsolatedProbeProtocolTests(_LinksCase):
                 config.write_text(json.dumps(document), encoding="utf-8")
                 (entry,) = hosts.verify_hosts({"hosts": [host], "skills_roots": [str(root)]}, probe=True)["hosts"]
                 self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
-                self.assertEqual(rig.host_spawns(), [])
+                self.assertEqual(rig.spawns, [])
                 self.assertEqual(json.loads(config.read_text(encoding="utf-8")), document)
                 config.unlink()
+
+    def test_omp_probe_honors_inherited_transport_and_enablement_under_relative_override(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        home = Path(host["config_home"]).parent
+        agent = home / "custom-agent"
+        agent.mkdir(parents=True)
+        host.update(config_home=str(agent), config=str(agent / "mcp.json"))
+        scope = {"hosts": [host], "skills_roots": [str(root)]}
+        (agent / "config.yml").write_text("enabledProviders: [codex]\n", encoding="utf-8")
+        inherited = home / ".codex" / "config.toml"
+        inherited.parent.mkdir()
+        env = {"HOME": str(home), "USERPROFILE": str(home), "PI_CODING_AGENT_DIR": "custom-agent"}
+        for name in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+            if name in os.environ:
+                env[name] = os.environ[name]
+        rig = _Rig(self, ["alpha"]).install()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(home)
+        launches = 0
+        common = '[mcp_servers.renamed]\ncommand = "python"\nargs = ["sbtd_graft_entry.py"]\n'
+        for transport, active, expected in (
+            ('type = "http"\n', {}, "fail"),
+            ('url = "https://example.invalid/mcp"\n', {}, "pass"),
+            ('enabled = false\n', {}, "pass"),
+            ('enabled = false\n', {"enabledServers": ["renamed"]}, "fail"),
+            ("", {"disabledServers": ["renamed"]}, "pass"),
+        ):
+            with self.subTest(transport=transport, active=active):
+                raw = (common + transport).encode()
+                inherited.write_bytes(raw)
+                config = Path(host["config"])
+                config.write_bytes(canonical_json_bytes(active))
+                with mock.patch.dict(os.environ, env, clear=True):
+                    (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if expected == "fail":
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                else:
+                    launches += 1
+                self.assertEqual(len(rig.spawns), launches)
+                self.assertEqual(inherited.read_bytes(), raw)
+                self.assertEqual(config.read_bytes(), canonical_json_bytes(active))
 
     def test_omp_probe_checks_alternate_registration_only_in_selected_agent(self) -> None:
         root = self.base / "skills"

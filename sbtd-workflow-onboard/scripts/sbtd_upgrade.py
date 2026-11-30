@@ -76,6 +76,7 @@ import hashlib
 import importlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -93,7 +94,9 @@ from sbtd_migration_files import (
     RetainedObjectError,
     _canonical,
     _hash_file,
+    _hash_stream,
     _lstat,
+    _require_same_observation,
     backup_reference,
     directory_snapshot,
     install_reference,
@@ -107,6 +110,7 @@ from sbtd_migration_files import (
     withdraw_directory_reference,
     write_file,
 )
+from sbtd_project import TaskDataError, open_regular_file
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
 from sbtd_upgrade_paths import path_contains, paths_overlap
 
@@ -488,7 +492,7 @@ def _validate_plan(plan: Any) -> tuple[str, dict[str, Any]]:
                 key in report and (
                     not isinstance(report[key], list) or any(not isinstance(row, dict) for row in report[key])
                 )
-                for key in ("candidates", "blocked", "preserved")
+                for key in ("candidates", "blocked", "preserved", "launcher_bindings")
             )
             or any(
                 not isinstance(row.get("path"), str) or not isinstance(row.get("id"), str)
@@ -562,6 +566,10 @@ def _validate_upgrade_receipt(receipt: Any) -> tuple[str, dict[str, Any]]:
             _fail("invalid-document", "a receipt resource result is unrecognized")
         if "mutated" not in row or (row["mutated"] is not None and type(row["mutated"]) is not bool):
             _fail("invalid-document", "receipt mutation attribution must be boolean or unknown")
+        if "attempt_id" in row:
+            _expect_hex(row["attempt_id"], "receipt write attempt")
+        if "commit_identity" in row:
+            _expect_hex(row["commit_identity"], "receipt committed object identity")
         if row.get("backup_ref") is not None:
             _expect_reference(row["backup_ref"], "receipt resource backup")
         _validate_file_permission_fields(row, "receipt resource")
@@ -823,15 +831,21 @@ def _derive_retirement(
         _evidence_inside_vault(evidence, vault)
     # Read-only verification observes dependencies without a hypothetical write.
     roots, launchers = ([], []) if observe else _retirement_footprint(resources)
-    retirement = _retirement_planner()(
-        scope,
-        vault=None if vault is None else str(vault),
-        evidence=evidence,
-        replacement_roots=roots,
-        retiring_launchers=launchers,
-        completed_originals=completed_originals,
-        directory_faults=directory_faults,
-    )
+    try:
+        retirement = _retirement_planner()(
+            scope,
+            vault=None if vault is None else str(vault),
+            evidence=evidence,
+            replacement_roots=roots,
+            retiring_launchers=launchers,
+            completed_originals=completed_originals,
+            directory_faults=directory_faults,
+        )
+    except (ContractError, OSError) as error:
+        reason = error.code if isinstance(error, ContractError) else "read-failed"
+        if not observe or reason not in {"read-failed", "unsafe-path", "state-conflict", "permissions-unproven"}:
+            raise
+        return [], {"stop": True, "stop_reason": reason, "candidates": [], "blocked": [], "preserved": []}, []
     if not isinstance(retirement, Mapping):
         _fail("invalid-inventory", "retirement planning must return an object")
     extra = retirement.get("resources") or []
@@ -1024,6 +1038,73 @@ def _unfinished_resources(
     return [row for row in payload["resources"] if row["id"] not in missing]
 
 
+def _upgrade_launcher_bindings(
+    scope: Mapping[str, Any], resources: Sequence[Mapping[str, Any]],
+    completed_targets: Sequence[str] = (), sealed: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    targets = {
+        row["target"] for row in resources
+        if row["kind"] == "skill" and row["decision"] == "replace" and row["before"]["type"] == "directory"
+    }
+    pairs = scope.get("retirement_bindings", [])
+    expected = [binding for binding in sealed or () if binding["target"] in targets]
+    if sealed is not None:
+        referenced = {
+            (retirement["plan_ref"]["path"], retirement["receipt_ref"]["path"])
+            for binding in expected for domain in binding["domains"]
+            if (retirement := domain["retirement"]) is not None
+        }
+        pairs = [pair for pair in pairs if tuple(pair) in referenced]
+    if not targets and not pairs:
+        return []
+    from sbtd_launcher_retirement import bind_launcher_retirements, live_launchers
+
+    roots = [Path(target) for target in sorted(targets)]
+    if not pairs and not expected and not any(live_launchers(target) for target in roots):
+        return []
+    selected = []
+    for host in _hosts_module()._scope_hosts(scope, completed_targets=completed_targets):
+        platform = host["platform"]
+        if platform not in ("codex", "omp"):
+            continue
+        config = Path(host["config"])
+        configs = [{"role": f"{platform}-mcp", "path": str(config)}]
+        if platform == "codex":
+            configs.append({"role": "codex-hooks", "path": str(config.with_name("hooks.json"))})
+        selected.append({"host": platform, "configs": configs, "projects": host["project_roots"]})
+    bindings = bind_launcher_retirements(
+        pairs, targets=roots, environ=os.environ, selected=selected,
+        allowed_paths={row["target"] for row in resources if row["kind"] == "retirement" and row["decision"] in _WRITABLE},
+    )
+    if sealed is not None and canonical_json_bytes(bindings) != canonical_json_bytes(expected):
+        _fail("plan-stale", "the selected launcher domains differ from the sealed withdrawal")
+    return bindings
+
+
+def _preflight_launcher_binding_targets(
+    resources: Sequence[Mapping[str, Any]], bindings: Sequence[Mapping[str, Any]],
+) -> None:
+    watched: set[Path] = set()
+    independent: set[Path] = set()
+    for binding in bindings:
+        for domain in binding["domains"]:
+            watched.update(map(Path, domain["watched"]))
+            watched.update(Path(root) / "AGENTS.md" for root in domain["projects"])
+            for root in domain["projects"]:
+                watched.update(path for name in HISTORY_DIRS if _lstat(path := Path(root) / name) is not None)
+            if (retirement := domain["retirement"]) is not None:
+                independent.add(Path(retirement["plan_ref"]["path"]).parent)
+                independent.update(map(Path, retirement["retired_paths"]))
+    watched.update(independent)
+    for row in resources:
+        if row["decision"] not in _WRITABLE:
+            continue
+        target = Path(row["target"])
+        protected = independent if row["kind"] == "retirement" else watched
+        if any(paths_overlap(target, path) for path in protected):
+            _fail("resource-overlap", "an upgrade write overlaps a bound retirement path")
+
+
 def _rederive_upgrade(
     payload: Mapping[str, Any], package: Path | None, vault: Path,
     completed: Mapping[str, Mapping[str, Any]],
@@ -1035,6 +1116,11 @@ def _rederive_upgrade(
     remaining = _unfinished_resources(payload, fresh, disclosure, completed)
     _check_plan_fresh(remaining, fresh, payload["baseline"], baseline)
     _preflight_read_only_targets(remaining, payload["scope"], config_paths, disclosure, payload.get("graftRetirement", {}))
+    bindings = _upgrade_launcher_bindings(
+        payload["scope"], fresh, sorted(row["target"] for row in completed.values()),
+        payload.get("graftRetirement", {}).get("launcher_bindings", []),
+    )
+    _preflight_launcher_binding_targets(remaining, bindings)
     return baseline, fresh
 
 
@@ -1053,6 +1139,12 @@ def _require_upgrade_withdrawal_clear(
     if not _same_retirement(payload, disclosure, completed_paths=set(originals)):
         _fail("plan-stale", "retirement disclosure changed before withdrawing the Skill")
     _preflight_read_only_targets((resource,), scope, config_paths, disclosure, payload.get("graftRetirement", {}))
+    from sbtd_launcher_retirement import require_launcher_retirements
+
+    require_launcher_retirements(
+        payload.get("graftRetirement", {}).get("launcher_bindings", []),
+        target=Path(resource["target"]), environ=os.environ,
+    )
 
 
 def _check_decisions(payload: Mapping[str, Any]) -> None:
@@ -1160,6 +1252,58 @@ def _scan_intents(
             _fail("corrupt-evidence", "a vault intent document is malformed")
         intents[payload[id_field]] = dict(payload)
     return intents
+
+
+def _upgrade_intent_path(vault: Path, plan_id: str, row: Mapping[str, Any]) -> Path:
+    suffix = f"-{row['attempt_id']}" if "attempt_id" in row else ""
+    return vault / "intents" / f"intent-{plan_id[:16]}-{_digest(row['id'])[:32]}{suffix}.json"
+
+
+def _upgrade_intents(
+    vault: Path, plan_id: str, rows: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    intents = {}
+    for row in rows:
+        if row["decision"] not in _WRITABLE:
+            continue
+        path = _upgrade_intent_path(vault, plan_id, row)
+        if _lstat(path) is None:
+            continue
+        intent = _expect_mapping(_load_document_file(path).get("payload"), "upgrade intent")
+        if any(intent.get(key) != value for key, value in {
+            "intent_schema": "upgrade-write-intent", "plan_id": plan_id,
+            "resource_id": row["id"], "attempt_id": row.get("attempt_id"),
+        }.items()):
+            _fail("intent-mismatch", "the upgrade intent belongs to a different write attempt")
+        intents[row["id"]] = intent
+    return intents
+
+
+def _upgrade_commit_path(intent_path: Path) -> Path:
+    return intent_path.with_name(f"commit-{intent_path.name}")
+
+
+def _upgrade_object_identity(info: os.stat_result | None) -> str | None:
+    return _digest([info.st_dev, info.st_ino, info.st_ctime_ns]) if info is not None and info.st_ino else None
+
+
+def _read_upgrade_commit(
+    vault: Path, plan_id: str, row: Mapping[str, Any], intent: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    if row["kind"] == "retirement" or "attempt_id" not in row:
+        return None
+    path = _upgrade_commit_path(_upgrade_intent_path(vault, plan_id, row))
+    if _lstat(path) is None:
+        return None
+    proof = _load_document_file(path)
+    if proof.get("schema_version") != 1 or proof.get("intent_id") != _digest(intent):
+        _fail("intent-mismatch", "a write completion proof does not match its attempt")
+    identity = _expect_hex(proof.get("identity"), "committed object identity")
+    return {
+        **row, "result": "reconciled", "after": intent["desired"], "mutated": True,
+        "mechanical_after": intent["mechanical_desired"], "reason": None,
+        "commit_identity": identity, "created_parents": proof["created_parents"],
+    }
 
 
 def _latest_receipt(
@@ -1299,6 +1443,21 @@ def _batch_evidence(
             "resources": resources,
         },
     }
+
+
+def _retain_preflight_error(
+    error: RetainedObjectError, vault: Path, phase: str, **binding: str,
+) -> NoReturn:
+    # Raw paths belong in the private vault; only the locator crosses IPC.
+    evidence = {"schema_version": 1, "reason": error.code, **binding, "retained_refs": error.retained_refs}
+    evidence_id = _digest(evidence)
+    try:
+        _save_once(vault / f"{phase}-preflight-{evidence_id}.json", evidence, vault)
+    except (ContractError, OSError) as save_error:
+        raise ContractError(error.code, error.message, exit_code=3,
+                            details={"retained_evidence_unavailable": True}) from save_error
+    raise ContractError(error.code, error.message, exit_code=2,
+                        details={"retained_evidence_id": evidence_id}) from error
 
 
 def _batch_halt(
@@ -1607,6 +1766,11 @@ def plan_upgrade(
     )
     if disclosure["stop"] and not blocked:
         _fail("blocked-resource", "retirement stop produced no blocked resource")
+    if not blocked:
+        bindings = _upgrade_launcher_bindings(sealed_scope, resources)
+        _preflight_launcher_binding_targets(resources, bindings)
+        if bindings:
+            disclosure["launcher_bindings"] = bindings
     payload = {
         "plan_schema": PLAN_SCHEMA,
         "status": "blocked" if blocked or disclosure["stop"] else "planned",
@@ -1853,7 +2017,10 @@ def _apply_upgrade_local(
             owner = permissions.get(_POSIX_OWNER)
             _require_retirement_identity(target, identity, permissions["mode_before"], owner)
             if owner is not None:
-                preflight_posix_permissions(target, tuple(owner), int(permissions["mode_before"], 8))
+                try:
+                    preflight_posix_permissions(target, tuple(owner), int(permissions["mode_before"], 8))
+                except RetainedObjectError as error:
+                    _retain_preflight_error(error, vault, "upgrade", plan_id=plan_id, resource_id=resource["id"])
         if resource["before"]["type"] != "absent":
             destination = _upgrade_original_path(vault, plan_id, resource["id"])
             backup_ref = backup_reference(
@@ -1883,7 +2050,10 @@ def _apply_upgrade_local(
                 retain_windows_permissions(
                     _acl_sidecar(destination), raw, permissions[_WINDOWS_ACL], private_root=vault,
                 )
-                preflight_windows_permissions(target, raw)
+                try:
+                    preflight_windows_permissions(target, raw)
+                except RetainedObjectError as error:
+                    _retain_preflight_error(error, vault, "upgrade", plan_id=plan_id, resource_id=resource["id"])
                 action["windows_vault"] = vault
         action["backup_ref"] = backup_ref
 
@@ -1893,10 +2063,12 @@ def _apply_upgrade_local(
         "package_state": baseline["source"]["state"],
     }
     actions.sort(key=lambda action: 0 if action["resource"]["kind"] == "retirement" else 1)
+    attempt_id = secrets.token_hex(32) if actions else None
     for action in actions:
-        _record_result(results, _result_row(
-            action["resource"], "pending", None, action["backup_ref"], action["created_parents"],
-        ))
+        _record_result(results, {
+            **_result_row(action["resource"], "pending", None, action["backup_ref"], action["created_parents"]),
+            "attempt_id": attempt_id,
+        })
     try:
         initial_payload = _receipt_payload(
             plan_id, payload, vault, previous_id, sequence, results, None, executor
@@ -1914,6 +2086,7 @@ def _apply_upgrade_local(
                 "intent_schema": "upgrade-write-intent",
                 "plan_id": plan_id,
                 "resource_id": resource["id"],
+                "attempt_id": attempt_id,
                 "target": resource["target"],
                 "before": resource["before"],
                 "desired": resource["desired"],
@@ -1929,11 +2102,8 @@ def _apply_upgrade_local(
             if resource["kind"] == "retirement":
                 intent["identity_before"] = resource["details"]["identity_before"]
             action["mechanical_desired"] = intent["mechanical_desired"]
-            _save_once(
-                intents_dir / f"intent-{plan_id[:16]}-{_digest(resource['id'])[:32]}.json",
-                {"schema_version": 1, "payload": intent},
-                vault,
-            )
+            intent_path = _upgrade_intent_path(vault, plan_id, {"id": resource["id"], "attempt_id": attempt_id})
+            _save_once(intent_path, {"schema_version": 1, "payload": intent}, vault)
             try:
                 created_parents = _ensure_parent_directories(Path(resource["target"]))
                 action["created_parents"] = created_parents
@@ -1950,6 +2120,7 @@ def _apply_upgrade_local(
                     action,
                     before_withdrawal,
                 )
+                observed = _lstat(_canonical(Path(resource["target"]))) if not _retirement_binding(resource) else None
                 after = (
                     _retirement_file_state(Path(resource["target"]))
                     if resource["kind"] == "retirement" else _payload_state(Path(resource["target"]))
@@ -2008,6 +2179,7 @@ def _apply_upgrade_local(
                         )
                     )
             row = next(row for row in results if row["id"] == resource["id"])
+            row["attempt_id"] = attempt_id
             permissions = _retirement_binding(resource)
             if permissions and row["result"] == "succeeded" and not _matches_binding(row, permissions):
                 row["result"] = "failed"
@@ -2016,6 +2188,18 @@ def _apply_upgrade_local(
                 stopped = True
             if row["result"] == "failed":
                 row["mutated"] = _attributed_mutation(action, row, intent)
+            elif action.get("mutation_committed") and observed is not None and resource["kind"] != "retirement":
+                if row["mechanical_after"] != intent["mechanical_desired"]:
+                    _fail("state-conflict", "the written target changed before its outcome could be recorded")
+                _require_same_observation(observed, _lstat(_canonical(Path(resource["target"]))))
+                if identity := _upgrade_object_identity(observed):
+                    # A checkpoint can be lost after writing. Only this attempt's
+                    # durable commit, not its intent or matching bytes, proves the effect.
+                    _save_once(_upgrade_commit_path(intent_path), {
+                        "schema_version": 1, "intent_id": _digest(intent), "identity": identity,
+                        "created_parents": action["created_parents"],
+                    }, vault)
+                    row["commit_identity"] = identity
             receipt_payload = _receipt_payload(
                 plan_id, payload, vault, previous_id, sequence, results, failure, executor
             )
@@ -2182,10 +2366,10 @@ def _upgrade_continuation(
             _fail("receipt-required", "upgrade retry requires the latest persisted --receipt")
         if previous != receipt:
             _fail("receipt-stale", "upgrade retry must use the latest persisted --receipt")
-    rows = {row["id"]: row for row in previous["payload"]["resources"]} if previous is not None else {}
-    intents = _scan_intents(vault, f"intent-{plan_id[:16]}-", "resource_id")
-    if intents and previous is None:
+    rows = _bound_recovery_rows(previous, {row["id"]: row for row in plan["payload"]["resources"]}) if previous else {}
+    if previous is None and _scan_intents(vault, f"intent-{plan_id[:16]}-", "resource_id"):
         _fail("receipt-required", "upgrade retry intent lacks a persisted --receipt")
+    intents = _upgrade_intents(vault, plan_id, list(rows.values()))
     completed: dict[str, dict[str, Any]] = {}
     for resource in plan["payload"]["resources"]:
         row = rows.get(resource["id"])
@@ -2258,19 +2442,23 @@ def _reconcile_resource(
         ) != resource["desired"]:
             _fail("corrupt-evidence", "a vault intent contradicts the sealed plan")
         if live == resource["desired"]:
-            if permissions:
-                _fail("state-conflict", "an interrupted retirement has no proven outcome")
-            if mechanical != intent.get("mechanical_desired"):
-                _fail("state-conflict", "an interrupted target contains unmeasured changes")
+            recorded = None
+            if prior is not None and not permissions:
+                if prior["result"] == "pending":
+                    recorded = _read_upgrade_commit(vault, plan_id, prior, intent)
+                elif prior.get("mutated") is True:
+                    recorded = {**prior, "result": "reconciled", "reason": None}
+            if recorded is None:
+                _fail("state-conflict", "an interrupted target has no proven write outcome")
+            identity = recorded.get("commit_identity")
+            if mechanical != recorded["mechanical_after"] or (
+                identity is not None and identity != _upgrade_object_identity(_lstat(_canonical(target)))
+            ):
+                _fail("state-conflict", "an interrupted target differs from its proven write outcome")
             backup_ref = intent.get("backup_ref")
             if backup_ref is not None and snapshot(Path(backup_ref["path"])) != backup_ref["state"]:
-                _fail(
-                    "preservation-failed",
-                    "an original backup no longer matches its recorded state",
-                    exit_code=3,
-                )
-            row = _result_row(resource, "reconciled", live, backup_ref, intent.get("created_parents", []))
-            return {"verb": "record", "row": row}
+                _fail("preservation-failed", "an original backup no longer matches its recorded state", exit_code=3)
+            return {"verb": "record", "row": recorded}
         if live != resource["before"]:
             _fail(
                 "state-conflict",
@@ -2308,6 +2496,48 @@ def _retirement_file_state(path: Path) -> dict[str, Any]:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         _fail("unsafe-path", "the selected retirement target is not a singly linked regular file")
     return {"type": "file", "checksum": _hash_file(target)}
+
+
+def _observe_retirement_file(path: Path) -> tuple[dict[str, Any], dict[str, Any], list[int] | str | None]:
+    """Bind bytes, permissions and identity to one open file."""
+    target = _canonical(path)
+    before = _lstat(target)
+    access_key = _WINDOWS_ACL_AFTER if os.name == "nt" else _POSIX_OWNER_AFTER
+    if before is None:
+        _require_same_observation(before, _lstat(_canonical(target)))
+        return dict(_ABSENT), {"mode_after": None, access_key: None}, None
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or (os.name != "nt" and not before.st_ino):
+        _fail("unsafe-path", "the selected retirement target is not a singly linked regular file")
+    if os.name == "nt":
+        from sbtd_migration_files import _windows_handle_checksum
+        import sbtd_retirement_permissions as native
+
+        with native._file(target, native._READ_DATA, share=1) as (handle, fd):
+            info = os.fstat(fd)
+            identity = native._file_identity(handle)
+            native._require_preservable_file(handle)
+            raw = native._read_handle(handle)
+            checksum = _windows_handle_checksum(fd)
+            if native._read_handle(handle) != raw:
+                _fail("state-conflict", "the file ACL changed during retirement observation")
+            value = native.digest(raw)
+            _require_same_observation(info, os.fstat(fd))
+            _require_same_observation(before, _lstat(_canonical(target)))
+    else:
+        try:
+            with open_regular_file(target, "retirement file") as handle:
+                info = os.fstat(handle.fileno())
+                _require_same_observation(before, info)
+                checksum = _hash_stream(handle)
+                _require_same_observation(info, os.fstat(handle.fileno()))
+                _require_same_observation(info, _lstat(_canonical(target)))
+        except TaskDataError:
+            _fail("read-failed", "retirement file cannot be read safely")
+        identity = [info.st_dev, info.st_ino]
+        value = [info.st_uid, info.st_gid]
+    return {"type": "file", "checksum": checksum}, {
+        "mode_after": f"{stat.S_IMODE(info.st_mode):04o}", access_key: value,
+    }, identity
 
 
 def _posix_mode(path: Path) -> str | None:
@@ -2421,34 +2651,20 @@ def _restored_retirement_outcome(step: Mapping[str, Any]) -> dict[str, Any]:
     )
     return {key: permissions[key], after_key: permissions[key], "mode_after": permissions["mode_before"]}
 
-def _live_windows_acl(path: Path, measured: Mapping[str, Any]) -> str | None:
-    from sbtd_retirement_permissions import capture, digest
-
-    if measured["type"] == "file":
-        return digest(capture(path))
-    if measured["type"] == "absent" and _lstat(path) is None:
-        return None
-    _fail("state-conflict", "retirement target type changed while measuring Windows ACLs")
+def _expected_retirement_access(permissions: Mapping[str, Any], *, after: bool) -> dict[str, Any]:
+    result = {"mode_after": permissions["mode_after" if after else "mode_before"]}
+    for before_key, after_key in ((_WINDOWS_ACL, _WINDOWS_ACL_AFTER), (_POSIX_OWNER, _POSIX_OWNER_AFTER)):
+        if before_key in permissions:
+            result[after_key] = permissions[after_key if after else before_key]
+    return result
 
 
 def _retirement_permissions_match(
     path: Path, measured: Mapping[str, Any], permissions: Mapping[str, Any], *, after: bool = False,
 ) -> bool:
-    mode = permissions["mode_after" if after else "mode_before"]
-    acl = permissions.get(_WINDOWS_ACL_AFTER if after else _WINDOWS_ACL)
-    owner = permissions.get(_POSIX_OWNER_AFTER if after else _POSIX_OWNER)
     try:
-        info = _lstat(_canonical(path))
-        if measured["type"] == "absent":
-            return info is None and mode is None and acl is None and owner is None
-        if (
-            measured["type"] != "file" or info is None or not stat.S_ISREG(info.st_mode)
-            or format(stat.S_IMODE(info.st_mode), "04o") != mode
-        ):
-            return False
-        if os.name == "nt":
-            return _live_windows_acl(path, measured) == acl
-        return acl is None and (owner is None or [info.st_uid, info.st_gid] == owner)
+        state, access, _identity = _observe_retirement_file(path)
+        return state == measured and _matches_binding(access, _expected_retirement_access(permissions, after=after))
     except (ContractError, OSError):
         return False
 
@@ -2461,19 +2677,10 @@ def _record_retirement_access(
             row[key] = permissions[key]
     if not permissions or after is None:
         return
-    target = Path(row["target"])
     try:
-        if _WINDOWS_ACL in permissions:
-            row["mode_after"] = _posix_mode(target)
-            row[_WINDOWS_ACL_AFTER] = _live_windows_acl(target, after)
-        elif _POSIX_OWNER in permissions:
-            info = _lstat(_canonical(target))
-            if after["type"] == "absent" and info is None:
-                row["mode_after"] = None
-                row[_POSIX_OWNER_AFTER] = None
-            elif after["type"] == "file" and info is not None and stat.S_ISREG(info.st_mode):
-                row["mode_after"] = f"{stat.S_IMODE(info.st_mode):04o}"
-                row[_POSIX_OWNER_AFTER] = [info.st_uid, info.st_gid]
+        state, access, _identity = _observe_retirement_file(Path(row["target"]))
+        if state == after:
+            row.update(access)
     except (ContractError, OSError):
         # Missing means unmeasured; null is proof of absence, not unknown.
         pass
@@ -2566,16 +2773,12 @@ def _attributed_mutation(
         ):
             return True
         return None
-    no_commit = not action.get("mutation_started") or row.get("reason") in (
-        "state-conflict",
-        "plan-stale",
-        "render-drift",
-        "invalid-inventory",
-    )
-    if no_commit or row.get("mechanical_after") == action.get("mechanical_before"):
+    if not action.get("mutation_started"):
         return False
-    if row.get("mechanical_after") == intent.get("mechanical_desired"):
-        return True
+    if action.get("mutation_committed"):
+        return True if row.get("mechanical_after") == intent["mechanical_desired"] else None
+    if row.get("reason") in ("state-conflict", "plan-stale", "render-drift", "invalid-inventory"):
+        return False
     return None
 
 
@@ -2651,6 +2854,7 @@ def _write_resource(
         write_file(
             target, bytes(content), expected, scope=scope
         )
+        mutation["mutation_committed"] = True
         return
     source_path = Path(fresh["source"]["path"])
     overlay = _fresh_notices(fresh, package_root)
@@ -2685,6 +2889,7 @@ def _install_verified_payload(
         backup_ref=backup_ref,
         before_withdrawal=before_withdrawal,
     )
+    mutation["mutation_committed"] = True
 
 
 # ---------------------------------------------------------------------------
@@ -2773,30 +2978,18 @@ def verify_upgrade(
     completed_targets = sorted(row["target"] for row in completed.values())
     directory_faults: set[str] = set()
     if saved:
-        baseline = payload["baseline"]
-        fresh, disclosure, config_paths = _derive_retirement(
+        # Verification observes registrations, not a hypothetical write footprint.
+        fresh, disclosure, _config_paths = _derive_retirement(
             payload["scope"], payload["resources"], vault,
             {row["target"]: row["backup_ref"] for row in completed.values()},
-            observe=not probe, directory_faults=directory_faults,
+            observe=True, directory_faults=directory_faults,
         )
     else:
-        baseline, fresh, _domains, disclosure, config_paths = _derive_resources(
-            payload["scope"], None, vault=vault, observe_retirement=not probe,
+        baseline, fresh, _domains, disclosure, _config_paths = _derive_resources(
+            payload["scope"], None, vault=vault, observe_retirement=True,
             directory_faults=directory_faults,
         )
-    # A selected directory makes retirement freshness unprovable. Preserve
-    # the per-target observations, but do not start any requested host probe.
-    run_probe = probe and not directory_faults
-    if run_probe:
-        remaining = _unfinished_resources(payload, fresh, disclosure, completed)
-        if saved:
-            remaining = [row for row in remaining if row["kind"] == "retirement"]
-        _check_plan_fresh(remaining, fresh, payload["baseline"], baseline)
-        if not saved:
-            _preflight_read_only_targets(
-                remaining, payload["scope"], config_paths, disclosure, payload.get("graftRetirement", {}),
-            )
-    elif not saved:
+    if not saved:
         _check_plan_fresh(
             [row for row in payload["resources"] if row["kind"] != "retirement"],
             [row for row in fresh if row["kind"] != "retirement"],
@@ -2805,28 +2998,24 @@ def verify_upgrade(
     sealed_links = _validate_link_authorizations(
         link_authorizations, plan_id=plan_id, payload=payload, probe=probe
     )
-    hosts_report = _hosts_module().verify_hosts(
-        payload["scope"], package_root=None, probe=run_probe,
-        link_authorizations=sealed_links if run_probe else None, completed_targets=completed_targets,
-    )
-    if not isinstance(hosts_report, Mapping):
-        _fail("invalid-inventory", "host verification must return an object")
+    sealed = {row["id"]: row for row in payload["resources"] if row["kind"] == "retirement"}
+    if probe and not {row["path"] for row in payload.get("graftRetirement", {}).get("candidates", [])}.issubset(
+        row["target"] for row in sealed.values() if row["decision"] in _WRITABLE
+    ):
+        _fail("plan-stale", "retirement disclosure names writes omitted from the sealed resource set")
+    hosts_report = _verify_host_domains(payload["scope"], probe, sealed_links, completed_targets)
 
     resources: list[dict[str, Any]] = []
     exceptions: list[str] = []
     drifted = False
-    blocked = False
-    unverified: set[str] = set()
-    if not run_probe:
-        sealed = {row["id"]: row for row in payload["resources"] if row["kind"] == "retirement"}
-        observed = {row["id"]: row for row in fresh if row["kind"] == "retirement"}
-        package = payload["baseline"]["source"]["path"]
-        unverified = {
-            identifier for identifier, row in sealed.items() if identifier not in completed and (
-                identifier not in observed or _identity_view(row, package) != _identity_view(observed[identifier], package)
-            )
-        }
-        blocked = bool(directory_faults) or disclosure["stop"] or bool(observed.keys() - sealed.keys())
+    observed = {row["id"]: row for row in fresh if row["kind"] == "retirement"}
+    package = payload["baseline"]["source"]["path"]
+    unverified = {
+        identifier for identifier, row in sealed.items() if identifier not in completed and (
+            identifier not in observed or _identity_view(row, package) != _identity_view(observed[identifier], package)
+        )
+    }
+    blocked = bool(directory_faults) or disclosure["stop"] or bool(observed.keys() - sealed.keys())
     if probe:
         normalize_platform = getattr(
             _inventory_module(), "normalize_host_platform", None
@@ -2898,17 +3087,50 @@ def verify_upgrade(
         "domains": payload["domains"],
         "hosts": dict(hosts_report),
     }
-    report = payload.get("graftRetirement") if run_probe else disclosure
-    if isinstance(report, Mapping) and (
-        "graftRetirement" in payload or not run_probe and (report["stop"] or report.get("candidates"))
-    ):
-        verification_payload["graftRetirement"] = dict(report)
+    if "graftRetirement" in payload or disclosure["stop"] or disclosure.get("candidates"):
+        verification_payload["graftRetirement"] = disclosure
     return {
         "schema_version": 1,
         "status": status,
         "verification_id": _digest(verification_payload),
         "payload": verification_payload,
     }
+
+
+def _verify_host_domains(
+    scope: Mapping[str, Any], probe: bool, links: Sequence[Mapping[str, Any]] | None,
+    completed_targets: Sequence[str],
+) -> dict[str, Any]:
+    verify = _hosts_module().verify_hosts
+    hosts = scope.get("hosts", [])
+    if not hosts:
+        report = verify(scope, package_root=None, probe=probe, link_authorizations=links,
+                        completed_targets=completed_targets)
+        return _expect_mapping(report, "host verification")
+
+    result: dict[str, Any] = {"probe": probe, "hosts": [], "shell_profiles": []}
+    for host in hosts:
+        try:
+            report = _expect_mapping(verify(
+                {**scope, "hosts": [host], "shell_profiles": []}, package_root=None, probe=probe,
+                link_authorizations=None if links is None else [
+                    item for item in links if item["payload"]["host_id"] == host["id"]
+                ], completed_targets=completed_targets,
+            ), "host verification")
+        except (ContractError, OSError) as error:
+            reason = error.code if isinstance(error, ContractError) else "read-failed"
+            result["hosts"].append({
+                "id": host["id"], "platform": host["platform"], "status": "blocked",
+                "disk": {"status": "blocked", "reason": reason}, "host": {"status": "unverified"},
+            })
+        else:
+            result["hosts"].extend(report.get("hosts", []))
+    if scope.get("shell_profiles"):
+        report = _expect_mapping(verify(
+            {**scope, "hosts": []}, package_root=None, probe=probe, completed_targets=completed_targets,
+        ), "shell verification")
+        result["shell_profiles"] = report.get("shell_profiles", [])
+    return result
 
 
 def _verify_completed_retirements(
@@ -2923,7 +3145,7 @@ def _verify_completed_retirements(
     if receipt is None or not selected:
         return {}
     _bound_upgrade_receipt(plan, receipt, vault)
-    intents = _scan_intents(vault, f"intent-{plan['plan_id'][:16]}-", "resource_id")
+    intents = _upgrade_intents(vault, plan["plan_id"], [rows[identifier] for identifier in selected])
     completed = {}
     for identifier, resource in selected.items():
         row = rows[identifier]
@@ -2948,7 +3170,10 @@ def _verify_resource(
         "desired": resource["desired"],
     }
     if not proven:
-        return {**base, "measured": None, "result": "blocked", "reason": "retirement-unverified"}
+        return {
+            **base, "measured": _measured(resource["target"], retirement=True),
+            "result": "blocked", "reason": "retirement-unverified",
+        }
     if resource["decision"] == "blocked":
         return {
             **base,
@@ -2956,15 +3181,20 @@ def _verify_resource(
             "result": "blocked",
             "reason": "decision-blocked",
         }
+    permissions = _retirement_binding(resource, allow_unrecorded_posix=True)
     try:
         target = Path(resource["target"])
-        measured = _retirement_file_state(target) if resource["kind"] == "retirement" else _payload_state(target)
-    except ContractError as error:
+        access = {}
+        if permissions:
+            measured, access, _identity = _observe_retirement_file(target)
+        else:
+            measured = _retirement_file_state(target) if resource["kind"] == "retirement" else _payload_state(target)
+    except (ContractError, OSError) as error:
         return {
             **base,
             "measured": None,
             "result": "blocked",
-            "reason": error.code,
+            "reason": error.code if isinstance(error, ContractError) else "read-failed",
         }
     result: str
     reason: str | None = None
@@ -2978,12 +3208,12 @@ def _verify_resource(
         result = "drift"
         if measured == resource["before"]:
             reason = "not-applied"
-    if result == "aligned" and (permissions := _retirement_binding(resource, allow_unrecorded_posix=True)):
+    if result == "aligned" and permissions:
         if os.name == "posix" and _POSIX_OWNER not in permissions:
             reason, result = "posix-ownership-unrecorded", "blocked"
-        elif not _retirement_permissions_match(target, measured, permissions, after=True):
+        elif not _matches_binding(access, _expected_retirement_access(permissions, after=True)):
             reason = ("windows-permissions-drift" if _WINDOWS_ACL in permissions
-                      else _retirement_permission_drift({"mode_after": _posix_mode(target)}, permissions))
+                      else _retirement_permission_drift(access, permissions))
             result = "drift"
     if (
         receipt_row is not None
@@ -3135,7 +3365,7 @@ def _authorize_recovery_evidence(
             derived["managed_goal"] = expected[identifier]["details"].get("managed_digest")
         if canonical_json_bytes(actual) != canonical_json_bytes(derived):
             _fail("plan-stale", "recovery content or source pins do not derive from the trusted package")
-    intents = _scan_intents(vault, f"intent-{plan['plan_id'][:16]}-", "resource_id")
+    intents = _upgrade_intents(vault, plan["plan_id"], rows)
     checkpoints = _scan_documents(vault, "upgrade-receipt-")
     initial_rows: set[str] = set()
     for document in checkpoints:
@@ -3145,7 +3375,7 @@ def _authorize_recovery_evidence(
                 if item["result"] == "pending" and item["after"] is None:
                     initial_rows.add(_digest([
                         item["id"], item["before"], item["desired"], item.get("backup_ref"), item.get(_WINDOWS_ACL),
-                        item.get(_POSIX_OWNER),
+                        item.get(_POSIX_OWNER), item.get("attempt_id"),
                     ]))
     for row in rows:
         if row.get("mutated") is False and row.get("result") != "pending":
@@ -3179,9 +3409,13 @@ def _authorize_recovery_evidence(
             or row.get("mechanical_after") != canonical_goal
         ):
             _fail("receipt-mismatch", "a completed write does not match its intended canonical goal")
+        if "commit_identity" in row:
+            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent)
+            if proof is None or proof["commit_identity"] != row["commit_identity"]:
+                _fail("receipt-mismatch", "the receipt does not bind its write completion proof")
         initial = _digest([
             row["id"], resource["before"], resource["desired"], intent.get("backup_ref"), intent.get(_WINDOWS_ACL),
-            intent.get(_POSIX_OWNER),
+            intent.get(_POSIX_OWNER), intent.get("attempt_id"),
         ]) in initial_rows
         if not initial:
             _fail("checkpoint-missing", "recovery requires a bound pre-write checkpoint")
@@ -3203,10 +3437,7 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
     receipt = payload.get("upgrade_receipt")
     if not isinstance(original, Mapping) or not isinstance(receipt, Mapping):
         _fail("evidence-missing", "recovery requires its bound upgrade evidence")
-    expected = _plan_recovery(
-        original, receipt,
-        observed_ids={step["resource_id"] for step in payload["steps"]},
-    )["payload"]
+    expected = _plan_recovery(original, receipt)["payload"]
     vault = Path(payload["backup_root"])
     recovery_id = recovery_plan["recovery_id"]
     previous = _latest_receipt(
@@ -3222,8 +3453,15 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
         if step["reason"] != "live-drift":
             continue
         target = Path(step["target"])
-        measured = snapshot(target)
+        access = {}
         permissions = _recovery_permission_binding(step)
+        if permissions:
+            try:
+                measured, access, _identity = _observe_retirement_file(target)
+            except (ContractError, OSError):
+                continue
+        else:
+            measured = snapshot(target)
         goal = dict(_ABSENT) if step["action"] == "remove" else step["backup_ref"]["state"]
         prior = outcomes.get(step["step_id"])
         intent = intents.get(step["step_id"])
@@ -3241,7 +3479,7 @@ def _check_recovery_binding(recovery_plan: Mapping[str, Any]) -> None:
             measured == goal or (step["action"] == "restore" and measured["type"] == "absent")
         )
         if permissions:
-            restored = measured == goal and _retirement_permissions_match(target, measured, permissions)
+            restored = measured == goal and _matches_binding(access, _expected_retirement_access(permissions, after=False))
             receipt_proof = receipt_proof and restored and _matches_binding(prior, _restored_retirement_outcome(step))
             intent_proof = intent is not None and restored
         if receipt_proof or intent_proof:
@@ -3292,10 +3530,9 @@ def _bound_recovery_rows(
 
 
 def _recovery_rows(
-    plan: Mapping[str, Any], receipt: Mapping[str, Any], vault: Path, observed_ids: set[str] | None,
+    plan: Mapping[str, Any], receipt: Mapping[str, Any], vault: Path,
 ) -> list[dict[str, Any]]:
     payload = plan["payload"]
-    intents = _scan_intents(vault, f"intent-{plan['plan_id'][:16]}-", "resource_id")
     resources = {resource["id"]: resource for resource in payload["resources"]}
     latest = _latest_receipt(
         vault, "upgrade-receipt-", "plan_id", plan["plan_id"],
@@ -3309,6 +3546,7 @@ def _recovery_rows(
     else:
         _bound_upgrade_receipt(plan, latest, vault)
         latest_rows = _bound_recovery_rows(latest, resources)
+    intents = _upgrade_intents(vault, plan["plan_id"], list(latest_rows.values()))
     rows: list[dict[str, Any]] = []
     for identifier, original in original_rows.items():
         # Later bound outcomes replace failed and pending rows alike. Keep the
@@ -3327,21 +3565,12 @@ def _recovery_rows(
             permissions = _retirement_binding(resource)
             if permissions:
                 _check_retirement_intent(resource, intent, permissions, plan["plan_id"])
+            proof = _read_upgrade_commit(vault, plan["plan_id"], row, intent)
+            if proof is not None:
+                rows.append(proof)
+                continue
             measured = _retirement_file_state(target) if permissions else snapshot(target)
-            if not permissions and (
-                measured == intent["mechanical_desired"]
-                or (observed_ids is not None and row["id"] in observed_ids)
-            ):
-                row.update({
-                    "result": "reconciled", "after": resource["desired"],
-                    "mutated": True,
-                    "mechanical_after": intent["mechanical_desired"],
-                    "mechanical_before": intent["mechanical_before"],
-                    "backup_ref": intent["backup_ref"],
-                    "created_parents": intent.get("created_parents", []),
-                    **permissions,
-                })
-            elif measured != intent["mechanical_before"] or (
+            if measured != intent["mechanical_before"] or (
                 permissions and not _retirement_permissions_match(target, measured, permissions)
             ):
                 row.update({
@@ -3357,13 +3586,13 @@ def _recovery_rows(
 
 
 def _plan_recovery(
-    plan: Mapping[str, Any], receipt: Mapping[str, Any], *, observed_ids: set[str] | None = None
+    plan: Mapping[str, Any], receipt: Mapping[str, Any],
 ) -> dict[str, Any]:
     plan_id, plan_payload = _validate_plan(plan)
     vault = require_private_directory(Path(plan_payload["backup_root"]))
     receipt_id = _bound_upgrade_receipt(plan, receipt, vault)
     _require_saved(vault / f"upgrade-plan-{plan_id}.json", plan)
-    recovery_rows = _recovery_rows(plan, receipt, vault, observed_ids)
+    recovery_rows = _recovery_rows(plan, receipt, vault)
     _authorize_recovery_evidence(plan, recovery_rows, vault)
     allowed = {resource["id"]: resource for resource in plan_payload["resources"]}
     steps: list[dict[str, Any]] = []
@@ -3380,7 +3609,7 @@ def _plan_recovery(
         resource = allowed[row["id"]]
         resource_id = row["id"]
         target = row["target"]
-        live = _payload_state(Path(target))
+        live = None if row["kind"] == "retirement" else _payload_state(Path(target))
         step_id = _digest(["upgrade-recovery-step", plan_id, receipt_id, resource_id])
         base = {
             "step_id": step_id,
@@ -3406,7 +3635,13 @@ def _plan_recovery(
         if row["kind"] == "retirement" and row.get("mutated") is True:
             permissions = _retirement_binding(resource)
             base.update(permissions)
-            if not _retirement_permissions_match(Path(target), live, permissions, after=True):
+            try:
+                live, access, observed_identity = _observe_retirement_file(Path(target))
+            except (ContractError, OSError):
+                live, access, observed_identity = None, {}, None
+            if live != row["mechanical_after"] or not _matches_binding(
+                access, _expected_retirement_access(permissions, after=True)
+            ):
                 steps.append({
                     **base, "action": "restore" if row["before"]["type"] != "absent" else "remove",
                     "restore_state": row["before"] if row["before"]["type"] != "absent" else None,
@@ -3425,7 +3660,10 @@ def _plan_recovery(
             })
             blocked = True
             continue
-        if live != row["after"] or snapshot(Path(target)) != row["mechanical_after"]:
+        identity = row.get("commit_identity")
+        if live != row["after"] or (
+            row["kind"] != "retirement" and snapshot(Path(target)) != row["mechanical_after"]
+        ) or (identity is not None and identity != _upgrade_object_identity(_lstat(_canonical(Path(target))))):
             steps.append(
                 {
                     **base,
@@ -3470,8 +3708,7 @@ def _plan_recovery(
             blocked = True
             continue
         if row["kind"] == "retirement" and live["type"] == "file":
-            identity, _ = _hosts_module()._retirement_file_identity(Path(target))
-            base["expected_file_identity"] = identity
+            base["expected_file_identity"] = observed_identity
         steps.append(
             {
                 **base,
@@ -3626,21 +3863,8 @@ def _apply_recovery_local(
         try:
             action = _reconcile_step(step, prior_steps.get(step["step_id"]), intents)
         except RetainedObjectError as error:
-            # Preflight precedes write intents and step receipts. Keep raw paths
-            # in the private vault; only the content-addressed locator crosses IPC.
-            evidence = {
-                "schema_version": 1, "reason": error.code,
-                "plan_id": payload["plan_id"], "recovery_id": recovery_id,
-                "step_id": step["step_id"], "retained_refs": error.retained_refs,
-            }
-            evidence_id = _digest(evidence)
-            try:
-                _save_once(vault / f"recovery-preflight-{evidence_id}.json", evidence, vault)
-            except (ContractError, OSError) as save_error:
-                raise ContractError(error.code, error.message, exit_code=3,
-                                    details={"retained_evidence_unavailable": True}) from save_error
-            raise ContractError(error.code, error.message, exit_code=2,
-                                details={"retained_evidence_id": evidence_id}) from error
+            _retain_preflight_error(error, vault, "recovery", plan_id=payload["plan_id"],
+                                    recovery_id=recovery_id, step_id=step["step_id"])
         if action["verb"] == "write":
             actions.append(action)
         else:
@@ -3649,7 +3873,11 @@ def _apply_recovery_local(
     for action in actions:
         step = action["step"]
         if _POSIX_OWNER in step:
-            preflight_posix_permissions(Path(step["target"]), tuple(step[_POSIX_OWNER]), int(step["mode_before"], 8))
+            try:
+                preflight_posix_permissions(Path(step["target"]), tuple(step[_POSIX_OWNER]), int(step["mode_before"], 8))
+            except RetainedObjectError as error:
+                _retain_preflight_error(error, vault, "recovery", plan_id=payload["plan_id"],
+                                        recovery_id=recovery_id, step_id=step["step_id"])
 
     intents_dir = _ensure_private_subdir(vault, "intents")
     executor = {
@@ -3703,7 +3931,11 @@ def _apply_recovery_local(
                 vault,
             )
             try:
-                _execute_step(step, action["mechanical_before"], vault=vault)
+                if step["kind"] == "retirement":
+                    _execute_step(step, action["mechanical_before"], vault=vault,
+                                  before_publish=partial(_require_recovery_reactivation, recovery_plan))
+                else:
+                    _execute_step(step, action["mechanical_before"], vault=vault)
                 after = _payload_state(Path(step["target"]))
                 if step["expected_mechanical"]["type"] == "directory":
                     _check_recovery_cutover(step, intent, after)
@@ -3927,7 +4159,18 @@ def _reconcile_step(
     return {"verb": "write", "step": step, "mechanical_before": mechanical}
 
 
-def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault: Path | None = None) -> None:
+def _require_recovery_reactivation(recovery_plan: Mapping[str, Any]) -> None:
+    _check_recovery_binding(recovery_plan)
+    # Dependency rollback must still be complete at the publication boundary.
+    for step in recovery_plan["payload"]["steps"]:
+        if step["kind"] == "skill" and step["action"] == "restore":
+            _check_recovery_cutover(step, None, step["restore_state"])
+
+
+def _execute_step(
+    step: Mapping[str, Any], expected: Mapping[str, Any], *, vault: Path | None = None,
+    before_publish: Callable[[], None] | None = None,
+) -> None:
     target = Path(step["target"])
     scope = target.parent
     if snapshot(target) != expected:
@@ -3984,6 +4227,7 @@ def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault
             expected_windows_digest=windows[_WINDOWS_ACL_AFTER], windows_mode=int(windows["mode_before"], 8),
             expected_windows_identity=identity,
             expected_windows_mode=None if observed is None else int(step["mode_after"], 8),
+            before_publish=before_publish,
         )
         if not _retirement_permissions_match(target, step["restore_state"], permissions):
             _fail("state-conflict", "restored retirement permissions differ from the retained original")
@@ -3994,6 +4238,7 @@ def _execute_step(step: Mapping[str, Any], expected: Mapping[str, Any], *, vault
         write_file(
             target, original, expected, scope=scope, expected_posix_identity=observed,
             posix_mode=int(step["mode_before"], 8), posix_owner=tuple(step[_POSIX_OWNER]),
+            before_publish=before_publish,
         )
         if not _retirement_permissions_match(target, step["restore_state"], permissions):
             _fail("state-conflict", "restored retirement permissions differ from the retained original")

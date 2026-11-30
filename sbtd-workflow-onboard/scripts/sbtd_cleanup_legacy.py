@@ -20,8 +20,10 @@ import onboard_contracts as contracts
 from sbtd_cleanup_targets import (
     RETIRED_SKILL_NAMES,
     _codex_home,
-    _command_operand,
+    _gitnexus_launch_args,
+    _gitnexus_names,
     _home as _legacy_cleanup_home,
+    _legacy_server_table,
     detect_mcp_targets,
     detect_project_targets,
     detect_skill_targets,
@@ -74,8 +76,12 @@ _PRESERVED_MCP_OVERLAP = (
     "Legacy GitNexus cleanup selects a preserved Graft registration. "
     "Keep the registration and resolve its ownership before planning again."
 )
+_PRESERVED_REGISTRATION_OVERLAP = (
+    "A recursive cleanup or vendor operation overlaps a preserved registration file. "
+    "Keep the registration and preview a disjoint cleanup."
+)
 _REFRESH_CLEANUP_RECEIPT = (
-    "A later retirement completion changes the restore set. Use the refreshed cumulative receipt for rollback."
+    "A later cleanup receipt supersedes this attempt. Use the refreshed cumulative receipt."
 )
 _WINDOWS_VENDOR_OVERLAP = (
     "Windows vendor cleanup would write a retirement file without preserving its ACL. "
@@ -119,6 +125,7 @@ _PREFLIGHT_REFUSALS = {
     "windows-rollback-acl-unproven": _WINDOWS_ROLLBACK_ACL_UNPROVEN,
     "cleanup-plan-closed": _CLOSED_EXECUTION,
     "retirement-cleanup-overlap": _PRESERVED_MCP_OVERLAP,
+    "registration-cleanup-overlap": _PRESERVED_REGISTRATION_OVERLAP,
     "cleanup-receipt-stale": _REFRESH_CLEANUP_RECEIPT,
     "posix-ownership-unproven": "POSIX owner, group or mode cannot be replayed without elevation.",
     "posix-owner-unproven": _POSIX_OWNER_UNPROVEN,
@@ -669,26 +676,6 @@ def _blocked_graft_paths(view: Mapping[str, Any]) -> set[Path] | None:
     return {Path(path) for path in paths}
 
 
-def _gitnexus_command(server: Any) -> bool:
-    if not isinstance(server, dict) or not isinstance(server.get("command"), str):
-        return False
-    command = server["command"].replace("\\", "/").rsplit("/", 1)[-1]
-    args = server.get("args", [])
-    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-        return False
-    if command.removesuffix(".cmd") in _GITNEXUS_KEYS:
-        return True
-    if command in {"npx", "npx.cmd"}:
-        name, suffix, version = _command_operand(args, node=False).partition("@")
-        return name in _GITNEXUS_KEYS and (
-            not suffix or bool(version) and not any(char in version for char in "/\\:")
-        )
-    if command in {"node", "node.exe"}:
-        script = _command_operand(args, node=True).replace("\\", "/")
-        return "/node_modules/gitnexus/" in script and ".." not in script.split("/")
-    return False
-
-
 def _hardlinked_gitnexus_commands(candidate: Mapping[str, Any], path: Path) -> bool:
     keys = candidate["keys"]
     if not keys or not _GITNEXUS_KEYS.issuperset(keys):
@@ -697,25 +684,59 @@ def _hardlinked_gitnexus_commands(candidate: Mapping[str, Any], path: Path) -> b
     if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
         return False
     raw = read_file(path, candidate["before"])
-    if candidate["format"] == "toml":
-        import tomlkit
-
-        servers = tomlkit.parse(raw.decode("utf-8")).unwrap().get("mcp_servers")
-    elif candidate["format"] == "json":
-        servers = strict_json_object(raw).get("mcpServers")
-    else:
-        return False
-    return isinstance(servers, dict) and all(_gitnexus_command(servers.get(key)) for key in keys)
+    servers = _legacy_server_table(raw, candidate["format"])
+    return all(
+        isinstance(server := servers.get(key), Mapping) and _gitnexus_launch_args(server) is not None
+        for key in keys
+    )
 
 
-def _preserved_mcp_overlap(
-    candidates: Sequence[Mapping[str, Any]], view: Mapping[str, Any],
+def _registration_footprint_overlap(
+    plan: Mapping[str, Any],
+    candidates: Sequence[Mapping[str, Any]],
+    environ: Mapping[str, str],
+    view: Mapping[str, Any],
 ) -> bool:
+    footprint = []
+    for item in candidates:
+        if item["kind"] == "trellis-uninstall":
+            footprint.extend(Path(target) for target in _vendor_resources(item))
+        elif item["kind"] in {"skill-directory", "directory-remove"}:
+            footprint.append(Path(item["path"]))
+    if not footprint:
+        return False
+
+    home = _home(environ)
+    paths = {
+        str(path) for _, path, _, _ in legacy_mcp_locations(environ, profile_targets=()) if path.is_absolute()
+    }
+    paths.update(
+        item["path"] for item in view.get("preserved", [])
+        if item.get("role") != "agents-fence" and isinstance(item.get("path"), str)
+    )
+    for host in ("codex", "omp"):
+        for config in _domain_paths(host, home, environ):
+            paths.add(config["path"])
+            if config["role"] == "omp-mcp":
+                paths.add(str(Path(config["path"]).with_name(".mcp.json")))
+    roots = [Path(project["root"]) for project in plan["payload"]["projects"]]
+    for root in roots:
+        paths.update(str(root / name) for name in (
+            ".codex/config.toml", ".codex/hooks.json", ".claude/.mcp.json", ".claude/mcp.json",
+            ".omp/mcp.json", ".omp/.mcp.json", "mcp.json", ".mcp.json",
+        ))
+    # rc.2 also reads .claude.json inside an override. Neither Claude
+    # fallback nor a disabled source becomes writable because it is observed.
+    if override := environ.get("CLAUDE_CONFIG_DIR", "").strip():
+        directory = Path(override).expanduser()
+        for base in (Path.cwd(), *roots):
+            resolved = Path(os.path.normpath(base / directory))
+            paths.update(str(resolved / name) for name in (".claude.json", "mcp.json"))
+    else:
+        paths.update(str(path) for path in (home / ".claude.json", home / ".claude/mcp.json"))
     return any(
-        entry.get("entry") in item["keys"] and _same_entry(Path(entry["path"]), Path(item["path"]))
-        for item in candidates if item["kind"] == "mcp-server-remove"
-        for entry in view.get("preserved", [])
-        if isinstance(entry, Mapping) and isinstance(entry.get("path"), str)
+        (_same_entry(path, target) or path_contains(path.parent, target)) and _lstat(path) is not None
+        for path in map(Path, paths) for target in footprint
     )
 
 
@@ -732,18 +753,10 @@ def _unproven_mcp_removal(
     if not pending:
         return False
     home = _home(environ)
-    locations = [
-        (f"{host}-mcp", path) for host, path, _, _ in legacy_mcp_locations(environ)
-        if host in {"codex", "omp"}
-    ]
-    if str(home) != str(_legacy_cleanup_home(environ)):
-        locations.extend(
-            (config["role"], Path(config["path"])) for host in ("codex", "omp")
-            for config in _domain_paths(host, home, environ) if config["role"].endswith("-mcp")
-        )
+    locations = legacy_mcp_locations(environ, profile_targets=(Path(item["path"]) for item in pending))
     names = {Path(item["path"]).name for item in pending}
     roles_by_entry = {}
-    for role, path in locations:
+    for role, path, _, _ in locations:
         if path.name not in names:
             continue
         try:
@@ -760,29 +773,46 @@ def _unproven_mcp_removal(
     launch_environ = _omp_launch_environment(home, environ)
     for item in pending:
         path = Path(item["path"])
-        roles = roles_by_entry.get(_entry_identity(path))
-        if not roles:
-            continue
+        roles = roles_by_entry.get(_entry_identity(path), {item["host"]})
         advance = progressed.get(item["path"])
         source = path if advance is None else Path(advance["backup_ref"]["path"])
-        raw = read_file(source, item["before"])
+        servers = _legacy_server_table(read_file(source, item["before"]), item["format"])
         graft = _graft_candidate(item)
         owned = {entry["entry"] for entry in graft["entries"]} if graft is not None else set()
-        for role in roles:
-            observation = None
-            if role == "omp-mcp":
-                observation = module._OmpObservation(launch_environ, roots, path.parent, native_codex=False)
-            try:
-                recognized, pointed = module._watch(
-                    raw, role, set(), observation=observation, codex_cwds=codex_cwds,
-                    codex_environ=launch_environ, observe_named=True,
+        toml = item["format"] == "toml"
+        for key in item["keys"]:
+            if key in owned:
+                continue
+            server = servers.get(key)
+            if not isinstance(server, dict) or module._mcp_launcher(key, server, omp=not toml):
+                return True
+            if (launch_args := _gitnexus_launch_args(server)) is not None:
+                # GitNexus arguments after its own executable are data. Keep
+                # interpreter loader operands and the command itself visible.
+                server = {**server, "args": launch_args}
+            if toml:
+                if not module._mcp_remote(server, omp_json=False):
+                    launcher, unknown = module._codex_dependency(
+                        module._launch_operands([server.get("command"), *server.get("args", [])], wrapper_args=True),
+                        set(), launch_environ, cwds=codex_cwds, cwd=server.get("cwd"),
+                        replacement_roots=(), observe_named=True,
+                    )
+                    if launcher is not None or unknown:
+                        return True
+                if not _same_entry(path, home / ".codex/config.toml"):
+                    continue
+            observation = module._OmpObservation(launch_environ, roots, path.parent, native_codex=False)
+            # A shared entry may also be native. The Claude loader ignores its declared cwd.
+            cwd_roles = [False] if roles != {"claude"} else []
+            if "claude" in roles:
+                cwd_roles.append(True)
+            for ignore_cwd in cwd_roles:
+                launcher, unknown = module._omp_dependency(
+                    server, set(), observation, inherited_codex=toml, replacement_roots=(),
+                    session_cwds=roots, ignore_cwd=ignore_cwd,
                 )
-            except contracts.ContractError as error:
-                if error.code != "invalid-config":
-                    raise
-                return True
-            if any(key in item["keys"] and key not in owned for key, _ in (*recognized, *pointed)):
-                return True
+                if launcher is not None or unknown:
+                    return True
     return False
 
 
@@ -791,10 +821,11 @@ def _cleanup_retirement_block(
     *, done: Mapping[str, Any] | None = None, progressed: Mapping[str, Any] | None = None,
 ) -> str | None:
     candidates = _all_candidates(plan)
-    if _preserved_mcp_overlap(candidates, view) or _unproven_mcp_removal(
-        plan, environ, done or {}, progressed or {},
-    ):
+    if _unproven_mcp_removal(plan, environ, done or {}, progressed or {}):
         return _PRESERVED_MCP_OVERLAP
+    pending = [item for item in candidates if item["path"] not in (done or {})]
+    if _registration_footprint_overlap(plan, pending, environ, view):
+        return _PRESERVED_REGISTRATION_OVERLAP
     if not view.get("stop"):
         return None
     reason = view.get("stop_reason") or "Retirement inspection is blocked."
@@ -824,9 +855,13 @@ def _cleanup_retirement_block(
     return None
 
 
-def _check_candidate_paths(plan: Mapping[str, Any], vault: Path) -> None:
+def _check_candidate_paths(
+    plan: Mapping[str, Any], vault: Path, *, targets: Collection[str] | None = None,
+) -> None:
     seen: list[Path] = []
     for candidate in _all_candidates(plan):
+        if targets is not None and candidate["path"] not in targets:
+            continue
         path = _safe_path(Path(candidate["path"]))
         if _cleanup_paths_overlap(path, vault):
             _fail("scope-conflict", "backup directory overlaps a cleanup target")
@@ -1190,6 +1225,64 @@ def _goal(candidate: Mapping[str, Any], backup: Mapping[str, Any], *, vault: Pat
     }
 
 
+def _validate_cleanup_paths(
+    plan: Mapping[str, Any], vault: Path, environ: Mapping[str, str],
+    *, targets: Collection[str] | None = None, legacy_retry: bool = False,
+) -> None:
+    """Bind write paths without selecting candidates from current contents."""
+    payload = plan["payload"]
+    home = _home(environ)
+    homes = _protected_homes(home, environ)
+    # rc.2 sealed HOME before USERPROFILE; neither root may be a project.
+    if all(payload["home"] != str(expected) for expected in (homes if legacy_retry else (home,))):
+        _fail("scope-conflict", "cleanup HOME changed since the plan")
+    roots = []
+    for project in payload["projects"]:
+        root = Path(project["root"])
+        scope = {
+            "trellis-uninstall": root / ".trellis",
+            "directory-remove": root / ".gitnexus",
+            "marker-blocks": root / "AGENTS.md",
+        }
+        selected = [item for item in project["candidates"] if targets is None or item["path"] in targets]
+        if targets is None or selected or str(scope["marker-blocks"]) in targets:
+            roots.append(root)
+        for item in selected:
+            if scope.get(item["kind"]) != Path(item["path"]) or (
+                item["kind"] == "trellis-uninstall" and item["root"] != str(root)
+            ):
+                _fail("scope-conflict", "project cleanup path or operation is not allowed")
+    if targets is None or roots:
+        _roots(roots, vault, homes)
+    skills = [
+        item for item in payload["shared"]["skills"]["candidates"]
+        if targets is None or item["path"] in targets
+    ]
+    if targets is None or skills:
+        # The confirmed plan owns this selection; ambient settings cannot redirect it.
+        skills_root = _safe_path(Path(payload["skills_root"]))
+        for item in skills:
+            if (
+                item["kind"] != "skill-directory" or item["name"] not in RETIRED_SKILL_NAMES
+                or Path(item["path"]) != skills_root / item["name"]
+            ):
+                _fail("scope-conflict", "unknown shared Skill deletion")
+    mcp = [
+        item for item in payload["shared"]["mcp"]["candidates"]
+        if targets is None or item["path"] in targets
+    ]
+    if mcp:
+        locations = {
+            (host, str(path), fmt) for host, path, fmt, _ in legacy_mcp_locations(
+                environ, profile_targets=(Path(item["path"]) for item in mcp),
+            )
+        }
+        for item in mcp:
+            if item["kind"] != "mcp-server-remove" or (item["host"], item["path"], item["format"]) not in locations:
+                _fail("scope-conflict", "legacy MCP target is outside the selected environment")
+    _check_candidate_paths(plan, vault, targets=targets)
+
+
 def _validate_scope(
     plan: Mapping[str, Any],
     done: Mapping[str, Any],
@@ -1204,15 +1297,7 @@ def _validate_scope(
         _validate_retirement(plan, done, environ)
         return
     vault = require_private_directory(Path(payload["backup_root"]))
-    home = _home(environ)
-    homes = _protected_homes(home, environ)
-    # rc.2 sealed HOME before USERPROFILE. Keep that identity on forward
-    # retry, but never allow either root to become a project target.
-    if all(payload["home"] != str(expected) for expected in (homes if legacy_retry else (home,))):
-        _fail("scope-conflict", "cleanup HOME changed since the plan")
-    _roots([Path(p["root"]) for p in payload["projects"]], vault, homes)
-    # The confirmed plan owns this selection; ambient settings cannot redirect it.
-    skills_root = _safe_path(Path(payload["skills_root"]))
+    _validate_cleanup_paths(plan, vault, environ, legacy_retry=legacy_retry)
     blocked = _blocked(payload)
     if any(item["reason"] == "vendor-mode-unproven" for item in blocked):
         _fail("vendor-mode-unproven", _VENDOR_MODE_UNPROVEN)
@@ -1220,7 +1305,6 @@ def _validate_scope(
         _fail(
             "blocked-target", "resolve blocked cleanup targets and generate a new plan"
         )
-    _check_candidate_paths(plan, vault)
     if _windows_vendor_overlap(plan):
         _fail("windows-retirement-vendor-overlap", _WINDOWS_VENDOR_OVERLAP)
     if not legacy_retry and _unbound_vendor_overlap(plan):
@@ -1251,38 +1335,11 @@ def _validate_scope(
             )
 
     for project in payload["projects"]:
-        root = Path(project["root"])
-        expected = {
-            "trellis-uninstall": root / ".trellis",
-            "directory-remove": root / ".gitnexus",
-            "marker-blocks": root / "AGENTS.md",
-        }
-        for item in project["candidates"]:
-            if expected.get(item["kind"]) != Path(item["path"]) or (
-                item["kind"] == "trellis-uninstall" and item["root"] != str(root)
-            ):
-                _fail(
-                    "scope-conflict", "project cleanup path or operation is not allowed"
-                )
-        compare(project["candidates"], detect_project_targets(root))
-    for item in payload["shared"]["skills"]["candidates"]:
-        if (
-            item["kind"] != "skill-directory"
-            or item["name"] not in RETIRED_SKILL_NAMES
-            or Path(item["path"]) != skills_root / item["name"]
-        ):
-            _fail("scope-conflict", "unknown shared Skill deletion")
+        compare(project["candidates"], detect_project_targets(Path(project["root"])))
     compare(
         payload["shared"]["skills"]["candidates"],
-        detect_skill_targets(skills_root, retired=RETIRED_SKILL_NAMES),
+        detect_skill_targets(Path(payload["skills_root"]), retired=RETIRED_SKILL_NAMES),
     )
-    if done:
-        # Removed keys no longer appear in detection. Their locations must
-        # still belong to this environment before a retry or rollback.
-        locations = {str(path) for _, path, _, _ in legacy_mcp_locations(environ)}
-        for item in payload["shared"]["mcp"]["candidates"]:
-            if item["kind"] != "mcp-server-remove" or item["path"] not in locations:
-                _fail("scope-conflict", "legacy MCP target is outside the selected environment")
     compare(payload["shared"]["mcp"]["candidates"], detect_mcp_targets(environ=environ))
     for candidate in _all_candidates(plan):
         path = candidate["path"]
@@ -1381,6 +1438,8 @@ def _bound_reset_selections(
     if host not in (None, "codex", "omp"):
         _fail("scope-conflict", "retirement host is not the active domain")
     home = _home(environ)
+    if "retirement_home" in payload and payload["retirement_home"] != str(home):
+        _fail("scope-conflict", "standalone retirement HOME differs from the selected account")
     active = {
         item["role"]: item["path"] for item in _domain_paths(host, home, environ)
     }
@@ -1475,6 +1534,9 @@ def _recheck_graft(
             _fail("binding-violation", "retirement candidates require a sealed inspection")
         if _unproven_mcp_removal(plan, environ, done, progressed or {}):
             _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
+        pending = [item for item in _all_candidates(plan) if item["path"] not in done]
+        if _registration_footprint_overlap(plan, pending, environ, {}):
+            _fail("registration-cleanup-overlap", _PRESERVED_REGISTRATION_OVERLAP)
         return
     if not isinstance(sealed, dict):
         _fail("invalid-document", "retirement block is not an object")
@@ -1512,6 +1574,8 @@ def _recheck_graft(
         reason = _cleanup_retirement_block(plan, view, environ, done=done, progressed=progressed)
         if reason == _PRESERVED_MCP_OVERLAP:
             _fail("retirement-cleanup-overlap", reason)
+        if reason == _PRESERVED_REGISTRATION_OVERLAP:
+            _fail("registration-cleanup-overlap", reason)
         if reason is not None:
             _fail("blocked-target", reason)
         original_blocked = _blocked_graft_paths(sealed_view)
@@ -1542,18 +1606,24 @@ def _recheck_graft(
         _fail("scope-conflict", "retirement candidates differ from current inspection")
 
 
-def _validate_retirement(
-    plan: Mapping[str, Any], done: Mapping[str, Any], environ: Mapping[str, str]
-) -> None:
+def _validate_retirement_plan(plan: Mapping[str, Any], vault: Path) -> None:
     payload = plan["payload"]
     if payload.get("stop") or payload["projects"] or any(
         payload["shared"][kind]["candidates"] or payload["shared"][kind]["blocked"]
         for kind in ("skills", "mcp")
     ):
         _fail("blocked-target", "a retirement-only plan cannot carry other cleanup")
-    vault = require_private_directory(Path(payload["backup_root"]))
+    if payload.get("backup_root") != str(vault):
+        _fail("scope-conflict", "retirement plan differs from the selected vault")
     if plan["plan_id"] != _reset_plan_id(dict(payload), vault):
         _fail("binding-violation", "reset execution is not bound to the current rollback history")
+
+
+def _validate_retirement(
+    plan: Mapping[str, Any], done: Mapping[str, Any], environ: Mapping[str, str]
+) -> None:
+    vault = require_private_directory(Path(plan["payload"]["backup_root"]))
+    _validate_retirement_plan(plan, vault)
     _check_candidate_paths(plan, vault)
     _recheck_graft(plan, purpose="reset", done=done, environ=environ)
     for candidate in _all_candidates(plan):
@@ -2013,16 +2083,94 @@ def _cleanup_timestamp(value: Any) -> tuple[datetime, str]:
     return contracts._parse_timestamp(value)
 
 
+def _cleanup_receipts(vault: Path, plan_id: str, *, exclude: Path | None = None):
+    for path in vault.glob("cleanup-legacy-receipt-*.json"):
+        if path == exclude or not _retirement()._is_sha256(path.stem.removeprefix("cleanup-legacy-receipt-")):
+            continue
+        receipt, _ = _bound_cleanup_artifact(path, vault, "receipt")
+        if receipt["payload"].get("plan_id") == plan_id:
+            yield path, receipt, _cleanup_timestamp(receipt["payload"]["finished_at"])
+
+
 def _require_latest_cleanup_receipt(
     vault: Path, receipt: Path, plan_id: str, finished: tuple[datetime, str],
 ) -> None:
-    for path in vault.glob("cleanup-legacy-receipt-*.json"):
-        if path == receipt or not _retirement()._is_sha256(path.stem.removeprefix("cleanup-legacy-receipt-")):
+    if any(other_finished >= finished for _, _, other_finished in _cleanup_receipts(vault, plan_id, exclude=receipt)):
+        _fail("cleanup-receipt-stale", "use the latest completed standalone cleanup receipt")
+
+
+def _recorded_cleanup_rows(
+    plan: Mapping[str, Any], receipt: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    recorded = receipt["payload"]
+    if recorded["plan_id"] != plan["plan_id"] or recorded["status"] not in {"cleaned", "failed"}:
+        _fail("binding-violation", "cleanup receipt belongs to a different plan or has an invalid status")
+    started = _cleanup_timestamp(recorded["started_at"])
+    if started > _cleanup_timestamp(recorded["finished_at"]) or (
+        "created_at" in plan["payload"] and _cleanup_timestamp(plan["payload"]["created_at"]) > started
+    ):
+        _fail("binding-violation", "cleanup receipt timestamps are not ordered")
+    by_path = {item["path"]: (index, item) for index, item in enumerate(candidates)}
+    rows = {}
+    if len(by_path) != len(candidates) or not isinstance(recorded["results"], list):
+        _fail("binding-violation", "cleanup receipt does not bind distinct plan targets")
+    for row in recorded["results"]:
+        match = by_path.get(row["path"])
+        if match is None or row["path"] in rows:
+            _fail("binding-violation", "receipt contains an unbound cleanup result")
+        index, candidate = match
+        if (
+            row["resource_id"] != f"cleanup-{index:03d}" or row["kind"] != candidate["kind"]
+            or row["before"] != candidate["before"] or row["status"] not in {"succeeded", "failed"}
+            or row["status"] == "succeeded" and _retirement()._state(row["after"]) is None
+        ):
+            _fail("binding-violation", "receipt contains an incomplete or unbound cleanup result")
+        rows[row["path"]] = row
+    if recorded["status"] == "cleaned" and (
+        rows.keys() != by_path.keys() or any(row["status"] != "succeeded" for row in rows.values())
+    ):
+        _fail("binding-violation", "completed receipt does not cover the entire cleanup plan")
+    return rows
+
+
+def _completed_cleanup_transitions(
+    plan: Mapping[str, Any], receipt: Mapping[str, Any], receipt_path: Path, vault: Path,
+) -> dict[str, Any]:
+    """Prove durable direct retirements; callers bind canonical documents and authority."""
+    required = receipt["payload"]
+    if required["status"] != "cleaned":
+        _fail("binding-violation", "standalone retirement requires a completed apply receipt for this plan")
+    candidates = _all_candidates(plan)
+    rows = _recorded_cleanup_rows(plan, receipt, candidates)
+    rollback_key = _rollback_key(plan)
+    _require_open_execution(vault, rollback_key)
+    _require_latest_cleanup_receipt(vault, receipt_path, plan["plan_id"], _cleanup_timestamp(required["finished_at"]))
+    paths = set(_rollback_paths(vault, rollback_key))
+    transitions = {}
+    module = _retirement()
+    for index, candidate in enumerate(candidates):
+        if candidate["kind"] != "graft-retire":
             continue
-        other, _ = _bound_cleanup_artifact(path, vault, "receipt")
-        payload = other["payload"]
-        if payload.get("plan_id") == plan_id and _cleanup_timestamp(payload["finished_at"]) >= finished:
-            _fail("cleanup-receipt-stale", "use the latest completed standalone cleanup receipt")
+        options = _retirement_options(candidate, plan["plan_id"], index, vault)
+        journal = options["receipt_path"]
+        row = rows[candidate["path"]]
+        # A measured completion must be in its own durable journal.
+        outcome = module.reconcile_candidate(candidate, **options)
+        if (
+            outcome is None or outcome["result"] != "skipped-complete" or outcome["receipt_path"] != str(journal)
+            or contracts.canonical_json_bytes(row) != contracts.canonical_json_bytes(
+                _completed_retirement(candidate, outcome, options, index)
+            )
+        ):
+            _fail("binding-violation", "standalone receipt does not match the durable retirement completion")
+        backup = options["backup_path"]
+        require_private_directory(backup.parent)
+        paths.update({journal, module._intent_path(journal), backup})
+        if os.name == "nt":
+            paths.add(backup.with_name(backup.name + ".windows-acl"))
+        transitions[candidate["path"]] = {"candidate": candidate, "row": row}
+    _require_open_execution(vault, rollback_key)
+    return {"transitions": transitions, "evidence_paths": tuple(sorted(map(str, paths)))}
 
 
 def inspect_standalone_retirement(
@@ -2049,18 +2197,12 @@ def inspect_standalone_retirement(
         sealed, recorded = plan["payload"], receipt["payload"]
         if sealed["purpose"] != "cleanup-legacy" or sealed["backup_root"] != str(vault):
             _fail("scope-conflict", "the evidence is not standalone cleanup in this vault")
-        if recorded["plan_id"] != plan_id or recorded["status"] != "cleaned":
-            _fail("binding-violation", "standalone retirement requires a completed apply receipt for this plan")
         created_at, finished_at = sealed["created_at"], recorded["finished_at"]
-        finished = _cleanup_timestamp(finished_at)
-        if not _cleanup_timestamp(created_at) <= _cleanup_timestamp(recorded["started_at"]) <= finished:
-            _fail("binding-violation", "standalone retirement timestamps are not ordered")
         roots = tuple(project["root"] for project in sealed["projects"])
         if not roots or len(roots) != len(set(roots)) or set(roots) != set(expected_roots):
             _fail("scope-conflict", "standalone retirement project scope differs from the historical batch")
         if sealed["home"] != str(_home(environ)):
             _fail("scope-conflict", "standalone retirement HOME differs from the selected account")
-        _require_open_execution(vault, plan_id)
         graft = sealed["graftRetirement"]
         view, selections = graft["view"], graft["selections"]
         if (
@@ -2083,54 +2225,11 @@ def inspect_standalone_retirement(
             or not direct.keys() <= _allowed_graft_paths(selections)
         ):
             _fail("scope-conflict", "standalone retirement targets differ from the historical scope")
-        results = recorded["results"]
-        rows = {row["path"]: row for row in results}
-        if (
-            not isinstance(results, list) or len(rows) != len(results) or len(rows) != len(candidates)
-            or rows.keys() != {item["path"] for item in candidates}
-        ):
-            _fail("binding-violation", "standalone receipt does not cover the entire cleanup plan")
-        for index, candidate in enumerate(candidates):
-            row = rows[candidate["path"]]
-            if (
-                row["resource_id"] != f"cleanup-{index:03d}" or row["kind"] != candidate["kind"]
-                or row["status"] != "succeeded" or row["before"] != candidate["before"]
-                or _retirement()._state(row["after"]) is None
-            ):
-                _fail("binding-violation", "standalone receipt has an incomplete or unbound cleanup result")
-        _require_latest_cleanup_receipt(vault, receipt_path, plan_id, finished)
-        transitions = {}
-        paths = set(_rollback_paths(vault, plan_id))
-        module = _retirement()
-        for index, candidate in enumerate(candidates):
-            target = candidate["path"]
-            if target not in direct:
-                continue
-            options = _retirement_options(candidate, plan_id, index, vault)
-            journal = options["receipt_path"]
-            row = rows[target]
-            # Require durable completion, not a row recovered from current state
-            # or an embedded result without its own durable journal.
-            outcome = module.reconcile_candidate(candidate, **options)
-            if (
-                outcome is None or outcome["result"] != "skipped-complete" or outcome["receipt_path"] != str(journal)
-                or contracts.canonical_json_bytes(row) != contracts.canonical_json_bytes(
-                    _completed_retirement(candidate, outcome, options, index)
-                )
-            ):
-                _fail("binding-violation", "standalone receipt does not match the durable retirement completion")
-            backup = options["backup_path"]
-            require_private_directory(backup.parent)
-            paths.update({journal, module._intent_path(journal), backup})
-            if os.name == "nt":
-                paths.add(backup.with_name(backup.name + ".windows-acl"))
-            transitions[target] = {"candidate": candidate, "row": row}
-        _require_open_execution(vault, plan_id)
         return {
             "plan_id": plan_id, "receipt_id": receipt["receipt_id"], "roots": roots,
             "created_at": created_at, "finished_at": finished_at,
-            "plan_ref": plan_ref, "receipt_ref": receipt_ref, "evidence_paths": tuple(sorted(map(str, paths))),
-            "transitions": transitions,
+            "plan_ref": plan_ref, "receipt_ref": receipt_ref,
+            **_completed_cleanup_transitions(plan, receipt, receipt_path, vault),
         }
     except (AttributeError, KeyError, OSError, RuntimeError, TaskDataError, TypeError, ValueError) as error:
         raise contracts.ContractError(
@@ -2150,17 +2249,9 @@ def _previous_receipt(
         if not _safe_path(path).is_relative_to(vault):
             _fail("scope-conflict", "cleanup receipt is outside the plan vault")
         previous = _read_document(path, "receipt_id", vault=vault)
-        if previous["payload"]["plan_id"] != plan["plan_id"]:
-            _fail("binding-violation", "cleanup receipt belongs to a different plan")
-        for row in previous["payload"]["results"]:
-            candidate = by_path.get(row["path"])
-            if (
-                candidate is None or row["kind"] != candidate["kind"]
-                or row["before"] != candidate["before"] or row["path"] in results
-            ):
-                _fail("binding-violation", "receipt contains an unbound cleanup result")
-            results[row["path"]] = row
-    if any(_graft_candidate(item) is not None for item in candidates):
+        results = _recorded_cleanup_rows(plan, previous, candidates)
+    completed_only = require_receipt_scope or (previous is not None and previous["payload"]["status"] == "cleaned")
+    if not completed_only and any(_graft_candidate(item) is not None for item in candidates):
         _assert_graft_domain(plan, _bound_graft_paths(plan, environ, vault))
     done = {}
     progressed: dict[str, dict[str, Any]] = {}
@@ -2169,7 +2260,19 @@ def _previous_receipt(
         target = candidate["path"]
         row = results.get(target)
         standalone = candidate["kind"] == "graft-retire"
-        if _graft_candidate(candidate) is not None and not (
+        graft = _graft_candidate(candidate)
+        if graft is not None and completed_only:
+            journal = vault / plan["plan_id"] / "retirement" / f"{index:03d}.json"
+            _canonical(journal.parent)
+            if (
+                (row is None or row["status"] == "failed" and row.get("writes", False) is False
+                 and not row.get("retirement_completion"))
+                and _lstat(journal) is None and _lstat(_retirement()._intent_path(journal)) is None
+            ):
+                graft = None
+            elif graft["path"] not in _bound_graft_paths(plan, environ, vault, targets={target}):
+                _fail("scope-conflict", "retirement target is outside the active domain")
+        if graft is not None and not (
             standalone and row is not None and row["status"] == "succeeded" and "retirement_plan_id" not in row
         ):
             advance = progressed.get(target)
@@ -2207,18 +2310,37 @@ def _previous_receipt(
         if row is None:
             continue
         backup = row["backup_ref"]
-        if backup:
+        if backup and (not require_receipt_scope or row["status"] == "succeeded"):
             _preflight_backup(
                 row, vault, Path(target),
                 check_mode=not legacy_retry or row.get("mode_before") is not None,
             )
         if row["status"] == "succeeded":
+            advance = progressed.get(row["path"])
+            # The first apply saves all originals before the vendor writes.
+            # A resumed operation can instead reuse the vendor's bound original.
+            expected_backups = {str(vault / plan["plan_id"] / "cleanup" / f"{index:03d}")}
+            if advance is not None:
+                expected_backups.add(advance["backup_ref"]["path"])
+            if (
+                (not standalone or "retirement_plan_id" in row)
+                and (not backup or backup["path"] not in expected_backups)
+            ):
+                _fail("binding-violation", "cleanup receipt backup is not bound to this plan operation")
+            if require_receipt_scope and candidate["kind"] == "mcp-server-remove" and backup:
+                servers = _legacy_server_table(read_file(Path(backup["path"]), row["before"]), candidate["format"])
+                if candidate["keys"] != _gitnexus_names(servers, "gitnexus"):
+                    _fail("binding-violation", "restore keys do not match the retained legacy configuration")
+            if require_receipt_scope and candidate["kind"] == "skill-directory" and backup:
+                from sbtd_cleanup_targets import skill_identity_error
+
+                if skill_identity_error(Path(backup["path"]), candidate["name"]) is not None:
+                    _fail("binding-violation", "restore Skill identity does not match the retained original")
             if not backup or row["after"] != _goal(candidate, backup, vault=vault):
                 _fail(
                     "binding-violation",
                     "receipt success does not prove the intended result",
                 )
-            advance = progressed.get(row["path"])
             if advance is not None and "mode_before" in advance and row.get("mode_before") != advance["mode_before"]:
                 _fail("binding-violation", "cleanup result does not bind the pre-vendor mode")
             if advance is not None and "posix_owner" in advance and row.get("posix_owner") != advance["posix_owner"]:
@@ -2274,7 +2396,7 @@ def _previous_receipt(
             )
     for transition in progressed.values():
         _retired_matches(transition, check_mode="mode_after" in transition)
-    return results, done, progressed, vendor_rows, previous["receipt_id"] if previous else None
+    return results, done, progressed, vendor_rows, previous
 
 
 def _rejection(phase: str, reason: str, code: int = 2):
@@ -2309,6 +2431,30 @@ def _preflight_ordinary_posix_file(
     return f"{mode:04o}", list(owner)
 
 
+def _cleanup_apply_result(plan, receipt, destination, *, writes=False, retained=None):
+    status = receipt["payload"]["status"]
+    payload = plan["payload"]
+    envelope = {
+        "mode": "cleanup-legacy",
+        "phase": "apply",
+        "status": status,
+        "plan_id": plan["plan_id"],
+        "projects": [{"root": p["root"], "status": status} for p in payload["projects"]],
+        "cleanup_legacy": {"receipt": receipt, "receipt_path": str(destination)},
+    }
+    if retained:
+        envelope["cleanup_legacy"]["retained_refs"] = retained
+    if payload.get("purpose") == "retirement-reset":
+        envelope["purpose"] = "retirement-reset"
+        envelope["retirement_plan_id"] = plan["plan_id"]
+        envelope["receipt_path"] = str(destination)
+        envelope["writes"] = writes
+    elif ((payload.get("graftRetirement") or {}).get("view") or {}).get("stop"):
+        envelope["graftRetirement"] = {"status": "blocked", "scope": "legacy-only"}
+        envelope["reason"] = _LEGACY_ONLY_NOTICE
+    return envelope, 0 if status == "cleaned" else 3
+
+
 def apply_cleanup_legacy(
     plan_path: Path,
     *,
@@ -2331,12 +2477,39 @@ def apply_cleanup_legacy(
         _require_open_execution(vault, _rollback_key(plan))
         candidates = _all_candidates(plan)
         _require_no_unfinished_rollback(vault, _cleanup_effect_paths(candidates))
+        if cleanup_receipt_path is None and (not candidates or _lstat(vault / plan["plan_id"]) is not None):
+            complete = max(
+                (entry for entry in _cleanup_receipts(vault, plan["plan_id"])
+                 if entry[1]["payload"]["status"] == "cleaned"),
+                key=lambda entry: entry[2], default=None,
+            )
+            if complete is not None:
+                cleanup_receipt_path = complete[0]
         # rc.2 cleanup had byte/state receipts, with no modes and no Graft
         # retirement scope. Resume only that already-sealed, non-Graft work.
         legacy_retry = cleanup_receipt_path is not None and "graftRetirement" not in plan["payload"]
-        results, done, progressed, _vendor_rows, _receipt_id = _previous_receipt(
+        results, done, progressed, _vendor_rows, previous = _previous_receipt(
             cleanup_receipt_path, plan, vault, environ, legacy_retry=legacy_retry,
         )
+        if previous is not None:
+            _require_latest_cleanup_receipt(
+                vault, cleanup_receipt_path, plan["plan_id"],
+                _cleanup_timestamp(previous["payload"]["finished_at"]),
+            )
+            if previous["payload"]["status"] == "cleaned":
+                saved, _ = _bound_cleanup_artifact(cleanup_receipt_path, vault, "receipt")
+                if saved != previous or len(done) != len(candidates) or done != results:
+                    _fail("binding-violation", "existing cleanup receipt does not prove the same completed transaction")
+                _validate_completed_scope(plan, done, vault, environ, legacy_retry=legacy_retry)
+                allowed = _bound_graft_paths(plan, environ, vault, targets=done)
+                for candidate in candidates:
+                    row = done[candidate["path"]]
+                    if _graft_candidate(candidate) is not None:
+                        _preflight_restore_row(row, candidate, vault, allowed, rehearse_permissions=False)
+                    else:
+                        _retired_matches(row, check_mode=not legacy_retry or "mode_after" in row)
+                _require_open_execution(vault, _rollback_key(plan))
+                return _cleanup_apply_result(plan, saved, cleanup_receipt_path)
         _validate_scope(plan, done, progressed, environ, legacy_retry=legacy_retry, rehearse_permissions=True)
         if len(done) < len(candidates) and _windows_mixed_cleanup(candidates):
             _fail("windows-mixed-cleanup-acl-unproven", _WINDOWS_MIXED_CLEANUP)
@@ -2476,17 +2649,19 @@ def apply_cleanup_legacy(
         if path not in progressed or "mode_after" in progressed[path]
     }
 
-    def recheck_mcp(item: Mapping[str, Any]) -> None:
-        if reset or item["kind"] != "mcp-server-remove":
+    def recheck_write_scope(item: Mapping[str, Any]) -> None:
+        if reset:
             return
         try:
-            unproven = _unproven_mcp_removal(plan, environ, done, progressed, target=item["path"])
-        except (RuntimeError, ValueError) as error:
+            if item["kind"] == "mcp-server-remove":
+                if _unproven_mcp_removal(plan, environ, done, progressed, target=item["path"]):
+                    _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
+            elif _registration_footprint_overlap(plan, [item], environ, {}):
+                _fail("registration-cleanup-overlap", _PRESERVED_REGISTRATION_OVERLAP)
+        except (RuntimeError, TypeError, ValueError) as error:
             raise contracts.ContractError(
-                "scope-conflict", "cleanup could not recheck the selected MCP scope", exit_code=2,
+                "scope-conflict", "cleanup could not recheck the selected registration scope", exit_code=2,
             ) from error
-        if unproven:
-            _fail("retirement-cleanup-overlap", _PRESERVED_MCP_OVERLAP)
 
     retained = None
     for index, item in enumerate(candidates):
@@ -2536,7 +2711,7 @@ def apply_cleanup_legacy(
                     outcome = _retirement().apply_candidate(item, **options)
                 else:
                     outcome = _composed_retirement(
-                        item, options, advance, publish=True, before_write=lambda: recheck_mcp(item),
+                        item, options, advance, publish=True, before_write=lambda: recheck_write_scope(item),
                     )
                 results[str(path)] = _completed_retirement(item, outcome, options, index)
                 continue
@@ -2550,13 +2725,16 @@ def apply_cleanup_legacy(
                     if "graft" in other and other["path"] in vendor_paths
                 }
 
+                def before_vendor() -> None:
+                    _preflight_vendor(
+                        item, vault, legacy_retry=legacy_retry, require_backups=True,
+                        descendant_modes=row["vendor_descendant_modes_before"], composed=composed,
+                    )
+                    recheck_write_scope(item)
+
                 outcome = execute_trellis_uninstall(
                     Path(item["root"]), item["trellis"], vault, environ=environ,
-                    before_execute=lambda: _preflight_vendor(
-                        item, vault, legacy_retry=legacy_retry, require_backups=True,
-                        descendant_modes=row["vendor_descendant_modes_before"],
-                        composed=composed,
-                    ),
+                    before_execute=before_vendor,
                     **({"identity_paths": frozenset(composed)} if composed else {}),
                 )
                 row["vendor"] = outcome
@@ -2586,6 +2764,7 @@ def apply_cleanup_legacy(
                             current_modes.pop(resource_path, None)
             elif item["kind"] in {"directory-remove", "skill-directory"}:
                 expected = item.get("posix_tree_permissions_before", {}).get(str(path))
+                recheck_write_scope(item)
                 remove_reference(
                     path, current_states[str(path)], scope=path.parent,
                     **({"expected_posix_tree_permissions": expected}
@@ -2606,7 +2785,7 @@ def apply_cleanup_legacy(
                     elif not legacy_retry or owner is not None or row["mode_before"] is not None:
                         file_options.update(posix_owner=_posix_owner(owner), posix_mode=int(row["mode_before"], 8))
                 content = _render(item, original, vault=vault)
-                recheck_mcp(item)
+                recheck_write_scope(item)
                 write_file(
                     path,
                     content,
@@ -2671,28 +2850,9 @@ def apply_cleanup_legacy(
         if reset or any(_graft_candidate(item) is not None for item in candidates):
             envelope["writes"] = _retirement_writes(results)
         return envelope, code
-    envelope = {
-        "mode": "cleanup-legacy",
-        "phase": "apply",
-        "status": status,
-        "plan_id": plan["plan_id"],
-        "projects": [
-            {"root": p["root"], "status": status} for p in plan["payload"]["projects"]
-        ],
-        "cleanup_legacy": {"receipt": receipt, "receipt_path": str(destination)},
-    }
-    if retained:
-        envelope["cleanup_legacy"]["retained_refs"] = retained
-    if reset:
-        # Not the composed confirmation digest shown beside ordinary template writes.
-        envelope["purpose"] = "retirement-reset"
-        envelope["retirement_plan_id"] = plan["plan_id"]
-        envelope["receipt_path"] = str(destination)
-        envelope["writes"] = _retirement_writes(results)
-    elif ((plan["payload"].get("graftRetirement") or {}).get("view") or {}).get("stop"):
-        envelope["graftRetirement"] = {"status": "blocked", "scope": "legacy-only"}
-        envelope["reason"] = _LEGACY_ONLY_NOTICE
-    return envelope, 0 if status == "cleaned" else 3
+    return _cleanup_apply_result(
+        plan, receipt, destination, writes=_retirement_writes(results) if reset else False, retained=retained,
+    )
 
 
 def _argument_path(value: str) -> Path:
@@ -2740,6 +2900,7 @@ def plan_reset_retirement(
     report: Mapping[str, Any] | None = None,
     confirm: str | None = None,
     environ: Mapping[str, str] | None = None,
+    standalone: bool = False,
 ) -> dict[str, Any]:
     """Read-only preview, or recompute, persist, and apply a retirement-only plan."""
     from sbtd_onboard_retirement import _onboard_retirement_view
@@ -2764,6 +2925,8 @@ def plan_reset_retirement(
     payload = _retirement_payload(
         selected, bound, fresh, view, sealed, vault=vault_path, stop=stop
     )
+    if standalone:
+        payload["retirement_home"] = str(_home(environ))
     plan_id = _reset_plan_id(payload, vault_path) if sealed and vault_path is not None else _digest(payload)
     plan = {"schema_version": 1, "payload": payload, "plan_id": plan_id}
     status = "blocked" if stop else ("planned" if sealed else "nothing-to-clean")
@@ -2930,14 +3093,61 @@ def _preflight_retirement_receipt(
 
 
 def _bound_graft_paths(
-    plan: Mapping[str, Any], environ: Mapping[str, str], vault: Path
+    plan: Mapping[str, Any], environ: Mapping[str, str], vault: Path,
+    *, targets: Collection[str] | None = None,
 ) -> set[str]:
     payload = plan["payload"]
     if payload.get("purpose") == "retirement-reset":
         return _allowed_graft_paths(_bound_reset_selections(plan, environ, vault))
     if payload.get("graftRetirement") is None:
         return set()
-    return _allowed_graft_paths(_bound_cleanup_selections(plan, environ, vault))
+    if targets is None:
+        return _allowed_graft_paths(_bound_cleanup_selections(plan, environ, vault))
+    grafts = [
+        graft for item in _all_candidates(plan)
+        if item["path"] in targets and (graft := _graft_candidate(item)) is not None
+    ]
+    if not grafts:
+        return set()
+    sealed = payload["graftRetirement"]
+    selections = sealed["selections"]
+    if (report_selections := sealed["report"].get("selections")) is not None and report_selections != selections:
+        _fail("binding-violation", "retirement selections differ from their sealed report")
+    allowed = set()
+    module = _retirement()
+    for host in ("codex", "omp"):
+        relevant = {
+            (role, graft["path"]) for graft in grafts
+            if (role := module._host_role(graft)).startswith(f"{host}-")
+        }
+        if not relevant:
+            continue
+        stored = [selection for selection in selections if selection["host"] == host]
+        if len(stored) != 1 or stored[0]["vault"] != str(vault):
+            _fail("binding-violation", "restore does not bind the selected host domain")
+        current = _domain_paths(host, _home(environ), environ)
+        allowed.update(
+            row["path"] for row in current
+            if (row["role"], row["path"]) in relevant and row in stored[0]["configs"]
+        )
+    project_rules = {str(Path(project["root"]) / "AGENTS.md") for project in payload["projects"]}
+    allowed.update(project_rules & _allowed_graft_paths(selections) & {
+        graft["path"] for graft in grafts if module._host_role(graft) == "agents-fence"
+    })
+    return allowed
+
+
+def _validate_completed_scope(
+    plan: Mapping[str, Any], done: Mapping[str, Any], vault: Path, environ: Mapping[str, str],
+    *, legacy_retry: bool = False,
+) -> None:
+    if plan["payload"].get("purpose") == "retirement-reset":
+        _validate_retirement_plan(plan, vault)
+        _check_candidate_paths(plan, vault, targets=done)
+    else:
+        _validate_cleanup_paths(plan, vault, environ, targets=done, legacy_retry=legacy_retry)
+        if done and (plan["payload"].get("graftRetirement") or {}).get("blocked"):
+            _fail("blocked-target", "the sealed retirement inspection is blocked")
 
 
 def _preflight_restore_row(
@@ -3090,11 +3300,14 @@ def rollback_cleanup_legacy(
         receipt_path = _safe_path(cleanup_receipt_path)
         if not receipt_path.is_relative_to(vault) or receipt_path == plan_path:
             _fail("scope-conflict", "cleanup receipt is outside the plan vault")
-        _results, done, progressed, vendor_rows, cleanup_receipt_id = _previous_receipt(
+        _results, done, _progressed, vendor_rows, cleanup_receipt = _previous_receipt(
             receipt_path, plan, vault, environ, require_receipt_scope=True,
         )
-        _validate_scope(plan, done, progressed, environ)
-        allowed = _bound_graft_paths(plan, environ, vault)
+        _validate_completed_scope(plan, done, vault, environ)
+        _require_latest_cleanup_receipt(
+            vault, receipt_path, plan["plan_id"], _cleanup_timestamp(cleanup_receipt["payload"]["finished_at"]),
+        )
+        allowed = _bound_graft_paths(plan, environ, vault, targets=done)
         rows = []
         for candidate in _all_candidates(plan):
             row = done.get(candidate["path"])
@@ -3179,7 +3392,7 @@ def rollback_cleanup_legacy(
         evidence = {"receipt_path": str(receipt_path)}
         intent_path, completion_path = _rollback_paths(vault, rollback_key)
         binding = {
-            "plan_id": plan["plan_id"], "cleanup_receipt_id": cleanup_receipt_id, "targets": sorted(affected),
+            "plan_id": plan["plan_id"], "cleanup_receipt_id": cleanup_receipt["receipt_id"], "targets": sorted(affected),
         }
         intent_id = _digest(binding)
         save_document(intent_path, {

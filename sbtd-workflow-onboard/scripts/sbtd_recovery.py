@@ -421,21 +421,26 @@ def _execute_step(
         result["protection_ref"] = protection
         if protection is not None:
             _refresh_followup_retirement(manifest)
-        before_withdrawal = (
+        refresh = (
             partial(_refresh_followup_retirement, manifest)
-            if before["type"] == "directory" and manifest["payload"].get("followup") is not None
+            if manifest["payload"].get("followup") is not None
             else None
         )
         if step["restore_to"]["type"] == "absent":
-            remove_reference(target, before, scope=scope, before_withdrawal=before_withdrawal)
+            remove_reference(target, before, scope=scope, before_withdrawal=refresh)
         else:
+            guard = (
+                {"before_publish": refresh}
+                if refresh is not None and step["restore_to"]["type"] == "file"
+                else {"before_withdrawal": refresh}
+            )
             install_reference(
                 step["backup_ref"],
                 target,
                 before,
                 scope=scope,
                 backup_ref=protection,
-                before_withdrawal=before_withdrawal,
+                **guard,
             )
         result["after"] = snapshot(target)
         if result["after"] != step["restore_to"]:

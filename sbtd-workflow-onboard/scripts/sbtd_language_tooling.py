@@ -37,6 +37,7 @@ from pathlib import Path
 
 import yaml
 
+from sbtd_project import project_metadata_path
 from sbtd_retirement_paths import HISTORICAL_GRAPH_STATE
 
 # Directories never entered by the bounded source scan.
@@ -178,7 +179,7 @@ def _scan_extensions(root: Path, wanted: frozenset[str]) -> set[str]:
     return found
 
 
-def detect_project_languages(root: Path) -> list[dict[str, object]]:
+def detect_project_languages(root: Path, *, contained: bool = False) -> list[dict[str, object]]:
     """Languages detected at a project root, with the matching evidence."""
     root = Path(root)
     detected: list[dict[str, object]] = []
@@ -193,7 +194,10 @@ def detect_project_languages(root: Path) -> list[dict[str, object]]:
     for spec in LANGUAGE_SPECS:
         for clause in spec["clauses"]:  # type: ignore[index]
             markers = tuple(clause.get("markers", ()))
-            present = [name for name in markers if (root / name).is_file()]
+            present = [
+                name for name in markers
+                if (path := project_metadata_path(root, name, contained=contained)) is not None and path.is_file()
+            ]
             if len(present) != len(markers):
                 continue
             extensions = tuple(clause.get("extensions", ()))

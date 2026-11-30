@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-from onboard import gitignore_verdicts, native_git_argv, project_git_environment
+from onboard import gitignore_verdicts, native_git_argv
 from sbtd_project import (
     TaskDataError,
     open_regular_file,
@@ -115,7 +115,7 @@ class TaskStore:
             transport = arguments and arguments[0] in {"fetch", "ls-remote"}
             if transport:
                 # Explicit TaskSync remote checks use the caller's Git authentication.
-                environment = project_git_environment()
+                environment = self._git_environment()
                 environment.update(
                     (key, value) for key, value in os.environ.items()
                     if key.upper() in {

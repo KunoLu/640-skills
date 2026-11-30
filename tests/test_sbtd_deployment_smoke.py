@@ -131,7 +131,10 @@ class DeploymentSmokeTests(unittest.TestCase):
             head = subprocess.check_output(native_git_argv(project, "rev-parse", "HEAD"), text=True).strip()
             project_bin = project / "bin"
             project_bin.mkdir()
-            path = os.pathsep.join((str(project_bin), "bin", "", str(git.parent)))
+            alias_dir = base / "native-bin"
+            alias_dir.mkdir()
+            (alias_dir / git.name).symlink_to(git)
+            path = os.pathsep.join((str(project_bin), "bin", "", str(alias_dir)))
             real_run = subprocess.run
             git_calls = []
             scratch_dirs = []
@@ -142,7 +145,8 @@ class DeploymentSmokeTests(unittest.TestCase):
                     scratch_dirs.append(scratch)
                     self.assertEqual(scratch.parent, evidence)
                     self.assertEqual(kwargs["cwd"], scratch)
-                    self.assertEqual(kwargs["env"]["PATH"], str(git.parent))
+                    self.assertEqual(kwargs["env"]["PATH"], str(alias_dir))
+                    self.assertEqual(kwargs["env"]["SBTD_SMOKE_GIT"], str(git))
                     self.assertEqual(kwargs["env"]["SBTD_PROJECT_SMOKE"], "1")
                     for key in ("TMPDIR", "TMP", "TEMP"):
                         self.assertEqual(kwargs["env"][key], str(scratch))
@@ -284,29 +288,39 @@ def _run_cli(root: Path, home: Path, extra: list[str] | None = None):
 
 def _applied_retained_project(base: Path, name: str = "project", *, git_repository: bool = False):
     root = legacy_project(base, name)
+    home = _private(base / "home")
+    environment = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "PATHEXT", "TMPDIR", "TMP", "TEMP")
+        if key in os.environ
+    }
+    environment.update(
+        HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"),
+        AGENT_SKILLS_DIR=str(home / ".agent/skills"),
+        GIT_CONFIG_NOSYSTEM="1",
+    )
     if git_repository:
-        subprocess.run(native_git_argv(root, "init", "--quiet", "-b", "main"), check=True)
+        subprocess.run(native_git_argv(root, "init", "--quiet", "-b", "main"), env=environment, check=True)
         subprocess.run(
             native_git_argv(
                 root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "base",
             ),
+            env=environment,
             check=True,
         )
-    home = _private(base / "home")
     vault = _private(base / "vault")
     evidence = _private(base / "evidence")
-    environment = {
-        "HOME": str(home),
-        "USERPROFILE": str(home),
-        "CODEX_HOME": str(home / ".codex"),
-        "AGENT_SKILLS_DIR": str(home / ".agent/skills"),
-    }
-    with mock.patch.dict(os.environ, environment):
+    with mock.patch.dict(os.environ, environment, clear=True):
         manifest = plan_migration(
             [root], vault, "fixture-custodian", None, tool_versions=runtime_versions(),
             deployment_mode="init", deployment_platform="codex",
         )
+        payload = manifest["payload"]
+        for operations in (payload["shared_operations"], *(p["private_operations"] for p in payload["projects"])):
+            for operation in operations:
+                if not Path(operation["target"]).resolve().is_relative_to(base.resolve()):
+                    raise AssertionError("migration fixture planned a write outside its temporary directory")
         manifest_path = evidence / "manifest.json"
         manifest_path.write_bytes(canonical_json_bytes(manifest))
         applied, code = apply_migration(
@@ -322,6 +336,41 @@ def _applied_retained_project(base: Path, name: str = "project", *, git_reposito
 
 
 class BoundMigrationSmokeTests(unittest.TestCase):
+    def test_second_project_git_scope_checked_before_revision_and_again_before_write(self):
+        from sbtd_deployment import execute_migration_deployment, load_deployment_context
+        from tests.test_sbtd_migration_rc3_deploy import _Batch
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            roots = [batch.root, legacy_project(base, "project-two")]
+            environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in os.environ}
+            with mock.patch.dict(os.environ, environment | batch.environment, clear=True):
+                manifest = plan_migration(
+                    roots, batch.vault, "fixture", None, tool_versions=runtime_versions(),
+                    deployment_mode="init", deployment_platform="codex",
+                )
+                inputs = batch.apply(manifest, "plan")
+                output = batch.evidence / "deployment.json"
+
+                def load():
+                    return load_deployment_context(*inputs, output, previous_path=None, mode="init",
+                                                   roots=roots, hooks_authorized=False)
+
+                context = load()
+                admin = roots[1] / ".git"
+                admin.mkdir()
+                (admin / "config").write_text('[include]\n\tpath = ../outside-config\n', encoding="utf-8")
+                before = snapshot(base)
+                with mock.patch("sbtd_migration._project_revision", side_effect=AssertionError("unexpected revision read")):
+                    with self.assertRaises(ContractError) as refused:
+                        load()
+                    self.assertEqual(refused.exception.code, "unsafe-path")
+                with self.assertRaises(ContractError) as refused:
+                    execute_migration_deployment(context)
+                self.assertEqual(refused.exception.code, "unsafe-path")
+                self.assertEqual(snapshot(base), before)
+
     def test_non_migration_retained_tree_is_real_cli_exit_two(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -485,17 +534,21 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             (outside / "playwright.config.ts").touch()
             (root / "playwright.config.ts").symlink_to(outside / "playwright.config.ts")
             (root / "tests").symlink_to(outside / "tests", target_is_directory=True)
+            (outside / "python-project").touch()
+            (root / "pyproject.toml").symlink_to(outside / "python-project")
             completed = _run_cli(root, home, arguments)
             self.assertEqual(completed.returncode, 0, completed)
             project = json.loads(completed.stdout)["projects"][0]
             self.assertFalse(project["playwright"]["applicable"])
             self.assertFalse(project["reactBits"]["applicable"])
             self.assertNotIn("playwright test --fixture-only", completed.stdout)
+            self.assertFalse(any("pyproject.toml" in row["markers"] for row in project["languages"]))
 
             ordinary = _run_cli(root, home, ())
             unbound = json.loads(ordinary.stdout)["projects"][0]
             self.assertTrue(unbound["playwright"]["installed"])
             self.assertTrue(unbound["reactBits"]["applicable"])
+            self.assertTrue(any("pyproject.toml" in row["markers"] for row in unbound["languages"]))
 
             package.unlink()
             (root / "local-package.json").write_text(data, encoding="utf-8")

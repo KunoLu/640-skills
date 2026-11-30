@@ -31,6 +31,7 @@ __all__ = [
     "add_recovery_parser",
     "add_upgrade_parser",
     "parse_workflow_args",
+    "validate_retirement_args",
     "validate_cleanup_legacy_args",
     "validate_developer_name",
     "validate_migration_args",
@@ -92,7 +93,7 @@ _MIGRATION_RULES = {
     ),
     "verify": (
         ("manifest", "apply_receipt", "deployment_evidence"),
-        ("post_write_attestation", "json"),
+        ("post_write_attestation", "previous_deployment_evidence", "json"),
     ),
     "cleanup": (
         ("manifest", "apply_receipt", "deployment_evidence", "verification"),
@@ -121,6 +122,7 @@ _MIGRATION_VALUE_OPTIONS = (
     "apply_receipt",
     "deployment_evidence",
     "post_write_attestation",
+    "previous_deployment_evidence",
     "missing_deployment_evidence",
     "deployment_evidence_out",
     "verification",
@@ -233,15 +235,35 @@ def add_retirement_options(sub: argparse.ArgumentParser, mode: str) -> None:
     if mode == "plan":
         sub.add_argument("--action", choices=("init", "reset"), action=SingleValueAction,
                          help="Preview targets for this action without writing (default: init).")
-    if mode not in {"check", "plan", "reset"}:
-        return
-    sub.add_argument("--retirement-evidence", action=SingleValueAction,
-                     help="Explicit private evidence descriptor inside the retirement backup root.")
-    sub.add_argument("--retirement-backup-root", action=SingleValueAction,
-                     help="Existing private vault outside every installation target.")
-    if mode == "reset":
+    if mode in {"check", "plan", "reset"}:
+        sub.add_argument("--retirement-evidence", action=SingleValueAction,
+                         help="Explicit private evidence descriptor inside the retirement backup root.")
+        sub.add_argument("--retirement-backup-root", action=SingleValueAction,
+                         help="Existing private vault outside every installation target.")
+    if mode in {"plan", "reset"}:
+        sub.add_argument("--retirement-only", action="store_true",
+                         help="Retire only explicitly selected legacy registrations and fences; do not install.")
+    if mode in {"plan", "init", "reset"}:
+        sub.add_argument("--retirement-binding", action="append", nargs=2, metavar=("PLAN", "RECEIPT"),
+                         help="Bind one explicitly approved retirement-only plan and completion; repeat per affected domain.")
+        sub.add_argument("--retirement-domain", action="append", choices=("codex", "omp"),
+                         help="Explicitly observe the effective domain during launcher withdrawal; repeat if needed.")
+    if mode in {"init", "reset"}:
         sub.add_argument("--confirm-retirement", action=SingleValueAction,
-                         help="Digest from plan --action reset. Required for a retirement write, in addition to --yes.")
+                         help="Digest from the matching plan; required with --yes for retirement or bound launcher withdrawal.")
+
+
+def validate_retirement_args(args: argparse.Namespace, *, parser: argparse.ArgumentParser) -> None:
+    action = getattr(args, "action", None) if args.mode == "plan" else args.mode
+    shared = getattr(args, "retirement_binding", None) or getattr(args, "retirement_domain", None)
+    if getattr(args, "retirement_only", False) and (
+        action != "reset" or shared or getattr(args, "developer", None)
+    ):
+        parser.error("--retirement-only needs reset and cannot install or withdraw a Skill")
+    if getattr(args, "migration_manifest", None) and (
+        shared or getattr(args, "confirm_retirement", None)
+    ):
+        parser.error("standalone launcher retirement options cannot be used with migration context")
 
 
 def add_project_check_parser(subparsers: Any) -> argparse.ArgumentParser:
@@ -381,7 +403,8 @@ def add_migration_parser(
         "manifest": "Explicit private migration manifest file.",
         "apply_receipt": "Explicit apply receipt for retry or verification.",
         "deployment_evidence": "Explicit completed deployment evidence file.",
-        "post_write_attestation": "Detached signed permission evidence for this exact historical deployment (verify only; never authorizes a write).",
+        "post_write_attestation": "Detached signed permission evidence from the original historical write (verify only; never authorizes a write).",
+        "previous_deployment_evidence": "Private historical retry chain, newest previous attempt first (verify only; repeat down to the first attempt).",
         "missing_deployment_evidence": "Explicit absent historical deployment evidence path; never overwritten.",
         "deployment_evidence_out": "New private current-state evidence output, distinct from the missing historical path.",
         "verification": "Explicit verification record for cleanup.",
@@ -393,7 +416,10 @@ def add_migration_parser(
     for dest in _MIGRATION_VALUE_OPTIONS:
         if dest not in allowed:
             continue
-        option_kwargs = {"action": SingleValueAction, "help": descriptions[dest]}
+        option_kwargs = {
+            "action": "append" if dest == "previous_deployment_evidence" else SingleValueAction,
+            "help": descriptions[dest],
+        }
         if dest == "deployment_platform":
             option_kwargs["choices"] = ("codex", "omp")
         migration.add_argument(_option_name(dest), **option_kwargs)
@@ -774,6 +800,7 @@ def parse_workflow_args(argv: Sequence[str]) -> argparse.Namespace:
 
     parser, subs = _build_parser()
     args = parser.parse_args(argv)
+    validate_retirement_args(args, parser=subs[args.mode])
     if args.mode == "check-projects":
         validate_project_check_args(args, parser=subs["check-projects"])
     if args.mode == "migration":

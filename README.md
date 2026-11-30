@@ -107,6 +107,8 @@ For a combined reset and retirement, review `graftRetirement.extraDirectoryEffec
 
 Retirement runs before Skill installation. Keep `retirementResult` and its private plan, receipt and backups even if a later installation step fails.
 
+If multiple configuration domains use the same launcher, retire their registrations separately. Keep each domain's private approved plan and completion receipt. Before removing the launcher, bind those receipts and recheck the affected domains. If their scope or current state is unclear, leave the launcher in place. Selecting Codex does not authorize discovery of OMP profiles, or vice versa.
+
 For a signed rc.2 migration followed by separately confirmed retirement, the new OMP followup can bind the private retirement plan and completed receipt. Current bytes alone cannot explain the change. See the [migration command and evidence requirements](sbtd-workflow-onboard/REFERENCE.md).
 
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.

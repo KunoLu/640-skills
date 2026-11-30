@@ -1131,6 +1131,8 @@ def _bind_followup_predecessor(
     prev_verification: Mapping[str, Any],
     prev_cleanup: Mapping[str, Any],
     raw_documents: Mapping[str, Any],
+    *,
+    historical_limits: list[str] | None = None,
 ) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
     """Bind one fully completed Codex predecessor chain. Read-only.
 
@@ -1194,12 +1196,22 @@ def _bind_followup_predecessor(
     from sbtd_deployment import legacy_graft_operations, validate_deployment_declarations
 
     if "graft" in prev_payload["tool_versions"] or legacy_graft_operations(prev_payload):
-        if prev_deployment["payload"].get("reconciliation") is not None:
-            _fail("followup-conflict", "current-state reconciliation is not a historical Graft write receipt")
         _bind_legacy_d7(prev_manifest)
         validate_deployment_declarations(prev_payload, readonly_legacy=True)
-        if contracts.archived_installation_omissions(prev_payload):
-            _fail("followup-conflict", "historical predecessor has unproven installation omissions")
+        reconciled = prev_deployment["payload"].get("reconciliation") is not None
+        omissions = contracts.archived_installation_omissions(prev_payload)
+        if historical_limits is None:
+            if reconciled:
+                _fail("followup-conflict", "current-state reconciliation is not a historical Graft write receipt")
+            if omissions:
+                _fail("followup-conflict", "historical predecessor has unproven installation omissions")
+        else:
+            historical_limits.extend(omissions)
+            if reconciled:
+                historical_limits.append(
+                    "The predecessor deployment was reconciled from current state; "
+                    "it does not prove historical execution or permissions."
+                )
     _check_source_backups(prev_manifest)
     _check_stage_backups(
         {
@@ -1223,6 +1235,8 @@ def _bind_followup_predecessor(
 
 def _verify_followup_predecessor(
     manifest: Mapping[str, Any],
+    *,
+    historical_limits: list[str] | None = None,
 ) -> tuple[
     Mapping[str, Any],
     Mapping[str, Any],
@@ -1269,6 +1283,7 @@ def _verify_followup_predecessor(
         documents["verification"],
         documents["cleanup_receipt"],
         raw_documents,
+        historical_limits=historical_limits,
     )
     return (
         documents["manifest"],
@@ -1693,6 +1708,7 @@ def validate_legacy_inputs(
     followup_issues: dict[str, str] | None = None,
     *,
     archived_no_touch_package: Path | None = None,
+    historical_limits: list[str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Re-validate the complete legacy closure of a sealed manifest.
 
@@ -1739,7 +1755,9 @@ def validate_legacy_inputs(
             _prev_verification,
             prev_cleanup,
             ancestors,
-        ) = _verify_followup_predecessor(manifest)
+        ) = _verify_followup_predecessor(
+            manifest, historical_limits=historical_limits if archived_package is not None else None,
+        )
         prev_payload = prev_manifest["payload"]
         deployment = payload["deployment"]
         if deployment["mode"] != "init" or deployment["platform"] != "omp":
@@ -1896,8 +1914,11 @@ def validate_legacy_inputs(
         } | {
             operation["resource_id"] for operation in payload["shared_operations"]
         }
-        if payload["deployment"]["mode"] == "init" and archived_package is None:
-            _require_successor_ignore_protection(Path(root) for root in successor_roots)
+        if archived_package is None:
+            full = payload["deployment"]["mode"] == "init"
+            _require_successor_ignore_protection(
+                root for root in map(Path, successor_roots) if full or _retains_historical_graph(root)
+            )
         prev_operations: dict[str, Mapping[str, Any]] = {}
         for project in payload["projects"]:
             root = Path(project["root"])
@@ -1998,7 +2019,7 @@ def validate_legacy_inputs(
     roots = [Path(project["root"]) for project in payload["projects"]]
     assigned = _assign_items(roots, items)
     private_strings = _private_strings(Path(payload["backup_root"]))
-    full_init = archived_package is None and (payload["deployment"] or {}).get("mode") == "init"
+    deployment_mode = (payload["deployment"] or {}).get("mode") if archived_package is None else None
     no_touch_package = archived_package or archived_no_touch_package
     for project in payload["projects"]:
         root = Path(project["root"])
@@ -2049,7 +2070,7 @@ def validate_legacy_inputs(
             version,
             archived_package=archived_package,
             archived_no_touch_package=no_touch_package,
-            full_init=full_init,
+            deployment_mode=deployment_mode,
         )
         _inventory_coverage(
             entries,
@@ -2382,7 +2403,7 @@ def _validate_project_operations(
     *,
     archived_package: Path | None = None,
     archived_no_touch_package: Path | None = None,
-    full_init: bool = False,
+    deployment_mode: str | None = None,
 ) -> None:
     sources = project["sources"]
     if (
@@ -2425,12 +2446,16 @@ def _validate_project_operations(
     if identities:
         remaining.remove(identities[0])
         _check_identity_operation(root, identities[0], read_original)
-    needs_protection = full_init or _requires_local_protection(project["private_operations"])
+    project_only = deployment_mode == "init-projects"
+    needs_protection = (
+        deployment_mode == "init" or _requires_local_protection(project["private_operations"])
+        or project_only and _retains_historical_graph(root)
+    )
     protection = [
         operation for operation in remaining if operation["owner_kind"] == "gitignore"
     ]
     if protection:
-        if not needs_protection or len(protection) != 1:
+        if len(protection) != 1 or not (needs_protection or project_only):
             _fail("semantic-violation", "the ignore protection scope was altered")
         # Later phases see the applied file. Validate the frozen operation,
         # not whether its pre-apply change is still needed in today's file.
@@ -3812,8 +3837,9 @@ def _plan_successor(
         platform=deployment_platform,
         successor_pauses=successor_pauses,
     )
-    if deployment_mode == "init":
-        _require_successor_ignore_protection(roots)
+    _require_successor_ignore_protection(
+        root for root in roots if deployment_mode == "init" or _retains_historical_graph(root)
+    )
     if any(
         operation["phase"] == "apply"
         for project in payload["projects"]
@@ -4878,6 +4904,12 @@ def _requires_local_protection(operations: Sequence[Mapping[str, Any]]) -> bool:
         )
         for operation in operations
     )
+
+
+def _retains_historical_graph(root: Path) -> bool:
+    from sbtd_retirement_paths import HISTORY_DIRS
+
+    return any(_lstat(root / name) is not None for name in HISTORY_DIRS)
 
 
 def _ignore_operation(

@@ -274,35 +274,48 @@ function Find-Python {
   Stop-WithMessage "python or py is required to run $SourceRoot\scripts\onboard.py"
 }
 
-# Probe source capabilities before collecting inputs; this does not authorize writes.
-function Assert-PlanActionSupport {
+# Require a current source for onboarding and workflows that can produce or
+# execute retired operations. Released read-only and legacy cleanup paths
+# keep forwarding with their own CLI validation.
+function Assert-SourceCompatibility {
+  param([string]$Mode, [string[]]$Forwarded = @())
   $probe = @'
 import runpy
 import sys
 from pathlib import Path
 
 script = Path(sys.argv[1]).resolve()
-sys.dont_write_bytecode = True
+mode, *forwarded = sys.argv[2:]
+if mode != "setup":
+    options = forwarded[:forwarded.index("--")] if "--" in forwarded else forwarded
+    if "-h" in options or "--help" in options:
+        raise SystemExit(0)
+    phases = []
+    for index, option in enumerate(options):
+        if option == "--phase":
+            phases.append(options[index + 1] if index + 1 < len(options) else "")
+        elif option.startswith("--phase="):
+            phases.append(option.partition("=")[2])
+    if len(phases) == 1:
+        phase = phases[0]
+        if (
+            (mode == "migration" and phase in {"verify", "cleanup"})
+            or (mode == "recovery" and phase == "plan")
+            or (mode == "cleanup-legacy" and phase in {"plan", "apply"})
+            or (mode == "upgrade" and phase == "verify"
+                and not any(option.partition("=")[0] == "--probe" for option in options))
+        ):
+            raise SystemExit(0)
+
 sys.path.insert(0, str(script.parent))
 module = runpy.run_path(str(script), run_name="_sbtd_installer_capability_probe")
-build_parser = module.get("build_parser")
-if not callable(build_parser):
-    raise SystemExit("onboard.py does not expose build_parser().")
-parser = build_parser()
-for action in ("init", "reset"):
-    args = parser.parse_args(["plan", "--action", action, "--retirement-evidence", "probe"])
-    if args.mode != "plan" or getattr(args, "action", None) != action:
-        raise SystemExit("plan does not support both --action init and --action reset.")
-reset = parser.parse_args(["reset", "--retirement-backup-root", "probe", "--confirm-retirement", "probe"])
-if reset.mode != "reset" or getattr(reset, "confirm_retirement", None) != "probe":
-    raise SystemExit("reset does not support retirement confirmation.")
-if not callable(module.get("installer_mcp_preflight")):
-    raise SystemExit("onboard.py does not expose installer_mcp_preflight().")
+if not callable(module.get("installer_setup_preflight")):
+    raise SystemExit("onboard.py does not expose installer_setup_preflight().")
 '@
-  $arguments = $PythonPrefix + @("-IB", "-", (Get-OnboardPy))
+  $arguments = $PythonPrefix + @("-IB", "-", (Get-OnboardPy), $Mode) + $Forwarded
   $probe | & $PythonExe @arguments
   if ($LASTEXITCODE -ne 0) {
-    Stop-WithMessage "The selected Onboard source must support retirement-aware plan, reset and MCP preflight. Pass -SourceRoot for a compatible package. No onboarding actions were run."
+    Stop-WithMessage "The selected Onboard source is not compatible with this action. Pass -SourceRoot for a current package. No onboarding or workflow actions were run."
   }
 }
 
@@ -354,6 +367,7 @@ function Invoke-WorkflowMode {
   }
   Validate-SourceRoot $source
   Find-Python
+  Assert-SourceCompatibility $WorkflowMode $forwarded
   $arguments = $PythonPrefix + @((Get-OnboardPy), $WorkflowMode) + $forwarded
   & $PythonExe @arguments
   exit $LASTEXITCODE
@@ -600,9 +614,6 @@ function Assert-PonytailProviderClear {
 }
 
 function Install-MissingRuntime {
-  Write-Host ""
-  Write-Colored "Preflight check" Cyan
-  Show-Check -AllowProviderConflict
   Update-Check
   Assert-PonytailProviderClear
 
@@ -799,8 +810,8 @@ function Convert-EnvObjectToHash {
   return $envHash
 }
 
-function Assert-InstallerMcpPreflight {
-  param([string]$Target = "-")
+function Invoke-InstallerPreflight {
+  param([string]$Kind, [string]$Target, [string[]]$Extra = @())
   $probe = @'
 import os
 import sys
@@ -809,12 +820,20 @@ if not getattr(sys.flags, "safe_path", False):
     sys.path[0] = os.path.dirname(os.path.realpath(sys.argv[1]))
 from runpy import run_path
 
-module = run_path(sys.argv[1], run_name="_sbtd_installer_menu_preflight")
-raise SystemExit(module["installer_mcp_preflight"](sys.argv[2], sys.argv[3:]))
+script, kind, target, *args = sys.argv[1:]
+module = run_path(script, run_name="_sbtd_installer_preflight")
+name = f"installer_{kind}_preflight"
+preflight = module.get(name)
+if not callable(preflight):
+    raise SystemExit(f"onboard.py does not expose {name}().")
+raise SystemExit(preflight(target, args))
 '@
-  $probeArgs = $PythonPrefix + @("-B", "-", (Get-OnboardPy), $Target) + (Get-CommonArgs) + @("--action", $Action)
+  $probeArgs = $PythonPrefix + @("-B", "-", (Get-OnboardPy), $Kind, $Target) + (Get-CommonArgs) + $Extra
   $probe | & $PythonExe @probeArgs
   if ($LASTEXITCODE -ne 0) {
+    if ($Kind -eq "setup") {
+      Stop-WithMessage "Onboard setup preflight failed. No installation or configuration changes were started."
+    }
     Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
   }
 }
@@ -839,7 +858,7 @@ function Configure-StdioMcp {
       }
       $cmdArgs += @("--", $Command) + $Args
       if (-not $DryRun) {
-        Assert-InstallerMcpPreflight
+        Invoke-InstallerPreflight mcp "-" @("--action", $Action)
       }
       Invoke-External "codex" $cmdArgs
     }
@@ -886,9 +905,7 @@ function Configure-OmpStdio {
     Write-Host "+ write Oh My Pi MCP server $Name to $target"
     return
   }
-  if ($Action -eq "reset") {
-    Assert-InstallerMcpPreflight $target
-  }
+  Invoke-InstallerPreflight mcp $target @("--action", $Action)
 
   if (Test-Path -LiteralPath $target) {
     $config = Get-Content -LiteralPath $target -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1053,15 +1070,20 @@ if ($Help) {
 
 Validate-SourceRoot $SourceRoot
 Find-Python
-Assert-PlanActionSupport
+Assert-SourceCompatibility setup
 Show-Logo
 Resolve-InteractiveInputs
 Update-ProjectsCheck
+$onboardMode = if ($script:ProjectsOnly) { "init-projects" } else { $Action }
+Invoke-InstallerPreflight setup $onboardMode
 if (-not $script:ProjectsOnly) {
   if ($Action -eq "reset") {
     Write-Host "`nReset preflight:"
     Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", "reset"))
   }
+  Write-Host ""
+  Write-Colored "Preflight check" Cyan
+  Show-Check -AllowProviderConflict
   Ensure-TargetAgentCli
   Install-MissingRuntime
   Select-AndConfigureMcp

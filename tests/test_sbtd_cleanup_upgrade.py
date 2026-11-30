@@ -155,6 +155,7 @@ ENGINE_COPY = (
     "sbtd_retirement.py",
     "sbtd_retirement_paths.py",
     "sbtd_external_notices.py",
+    "sbtd_launcher_retirement.py",
     "sbtd_upgrade_paths.py",
     "onboard_contracts.py",
     "sbtd_migration_files.py",

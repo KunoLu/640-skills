@@ -84,6 +84,8 @@ _CURRENT_RUNTIME_FILES = (
     "scripts/onboard_contracts.py",
     "scripts/sbtd_deployment.py",
     "scripts/sbtd_deployment_smoke.py",
+    "scripts/sbtd_language_tooling.py",
+    "scripts/sbtd_launcher_retirement.py",
     "scripts/sbtd_onboard_retirement.py",
     "scripts/sbtd_retirement.py",
     "scripts/sbtd_retirement_paths.py",
@@ -1062,6 +1064,7 @@ def _validate_context(
     readonly_legacy: bool = False,
     followup_issues: dict[str, str] | None = None,
     for_recovery: bool = False,
+    historical_limits: list[str] | None = None,
 ) -> tuple[Mapping[str, Any], ...]:
     """Validate stage context and return live no-touch references for refresh."""
     if previous_package is not None and not cleanup_only:
@@ -1074,25 +1077,13 @@ def _validate_context(
     )
     sealed_versions = manifest["payload"]["tool_versions"]
     current_versions = runtime_versions()
-    legacy_operations = _legacy_deploy_operations(manifest) if readonly_legacy else ()
-    historical_targets = {Path(operation["target"]) for operation in legacy_operations}
+    legacy_operations = _legacy_deploy_operations(manifest)
+    observe_archive = readonly_legacy and bool(legacy_operations)
+    historical_targets = {Path(operation["target"]) for operation in legacy_operations} if observe_archive else ()
     archived_package = None
     archived_no_touch_package = None
     archive_references: dict[str, Mapping[str, Any]] = {}
-    if legacy_operations:
-        # Ordinary and followup verifies stay read-only too. Lineage binding
-        # applies only when this manifest itself carries historical Graft ops.
-        policy = _bind_legacy_d7(manifest, current_onboard=current_versions["onboard"])
-        archived_package = Path(policy["path"]).parent.parent
-        archived_sources = (
-            policy,
-            contracts.archived_file_reference(archived_package, "templates/agents/AGENTS.project.md"),
-            contracts.archived_file_reference(archived_package, "assets/migration-local-ignore.txt"),
-            contracts.archived_file_reference(archived_package, "assets/migration-paused-agents.txt"),
-            *contracts.archived_installation_references(manifest["payload"], archived_package),
-        )
-        archive_references = {ref["path"]: ref for ref in archived_sources}
-    elif previous_package is not None or sealed_versions != current_versions:
+    if not observe_archive and (previous_package is not None or sealed_versions != current_versions):
         recovering_archive = _require_runtime_lineage(
             manifest,
             previous,
@@ -1117,6 +1108,20 @@ def _validate_context(
                     archived_no_touch_package, "templates/agents/AGENTS.project.md",
                 )
                 archive_references[template["path"]] = template
+    if observe_archive or (cleanup_only and previous_package is not None and legacy_operations):
+        policy = (
+            _bind_legacy_d7(manifest, current_onboard=current_versions["onboard"])
+            if observe_archive else contracts.archived_graft_policy_for(manifest["payload"])
+        )
+        archived_package = Path(policy["path"]).parent.parent
+        archived_sources = (
+            policy,
+            contracts.archived_file_reference(archived_package, "templates/agents/AGENTS.project.md"),
+            contracts.archived_file_reference(archived_package, "assets/migration-local-ignore.txt"),
+            contracts.archived_file_reference(archived_package, "assets/migration-paused-agents.txt"),
+            *contracts.archived_installation_references(manifest["payload"], archived_package),
+        )
+        archive_references = {ref["path"]: ref for ref in archived_sources}
     _check_evidence_apply_boundary(manifest_path, manifest)
     require_private_directory(Path(manifest["payload"]["backup_root"]))
     resource_inodes: dict[tuple[int, int], str] = {}
@@ -1136,7 +1141,7 @@ def _validate_context(
             _fail("revision-conflict", "a project revision changed after planning")
     # D7 observes historical targets individually. Their live inode state
     # cannot invalidate authenticated evidence or hide unrelated observations.
-    for operation in _operations(manifest) if archived_package is None else ():
+    for operation in () if observe_archive else _operations(manifest):
         target = Path(operation["target"])
         state = snapshot(target)
         metadata = target.lstat() if state["type"] != "absent" else None
@@ -1149,8 +1154,16 @@ def _validate_context(
                     "physical-alias",
                     "managed resources have ambiguous physical ownership",
                 )
+    checked_archive: set[str] = set()
     def resolve_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
         if archive_references.get(reference["path"]) == reference:
+            if previous_package is not None and reference["path"] not in checked_archive:
+                # Cleanup consumes the actual native original. The historical
+                # path names a source; it does not select a live package.
+                assert archived_package is not None
+                retained = previous_package / Path(reference["path"]).relative_to(archived_package)
+                _check_reference({"path": str(retained), "state": reference["state"]}, 3)
+                checked_archive.add(reference["path"])
             return reference
         return _original_reference(
             reference, manifest, previous, deployment, cleanup,
@@ -1185,11 +1198,12 @@ def _validate_context(
             if document is not None
         },
         cleanup_only=cleanup_only,
-        readonly_legacy=readonly_legacy,
+        readonly_legacy=readonly_legacy or archived_package is not None,
         archived_package=archived_package,
         archived_no_touch_package=archived_no_touch_package,
         no_touch_references=no_touch_references,
         followup_issues=followup_issues,
+        historical_limits=historical_limits,
     )
     return tuple(no_touch_references)
 
@@ -2326,9 +2340,13 @@ def cleanup_migration(
             "unverified-input",
             "migration cleanup requires a verification with status verified",
         )
-    from sbtd_deployment import reject_legacy_execution
+    from sbtd_deployment import legacy_graft_operations, reject_legacy_execution
 
-    reject_legacy_execution(manifest["payload"])
+    legacy = legacy_graft_operations(manifest["payload"])
+    if legacy and (
+        upgrade_plan_path is None or any(operation["phase"] != "deploy" for operation in legacy)
+    ):
+        reject_legacy_execution(manifest["payload"])
     upgrade_context = None
     if (upgrade_plan_path is None) != (upgrade_receipt_path is None):
         _fail("missing-input", "cleanup upgrade evidence must be supplied as a pair")
@@ -2349,6 +2367,13 @@ def cleanup_migration(
     previous_package = (
         None if upgrade_context is None else upgrade_context.previous_package
     )
+    if legacy and upgrade_context is not None and any(
+        contracts._publication_paths_overlap(operation["target"], str(protected))
+        for operation in _operations(manifest)
+        if operation["phase"] == "cleanup"
+        for protected in (upgrade_context.current_package, upgrade_context.backup_root)
+    ):
+        _fail("scope-conflict", "historical cleanup overlaps its upgrade evidence or installed runtime")
     if previous is not None and previous["payload"].get("upgrade_context") != (
         None if upgrade_context is None else upgrade_context.provenance
     ):
@@ -2388,12 +2413,13 @@ def cleanup_migration(
                 ),
             },
             cleanup_only=True,
+            readonly_legacy=bool(legacy),
             archived_no_touch_package=archived_no_touch_package,
         ) or []
 
     # Reject cheap scope conflicts before the full original/evidence walk.
     deployment_only_inputs = check_deployment_inputs()
-    _validate_context(
+    no_touch_refs = _validate_context(
         manifest_path,
         manifest,
         previous=apply_document,
@@ -2473,6 +2499,20 @@ def cleanup_migration(
         )
         if upgrade_context is not None:
             upgrade_context.revalidate()
+        if legacy:
+            # Recheck the independently confirmed documents, not a new D7
+            # observation. Neither the original deployment nor its verifier runs.
+            inputs = {
+                "manifest": manifest_path, "apply_receipt": Path(apply_receipt_path),
+                "deployment_evidence": Path(deployment_evidence_path), "verification": Path(verification_path),
+            }
+            if previous_receipt_path is not None:
+                inputs["cleanup_receipt"] = Path(previous_receipt_path)
+            for kind, path in inputs.items():
+                if read_file(path) != raw_documents[kind]:
+                    _fail("state-conflict", "historical cleanup evidence changed during execution")
+            for reference in no_touch_refs:
+                _check_reference(reference)
         deployment_only_inputs = check_deployment_inputs(results)
         check_retained_project_state()
         from sbtd_migration_plan import _refresh_followup_retirement
@@ -2819,7 +2859,10 @@ def run_migration(args: Any) -> int:
                 _argument_path(args.apply_receipt),
                 _argument_path(args.deployment_evidence),
                 post_write_attestation=(
-                    _argument_path(attestation) if attestation else None
+                    Path(attestation) if attestation else None
+                ),
+                previous_deployment_evidence=tuple(
+                    Path(value) for value in (getattr(args, "previous_deployment_evidence", None) or ())
                 ),
             )
         elif args.phase == "cleanup":

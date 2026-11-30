@@ -55,6 +55,8 @@
 
 - Codex 只读核对所选 `config_home/config.toml`；OMP 按实际选择的 agent、profile 与项目核对有效注册文件。退役检查不赋予接线权限，upgrade 不新建 MCP、PATH 或 profile。Skills 物理别名与决定键一致，父目录只做逐组件 no-follow 检查、不扫描无关兄弟。不得执行未知包装器。OMP 用 `get_available_commands` 的成功 RPC 响应核实实际发现的 Skills，不将工具注册或模型调用视为已经验证。RPC 写入／读取共用期限并验证自有子进程收尾。
 
+- 宿主版本变更若影响共享启动器的退役，核对各已知依赖域分别确认的计划、完成回执与当前状态。选中一个域不授权发现其他域。范围无法证明时保留启动器，不把某一宿主的只读检测当作另一域的退役凭据。
+
 - 复核写后失败是否返回 failed／exit 3 与绑定本批的 checkpoint、备份及实测／unknown 状态，不因证据再次读取失败而冒称零写入；blocked 优先于 drift，合法无关 MCP 不误报非法配置。选中缺失 host 不授权安装宿主或补建接线。保留已批准的 Skills／Onboard 分阶段安装、规范已安装副本续作、restore intent 后 absent 窗口和 OMP user-wide probe 范围。
 
 - 升级物理身份不可用平台字符串折叠代替：核对冲突目标别名与继承输入重叠在目标写入前拒绝，大小写敏感目录的选择、摘要缓存和包含关系保持独立，既有非 Skill／Onboard 子目录别名绑定规范选择。封存 blocked 优先于 host 语义比较。已有 profile 原字节保留（含 BOM 与非 ASCII 内容），缺失 profile 不创建，probe 不加载 profile。method 回复不可消费 OMP 式 data 替代 result，异常／强制关闭不报 verified；method-not-found 脱敏归为 unsupported。CLI 早期拒绝满足 failureDocument，home 展开错误由输入边界收口。仅静态评估或隔离验证，不扩大部署授权。

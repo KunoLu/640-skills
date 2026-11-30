@@ -152,6 +152,16 @@
             ]
           }
         },
+        "retirement_bindings": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "string" }
+          }
+        },
         "decisions": {
           "type": "object",
           "additionalProperties": { "enum": ["replace", "preserve"] }
@@ -204,6 +214,8 @@
         "mutated": { "type": ["boolean", "null"] },
         "created_parents": { "type": "array", "items": { "type": "string" } },
         "reason": { "type": ["string", "null"] },
+        "attempt_id": { "$ref": "#/$defs/hex" },
+        "commit_identity": { "$ref": "#/$defs/hex" },
         "mode_before": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
         "mode_after": { "anyOf": [{ "type": "string", "pattern": "^[0-7]{4}$" }, { "type": "null" }] },
         "posix_owner": { "$ref": "#/$defs/posixOwner" },

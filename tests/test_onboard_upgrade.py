@@ -222,8 +222,68 @@ class UpgradeCliTests(unittest.TestCase):
         self.assertEqual(result["status"], "complete")
         self.assertEqual(target.read_bytes(), desired)
 
+    def test_interrupted_retry_cannot_reuse_the_first_attempts_intent(self):
+        import sbtd_upgrade
+        from onboard_contracts import ContractError
+
+        for start_retry in (False, True):
+            with self.subTest(start_retry=start_retry):
+                plan, failed, pending, target, desired = self._user_created_desired_after_intent()
+                target.unlink()
+                vault = Path(plan["payload"]["backup_root"])
+                save = sbtd_upgrade._save_once
+
+                def stop_before_intent(path, document, root):
+                    if path.name.startswith("intent-"):
+                        raise KeyboardInterrupt
+                    return save(path, document, root)
+
+                def execute_retry(_runner, _argv):
+                    return sbtd_upgrade._apply_upgrade_local(
+                        plan, confirmed=plan["plan_id"], receipt=failed, package_root=CLI.parents[1],
+                    )
+
+                interrupt = (
+                    mock.patch.object(sbtd_upgrade, "_write_resource", side_effect=KeyboardInterrupt)
+                    if start_retry else mock.patch.object(sbtd_upgrade, "_save_once", stop_before_intent)
+                )
+                with (
+                    mock.patch.object(sbtd_upgrade, "_run_isolated", execute_retry),
+                    interrupt,
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=failed)
+
+                (latest,) = [
+                    document for path in vault.glob("upgrade-receipt-*.json")
+                    if (document := json.loads(path.read_bytes()))["payload"]["sequence"] == 1
+                ]
+                target.write_bytes(desired)
+                with self.assertRaises(ContractError) as denied:
+                    sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=latest)
+                self.assertEqual(denied.exception.code, "state-conflict")
+                for receipt in (pending, failed, latest):
+                    recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                    steps = recovery["payload"]["steps"]
+                    if start_retry:
+                        (step,) = steps
+                        self.assertEqual((step["status"], step["reason"]), ("blocked", "unattributed-outcome"))
+                        with self.assertRaises(ContractError):
+                            sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                    else:
+                        self.assertEqual(steps, [])
+                    self.assertEqual(target.read_bytes(), desired)
+
+                target.unlink()
+                succeeded = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=latest)
+                self.assertEqual(succeeded["status"], "complete")
+                recovery = sbtd_upgrade.plan_recovery(plan, failed)
+                (step,) = recovery["payload"]["steps"]
+                self.assertEqual((step["target"], step["action"], step["status"]),
+                                 (str(target), "remove", "actionable"))
+
     def test_pending_written_skill_with_cache_blocks_recovery(self):
-        """U25: unknown intent-backed outcomes cannot disappear from recovery."""
+        """A proven write still cannot authorize recovery over a changed tree."""
         import sbtd_upgrade
         from onboard_contracts import ContractError
 
@@ -258,7 +318,7 @@ class UpgradeCliTests(unittest.TestCase):
             cache.write_bytes(b"user generated cache")
             recovery = sbtd_upgrade.plan_recovery(plan, pending)
             self.assertEqual(recovery["payload"]["status"], "blocked")
-            self.assertEqual(recovery["payload"]["steps"][0]["reason"], "unattributed-outcome")
+            self.assertEqual(recovery["payload"]["steps"][0]["reason"], "live-drift")
             with self.assertRaises(ContractError):
                 sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
             self.assertEqual(cache.read_bytes(), b"user generated cache")

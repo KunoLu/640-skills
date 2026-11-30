@@ -295,6 +295,8 @@ def reconcile_deployment(
     deployment._deployment_platform(
         declaration, shared=any(op["phase"] == "deploy" for op in payload["shared_operations"]),
     )
+    from sbtd_deployment_smoke import require_project_git_scopes
+    require_project_git_scopes(Path(project["root"]) for project in payload["projects"])
     vault = Path(payload["backup_root"])
     applied_results = _result_index(applied)
     reserved = deployment._deployment_protected_paths(manifest, applied) | {

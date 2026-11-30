@@ -88,7 +88,8 @@ _PARENT_SEGMENT = re.compile(r"(^|[\\/])\.\.([\\/]|$)")
 _ABSENT: dict[str, Any] = {"type": "absent", "checksum": None}
 
 _SCOPE_KEYS = frozenset(
-    {"schema_version", "skills_roots", "agents_targets", "hosts", "shell_profiles", "decisions", "retirement_evidence"}
+    {"schema_version", "skills_roots", "agents_targets", "hosts", "shell_profiles", "decisions",
+     "retirement_evidence", "retirement_bindings"}
 )
 _HOST_KEYS = frozenset(
     {"id", "platform", "config_home", "config", "skills_roots", "runtime", "project_roots"}
@@ -1051,6 +1052,14 @@ def _validate_evidence(value: object) -> list[dict[str, Any]]:
     return result
 
 
+def _validate_retirement_bindings(value: object) -> list[list[str]]:
+    if not isinstance(value, list) or len(value) > _EVIDENCE_LIMIT or any(
+        not isinstance(pair, list) or len(pair) != 2 for pair in value
+    ):
+        _fail("invalid-config", "retirement_bindings must contain exact plan and receipt path pairs")
+    return [[str(_resolved(path, "retirement binding")) for path in pair] for pair in value]
+
+
 def _validate_scope(scope: object) -> dict[str, Any]:
     if not isinstance(scope, Mapping):
         _fail("invalid-config", "the upgrade scope must be a JSON object")
@@ -1151,6 +1160,7 @@ def _validate_scope(scope: object) -> dict[str, Any]:
         "shell_profiles": shell_profiles,
         "decisions": decisions,
         "retirement_evidence": _validate_evidence(scope.get("retirement_evidence", [])),
+        "retirement_bindings": _validate_retirement_bindings(scope.get("retirement_bindings", [])),
     }
 
 
@@ -1185,6 +1195,7 @@ def _seal_scope(validated: Mapping[str, Any]) -> dict[str, Any]:
         ],
         "decisions": dict(validated["decisions"]),
         "retirement_evidence": [dict(item) for item in validated["retirement_evidence"]],
+        **({"retirement_bindings": validated["retirement_bindings"]} if validated["retirement_bindings"] else {}),
     }
 
 

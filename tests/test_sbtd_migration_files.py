@@ -253,6 +253,43 @@ class MigrationFileTests(unittest.TestCase):
                 destination.read_bytes(), b"SYNTHETIC_PRIVATE_CANDIDATE"
             )
 
+    def test_file_publication_guard_retains_original_on_refusal_or_drift(self):
+        for install in (False, True):
+            for drift in (False, True):
+                with self.subTest(install=install, drift=drift), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory).resolve()
+                    source, target = root / "source", root / "config"
+                    source.write_bytes(b"approved")
+                    target.write_bytes(b"original")
+                    before = snapshot(target)
+                    identity = target.lstat()
+                    refusal = ContractError("dependency-changed", "a required resource changed")
+
+                    def guard():
+                        (candidate,) = root.glob(".sbtd-migration-*")
+                        self.assertEqual(candidate.read_bytes(), b"approved")
+                        self.assertTrue(os.path.samestat(identity, target.lstat()))
+                        if drift:
+                            target.write_bytes(b"user edit")
+                        else:
+                            raise refusal
+
+                    with self.assertRaises(ContractError) as caught:
+                        if install:
+                            install_reference(
+                                {"path": str(source), "state": snapshot(source)}, target, before,
+                                scope=root, before_publish=guard,
+                            )
+                        else:
+                            write_file(target, b"approved", before, scope=root, before_publish=guard)
+                    if drift:
+                        self.assertEqual(caught.exception.code, "state-conflict")
+                    else:
+                        self.assertIs(caught.exception, refusal)
+                    self.assertEqual(target.read_bytes(), b"user edit" if drift else b"original")
+                    self.assertTrue(os.path.samestat(identity, target.lstat()))
+                    self.assertEqual(list(root.glob(".sbtd-migration-*")), [])
+
     @unittest.skipUnless(os.name == "posix", "POSIX file modes and identity")
     def test_posix_retirement_guards_approved_identity_and_mode_after_staging(self):
         for drift in ("identity", "mode"):
@@ -388,6 +425,76 @@ class MigrationFileTests(unittest.TestCase):
                 snapshot_with_mode(target, mode_only_for="file")
             self.assertEqual(raised.exception.code, "state-conflict")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX mode evidence")
+    def test_historical_tree_mode_is_independent_of_child_drift(self):
+        for change_root in (False, True):
+            with self.subTest(change_root=change_root), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                root.chmod(0o750)
+                first, second = root / "a", root / "z"
+                first.write_bytes(b"first")
+                second.write_bytes(b"second")
+                first.chmod(0o600)
+                before = snapshot(root)
+                second_id = second.lstat()
+                hash_stream = sbtd_migration_files._hash_stream
+
+                def change_after_first_read(stream):
+                    checksum = hash_stream(stream)
+                    if os.path.samestat(second_id, os.fstat(stream.fileno())):
+                        first.chmod(0o640)
+                        if change_root:
+                            root.chmod(0o700)
+                    return checksum
+
+                self.assertEqual(snapshot_with_mode(root), (before, "0750"))
+                with mock.patch.object(sbtd_migration_files, "_hash_stream", side_effect=change_after_first_read):
+                    if change_root:
+                        with self.assertRaises(ContractError) as caught:
+                            snapshot_with_mode(root, mode_only_for="directory", expected_type="directory")
+                        self.assertEqual(caught.exception.code, "state-conflict")
+                    else:
+                        self.assertEqual(
+                            snapshot_with_mode(root, mode_only_for="directory", expected_type="directory"),
+                            (None, "0750"),
+                        )
+                self.assertEqual(snapshot(root), before)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows tree observation")
+    def test_historical_windows_tree_rechecks_earlier_child_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            branch = root / "a-dir"
+            branch.mkdir()
+            first, second = branch / "a.txt", root / "z.txt"
+            first.write_bytes(b"first")
+            second.write_bytes(b"second")
+            before = snapshot(root)
+            second_id = second.lstat()
+            hash_stream = sbtd_migration_files._hash_stream
+
+            def change_already_read_file(stream):
+                checksum = hash_stream(stream)
+                if os.path.samestat(second_id, os.fstat(stream.fileno())):
+                    first.chmod(stat.S_IREAD)
+                return checksum
+
+            self.assertEqual(snapshot_with_mode(root), (before, None))
+            try:
+                with (
+                    mock.patch.object(sbtd_migration_files, "_hash_stream", side_effect=change_already_read_file),
+                    self.assertRaises(ContractError) as caught,
+                ):
+                    snapshot_with_mode(root, expected_type="directory")
+                self.assertEqual(caught.exception.code, "state-conflict")
+                self.assertFalse(first.lstat().st_mode & stat.S_IWUSR)
+                self.assertEqual(snapshot(root), before)
+                first.chmod(stat.S_IWRITE)
+                with mock.patch.object(sbtd_migration_files, "_hash_stream", side_effect=change_already_read_file):
+                    self.assertEqual(snapshot_with_mode(root, expected_type="file"), (None, None))
+            finally:
+                first.chmod(stat.S_IWRITE)
+
     def test_conflicting_restore_reports_the_retained_object_without_overwriting(self):
         for directory_target in (False, True):
             with (
@@ -457,6 +564,21 @@ class MigrationFileTests(unittest.TestCase):
 
             self.assertTrue(changed)
             self.assertEqual(target.read_bytes(), b"new-user-content")
+            self.assertEqual(list(root.iterdir()), [target])
+
+    def test_file_withdrawal_guard_keeps_original(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "owned"
+            target.write_bytes(b"original")
+            before = snapshot(target)
+            identity = target.lstat()
+            refusal = ContractError("dependency-changed", "a required resource changed")
+            with self.assertRaises(ContractError) as caught:
+                remove_reference(target, before, scope=root, before_withdrawal=mock.Mock(side_effect=refusal))
+            self.assertIs(caught.exception, refusal)
+            self.assertEqual(snapshot(target), before)
+            self.assertTrue(os.path.samestat(identity, target.lstat()))
             self.assertEqual(list(root.iterdir()), [target])
 
     def test_directory_removal_guard_runs_only_before_a_validated_withdrawal(self):
@@ -1526,6 +1648,120 @@ def _set_test_windows_ea(handle):
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows file security")
 class WindowsRetirementPermissionTests(unittest.TestCase):
+    def test_exclusive_republication_is_required_before_live_withdrawal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            target = parent / "selected.txt"
+            target.write_bytes(b"original")
+            _powershell(_SET_RETIREMENT_DACL, target)
+            raw = capture_windows_permissions(target)
+            before = snapshot(target)
+            approved = _approved_windows_file(target, raw)
+
+            preflight_windows_permissions(target, raw)
+            self.assertEqual(list(parent.iterdir()), [target])
+            # Deny FILE_ADD_FILE only on this parent. Staging a subdirectory
+            # and writing its contents must still work.
+            _powershell("""
+$ErrorActionPreference = 'Stop'
+$path = $env:SBTD_PRIVATE_PATH
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$acl = Get-Acl -LiteralPath $path
+$acl.SetSecurityDescriptorSddlForm("D:P(D;;0x2;;;$me)(A;OICI;FA;;;$me)", 'Access')
+Set-Acl -LiteralPath $path -AclObject $acl
+[Console]::Out.Write('ok')
+""", parent)
+            probe = require_private_directory(parent / "private", create=True)
+            (probe / "file").write_bytes(b"safe")
+            with self.assertRaises(PermissionError):
+                (parent / "denied").touch()
+
+            for action in (
+                lambda: preflight_windows_permissions(target, raw),
+                lambda: remove_reference(target, before, scope=parent, **approved),
+                lambda: write_file(
+                    target, b"changed", before, scope=parent,
+                    windows_permissions=raw, windows_mode=approved["expected_windows_mode"], **approved,
+                ),
+            ):
+                with self.assertRaises(ContractError) as caught:
+                    action()
+                self.assertEqual(caught.exception.code, "permissions-unproven")
+                self.assertEqual(snapshot(target), before)
+                self.assertEqual(_approved_windows_file(target, capture_windows_permissions(target)), approved)
+                self.assertEqual(set(parent.iterdir()), {target, probe})
+
+    def test_failed_probe_cleanup_reports_its_actual_name(self):
+        import sbtd_retirement_permissions as permissions
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "selected.txt"
+            target.write_bytes(b"original")
+            before = snapshot(target)
+            raw = capture_windows_permissions(target)
+            with (
+                mock.patch.object(permissions, "_rename_handle", wraps=permissions._rename_handle) as renamed,
+                mock.patch.object(permissions, "_delete_handle", side_effect=OSError("fixture cleanup refusal")),
+                self.assertRaises(RetainedObjectError) as caught,
+            ):
+                preflight_windows_permissions(target, raw)
+            renamed.assert_called_once()
+            probe = renamed.call_args.args[1]
+            self.assertEqual(probe.parent, root)
+            self.assertNotEqual(probe, target)
+            self.assertNotIn(str(probe), str(caught.exception))
+            self.assertEqual(caught.exception.retained_refs, [{"path": str(probe), "state": file_state(b"")}])
+            self.assertEqual(probe.read_bytes(), b"")
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(set(root.iterdir()), {target, probe})
+
+    def test_access_qualifiers_are_queried_and_not_replayed(self):
+        import sbtd_retirement_permissions as permissions
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "selected.txt"
+            target.write_bytes(b"original")
+            before = snapshot(target)
+            raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
+            # A lower integrity label on our synthetic file needs no elevation.
+            subprocess.run(
+                ["icacls.exe", str(target), "/setintegritylevel", "L"],
+                check=True, capture_output=True, timeout=10,
+            )
+            api = permissions._win32()
+            with mock.patch.object(api, "GetSecurity", wraps=api.GetSecurity) as query:
+                with self.assertRaisesRegex(ContractError, "unsupported system access qualifier") as caught:
+                    remove_reference(target, before, scope=root, **approved)
+            self.assertEqual(caught.exception.code, "permissions-unproven")
+            query.assert_called_once()
+            self.assertEqual(query.call_args.args[2] & 0x1F0, 0x1F0)
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(windows_file_identity(target), approved["expected_windows_identity"])
+
+    def test_native_file_guard_refuses_before_withdrawing_original(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "selected.txt"
+            target.write_bytes(b"original")
+            before = snapshot(target)
+            raw = capture_windows_permissions(target)
+            approved = _approved_windows_file(target, raw)
+            refused = PermissionError("fixture dependency read refused")
+            guard = mock.Mock(side_effect=refused)
+            with self.assertRaises(PermissionError) as caught:
+                write_file(
+                    target, b"changed", before, scope=root, before_publish=guard,
+                    windows_permissions=raw, windows_mode=approved["expected_windows_mode"], **approved,
+                )
+            self.assertIs(caught.exception, refused)
+            guard.assert_called_once_with()
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(_approved_windows_file(target, capture_windows_permissions(target)), approved)
+            self.assertEqual(list(root.iterdir()), [target])
+
     def test_retirement_refuses_named_stream_without_modifying_either_stream(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1790,7 +2026,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
                             other.write(b"new occupant")
 
                 def dispose(handle, *, read_only):
-                    if cleanup_fails:
+                    if cleanup_fails and held:
                         raise OSError("candidate removal failed")
                     delete(handle, read_only=read_only)
 

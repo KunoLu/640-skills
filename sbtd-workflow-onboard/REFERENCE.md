@@ -562,7 +562,7 @@ Command shapes below require actual authorized values in place of angle-bracket 
 ```text
 python <installed-onboard.py> migration --phase plan --projects-root <comma-separated-absolute-roots> --backup-root <external-private-vault> --custodian <actual-label> [--publication-decisions <private-file>] [--routing-approvals <private-file>] [--routing-approval-key <private-key-outside-vault>] [--successor-manifest <private-manifest-file> --successor-apply-receipt <complete-private-receipt> --deployment-mode init|init-projects] --json
 python <installed-onboard.py> migration --phase apply --manifest <private-manifest-file> [--apply-receipt <prior-private-receipt>] (--routing-approvals <private-file> | --no-routing-approvals) --yes --json
-python <installed-onboard.py> migration --phase verify --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --deployment-evidence <private-deployment-file> [--post-write-attestation <private-file>] --json
+python <installed-onboard.py> migration --phase verify --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --deployment-evidence <private-deployment-file> [--post-write-attestation <private-file>] [--previous-deployment-evidence <immediate-prior-private-receipt> ...] --json
 python <installed-onboard.py> migration --phase reconcile --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --missing-deployment-evidence <absent-private-path> --deployment-evidence-out <new-private-path> --yes --json
 python <installed-onboard.py> migration --phase cleanup --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --deployment-evidence <private-deployment-file> --verification <private-verification-file> [--cleanup-receipt <prior-private-cleanup-receipt>] --confirm-cleanup <current-verification-id> --json
 python <installed-onboard.py> recovery --phase plan --manifest <private-manifest-file> [--apply-receipt <partial-apply-receipt>] [--deployment-evidence <partial-deployment-evidence>] [--cleanup-receipt <partial-cleanup-receipt>] [--projects-root <comma-separated-absolute-roots>] --json
@@ -572,6 +572,8 @@ python <installed-onboard.py> cleanup-legacy --phase apply --plan <private-clean
 ```
 
 `--post-write-attestation` is verify-only. The detached private record has `schema_version: 1`, `purpose: post-write-mode`, `deployment_id` and `attestations`. Each `signed-attestation` entry binds the deployment and resource IDs, `after`, four octal mode digits and the issuer's signed `observed_at` within the original execution window. Verify uses the existing trusted issuer; this is not a timestamp service, a signer, a new trust key, or a substitute for the signed runtime hop. Do not mint permissions after the fact. Undated or untrusted observations do not establish the historical mode. Verification never rewrites the original receipt or grants cleanup, deployment or repair authority.
+
+If the final deployment carried a successful write from an earlier attempt, pass `--previous-deployment-evidence` once per prior receipt, newest to oldest, through the original write. The signed observation must match the actual write attempt; do not reissue it for the retry. Without a verifiable chain, that mode remains unverified. Other resources and independently provable drift are still reported. A first-attempt write needs no prior receipt.
 
 Historical mode attestations apply only to POSIX mode bits. They do not establish Windows owner, group or DACL history. Native Windows ACL checks during a newly confirmed retirement are a separate contract.
 
@@ -713,6 +715,10 @@ rc.3 does not install Graft, write a managed MCP entry, install hooks, build a p
 
 **Reset is not cleanup consent.** Preview with `plan --action reset` and the same platform, roots and options. A retirement write requires the displayed digest as `--confirm-retirement`, `--yes`, and an existing private `--retirement-backup-root` outside all installation targets. Supply the `--retirement-evidence` descriptor inside the vault. Select the affected host before replacing an old launcher. A proven project fence gets a selective retirement write instead of a whole-file template overwrite. Other overlapping writes stop the reset; exclude the target and preview again. Omitting `--action` previews `init` and authorizes no write.
 
+**When domains share a live launcher, split retirement from installation.** In each known affected configuration domain, preview `plan --action reset --retirement-only` with that domain's `--platform`, private evidence and backup root. Run `reset --retirement-only` with the identical selection, `--yes`, and `--confirm-retirement` set to that preview's `graftRetirement.confirmationId`. The operation retires the displayed registrations or fences but leaves the Skill and launcher in place. Save `retirementResult.plan_path` and `retirementResult.receipt_path` for each domain.
+
+For the final replacement, repeat `--retirement-binding PLAN RECEIPT` once per affected domain on the preview and execution. `--retirement-domain codex|omp` explicitly selects a currently effective domain for observation; it does not approve deleting registrations there. Inspect `graftRetirement.launcherRetirements` and confirm the **new** preview ID. The check does not search other accounts or profiles. Missing proof, a rolled-back receipt, or a still-active dependency means the launcher stays.
+
 `--retirement-evidence` points to a private JSON descriptor, not a directory to scan. Its envelope has exactly `schema_version: 1`, `payload`, and `descriptor_id`. The payload is `{"schema":"sbtd-retirement-evidence/1","items":[...]}`. Each item is one of `{"kind":"operation-results","path":"..."}`, `{"kind":"manifest-deployment","manifest":"...","deployment":"..."}`, or `{"kind":"upgrade-plan-apply","plan":"...","receipt":"..."}`. Replace each path with an absolute regular file inside the selected vault. Compute `descriptor_id` as SHA-256 of the payload's canonical UTF-8 JSON bytes (`canonical_json_bytes` in `onboard_contracts.py`). This digest detects changes; it does not prove who wrote a live entry. Never manufacture an old write receipt.
 
 If an rc.2 receipt names a backup inside the project, do not put the vault there. A custodian may supply a private copy using the optional `backup_copies` object on that evidence item (also supported by upgrade scopes). Its key is the exact `backup_ref.path` spelling in the receipt; its value is the absolute canonical path of a private regular file in the selected vault. Verification reads the selected copy, not the historical project path, and checks its bytes against the receipt. The copy's permissions do not prove the historical target's permissions. This choice does not authorize scanning or moving project backups.
@@ -721,7 +727,9 @@ After a confirmed reset, keep `retirementResult.plan_path`, `retirementResult.re
 
 `retirementResult.writes` is `true` for measured changes, `false` for measured no-write and `null` for unknown outcomes. An unchanged plan may reuse its byte-identical saved copy. After partial execution, use the original private plan and cumulative receipt for explicit `cleanup-legacy --phase apply` or conditional rollback. An intent plus matching current bytes alone does not prove the write happened; preserve the vault and reconcile an unknown result rather than rerunning ordinary reset.
 
-The root installers check that the selected source accepts retirement-aware plan and reset options **before** normal or project-only onboarding. An older source that only accepts `plan --action` is not compatible. This is an isolated, parse-only check (`-I -B`), not source authentication or consent. `--no-mcp` only skips the installer's generic MCP menu and is not forwarded to Onboard. If retirement is required, use the explicit plan and confirmation sequence.
+The root installers check source compatibility before normal or project-only onboarding. They also check before forwarding migration plan/apply/reconcile, upgrade plan/apply/authorize-link or verify with `--probe`, and recovery apply. These paths could otherwise run retired code or restore old wiring. Workflow help, recovery plan and supported legacy cleanup retain their own scope. A historical source's disk-only verification does not produce current D7 evidence.
+
+Before optional CLI or MCP writes, the installers validate the required Skill payloads and check for overlapping Caveman targets. A Codex MCP menu write needs a supported TOML reader; an empty menu with no configuration to read does not. `--no-mcp` only skips that menu. Source compatibility does not authenticate the source or grant retirement consent.
 
 Standalone cleanup:
 
@@ -732,6 +740,7 @@ python scripts/onboard.py cleanup-legacy --phase plan --projects-root /abs/proje
 python scripts/onboard.py cleanup-legacy --phase apply --plan "${PLAN_PATH:?}" \
   --confirm-cleanup "${PLAN_ID:?}" --json
 # Only for rollback: set RECEIPT_PATH from the preceding apply's cleanup_legacy.receipt_path.
+# Mixed cleanup: this restores all eligible changes in the receipt, not just Graft entries.
 python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}" \
   --cleanup-receipt "${RECEIPT_PATH:?}" --confirm-cleanup "${PLAN_ID:?}" --json
 ```
@@ -745,7 +754,11 @@ Starting rollback closes that execution to further apply. Keep the original appl
 
 On Windows, a mixed `cleanup-legacy` batch cannot start when a pending ordinary cleanup would make rollback of the retirement batch unprovable. Nothing in that plan is implicitly skipped. If the project otherwise permits reset, preview `plan --action reset` with the selected domain and private evidence. Accept it only if **all** installation and retirement effects are wanted. A retained `.trellis` tree can itself block reset: do not delete the tree or bypass preflight to retire a registration. Leave the blocked files intact until the host owner has independently reviewed a reversible operation and its private backup. Any later `cleanup-legacy` requires a fresh plan and separate confirmation.
 
-An upgrade plan includes `graftRetirement`. Confirm that displayed plan with the existing upgrade confirmation. Upgrade success is not cleanup consent. Upgrade has no `--retirement-evidence` flag. Declare retirement only as scoped `retirement_evidence` receipt bindings in the upgrade scope, together with the normal single private `backup_root`. Shell profiles are not rewritten to place a removed command on `PATH`. Generic `upgrade verify --probe` stays and does not start Graft.
+An upgrade plan includes `graftRetirement`. Confirm the displayed upgrade plan; upgrade success is not cleanup consent. Use scoped `retirement_evidence` with one private `backup_root`, not a `--retirement-evidence` flag. Shell profiles are not rewritten to place a removed command on `PATH`. Generic `upgrade verify --probe` stays and does not start Graft.
+
+For a shared launcher, evidence of who wrote a registration does not prove another domain retired its registration. Supply the applicable completed transactions in `scope.retirement_bindings` as `[plan_path, receipt_path]` pairs. Upgrade binds them in `graftRetirement.launcher_bindings` and checks them again before removing the launcher. A receipt from another profile of the same host is not a substitute.
+
+If an upgrade preflight returns `retained_evidence_id`, inspect `upgrade-preflight-<id>.json` in the plan's private backup root. Keep any retained original there; the public error does not disclose its path or authorize deletion.
 
 Upgrade retirement uses the [upgrade recovery](#upgrade-alignment) plan and its confirmed recovery apply, not a standalone cleanup receipt. To request an initial migration deployment, select `--deployment-mode init` (or `init-projects`) and `--deployment-platform codex` (or `omp`) during `migration --phase plan`. Review and save that manifest, then perform the approved migration apply. Invoke the matching sealed mode with the same project roots, its apply receipt and a new private evidence output:
 

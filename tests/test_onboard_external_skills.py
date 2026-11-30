@@ -1120,9 +1120,9 @@ class ExternalSkillInstallTests(unittest.TestCase):
             config.write_bytes(registration)
             return staged
 
-        args = onboard.build_parser().parse_args([
-            "init", "--platform", "codex", "--global-skills-dir", str(self.skills_dir), "--yes", "--json",
-        ])
+        parser = onboard.build_parser()
+        flags = ["--platform", "codex", "--retirement-domain", "omp",
+                 "--global-skills-dir", str(self.skills_dir), "--json"]
         out = io.StringIO()
         with (
             mock.patch.dict(os.environ, {
@@ -1134,12 +1134,19 @@ class ExternalSkillInstallTests(unittest.TestCase):
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(io.StringIO()),
         ):
+            code = onboard.run("plan", parser.parse_args(["plan", "--action", "init", *flags]))
+            self.assertEqual(code, 0, out.getvalue())
+            confirmation = json.loads(out.getvalue())["graftRetirement"]["confirmationId"]
+            self.assertIsNotNone(confirmation)
+            out.seek(0)
+            out.truncate(0)
+            args = parser.parse_args(["init", "--yes", "--confirm-retirement", confirmation, *flags])
             code = onboard.run(args.mode, args)
         self.assertEqual(code, 3, out.getvalue())
         result = json.loads(out.getvalue())
         row = next(row for row in result["operationResults"] if row["label"] == "global skill sbtd-workflow-onboard")
         self.assertEqual(row["status"], "failed")
-        self.assertIn("affected Codex or OMP domain", row["reason"])
+        self.assertIn("Bind each affected domain", row["reason"])
         self.assertNotIn("retirementResult", result)
         self.assertEqual(config.read_bytes(), registration)
         self.assertEqual(launcher.read_bytes(), b"historical launcher; never execute\n")
@@ -1155,6 +1162,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
             ("diagnose", "sbtd-workflow-onboard", True),
             ("registration", "sbtd-workflow-onboard", True),
             ("registration", "diagnosing-bugs", False),
+            ("launcher", "sbtd-workflow-onboard", True),
             ("fence", "sbtd-workflow-onboard", True),
             ("fence-created", "sbtd-workflow-onboard", True),
             ("fence-after-backup", "sbtd-workflow-onboard", True),
@@ -1175,7 +1183,8 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 domain = root / "codex"
                 domain.mkdir()
                 config = domain / "config.toml"
-                flags = ["--platform", "codex", "--global-skills-dir", str(skills), "--json"]
+                flags = ["--platform", "codex", "--retirement-domain", "omp",
+                         "--global-skills-dir", str(skills), "--json"]
                 project = root / "project"
                 agents = project / "AGENTS.md"
                 ordinary_rules = b"original project rules\n"
@@ -1233,6 +1242,10 @@ class ExternalSkillInstallTests(unittest.TestCase):
                         config.write_bytes(new_registration)
                     elif changed in {"fence", "fence-created"}:
                         agents.write_bytes(fenced_rules)
+                    elif changed == "launcher":
+                        replacement = launcher.with_suffix(".replacement")
+                        replacement.write_bytes(launcher.read_bytes())
+                        os.replace(replacement, launcher)
                     elif changed != "fence-after-backup":
                         self.write_valid_skill(skills / changed, changed, "concurrent change")
                     return staged
@@ -1252,9 +1265,8 @@ class ExternalSkillInstallTests(unittest.TestCase):
                         code = onboard.run("plan", parser.parse_args(["plan", "--action", "reset", *flags]))
                     self.assertEqual(code, 0, stdout.getvalue())
                     confirmation = json.loads(stdout.getvalue())["graftRetirement"]["confirmationId"]
-                    self.assertEqual(confirmation is not None, confirmed)
-                    if confirmation is not None:
-                        flags += ["--confirm-retirement", confirmation]
+                    self.assertIsNotNone(confirmation)
+                    flags += ["--confirm-retirement", confirmation]
                     before = (skills / "diagnosing-bugs/SKILL.md").read_bytes()
                     stdout = io.StringIO()
                     with (
@@ -1283,12 +1295,14 @@ class ExternalSkillInstallTests(unittest.TestCase):
                         self.assertEqual(backup.read_bytes(), ordinary_rules)
                         denied = [row for row in payload["operationResults"] if row["target"] == str(agents)]
                         self.assertEqual([row["status"] for row in denied], ["failed"])
-                elif changed == "registration" and confirmed:
+                elif changed in {"registration", "launcher"} and confirmed:
                     # External staging completed, but the bundled launcher was not withdrawn.
                     self.assertEqual(code, 3, payload)
                     self.assertEqual(transaction["status"], "committed")
                     denied = [row for row in payload["operationResults"] if row["target"] == str(target)]
                     self.assertEqual([row["status"] for row in denied], ["failed"])
+                    if changed == "launcher":
+                        self.assertIn("the selected launcher differs", denied[0]["reason"])
                 else:
                     self.assertEqual(code, 4, payload)
                     self.assertEqual(transaction["status"], "aborted-before-commit")
@@ -1299,6 +1313,8 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     self.assertEqual(user_data.read_bytes(), b"keep user data\n")
                 if changed == "registration":
                     self.assertEqual(config.read_bytes(), new_registration)
+                elif changed == "launcher":
+                    self.assertFalse(config.exists())
                 elif not changed.startswith("fence"):
                     self.assertIn(b"concurrent change", (skills / changed / "SKILL.md").read_bytes())
                     self.assertFalse(config.exists())

@@ -600,6 +600,44 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 self.assertEqual(batch.agents.read_bytes(), PROJECT_AGENTS_TEMPLATE.read_bytes())
                 self.assertEqual((other / "AGENTS.md").read_bytes(), other_agents)
 
+    def test_project_only_seals_protection_for_retained_historical_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            (batch.root / ".trellis/.developer").unlink()
+            graph = batch.root / "graft"
+            graph.mkdir()
+            (graph / "index.json").write_bytes(b"{}\n")
+            state = batch.root / ".graft"
+            state.write_bytes(b"retained state\n")
+            retained = {path: snapshot(path) for path in (graph, state)}
+            with mock.patch.dict(os.environ, batch.environment):
+                manifest = batch.plan(deployment_mode="init-projects")
+                project, = manifest["payload"]["projects"]
+                operations = project["private_operations"]
+                protection, = [op for op in operations if op["selector"] == "local-ignore"]
+                self.assertFalse(any(op["phase"] == "deploy" for op in operations))
+                project["private_operations"] = [op for op in operations if op != protection]
+                omitted = seal_document("manifest", manifest["payload"])
+                omitted_path = batch.evidence / "omitted.json"
+                save_document(omitted_path, omitted, private_root=batch.evidence)
+                before = snapshot(batch.root)
+                with self.assertRaises(ContractError) as refusal:
+                    apply_migration(omitted_path, confirmed=True, no_routing_approvals=True)
+                self.assertEqual(refusal.exception.code, "semantic-violation")
+                self.assertEqual(snapshot(batch.root), before)
+
+                project["private_operations"] = operations
+                manifest_path, applied = batch.apply(manifest, "protected")
+                ignore = (batch.root / ".gitignore").read_bytes().splitlines()
+                self.assertLessEqual({b"/graft", b"/.graft"}, set(ignore))
+                output = batch.evidence / "deployment.json"
+                deployed, code = execute_migration_deployment(
+                    batch.load(manifest_path, applied, output, mode="init-projects")
+                )
+                self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                self.assertEqual(deployed["operationResults"], [])
+            self.assertEqual({path: snapshot(path) for path in retained}, retained)
+
     def test_project_only_refuses_nonregular_rules_before_plan_apply_and_deploy(self):
         for kind, diagnostic in (("directory", "target-conflict"), ("symlink", "unsafe-path")):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
@@ -911,6 +949,38 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertEqual(batch.agents.read_bytes(), drift)
             self.assertEqual({path: snapshot(path) for path in before}, before)
 
+    def test_full_successor_rechecks_ignore_protection_after_smoke(self):
+        from sbtd_deployment_smoke import run_project_smoke
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            ignore = batch.root / ".gitignore"
+
+            def lose_line_after_smoke(*args, **kwargs):
+                refs = run_project_smoke(*args, **kwargs)
+                ignore.write_bytes(ignore.read_bytes().replace(b"/graft", b"# withdrawn"))
+                return refs
+
+            with mock.patch.dict(os.environ, batch.environment):
+                original_path, original_apply = batch.apply(batch.plan(), "original")
+                successor = batch.plan(
+                    deployment_mode="init", successor_manifest=original_path,
+                    successor_apply_receipt=original_apply,
+                )
+                manifest_path, applied = batch.apply(successor, "successor")
+                output = batch.evidence / "deployment.json"
+                context = batch.load(manifest_path, applied, output)
+                self.assertIn(b"/graft", ignore.read_bytes().splitlines())
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=lose_line_after_smoke):
+                    result, code = execute_migration_deployment(context)
+            self.assertEqual((code, result["status"]), (5, "failed"), result)
+            self.assertIn(b"# withdrawn", ignore.read_bytes())
+            self.assertFalse(output.exists())
+            self.assertIsNone(result["deploymentEvidence"])
+            self.assertTrue(any(row["status"] == "succeeded" for row in result["operationResults"]))
+
     def test_zero_apply_predecessor_can_plan_and_deploy_project_successor(self):
         with tempfile.TemporaryDirectory() as directory:
             batch = _Batch(Path(directory).resolve())
@@ -1104,12 +1174,25 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             project_mcp_bytes = canonical_json_bytes({"mcpServers": {"retained": {
                 "command": "python", "args": [os.path.relpath(launcher, fixture.root)],
             }}})
+            codex_project = fixture.root / ".codex"
+            project_hooks = codex_project / "hooks.json"
+            project_codex_mcp = codex_project / "config.toml"
+            project_codex_mcp_bytes = (
+                '[mcp_servers.retained]\ncommand = "python"\n'
+                f"args = [{json.dumps(str(launcher))}]\n"
+            ).encode("utf-8")
+            # OMP cannot supply the selected project's Codex observation.
+            omp_settings = fixture.home / ".omp/agent/config.yml"
+            omp_settings.parent.mkdir(parents=True, exist_ok=True)
+            omp_settings.write_text("disabledProviders: [codex]\n", encoding="utf-8")
             registrations = (
                 (fixture.home / ".omp/agent/mcp.json", canonical_json_bytes({
                     "mcpServers": {"retained": {"command": str(launcher)}},
                 })),
                 (project_mcp, project_mcp_bytes),
                 (selected_hook, hook_bytes),
+                (project_hooks, hook_bytes),
+                (project_codex_mcp, project_codex_mcp_bytes),
             )
             for config, registration in registrations:
                 with self.subTest(config=config):
@@ -1165,7 +1248,7 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 return stage
 
             previous = None
-            for index, (config, registration) in enumerate(((selected_hook, hook_bytes), (project_mcp, project_mcp_bytes))):
+            for index, (config, registration) in enumerate(registrations[1:]):
                 with (
                     self.subTest(staged_registration=config.name),
                     mock.patch("sbtd_migration_files._stage_tree", side_effect=register_during_staging),

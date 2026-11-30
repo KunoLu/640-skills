@@ -46,12 +46,13 @@ from onboard_arguments import (
     validate_migration_args,
     validate_project_check_args,
     validate_recovery_args,
+    validate_retirement_args,
     validate_upgrade_args,
 )
 from onboard_contracts import canonical_json_bytes
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
-from sbtd_project import StateInspection, TaskDataError, inspect_project_state, open_regular_file
-from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES, LEGACY_LAUNCHER_RELATIVE
+from sbtd_project import StateInspection, TaskDataError, inspect_project_state, open_regular_file, project_metadata_path
+from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SKILL_ENTRY_DIR = Path(__file__).absolute().parents[1]
@@ -689,10 +690,8 @@ def project_git_environment(
     }
 
 
-def native_git_argv(
-    root: Path, *arguments: str, path: str | None = None,
-) -> tuple[str, ...]:
-    """Select a native Git outside the checkout; never dispatch a PATH wrapper."""
+def _native_git_location(root: Path, path: str | None = None) -> tuple[Path, Path]:
+    """Return the native image and the search directory containing its git alias."""
     from onboard_contracts import _path_contains
 
     search = os.environ.get("PATH", "") if path is None else path
@@ -724,11 +723,19 @@ def native_git_argv(
             b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
         }:
             continue
-        return (
-            str(executable), "--no-pager", "--no-optional-locks",
-            "-c", "core.fsmonitor=false", "-C", str(root), *arguments,
-        )
+        pinned = os.environ.get("SBTD_SMOKE_GIT") if os.environ.get("SBTD_PROJECT_SMOKE") == "1" else None
+        if pinned and str(executable) != pinned:
+            raise FileNotFoundError("the smoke Git executable changed")
+        return executable, folder
     raise FileNotFoundError("a native Git installation outside the project is required")
+
+
+def native_git_argv(root: Path, *arguments: str, path: str | None = None) -> tuple[str, ...]:
+    executable, _ = _native_git_location(root, path)
+    return (
+        str(executable), "--no-pager", "--no-optional-locks",
+        "-c", "core.fsmonitor=false", "-C", str(root), *arguments,
+    )
 
 
 def subprocess_command(command: tuple[str, ...]) -> tuple[str, ...] | str:
@@ -1338,20 +1345,8 @@ def is_react_project(project_root: Path | None, *, contained: bool = False) -> b
     return any(marker in dependencies for marker in REACT_PROJECT_DEPENDENCY_MARKERS)
 
 
-def _project_metadata_path(project_root: Path | None, relative: str, *, contained: bool) -> Path | None:
-    """Ordinary callers may use workspace links; bound smoke stays inside its selected root."""
-    if project_root is None:
-        return None
-    try:
-        root = project_root.resolve(strict=True)
-        marker = (root / relative).resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-    return marker if not contained or marker.is_relative_to(root) else None
-
-
 def has_shadcn_components_config(project_root: Path | None, *, contained: bool = False) -> bool:
-    marker = _project_metadata_path(project_root, "components.json", contained=contained)
+    marker = project_metadata_path(project_root, "components.json", contained=contained)
     return marker is not None and marker.is_file()
 
 
@@ -1494,7 +1489,7 @@ def check_maestro_cli(java_check: dict[str, object]) -> dict[str, object]:
 
 
 def project_package_json(project_root: Path | None, *, contained: bool = False) -> dict[str, object] | None:
-    package_json = _project_metadata_path(project_root, "package.json", contained=contained)
+    package_json = project_metadata_path(project_root, "package.json", contained=contained)
     if package_json is None:
         return None
     try:
@@ -1516,11 +1511,11 @@ def check_playwright_project(project_root: Path | None, *, contained: bool = Fal
             "playwright.config.mts",
             "playwright.config.cts",
         ):
-            marker = _project_metadata_path(project_root, name, contained=contained)
+            marker = project_metadata_path(project_root, name, contained=contained)
             if marker is not None and marker.is_file():
                 config_paths.append(str(project_root / name))
         for name in ("tests/e2e", "e2e", "playwright-report", "test-results"):
-            if _project_metadata_path(project_root, name, contained=contained) is not None:
+            if project_metadata_path(project_root, name, contained=contained) is not None:
                 e2e_paths.append(str(project_root / name))
 
     dependencies: dict[str, object] = {}
@@ -1598,7 +1593,7 @@ def build_project_check(
         "playwright": check_playwright_project(project_root, contained=contained),
         "reactBits": check_react_bits_project(project_root, contained=contained),
         "sbtd": inspect_project_setup(project_root, skip_agents, migration_context=migration_context),
-        "languages": detect_project_languages(project_root),
+        "languages": detect_project_languages(project_root, contained=contained),
     }
 
 
@@ -2762,7 +2757,6 @@ def ensure_file_contains(source: Path, target: Path) -> str:
 
 def copy_operation(
     operation: Operation, *, reset: _ResetSkillCommit | None = None,
-    init_args: argparse.Namespace | None = None,
 ) -> str:
     if operation.same_location:
         return "skipped-same-location"
@@ -2792,7 +2786,7 @@ def copy_operation(
         if sealed_states is not None else operation.target.exists()
     )
     if exists:
-        _require_skill_withdrawal_clear(operation.target, reset=reset, init_args=init_args)
+        _require_skill_withdrawal_clear(operation.target, reset=reset)
         remove_existing_target(operation.target)
         action = "overwritten-without-backup"
     else:
@@ -2915,7 +2909,9 @@ def _smoke_git_config_scope(root: Path) -> bool:
         else:
             return False
         git = Path(native_git_argv(root)[0])
-        for path in (common / "config", admin / "config.worktree", common / "info/exclude"):
+        # Linked-worktree identity verification also queries its main checkout.
+        for path in dict.fromkeys((common / "config", common / "config.worktree",
+                                   admin / "config.worktree", common / "info/exclude")):
             file_info = _lstat(_canonical(path))
             if file_info is not None and (not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1):
                 return False
@@ -4057,79 +4053,32 @@ class _ResetSkillCommit:
                 return False
             report = inspect_retirement(selections={"projects": projects})
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
-            raise _ResetSkillStateChanged(f"Reset could not recheck project AGENTS.md at {target}") from exc
+            raise _ResetSkillStateChanged(f"Could not recheck project AGENTS.md at {target}") from exc
         if report["status"] == "blocked" or report["items"]:
             raise _ResetSkillStateChanged(
-                f"Reset refused to replace project AGENTS.md at {target}: "
-                "the current rules are unsafe or contain a Graft fence; preview reset again."
+                f"Refusing to replace project AGENTS.md at {target}: the rules are unsafe or contain a Graft fence. "
+                "Use --skip-project-agents or preview and confirm retirement separately."
             )
         return True
 
 
-def _legacy_launcher_in_skill(target: Path) -> Path | None:
-    """Look only inside the Skill being withdrawn, never another Skill or account."""
-    from sbtd_migration_files import _is_reparse
-
-    try:
-        info = target.lstat()
-    except FileNotFoundError:
-        return None
-    canonical = target / LEGACY_LAUNCHER_RELATIVE
-    try:
-        canonical.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    else:
-        return canonical
-    if not stat.S_ISDIR(info.st_mode) or _is_reparse(info):
-        return None
-
-    # A released package installed under a nested Skills root can also be withdrawn.
-    pending = [target]
-    while pending:
-        with os.scandir(pending.pop()) as children:
-            for child in children:
-                if child.name.casefold() == canonical.name.casefold():
-                    return Path(child.path)
-                if child.is_dir(follow_symlinks=False) and not _is_reparse(child.stat(follow_symlinks=False)):
-                    pending.append(Path(child.path))
-    return None
-
-
 def _require_skill_withdrawal_clear(
     target: Path, *, reset: _ResetSkillCommit | None = None,
-    init_args: argparse.Namespace | None = None,
 ) -> None:
     if reset is not None:
         reset.require_clear(target)
         return
 
     from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import require_launcher_retirements
 
     try:
-        launcher = _legacy_launcher_in_skill(target)
-        if launcher is None:
-            return
-        platform = (getattr(init_args, "platform", None) or "").strip().lower().replace("_", "-")
-        host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
-        if init_args is not None and host is not None and launcher == target / LEGACY_LAUNCHER_RELATIVE:
-            from sbtd_cleanup_legacy import _domain_paths
-            from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
-
-            home = user_home()
-            require_reset_launcher_dependencies_clear(target, selections={
-                "host": host, "configs": _domain_paths(host, home, os.environ),
-                "projects": list(map(str, resolve_project_roots(init_args))),
-            }, home=home, environ=os.environ)
-            return
-        reason = "the Skill contains a legacy launcher and its affected host is not proven clear"
+        require_launcher_retirements((), target=target, environ=os.environ)
     except (ContractError, OSError, RuntimeError, ValueError) as exc:
-        reason = exc.message if isinstance(exc, ContractError) else "the launcher or selected registrations cannot be inspected safely"
-
-    raise _ResetSkillStateChanged(
-        f"Refusing to withdraw {target}: {reason}. "
-        "Preserve the Skill and preview `plan --action reset` for the affected Codex or OMP domain."
-    )
+        raise _ResetSkillStateChanged(
+            f"Refusing to withdraw {target}: the affected Codex or OMP domain is not proven clear. "
+            "Preserve the Skill and preview retirement with the explicitly selected domains."
+        ) from exc
 
 
 def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
@@ -6826,7 +6775,7 @@ def project_scaffold_conflict(
         if not existing:
             return None
         verdicts = gitignore_verdicts(
-            project_root, tuple(existing), native_git=True, smoke=smoke_scratch is not None
+            project_root, tuple(existing), smoke=smoke_scratch is not None
         )
         if isinstance(verdicts, str) or any(
             not verdicts[path].ignored for path in existing
@@ -6836,7 +6785,7 @@ def project_scaffold_conflict(
             tracked = _smoke_tracked_files(project_root, existing, smoke_scratch)
         else:
             tracked = run_project_command(
-                ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60, native_git=True
+                ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60
             )
         if tracked is None or tracked.returncode != 0 or tracked.stdout:
             return "Existing reserved data is tracked or its tracked state could not be verified."
@@ -7317,7 +7266,6 @@ def build_bundled_skill_migration_plan(
 
 def run_bundled_skill_migration(
     plan: dict[str, object], *, reset: _ResetSkillCommit | None = None,
-    init_args: argparse.Namespace | None = None,
 ) -> list[dict[str, object]]:
     if plan.get("status") == "skipped":
         return []
@@ -7345,7 +7293,7 @@ def run_bundled_skill_migration(
             try:
                 if sealed_states is not None:
                     _require_reset_skill_state(legacy_target, sealed_states)
-                _require_skill_withdrawal_clear(legacy_target, reset=reset, init_args=init_args)
+                _require_skill_withdrawal_clear(legacy_target, reset=reset)
                 remove_existing_target(legacy_target)
             except (OSError, _ResetSkillStateChanged) as exc:
                 results.append(
@@ -7616,15 +7564,20 @@ def ensure_confirmed(args: argparse.Namespace, mode: str) -> None:
         )
 
 
-def _reset_directory_effects(
+def _setup_directory_effects(
     skills_root: Path,
     operations: list[Operation],
     bundled_plan: dict[str, object],
     migration_plan: dict[str, object],
     caveman_plan: dict[str, object],
+    *,
+    overwrite: bool,
 ) -> dict[Path, str]:
-    effects = {op.target: "install" for op in operations if op.kind == "dir" and not op.same_location}
-    required = external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
+    effects = ({op.target: "install" for op in operations if op.kind == "dir" and not op.same_location}
+               if overwrite else {})
+    required = (external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES)) if overwrite else [
+        name for name in EXTERNAL_SKILL_SOURCES if not external_skill_target_is_valid(skills_root, name)
+    ])
     effects.update((skills_root / name, "remove") for name in (
         *external_transaction_aliases(required), *cast(list[str], migration_plan["removeLegacy"]),
     ))
@@ -7637,12 +7590,68 @@ def _reset_directory_effects(
     return effects
 
 
+def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> None:
+    from sbtd_upgrade_paths import paths_overlap
+
+    # An onboarding write can itself turn a missing or current family into a
+    # repair candidate. Check both existing entries and pinned destinations.
+    family = [
+        *caveman_family_dirs(skills_root),
+        *(skills_root / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF]),
+    ]
+    for target in targets:
+        physical = target.resolve()
+        if any(paths_overlap(entry, path) for entry in family for path in (target, physical)):
+            raise RuntimeError(f"Onboard target overlaps the Caveman Skill family: {target}. Select disjoint paths.")
+
+
+def installer_setup_preflight(action: str, argv: list[str]) -> int:
+    """Current-source installer contract; validate only required setup inputs."""
+    from importlib import import_module
+    from onboard_contracts import ContractError
+
+    args = build_parser().parse_args([action, *argv])
+    project_only = action == "init-projects"
+    try:
+        modules = {
+            "sbtd_launcher_retirement": "require_launcher_retirements",
+            "sbtd_language_tooling": "detect_project_languages" if project_only else "check_language_tooling",
+        }
+        if not project_only:
+            modules["sbtd_onboard_retirement"] = "preview"
+        if not project_only or not args.skip_project_agents:
+            modules["sbtd_retirement"] = "inspect_retirement"
+        for name, required in modules.items():
+            source = SKILL_DIR / "scripts" / f"{name}.py"
+            if not source.is_file() or not callable(getattr(import_module(name), required, None)):
+                raise RuntimeError(f"the selected package lacks a usable {source.name}")
+        if project_only:
+            return 0
+
+        skills_root = scoped_skills_root(args)
+        operations = build_operations(action, args)
+        _check_installer_caveman_overlap(skills_root, [
+            op.target for op in operations if not op.same_location
+        ])
+        selected = (
+            external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
+            if action == "reset" else missing_required_external_skills(args)
+        )
+        if selected:
+            # Stable source resolution reads and verifies inputs; it does not stage files.
+            resolve_external_install_sources(selected, "stable", SKILL_DIR)
+    except (ContractError, ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError) as error:
+        print(f"Onboard setup preflight: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
+    from onboard_contracts import ContractError
+
     args = build_parser().parse_args(["plan", *argv])
     if args.platform == "codex":
-        from onboard_contracts import ContractError
-
         try:
             from sbtd_retirement import _toml_document
 
@@ -7658,6 +7667,12 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
         target = default_codex_home() / "config.toml"
     else:
         target = Path(menu_target).absolute()
+    skills_root = scoped_skills_root(args)
+    try:
+        _check_installer_caveman_overlap(skills_root, [target])
+    except (ContractError, OSError, RuntimeError, ValueError) as error:
+        print(f"{error} No configuration was written.", file=sys.stderr)
+        return 2
     if args.action != "reset":
         return 0
     from sbtd_upgrade_paths import path_contains
@@ -7674,11 +7689,11 @@ def installer_mcp_preflight(menu_target: str, argv: list[str]) -> int:
 
     from sbtd_onboard_retirement import preview, print_report
 
-    skills_root = scoped_skills_root(args)
     operations = build_operations("reset", args)
-    directory_effects = _reset_directory_effects(
+    directory_effects = _setup_directory_effects(
         skills_root, operations, build_bundled_skill_migration_plan("reset", args),
         build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
+        overwrite=True,
     )
     view, _, _ = preview(
         args, action="reset", operations=operations, skills_root=skills_root,
@@ -7817,6 +7832,11 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if mode == "promote-external-skills-stable":
         return promote_external_skills_stable(args)
 
+    if getattr(args, "retirement_only", False):
+        from sbtd_onboard_retirement import run_retirement_only
+
+        return run_retirement_only(args, skills_root=scoped_skills_root(args), home=user_home(), environ=os.environ)
+
     if mode in {"init", "reset"} and not args.json:
         print_check_results(build_check_results(args), False)
         print("")
@@ -7852,15 +7872,18 @@ def run(mode: str, args: argparse.Namespace) -> int:
     reset: _ResetSkillCommit | None = None
     sealed_states: _SealedSkillStates | None = None
     developer_plan = build_developer_plan(args)
-    if mode in {"plan", "reset"}:
+    bound_init = planned_action == "init" and any(
+        getattr(args, name, None) for name in ("retirement_binding", "retirement_domain", "confirm_retirement")
+    )
+    directory_effects = (
+        _setup_directory_effects(
+            global_skills_dir, operations, bundled_migration_plan, external_migration_plan,
+            cast(dict[str, object], plan_payload["cavemanMaintenance"]), overwrite=planned_action == "reset",
+        ) if planned_action in {"init", "reset"} else {}
+    )
+    if mode in {"plan", "reset"} or bound_init:
         from sbtd_onboard_retirement import preview
 
-        directory_effects = (
-            _reset_directory_effects(
-                global_skills_dir, operations, bundled_migration_plan, external_migration_plan,
-                cast(dict[str, object], plan_payload["cavemanMaintenance"]),
-            ) if planned_action == "reset" else None
-        )
         retirement_home = user_home()
         retirement, execution, suppressed = preview(
             args, action=planned_action, operations=operations, skills_root=global_skills_dir,
@@ -7877,20 +7900,34 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if developer_plan is not None:
         plan_payload["developerPlan"] = developer_plan
 
-    init_args = args if planned_action == "init" else None
-    withdrawal_error = None
-    if init_args is not None:
+    preflight_error = None
+    bindings = retirement.get("launcherRetirements", []) if retirement else []
+    if planned_action in {"init", "init-projects"}:
+        from sbtd_launcher_retirement import require_launcher_retirements
+
+        reset = _ResetSkillCommit(
+            lambda target: require_launcher_retirements(bindings, target=target, environ=os.environ), None,
+            tuple(root / "AGENTS.md" for root in resolve_project_roots(args)),
+        )
         try:
-            for row in cast(list[dict[str, object]], plan_payload["operations"]):
-                if row.get("plannedActionOnInit") == "overwritten-without-backup":
-                    _require_skill_withdrawal_clear(Path(str(row["target"])), init_args=init_args)
-            for item in cast(list[dict[str, list[str]]], bundled_migration_plan["migrations"]):
-                for target in item["legacyTargets"]:
-                    _require_skill_withdrawal_clear(Path(target), init_args=init_args)
+            for op in operations:
+                if op.kind == "file" and not op.same_location:
+                    reset.require_project_agents_clear(op.target)
         except _ResetSkillStateChanged as exc:
-            withdrawal_error = str(exc)
-            plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": withdrawal_error}
-            print(withdrawal_error, file=sys.stderr)
+            preflight_error = str(exc)
+            plan_payload["projectAgentsSafety"] = {"status": "blocked", "reason": preflight_error}
+            print(preflight_error, file=sys.stderr)
+        if preflight_error is None and planned_action == "init" and not (retirement and retirement["blocked"]):
+            try:
+                for row in cast(list[dict[str, object]], plan_payload["operations"]):
+                    if row.get("plannedActionOnInit") == "overwritten-without-backup":
+                        _require_skill_withdrawal_clear(Path(str(row["target"])), reset=reset if bindings else None)
+                for target in directory_effects:
+                    _require_skill_withdrawal_clear(target, reset=reset if bindings else None)
+            except _ResetSkillStateChanged as exc:
+                preflight_error = str(exc)
+                plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": preflight_error}
+                print(preflight_error, file=sys.stderr)
     if mode in {"init", "reset"}:
         plan_payload["requiredExternalInstall"] = None
     plan_json_emitted = False
@@ -7913,14 +7950,22 @@ def run(mode: str, args: argparse.Namespace) -> int:
             print_developer_plan(developer_plan)
     if mode == "plan":
         emit_plan_json()
-        if withdrawal_error or (retirement and retirement["blocked"]):
+        if preflight_error or (retirement and retirement["blocked"]):
             return 2
         if developer_plan is not None:
             return developer_plan_exit_code(developer_plan)
         return 0
 
     ensure_confirmed(args, mode)
-    if withdrawal_error or (retirement and retirement["blocked"]):
+    if preflight_error or (retirement and retirement["blocked"]):
+        emit_plan_json()
+        return 2
+    confirmation = getattr(args, "confirm_retirement", None)
+    if confirmation != (retirement.get("confirmationId") if retirement else None):
+        result = {"status": "blocked", "writes": False, "reason": "Supply the exact displayed --confirm-retirement with --yes."}
+        plan_payload["retirementResult"] = result
+        if not args.json:
+            print("Retirement: " + json.dumps(result, ensure_ascii=False))
         emit_plan_json()
         return 2
     if developer_plan is not None:
@@ -7987,8 +8032,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
 
             assert retirement is not None and execution is not None
             inputs, retirement_id = execution
-            confirmation = getattr(args, "confirm_retirement", None)
-            if retirement_id is not None or confirmation is not None:
+            if retirement_id is not None:
                 result, code = apply_reset(retirement, execution, confirmation)
                 plan_payload["retirementResult"] = result
                 if not args.json:
@@ -7996,6 +8040,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 if code:
                     emit_plan_json()
                     return code
+            if confirmation is not None:
                 sealed_states = {
                     str(row["target"]): cast(dict[str, object], row["before"])
                     for row in cast(list[dict[str, object]], retirement["extraDirectoryEffects"])
@@ -8003,10 +8048,12 @@ def run(mode: str, args: argparse.Namespace) -> int:
             reset = _ResetSkillCommit(partial(
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
+                bindings=bindings,
             ), sealed_states, tuple(Path(root) / "AGENTS.md" for root in inputs["selections"]["projects"]))
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
-            target_dir=global_skills_dir if sealed_states is not None else None, reset=reset,
+            target_dir=global_skills_dir if sealed_states is not None else None,
+            reset=reset if mode == "reset" or bindings else None,
         )
         plan_payload["requiredExternalInstall"] = external_install
 
@@ -8051,7 +8098,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
         except (OSError, RuntimeError) as exc:
             if sealed_states is None and not isinstance(exc, _ResetSkillStateChanged):
                 raise
-            print(f"Reset could not back up {op.target}: {exc}", file=sys.stderr)
+            print(f"Could not back up {op.target}: {exc}", file=sys.stderr)
             plan_payload["backups"] = [
                 {"target": str(original), "backup": str(held)} for original, held in backups
             ]
@@ -8065,7 +8112,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
     operation_results: list[dict[str, object]] = []
     for op in active_operations:
         try:
-            action = copy_operation(op, reset=reset, init_args=init_args)
+            action = copy_operation(op, reset=reset)
             failures = verify_operation(op)
             if failures:
                 operation_results.append(
@@ -8151,7 +8198,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             emit_plan_json()
             return developer_exit
 
-    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, reset=reset, init_args=init_args)
+    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, reset=reset)
     failed_bundled_migrations = [
         item for item in bundled_migration_results if item["status"] == "failed"
     ]
@@ -8584,6 +8631,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    validate_retirement_args(args, parser=parser)
     if args.mode == "check-projects":
         validate_project_check_args(args, parser=parser)
     if args.mode == "migration":

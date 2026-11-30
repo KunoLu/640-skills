@@ -302,33 +302,45 @@ find_python() {
   fi
 }
 
-# Probe source capabilities before collecting inputs; this does not authorize writes.
-assert_plan_action_support() {
-  local probe='
+# Require a current source for onboarding and workflows that can produce or
+# execute retired operations. Released read-only and legacy cleanup paths
+# keep forwarding with their own CLI validation.
+assert_source_compatibility() {
+  if ! "$PYTHON_BIN" -IB - "$SOURCE_ROOT/scripts/onboard.py" "$@" <<'PY'
 import runpy
 import sys
 from pathlib import Path
 
 script = Path(sys.argv[1]).resolve()
-sys.dont_write_bytecode = True
+mode, *forwarded = sys.argv[2:]
+if mode != "setup":
+    options = forwarded[:forwarded.index("--")] if "--" in forwarded else forwarded
+    if "-h" in options or "--help" in options:
+        raise SystemExit(0)
+    phases = []
+    for index, option in enumerate(options):
+        if option == "--phase":
+            phases.append(options[index + 1] if index + 1 < len(options) else "")
+        elif option.startswith("--phase="):
+            phases.append(option.partition("=")[2])
+    if len(phases) == 1:
+        phase = phases[0]
+        if (
+            (mode == "migration" and phase in {"verify", "cleanup"})
+            or (mode == "recovery" and phase == "plan")
+            or (mode == "cleanup-legacy" and phase in {"plan", "apply"})
+            or (mode == "upgrade" and phase == "verify"
+                and not any(option.partition("=")[0] == "--probe" for option in options))
+        ):
+            raise SystemExit(0)
+
 sys.path.insert(0, str(script.parent))
 module = runpy.run_path(str(script), run_name="_sbtd_installer_capability_probe")
-build_parser = module.get("build_parser")
-if not callable(build_parser):
-    raise SystemExit("onboard.py does not expose build_parser().")
-parser = build_parser()
-for action in ("init", "reset"):
-    args = parser.parse_args(["plan", "--action", action, "--retirement-evidence", "probe"])
-    if args.mode != "plan" or getattr(args, "action", None) != action:
-        raise SystemExit("plan does not support both --action init and --action reset.")
-reset = parser.parse_args(["reset", "--retirement-backup-root", "probe", "--confirm-retirement", "probe"])
-if reset.mode != "reset" or getattr(reset, "confirm_retirement", None) != "probe":
-    raise SystemExit("reset does not support retirement confirmation.")
-if not callable(module.get("installer_mcp_preflight")):
-    raise SystemExit("onboard.py does not expose installer_mcp_preflight().")
-'
-  if ! printf '%s\n' "$probe" | "$PYTHON_BIN" -IB - "$SOURCE_ROOT/scripts/onboard.py"; then
-    die "The selected Onboard source must support retirement-aware plan, reset and MCP preflight. Pass --source-root for a compatible package. No onboarding actions were run."
+if not callable(module.get("installer_setup_preflight")):
+    raise SystemExit("onboard.py does not expose installer_setup_preflight().")
+PY
+  then
+    die "The selected Onboard source is not compatible with this action. Pass --source-root for a current package. No onboarding or workflow actions were run."
   fi
 }
 
@@ -356,6 +368,7 @@ forward_workflow_mode() {
   done
   validate_source_root "$source"
   find_python
+  assert_source_compatibility "$mode" ${forwarded[@]+"${forwarded[@]}"}
   exec "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" "$mode" ${forwarded[@]+"${forwarded[@]}"}
 }
 
@@ -870,10 +883,6 @@ assert_ponytail_provider_clear() {
 }
 
 install_missing_runtime() {
-  printf '\n'
-  color '1;36' 'Preflight check'
-  printf '\n'
-  print_check
   refresh_check_json
   assert_ponytail_provider_clear
 
@@ -1002,11 +1011,12 @@ PY
 )
 }
 
-installer_mcp_preflight() {
-  local target="$1"
+run_installer_preflight() {
+  local kind="$1" target="$2"
+  shift 2
   read_common_args
-  "$PYTHON_BIN" -B - "$SOURCE_ROOT/scripts/onboard.py" "$target" \
-    ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION" <<'PY'
+  "$PYTHON_BIN" -B - "$SOURCE_ROOT/scripts/onboard.py" "$kind" "$target" \
+    ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} "$@" <<'PY'
 import os
 import sys
 
@@ -1014,8 +1024,13 @@ if not getattr(sys.flags, "safe_path", False):
     sys.path[0] = os.path.dirname(os.path.realpath(sys.argv[1]))
 from runpy import run_path
 
-module = run_path(sys.argv[1], run_name="_sbtd_installer_menu_preflight")
-raise SystemExit(module["installer_mcp_preflight"](sys.argv[2], sys.argv[3:]))
+script, kind, target, *args = sys.argv[1:]
+module = run_path(script, run_name="_sbtd_installer_preflight")
+name = f"installer_{kind}_preflight"
+preflight = module.get(name)
+if not callable(preflight):
+    raise SystemExit(f"onboard.py does not expose {name}().")
+raise SystemExit(preflight(target, args))
 PY
 }
 
@@ -1049,7 +1064,7 @@ PY
       cmd+=(-- "$command")
       cmd+=(${args[@]+"${args[@]}"})
       if [[ "$DRY_RUN" -eq 0 ]]; then
-        installer_mcp_preflight - ||
+        run_installer_preflight mcp - --action "$ACTION" ||
           die "Codex MCP configuration was not changed. Resolve the selected Onboard preflight above."
       fi
       run_cmd "${cmd[@]}"
@@ -1093,10 +1108,8 @@ configure_omp_stdio() {
     printf '+ write Oh My Pi MCP server %s to %s\n' "$name" "$target"
     return 0
   fi
-  if [[ "$ACTION" == "reset" ]]; then
-    installer_mcp_preflight "$target" ||
-      die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
-  fi
+  run_installer_preflight mcp "$target" --action "$ACTION" ||
+    die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
 
   "$PYTHON_BIN" - "$target" "$name" "$command" "$args_json" "$env_json" <<'PY'
 import json
@@ -1270,16 +1283,22 @@ main() {
   initialize_user_input
   validate_source_root "$SOURCE_ROOT"
   find_python
-  assert_plan_action_support
+  assert_source_compatibility setup
   print_logo
   resolve_interactive_inputs
   refresh_projects_json
+  run_installer_preflight setup "$ACTION" ||
+    die "Onboard setup preflight failed. No installation or configuration changes were started."
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
     if [[ "$ACTION" == "reset" ]]; then
       printf '\nReset preflight:\n'
       read_common_args
       run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action reset
     fi
+    printf '\n'
+    color '1;36' 'Preflight check'
+    printf '\n'
+    print_check
     ensure_target_agent_cli
     install_missing_runtime
     select_and_configure_mcp

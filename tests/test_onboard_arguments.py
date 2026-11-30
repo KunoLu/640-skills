@@ -398,6 +398,17 @@ class MigrationPhaseTests(ParseErrorAssertions):
         self.assert_parse_error(["migration", "--phase", "cleanup", *chain, "--verification", "v.json", *proof])
         self.assert_parse_error(["migration", "--phase", "apply", "--manifest", "m.json", *proof])
 
+    def test_historical_retry_evidence_is_repeatable_for_verify_only(self) -> None:
+        chain = ["--manifest", "m.json", "--apply-receipt", "a.json", "--deployment-evidence", "d.json"]
+        previous = ["--previous-deployment-evidence", "retry.json", "--previous-deployment-evidence", "first.json"]
+        args = parse_workflow_args(["migration", "--phase", "verify", *chain, *previous])
+        self.assertEqual(args.previous_deployment_evidence, ["retry.json", "first.json"])
+        self.assert_parse_error(["migration", "--phase", "cleanup", *chain, "--verification", "v.json", *previous])
+        self.assert_parse_error([
+            "init-projects", "--projects-root", "/repo", "--migration-manifest", "m.json",
+            "--migration-apply-receipt", "a.json", "--deployment-evidence-out", "d.json", *previous,
+        ])
+
     def test_verify_phase_requires_full_evidence_chain(self) -> None:
         self.assert_parse_error(
             ["migration", "--phase", "verify", "--manifest", "m.json"]

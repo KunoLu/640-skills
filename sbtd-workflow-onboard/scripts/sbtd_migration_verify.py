@@ -39,7 +39,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -1188,38 +1188,97 @@ def _check_approved_routing(
 
 
 
+def _mode_write_attempt(
+    manifest: Mapping[str, Any],
+    applied: Mapping[str, Any],
+    deployment: Mapping[str, Any],
+    previous_paths: Sequence[Path],
+    attested_id: Any,
+) -> tuple[Mapping[str, Any] | None, dict[str, str]]:
+    """Name each receipt-proven first write, following only the supplied chain."""
+    current = deployment
+    attested = current if current["deployment_id"] == attested_id else None
+    latest_results = migration._result_index(current)
+    origins = {
+        rid: current["deployment_id"] for rid, result in latest_results.items()
+        if result["status"] == "succeeded" and result["before"] != result["after"]
+    }
+    revisions = {
+        (project["root"], project["source_ref"], project["head"])
+        for project in deployment["payload"]["projects"]
+    }
+    for path in previous_paths:
+        if current["payload"]["previous_deployment_id"] is None:
+            _fail("binding-violation", "extra receipt outside the historical retry chain")
+        previous, _ = migration._private_document(Path(path), "deployment_evidence")
+        contracts.validate_cumulative(previous, current, "deployment_evidence")
+        contracts.validate_declared_bindings(
+            manifest, {"apply_receipt": applied, "deployment_evidence": previous},
+        )
+        if revisions != {
+            (project["root"], project["source_ref"], project["head"])
+            for project in previous["payload"]["projects"]
+        }:
+            _fail("binding-violation", "retry evidence changed its project revisions")
+        for rid, result in migration._result_index(previous).items():
+            if result["status"] != "succeeded":
+                continue
+            if result != latest_results.get(rid):
+                _fail("binding-violation", "retry evidence changed its carried resource row")
+            if rid in origins:
+                origins[rid] = previous["deployment_id"]
+        current = previous
+        if current["deployment_id"] == attested_id:
+            attested = current
+    if current["payload"]["previous_deployment_id"] is not None:
+        _fail("binding-violation", "historical retry evidence does not reach its first attempt")
+    return attested, origins
+
+
+_MODE_CHAIN_LIMIT = "The original write could not be bound through an intact historical retry chain."
+
+
 def _load_post_write_attestation(
-    path: Path | None, deployment: Mapping[str, Any]
-) -> dict[str, Mapping[str, Any]]:
+    path: Path | None,
+    deployment: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+    applied: Mapping[str, Any],
+    previous_paths: Sequence[Path],
+) -> tuple[dict[str, Mapping[str, Any]], str | None]:
     """Read independently signed, contemporaneous mode claims; never mint proof."""
-    payload = deployment["payload"]
-    if path is None or os.name != "posix" or payload.get("reconciliation") is not None:
-        return {}
+    if path is None or os.name != "posix" or deployment["payload"].get("reconciliation") is not None:
+        return {}, None
     from cryptography.exceptions import InvalidSignature
     from sbtd_migration_files import require_private_directory
 
-    deployment_id = deployment["deployment_id"]
     try:
         attestation = Path(path)
         require_private_directory(attestation.parent)
         document = _decode_report(read_file(attestation))
         issuer = _historical_mode_issuer()
     except (contracts.ContractError, OSError, ValueError, TypeError, RuntimeError):
-        return {}
+        return {}, None
     if (
         not isinstance(document, dict)
         or set(document) != {"schema_version", "purpose", "deployment_id", "attestations"}
         or type(document["schema_version"]) is not int
         or document["schema_version"] != 1
         or document["purpose"] != "post-write-mode"
-        or document["deployment_id"] != deployment_id
         or not isinstance(document["attestations"], list)
     ):
-        return {}
-    started = _attempt_time(payload, "started_at")
-    finished = _attempt_time(payload, "finished_at")
+        return {}, None
+    deployment_id = document["deployment_id"]
+    try:
+        attempt, origins = _mode_write_attempt(manifest, applied, deployment, previous_paths, deployment_id)
+    except (contracts.ContractError, OSError, RuntimeError, ValueError):
+        return {}, _MODE_CHAIN_LIMIT
+    if attempt is None:
+        return {}, _MODE_CHAIN_LIMIT
+    started = _attempt_time(attempt["payload"], "started_at")
+    finished = _attempt_time(attempt["payload"], "finished_at")
     proofs: dict[str, Mapping[str, Any]] = {}
     seen: set[str] = set()
+    unbound = False
     for proof in document["attestations"]:
         if not isinstance(proof, dict) or not isinstance(proof.get("resource_id"), str):
             continue
@@ -1248,8 +1307,11 @@ def _load_post_write_attestation(
             )
         except (InvalidSignature, ValueError, TypeError, contracts.ContractError):
             continue
+        if origins.get(resource_id) != deployment_id:
+            unbound = True
+            continue
         proofs[resource_id] = proof
-    return proofs
+    return proofs, _MODE_CHAIN_LIMIT if unbound else None
 
 
 def verify_migration(
@@ -1258,6 +1320,7 @@ def verify_migration(
     deployment_evidence_path: Path,
     *,
     post_write_attestation: Path | None = None,
+    previous_deployment_evidence: Sequence[Path] = (),
 ) -> tuple[dict[str, Any], int]:
     """Read-only acceptance of one migrated batch; returns (envelope, exit_code).
 
@@ -1287,6 +1350,7 @@ def verify_migration(
     legacy_by_id = {operation["resource_id"]: operation for operation in legacy_ops}
     legacy_observations: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any]]] = {}
     followup_issues: dict[str, str] = {}
+    archive_limits: list[str] = []
     no_touch_refs = migration._validate_context(
         manifest_path,
         manifest,
@@ -1294,6 +1358,7 @@ def verify_migration(
         deployment=deployment,
         readonly_legacy=True,
         followup_issues=followup_issues,
+        historical_limits=archive_limits,
     )
     migration._check_source_backups(manifest)
     stage_results = {
@@ -1331,8 +1396,14 @@ def verify_migration(
         for operation in migration._operations(manifest)
     }
 
-    proofs = _load_post_write_attestation(post_write_attestation, deployment) if legacy_ops else {}
-    archive_omissions = contracts.archived_installation_omissions(payload) if legacy_ops else []
+    proofs: dict[str, Mapping[str, Any]] = {}
+    mode_limit = None
+    reconciled = deployment["payload"].get("reconciliation") is not None
+    if legacy_ops:
+        proofs, mode_limit = _load_post_write_attestation(
+            post_write_attestation, deployment, manifest, apply_document, previous_deployment_evidence,
+        )
+        archive_limits.extend(contracts.archived_installation_omissions(payload))
     for project in deployment["payload"]["projects"]:
         try:
             validate_deployment_reports(
@@ -1420,6 +1491,10 @@ def verify_migration(
                     legacy_by_id[rid], stage_results["deploy"].get(rid), proofs.get(rid),
                     approved_bodies.get(target),
                 )
+                if reconciled:
+                    record["reason"] += " This comparison uses a reconciliation observation, not proof of historical execution or permissions."
+                elif mode_limit is not None and record["bytes"] == "match" and record["mode_source"] is None:
+                    record["reason"] += " " + mode_limit
                 legacy_observations[rid] = (state, record)
             else:
                 try:
@@ -1494,7 +1569,7 @@ def verify_migration(
             status = "verified"
         if legacy_ops:
             parts = [row["reason"] for row in project_rows]
-            parts.extend(archive_omissions)
+            parts.extend(archive_limits)
             if not parts or status in {"failed", "blocked"}:
                 parts.insert(0, _PROJECT_OUTCOME[status][0])
             reason = " ".join(parts)

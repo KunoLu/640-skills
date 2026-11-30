@@ -1,7 +1,7 @@
 """Join read-only retirement discovery to ordinary Onboard plan and reset.
 
-This module never discovers another host account. Only reset can consume the
-separate digest of the displayed installation targets and retirement actions.
+Discovery never enumerates accounts. Only a confirmed reset can retire selected
+configuration; launcher withdrawal can also use separately completed receipts.
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from onboard_contracts import ContractError, canonical_json_bytes
+from sbtd_launcher_retirement import bind_launcher_retirements, live_launchers
 from sbtd_migration_files import require_private_directory, snapshot
 from sbtd_upgrade_paths import path_contains
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
@@ -78,7 +79,7 @@ def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpos
         ),
     )
     selected = {**selections, "configs": explicit, **context}
-    report = _inspect_graft(selected, evidence, allow_observer_overlap=purpose != "reset")
+    report = _inspect_graft(selected, evidence, allow_observer_overlap=True)
     module = _retirement()
     if not isinstance(report, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
@@ -92,18 +93,29 @@ def _onboard_retirement_view(selections, evidence, *, environ, home=None, purpos
     view = module.render_candidates(report, purpose=purpose)
     if not isinstance(view, dict):
         raise ContractError("invalid-document", "retirement discovery did not return an object")
+    if purpose == "reset" and any(
+        candidate["role"] != "agents-fence" and path_contains(Path(candidate["path"]), Path(root))
+        for candidate in view["candidates"] for root in selections["projects"]
+    ):
+        raise ContractError("scope-conflict", "a retirement write overlaps a selected project")
     return report, view, paths
 
 
-def require_reset_launcher_dependencies_clear(target: Path, *, selections, home: Path, environ) -> None:
+def require_reset_launcher_dependencies_clear(target: Path, *, selections, home: Path, environ, bindings=None) -> None:
     """Observe only selected registrations, for one live withdrawal. Not a cross-process CAS."""
+    if bindings is not None:
+        from sbtd_launcher_retirement import require_launcher_retirements
+
+        require_launcher_retirements(bindings, target=target, environ=environ)
+        if any(row["target"] == str(target) for row in bindings):
+            return
     from sbtd_cleanup_legacy import _retirement
-    from sbtd_upgrade_hosts import _has_live_launcher
+    launchers = live_launchers(target)
 
     if not target.is_dir():
         return
     host = selections["host"]
-    live_launcher = _has_live_launcher([str(target / LEGACY_LAUNCHER_RELATIVE)])
+    live_launcher = bool(launchers)
     if host is None:
         if live_launcher:
             raise ContractError("scope-conflict", "select the affected Codex or OMP domain before replacing a live legacy launcher")
@@ -120,6 +132,7 @@ def require_reset_launcher_dependencies_clear(target: Path, *, selections, home:
     module = _retirement()
     report = module.inspect_retirement(selections={
         "configs": [*explicit, *configs],
+        "retiring_launchers": list(map(str, launchers)),
         "replacement_roots": [str(target)],
         **_launch_context(host, home, environ),
     })
@@ -140,6 +153,10 @@ def preview(
     """Return disclosure, execution data, and suppressed operation indexes. No writes."""
     try:
         from sbtd_cleanup_legacy import _domain_paths, _safe_path
+        retirement_only = getattr(args, "retirement_only", False)
+        pairs = getattr(args, "retirement_binding", None) or ()
+        selected_domains = getattr(args, "retirement_domain", None) or ()
+        withdrawing = not retirement_only and (action == "reset" or bool(pairs or selected_domains))
 
         # A non-reset preflight skips excluded project rules, not host registrations.
         include_rules = action == "reset" or not getattr(args, "skip_project_agents", False)
@@ -158,11 +175,20 @@ def preview(
             raise ValueError("retirement evidence must be inside the selected private backup root")
         write_targets = {
             index: op.target.resolve()
-            for index, op in enumerate(operations) if not op.same_location
+            for index, op in enumerate(operations)
+            if not op.same_location and not (
+                action == "init" and op.kind == "dir"
+                and plan_entries[index].get("plannedActionOnInit") == "skipped-already-valid"
+            )
         }
         directory_effects = directory_effects or {}
-        directory_names = {str(path) for index, path in write_targets.items() if operations[index].kind == "dir"}
-        directory_names.update(str(path.resolve()) for path in directory_effects)
+        directory_names = {
+            str(operations[index].target) for index in write_targets
+            if operations[index].kind == "dir" and (
+                action == "reset" or plan_entries[index].get("plannedActionOnInit") == "overwritten-without-backup"
+            )
+        }
+        directory_names.update(map(str, directory_effects))
         directories = tuple(Path(name) for name in sorted(directory_names))
         if vault is not None and any(
             path_contains(vault, target) or path_contains(target, vault)
@@ -170,17 +196,15 @@ def preview(
         ):
             raise ValueError("retirement backup root overlaps an installation target")
         configs = _domain_paths(host, home, environ)
-        onboard_target = (skills_root / "sbtd-workflow-onboard").resolve()
-        replaced = sorted(
+        live = {str(path) for target in directories for path in live_launchers(target)} if withdrawing else set()
+        replaced = sorted(live | {
             str(target / LEGACY_LAUNCHER_RELATIVE)
-            for target in directories
-            if action == "reset" and (
-                target == onboard_target or os.path.lexists(target / LEGACY_LAUNCHER_RELATIVE)
-            )
-        )
+            for target in directories if action == "reset" and not retirement_only
+            and target == skills_root / "sbtd-workflow-onboard"
+        })
         selections = {"host": host, "configs": configs, "projects": [str(p) for p in roots],
                       "vault": str(vault) if vault else None, "retiring_launchers": replaced}
-        if action == "reset":
+        if withdrawing:
             selections["replacement_roots"] = sorted(map(str, directories))
         evidence = [{"kind": "descriptor", "path": str(descriptor)}] if descriptor else []
         purpose = action if action in {"reset", "check"} else "plan"
@@ -234,15 +258,39 @@ def preview(
             reason = "Another installation would overwrite a preserved retirement target. Exclude that target and preview again."
         if candidates and vault is None:
             stop, reason = True, "Select an existing private --retirement-backup-root before confirming retirement."
-        if host is None and any(os.path.lexists(launcher) for launcher in replaced):
-            stop, reason = True, "Select the affected Codex or OMP domain explicitly before replacing an existing legacy launcher."
+        launcher_bindings = []
+        guidance = None
+        if retirement_only and host is None:
+            stop, reason = True, "Select one Codex or OMP domain with --platform before retiring it."
+        if not stop and withdrawing and (live or pairs):
+            try:
+                scopes = [{"host": kind, "configs": _domain_paths(kind, home, environ),
+                           "projects": list(map(str, selected_projects))}
+                          for kind in dict.fromkeys((host, *selected_domains)) if kind is not None]
+                launcher_bindings = bind_launcher_retirements(
+                    pairs, targets=directories, environ=environ, selected=scopes,
+                    allowed_paths={candidate["path"] for candidate in candidates},
+                )
+                installation = (*directories, *(target for index, target in write_targets.items() if index not in suppressed))
+                for binding in launcher_bindings:
+                    for domain in binding["domains"]:
+                        protected = list(map(Path, domain["watched"]))
+                        if retirement := domain["retirement"]:
+                            protected.extend(map(Path, retirement["retired_paths"]))
+                            protected.append(Path(retirement["plan_ref"]["path"]).parent)
+                        if any(path_contains(target, path) or path_contains(path, target)
+                               for target in installation for path in protected):
+                            raise ContractError("scope-conflict", "an installation write overlaps a bound retirement domain or vault")
+            except ContractError as error:
+                stop, reason, guidance = True, error.code, error.message
         plan_id = retirement_id = None
         confirmed_effects = []
-        if candidates and not stop and not baseline:
+        if (candidates or launcher_bindings) and not stop and not (baseline or retirement_only):
             stop, reason = True, "The selected installation baseline is unavailable. Preserve the targets and recheck the package."
         inputs = dict(selections=selections, evidence=evidence, vault=vault, report=report, environ=environ)
-        if candidates and not stop:
-            from sbtd_cleanup_legacy import plan_reset_retirement
+        if retirement_only:
+            inputs["standalone"] = True
+        if (candidates or launcher_bindings) and not stop:
             from onboard import check_skill_replacement_targets
 
             check_skill_replacement_targets(list(directory_effects))
@@ -253,18 +301,23 @@ def preview(
                 elif effect == "remove" and before["type"] == "absent":
                     effect = "skip-absent"
                 confirmed_effects.append({"target": str(path), "effect": effect, "before": before})
+            if candidates:
+                from sbtd_cleanup_legacy import plan_reset_retirement
 
-            preview_plan = plan_reset_retirement(**inputs)
-            if preview_plan["status"] == "blocked":
-                stop, reason = True, "The retirement-only plan is blocked. No reset writes are authorized."
-            else:
-                retirement_id = preview_plan["plan_id"]
+                preview_plan = plan_reset_retirement(**inputs)
+                if preview_plan["status"] == "blocked":
+                    stop, reason = True, "The retirement-only plan is blocked. No reset writes are authorized."
+                else:
+                    retirement_id = preview_plan["plan_id"]
+            if not stop:
                 binding = {
-                    "retirementPlan": preview_plan["plan_id"],
+                    "retirementPlan": retirement_id,
                     "installation": [row for index, row in enumerate(plan_entries) if index not in suppressed],
                     "directoryInstallation": sorted(map(str, directories)),
                     "extraDirectoryEffects": confirmed_effects, "baseline": baseline,
                 }
+                if launcher_bindings:
+                    binding["launcherRetirements"] = launcher_bindings
                 if developer_plan is not None:
                     binding["developerPlan"] = developer_plan
                 plan_id = hashlib.sha256(canonical_json_bytes(binding)).hexdigest()
@@ -273,6 +326,19 @@ def preview(
                   "directoryOverlaps": directory_overlaps,
                   "skipTemplateWrites": sorted({str(write_targets[index]) for index in suppressed}),
                   "confirmationId": plan_id}
+        if candidates or action == "reset":
+            actions = {
+                (candidate["path"], entry["role"], entry["entry"]): candidate["action"]
+                for candidate in candidates for entry in candidate["entries"]
+            } if not stop else {}
+            public["items"] = [
+                {**item, "action": actions.get((item["path"], item["role"], item["entry"]), "preserve")}
+                for item in report["items"]
+            ]
+        if launcher_bindings:
+            public["launcherRetirements"] = launcher_bindings
+        if guidance:
+            public["nextStep"] = guidance
         if confirmed_effects:
             public["extraDirectoryEffects"] = confirmed_effects
         if stop and not public.get("nextStep"):
@@ -309,6 +375,30 @@ def apply_reset(public, execution, confirmation):
     return result, 0
 
 
+def run_retirement_only(args, *, skills_root: Path, home: Path, environ) -> int:
+    """Public single-domain retirement, with no installation or host process."""
+    import json
+
+    report, execution, _ = preview(
+        args, action="reset", operations=(), plan_entries=(), skills_root=skills_root, home=home, environ=environ,
+    )
+    payload = {"mode": args.mode, "graftRetirement": report}
+    code = 2 if report["blocked"] else 0
+    if args.mode == "reset" and not code:
+        if not args.yes or report["confirmationId"] is not None or args.confirm_retirement is not None:
+            result, code = apply_reset(report, execution, args.confirm_retirement if args.yes else None)
+            payload["retirementResult"] = result
+        else:
+            payload["retirementResult"] = {"status": "nothing-to-clean", "writes": False}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print_report(payload)
+        if "retirementResult" in payload:
+            print("Retirement: " + json.dumps(payload["retirementResult"], ensure_ascii=False))
+    return code
+
+
 def print_report(payload: Mapping[str, Any]) -> None:
     report = payload.get("graftRetirement")
     if not isinstance(report, dict):
@@ -319,7 +409,7 @@ def print_report(payload: Mapping[str, Any]) -> None:
     for item in report.get("items", []):
         status = item.get("status")
         detail = f"; ownership: {item['verification']}" if status == "dangling" else ""
-        action = item.get("action") if item["path"] in retiring else "preserve"
+        action = (item.get("action") or "preserve") if item["path"] in retiring else "preserve"
         print(f"- {item['path']!r}: {item['entry']!r}: {action} ({status}{detail})")
     for error in report.get("errors", []):
         print(f"- {error['path']!a}: {error['code']}: {error['reason']}")
@@ -329,6 +419,14 @@ def print_report(payload: Mapping[str, Any]) -> None:
         print(f"- {path}: retire only the proven fence; do not install a replacement template")
     for row in report.get("extraDirectoryEffects", []):
         print(f"- {row['target']!r}: {row['effect']} (before: {row['before']['type']})")
+    for row in report.get("launcherRetirements", []):
+        for launcher in row["launchers"]:
+            print(f"- {launcher['path']!r}: withdraw after checking the selected domains")
+        for domain in row["domains"]:
+            receipt = domain["retirement"]
+            scope = ", ".join(repr(config["path"]) for config in domain["configs"])
+            state = repr(receipt["receipt_ref"]["path"]) if receipt else "check live registrations"
+            print(f"  {domain['host']} ({scope}): {state}")
     if report.get("globalEffects"):
         print("Global host configuration changes affect other projects using that host domain.")
     for entry in report.get("manual", []):

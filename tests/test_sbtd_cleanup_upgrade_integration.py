@@ -280,6 +280,123 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_reconciled_observer_uses_bound_previous_key_after_native_upgrade(self) -> None:
         self._run_transition(reconciled=True)
 
+    def test_released_batch_cleanup_after_native_hop_uses_existing_verification_only(self) -> None:
+        from onboard import main as onboard_main
+        from onboard_contracts import load_document
+        from tests.test_sbtd_migration_rc3_graft import build_completed_historical, released_verification, _verify
+
+        with tempfile.TemporaryDirectory(prefix="rc2-cleanup-hop-") as raw:
+            base = Path(raw).resolve()
+            skills = base / "skills"
+            installed = skills / "sbtd-workflow-onboard"
+            # The measured old layout is inert. Keep the released policy bytes
+            # and receipt shape; never import or execute the old Graft scripts.
+            for relative in (
+                *migration._HISTORICAL_RUNTIME_FILES, "SKILL.md", "upgrade.schema.json",
+                "scripts/sbtd_cleanup_upgrade.py", "scripts/sbtd_upgrade.py",
+                "scripts/sbtd_upgrade_inventory.py", "scripts/sbtd_upgrade_paths.py",
+            ):
+                path = installed / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                original = PACKAGE / relative
+                path.write_bytes(original.read_bytes() if original.is_file() else b"# inert archived path\n")
+            (installed / "assets/graft-build-policy.json").write_bytes(
+                b'{"schema_version":1,"package":"@nanonets/graft","version":"0.29.0","graph_directory":"graft",'
+                b'"build_args":["build",".","--no-gitignore","--no-ignore"],'
+                b'"wiring_opts":{"global":false,"mcp":false,"hooks":false,"statusline":false},'
+                b'"llm":false,"cloud":false}\n'
+            )
+            prior = migration._runtime_versions_at(installed, cleanup_upgrade=True, historical=True)
+            built = build_completed_historical(base, predecessor=prior["onboard"], drift=False)
+            manifest = load_document(built["manifest_path"].read_bytes(), "manifest")
+            apply = load_document(built["apply_path"].read_bytes(), "apply_receipt")
+            deployment_raw = built["deployment_path"].read_bytes()
+            deployment = load_document(deployment_raw, "deployment_evidence")
+            historical = released_verification(manifest, apply, deployment, deployment_raw, verified_at=migration._now())
+            checked_path = built["evidence"] / "rc2-verified.json"
+            checked_path.write_bytes(canonical_json_bytes(historical))
+            home = Path(built["environment"]["HOME"])
+            built["environment"].update(CLAUDE_CONFIG_DIR=str(home / ".claude"), AGENT_SKILLS_DIR=str(skills))
+            hosts = [
+                {
+                    "id": platform, "platform": platform, "config_home": str(home / f".{platform}"),
+                    "config": str(home / relative), "onboard_root": str(installed),
+                    "skills_roots": [], "project_roots": [],
+                    "runtime": {"python": None, "node": None, "cli": None},
+                }
+                for platform, relative in (("codex", ".codex/config.toml"), ("omp", ".omp/agent/mcp.json"))
+            ]
+            vault = require_private_directory(base / "native-upgrade-vault", create=True)
+            scope = {"schema_version": 1, "skills_roots": [str(skills)], "hosts": hosts}
+            with mock.patch.dict(os.environ, built["environment"]):
+                inventory = build_inventory(scope, package_root=PACKAGE)
+                scope["decisions"] = {row["target"]: "preserve" for row in inventory["resources"]}
+                scope["decisions"][str(installed)] = "replace"
+                plan = plan_upgrade(scope, vault, package_root=PACKAGE)
+                receipt = apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["payload"]["status"], "complete", receipt)
+            plan_path = vault / f"upgrade-plan-{plan['plan_id']}.json"
+            receipt_path = vault / f"upgrade-receipt-{receipt['receipt_id']}.json"
+            arguments = [
+                str(PACKAGE / "scripts/onboard.py"), "migration", "--phase", "cleanup", "--json",
+                "--manifest", str(built["manifest_path"]), "--apply-receipt", str(built["apply_path"]),
+                "--deployment-evidence", str(built["deployment_path"]),
+            ]
+            hop = ["--upgrade-plan", str(plan_path), "--upgrade-receipt", str(receipt_path)]
+
+            def cleanup(path, confirmation, *extra):
+                with (
+                    mock.patch.object(sys, "argv", [
+                        *arguments, "--verification", str(path), "--confirm-cleanup", confirmation, *extra,
+                    ]),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    code = onboard_main()
+                return code, json.loads(output.getvalue())
+
+            with (
+                mock.patch.object(migration, "_PACKAGE", installed),
+                mock.patch.object(onboard, "PROJECT_AGENTS_TEMPLATE", installed / "templates/agents/AGENTS.project.md"),
+                mock.patch.dict(os.environ, built["environment"]),
+                _fake_vendor_adapter(),
+            ):
+                observed, code = _verify(built)
+                self.assertEqual((code, observed["status"]), (2, "not-verified"), observed)
+                d7 = observed["migration"]["verification"]
+                d7_path = built["evidence"] / "d7-observation.json"
+                d7_path.write_bytes(canonical_json_bytes(d7))
+                before = snapshot(base)
+                for path, confirmation, have_hop, reason in (
+                    (checked_path, historical["verification_id"], False, "unsupported-in-rc.3"),
+                    (checked_path, apply["apply_id"], True, "confirmation-required"),
+                    (d7_path, d7["verification_id"], True, "unverified-input"),
+                ):
+                    with self.assertRaises(ContractError) as refused:
+                        migration.cleanup_migration(
+                            built["manifest_path"], built["apply_path"], built["deployment_path"],
+                            path, confirm_cleanup=confirmation,
+                            upgrade_plan_path=plan_path if have_hop else None,
+                            upgrade_receipt_path=receipt_path if have_hop else None,
+                        )
+                    self.assertEqual(refused.exception.code, reason)
+                    self.assertEqual(snapshot(base), before)
+                retained = {
+                    path: snapshot(path) for root in built["roots"]
+                    for path in (root / "AGENTS.md", root / "graft")
+                }
+                code, cleaned = cleanup(checked_path, historical["verification_id"], *hop)
+                self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
+                cleanup_receipt = cleaned["migration"]["cleanup_receipt"]
+                self.assertEqual(cleanup_receipt["payload"]["upgrade_context"]["receipt_id"], receipt["receipt_id"])
+                for project in cleanup_receipt["payload"]["projects"]:
+                    self.assertFalse((Path(project["root"]) / ".trellis").exists())
+                    result, = project["private_results"]
+                    self.assertEqual(result["phase"], "cleanup")
+                    self.assertEqual(snapshot(Path(result["backup_ref"]["path"])), result["before"])
+                self.assertEqual({path: snapshot(path) for path in retained}, retained)
+                self.assertEqual(built["deployment_path"].read_bytes(), deployment_raw)
+                self.assertEqual(checked_path.read_bytes(), canonical_json_bytes(historical))
+
     def test_archived_package_cleanup_binds_measured_runtime_and_exact_lineage(self) -> None:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat

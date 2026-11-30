@@ -165,19 +165,16 @@ def archived_installation_references(
     omp_homes = {
         scope["path"] for scope in payload["shared_roots"] if scope["kind"] == "omp-home"
     }
-    # rc.2 deduplicated equal HOME root paths but could record both rule
-    # copies. Do not infer other paths or aliases from the present filesystem.
-    coalesced_rules = (
-        str(codex_home / "agent" / "AGENTS.md")
-        if declaration["platform"] == "codex" and not omp_homes else None
-    )
+    # rc.2 kept the first shared root at a physical path. An explicit agent
+    # directory could live under Codex HOME, and its rules target was resolved
+    # before sealing. Recognize only a sealed copy, never a live alias.
+    mirror_homes = omp_homes or {str(codex_home)}
     declared_rules = {
         operation["target"] for operation in operations if operation["selector"] == "global-rules"
     }
     mirrors = declared_rules - {codex_rules}
     if codex_rules not in declared_rules or len(mirrors) > 1 or any(
-        target != coalesced_rules
-        and not any(target != home and _sealed_path_contains(home, target) for home in omp_homes)
+        not any(target != home and _sealed_path_contains(home, target) for home in mirror_homes)
         for target in mirrors
     ):
         _fail("semantic-violation", "the complete archived global rules set is missing or altered")
@@ -223,7 +220,6 @@ def archived_installation_omissions(payload: Mapping[str, Any]) -> list[str]:
     """Identify unprovable copy omissions in an already validated archive."""
     if payload["deployment"]["mode"] != "init":
         return []
-    package = Path(archived_graft_policy_for(payload)["path"]).parent.parent
     deploy = [operation for operation in payload["shared_operations"] if operation["phase"] == "deploy"]
     skills = {Path(operation["target"]) for operation in deploy if operation["change"]["kind"] == "copy-directory"}
     root = _archived_skills_root(payload, skills)
@@ -231,14 +227,15 @@ def archived_installation_omissions(payload: Mapping[str, Any]) -> list[str]:
     # cannot prove that an omitted copy was unnecessary at deployment time.
     omitted = [
         name for name in _ARCHIVED_SKILL_TREES
-        if root is None or (root / name not in skills and root / name != _archived_skill_source(package, name))
+        if root is None or root / name not in skills
     ]
     reasons = []
     if omitted:
         reasons.append(f"No copy was recorded for archived Skills: {', '.join(omitted)}. Their state is not verified.")
-    if any(scope["kind"] == "omp-home" for scope in payload["shared_roots"]) and sum(
-        operation["selector"] == "global-rules" for operation in deploy
-    ) == 1:
+    omp_selected = payload["deployment"]["platform"] == "omp" or any(
+        scope["kind"] == "omp-home" for scope in payload["shared_roots"]
+    )
+    if omp_selected and sum(operation["selector"] == "global-rules" for operation in deploy) == 1:
         reasons.append("No separate archived OMP global rules copy was recorded; its historical state is not verified.")
     return reasons
 

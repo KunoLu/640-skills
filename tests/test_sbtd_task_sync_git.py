@@ -166,7 +166,10 @@ class SyncGitTests(unittest.TestCase):
             encoding="utf-8",
         )
         transport.chmod(0o700)
+        global_config = helpers / "operator.gitconfig"
+        global_config.write_text("[protocol \"ssh\"]\n\tallow = never\n", encoding="utf-8")
         with mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(global_config),
             "GIT_SSH_COMMAND": shlex.quote(str(transport)),
             "GIT_SSH_VARIANT": "ssh",
             "GIT_TERMINAL_PROMPT": "1",
