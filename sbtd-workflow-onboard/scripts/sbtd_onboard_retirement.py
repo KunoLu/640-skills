@@ -115,7 +115,12 @@ def _windows_skill_observation(path: Path, before: os.stat_result) -> tuple[dict
         with win._file(member, win._READ_DATA if read_bytes else 0, directory=kind == "directory") as (handle, fd):
             _require_same_observation(info, os.fstat(fd), identity_only=True)
             basic = win._basic_information(handle)
-            observed = [win._file_identity(handle), basic.ChangeTime, basic.Attributes, win.digest(win._read_handle(handle))]
+            # Reset observes directories as well as files. Attributes are bound
+            # separately; this is a canonical descriptor, not a file replay record.
+            observed = [
+                win._file_identity(handle), basic.ChangeTime, basic.Attributes,
+                hashlib.sha256(win._read_handle(handle)).hexdigest(),
+            ]
             checksum = None
             if read_bytes:
                 with os.fdopen(fd, "rb", closefd=False) as source:

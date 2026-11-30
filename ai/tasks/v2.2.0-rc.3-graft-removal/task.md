@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-11-30T14:15:46.382483+08:00"
+updated_at: "2026-11-30T14:46:01.489757+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -277,3 +277,5 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-11-30T12:57:22.635841+08:00 | in-progress | blocked | OMP：Linux v2 清理不能从空 xattr 列表证明不存在管理员不可见的元数据；等待原件保全策略决定，不允许未知状态产生删除凭证。 | xattr(7) / listxattr(2) 的可见性边界；诊断 8a95027 CI 46354410805 已 13/13，但非合入门禁。macOS、Windows 和其他修正可继续做隔离验证；没有执行生产清理。 |
 | 2026-11-30T13:46:34.566424+08:00 | blocked | in-progress | 用户明确选择 refuse_unproven：Linux 不能证明元数据完整时保留原目录，不给 v2 删除确认 ID，不提权或修改挂载。 | 仅新版本化清理受此约束；v1 不变；Linux 原生 CI 须验证零写入拒绝，macOS 和 Windows 在可证的普通树上另测正例。 |
 | 2026-11-30T14:15:46.382483+08:00 | in-progress | checking | OMP：完成 403d71e 的真实消费者返修和 Linux refuse_unproven 决策，先启动最终候选 CI。 | 本地 unit-t3-403d71e-repair-02-{0..4}.xml 及同 stem 中文报告：1245 passed、35 skipped、1230 subtests passed。parity-403d71e.json/md：四读八写匹配。只有该提交 CI 13/13 后才发起同 SHA OMP 完整内审。 |
+| 2026-11-30T14:45:38.087018+08:00 | checking | in-progress | OMP：开始修复 a99c9bb CI 唯一的 Windows reset 确认描述符错误。 | CI 46365108871 11/13：第二 Windows 分片单个原生 reset permissions-unproven，汇总连带失败。未启动该红 SHA 内审。 |
+| 2026-11-30T14:46:01.489757+08:00 | in-progress | checking | OMP：完成 a99c9bb 确认摘要修正并重新提交 CI。 | 保留独立 ID、基本属性和双读；对规范原生描述符直接取摘要，不调用文件回放封装解析。unit-t3-a99c9bb-reset.xml/md：macOS 2 passed、模拟 native 边界对照和 Ruff 通过。不宣称 Windows 已通过。 |
