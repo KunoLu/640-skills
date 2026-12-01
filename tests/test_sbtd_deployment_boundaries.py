@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.retirement_fixture import retirement_fixture_root
 from tests.test_sbtd_deployment_smoke import _applied_retained_project, _migration_arguments, _run_cli
 from tests.test_sbtd_followup_batch import _focused_installation_templates
 from tests.test_sbtd_migration_cleanup import _fake_execute_trellis_uninstall, _fake_prepare_trellis_uninstall
@@ -339,7 +340,7 @@ class DeploymentBoundaryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires native Windows USERPROFILE resolution")
     def test_windows_direct_bound_smoke_rejects_distinct_userprofile_project(self):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             root, _, manifest, applied = _applied_retained_project(base)
             home = base / "home"
             before = snapshot(base)

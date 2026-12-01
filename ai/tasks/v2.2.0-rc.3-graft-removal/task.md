@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-01T12:48:38.284774+08:00"
+updated_at: "2026-12-01T13:57:05.284384+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -321,3 +321,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-01T11:46:29.041417+08:00 | blocked | checking | 用户确认一轮修复、一轮完整复审；维持已批准的退役和恢复边界。 | d1d1de0，内审 7298350801。新提交完整 CI 通过后才启动一次完整内审；不自动追加轮次。 |
 | 2026-12-01T11:47:14.521241+08:00 | checking | in-progress | OMP：开始 d1d1de0 有界返修。 | 核对 10 项 P1 和 5 组 P2 的 rc.2 前驱、已批准边界、真实调用方。只在隔离环境取证。 |
 | 2026-12-01T12:48:38.284774+08:00 | in-progress | checking | OMP：完成 d1d1de0 有界返修和调用方验证，冻结候选并开始一次完整 CI；只有同 SHA 13/13 后才做一次完整 OMP 内审。 | P1 #1–5：持锁撤回、核对当前与历史选定域、拒绝未知启动器、提交时记录已验证撤回；#6–8：vendor 最终重验、Darwin ACL 写前核验、Windows 暂存目录创建即私密；#9–10：普通 Git 保留操作者 index、历史原件与现场分开观测。P2：安装菜单、配置目标、独立清理、绑定 Git、权限和历史验证。原始失败均保存在 ignored reports。首次新增用例 6 failed；修复后六文件及两条旧失败定点最终 33 passed、3 skipped、20 subtests passed。安装调用方 219 passed、8 skipped；清理、迁移较宽组合各有 1 项失败，分别修正后定点通过，不宣称整组重跑。原生 CI 必跑清单发现 Windows 661、Darwin 865 项，并非原生通过。未交 agy 或合入。 |
+| 2026-12-01T13:21:03.760436+08:00 | checking | blocked | OMP：本轮精确候选 CI 未通过，按已确认的一轮上限停止，不启动完整内审或 agy。 | 9ea31d0b9f96f2ae0b7fb93f3579c4c6a1c93dd0，CI 46578452081：11/13；Windows 第三分片的 test_windows_direct_bound_smoke_rejects_distinct_userprofile_project 在夹具 plan_migration 核验私有 vault 时失败，尚未执行 USERPROFILE 断言。汇总 job 随分片失败；无第二个独立测试失败。原生 windows-3.json/md 和 validation.json 已保留在 reports/ci-46578452081/。本机同 SHA 四读十写全部匹配，不替代 Windows。未修改失败后的代码，未合入，未开始新一轮。 |
+| 2026-12-01T13:55:32.499526+08:00 | blocked | checking | 用户仅批准修复 Windows 测试夹具；CI 全绿后继续完整内审。 | CI 46578452081 的原生 traceback 在夹具准备阶段拒绝非私有 vault。生产 ACL 和测试断言不变。 |
+| 2026-12-01T13:55:45.320059+08:00 | checking | in-progress | OMP：开始修正 Windows USERPROFILE 测试的临时目录。 | 使用既有 retirement_fixture_root，不改 runner TEMP 或生产代码。 |
+| 2026-12-01T13:57:05.284384+08:00 | in-progress | checking | OMP：完成 Windows 私有测试夹具修正，冻结候选，等待同 SHA CI。 | 只将 Windows 专用用例置于 retirement_fixture_root 的子目录；生产 ACL、断言与 CI 必跑清单不变。macOS 定点模块 4 passed，1 skipped，6 subtests passed；Ruff 通过，原生 Windows 选择器发现该用例。见 reports/unit-t3-windows-private-fixture-20261201T135603.xml/md。CI 13/13 后才发起一次完整 OMP 内审，尚未交 agy。 |
