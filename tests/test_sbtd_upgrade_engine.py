@@ -1900,6 +1900,68 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual((target / "SKILL.md").read_bytes(), original_bytes)
         self.assertEqual((retained_path / "SKILL.md").read_bytes(), original_bytes)
 
+    def test_recovery_blocks_failed_legacy_outcome_without_publication(self):
+        completed = self.base / "completed" / "AGENTS.md"
+        failed = self.base / "failed" / "AGENTS.md"
+        targets = (completed, failed)
+        source = "payload/AGENTS.md"
+        content = b"# Aligned rules\n"
+        package = self._package(
+            fixture={"baseline_id": "b1", "resources": [
+                {"id": f"agents@{target}", "kind": "agents", "source": source, "target": str(target)}
+                for target in targets
+            ]},
+            files={source: content.decode()},
+        )
+        self._register(package)
+        vault = self._vault()
+        plan = self._plan({"schema_version": 1, "agents_targets": list(map(str, targets))}, vault, package)
+        plan = self._forge(plan, lambda payload: payload.pop("graftRetirement"))
+        plan_id = plan["plan_id"]
+        sbtd_upgrade.save_plan(plan, vault / f"upgrade-plan-{plan_id}.json")
+        executor = {
+            "isolated": False, "runner": str(SCRIPTS / "sbtd_upgrade.py"),
+            "package_state": plan["payload"]["baseline"]["source"]["state"],
+        }
+
+        def persist(rows, failure=None):
+            payload = sbtd_upgrade._receipt_payload(plan_id, plan["payload"], vault, None, 0, rows, failure, executor)
+            receipt = sbtd_upgrade._receipt_document(payload, "receipt_id")
+            sbtd_upgrade.save_document(Path(receipt["receipt_path"]), receipt, private_root=vault)
+            return receipt
+
+        # rc.2 journals have a pre-write checkpoint and intent, but no publication witness.
+        pending = [sbtd_upgrade._result_row(row, "pending", None, None, None) for row in plan["payload"]["resources"]]
+        persist(pending)
+        require_private_directory(vault / "intents", create=True)
+        rows = []
+        for row in pending:
+            target = Path(row["target"])
+            intent = {
+                "intent_schema": "upgrade-write-intent", "plan_id": plan_id, "resource_id": row["id"],
+                **{key: row[key] for key in ("target", "before", "desired", "mechanical_before", "backup_ref")},
+                "mechanical_desired": row["desired"], "created_parents": [],
+            }
+            path = sbtd_upgrade._upgrade_intent_path(vault, plan_id, row)
+            sbtd_upgrade.save_document(path, {"schema_version": 1, "payload": intent}, private_root=vault)
+            target.parent.mkdir()
+            target.write_bytes(content)
+            observed = snapshot(target)
+            rows.append({
+                **row, "result": "failed" if target == failed else "succeeded", "after": observed,
+                "mechanical_after": observed, "mutated": True, "created_parents": [str(target.parent)],
+                "reason": "write-failed" if target == failed else None,
+            })
+        receipt = persist(rows, {"resource_id": f"agents@{failed}", "code": "write-failed"})
+
+        recovery = sbtd_upgrade.plan_recovery(plan, receipt)["payload"]
+        self.assertEqual(recovery["status"], "blocked")
+        self.assertEqual({step["target"]: (step["action"], step["status"], step["reason"]) for step in recovery["steps"]}, {
+            str(completed): ("remove", "actionable", None),
+            str(failed): ("remove", "blocked", "unattributed-outcome"),
+        })
+        self.assertEqual(failed.read_bytes(), content)
+
     def test_install_failure_does_not_claim_foreign_matching_bytes(self):
         for published in (False, True):
             with self.subTest(published=published):

@@ -4333,8 +4333,26 @@ def _bound_inventory_excludes(root: Path, git: Path, selected_roots: Sequence[Pa
     local = _git_bytes(root, ["config", *query], git=git)
     if local is None:
         _fail("invalid-config", "Git inventory configuration could not be inspected")
-    if local:
-        return exclude(local, operator=False)
+    # The isolated smoke still uses repository excludes if the operator overrides them here.
+    local_excludes = exclude(local, operator=False) if local else None
+
+    command_keys = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+    if any(os.environ.get(key) for key in command_keys):
+        # Let Git resolve command-scope precedence and quoting without loading
+        # a repository or includes. Only the checked path reaches inventory.
+        command = {
+            key: value for key, value in os.environ.items()
+            if key in command_keys or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        }
+        command["GIT_DIR"] = os.devnull
+        result = _git_bytes(root, ["config", *query], git=git, environment=command)
+        if result is None:
+            _fail("invalid-config", "operator Git inventory configuration could not be inspected")
+        if result:
+            return exclude(result, operator=True)
+
+    if local_excludes is not None:
+        return local_excludes
 
     home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or Path.home())
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"

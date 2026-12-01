@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -1199,19 +1200,47 @@ class CleanupLegacyTests(unittest.TestCase):
 
         fixture = self.fixture
         plan, plan_id = fixture.prepare()
-        with mock.patch("sbtd_cleanup_legacy.write_file", side_effect=OSError("first file write denied")):
-            partial, code = fixture.apply(plan, plan_id)
-        self.assertEqual((code, partial["status"]), (3, "failed"), partial)
-        stale = Path(partial["cleanup_legacy"]["receipt_path"])
-        applied, code = fixture.apply(plan, plan_id, stale)
+        original = snapshot(fixture.project)
+        clock = json.loads(plan.read_bytes())["payload"]["created_at"]
+        with mock.patch("sbtd_cleanup_legacy._now", return_value=clock):
+            with mock.patch("sbtd_cleanup_legacy.write_file", side_effect=OSError("file write denied")):
+                first, code = fixture.apply(plan, plan_id)
+                self.assertEqual((code, first["status"]), (3, "failed"), first)
+                stale = Path(first["cleanup_legacy"]["receipt_path"])
+                first_bytes = stale.read_bytes()
+                second, code = fixture.apply(plan, plan_id, stale)
+                self.assertEqual((code, second["status"]), (3, "failed"), second)
+                self.assertIn("receipt_path", second["cleanup_legacy"], second)
+            current = Path(second["cleanup_legacy"]["receipt_path"])
+            second_bytes = current.read_bytes()
+            self.assertNotEqual(stale, current)
+            before = snapshot(fixture.base)
+            refused, code = fixture.apply(plan, plan_id, stale)
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+            self.assertEqual(snapshot(fixture.base), before)
+            applied, code = fixture.apply(plan, plan_id, current)
         self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        completed = Path(applied["cleanup_legacy"]["receipt_path"])
+        os.utime(stale, (300, 300))
+        os.utime(current, (200, 200))
+        os.utime(completed, (100, 100))
         before = snapshot(fixture.base)
+        again, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, again["status"]), (0, "cleaned"), again)
+        self.assertEqual(Path(again["cleanup_legacy"]["receipt_path"]), completed)
+        self.assertEqual(snapshot(fixture.base), before)
         refused, code = rollback_cleanup_legacy(
             plan, confirm_cleanup=plan_id, cleanup_receipt_path=stale, environ=fixture.environ,
         )
         self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
         self.assertIn("refreshed cumulative receipt", refused["reason"])
         self.assertEqual(snapshot(fixture.base), before)
+        restored, code = rollback_cleanup_legacy(
+            plan, confirm_cleanup=plan_id, cleanup_receipt_path=completed, environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(snapshot(fixture.project), original)
+        self.assertEqual((stale.read_bytes(), current.read_bytes()), (first_bytes, second_bytes))
 
     def test_rehashed_plan_cannot_delete_unselected_directory(self):
         fixture = self.fixture
@@ -2244,6 +2273,7 @@ class CleanupLegacyTests(unittest.TestCase):
         plan = vault / f"cleanup-legacy-plan-{plan_id}.json"
         save_document(plan, historical_plan, private_root=vault)
         previous = _with_fixture_cleanup_backups(vault, original_receipt, plan_id)
+        previous.pop("previous_receipt_id", None)
         for row in previous["results"]:
             for key in ("vendor_modes_after", "mode_before", "mode_after",
                         "posix_owner", "posix_owner_after",
@@ -2300,7 +2330,10 @@ class CleanupLegacyTests(unittest.TestCase):
         )
         self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
         self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), _vendor_scrub(AGENTS_RAW))
-        retry, code = fixture.apply(plan, plan_id, receipt)
+        old_bytes = receipt.read_bytes()
+        clock = json.loads(old_bytes)["payload"]["finished_at"]
+        with mock.patch("sbtd_cleanup_legacy._now", return_value=clock):
+            retry, code = fixture.apply(plan, plan_id, receipt)
         self.assertEqual((code, retry["status"]), (0, "cleaned"), retry)
         self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_CLEAN)
         self.assertFalse((fixture.project / ".trellis").exists())
@@ -2308,6 +2341,10 @@ class CleanupLegacyTests(unittest.TestCase):
         row = next(row for row in retry["cleanup_legacy"]["receipt"]["payload"]["results"]
                    if row["kind"] == "marker-blocks")
         self.assertIsNone(row["mode_before"])
+        again, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, again["status"]), (0, "cleaned"), again)
+        self.assertEqual(again["cleanup_legacy"], retry["cleanup_legacy"])
+        self.assertEqual(receipt.read_bytes(), old_bytes)
 
     @unittest.skipUnless(os.name == "posix", "POSIX forward-only retry")
     def test_legacy_vendor_deleted_file_retries_forward_without_rollback(self):
@@ -2460,6 +2497,8 @@ class CleanupLegacyTests(unittest.TestCase):
         )
 
     def test_retry_rejects_tampered_vendor_transition(self):
+        from sbtd_migration_files import save_document
+
         def vendor_outcome(payload):
             row = next(
                 r for r in payload["results"] if r["kind"] == "trellis-uninstall"
@@ -2521,11 +2560,11 @@ class CleanupLegacyTests(unittest.TestCase):
                 fixture, plan_path, plan_id, receipt = self._vendor_failed_run()
                 document = json.loads(receipt.read_text())
                 mutate(fixture, document["payload"])
-                document["receipt_id"] = hashlib.sha256(
-                    canonical_json_bytes(document["payload"])
-                ).hexdigest()
-                receipt.write_text(json.dumps(document))
-                envelope, code = fixture.apply(plan_path, plan_id, receipt)
+                document = _seal_document(document["payload"], "receipt_id")
+                modified = fixture.vault / f"cleanup-legacy-receipt-{document['receipt_id']}.json"
+                receipt.unlink()
+                save_document(modified, document, private_root=fixture.vault)
+                envelope, code = fixture.apply(plan_path, plan_id, modified)
                 self.assertEqual((code, envelope["status"]), (2, "blocked"), envelope)
                 self.assertEqual(
                     (fixture.project / "AGENTS.md").read_bytes(),
@@ -3015,14 +3054,10 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual(snapshot(fixture.base), before)
         config.write_bytes(retired)
 
-        from datetime import datetime, timedelta
-
         from sbtd_migration_files import save_document
 
-        latest_payload = json.loads(receipt.read_bytes())["payload"]
-        latest_payload["finished_at"] = (
-            datetime.fromisoformat(latest_payload["finished_at"]) + timedelta(seconds=1)
-        ).isoformat()
+        original_document = json.loads(receipt.read_bytes())
+        latest_payload = {**original_document["payload"], "previous_receipt_id": original_document["receipt_id"]}
         latest_document = _seal_document(latest_payload, "receipt_id")
         latest = fixture.vault / f"cleanup-legacy-receipt-{latest_document['receipt_id']}.json"
         save_document(latest, latest_document, private_root=fixture.vault)
@@ -3030,6 +3065,28 @@ class RetirementArtifactTests(unittest.TestCase):
             inspect_standalone_retirement(plan, receipt, **options)
         self.assertEqual(stale.exception.code, "cleanup-receipt-stale")
         self.assertEqual(inspect_standalone_retirement(plan, latest, **options)["transitions"], proof["transitions"])
+        later = (datetime.fromisoformat(latest_payload["finished_at"]) + timedelta(seconds=1)).isoformat()
+        for predecessor in (original_document["receipt_id"], "0" * 64):
+            with self.subTest(predecessor=predecessor):
+                competing = _seal_document({
+                    **latest_payload,
+                    "previous_receipt_id": predecessor,
+                    "finished_at": later,
+                }, "receipt_id")
+                competing_path = fixture.vault / f"cleanup-legacy-receipt-{competing['receipt_id']}.json"
+                save_document(competing_path, competing, private_root=fixture.vault)
+                before = snapshot(fixture.base)
+                for attempt in (None, latest, competing_path):
+                    refused, code = fixture.apply(plan, preview["plan_id"], attempt)
+                    self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                with self.assertRaises(ContractError):
+                    inspect_standalone_retirement(plan, latest, **options)
+                refused, code = rollback_cleanup_legacy(
+                    plan, confirm_cleanup=preview["plan_id"], cleanup_receipt_path=latest, environ=fixture.environ,
+                )
+                self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                self.assertEqual(snapshot(fixture.base), before)
+                competing_path.unlink()
         restored, code = rollback_cleanup_legacy(
             plan, confirm_cleanup=preview["plan_id"], cleanup_receipt_path=latest, environ=fixture.environ,
         )
@@ -3574,10 +3631,10 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual((applied["status"], applied["writes"]), ("cleaned", True), applied)
         plan, receipt = Path(applied["plan_path"]), Path(applied["receipt_path"])
 
-        def fail_completion(path, document, *, private_root):
+        def fail_completion(path, document, **options):
             if "rollback_id" in document:
                 raise OSError("rollback completion persistence denied")
-            return save_document(path, document, private_root=private_root)
+            return save_document(path, document, **options)
 
         with mock.patch("sbtd_cleanup_legacy.save_document", side_effect=fail_completion):
             failed, code = rollback_cleanup_legacy(
@@ -3664,10 +3721,10 @@ class RetirementArtifactTests(unittest.TestCase):
         options = self._reset_options(config_result, self._fence_result(), with_project=True)
         preview = plan_reset_retirement(**options)
 
-        def refuse_inner_receipt(path, document, *, private_root):
+        def refuse_inner_receipt(path, document, **options):
             if path.parent.name == "retirement" and path.name == "000.json":
                 raise OSError("receipt persistence denied")
-            return save_document(path, document, private_root=private_root)
+            return save_document(path, document, **options)
 
         with mock.patch("sbtd_migration_files.save_document", side_effect=refuse_inner_receipt):
             failed = plan_reset_retirement(**options, confirm=preview["plan_id"])
@@ -3700,10 +3757,10 @@ class RetirementArtifactTests(unittest.TestCase):
         options = self._reset_options(result)
         preview = plan_reset_retirement(**options, standalone=True)
 
-        def fail_journal(path, document, *, private_root):
+        def fail_journal(path, document, **options):
             if path.parent.name == "retirement" and path.name == "000.json":
                 raise OSError("private journal publication denied")
-            return save_document(path, document, private_root=private_root)
+            return save_document(path, document, **options)
 
         with mock.patch("sbtd_migration_files.save_document", side_effect=fail_journal):
             failed = plan_reset_retirement(**options, standalone=True, confirm=preview["plan_id"])
@@ -3756,14 +3813,14 @@ class RetirementArtifactTests(unittest.TestCase):
         preview = cleanup.plan_reset_retirement(**options)
         plan_id = preview["plan_id"]
 
-        def during_reset_publication(path, document, *, private_root):
+        def during_reset_publication(path, document, **options):
             if path.name.startswith("cleanup-legacy-receipt-"):
                 saved_plan = fixture.vault / f"cleanup-legacy-plan-{plan_id}.json"
                 self.assertTrue(saved_plan.is_file())
                 written, code = fixture.apply(saved_plan, plan_id)
                 self.assertEqual((code, written["status"]), (2, "blocked"), written)
                 self.assertIn("private cleanup plan is locked", written["reason"])
-            return save_document(path, document, private_root=private_root)
+            return save_document(path, document, **options)
 
         with (
             mock.patch("sbtd_migration_files.write_file", side_effect=OSError("fence write denied")),
@@ -3818,7 +3875,7 @@ class RetirementArtifactTests(unittest.TestCase):
             observed.append("fence")
             return real_write(*args, **kwargs)
 
-        def during_publication(path, document, *, private_root):
+        def during_publication(path, document, **options):
             if path.name.startswith("cleanup-legacy-receipt-"):
                 competing_process("rollback", receipt)
                 self.assertFalse(config.exists())
@@ -3827,7 +3884,7 @@ class RetirementArtifactTests(unittest.TestCase):
             elif path.name.startswith("cleanup-legacy-rollback-"):
                 competing_process("apply", latest)
                 observed.append("rollback-intent" if path.name.endswith(".intent.json") else "rollback-receipt")
-            return save_document(path, document, private_root=private_root)
+            return save_document(path, document, **options)
 
         with (
             mock.patch("sbtd_migration_files.write_file", side_effect=before_fence_write),
@@ -3861,10 +3918,10 @@ class RetirementArtifactTests(unittest.TestCase):
         options = self._reset_options(result)
         preview = plan_reset_retirement(**options)
 
-        def refuse_cumulative_receipt(path, document, *, private_root):
+        def refuse_cumulative_receipt(path, document, **options):
             if path.name.startswith("cleanup-legacy-receipt-"):
                 raise OSError("cumulative receipt persistence denied")
-            return save_document(path, document, private_root=private_root)
+            return save_document(path, document, **options)
 
         with mock.patch("sbtd_cleanup_legacy.save_document", side_effect=refuse_cumulative_receipt):
             interrupted = plan_reset_retirement(**options, confirm=preview["plan_id"])
@@ -4143,10 +4200,10 @@ class RetirementArtifactTests(unittest.TestCase):
         agents = fixture.project / "AGENTS.md"
         original = agents.read_bytes()
 
-        def refuse_cumulative(path, document, *, private_root):
+        def refuse_cumulative(path, document, **options):
             if path.name.startswith("cleanup-legacy-receipt-"):
                 raise OSError("cumulative receipt persistence denied")
-            return save_document(path, document, private_root=private_root)
+            return save_document(path, document, **options)
 
         with mock.patch("sbtd_cleanup_legacy.save_document", side_effect=refuse_cumulative):
             failed, code = fixture.apply(plan, plan_id)
@@ -4202,12 +4259,14 @@ class RetirementArtifactTests(unittest.TestCase):
         plan, plan_id = self._prepare_fence_cleanup()
         agents = fixture.project / "AGENTS.md"
         original = agents.read_bytes()
-        with mock.patch("sbtd_cleanup_legacy.write_file", side_effect=OSError("write denied")):
-            failed, code = fixture.apply(plan, plan_id)
-        self.assertEqual((code, failed["status"]), (3, "failed"), failed)
-        self.assertEqual(agents.read_bytes(), original)
-        stale = Path(failed["cleanup_legacy"]["receipt_path"])
-        completed, code = fixture.apply(plan, plan_id, stale)
+        clock = json.loads(plan.read_bytes())["payload"]["created_at"]
+        with mock.patch("sbtd_cleanup_legacy._now", return_value=clock):
+            with mock.patch("sbtd_cleanup_legacy.write_file", side_effect=OSError("write denied")):
+                failed, code = fixture.apply(plan, plan_id)
+            self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+            self.assertEqual(agents.read_bytes(), original)
+            stale = Path(failed["cleanup_legacy"]["receipt_path"])
+            completed, code = fixture.apply(plan, plan_id, stale)
         self.assertEqual((code, completed["status"]), (0, "cleaned"), completed)
         cleaned = agents.read_bytes()
         refused, code = rollback_cleanup_legacy(
@@ -4222,6 +4281,60 @@ class RetirementArtifactTests(unittest.TestCase):
         )
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(agents.read_bytes(), original)
+
+    def test_legacy_cleanup_receipts_require_unique_latest_finish(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+        from sbtd_migration_files import save_document
+
+        fixture = self.fixture
+        agents = fixture.project / "AGENTS.md"
+        original = agents.read_bytes()
+        plan, plan_id = self._prepare_fence_cleanup()
+        applied, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        evidence = applied["cleanup_legacy"]
+        # Use the same measured effect with the older producer's unlinked receipt shape.
+        payload = evidence["receipt"]["payload"]
+        payload.pop("previous_receipt_id", None)
+        Path(evidence["receipt_path"]).unlink()
+        created_at = json.loads(plan.read_bytes())["payload"]["created_at"]
+        later = (datetime.fromisoformat(created_at) + timedelta(seconds=1)).isoformat()
+
+        def old_receipt(started, finished):
+            receipt = _seal_document({**payload, "started_at": started, "finished_at": finished}, "receipt_id")
+            path = fixture.vault / f"cleanup-legacy-receipt-{receipt['receipt_id']}.json"
+            save_document(path, receipt, private_root=fixture.vault)
+            return path
+
+        older = old_receipt(created_at, created_at)
+        latest = old_receipt(created_at, later)
+        prior_bytes = older.read_bytes(), latest.read_bytes()
+        before = snapshot(fixture.base)
+        refused, code = fixture.apply(plan, plan_id, older)
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        again, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, again["status"]), (0, "cleaned"), again)
+        self.assertEqual(Path(again["cleanup_legacy"]["receipt_path"]), latest)
+        self.assertEqual(snapshot(fixture.base), before)
+
+        tied = old_receipt(later, later)
+        before = snapshot(fixture.base)
+        for attempt in (latest, tied):
+            refused, code = fixture.apply(plan, plan_id, attempt)
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+            refused, code = rollback_cleanup_legacy(
+                plan, confirm_cleanup=plan_id, cleanup_receipt_path=attempt, environ=fixture.environ,
+            )
+            self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(snapshot(fixture.base), before)
+        tied.unlink()
+
+        restored, code = rollback_cleanup_legacy(
+            plan, confirm_cleanup=plan_id, cleanup_receipt_path=latest, environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(agents.read_bytes(), original)
+        self.assertEqual((older.read_bytes(), latest.read_bytes()), prior_bytes)
 
     @unittest.skipUnless(os.name == "posix", "POSIX vendor composition")
     def test_composed_vendor_cleanup_rejects_replacement_after_vendor_measurement(self):

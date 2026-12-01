@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from onboard_contracts import ContractError, canonical_json_bytes
-from sbtd_launcher_retirement import bind_launcher_retirements, live_launchers, retirement_source_context
+from sbtd_launcher_retirement import (
+    bind_launcher_retirements, live_launchers, require_fixed_omp_agent_directory, retirement_source_context,
+)
 from sbtd_migration_files import (
     _canonical, _entry_at, _hash_stream, _is_reparse, _lstat, _open_observed_at,
     _require_same_observation, _scan_directory, _search_directory_flags, _tree_entries, read_file,
@@ -244,8 +246,11 @@ def _onboard_retirement_view(
     from sbtd_upgrade_hosts import _has_live_launcher
 
     host = selections["host"]
-    if host == "omp" and home is None:
-        home = _home(environ)
+    if host == "omp":
+        if purpose == "reset" and evidence:
+            require_fixed_omp_agent_directory(environ)
+        if home is None:
+            home = _home(environ)
     context = _launch_context(host, home, environ)
     explicit, configs, paths = _observe_registrations(
         selections, home=home, environ=environ, observation_roots=observation_roots,
@@ -653,8 +658,8 @@ def preview(
                 "nextStep": "Preserve existing files; check the selected physical paths and private evidence."}, None, set()
 
 
-def apply_reset(public, execution, confirmation):
-    """Recompute the sealed retirement-only plan before ordinary writes."""
+def apply_reset(public, execution, confirmation, *, withdrawal_locks: contextlib.ExitStack | None = None):
+    """Recompute the sealed retirement plan and retain its lock for combined reset."""
     if public["blocked"] or execution is None or execution[1] is None or confirmation != public["confirmationId"]:
         return {"status": "blocked", "writes": False,
                 "reason": "Supply the exact displayed --confirm-retirement with --yes."}, 2
@@ -662,7 +667,7 @@ def apply_reset(public, execution, confirmation):
 
     inputs, retirement_id = execution
     try:
-        result = plan_reset_retirement(**inputs, confirm=retirement_id)
+        result = plan_reset_retirement(**inputs, confirm=retirement_id, withdrawal_locks=withdrawal_locks)
     except (ContractError, ValueError, OSError, RuntimeError) as error:
         return {"status": "failed", "writes": None, "reason": getattr(error, "code", "retirement-failed"),
                 "nextStep": "Preserve the private vault. Ordinary reset writes have not started."}, 3

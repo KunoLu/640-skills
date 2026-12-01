@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-01T21:56:07.846703+08:00"
+updated_at: "2026-12-02T07:46:39.418321+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -333,3 +333,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-01T21:54:55.876303+08:00 | blocked | checking | 用户批准仅修 Windows 测试夹具 evidence 目录的创建方式，保持生产 ACL 检查。 | d3747ad 的 CI 46648061063 在 apply 验证 manifest 父目录时失败，vault 预检已通过。 |
 | 2026-12-01T21:55:08.070364+08:00 | checking | in-progress | OMP：开始 Windows evidence 测试夹具修正。 | 仅在 Windows 使用既有私有目录创建函数；不改 vault、测试断言及生产代码。 |
 | 2026-12-01T21:56:07.846703+08:00 | in-progress | checking | OMP：完成 Windows 测试 evidence 目录创建修正；冻结候选等待 CI。 | 仅修改 _applied_retained_project 的 evidence 创建分支，Windows 使用 require_private_directory(create=True)，其他平台、vault、生产 ACL 和断言不变。本机定点 1 passed、1 Windows-only skipped，Ruff 与 Windows 选择器通过。reports/unit-t3-windows-evidence-create-20261201T215524.xml/md。需同 SHA CI 13/13 后执行完整 OMP 内审。 |
+| 2026-12-01T23:56:03.119907+08:00 | checking | blocked | OMP：完成同 SHA 完整内审；CHANGES_REQUESTED，达到一轮上限，停止返修，未交 agy。 | c65f5f1e343f8c94a111b8aafbede60c06137f8a，CI 46661726647 attempt 2 全部 13/13。Windows 专用 USERPROFILE 用例实际通过。16 个审查分区覆盖 142 个变更文件。7 项 P1：组合 reset 锁、两个相对 OMP 目录入口、Darwin 私有证据与写前备份 ACL、前驱 OMP 目标、缺发布身份的恢复。5 项 P2：同时间回执、Git 排除规则、传输环境、Git 回退及分片权重。静态审查，非已复现事故。原文 reports/omp-review-c65f5f1.txt；未开始下一轮，未合入。 |
+| 2026-12-02T07:15:15.861568+08:00 | blocked | checking | 用户确认按一轮修复、一轮完整复审处理 c65f5f1 的全部 7 P1、5 P2。 | 保持原 PRD 与已批准兼容边界。候选 CI 全绿后只做一次同 SHA 完整内审。 |
+| 2026-12-02T07:15:28.241475+08:00 | checking | in-progress | OMP：开始 c65f5f1 有界返修。 | 审查原文 reports/omp-review-c65f5f1.txt；分别核对旧版契约、实际消费者和独立测试。 |
+| 2026-12-02T07:46:39.418321+08:00 | in-progress | checking | OMP：完成 c65f5f1 一轮修复，冻结候选；等待同 SHA 完整 CI 后一次原生完整内审。 | P1：组合 reset 持锁；reset 与 probe 拒绝未证实的相对 OMP 目录；Darwin 独立退役对凭证和备份读写前检查 ACL；旧失败行不得凭相同字节取得恢复权限。#6 由 rc.2 实际生产者与公开后继门核销：唯有 OMP 部署封存 graft-omp-mcp，Codex→OMP 后继拒绝 OMP 前驱，未扩权扫描。P2：回执以同计划前驱定序、限定范围的排除文件、TaskSync 过滤传输环境、普通 Git 不回退、移除 187 条过期权重。本机隔离集成 91 passed、3 skipped、69 subtests passed；10 组写入对照匹配；Ruff 未定义名检查通过；Darwin 五条 ACL 用例进入原生必跑。reports/unit-t3-c65-combined-20261202T074357.xml/md；本机结果不代替 CI、内外审或发布。 |

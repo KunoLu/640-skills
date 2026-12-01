@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import quote
 
-from onboard import gitignore_verdicts, native_git_argv
+from onboard import GITIGNORE_PROBE_UNAVAILABLE, gitignore_verdicts, native_git_argv
 from sbtd_project import (
     TaskDataError,
     open_regular_file,
@@ -131,14 +131,15 @@ class TaskStore:
                 raise TaskStateError("Git binding cannot be inspected safely") from error
         return self._git_image
 
-    def _operator_git(self, environment: dict[str, str]) -> str | None:
-        if self.git_policy == "bounded":
-            return None
+    @staticmethod
+    def _operator_git(environment: dict[str, str]) -> str | None:
         return shutil.which("git", path=environment.get("PATH", os.defpath))
 
     def _ignore_verdicts(self, paths: tuple[str, ...]):
         environment = self._git_environment()
-        if self._operator_git(environment):
+        if self.git_policy != "bounded":
+            if self._operator_git(environment) is None:
+                return GITIGNORE_PROBE_UNAVAILABLE
             return gitignore_verdicts(self.root, paths, env=environment)
         return gitignore_verdicts(
             self.root, paths, env=environment, native_git=True, git=self._ensure_git(),
@@ -146,23 +147,13 @@ class TaskStore:
 
     def _git(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         try:
-            transport = arguments and arguments[0] in {"fetch", "ls-remote"}
-            if transport:
-                # Explicit TaskSync remote checks use the caller's Git authentication.
-                environment = self._git_environment()
-                environment.update(
-                    (key, value) for key, value in os.environ.items()
-                    if key.upper() in {
-                        "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_PROXY_COMMAND",
-                        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_TERMINAL_PROMPT",
-                    }
-                    or key.upper().startswith(("GIT_HTTP_", "GIT_SSL_"))
-                )
-                environment["LC_ALL"] = "C"
-            else:
-                environment = self._git_environment()
+            environment = self._git_environment()
+            if not arguments or arguments[0] not in {"fetch", "ls-remote"}:
                 environment["GIT_TERMINAL_PROMPT"] = "0"
-            if image := self._operator_git(environment):
+            if self.git_policy != "bounded":
+                image = self._operator_git(environment)
+                if image is None:
+                    raise TaskStateError("Git binding cannot be inspected safely")
                 argv = (image, "-C", str(self.root), *arguments)
                 cwd = None
             else:
@@ -170,10 +161,8 @@ class TaskStore:
                     self.root, *arguments, path=environment.get("PATH", ""), git=self._ensure_git(),
                 )
                 cwd = Path(argv[0]).parent
-                if self.git_policy == "bounded":
-                    # Do not discover or load an ancestor's repository settings.
-                    environment["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
-                environment["PATH"] = str(cwd)
+                # Do not discover or load an ancestor's repository settings.
+                environment.update(GIT_CEILING_DIRECTORIES=str(self.root.parent), PATH=str(cwd))
             result = subprocess.run(
                 argv,
                 cwd=cwd,

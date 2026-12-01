@@ -111,14 +111,24 @@ class DeveloperIdentityTests(unittest.TestCase):
         self.assertEqual(local.read_bytes(), b"name=Invalid_Name\n")
 
     def test_missing_git_is_unknown_not_permission_to_create_identity(self) -> None:
-        with (
-            mock.patch.dict(os.environ, PATH=""),  # No operator-provided Git either.
-            mock.patch("sbtd_task_state.native_git_argv", side_effect=FileNotFoundError),
-        ):
-            resolved = DeveloperStore(self.root).resolve()
+        with mock.patch.dict(os.environ, PATH=""):
+            store = DeveloperStore(self.root)
+            resolved = store.resolve()
+            refused = store.ensure("dev01", confirmed=True, protect=True)
         self.assertEqual(resolved.status, "blocked")
         self.assertEqual(resolved.topology, "unknown")
         self.assertFalse(resolved.first_write_eligible)
+        self.assertEqual((refused.status, refused.topology), ("blocked", "unknown"))
+        self.assertFalse((self.root / ".sbtd").exists())
+
+    @unittest.skipUnless(os.name == "posix", "native system Git fallback is POSIX")
+    def test_bounded_identity_can_find_system_git_without_operator_path(self) -> None:
+        if not any(os.access(path, os.X_OK) for path in ("/usr/bin/git", "/bin/git")):
+            self.skipTest("no Git at a system path")
+        with mock.patch.dict(os.environ, PATH=""):
+            planned = DeveloperStore(self.root, read_only=True, git_policy="bounded").plan("dev01")
+        self.assertEqual((planned.status, planned.topology), ("planned", "non-linked"))
+        self.assertFalse(planned.needs_protection)
         self.assertFalse((self.root / ".sbtd").exists())
 
     def test_first_identity_requires_explicit_name_and_narrow_protection_permission(

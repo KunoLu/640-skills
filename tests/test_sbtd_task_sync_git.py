@@ -212,7 +212,7 @@ class SyncGitTests(unittest.TestCase):
         self.assertFalse((local / "active-task.json").exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX local SSH transport fixture")
-    def test_task_sync_retains_explicit_transport_authentication(self):
+    def test_task_sync_uses_repository_transport_without_git_environment_overrides(self):
         self.git("init", "-b", "main")
         self.store.create("sync", body="任务", mode="lite", confirmed=True)
         self.git("add", ".")
@@ -221,33 +221,35 @@ class SyncGitTests(unittest.TestCase):
         remote = helpers / "remote.git"
         self.git("clone", "--bare", str(self.root), str(remote))
         self.git("remote", "add", "origin", "ssh://fixture.invalid/project")
-        denied = helpers / "refuse-ssh"
+        denied = helpers / "ssh"
         denied.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         denied.chmod(0o700)
-        self.git("config", "core.sshCommand", shlex.quote(str(denied)))
         transport = helpers / "fixture-ssh"
         git = shlex.quote(native_git_argv(self.store.root)[0])
         askpass = helpers / "fixture-askpass"
         transport.write_text(
             "#!/bin/sh\n"
-            '[ "$GIT_TERMINAL_PROMPT" = 1 ] || exit 1\n'
-            f'[ "$GIT_ASKPASS" = {shlex.quote(str(askpass))} ] || exit 1\n'
+            '[ -z "${GIT_TERMINAL_PROMPT+x}${GIT_ASKPASS+x}${GIT_SSH_VARIANT+x}" ] || exit 1\n'
             f'exec {git} upload-pack {shlex.quote(str(remote))}\n',
             encoding="utf-8",
         )
         transport.chmod(0o700)
+        self.git("config", "core.sshCommand", shlex.quote(str(transport)))
+        self.git("config", "ssh.variant", "ssh")
         global_config = helpers / "operator.gitconfig"
         global_config.write_text("[protocol \"ssh\"]\n\tallow = never\n", encoding="utf-8")
         with mock.patch.dict(os.environ, {
+            "PATH": str(helpers) + os.pathsep + os.environ["PATH"],
             "GIT_CONFIG_GLOBAL": str(global_config),
-            "GIT_SSH_COMMAND": shlex.quote(str(transport)),
-            "GIT_SSH_VARIANT": "ssh",
-            "GIT_TERMINAL_PROMPT": "1",
+            "GIT_SSH_COMMAND": shlex.quote(str(denied)),
+            "GIT_SSH_VARIANT": "plink",
+            "GIT_TERMINAL_PROMPT": "0",
             "GIT_ASKPASS": str(askpass),
         }):
             result = TaskSync(self.store).check("sync")
         self.assertEqual(result.method, "A")
         self.assertEqual(result.differences, ())
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.git("rev-parse", "HEAD"))
 
     def test_remote_missing_task_is_unknown_not_a_failed_check(self):
         self.git("init", "-b", "main")

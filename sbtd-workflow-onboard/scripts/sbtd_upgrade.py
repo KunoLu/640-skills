@@ -4295,7 +4295,9 @@ def _plan_recovery(
                 blocked = True
                 continue
         was_present = row["before"]["type"] != "absent"
-        if row.get("mutated") is not True:
+        identity = row.get("commit_identity")
+        # rc.2 could mark failed writes as mutated from matching bytes alone.
+        if row.get("mutated") is not True or (row["result"] == "failed" and identity is None):
             steps.append({
                 **base, "action": "restore" if was_present else "remove",
                 "restore_state": row["before"] if was_present else None,
@@ -4304,7 +4306,6 @@ def _plan_recovery(
             })
             blocked = True
             continue
-        identity = row.get("commit_identity")
         if identity is not None:
             if retirement:
                 current_identity = _digest(observed_identity) if live["type"] == "absent" or observed_identity is not None else None

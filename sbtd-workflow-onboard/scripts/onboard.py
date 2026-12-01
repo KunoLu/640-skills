@@ -8100,6 +8100,16 @@ def run(mode: str, args: argparse.Namespace) -> int:
 
         return run_retirement_only(args, skills_root=scoped_skills_root(args), home=user_home(), environ=os.environ)
 
+    if mode == "reset" and getattr(args, "confirm_retirement", None) is not None:
+        with ExitStack() as withdrawal_locks:
+            return _run_setup(mode, args, withdrawal_locks=withdrawal_locks)
+    return _run_setup(mode, args)
+
+
+def _run_setup(
+    mode: str, args: argparse.Namespace, *, withdrawal_locks: ExitStack | None = None,
+) -> int:
+
     if mode in {"init", "reset"} and not args.json:
         print_check_results(build_check_results(args), False)
         print("")
@@ -8330,7 +8340,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             assert retirement is not None and execution is not None
             inputs, retirement_id = execution
             if retirement_id is not None:
-                result, code = apply_reset(retirement, execution, confirmation)
+                result, code = apply_reset(retirement, execution, confirmation, withdrawal_locks=withdrawal_locks)
                 plan_payload["retirementResult"] = result
                 if not args.json:
                     print("Retirement: " + json.dumps(result, ensure_ascii=False))

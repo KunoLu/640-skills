@@ -599,7 +599,7 @@ class IsolatedProbeProtocolTests(_LinksCase):
                 self.assertEqual(json.loads(config.read_text(encoding="utf-8")), document)
                 config.unlink()
 
-    def test_omp_probe_honors_inherited_transport_and_enablement_under_relative_override(self) -> None:
+    def test_omp_probe_honors_inherited_transport_and_enablement_under_absolute_override(self) -> None:
         root = self.base / "skills"
         _write_skill(root, "alpha")
         project = self.base / "project"
@@ -613,13 +613,11 @@ class IsolatedProbeProtocolTests(_LinksCase):
         (agent / "config.yml").write_text("enabledProviders: [codex]\n", encoding="utf-8")
         inherited = home / ".codex" / "config.toml"
         inherited.parent.mkdir()
-        env = {"HOME": str(home), "USERPROFILE": str(home), "PI_CODING_AGENT_DIR": "custom-agent"}
+        env = {"HOME": str(home), "USERPROFILE": str(home), "PI_CODING_AGENT_DIR": str(agent)}
         for name in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
             if name in os.environ:
                 env[name] = os.environ[name]
         rig = _Rig(self, ["alpha"]).install()
-        self.addCleanup(os.chdir, Path.cwd())
-        os.chdir(home)
         launches = 0
         common = '[mcp_servers.renamed]\ncommand = "python"\nargs = ["sbtd_graft_entry.py"]\n'
         for transport, active, expected in (

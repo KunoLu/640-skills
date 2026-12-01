@@ -155,7 +155,11 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 If the preview cannot determine whether a registration's launcher is present or absent, keep the registration. A matching ownership receipt alone does not establish that rollback can restore it safely.
 
+On macOS, use a private retirement vault without an extended ACL. Owner-only mode bits alone do not prove that the evidence or original copies are private. If the privacy check fails, preserve the existing vault; do not change its permissions to force retirement.
+
 Rollback checks each registration's recorded launcher state. If a launcher was present, it must still be present. If it was missing, the path must still be vacant: rollback must not enable a newly arrived program. On a mismatch, leave the registration retired and keep the private evidence. Rollback does not reinstall the launcher.
+
+For a cleanup retry or rollback, keep the whole receipt chain. New receipts identify the previous attempt; equal finish times do not determine their order. A missing predecessor, a fork, or a tie between old receipts with no recorded order blocks the write.
 
 After a successful rollback, retain the rollback receipt. Start a new plan and confirm its new ID before retiring the same resource again. An unfinished rollback or an old confirmation does not authorize another write.
 

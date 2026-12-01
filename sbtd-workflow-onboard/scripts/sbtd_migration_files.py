@@ -579,9 +579,15 @@ def directory_snapshot(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]
     return {"type": "directory", "checksum": checksum}, entries
 
 
-def read_file(path: Path, expected: Mapping[str, Any] | None = None) -> bytes:
-    """Bytes from one safe nofollow read, optionally bound to a file state."""
-    content = _read_regular(_canonical(path))
+def read_file(
+    path: Path, expected: Mapping[str, Any] | None = None, *, darwin_private_root: Path | None = None,
+) -> bytes:
+    """Read a safe regular file, optionally binding its bytes and Darwin privacy."""
+    if darwin_private_root is None or sys.platform != "darwin":
+        content = _read_regular(_canonical(path))
+    else:
+        with _open_private_darwin_file(path, darwin_private_root) as handle:
+            content = handle.read()
     if expected is not None:
         reference = _expect_state(expected)
         if reference["type"] != "file":
@@ -1016,6 +1022,40 @@ def require_private_directory(path: Path, *, create: bool = False, darwin_acl: b
             "private directory privacy cannot be proven on this platform",
         )
     return target
+
+
+def _require_private_darwin_parents(path: Path, private_root: Path) -> None:
+    if path == private_root or not path.is_relative_to(private_root):
+        _fail("scope-violation", "the private file must be inside its Darwin vault")
+    parent = require_private_directory(private_root, darwin_acl=True)
+    for name in path.relative_to(parent).parts[:-1]:
+        parent = require_private_directory(parent / name, darwin_acl=True)
+
+
+@contextlib.contextmanager
+def _open_private_darwin_file(path: Path, private_root: Path) -> Iterator[Any]:
+    """Use the same nofollow file descriptor for native privacy and bytes."""
+    target = _canonical(path)
+    _require_private_darwin_parents(target, private_root)
+    info = _lstat(target)
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        _fail("privacy-unproven", "private Darwin evidence must be a singly linked file owned by the current user")
+    try:
+        parent = os.open(target.parent, _search_directory_flags())
+        try:
+            with _open_observed_at(parent, target.name, info) as fd, os.fdopen(fd, "rb", closefd=False) as handle:
+                _require_darwin_acl_absent(fd)
+                yield handle
+        finally:
+            os.close(parent)
+    except OSError:
+        _fail("privacy-unproven", "the private Darwin file could not be observed safely")
+    _require_same_observation(info, _lstat(_canonical(target)))
+
+
+def _snapshot_private_darwin_file(path: Path, private_root: Path) -> dict[str, Any]:
+    with _open_private_darwin_file(path, private_root) as handle:
+        return {"type": "file", "checksum": _hash_stream(handle)}
 
 
 def _scope_root(scope: Path) -> Path:
@@ -2281,6 +2321,7 @@ def _replay_posix_metadata(fd: int, expected: list[int]) -> None:
 
 def _stage(
     parent: Path, content: bytes, *, mode: int | None = None, posix_owner: tuple[int, int] | None = None,
+    darwin_acl: bool = False,
 ) -> str:
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".sbtd-migration-", dir=parent)
@@ -2289,6 +2330,8 @@ def _stage(
     try:
         with os.fdopen(descriptor, "wb") as handle:
             fd = handle.fileno()
+            if darwin_acl:
+                _require_darwin_acl_absent(fd)
             if posix_owner is not None:
                 _replay_posix_owner(fd, *posix_owner)
             handle.write(content)
@@ -2552,10 +2595,11 @@ def preflight_posix_permissions(
     if require_plain_linux_acl and not sys.platform.startswith("linux"):
         _fail("invalid-argument", "Linux POSIX ACL preflight requires a Linux filesystem")
     parent = _canonical(target).parent
-    holder = _private_sibling(parent, ".sbtd-retirement-proof-")
+    darwin_acl = sys.platform == "darwin"
+    holder = _private_sibling(parent, ".sbtd-retirement-proof-", darwin_acl=darwin_acl)
     identity = holder.lstat()
     try:
-        staged = Path(_stage(holder, b"", mode=mode, posix_owner=owner))
+        staged = Path(_stage(holder, b"", mode=mode, posix_owner=owner, darwin_acl=darwin_acl))
         try:
             if expected_darwin_provenance is not None and _darwin_member_provenance(
                 staged, staged.lstat(),
@@ -2881,6 +2925,7 @@ def _commit_staged(
 
 def backup_reference(
     source_ref: Mapping[str, Any], destination: Path, *, private_root: Path, require_absent: bool = False,
+    darwin_acl: bool = False,
 ) -> dict[str, Any]:
     """Preserve one complete original inside a verified private root.
 
@@ -2890,9 +2935,11 @@ def backup_reference(
     and is preserved, never overwritten. Fresh copies stream, preserve
     metadata inside the private ancestor and read back against the source
     state; originals and empty directories survive intact.
+    Regular-file callers may also require native Darwin ACL proof before copy.
     """
     source_path, source_state = _reference(source_ref)
-    private = require_private_directory(private_root)
+    darwin_acl = darwin_acl and sys.platform == "darwin" and source_state["type"] == "file"
+    private = _canonical(private_root) if darwin_acl else require_private_directory(private_root)
     source = _canonical(source_path)
     if snapshot(source) != source_state:
         _fail("state-conflict", "backup source changed since its recorded state")
@@ -2904,7 +2951,17 @@ def backup_reference(
     parent_info = _lstat(target.parent)
     if parent_info is None or not stat.S_ISDIR(parent_info.st_mode):
         _fail("write-failed", "backup destination parent is not an existing directory")
-    existing = snapshot(target)
+    if darwin_acl:
+        info = _lstat(target)
+        if info is None:
+            _require_private_darwin_parents(target, private)
+            existing = _ABSENT
+        elif require_absent or not stat.S_ISREG(info.st_mode):
+            _fail("state-conflict", "backup destination is occupied and was preserved")
+        else:
+            existing = _snapshot_private_darwin_file(target, private)
+    else:
+        existing = snapshot(target)
     if existing["type"] != "absent":
         if not require_absent and existing == source_state:
             return {"path": str(target), "state": existing}
@@ -2916,11 +2973,13 @@ def backup_reference(
     created: list[CreatedEntry] = []
     try:
         if source_state["type"] == "file":
-            checksum = _copy_file_fresh(source, target)
+            checksum = _copy_file_fresh(source, target, darwin_acl=darwin_acl)
             created.append((target, "file", checksum))
         else:
             _copy_tree_fresh(source, target, created)
-    except ContractError:
+    except ContractError as error:
+        if darwin_acl and (error.code == "privacy-unproven" or isinstance(error, RetainedObjectError)):
+            raise
         if _remove_created(created):
             _fail(
                 "write-failed",
@@ -2930,7 +2989,7 @@ def backup_reference(
             "write-failed",
             "backup copy failed before completion; an incomplete copy may remain",
         )
-    readback = snapshot(target)
+    readback = _snapshot_private_darwin_file(target, private) if darwin_acl else snapshot(target)
     if readback != source_state:
         removed = _remove_created(created)
         _fail(
@@ -3034,10 +3093,11 @@ def write_file(
             _fail("invalid-argument", "POSIX restore requires a recorded original mode")
         mode = posix_mode if posix_mode is not None else stat.S_IMODE(expected_posix_identity.st_mode)
     if posix_owner is not None or expected_darwin_provenance is not None or require_plain_linux_acl:
-        holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
+        darwin_acl = sys.platform == "darwin"
+        holder = _private_sibling(target.parent, ".sbtd-retirement-stage-", darwin_acl=darwin_acl)
         identity = holder.lstat()
         try:
-            temporary = _stage(holder, payload, mode=mode, posix_owner=posix_owner)
+            temporary = _stage(holder, payload, mode=mode, posix_owner=posix_owner, darwin_acl=darwin_acl)
             _commit_staged(
                 target, temporary, before, None, _bytes_checksum(payload),
                 expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
@@ -3202,7 +3262,7 @@ def install_reference(
 
 
 def save_document(
-    path: Path, document: Mapping[str, Any], *, private_root: Path
+    path: Path, document: Mapping[str, Any], *, private_root: Path, darwin_acl: bool = False,
 ) -> dict[str, Any]:
     """Canonical-JSON atomic save of a new document inside a private root.
 
@@ -3213,7 +3273,8 @@ def save_document(
     if not isinstance(document, Mapping):
         _fail("invalid-argument", "document must be a mapping")
     payload = canonical_json_bytes(document)
-    private = require_private_directory(private_root)
+    darwin_acl = darwin_acl and sys.platform == "darwin"
+    private = _canonical(private_root) if darwin_acl else require_private_directory(private_root)
     target = _canonical(path)
     if target == private or not _contained(target, private):
         _fail("scope-violation", "document path resolves outside the private root")
@@ -3222,8 +3283,18 @@ def save_document(
         _fail("write-failed", "document parent is not an existing directory")
     if _lstat(target) is not None:
         _fail("state-conflict", "document already exists and was preserved")
-    temporary = _stage(target.parent, payload)
-    _commit_staged(target, temporary, dict(_ABSENT), None, _bytes_checksum(payload))
+    if darwin_acl:
+        _require_private_darwin_parents(target, private)
+    temporary = _stage(target.parent, payload, darwin_acl=darwin_acl)
+
+    def check_private_stage() -> None:
+        with _open_private_darwin_file(Path(temporary), private):
+            pass
+
+    _commit_staged(
+        target, temporary, dict(_ABSENT), None, _bytes_checksum(payload),
+        before_publish=check_private_stage if darwin_acl else None,
+    )
     return {
         "path": str(target),
         "state": {"type": "file", "checksum": _bytes_checksum(payload)},

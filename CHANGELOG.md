@@ -31,6 +31,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Fresh deployment and reconciliation use a local, read-only `check-projects` and recheck the sealed write targets. For a migration awaiting separate cleanup, this check recognizes only the `.trellis` tree bound to the selected project by its manifest and successful apply receipt. It does not prove business API, host or model acceptance.
 - Recovery no longer deletes or overwrites a file solely because current-state reconciliation found the expected bytes. It preserves that file without invalidating independently proven writes.
 - Windows retirement preview now also requires proof that staged contents remain private until publication, not just that the original access descriptor can be restored.
+- On macOS, standalone retirement checks native ACLs before trusting evidence or copying original bytes. Failed historical upgrade records cannot authorize recovery against a replacement object merely because its contents match.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

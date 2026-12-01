@@ -946,6 +946,8 @@ Windows 工具检测契约（同次迁移 M03/M04/M05 的固化）：`.CMD`/`.BA
 
 可选 `executable` 是选定宿主 CLI 的绝对路径。`onboard_root` 标识所选安装包，不是新 MCP 接线目标。升级不安装 MCP 启动器，不把继承连接的存在当作受管写入证明。已有配置只有满足退役凭证、范围及单独披露要求时才进入退役候选。
 
+`PI_CODING_AGENT_DIR` 使用相对路径时，不同项目的 OMP 会话可能选中不同的注册文件。若不能证明选定会话使用同一目标，reset 不确认退役，升级探针也不启动宿主。请核对会话使用的绝对目录后重新预览；不要以启动 Onboard 的工作目录代替项目目录。
+
 可选 shell profile 仍校验 `path`、`shell`（`bash`／`zsh`／`powershell`）及绝对 `bin` 的输入。升级不改写其内容，不追加 PATH，也不执行 profile 进行验证。宿主协议与 Skills 探针使用独立的显式授权。
 
 `decisions` 以计划中的绝对目标路径为键，值为 `replace` 或 `preserve`。缺失受管资产进入安装；当前内容跳过；未知内容必须选择后重新计划，先展示额外文件及替换影响。身份不符、不安全路径或候选重叠不能靠 `replace` 放行。保留差异属于例外，不是完全对齐。个人 Skills、Caveman 未知定制、插件、hooks、账号与凭据不在默认升级范围。
@@ -1129,3 +1131,5 @@ python scripts/onboard.py recovery --phase apply \
 | U36 未发现不等于不存在 | Given OMP 的有效注册来源未能确认；When verify；Then 报告未验证，不把无证据当作没有旧注册，也不通过读取或执行 shell profile 推断 PATH |
 | 启动器状态未证实 | Given 注册归属已证实，但不能确定启动器存在还是缺失；When 预览退役；Then 保留注册，不给出该项的删除确认 |
 | 已完成清理后的历史验证 | Given 有受信的 rc.2 部署沿革和完整私有原件，但现场已无 `.trellis`；When 执行历史 verify；Then 分别报告候选缺失和其他资源的核验结果，不把缺失当作已授权清理的证明 |
+| 组合 reset 与并发回退 | Given 同一次 reset 已退役注册、尚未撤回启动器；When 另一进程请求回退；Then 不允许它在启动器撤回前恢复注册 |
+| 旧失败记录的恢复 | Given rc.2 升级失败记录声称发生写入，但缺少可归属的发布证据；When 恢复时发现同字节文件；Then 保留现场文件，不将其认作本次写入 |

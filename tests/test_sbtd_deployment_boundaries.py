@@ -221,6 +221,43 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), old_receipt)
                 self.assertEqual(hooks.read_bytes(), hook_registration)
 
+    def test_followup_rejects_archived_omp_predecessor_with_sealed_registration(self):
+        import sbtd_migration as migration
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, _environment(), clear=True):
+            base = Path(directory).resolve()
+            source = base / "archived-source"
+            (source / "scripts").mkdir(parents=True)
+            (source / "scripts/sbtd_graft_entry.py").write_bytes(b"# inert historical launcher\n")
+            (source / "templates/agents").mkdir(parents=True)
+            (source / "templates/agents/AGENTS.global.md").write_bytes(b"# archived global rules\n")
+            built = build_completed_historical(
+                base, drift=False, codex_registration=True, coalesced_home=True,
+                omp_inherited_package=source, complete_ignore=True,
+            )
+            vault = base / "vault"
+            with (
+                mock.patch.dict(os.environ, built["environment"]),
+                mock.patch.object(migration, "_LINEAGE_PUBLIC_KEY", built["public"]),
+                mock.patch.object(migration, "_LINEAGE_DOCUMENT", built["pair"]),
+                mock.patch.dict(contracts._ARCHIVED_FILES, built["archive_digests"]),
+                mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True),
+            ):
+                observed, code = verify_migration(built["manifest_path"], built["apply_path"], built["deployment_path"])
+                self.assertEqual((code, observed["status"]), (2, "not-verified"), observed)
+                verified, cleaned = _release_cleanup(built, vault)
+                before = snapshot(base)
+                with self.assertRaisesRegex(contracts.ContractError, "requires a Codex predecessor") as refused:
+                    plan_migration(
+                        built["roots"], vault, "fixture-custodian", None, tool_versions=runtime_versions(),
+                        deployment_mode="init", deployment_platform="omp",
+                        followup_manifest=built["manifest_path"], followup_apply_receipt=built["apply_path"],
+                        followup_deployment_evidence=built["deployment_path"], followup_verification=verified,
+                        followup_cleanup_receipt=cleaned,
+                    )
+                self.assertEqual(refused.exception.code, "followup-conflict")
+                self.assertEqual(snapshot(base), before)
+
     def test_operator_ignored_inventory_survives_deploy_reconcile_and_verify(self):
         with tempfile.TemporaryDirectory() as directory:
             batch = _Batch(Path(directory).resolve())
@@ -266,6 +303,89 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 self.assertEqual(result["evidence"]["payload"]["status"], "succeeded")
                 verified, code = verify_migration(manifest, applied, reconciled)
                 self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                self.assertEqual(cache.read_bytes(), b"\x00local cache\xff")
+
+    def test_command_scope_excludes_survive_bound_deployment_without_other_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(retirement_fixture_root(directory))
+            batch.agents.unlink()
+            (batch.root / ".gitignore").write_bytes(b".gitnexus/\n")
+            cache = batch.root / ".trellis/operator-cache.bin"
+            cache.write_bytes(b"\x00local cache\xff")
+            excludes = batch.home / "operator's ignore file"
+            rules = b"/.trellis/operator-cache.bin\n"
+            excludes.write_bytes(rules)
+            blank = batch.home / "unused-ignore"
+            blank.touch()
+            local = batch.root / "local-ignore"
+            local.touch()
+            included = batch.home / "not-a-git-config"
+            included.write_bytes(b"[unclosed\n")
+            with mock.patch.dict(os.environ, _environment(**batch.environment), clear=True):
+                def git(*args):
+                    subprocess.run(native_git_argv(batch.root, *args), check=True, capture_output=True, timeout=10)
+
+                git("init", "--quiet", "--template=")
+                git("config", "core.excludesFile", local.as_posix())
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "fixture")
+                mode = "init-projects"
+                count = {
+                    "GIT_CONFIG_COUNT": "2",
+                    "GIT_CONFIG_KEY_0": "core.excludesFile",
+                    "GIT_CONFIG_VALUE_0": blank.as_posix(),
+                    "GIT_CONFIG_KEY_1": "Core.ExcludesFile",
+                    "GIT_CONFIG_VALUE_1": excludes.as_posix(),
+                }
+                with mock.patch.dict(os.environ, count):
+                    manifest, applied = batch.apply(batch.plan(deployment_mode=mode), "plan")
+
+                output = batch.evidence / "deployment.json"
+                index = batch.home / "not-a-git-index"
+                index.write_bytes(b"not an index\n")
+                unrelated = {
+                    "GIT_DIR": str(batch.home / "absent-git-dir"),
+                    "GIT_INDEX_FILE": str(index),
+                    "GIT_CONFIG_COUNT": "3",
+                    "GIT_CONFIG_KEY_2": "include.path",
+                    "GIT_CONFIG_VALUE_2": included.as_posix(),
+                }
+                before = snapshot(batch.root)
+                with mock.patch.dict(os.environ, count | unrelated):
+                    batch.load(manifest, applied, output, mode=mode)
+                self.assertEqual(snapshot(batch.root), before)
+                self.assertFalse(output.exists())
+
+                local.write_bytes(rules)
+                before = snapshot(batch.root)
+                with mock.patch.dict(os.environ, count | {"GIT_CONFIG_VALUE_1": local.as_posix()}):
+                    with self.assertRaises(contracts.ContractError) as refused:
+                        batch.load(manifest, applied, output, mode=mode)
+                self.assertEqual(refused.exception.code, "unsafe-path")
+                self.assertEqual(snapshot(batch.root), before)
+                self.assertFalse(output.exists())
+                local.write_bytes(b"")
+
+                git("config", "core.excludesFile", excludes.as_posix())
+                with mock.patch.dict(os.environ, count):
+                    with self.assertRaises(contracts.ContractError) as refused:
+                        batch.load(manifest, applied, output, mode=mode)
+                self.assertEqual(refused.exception.code, "unsafe-path")
+                self.assertFalse(output.exists())
+                git("config", "core.excludesFile", local.as_posix())
+
+                quoted = excludes.as_posix().replace("'", r"'\''")
+                parameters = f"'core.excludesFile'='{quoted}'"
+                with mock.patch.dict(os.environ, GIT_CONFIG_PARAMETERS=parameters):
+                    batch.load(manifest, applied, output, mode=mode)
+                with mock.patch.dict(os.environ, count | unrelated | {
+                    "GIT_CONFIG_VALUE_1": blank.as_posix(), "GIT_CONFIG_PARAMETERS": parameters,
+                }):
+                    context = batch.load(manifest, applied, output, mode=mode)
+                    deployed, code = deployment.execute_migration_deployment(context)
+                    self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                    verified, code = verify_migration(manifest, applied, output)
+                    self.assertEqual((code, verified["status"]), (0, "verified"), verified)
                 self.assertEqual(cache.read_bytes(), b"\x00local cache\xff")
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")

@@ -1824,6 +1824,7 @@ def _registration_launches_removed_runtime(
 def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
     """Check effective registration files in the selected host and every selected project."""
     from sbtd_cleanup_legacy import _omp_launch_environment
+    from sbtd_launcher_retirement import require_fixed_omp_agent_directory
 
     platform = host["platform"]
     config = Path(host["config"])
@@ -1832,6 +1833,8 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
     try:
         if platform == "omp":
             home, environ = _omp_scope_context(host)
+            # A session-relative target is not proven by the updater's cwd.
+            require_fixed_omp_agent_directory(environ if home is not None else os.environ)
             omp_environ = _omp_launch_environment(home, environ) if home is not None else {}
             active = retirement._json_document(_probe_registration_bytes(config), omp=True)
             disabled = _omp_server_names(active, "disabledServers")

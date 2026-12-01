@@ -376,13 +376,17 @@ def _strict_json(raw: bytes) -> Any:
     return value
 
 
-def _read_bytes(path: Path) -> bytes:
+def _read_bytes(path: Path, *, vault: Path | None = None) -> bytes:
     if _walk(path) != "file":
         _fail("unsafe-path", "retirement can read only a regular file")
-    return _files()["read_file"](path)
+    return _files()["read_file"](path, darwin_private_root=vault)
 
 
-def _snapshot(path: Path) -> dict[str, Any]:
+def _snapshot(path: Path, *, vault: Path | None = None) -> dict[str, Any]:
+    if sys.platform == "darwin" and vault is not None:
+        from sbtd_migration_files import _snapshot_private_darwin_file
+
+        return _snapshot_private_darwin_file(path, vault)
     return _files()["snapshot"](path)
 
 
@@ -535,6 +539,11 @@ def _contained(path: Path, vault: Path) -> None:
 
 
 def _private_parents(path: Path, vault: Path) -> None:
+    if sys.platform == "darwin":
+        from sbtd_migration_files import _require_private_darwin_parents
+
+        _require_private_darwin_parents(path, vault)
+        return
     require = _files()["require_private_directory"]
     parent = vault
     for part in path.relative_to(vault).parts[:-1]:
@@ -547,7 +556,7 @@ def _evidence_document(path: Path, vault: Path, expected: Mapping[str, Any] | No
     if os.name == "nt":
         _private_parents(path, vault)
         _files()["assert_private_file"](path)
-    raw = _read_bytes(path)
+    raw = _read_bytes(path, vault=vault)
     if expected is not None and expected != {"type": "file", "checksum": _sha(raw)}:
         _fail("binding-violation", "retirement evidence bytes differ from their bound reference")
     return _strict_json(raw)
@@ -817,7 +826,9 @@ def _bind_copy_source(
         _fail("binding-violation", "a selected copy matches conflicting receipt originals")
 
 
-def _proof_backup_path(proof: Mapping[str, Any], target: Path, vault: Path | None = None) -> Path:
+def _proof_backup_location(
+    proof: Mapping[str, Any], target: Path, vault: Path | None = None,
+) -> tuple[Path, Path | None]:
     backup = proof.get("backup_ref")
     if not isinstance(backup, dict) or set(backup) != {"path", "state"}:
         _fail("binding-violation", "an edit has no verified retained original")
@@ -849,12 +860,12 @@ def _proof_backup_path(proof: Mapping[str, Any], target: Path, vault: Path | Non
             info = _file_stat(path)
             if info is None or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
                 _fail("privacy-unproven", "retirement original copy is not a private file")
-    return path
+    return path, vault
 
 
 def _read_proof_backup(proof: Mapping[str, Any], target: Path, vault: Path | None = None) -> bytes:
-    path = _proof_backup_path(proof, target, vault)
-    raw = _read_bytes(path)
+    path, vault = _proof_backup_location(proof, target, vault)
+    raw = _read_bytes(path, vault=vault)
     if _sha(raw) != proof["backup_ref"]["state"]["checksum"]:
         _fail("binding-violation", "retained original bytes do not match the recorded state")
     return raw
@@ -1162,8 +1173,8 @@ def _proofs_from_binding(
         if backup["path"] in copies:
             proof["backup_ref"] = {**backup, "path": str(copies[backup["path"]])}
             proof["backup_copy"] = {"source_id": _digest(backup["path"]), "vault": str(vault)}
-        path = _proof_backup_path(proof, target, vault)
-        if backup["state"] != proof["before"] or _snapshot(path) != proof["before"]:
+        path, root = _proof_backup_location(proof, target, vault)
+        if backup["state"] != proof["before"] or _snapshot(path, vault=root) != proof["before"]:
             _fail("binding-violation", "a retained original does not match its recorded state")
     return proofs
 
@@ -3057,6 +3068,7 @@ def _classify_file(
     retiring: set[str],
     errors: list[dict[str, str]],
     *,
+    vault: Path | None = None,
     project_local: bool = False,
     observation: _OmpObservation | None = None,
     codex_cwds: Sequence[str] = (),
@@ -3071,7 +3083,8 @@ def _classify_file(
     original = None
     fence = None
     if proof and proof.get("backup_ref"):
-        original = _read_bytes(_proof_backup_path(proof, path))
+        retained, root = _proof_backup_location(proof, path, vault)
+        original = _read_bytes(retained, vault=root)
         if _sha(original) != proof["before"]["checksum"] or proof["backup_ref"]["state"] != proof["before"]:
             proof = {"conflict": True}
     if proof and proof.get("chain") and proof["after"] == live:
@@ -3079,7 +3092,7 @@ def _classify_file(
             {key: step[key] for key in ("backup_ref", "backup_copy") if key in step}
             for step in proof["chain"][1:]
         ]
-        if _matches_proof_chain(role, originals, original, raw, path):
+        if _matches_proof_chain(role, originals, original, raw, path, vault=vault):
             proof = {**proof, "producer_originals": originals}
         else:
             proof = {"conflict": True}
@@ -3292,7 +3305,7 @@ def inspect_retirement(
     if vault is not None or evidence:
         if vault is None:
             _fail("invalid-argument", "retirement evidence requires a private vault")
-        vault = _files()["require_private_directory"](vault)
+        vault = _files()["require_private_directory"](vault, darwin_acl=True)
         _overlap(vault, parsed)
     proofs, descriptor = _load_evidence(evidence, parsed, vault)
     retiring = _retiring_paths(parsed["retiring_launchers"])
@@ -3315,7 +3328,7 @@ def inspect_retirement(
                 retiring, errors, project_local=config["project_local"], observation=config["omp_observation"],
                 codex_cwds=config["codex_cwds"], replacement_roots=replacement_roots,
                 codex_environ=parsed["codex_environ"],
-                live_replacement=live_replacement,
+                live_replacement=live_replacement, vault=vault,
             ))
         except ContractError as error:
             if (
@@ -3334,6 +3347,7 @@ def inspect_retirement(
             continue
         items.extend(_classify_file(
             agents, "agents-fence", raw, _proof_for(proofs, str(agents)), retiring, errors,
+            vault=vault,
         ))
     items.sort(key=lambda item: (item["path"], item["role"], item["entry"]))
     report = _blank("blocked" if errors else "reported")
@@ -3610,7 +3624,9 @@ def backup_candidate(
             _require_plain_linux_file_acl(target, observed)
         files["preflight_posix_permissions"](target, tuple(owner), int(mode, 8), **_native_file_write_options({}))
     _candidate_stat(candidate, target)
-    backup = files["backup_reference"]({"path": str(target), "state": state}, destination, private_root=vault)
+    backup = files["backup_reference"](
+        {"path": str(target), "state": state}, destination, private_root=vault, darwin_acl=True,
+    )
     _assert_backup(backup, state, mode, vault, target)
     if raw is not None:
         files["assert_private_file"](destination)
@@ -3712,7 +3728,8 @@ def _optional_document(path: Path, vault: Path) -> dict[str, Any] | None:
     if kind == "absent":
         return None
     if os.name == "posix":
-        _private_parents(path, vault)
+        if sys.platform != "darwin":
+            _private_parents(path, vault)
         info = path.lstat()
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
             _fail("privacy-unproven", "retirement journal cannot be written by other users")
@@ -3815,7 +3832,7 @@ def _save_retirement_completion(
 ) -> dict[str, Any]:
     document = _record(body, "receipt_id")
     try:
-        save(receipt, document, private_root=vault)
+        save(receipt, document, private_root=vault, darwin_acl=True)
     except (ContractError, OSError):
         pass
     try:
@@ -3830,6 +3847,8 @@ def _save_retirement_completion(
 def _journal(
     receipt: Path, vault: Path, embedded: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+    if sys.platform == "darwin":
+        _files()["require_private_directory"](vault, darwin_acl=True)
     intended = _optional_document(_intent_path(receipt), vault)
     intent = None
     if intended is not None:
@@ -3937,7 +3956,7 @@ def reconcile_candidate(
 
     An embedded completion must come from an authenticated cumulative receipt.
     """
-    vault = _files()["require_private_directory"](vault)
+    vault = _files()["require_private_directory"](vault, darwin_acl=True)
     target = _as_path(candidate.get("path"), "target")
     receipt = _as_path(receipt_path, "receipt")
     binding = _candidate_binding(candidate, target, _as_path(scope, "scope"), vault, expected, receipt, backup_path, plan_id)
@@ -3958,7 +3977,7 @@ def apply_candidate(
     """Retire one resource from a caller-validated plan behind an immutable intent."""
     files = _files()
     scope = _as_path(scope, "scope")
-    vault = files["require_private_directory"](vault)
+    vault = files["require_private_directory"](vault, darwin_acl=True)
     target = _as_path(candidate.get("path"), "target")
     receipt = _as_path(receipt_path, "receipt")
     binding = _candidate_binding(candidate, target, scope, vault, expected, receipt, backup_path, plan_id)
@@ -3975,6 +3994,8 @@ def apply_candidate(
         or not _original_matches(target, binding, identity)
     ):
         _fail("state-conflict", "captured bytes or mode changed since planning")
+    if intent is None:
+        _private_parents(receipt, vault)
     metadata_options = _native_file_write_options(binding)
     if intent is None and backup_path is None:
         backup_candidate(candidate, destination=Path(binding["backup_ref"]["path"]), vault=vault)
@@ -3988,11 +4009,10 @@ def apply_candidate(
     action, state, mode = (binding[key] for key in ("action", "before", "mode_before"))
     rendered = None if action == "remove-file" else render_candidate_bytes(files["read_file"](target, state), candidate, vault=vault)
     if intent is None:
-        _private_parents(receipt, vault)
         intent = {"schema": _INTENT_SCHEMA, "transition": binding, "identity_before": identity}
         intent_path = _intent_path(receipt)
         intent_document = _record(intent, "intent_id")
-        files["save_document"](intent_path, intent_document, private_root=vault)
+        files["save_document"](intent_path, intent_document, private_root=vault, darwin_acl=True)
         if not _same_value(_evidence_document(intent_path, vault), intent_document):
             _fail("binding-violation", "saved retirement intent differs from the sealed transition")
 
@@ -4018,9 +4038,16 @@ def apply_candidate(
             native_options.update(posix_owner=tuple(binding["posix_owner"]), on_commit=on_commit)
         if metadata_options:
             native_options.update(metadata_options)
-        if metadata_options or os.name == "nt":
+        if metadata_options or os.name == "nt" or sys.platform == "darwin":
+            def recheck_retirement() -> None:
+                _verified_backup(binding, vault, target)
+                if sys.platform == "darwin":
+                    current, completion, _ = _journal(receipt, vault)
+                    if completion is not None or not _same_value(current, intent):
+                        _fail("binding-violation", "the retirement journal changed before publication")
+
             guard = "before_withdrawal" if action == "remove-file" else "before_publish"
-            native_options[guard] = lambda: _verified_backup(binding, vault, target)
+            native_options[guard] = recheck_retirement
         if action == "remove-file":
             files["remove_reference"](target, state, scope=scope, on_commit=on_withdrawal, **native_options)
         else:
@@ -4058,7 +4085,7 @@ def _assert_backup(backup: Any, state: Any, mode: str | None, vault: Path, targe
     _contained(path, vault)
     if _same_file(path, target):
         _fail("unsafe-path", "a retained original is a link to the live target")
-    if _snapshot(path) != state:
+    if _snapshot(path, vault=vault) != state:
         _fail("backup-conflict", "retained original bytes differ from the recorded state")
     if mode is not None and _mode(path) != mode:
         _fail("state-conflict", "retained original mode differs from the recorded mode")
@@ -4169,7 +4196,7 @@ def restore_candidate(
 ) -> dict[str, Any]:
     """Restore only after the backup matches the receipt, and only that target."""
     files = _files()
-    vault = files["require_private_directory"](vault)
+    vault = files["require_private_directory"](vault, darwin_acl=True)
     scope = _as_path(scope, "scope")
     receipt = _as_path(receipt_path, "receipt")
     allowed = _as_path(target, "target")
@@ -4221,12 +4248,18 @@ def restore_candidate(
         native_options.update(posix_mode=mode, posix_owner=tuple(owner))
     metadata_options = _native_file_write_options(payload)
     native_options.update(metadata_options)
-    original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"])
-    if metadata_options or os.name == "nt":
+    original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"], darwin_private_root=vault)
+    if metadata_options or os.name == "nt" or sys.platform == "darwin":
         def recheck_original() -> None:
-            _verified_backup(payload, vault, allowed)
+            if sys.platform != "darwin":
+                _verified_backup(payload, vault, allowed)
             if before_publish is not None:
                 before_publish()
+            if sys.platform == "darwin":
+                _verified_backup(payload, vault, allowed)
+                current, completed, saved = _journal(receipt, vault, retirement_completion)
+                if not _same_value(current, intent) or not _same_value(completed, payload) or saved != _saved:
+                    _fail("binding-violation", "the retirement journal changed before rollback")
 
         native_options["before_publish"] = recheck_original
     elif before_publish is not None:
