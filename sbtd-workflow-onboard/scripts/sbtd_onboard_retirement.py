@@ -192,7 +192,10 @@ def _private_path(value: str | None) -> Path | None:
     return path
 
 
-def _observe_registrations(selections, *, home, environ, replacing_launcher, observation_roots=None):
+def _observe_registrations(
+    selections, *, home, environ, replacing_launcher, observation_roots=None,
+    allow_unknown_omp_settings=False,
+):
     from sbtd_upgrade_hosts import _merge_registration_contexts, _registration_observations, _same_file_entry
 
     host = selections["host"]
@@ -206,6 +209,7 @@ def _observe_registrations(selections, *, home, environ, replacing_launcher, obs
     configs, paths = _registration_observations(
         host, primary, [Path(root) for root in roots], home=home, environ=environ,
         replacing_launcher=replacing_launcher,
+        allow_unknown_omp_settings=allow_unknown_omp_settings,
     )
     explicit = [{f"{host}_cwds": roots, **row} for row in selections["configs"]]
     observed = []
@@ -438,12 +442,22 @@ def preview(
         if retirement_only:
             _bound_projects(list(map(str, selected_projects)), vault, _protected_homes(home, environ))
         linked_configs = []
-        if host == "codex" and action == "check" and not (
-            selected_projects or vault or descriptor or withdrawing or menu_target is not None
+        # An unbound rootless init has the same read-only discovery scope as check.
+        if host == "codex" and action in {"check", "init"} and not (
+            selected_projects or vault or descriptor or physical_projects or menu_target is not None
         ):
             configs, linked_configs = _rootless_codex_check_configs(home, environ)
             if not linked_configs:
                 configs = _domain_paths(host, home, environ)
+            elif action == "init":
+                for item in linked_configs:
+                    path = Path(item["path"])
+                    physical = path.resolve()
+                    if any(
+                        path_contains(path, target) or path_contains(physical, target)
+                        for target in (*directories, *write_targets.values())
+                    ):
+                        raise ContractError("scope-conflict", "ordinary installation overlaps an unverified Codex configuration")
         else:
             configs = _domain_paths(host, home, environ)
         replaced = sorted(live | {

@@ -545,11 +545,12 @@ def legacy_mcp_locations(
             raise ValueError("OMP profiles directory is a symlink")
         selected = sorted(profiles.iterdir()) if profiles.is_dir() else []
     else:
-        selected = sorted({
-            path.parent.parent for path in profile_targets
+        # Windows Path equality can fold distinct names on case-sensitive directories.
+        selected = [profiles / name for name in sorted({
+            path.parent.parent.name for path in profile_targets
             if path.name == "mcp.json" and path.parent.name == "agent"
             and str(path.parent.parent.parent) == str(profiles)
-        })
+        })]
     probes.extend(("omp", profile / "agent" / "mcp.json", "json", _json_server_present) for profile in selected)
     return probes
 

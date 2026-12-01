@@ -1030,8 +1030,13 @@ def _cleanup_removes_preserved_launcher(
         selection = {
             "host": host, "configs": _domain_paths(host, home, environ), "projects": list(map(str, roots)),
         }
+        tolerate_omp_settings = host == "omp" and not names and not any(
+            path_contains(Path(config["path"]).parent, directory)
+            for config in selection["configs"] for directory in directories
+        )
         explicit, observed, _ = _observe_registrations(
             selection, home=home, environ=environ, replacing_launcher=host == "omp" and bool(names),
+            allow_unknown_omp_settings=tolerate_omp_settings,
         )
         report = module.inspect_retirement(selections={
             "configs": [*explicit, *observed],
@@ -1043,7 +1048,7 @@ def _cleanup_removes_preserved_launcher(
         # A proven footprint intersection is checked even without a named launcher.
         if (names and report["status"] == "blocked") or any(
             (bool(names) and row["at_risk"]) if row["launcher"] is None
-            else _launcher_in_cleanup(row["launcher"]["path"], removals)
+            else row["launcher"]["presence"] != "absent" and _launcher_in_cleanup(row["launcher"]["path"], removals)
             for row in report["items"]
         ):
             return True
@@ -2801,8 +2806,10 @@ def _previous_receipt(
                     # durable receipt. Preserve the original receipt row.
                     measured["retirement_completion"] = row["retirement_completion"]
                 if row is not None and "publication_error" in row:
+                    # A verified withdrawal publishes absence, not a new inode.
+                    removed = standalone and graft["action"] == "remove-file" and measured["after"]["type"] == "absent"
                     if (
-                        not {"windows_identity_after", "posix_identity_after"} & measured.keys()
+                        not (removed or {"windows_identity_after", "posix_identity_after"} & measured.keys())
                         or not isinstance(row["publication_error"], str)
                     ):
                         _fail("binding-violation", "retirement disposal error has no verified publication")

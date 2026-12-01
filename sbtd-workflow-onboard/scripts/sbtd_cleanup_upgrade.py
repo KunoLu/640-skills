@@ -63,10 +63,12 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable, Mapping
+import sys
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ContextManager, NoReturn
+from typing import Any, NoReturn
 
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_migration_files import (
@@ -524,20 +526,26 @@ def revalidate_cleanup_upgrade(context: CleanupUpgradeContext) -> CleanupUpgrade
     )
 
 
-def cleanup_transition_gate(vault: Path, manifest_id: str) -> ContextManager[None]:
+@contextmanager
+def cleanup_transition_gate(vault: Path, manifest_id: str) -> Iterator[None]:
     """Serialize v2 progress and recovery in the same private manifest scope."""
     from sbtd_cleanup_legacy import _cleanup_execution_lock
 
     key = hashlib.sha256(f"migration-cleanup-transition:{manifest_id}".encode()).hexdigest()
-    return _cleanup_execution_lock(require_private_directory(vault), key)
+    vault = require_private_directory(vault, darwin_acl=True)
+    with _cleanup_execution_lock(vault, key):
+        yield
 
 
 def cleanup_transition_state(vault: Path, manifest_id: str) -> tuple[Path, dict[str, Any], dict[str, Any] | None]:
-    journal = require_private_directory(vault) / f"cleanup-transition-{manifest_id}.json"
+    journal = require_private_directory(vault, darwin_acl=True) / f"cleanup-transition-{manifest_id}.json"
     state = snapshot(journal)
     if state["type"] == "absent":
         return journal, state, None
-    data = _strict_loads(read_file(journal, state))
+    raw = read_file(journal, state)
+    if sys.platform == "darwin":
+        require_private_directory(vault, darwin_acl=True)
+    data = _strict_loads(raw)
     fields = {
         "pending": {"transition_id"},
         "ready": {"cleanup_hash"},
@@ -574,9 +582,15 @@ def matches_pending_transition_receipt(
 def set_cleanup_transition_state(
     journal: Path, state: Mapping[str, Any], manifest_id: str, **data: Any,
 ) -> dict[str, Any]:
+    def check_vault() -> None:
+        require_private_directory(journal.parent, darwin_acl=True)
+
+    guard = check_vault if sys.platform == "darwin" else None
+    if guard is not None:
+        guard()
     document = {"manifest_id": manifest_id, **data}
     raw = canonical_json_bytes(document)
-    write_file(journal, raw, state, scope=journal.parent)
+    write_file(journal, raw, state, scope=journal.parent, before_publish=guard)
     return {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}
 
 
@@ -623,7 +637,7 @@ def check_cleanup_tree(
 
 
 def _private_posix_original_path(path: Path, private_root: Path) -> Path:
-    root = require_private_directory(private_root)
+    root = require_private_directory(private_root, darwin_acl=True)
     path = _target_in_scope(path, root)
     parent = require_private_directory(path.parent)
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import filecmp
 import hashlib
 import json
@@ -19,6 +20,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -2794,6 +2796,31 @@ def ensure_file_contains(source: Path, target: Path) -> str:
     return "updated"
 
 
+def _publish_rules_file(staged: Path, target: Path, flags: int) -> None:
+    from sbtd_migration_files import rename_entry_exclusive
+
+    if not flags:
+        rename_entry_exclusive(staged, target)
+        return
+
+    # Immutable/append-only flags can forbid renaming. Replay through the
+    # staged file's descriptor after publication, never through a new pathname.
+    import ctypes
+
+    apply_flags = ctypes.CDLL(None, use_errno=True).fchflags
+    apply_flags.argtypes = [ctypes.c_int, ctypes.c_uint]
+    apply_flags.restype = ctypes.c_int
+    fd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        rename_entry_exclusive(staged, target)
+        if apply_flags(fd, flags):
+            saved_errno = ctypes.get_errno()
+            if saved_errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise OSError(saved_errno, os.strerror(saved_errno), target)
+    finally:
+        os.close(fd)
+
+
 def copy_operation(
     operation: Operation, *, reset: _ResetSkillCommit | None = None,
 ) -> str:
@@ -2810,7 +2837,7 @@ def copy_operation(
     ):
         return "skipped-already-valid"
     if operation.kind == "file":
-        from sbtd_migration_files import _copy_file_fresh, rename_entry_exclusive
+        from sbtd_migration_files import _copy_file_fresh
         from sbtd_upgrade_paths import same_directory
 
         project_rules = reset.project_rules if reset is not None else ()
@@ -2819,15 +2846,18 @@ def copy_operation(
         anchor.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".sbtd-rules-stage-", dir=anchor) as directory:
             staged = Path(directory) / "AGENTS.md"
+            flags = 0
             if _require_project_agents_clear(target, project_rules):
                 _copy_file_fresh(operation.source, staged)
+                if hasattr(os, "chflags"):
+                    flags = operation.source.lstat().st_flags
             else:
                 shutil.copy2(operation.source, staged)
             _require_project_agents_clear(target, project_rules)
             if not same_directory(target.parent.resolve(), anchor):
                 raise _ResetSkillStateChanged("the rules parent changed before publication")
             # The backup vacated this name. Never overwrite a new occupant.
-            rename_entry_exclusive(staged, anchor / target.name)
+            _publish_rules_file(staged, anchor / target.name, flags)
         return "copied"
     operation.target.parent.mkdir(parents=True, exist_ok=True)
     if operation.kind == "ensure-file-block":
@@ -2840,11 +2870,11 @@ def copy_operation(
         _require_reset_skill_state(operation.target, sealed_states)
     exists = detach_link or (expected[0]["type"] != "absent" if expected is not None else operation.target.exists())
     if exists:
-        _require_skill_withdrawal_clear(operation.target, reset=reset)
-        if detach_link:
-            operation.target.unlink()  # Replace the link entry, never its referent.
-        else:
-            remove_existing_target(operation.target)
+        with _skill_withdrawal(operation.target, reset=reset):
+            if detach_link:
+                operation.target.unlink()  # Replace the link entry, never its referent.
+            else:
+                remove_existing_target(operation.target)
         action = "overwritten-without-backup"
     else:
         action = "copied"
@@ -4109,6 +4139,7 @@ class _ResetSkillCommit:
     sealed_states: _SealedSkillStates | None
     project_rules: tuple[Path, ...] = ()
     ordinary_skill_links: frozenset[str] = frozenset()
+    launcher_bindings: tuple[dict[str, object], ...] = ()
 
     def require_clear(self, target: Path) -> None:
         from onboard_contracts import ContractError
@@ -4171,6 +4202,26 @@ def _require_skill_withdrawal_clear(
             f"Refusing to withdraw {target}: the affected Codex or OMP domain is not proven clear. "
             "Preserve the Skill and preview retirement with the explicitly selected domains."
         ) from exc
+
+
+@contextmanager
+def _skill_withdrawal(target: Path, *, reset: _ResetSkillCommit | None):
+    if reset is None or not reset.launcher_bindings:
+        _require_skill_withdrawal_clear(target, reset=reset)
+        yield
+        return
+
+    from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import lock_launcher_retirements
+
+    with ExitStack() as gates:
+        try:
+            lock_launcher_retirements(reset.launcher_bindings, (str(target),), gates)
+        except (ContractError, OSError) as exc:
+            reason = exc.message if isinstance(exc, ContractError) else "retirement locks cannot be acquired"
+            raise _ResetSkillStateChanged(f"Refusing to withdraw {target}: {reason}") from exc
+        _require_skill_withdrawal_clear(target, reset=reset)
+        yield
 
 
 def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
@@ -4310,22 +4361,22 @@ def _commit_external_skills(
                 continue
             before = expected if expected is not None else snapshot(target)
             absent = before["type"] == "absent"
-            if identity is not None and not absent:
-                _require_skill_withdrawal_clear(target, reset=reset)
-            if reset is not None:
-                if (identity is None) != absent:
-                    raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
-                try:
-                    _require_same_observation(identity, _lstat(target))
-                except ContractError as exc:
-                    raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}") from exc
-            if identity is None or absent:
-                continue
-            backup = rollback / target.name
-            if _readonly_posix_directory(target):
-                backup = _set_aside_sibling(target)
-            else:
-                rename_directory_exclusive(target, backup)
+            guard = _skill_withdrawal(target, reset=reset) if identity is not None and not absent else nullcontext()
+            with guard:
+                if reset is not None:
+                    if (identity is None) != absent:
+                        raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
+                    try:
+                        _require_same_observation(identity, _lstat(target))
+                    except ContractError as exc:
+                        raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}") from exc
+                if identity is None or absent:
+                    continue
+                backup = rollback / target.name
+                if _readonly_posix_directory(target):
+                    backup = _set_aside_sibling(target)
+                else:
+                    rename_directory_exclusive(target, backup)
             moved[target] = (backup, before, identity)
             if not os.path.samestat(identity, backup.lstat()) or snapshot(backup) != before:
                 raise RuntimeError(f"set-aside directory changed: {backup}")
@@ -4483,8 +4534,8 @@ def remove_legacy_external_targets(
             if sealed_states is not None and not filesystem_entry_exists(target):
                 _require_reset_skill_state(target, sealed_states)
                 continue
-            _require_skill_withdrawal_clear(target, reset=reset)
-            remove_existing_target(target)
+            with _skill_withdrawal(target, reset=reset):
+                remove_existing_target(target)
             results.append(
                 {
                     "name": legacy_name,
@@ -6158,9 +6209,9 @@ def _install_caveman_payload_staged(
                     _require_reset_caveman_states(global_skills_dir, caveman_family_dirs(global_skills_dir), sealed_states)
                 for target, before in original_states.items():
                     _require_caveman_entry_state(target, before)
-                    _require_skill_withdrawal_clear(target, reset=reset)
-                    # Hold the exact original, including metadata not carried by copy2.
-                    held = _set_aside_sibling(target)
+                    with _skill_withdrawal(target, reset=reset):
+                        # Hold the exact original, including metadata not carried by copy2.
+                        held = _set_aside_sibling(target)
                     moved[target] = held, before
                     _require_caveman_entry_state(held, before)
                 for source, expected in candidates.items():
@@ -7396,8 +7447,8 @@ def run_bundled_skill_migration(
 
         for legacy_target in legacy_targets:
             try:
-                _require_skill_withdrawal_clear(legacy_target, reset=reset)
-                remove_existing_target(legacy_target)
+                with _skill_withdrawal(legacy_target, reset=reset):
+                    remove_existing_target(legacy_target)
             except (OSError, _ResetSkillStateChanged) as exc:
                 results.append(
                     {
@@ -7767,15 +7818,30 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
     return 0
 
 
+def installer_mcp_scope_preflight(menu_target: str, argv: list[str]) -> int:
+    """Check setup's original write set before its Skill targets change."""
+    return _installer_mcp_preflight(menu_target, argv, server_name=None)
+
+
 def installer_mcp_preflight(
     menu_target: str, argv: list[str], *, server_name: str, case_insensitive_omp: bool = False,
 ) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
+    return _installer_mcp_preflight(
+        menu_target, argv, server_name=server_name, case_insensitive_omp=case_insensitive_omp,
+    )
+
+
+def _installer_mcp_preflight(
+    menu_target: str, argv: list[str], *, server_name: str | None, case_insensitive_omp: bool = False,
+) -> int:
     from onboard_contracts import ContractError
+    from sbtd_installer_omp import destination_identity, print_destination_preflight, verify_file
     from sbtd_upgrade_paths import path_contains, paths_overlap
 
     args = build_parser().parse_args(["plan", *argv])
-    if args.platform == "codex":
+    scope_only = server_name is None
+    if args.platform == "codex" and not scope_only:
         try:
             from sbtd_cleanup_targets import _codex_home
             from sbtd_migration_files import _canonical
@@ -7796,24 +7862,27 @@ def installer_mcp_preflight(
                 file=sys.stderr,
             )
             return 2
+    elif args.platform == "codex":
+        target = default_codex_home() / "config.toml"
+    elif args.platform == "claude":
+        override = os.environ.get("CLAUDE_CONFIG_DIR")
+        target = (Path(override).absolute() if override else user_home()) / ".claude.json"
     else:
-        if args.platform == "claude":
-            override = os.environ.get("CLAUDE_CONFIG_DIR")
-            target = (Path(override).absolute() if override else user_home()) / ".claude.json"
-        else:
-            target = Path(menu_target).absolute()
+        target = Path(menu_target).absolute()
+    direct_write = args.platform == "oh-my-pi" and not scope_only
+    try:
+        physical_target = target.resolve()
+        omp_identity = destination_identity(physical_target) if direct_write else None
+    except (ContractError, OSError, RuntimeError, ValueError):
+        print("The MCP destination cannot be resolved safely. No configuration was written.", file=sys.stderr)
+        return 2
     skills_root = scoped_skills_root(args)
     try:
-        _check_installer_caveman_overlap(skills_root, [target])
+        _check_installer_caveman_overlap(skills_root, [target, physical_target])
     except (ContractError, OSError, RuntimeError, ValueError) as error:
         print(f"{error} No configuration was written.", file=sys.stderr)
         return 2
     action = args.action or "init"
-    try:
-        physical_target = target.resolve()
-    except (OSError, RuntimeError):
-        print("The MCP destination cannot be resolved safely. No configuration was written.", file=sys.stderr)
-        return 2
     if action == "reset" and any(
         path_contains(target, project) or path_contains(physical_target, project)
         for project in resolve_project_roots(args)
@@ -7855,27 +7924,29 @@ def installer_mcp_preflight(
             print_report({"graftRetirement": view})
             return 2
 
-    # PowerShell's Add-Member -Force can replace a differently cased property.
-    direct_write = args.platform == "oh-my-pi"
-    fold = case_insensitive_omp and direct_write
-    try:
-        physical_target.lstat()
-    except FileNotFoundError:
-        if direct_write:
-            print("absent")
+    if scope_only:
         return 0
-    except OSError:
-        print("The selected MCP configuration cannot be inspected. No configuration was written.", file=sys.stderr)
-        return 2
+
+    if omp_identity is not None and omp_identity[-1] is None:
+        print_destination_preflight(physical_target, omp_identity, None)
+        return 0
+    fold = case_insensitive_omp and direct_write
     try:
         from sbtd_cleanup_legacy import _omp_launch_environment
         from sbtd_retirement import _OmpObservation, _watch
 
+        if omp_identity is None:
+            try:
+                physical_target.lstat()
+            except FileNotFoundError:
+                return 0
         home_paths = _omp_launch_environment(user_home(), os.environ)
         roots = tuple(resolve_project_roots(args))
         codex = args.platform == "codex"
         observation = None if codex else _OmpObservation(home_paths, roots, physical_target.parent, False)
         with open_regular_file(physical_target, "selected MCP configuration") as stream:
+            if omp_identity is not None:
+                verify_file(stream.fileno(), omp_identity[-1])
             raw = stream.read()
             recognized, observed = _watch(
                 raw, "codex-mcp" if codex else "omp-mcp", set(),
@@ -7893,8 +7964,8 @@ def installer_mcp_preflight(
             file=sys.stderr,
         )
         return 2
-    if direct_write:
-        print(hashlib.sha256(raw).hexdigest())
+    if omp_identity is not None:
+        print_destination_preflight(physical_target, omp_identity, raw, powershell=fold)
     return 0
 
 
@@ -8126,7 +8197,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
 
         reset = _ResetSkillCommit(
             lambda target: require_launcher_retirements(bindings, target=target, environ=os.environ), sealed_states,
-            project_rules,
+            project_rules, launcher_bindings=tuple(bindings),
         )
         if preflight_error is None and planned_action == "init" and not (retirement and retirement["blocked"]):
             try:
@@ -8271,7 +8342,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
                 bindings=bindings, ordinary_skill_links=ordinary_skill_links,
-            ), sealed_states, project_rules, frozenset(ordinary_skill_links))
+            ), sealed_states, project_rules, frozenset(ordinary_skill_links), tuple(bindings))
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
             target_dir=global_skills_dir if sealed_states is not None else None,

@@ -153,6 +153,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` 只在 plan 可选，且必须位于所选 vault 内。apply 重试还可传入此前的 `--cleanup-receipt`。rollback 只在当前字节和权限仍与记录的退役后状态一致时恢复该资源。没有 `restore-retirement` 命令。
 
+如果预览无法确定注册对应的启动器是存在还是缺失，请保留该注册。归属回执匹配，不等于回退时能安全恢复注册。
+
 回退会逐项核对注册退役前的启动器状态：当时存在的现在仍须存在；当时缺失的路径现在仍须空缺，不能借恢复注册启用后来出现的程序。状态不符时保留退役状态和私有凭证；回退不会重装启动器。
 
 回退成功后保留回退回执。同一资源再次退役，须重新计划并确认新的计划 ID。未完成的回退或上次确认都不能授权再次写入。

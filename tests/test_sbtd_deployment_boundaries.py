@@ -1,0 +1,353 @@
+"""Guard deployment acceptance at the operator and native publication boundaries."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests.test_sbtd_deployment_smoke import _applied_retained_project, _migration_arguments, _run_cli
+from tests.test_sbtd_followup_batch import _focused_installation_templates
+from tests.test_sbtd_migration_cleanup import _fake_execute_trellis_uninstall, _fake_prepare_trellis_uninstall
+from tests.test_sbtd_migration_rc3_deploy import _Batch
+from tests.test_sbtd_migration_rc3_graft import _stage_result, build_completed_historical, released_verification
+from tests.test_sbtd_reconciliation_lineage import _LineageAuthority, _installed
+
+import onboard_contracts as contracts
+import sbtd_deployment as deployment
+from onboard import PROJECT_AGENTS_TEMPLATE, native_git_argv
+from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy
+from sbtd_deployment_smoke import run_project_smoke
+from sbtd_migration import _cleanup_projects, _now, apply_migration, runtime_versions
+from sbtd_migration_files import snapshot
+from sbtd_migration_plan import plan_migration
+from sbtd_migration_verify import onboard_cli_smoke_command, verify_migration
+from sbtd_reconciliation import reconcile_deployment
+
+
+def _environment(**overrides):
+    return {
+        **{key: os.environ[key] for key in (
+            "PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "TMPDIR", "TMP", "TEMP",
+        ) if key in os.environ},
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        **overrides,
+    }
+
+
+def _release_cleanup(built, vault):
+    manifest = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
+    applied = contracts.load_document(built["apply_path"].read_bytes(), "apply_receipt")
+    raw = built["deployment_path"].read_bytes()
+    deployed = contracts.load_document(raw, "deployment_evidence")
+    verified = released_verification(manifest, applied, deployed, raw, verified_at=_now())
+    started = _now()
+    results = {}
+    for root in built["roots"]:
+        before, = (op for op in contracts._manifest_operations(manifest["payload"])
+                   if op["phase"] == "cleanup" and op["target"] == str(root / ".trellis"))
+        row, = _fake_execute_trellis_uninstall(root, _fake_prepare_trellis_uninstall(root), vault)["results"]
+        results[before["resource_id"]] = _stage_result(before, row["before"], row["after"], row["backup_ref"])
+    proof = verified["payload"]
+    cleanup = contracts.seal_document("cleanup_receipt", {
+        **{key: proof[key] for key in ("manifest_id", "apply_id", "deployment_evidence_hash")},
+        "verification_id": verified["verification_id"], "previous_receipt_id": None, "status": "cleaned",
+        "projects": _cleanup_projects(manifest, verified, results, None, None), "shared_results": [],
+        "retained_assets": list({asset["path"]: asset for project in proof["projects"]
+                                 for asset in project["retained_assets"]}.values()),
+        "started_at": started, "finished_at": _now(),
+    })
+    verified_path = built["evidence"] / "historical-verify.json"
+    cleanup_path = built["evidence"] / "historical-cleanup.json"
+    verified_path.write_bytes(contracts.canonical_json_bytes(verified))
+    cleanup_path.write_bytes(contracts.canonical_json_bytes(cleanup))
+    return verified_path, cleanup_path
+
+
+@contextlib.contextmanager
+def _signed_followup(base):
+    built = build_completed_historical(
+        base, drift=False, codex_registration=True, coalesced_home=True,
+        omp_mirror_name="recorded-omp-agent", complete_ignore=True,
+    )
+    vault = base / "vault"
+    authority = _LineageAuthority(base)
+    # The smoke subprocess uses the same private test keys and archives as the caller.
+    with (authority.package / "scripts/onboard_contracts.py").open("a", encoding="utf-8") as stream:
+        stream.write(f"\n_ARCHIVED_FILES.update({built['archive_digests']!r})\n"
+                     f"_ARCHIVED_SKILL_TREES = {built['archive_skill_trees']!r}\n")
+    environment = _environment(**{**built["environment"], "PI_CODING_AGENT_DIR": ""})
+    with (
+        mock.patch.dict(os.environ, environment, clear=True),
+        _installed(authority),
+        mock.patch.dict(contracts._ARCHIVED_FILES, built["archive_digests"]),
+        mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True),
+    ):
+        authority.install(built["predecessor"], runtime_versions()["onboard"])
+        verified, cleaned = _release_cleanup(built, vault)
+        previous = vault / "historical-manifest.json"
+        previous.write_bytes(built["manifest_path"].read_bytes())
+        publication = vault / "historical-deployment.json"
+        publication.write_bytes(built["deployment_path"].read_bytes())
+        descriptor = {"schema": "sbtd-retirement-evidence/1", "items": [{
+            "kind": "manifest-deployment", "manifest": str(previous), "deployment": str(publication),
+        }]}
+        descriptor_path = vault / "retirement-evidence.json"
+        descriptor_path.write_bytes(contracts.canonical_json_bytes({
+            "schema_version": 1, "payload": descriptor,
+            "descriptor_id": hashlib.sha256(contracts.canonical_json_bytes(descriptor)).hexdigest(),
+        }))
+        roots = built["roots"]
+        retirement, code = plan_cleanup_legacy(
+            roots, vault, skills_root=built["launcher"].parents[2], environ=environment,
+            retirement_evidence=str(descriptor_path),
+        )
+        if code != 0:
+            raise AssertionError(retirement)
+        retirement_path = Path(retirement["cleanup_legacy"]["plan_path"])
+        result, code = apply_cleanup_legacy(retirement_path, confirm_cleanup=retirement["plan_id"], environ=environment)
+        if code != 0:
+            raise AssertionError(result)
+        plan = plan_migration(
+            roots, vault, "fixture-custodian", None, tool_versions=runtime_versions(),
+            deployment_mode="init", deployment_platform="omp",
+            followup_manifest=previous, followup_apply_receipt=built["apply_path"],
+            followup_deployment_evidence=publication, followup_verification=verified,
+            followup_cleanup_receipt=cleaned, followup_retirement_plan=retirement_path,
+            followup_retirement_receipt=Path(result["cleanup_legacy"]["receipt_path"]),
+        )
+        evidence = base / "followup"
+        evidence.mkdir(mode=0o700)
+        manifest_path = evidence / "manifest.json"
+        manifest_path.write_bytes(contracts.canonical_json_bytes(plan))
+        applied, code = apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
+        if code != 0:
+            raise AssertionError(applied)
+        apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+        yield built, manifest_path, evidence / f"apply-{apply_id}.json"
+
+
+class DeploymentBoundaryTests(unittest.TestCase):
+    def test_followup_rechecks_recorded_omp_profile_and_selected_codex_hooks(self):
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            with _signed_followup(base) as (built, manifest, applied):
+                launch = built["launcher"]
+                target = launch.parents[1]
+                prior = built["config"].parent / "recorded-omp-agent" / "mcp.json"
+                hooks = built["config"].with_name("hooks.json")
+                unrelated = base / "home/.omp/profiles/not-selected/agent/mcp.json"
+                registration = contracts.canonical_json_bytes({"mcpServers": {"kept": {"command": str(launch)}}})
+                hook_registration = contracts.canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [
+                    {"type": "command", "command": f'python "{launch}"'},
+                ]}]}})
+                unrelated.parent.mkdir(parents=True)
+                unrelated.write_bytes(registration)
+                output = manifest.with_name("deployment.json")
+
+                def load(path, previous=None):
+                    return deployment.load_deployment_context(
+                        manifest, applied, path, previous_path=previous, mode="init",
+                        roots=built["roots"], hooks_authorized=False,
+                    )
+
+                context = load(output)
+                prior.write_bytes(registration)
+                before = snapshot(target)
+                with self.assertRaises(contracts.ContractError) as refused:
+                    deployment.execute_migration_deployment(context)
+                self.assertEqual(refused.exception.code, "retirement-required")
+                self.assertEqual(snapshot(target), before)
+                self.assertEqual(prior.read_bytes(), registration)
+                self.assertFalse(output.exists())
+                prior.unlink()
+
+                from sbtd_migration_files import rename_directory_exclusive
+
+                def restore_hook_during_swap(source, destination):
+                    rename_directory_exclusive(source, destination)
+                    if source == target:
+                        hooks.write_bytes(hook_registration)
+
+                with mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=restore_hook_during_swap):
+                    refused, code = deployment.execute_migration_deployment(context)
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertEqual(snapshot(target), before)
+                self.assertEqual(hooks.read_bytes(), hook_registration)
+                self.assertTrue(output.is_file())
+                hooks.unlink()
+                interrupted = output
+                output = output.with_name("completed.json")
+                context = load(output, interrupted)
+
+                deployed, code = deployment.execute_migration_deployment(context)
+                self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                self.assertFalse(launch.exists())
+                self.assertEqual(unrelated.read_bytes(), registration)
+                verified, code = verify_migration(manifest, applied, output)
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+
+                for config, raw in ((prior, registration), (hooks, hook_registration)):
+                    with self.subTest(known_config=config.name):
+                        config.write_bytes(raw)
+                        refused, code = verify_migration(manifest, applied, output)
+                        self.assertEqual((code, refused["status"]), (3, "failed"), refused)
+                        self.assertEqual(config.read_bytes(), raw)
+                        config.unlink()
+
+                retry_path = output.with_name("retry.json")
+                retry = load(retry_path, output)
+
+                def restore_hook_after_smoke(*args, **kwargs):
+                    refs = run_project_smoke(*args, **kwargs)
+                    hooks.write_bytes(hook_registration)
+                    return refs
+
+                old_receipt = output.read_bytes()
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=restore_hook_after_smoke):
+                    refused, code = deployment.execute_migration_deployment(retry)
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertFalse(retry_path.exists())
+                self.assertEqual(output.read_bytes(), old_receipt)
+                self.assertEqual(hooks.read_bytes(), hook_registration)
+
+    def test_operator_ignored_inventory_survives_deploy_reconcile_and_verify(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batch = _Batch(Path(directory).resolve())
+            batch.agents.unlink()
+            (batch.root / ".gitignore").write_bytes(b".gitnexus/\n")
+            cache = batch.root / ".trellis/operator-cache/frame.bin"
+            cache.parent.mkdir()
+            cache.write_bytes(b"\x00local cache\xff")
+            excludes = batch.home / "ignores"
+            excludes.write_bytes(b"/.trellis/operator-cache/\n")
+            config = batch.home / "gitconfig"
+            environment = _environment(**{**batch.environment, "GIT_CONFIG_GLOBAL": str(config)})
+            with mock.patch.dict(os.environ, environment, clear=True):
+                def git(*args):
+                    subprocess.run(native_git_argv(batch.root, *args), check=True, capture_output=True, timeout=10)
+
+                git("init", "--quiet", "--template=")
+                git("config", "--file", str(config), "core.excludesFile", excludes.as_posix())
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "fixture")
+                mode = "init-projects"
+                manifest, applied = batch.apply(batch.plan(deployment_mode=mode), "plan")
+                output = batch.evidence / "deployment.json"
+                redirected = batch.root / "operator.gitconfig"
+                redirected.write_bytes(config.read_bytes())
+                outside_include = batch.home / "include-only.gitconfig"
+                git("config", "--file", str(outside_include), "include.path", redirected.as_posix())
+                for unsafe, error_code in ((redirected, "unsafe-path"), (outside_include, "unknown-content")):
+                    with self.subTest(config=unsafe.name), mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(unsafe)):
+                        before = snapshot(batch.root)
+                        with self.assertRaises(contracts.ContractError) as rejected:
+                            batch.load(manifest, applied, output, mode=mode)
+                        self.assertEqual(rejected.exception.code, error_code)
+                        self.assertEqual(snapshot(batch.root), before)
+                        self.assertFalse(output.exists())
+                deployed, code = deployment.execute_migration_deployment(batch.load(manifest, applied, output, mode=mode))
+                self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                verified, code = verify_migration(manifest, applied, output)
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                output.rename(output.with_name("retained-deployment.json"))
+                reconciled = output.with_name("reconciled.json")
+                result = reconcile_deployment(manifest, applied, output, reconciled, confirmed=True)
+                self.assertEqual(result["evidence"]["payload"]["status"], "succeeded")
+                verified, code = verify_migration(manifest, applied, reconciled)
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                self.assertEqual(cache.read_bytes(), b"\x00local cache\xff")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_project_rules_replacement_keeps_private_posix_mode(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from tests.test_sbtd_migration_plan import _sign_existing_approval
+
+        for drift in (False, True):
+            with self.subTest(mode_drift=drift), tempfile.TemporaryDirectory() as directory:
+                batch = _Batch(Path(directory).resolve())
+                block = b"<!-- TRELLIS:START -->\nlegacy routing\n<!-- TRELLIS:END -->\n"
+                batch.agents.write_bytes(block)
+                batch.agents.chmod(0o600)
+                metadata = batch.root / ".trellis/.template-hashes.json"
+                hashes = json.loads(metadata.read_bytes())
+                hashes["hashes"]["AGENTS.md"] = hashlib.sha256(block).hexdigest()
+                metadata.write_bytes(contracts.canonical_json_bytes(hashes))
+                signer = Ed25519PrivateKey.generate()
+                approval = batch.vault / "routing.json"
+                approval.write_bytes(contracts.canonical_json_bytes({"schema_version": 1, "items": []}))
+                _sign_existing_approval(approval, signer)
+                with (
+                    mock.patch.dict(os.environ, _environment(**batch.environment), clear=True),
+                    mock.patch("sbtd_migration_plan._routing_approval_public_key", return_value=signer.public_key()),
+                ):
+                    mode = "init-projects"
+                    plan = batch.plan(deployment_mode=mode, routing_approvals=approval)
+                    manifest = batch.evidence / "plan.json"
+                    manifest.write_bytes(contracts.canonical_json_bytes(plan))
+                    receipt, code = apply_migration(manifest, confirmed=True, routing_approvals=approval)
+                    self.assertEqual((code, receipt["status"]), (0, "applied"), receipt)
+                    apply_id = receipt["migration"]["apply_receipt"]["apply_id"]
+                    applied = batch.evidence / f"apply-{apply_id}.json"
+                    self.assertEqual(stat.S_IMODE(batch.agents.stat().st_mode), 0o600)
+                    output = batch.evidence / "deployment.json"
+                    context = batch.load(manifest, applied, output, mode=mode)
+                    real_install = deployment.install_reference
+
+                    def install_with_mode_change(*args, before_publish, **kwargs):
+                        def change_mode():
+                            before_publish()
+                            batch.agents.chmod(0o640)
+
+                        return real_install(*args, before_publish=change_mode, **kwargs)
+
+                    with mock.patch.object(
+                        deployment, "install_reference", side_effect=install_with_mode_change
+                    ) if drift else contextlib.nullcontext():
+                        deployed, code = deployment.execute_migration_deployment(context)
+                    if drift:
+                        self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                        self.assertEqual(batch.agents.read_bytes(), b"\n")
+                        self.assertEqual(stat.S_IMODE(batch.agents.stat().st_mode), 0o640)
+                    else:
+                        self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                        self.assertEqual(batch.agents.read_bytes(), PROJECT_AGENTS_TEMPLATE.read_bytes())
+                        self.assertEqual(stat.S_IMODE(batch.agents.stat().st_mode), 0o600)
+
+    def test_direct_bound_smoke_rejects_home_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, _, manifest, applied = _applied_retained_project(base)
+            args = _migration_arguments(manifest, applied)
+            before = snapshot(base)
+            accepted = _run_cli(root, base / "home", args)
+            self.assertEqual(accepted.returncode, 0, accepted.stdout)
+            rejected = _run_cli(root, root, args)
+            self.assertEqual(rejected.returncode, 2, rejected.stdout)
+            self.assertEqual(json.loads(rejected.stdout)["projects"][0]["sbtd"]["status"], "blocked")
+            self.assertEqual(snapshot(base), before)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows USERPROFILE resolution")
+    def test_windows_direct_bound_smoke_rejects_distinct_userprofile_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, _, manifest, applied = _applied_retained_project(base)
+            home = base / "home"
+            before = snapshot(base)
+            rejected = subprocess.run(
+                onboard_cli_smoke_command(root) + _migration_arguments(manifest, applied), cwd=home,
+                env=_environment(HOME=str(home), USERPROFILE=str(root), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1"),
+                check=False, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(rejected.returncode, 2, rejected.stdout)
+            self.assertEqual(json.loads(rejected.stdout)["projects"][0]["sbtd"]["status"], "blocked")
+            self.assertEqual(snapshot(base), before)

@@ -1005,9 +1005,10 @@ def execute_trellis_uninstall(
     anything runs; an ``absent`` one is a verified no-op. Only after every
     potential vendor mutation is preserved inside ``backup_root`` — and every
     ``skipped_missing`` path is re-proven absent — does the absolute
-    ``tl uninstall -y`` run in the project root. The caller guard precedes
-    the final footprint and target checks. These checks cannot make the
-    vendor process atomic with respect to other project writers.
+    ``tl uninstall -y`` run in the project root. The caller's read-only guard
+    runs before the final replay and again after the footprint and target
+    checks. These checks cannot make the vendor process atomic with respect
+    to other project writers.
     Failures after launch are measured (``failed`` when nothing changed,
     ``partial`` when effects are changed or unknown), never claimed harmless.
     The full outcome, including ANSI-stripped bounded vendor stdout/stderr,
@@ -1110,6 +1111,8 @@ def execute_trellis_uninstall(
     start_error: str | None = None
     stdout: str | None = None
     stderr: str | None = None
+    if before_execute is not None:
+        before_execute()
     try:
         completed = runner(
             command,

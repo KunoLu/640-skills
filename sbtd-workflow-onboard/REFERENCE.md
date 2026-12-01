@@ -1127,3 +1127,5 @@ python scripts/onboard.py recovery --phase apply \
 | U34 Shell 入口边界 | Given 非 ASCII 的 npm shim 或 shell 包装器；When probe；Then 不执行未知包装器，不将文本匹配作为宿主通过 |
 | U35 RPC类型与版本 | Given Boolean ID或MCP缺失／错误jsonrpc版本；When probe；Then 不获得verified，合法Number ID与Codex兼容保持 |
 | U36 未发现不等于不存在 | Given OMP 的有效注册来源未能确认；When verify；Then 报告未验证，不把无证据当作没有旧注册，也不通过读取或执行 shell profile 推断 PATH |
+| 启动器状态未证实 | Given 注册归属已证实，但不能确定启动器存在还是缺失；When 预览退役；Then 保留注册，不给出该项的删除确认 |
+| 已完成清理后的历史验证 | Given 有受信的 rc.2 部署沿革和完整私有原件，但现场已无 `.trellis`；When 执行历史 verify；Then 分别报告候选缺失和其他资源的核验结果，不把缺失当作已授权清理的证明 |

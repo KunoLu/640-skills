@@ -803,13 +803,20 @@ raise SystemExit(preflight(target, args))
   $probeArgs = $PythonPrefix + @("-B", "-", (Get-OnboardPy), $Kind, $Target) + $Extra + (Get-CommonArgs)
   $result = $probe | & $PythonExe @probeArgs
   if ($LASTEXITCODE -ne 0) {
-    if ($result) { Write-Host ($result -join [Environment]::NewLine) }
+    $diagnostics = $result | Where-Object { $_ -notlike "omp-json:*" }
+    if ($diagnostics) { Write-Host ($diagnostics -join [Environment]::NewLine) }
     if ($Kind -eq "setup") {
       Stop-WithMessage "Onboard setup preflight failed. No installation or configuration changes were started."
     }
     Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
   }
   $result
+}
+
+function Test-McpScope {
+  if ($NoMcp -or $DryRun -or $Platform -eq "kimi") { return }
+  $target = if ($Platform -eq "oh-my-pi") { Join-Path $HOME ".omp/agent/mcp.json" } else { "-" }
+  Invoke-InstallerPreflight mcp_scope $target @("--action", $Action)
 }
 
 function Configure-StdioMcp {
@@ -882,26 +889,13 @@ function Configure-OmpStdio {
     Write-Host "+ write Oh My Pi MCP server $Name to $target"
     return
   }
-  $checked = Invoke-InstallerPreflight mcp $target @($Name, "--action", $Action)
+  $checked = @(Invoke-InstallerPreflight mcp $target @($Name, "--action", $Action))
 
-  if (Test-Path -LiteralPath $target) {
-    $raw = [System.IO.File]::ReadAllBytes($target)
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try {
-      $digest = [System.BitConverter]::ToString($sha256.ComputeHash($raw)).Replace("-", "").ToLowerInvariant()
-    }
-    finally {
-      $sha256.Dispose()
-    }
-    if ($digest -cne $checked) {
-      Stop-WithMessage "The MCP configuration changed after preflight. No configuration was written."
-    }
+  if ($checked.Count -gt 1) {
+    $raw = [Convert]::FromBase64String($checked[1].Substring("omp-json:".Length))
     $config = [System.Text.Encoding]::UTF8.GetString($raw).TrimStart([char]0xFEFF) | ConvertFrom-Json
   }
   else {
-    if ($checked -cne "absent") {
-      Stop-WithMessage "The MCP configuration changed after preflight. No configuration was written."
-    }
     $config = [pscustomobject]@{}
   }
   if (-not $config.PSObject.Properties["mcpServers"]) {
@@ -914,10 +908,14 @@ function Configure-OmpStdio {
     env = $ServerEnv
   }
   $config.mcpServers | Add-Member -MemberType NoteProperty -Name $Name -Value $server -Force
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-  $json = ($config | ConvertTo-Json -Depth 20) + [Environment]::NewLine
-  [System.IO.File]::WriteAllText($target, $json, [System.Text.UTF8Encoding]::new($false))
-  Write-Host "wrote $Name MCP server to $target"
+  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $writeArgs = $PythonPrefix + @(
+    "-B", (Join-Path $SourceRoot "scripts/sbtd_installer_omp.py"), $target, $checked[0], $Name, "--powershell"
+  )
+  ($config | ConvertTo-Json -Depth 20) | & $PythonExe @writeArgs
+  if ($LASTEXITCODE -ne 0) {
+    Stop-WithMessage "Oh My Pi MCP configuration could not be safely updated."
+  }
 }
 
 function Select-AndConfigureMcp {
@@ -1070,12 +1068,12 @@ Invoke-InstallerPreflight setup $onboardMode
 if (-not $script:ProjectsOnly) {
   Write-Host "`nOnboard preflight:"
   Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))
+  Test-McpScope
   Write-Host ""
   Write-Colored "Preflight check" Cyan
   Show-Check -AllowProviderConflict
   Ensure-TargetAgentCli
   Install-MissingRuntime
-  Select-AndConfigureMcp
 }
 else {
   Write-Host ""
@@ -1084,6 +1082,7 @@ else {
 Configure-ProjectOptionalItems
 Show-PlanAndExecute
 if (-not $script:ProjectsOnly) {
+  Select-AndConfigureMcp
   Install-MissingCaveman
 }
 Final-Checks

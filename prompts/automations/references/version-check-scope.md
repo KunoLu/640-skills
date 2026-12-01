@@ -31,6 +31,7 @@
 - `sbtd_cleanup_targets.py`、`sbtd_cleanup_legacy.py`、`sbtd_trellis_uninstall.py`、`sbtd_cleanup_upgrade.py`、`sbtd_windows_cleanup_tree.py`。
 - `sbtd_upgrade.py`、`sbtd_upgrade_inventory.py`、`sbtd_upgrade_hosts.py`、`sbtd_upgrade_cli.py`、`sbtd_upgrade_paths.py`、`sbtd_probe_links.py`。
 - `sbtd_omp_sources.py`、`sbtd_deployment.py`、`sbtd_deployment_smoke.py`、`sbtd_retirement.py`、`sbtd_onboard_retirement.py`、`sbtd_launcher_retirement.py`、`sbtd_retirement_paths.py`、`sbtd_retirement_permissions.py`。按实际导入只读核对配置来源、部署验证、逐域退役回执与权限保真，不执行接线或探针。
+- `sbtd_installer_omp.py`：只读核对 Bash 和 PowerShell 安装器对已预览 OMP 配置目标的写入契约，不运行安装器或接线。
 
 命中未列出的新消费者，只报告所缺影响扫描范围；不得顺着引用自动扩展到本机HOME、其他项目、其他账户或未批准私有材料。仓库内文件缺失时报告具体缺失，不以本机安装副本替代基线。
 

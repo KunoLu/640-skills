@@ -1596,8 +1596,8 @@ class CleanupLegacyTests(unittest.TestCase):
         member = backup / "index/db.bin"
 
         with ExitStack() as stack:
-            def inject_after_stage(source, state, parent):
-                staging = _stage_tree(source, state, parent)
+            def inject_after_stage(source, state, parent, **options):
+                staging = _stage_tree(source, state, parent, **options)
                 if source == backup:
                     stack.enter_context(_darwin_resource_fork(member))
                 return staging
@@ -3922,6 +3922,8 @@ class RetirementArtifactTests(unittest.TestCase):
         preview = plan_reset_retirement(**options)
 
         def lost_outcome(*args, **kwargs):
+            # Fail before any durable withdrawal witness reaches the caller.
+            kwargs.pop("on_commit", None)
             remove_reference(*args, **kwargs)
             raise OSError("the primitive did not report an outcome")
 

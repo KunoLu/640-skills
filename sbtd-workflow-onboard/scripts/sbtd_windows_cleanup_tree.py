@@ -25,7 +25,6 @@ _SUPPORTED_ATTRIBUTES = 0x000020B7  # NOT_CONTENT_INDEXED, NORMAL, ARCHIVE, DIRE
 _DIRECTORY = 0x10
 _READONLY = 1
 _CREATE_NEW = 1
-_DACL_PROTECTED = 0x1000
 _WRITE_ATTRIBUTES = 0x100
 _FILE_CASE_SENSITIVE_INFO = 23
 _ROOT = "."
@@ -42,9 +41,6 @@ def _tree_win32() -> Any:
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 
-    class SecurityAttributes(ctypes.Structure):
-        _fields_ = [("length", w.DWORD), ("descriptor", ctypes.c_void_p), ("inherit_handle", w.BOOL)]
-
     def bind(name: str, result: Any, *arguments: Any) -> Any:
         function = getattr(kernel, name)
         function.restype = result
@@ -56,8 +52,6 @@ def _tree_win32() -> Any:
         volume_info=bind("GetVolumeInformationByHandleW", w.BOOL, w.HANDLE, w.LPWSTR, w.DWORD,
                          w.LPDWORD, w.LPDWORD, w.LPDWORD, w.LPWSTR, w.DWORD),
         first_stream=bind("FindFirstStreamW", w.HANDLE, w.LPCWSTR, ctypes.c_int, ctypes.c_void_p, w.DWORD),
-        create_directory=bind("CreateDirectoryW", w.BOOL, w.LPCWSTR, ctypes.c_void_p),
-        security_attributes=SecurityAttributes,
         close_search=bind("FindClose", w.BOOL, w.HANDLE),
     )
 
@@ -318,41 +312,15 @@ def remove_tree(
     _delete_members(target, members)
 
 
-@contextlib.contextmanager
-def _private_creation() -> Iterator[tuple[Any, Any]]:
-    """Do not let the token's default owner or the parent ACL select ownership."""
-    api = files._win32()
-    with win._current_user_sid() as user:
-        sid = ctypes.string_at(user, api.GetLengthSid(user))
-        size = win._ACL.size + 8 + len(sid)
-        acl = ctypes.create_string_buffer(size)
-        files._win32_check(api.InitializeAcl(acl, size, files._ACL_REVISION))
-        files._win32_check(api.AddAccessAllowedAceEx(
-            acl, files._ACL_REVISION, files._OBJECT_AND_CONTAINER_INHERIT, files._FILE_ALL_ACCESS, user,
-        ))
-        # Specify owner and DACL independently. Leave the primary group to
-        # the kernel; it is not used as an authority for the private copy.
-        control = win._SELF_RELATIVE | win._DACL_PRESENT | _DACL_PROTECTED
-        header = win._SD.pack(1, 0, control, win._SD.size, 0, 0, win._SD.size + len(sid))
-        descriptor = ctypes.create_string_buffer(header + sid + acl.raw)
-        attributes = _tree_win32().security_attributes()
-        attributes.length = ctypes.sizeof(attributes)
-        attributes.descriptor = ctypes.addressof(descriptor)
-        yield attributes, user
-
-
 def _prove_private_creation(handle: int, user: Any) -> None:
-    if not files._win32_acl_private(handle, user, []) or not win._read_handle_parts(handle)[0] & _DACL_PROTECTED:
+    if not files._win32_acl_private(handle, user, []) or not win._read_handle_parts(handle)[0] & files._DACL_PROTECTED:
         _fail("the new Windows cleanup object is not private", code="privacy-unproven")
 
 
 @contextlib.contextmanager
 def _create_private_directory(path: Path, creation: tuple[Any, Any]) -> Iterator[None]:
     attributes, user = creation
-    if not _tree_win32().create_directory(win._native_path(path), ctypes.byref(attributes)):
-        if ctypes.get_last_error() in {80, 183}:
-            raise FileExistsError("the private Windows directory name is occupied")
-        _fail("a private Windows cleanup directory could not be created", code="privacy-unproven")
+    files._windows_create_private_directory(path, attributes)
     with win._file(path, share=3, directory=True) as (handle, _):
         _prove_private_creation(handle, user)
         yield
@@ -361,7 +329,7 @@ def _create_private_directory(path: Path, creation: tuple[Any, Any]) -> Iterator
 def create_private_original_parent(path: Path, *, private_root: Path) -> None:
     """Exclusively create the empty v2 original container below its vault."""
     path = _private_backup_path(path, private_root)
-    with _parents(path), _private_creation() as creation, _create_private_directory(path, creation):
+    with _parents(path), files._windows_private_creation() as creation, _create_private_directory(path, creation):
         pass
 
 
@@ -425,12 +393,12 @@ def _populate_private_tree(
             if source is not None:
                 files._apply_metadata(source / relative, path)
 
-    with _private_creation() as creation:
+    with files._windows_private_creation() as creation:
         copy_directory(_ROOT, creation)
 
 
 def _save_private_proof(path: Path, document: Mapping[str, Any]) -> None:
-    with _private_creation() as creation, _create_private_file(path, creation) as fd:
+    with files._windows_private_creation() as creation, _create_private_file(path, creation) as fd:
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(canonical_json_bytes(document))
             stream.flush()

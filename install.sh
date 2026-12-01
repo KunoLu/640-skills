@@ -1008,6 +1008,18 @@ raise SystemExit(preflight(target, args))
 PY
 }
 
+preflight_mcp_scope() {
+  if [[ "$NO_MCP" -eq 1 || "$DRY_RUN" -eq 1 || "$PLATFORM" == kimi ]]; then
+    return 0
+  fi
+  local target=-
+  if [[ "$PLATFORM" == oh-my-pi ]]; then
+    target="$HOME/.omp/agent/mcp.json"
+  fi
+  run_installer_preflight mcp_scope "$target" --action "$ACTION" ||
+    die "$(platform_label "$PLATFORM") MCP configuration was not changed. Resolve the selected Onboard preflight above."
+}
+
 configure_stdio_mcp() {
   local name="$1"
   local command="$2"
@@ -1092,37 +1104,8 @@ configure_omp_stdio() {
     die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
   fi
 
-  if ! "$PYTHON_BIN" - "$target" "$name" "$command" "$args_json" "$env_json" "$checked" <<'PY'
-import hashlib
-import json
-import pathlib
-import sys
-
-target = pathlib.Path(sys.argv[1]).expanduser()
-name = sys.argv[2]
-command = sys.argv[3]
-args = json.loads(sys.argv[4])
-env = json.loads(sys.argv[5])
-
-try:
-    raw = target.read_bytes()
-except FileNotFoundError:
-    raw = None
-if ("absent" if raw is None else hashlib.sha256(raw).hexdigest()) != sys.argv[6]:
-    raise SystemExit("The MCP configuration changed after preflight. No configuration was written.")
-data = {} if raw is None else json.loads(raw.decode("utf-8-sig"))
-servers = data.setdefault("mcpServers", {})
-servers[name] = {
-    "type": "stdio",
-    "command": command,
-    "args": args,
-    "env": env,
-}
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-print(f"wrote {name} MCP server to {target}")
-PY
-  then
+  if ! "$PYTHON_BIN" -B "$SOURCE_ROOT/scripts/sbtd_installer_omp.py" \
+      "$target" "$checked" "$name" "$command" "$args_json" "$env_json"; then
     die "Oh My Pi MCP configuration could not be safely updated."
   fi
 }
@@ -1281,19 +1264,20 @@ main() {
     printf '\nOnboard preflight:\n'
     read_common_args
     run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION"
+    preflight_mcp_scope
     printf '\n'
     color '1;36' 'Preflight check'
     printf '\n'
     print_check
     ensure_target_agent_cli
     install_missing_runtime
-    select_and_configure_mcp
   else
     printf '\nProject-only mode: skipped all global tool, Skill, Agent CLI, and MCP checks/installations.\n'
   fi
   configure_project_optional_items
   show_plan_and_execute
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
+    select_and_configure_mcp
     install_missing_caveman
   fi
   final_checks

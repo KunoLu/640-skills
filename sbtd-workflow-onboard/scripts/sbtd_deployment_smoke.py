@@ -306,7 +306,8 @@ def _bound_smoke_context(
         _verify_successor_predecessor,
     )
 
-    selected = _safe_directory(Path(root), "project root")
+    selected = Path(root)
+    require_project_smoke_roots((selected,))
     manifest_path, manifest, manifest_raw = _bound_document(manifest_path, "manifest")
     apply_path, applied, apply_raw = _bound_document(apply_path, "apply_receipt")
     contracts.validate_declared_bindings(

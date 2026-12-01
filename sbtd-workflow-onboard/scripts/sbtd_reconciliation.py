@@ -446,9 +446,9 @@ def reconcile_deployment(
             "the reconciliation evidence target appeared before publication",
         )
     with _lock_followup_retirement(payload):
-        deployment._require_published_followup_profile_clear(payload, results)
         _refresh_followup_retirement(manifest)
         deployment._require_deployment_inputs_unchanged(context)
         deployment._require_followup_retirement_open(payload)
+        deployment._require_published_followup_profile_clear(payload, results)
         save_document(output_path, evidence, private_root=manifest_path.parent)
     return result

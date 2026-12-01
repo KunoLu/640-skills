@@ -22,8 +22,18 @@ UPGRADE_MODULES = (
 MACOS_MODULES = UPGRADE_MODULES + (
     "test_onboard_multi_projects", "test_global_mcp_installation",
     "test_onboard_external_skills",
+    "test_rc3_installer_boundaries",
 )
 MACOS_CASES = (
+    "test_rc3_launcher_cutover.LauncherCutoverRepairTests.test_ordinary_project_setup_preserves_bsd_source_flags",
+    "test_rc3_launcher_cutover.LauncherCutoverRepairTests.test_write_capture_rejects_bsd_flag_drift",
+    "test_rc3_launcher_cutover.LauncherCutoverRepairTests.test_file_withdrawal_witness_precedes_posix_disposal",
+    "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_restore_refuses_inherited_acl_before_copy",
+    "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_checkpoint_requires_native_vault_privacy",
+    "test_sbtd_cleanup_boundaries.VendorCleanupBoundaryTests.test_vendor_replay_cannot_leave_native_proof_stale_at_launch",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_project_rules_replacement_keeps_private_posix_mode",
+    "test_sbtd_migration_history_regressions.OperatorHandoffPolicyTests.test_operator_index_blocks_plan_and_apply_of_absent_tracked_handoff",
+    "test_sbtd_migration_history_regressions.HistoricalVerifyBoundaryTests.test_darwin_apply_originals_parent_with_acl_is_not_trusted",
     "test_rc3_host_capture_comparison.WriteCaptureBoundaryTests.test_nodump_change_is_visible_without_mode_or_content_drift",
     "test_sbtd_migration_files.MigrationFileTests.test_posix_restore_refuses_unrecorded_or_unreplayable_owner",
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_nested_cleanup_candidates_across_directory_case_aliases_are_rejected",
@@ -54,6 +64,12 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_required_skill_failure_does_not_open_mcp_menu",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_refuses_replaced_destination_with_same_state",
+    "test_sbtd_native_cleanup_privacy.WindowsCleanupPrivacyTests.test_file_and_tree_holders_are_private_at_creation",
+    "test_sbtd_cleanup_boundaries.LegacyCleanupScopeTests.test_windows_cleanup_keeps_case_distinct_profile_targets",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_direct_bound_smoke_rejects_distinct_userprofile_project",
+    "test_sbtd_migration_history_regressions.HistoricalVerifyBoundaryTests.test_cleaned_batch_reports_absence_and_independent_graft_drift",
     "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_upgrade_protects_distinct_case_selected_configuration_paths",
     "test_global_mcp_installation.GlobalRetirementTests.test_omp_reset_confirmation_uses_userprofile_for_both_preview_and_apply",
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_windows_cleanup_protects_both_home_roots",

@@ -1171,11 +1171,14 @@ def _validate_context(
             contracts.archived_file_reference(archived_package, "templates/agents/AGENTS.project.md"),
             contracts.archived_file_reference(archived_package, "assets/migration-local-ignore.txt"),
             contracts.archived_file_reference(archived_package, "assets/migration-paused-agents.txt"),
-            *contracts.archived_installation_references(manifest["payload"], archived_package),
+            *contracts.archived_installation_references(
+                manifest["payload"], archived_package, observe_only=observe_archive,
+            ),
         )
         archive_references = {ref["path"]: ref for ref in archived_sources}
     _check_evidence_apply_boundary(manifest_path, manifest)
-    require_private_directory(Path(manifest["payload"]["backup_root"]))
+    vault = Path(manifest["payload"]["backup_root"])
+    require_private_directory(vault, darwin_acl=observe_archive)
     resource_inodes: dict[tuple[int, int], str] = {}
     for project in manifest["payload"]["projects"]:
         root = Path(project["root"])
@@ -1217,6 +1220,25 @@ def _validate_context(
         from sbtd_cleanup_upgrade import cleanup_transition_originals
 
         originals = cleanup_transition_originals(cleanup)
+    archived_originals = {}
+    archived_skill_cleanup = {}
+    if observe_archive:
+        archived_originals = {Path(path): backup for path, backup in _source_backup_paths(manifest).items()}
+        batch = vault / manifest["manifest_id"]
+        if archived_originals:
+            require_private_directory(batch, darwin_acl=True)
+            require_private_directory(batch / "originals", darwin_acl=True)
+        archived_skill_cleanup = {
+            Path(operation["target"]): operation
+            for operation in manifest["payload"]["shared_operations"]
+            if operation["phase"] == "cleanup" and operation["change"]["kind"] == "remove"
+            and operation["ownership"]["kind"] == "skill-identity"
+        }
+
+    def retained_original(path: Path, reference: Mapping[str, Any]) -> Mapping[str, Any]:
+        if snapshot(path) != reference["state"]:
+            _fail("original-unavailable", "the historical private original no longer matches its sealed state", 3)
+        return {"path": str(path), "state": reference["state"]}
 
     def resolve_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
         if archive_references.get(reference["path"]) == reference:
@@ -1229,6 +1251,28 @@ def _validate_context(
                 checked_archive.add(reference["path"])
             return reference
         source = Path(reference["path"])
+        # rc.2 applied this inventory backup under this exact manifest ID.
+        # No live .trellis state, nor the absence of one, authenticates it.
+        for original_source, backup in archived_originals.items():
+            if source.is_relative_to(original_source):
+                if source == original_source:
+                    # The inventory validator hashes the full root while obtaining its entries.
+                    return {"path": str(backup), "state": reference["state"]}
+                return retained_original(backup / source.relative_to(original_source), reference)
+        skill_cleanup = archived_skill_cleanup.get(source)
+        if skill_cleanup is not None and skill_cleanup["ownership"]["reference"] == reference:
+            try:
+                live = snapshot(source)
+            except (contracts.ContractError, OSError, RuntimeError):
+                live = None
+            if live == reference["state"]:
+                return reference
+            # rc.2 engine-owned Skill cleanup stored originals at the resource ID.
+            # This is prior-byte evidence, not a receipt proving removal.
+            cleanup_parent = vault / manifest["manifest_id"] / "cleanup"
+            require_private_directory(cleanup_parent.parent, darwin_acl=True)
+            require_private_directory(cleanup_parent, darwin_acl=True)
+            return retained_original(cleanup_parent / skill_cleanup["resource_id"], reference)
         if originals:
             from sbtd_cleanup_upgrade import check_cleanup_original
 
@@ -1282,7 +1326,7 @@ def _validate_context(
         followup_issues=followup_issues,
         historical_limits=historical_limits,
         historical_ignore_issues=historical_ignore_issues if observe_archive else None,
-        retained_cleanup_targets=originals.keys(),
+        retained_cleanup_targets=(*originals, *archived_skill_cleanup),
         excluded_cleanup_targets=excluded_cleanup,
         git=git,
     )

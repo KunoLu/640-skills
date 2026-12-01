@@ -153,6 +153,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 `--retirement-evidence` is optional on plan and must stay inside the selected vault. Apply may also pass the previous `--cleanup-receipt` for a retry. Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command.
 
+If the preview cannot determine whether a registration's launcher is present or absent, keep the registration. A matching ownership receipt alone does not establish that rollback can restore it safely.
+
 Rollback checks each registration's recorded launcher state. If a launcher was present, it must still be present. If it was missing, the path must still be vacant: rollback must not enable a newly arrived program. On a mismatch, leave the registration retired and keep the private evidence. Rollback does not reinstall the launcher.
 
 After a successful rollback, retain the rollback receipt. Start a new plan and confirm its new ID before retiring the same resource again. An unfinished rollback or an old confirmation does not authorize another write.

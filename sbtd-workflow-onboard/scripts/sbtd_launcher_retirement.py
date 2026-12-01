@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import stat
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
@@ -64,6 +65,18 @@ def _stamps(launchers: Sequence[Path]) -> list[dict[str, Any]]:
     return rows
 
 
+def require_fixed_omp_agent_directory(environ: Mapping[str, str]) -> None:
+    """A relative override can resolve to a different agent in each session."""
+    from sbtd_omp_sources import _profile
+
+    override = environ.get("PI_CODING_AGENT_DIR", "")
+    if override.strip() and not Path(override).is_absolute() and _profile(environ) is None:
+        raise ContractError(
+            "launcher-scope-unproven",
+            "Select an absolute PI_CODING_AGENT_DIR before retiring or withdrawing an OMP launcher.",
+        )
+
+
 def retirement_source_context(host: str | None, home: Path, environ: Mapping[str, str]) -> dict[str, str]:
     """Project the selected domain's source settings, not its process environment."""
     from sbtd_cleanup_legacy import _domain_paths
@@ -81,6 +94,7 @@ def retirement_source_context(host: str | None, home: Path, environ: Mapping[str
     if host == "codex":
         context["CODEX_HOME"] = str(Path(_domain_paths(host, home, environ)[0]["path"]).parent)
     elif host == "omp":
+        require_fixed_omp_agent_directory(environ)
         active = active_omp_paths(home=home, environ=environ)
         context.update({
             key: value for key in ("CLAUDE_CONFIG_DIR", "NODE_ENV", "XDG_DATA_HOME")
@@ -423,6 +437,35 @@ def bind_launcher_retirements(
     if used != receipts.keys():
         raise ContractError("binding-violation", "a supplied retirement pair does not prove the selected launcher")
     return result
+
+
+def lock_launcher_retirements(
+    bindings: Sequence[Mapping[str, Any]], targets: Collection[str], gates: ExitStack,
+) -> None:
+    """Hold exactly the bound plans' rollback locks for the selected withdrawals."""
+    plan_refs = {
+        reference["path"]: reference
+        for binding in bindings if binding["target"] in targets
+        for domain in binding["domains"] if (retirement := domain["retirement"]) is not None
+        for reference in (retirement["plan_ref"],)
+    }
+    if not plan_refs:
+        return
+    from sbtd_cleanup_legacy import _bound_cleanup_artifact, _cleanup_execution_lock, _require_open_execution, _rollback_key
+
+    keys: set[tuple[str, str]] = set()
+    for name, reference in plan_refs.items():
+        path = Path(name)
+        vault = require_private_directory(path.parent)
+        plan, actual = _bound_cleanup_artifact(path, vault, "plan")
+        if actual != reference or plan["payload"].get("purpose") != "retirement-reset":
+            raise ContractError("binding-violation", "the bound launcher retirement plan changed before locking")
+        keys.add((str(vault), _rollback_key(plan)))
+    # Rollback uses the reset scope key, which need not equal the plan ID.
+    for name, key in sorted(keys):
+        vault = Path(name)
+        gates.enter_context(_cleanup_execution_lock(vault, key))
+        _require_open_execution(vault, key)
 
 
 def require_launcher_retirements(

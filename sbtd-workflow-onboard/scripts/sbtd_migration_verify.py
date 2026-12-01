@@ -1153,7 +1153,7 @@ def _check_approved_routing(
             return
         migration._fail("approved-routing-drift", message)
 
-    _origin, bodies = approved_agents_provenance(manifest)
+    _origin, bodies = approved_agents_provenance(manifest, observe_archive=collect)
     prefix = APPROVED_AGENTS + ":"
     deployed = {
         operation["target"]: operation
@@ -1447,7 +1447,7 @@ def verify_migration(
             failed_roots.add(project["root"])
 
     profile_issue = None
-    if (payload.get("followup") or {}).get("retirement") is not None:
+    if not legacy_ops and payload.get("followup") is not None:
         from sbtd_deployment import _require_published_followup_profile_clear
 
         try:
@@ -1455,7 +1455,7 @@ def verify_migration(
         except contracts.ContractError as error:
             if error.code != "retirement-required":
                 raise
-            profile_issue = " A selected OMP profile has a launcher dependency or could not be safely observed."
+            profile_issue = " A selected host registration has a launcher dependency or could not be safely observed."
             failed_roots.update(project["root"] for project in payload["projects"])
 
     cleanup_dependents: dict[str, set[str]] = {}
@@ -1465,6 +1465,7 @@ def verify_migration(
                 operation["dependent_projects"]
             )
     shared_candidates: list[dict[str, Any]] = []
+    absent_cleanup_roots: set[str] = set()
     for rid in sorted(shared, key=lambda item: identity[item][1]):
         phases = shared[rid]
         if "cleanup" not in phases:
@@ -1490,7 +1491,9 @@ def verify_migration(
                 "dependent_projects": sorted(cleanup_dependents[rid]),
             }
         )
-        if state["type"] not in {"absent", expected_type} or (
+        if legacy_ops and state["type"] == "absent":
+            absent_cleanup_roots.update(cleanup_dependents[rid])
+        elif state["type"] not in {"absent", expected_type} or (
             expected is not None and state != expected
         ):
             failed_roots.update(cleanup_dependents[rid])
@@ -1604,7 +1607,9 @@ def verify_migration(
                     "dependent_projects": [root],
                 }
             )
-            if state["type"] not in {"absent", expected_type} or (
+            if legacy_ops and state["type"] == "absent":
+                absent_cleanup_roots.add(root)
+            elif state["type"] not in {"absent", expected_type} or (
                 expected is not None and state != expected
             ):
                 drift = True
@@ -1639,6 +1644,8 @@ def verify_migration(
                 if historical_ignore_issues[root] == "failed"
                 else " Historical ignore protection could not be safely observed."
             )
+        if root in absent_cleanup_roots:
+            reason += " A declared cleanup target is absent; this observation does not prove cleanup."
         if profile_issue is not None:
             reason += profile_issue
         if root in followup_issues:
@@ -1728,12 +1735,12 @@ def verify_migration(
         migration._check_stage_backups(stage_results)
         for target, state in observed_states.items():
             migration._check_reference({"path": target, "state": state})
-        _require_published_followup_profile_clear(payload, stage_results["deploy"])
         for project in deployment["payload"]["projects"]:
             for reference in project["report_refs"]:
                 migration._check_reference(reference)
     for reference in provenance:
         migration._check_reference(reference)
     if status == "verified" and track_freshness:
+        _require_published_followup_profile_clear(payload, stage_results["deploy"])
         _require_followup_retirement_open(payload)
     return envelope, _VERIFY_EXIT[status]

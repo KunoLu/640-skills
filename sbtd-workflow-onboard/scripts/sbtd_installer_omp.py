@@ -1,0 +1,154 @@
+"""Consume the installer menu's preflight at the exact OMP destination checked."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import stat
+import sys
+from collections.abc import Callable
+from contextlib import ExitStack
+from functools import partial
+from pathlib import Path
+
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from onboard_contracts import ContractError
+from sbtd_migration_files import _entry_at, _is_reparse, _lstat, _search_directory_flags
+
+
+class DestinationChanged(RuntimeError):
+    pass
+
+
+def _identity(info: os.stat_result | None, *, directory: bool) -> list[int] | None:
+    if info is None:
+        return None
+    matches_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if not info.st_ino or not matches_type(info.st_mode) or _is_reparse(info):
+        raise DestinationChanged
+    return [info.st_dev, info.st_ino]
+
+
+def destination_identity(path: Path) -> list[list[int] | None]:
+    """Seal the physical directory chain, including where absence starts."""
+    return [
+        *(_identity(_lstat(parent), directory=True) for parent in reversed(path.parents)),
+        _identity(_lstat(path), directory=False),
+    ]
+
+
+def verify_file(fd: int, expected: list[int] | None) -> None:
+    if _identity(os.fstat(fd), directory=False) != expected:
+        raise DestinationChanged
+
+
+def print_destination_preflight(
+    path: Path, identity: list[list[int] | None], raw: bytes | None, *, powershell: bool = False,
+) -> None:
+    checksum = None if raw is None else hashlib.sha256(raw).hexdigest()
+    # PowerShell 5.1 does not pass embedded JSON quotes reliably as native arguments.
+    print(base64.urlsafe_b64encode(json.dumps([str(path), identity, checksum]).encode()).decode())
+    if powershell and raw is not None:
+        # Only the PowerShell consumer needs the inspected bytes for native JSON merging.
+        print("omp-json:" + base64.b64encode(raw).decode())
+
+
+def _pin_parent(path, identities, stack):
+    parent_fd = None
+    pinned = []
+    if os.name == "nt":
+        from sbtd_retirement_permissions import _file as windows_file
+
+    for directory, expected in zip(reversed(path.parents), identities, strict=True):
+        entry = directory.name if parent_fd is not None else directory
+        info = _entry_at(parent_fd, directory.name) if parent_fd is not None else _lstat(directory)
+        if _identity(info, directory=True) != expected:
+            raise DestinationChanged
+        if expected is None:
+            # Do not adopt a directory another writer created after preflight.
+            os.mkdir(entry, dir_fd=parent_fd)
+        if os.name == "nt":
+            # Hold every ancestor without FILE_SHARE_DELETE until publication.
+            _, fd = stack.enter_context(windows_file(directory, share=3, directory=True))
+        else:
+            fd = os.open(entry, _search_directory_flags(), dir_fd=parent_fd)
+            stack.callback(os.close, fd)
+            parent_fd = fd
+        measured = _identity(os.fstat(fd), directory=True)
+        if expected is not None and measured != expected:
+            raise DestinationChanged
+        pinned.append(measured)
+    return parent_fd, pinned
+
+
+def _render(raw: bytes | None, name: str, server: dict) -> bytes:
+    data = {} if raw is None else json.loads(raw.decode("utf-8-sig"))
+    data.setdefault("mcpServers", {})[name] = server
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
+def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) -> None:
+    physical, identities, checksum = json.loads(base64.urlsafe_b64decode(token))
+    path = Path(physical)
+
+    def require_current(expected):
+        if str(target.resolve()) != physical or destination_identity(path) != expected:
+            raise DestinationChanged
+
+    require_current(identities)
+    with ExitStack() as stack:
+        parent_fd, pinned = _pin_parent(path, identities[:-1], stack)
+        entry = path.name if parent_fd is not None else path
+        expected_file = identities[-1]
+        # Never truncate before checking both the object and the bytes.
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        if expected_file is None:
+            payload = render(None)
+            require_current([*pinned, None])
+            fd = os.open(entry, flags | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=parent_fd)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+        else:
+            fd = os.open(entry, flags, dir_fd=parent_fd)
+            with os.fdopen(fd, "r+b") as stream:
+                verify_file(fd, expected_file)
+                raw = stream.read()
+                if hashlib.sha256(raw).hexdigest() != checksum:
+                    raise DestinationChanged
+                payload = render(raw)
+                require_current(identities)
+                stream.seek(0)
+                stream.write(payload)
+                stream.truncate()
+
+
+def _powershell_payload(_raw: bytes | None) -> bytes:
+    return sys.stdin.buffer.read()
+
+
+def _main() -> int:
+    target, token, name, *server_args = sys.argv[1:]
+    try:
+        if server_args == ["--powershell"]:
+            render = _powershell_payload
+        else:
+            command, arguments, environment = server_args
+            server = {"type": "stdio", "command": command, "args": json.loads(arguments), "env": json.loads(environment)}
+            render = partial(_render, name=name, server=server)
+        _publish(Path(target), token, render)
+    except DestinationChanged:
+        print("The MCP configuration changed after preflight. No configuration was written.", file=sys.stderr)
+        return 2
+    except (ContractError, OSError, TypeError, ValueError):
+        print("The selected MCP configuration could not be safely updated.", file=sys.stderr)
+        return 2
+    print(f"wrote {name} MCP server to {target}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -881,15 +881,25 @@ def _omp_scope_context(
 
 def _omp_observation_context(
     host: Mapping[str, Any], receipt_domains: Sequence[Mapping[str, Any]], environ: Mapping[str, str],
+    *, replacing_launcher: bool = False,
 ) -> tuple[Path | None, Mapping[str, str]]:
-    from sbtd_launcher_retirement import launcher_domain_context
+    from sbtd_cleanup_legacy import _home
+    from sbtd_launcher_retirement import launcher_domain_context, retirement_source_context
 
     target = Path(host["config"])
     for domain in receipt_domains:
         if domain["host"] == "omp" and any(
             row["role"] == "omp-mcp" and _same_file_entry(Path(row["path"]), target) for row in domain["configs"]
         ):
-            return launcher_domain_context(domain, environ)
+            home, sealed = launcher_domain_context(domain, environ)
+            if replacing_launcher:
+                current_home, current = _omp_scope_context(host, environ=environ)
+                # A receipt can supply another account's otherwise unknown context.
+                # It cannot hide a conflicting or now-unproven current selection.
+                if current_home is not None or same_directory(home, _home(environ)):
+                    if current_home is None or retirement_source_context("omp", current_home, current) != sealed:
+                        _fail("launcher-scope-unproven", "the selected upgrade OMP context differs from its retirement receipt")
+            return home, sealed
     return _omp_scope_context(host, environ=environ)
 
 
@@ -925,7 +935,7 @@ def selected_upgrade_launcher_domains(
         if platform == "codex":
             domain["configs"].append({"role": "codex-hooks", "path": str(config.with_name("hooks.json"))})
         else:
-            home, context = _omp_observation_context(host, receipt_domains, environ)
+            home, context = _omp_observation_context(host, receipt_domains, environ, replacing_launcher=True)
             if home is None:
                 _fail("launcher-scope-unproven", "the selected upgrade OMP account is not proven")
             domain["context"] = retirement_source_context("omp", home, context)
@@ -956,10 +966,12 @@ def _read_only_scope_hosts(
 def _omp_plugin_root_for_replacement(
     target: Path, projects: Sequence[Path], home: Path, environ: Mapping[str, str],
 ) -> Path:
+    from sbtd_launcher_retirement import require_fixed_omp_agent_directory
     from sbtd_omp_sources import active_omp_paths, omp_config_root
 
     if environ.get("PI_CONFIG_FILES"):
         _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
+    require_fixed_omp_agent_directory(environ)
     active = active_omp_paths(home=home, environ=environ)
     active_target = active["target"]
     assert isinstance(active_target, Path)
@@ -1061,8 +1073,9 @@ def _registration_observations(
     replacing_launcher: bool = False,
     directory_faults: set[str] | None = None,
     for_probe: bool = False,
+    allow_unknown_omp_settings: bool = False,
 ) -> tuple[list[dict[str, Any]], set[str]]:
-    """Only selected projects and user providers enabled by the selected OMP agent."""
+    """Observe selected projects and the selected agent's user-provider scope."""
     paths: set[str] = set()
     # Windows Path equality folds case even in case-sensitive directories.
     registrations: dict[str, dict[str, Any]] = {}
@@ -1097,12 +1110,17 @@ def _registration_observations(
             if home is None or not home.is_absolute():
                 _fail("scope-conflict", "the effective OMP account HOME is not proven")
             plugin_root = _omp_plugin_root_for_replacement(omp_target, projects, home, environ)
-        base: dict[str, Any] = {}
-        for name in ("config.yml", "config.yaml", "settings.json"):
-            settings = _omp_settings_file(omp_target.with_name(name), paths)
-            if settings is not None:
-                base = settings
-                break
+        base: dict[str, Any] | None = {}
+        try:
+            for name in ("config.yml", "config.yaml", "settings.json"):
+                settings = _omp_settings_file(omp_target.with_name(name), paths)
+                if settings is not None:
+                    base = settings
+                    break
+        except (ContractError, OSError):
+            if not allow_unknown_omp_settings:
+                raise
+            base = None
         claude_sources: dict[tuple[str, str], list[Path]] = {}
 
         def add_claude(primary: Path, fallback: Path, cwd: Path | None, *, local: bool = False) -> None:
@@ -1114,11 +1132,21 @@ def _registration_observations(
 
         # Project overrides cannot deactivate the selected agent's global view.
         for project in (None, *projects):
-            switches, enabled_projects = (
-                _omp_project_policy(base, project, home, paths, include_cursor_settings=replacing_launcher or for_probe)
-                if project is not None
-                else _omp_provider_policy(base)
-            )
+            policy = None
+            if base is not None:
+                try:
+                    policy = (
+                        _omp_project_policy(base, project, home, paths, include_cursor_settings=replacing_launcher or for_probe)
+                        if project is not None
+                        else _omp_provider_policy(base)
+                    )
+                except (ContractError, OSError):
+                    if not allow_unknown_omp_settings:
+                        raise
+            if policy is None:
+                # An opaque policy cannot exclude dependencies in known sources.
+                policy = _omp_provider_policy({"enabledProviders": ["*"]})
+            switches, enabled_projects = policy
             disabled = switches["disabled"]
             disabled_extensions = switches["disabled_extensions"]
             if for_probe and home is None and any(
@@ -1217,7 +1245,9 @@ def _selections(
             if platform == "omp":
                 from sbtd_cleanup_legacy import _omp_launch_environment
 
-                home, environ = _omp_observation_context(host, receipt_domains, os.environ)
+                home, environ = _omp_observation_context(
+                    host, receipt_domains, os.environ, replacing_launcher=replacing_launcher,
+                )
                 if home is not None:
                     omp_environ = _omp_launch_environment(home, environ)
             projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]

@@ -22,13 +22,11 @@ Honest limits, by design:
   is complete, current and inside a verified private directory; a differing
   existing directory without such a backup is a conflict, never a silent
   delete of unrelated paths.
-- Privacy uses real platform semantics: POSIX ownership plus mode bits, or
-  an in-process Win32 owner and DACL proof on Windows. Any
-  platform or state that cannot be proven fails closed; a chmod is never
-  treated as ACL evidence.
-- Directory creation followed by ACL installation assumes a trusted,
-  single-controller parent namespace. Handle identity proof binds the
-  path at open time; it does not make mkdir plus ACL installation atomic.
+- Privacy uses real platform semantics: POSIX ownership and mode, with
+  native ACL proof for bound Darwin cleanup, or in-process Win32 owner
+  and DACL proof. A chmod is never treated as ACL evidence.
+- Windows staging directories are created with a protected DACL. Other
+  private directory creation assumes a trusted, single-controller parent.
 - Callers take the original target backup (``backup_reference``) before
   ``install_reference`` changes anything, and keep manifest authorization.
 
@@ -44,6 +42,7 @@ import errno
 import functools
 import hashlib
 import os
+import secrets
 import stat
 import sys
 import tempfile
@@ -614,6 +613,7 @@ _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_DACL_PROTECTED = 0x1000
 _ACL_REVISION = 2
 _ACL_SIZE_INFORMATION_CLASS = 2
 _ACCESS_ALLOWED_ACE_TYPE = 0
@@ -652,10 +652,15 @@ def _win32() -> Any:
             ("AclBytesFree", w.DWORD),
         ]
 
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", void), ("inherit_handle", w.BOOL)]
+
     return types.SimpleNamespace(
         msvcrt=msvcrt,
         AceHeader=AceHeader,
         AclSizeInformation=AclSizeInformation,
+        SecurityAttributes=SecurityAttributes,
+        CreateDirectoryW=bind(kernel32, "CreateDirectoryW", w.BOOL, w.LPCWSTR, void),
         CreateFileW=bind(
             kernel32,
             "CreateFileW",
@@ -682,6 +687,10 @@ def _win32() -> Any:
             out,
             out,
             out,
+        ),
+        GetSecurityDescriptorControl=bind(
+            advapi32, "GetSecurityDescriptorControl", w.BOOL, void,
+            ctypes.POINTER(ctypes.c_ushort), w.LPDWORD,
         ),
         SetSecurityInfo=bind(
             advapi32,
@@ -784,7 +793,7 @@ def _win32_well_known_sids() -> Iterator[list[Any]]:
             api.LocalFree(sid)
 
 
-def _win32_acl_private(handle: int, me: Any, trusted: list[Any]) -> bool:
+def _win32_acl_private(handle: int, me: Any, trusted: list[Any], *, protected: bool = False) -> bool:
     api = _win32()
     owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     status = api.GetSecurityInfo(
@@ -800,6 +809,13 @@ def _win32_acl_private(handle: int, me: Any, trusted: list[Any]) -> bool:
     try:
         if status != 0:
             return False
+        if protected:
+            control, revision = ctypes.c_ushort(), ctypes.c_ulong()
+            if not (
+                api.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision))
+                and control.value & _DACL_PROTECTED
+            ):
+                return False
         if not owner.value or not api.IsValidSid(owner) or not api.EqualSid(owner, me):
             return False
         # A NULL DACL grants everyone everything.
@@ -866,6 +882,34 @@ def _windows_acl_proven(path: Path) -> bool:
         return False
 
 
+@contextlib.contextmanager
+def _windows_private_creation() -> Iterator[tuple[Any, Any]]:
+    """Supply explicit owner and protected inheritable DACL at native creation."""
+    api, permissions = _win32(), _retirement_permissions
+    with permissions._current_user_sid() as user:
+        sid = ctypes.string_at(user, api.GetLengthSid(user))
+        size = permissions._ACL.size + 8 + len(sid)
+        acl = ctypes.create_string_buffer(size)
+        _win32_check(api.InitializeAcl(acl, size, _ACL_REVISION))
+        _win32_check(api.AddAccessAllowedAceEx(
+            acl, _ACL_REVISION, _OBJECT_AND_CONTAINER_INHERIT, _FILE_ALL_ACCESS, user,
+        ))
+        # Leave the primary group to the kernel; it does not grant access.
+        control = permissions._SELF_RELATIVE | permissions._DACL_PRESENT | _DACL_PROTECTED
+        header_size = permissions._SD.size
+        header = permissions._SD.pack(1, 0, control, header_size, 0, 0, header_size + len(sid))
+        descriptor = ctypes.create_string_buffer(header + sid + acl.raw)
+        attributes = api.SecurityAttributes(ctypes.sizeof(api.SecurityAttributes), ctypes.addressof(descriptor), 0)
+        yield attributes, user
+
+
+def _windows_create_private_directory(path: Path, attributes: Any) -> None:
+    if not _win32().CreateDirectoryW(_retirement_permissions._native_path(path), ctypes.byref(attributes)):
+        if ctypes.get_last_error() in {80, 183}:
+            raise FileExistsError("the private Windows directory name is occupied")
+        _fail("privacy-unproven", "a protected Windows directory could not be created")
+
+
 def _windows_make_private(path: Path) -> bool:
     """Own a directory this run just created and give it a protected DACL.
 
@@ -907,13 +951,14 @@ def _windows_make_private(path: Path) -> bool:
         return False
 
 
-def require_private_directory(path: Path, *, create: bool = False) -> Path:
+def require_private_directory(path: Path, *, create: bool = False, darwin_acl: bool = False) -> Path:
     """Verified private directory, or explicit creation and privatization of one.
 
     The path itself must always be a real directory, never a link. POSIX
     proof uses current-user ownership plus mode bits with no group/other
-    access. Windows proof reads the directory's own security descriptor
-    through a handle bound to that directory (``_windows_acl_proven``): the owner must
+    access, plus native ACL absence on Darwin when ``darwin_acl`` is set.
+    Windows proof reads the directory's security descriptor through a handle
+    bound to that directory (``_windows_acl_proven``): the owner must
     be the current user and every ACE an allow for the current user,
     SYSTEM or Administrators; anything unreadable or unknown fails closed.
     ACLs are only ever set on a directory this call created itself, never
@@ -946,6 +991,17 @@ def require_private_directory(path: Path, *, create: bool = False) -> Path:
             _fail(
                 "privacy-unproven", "private directory is not owned by the current user"
             )
+        if darwin_acl and sys.platform == "darwin":
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    _require_same_observation(info, os.fstat(fd))
+                    _require_darwin_acl_absent(fd)
+                    _require_same_observation(info, _lstat(_canonical(target)))
+                finally:
+                    os.close(fd)
+            except OSError:
+                _fail("privacy-unproven", "a private Darwin directory could not be opened for ACL proof")
     elif os.name == "nt":
         if created and not _windows_make_private(target):
             _fail("write-failed", "new private directory could not be privatized")
@@ -1001,7 +1057,7 @@ def _apply_metadata(source: Path, target: Path) -> None:
         _fail("write-failed", "original file metadata cannot be preserved")
 
 
-def _copy_file_fresh(source: Path, target: Path) -> str:
+def _copy_file_fresh(source: Path, target: Path, *, darwin_acl: bool = False) -> str:
     """Create a streamed copy and return the checksum of bytes we wrote."""
     created = False
     digest = hashlib.sha256()
@@ -1012,6 +1068,8 @@ def _copy_file_fresh(source: Path, target: Path) -> str:
             )
             created = True
             with os.fdopen(descriptor, "wb") as target_handle:
+                if darwin_acl:
+                    _require_darwin_acl_absent(target_handle.fileno())
                 while chunk := source_handle.read(_CHUNK):
                     written = target_handle.write(chunk)
                     if written != len(chunk):
@@ -1100,19 +1158,33 @@ def _darwin_metadata_readers() -> tuple[Any, Any, Any, Any]:
     return get_acl, free, list_xattrs, get_xattr
 
 
+def _darwin_acl_absent(fd: int) -> bool:
+    get_acl, free, _, _ = _darwin_metadata_readers()
+    ctypes.set_errno(0)
+    acl = get_acl(fd)
+    if not acl:
+        return ctypes.get_errno() == errno.ENOENT
+    free(acl)
+    return False
+
+
+def _require_darwin_acl_absent(fd: int) -> None:
+    try:
+        if _darwin_acl_absent(fd):
+            return
+    except (AttributeError, OSError, TypeError):
+        pass
+    _fail("privacy-unproven", "Darwin ACL absence could not be proved for a private object")
+
+
 def _require_plain_posix_permissions(fd: int, info: os.stat_result) -> str | None:
     """Reject unsupported metadata; bind Darwin's read-only provenance label if present."""
     if getattr(info, "st_flags", 0):
         _fail("tree-permissions-unproven", "directory file flags cannot be replayed by cleanup recovery")
     try:
         if sys.platform == "darwin":
-            get_acl, free, list_xattrs, get_xattr = _darwin_metadata_readers()
-            ctypes.set_errno(0)
-            acl = get_acl(fd)
-            missing_acl = not acl and ctypes.get_errno() == errno.ENOENT
-            if acl:
-                free(acl)
-            if missing_acl:
+            _, _, list_xattrs, get_xattr = _darwin_metadata_readers()
+            if _darwin_acl_absent(fd):
                 # Include normally hidden compression metadata. Never write a
                 # provenance label: accept only exact ordinary creation/readback.
                 size = list_xattrs(fd, None, 0, _DARWIN_SHOW_COMPRESSION)
@@ -1357,6 +1429,7 @@ def _populate_tree(
     created: list[CreatedEntry],
     *,
     preserve_root_metadata: bool = True,
+    darwin_acl: bool = False,
 ) -> None:
     """Populate an existing empty target with the complete source tree."""
     entries = _tree_entries(source)
@@ -1369,9 +1442,11 @@ def _populate_tree(
             except OSError:
                 _fail("write-failed", "directory copy target cannot be created")
             created.append((destination, "directory", None))
+            if darwin_acl:
+                require_private_directory(destination, darwin_acl=True)
             directories.append((entry, destination))
         else:
-            checksum = _copy_file_fresh(entry, destination)
+            checksum = _copy_file_fresh(entry, destination, darwin_acl=darwin_acl)
             created.append((destination, "file", checksum))
     # Directory metadata last, children before parents, so populating the
     # tree cannot disturb preserved timestamps.
@@ -1563,12 +1638,27 @@ def _verified_replacement_backup(
     return backup
 
 
-def _private_sibling(parent: Path, prefix: str) -> Path:
+def _private_sibling(parent: Path, prefix: str, *, darwin_acl: bool = False) -> Path:
+    if os.name == "nt":
+        holder = parent / (prefix + secrets.token_hex(8))
+        try:
+            with _windows_private_creation() as (attributes, user):
+                _windows_create_private_directory(holder, attributes)
+                identity = holder.lstat()
+                try:
+                    with _win32_directory(holder, _READ_CONTROL) as handle:
+                        if not _win32_acl_private(handle, user, [], protected=True):
+                            _fail("privacy-unproven", "the Windows staging directory is not private")
+                except (ContractError,) + _WIN32_FAILURES:
+                    _release_removal_holder(holder, identity)
+                    raise
+        except _WIN32_FAILURES:
+            _fail("privacy-unproven", "a private Windows staging directory could not be proved")
+        return holder
+
     holder = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     try:
-        if os.name == "nt" and not _windows_make_private(holder):
-            _fail("privacy-unproven", "a staging directory could not be made private")
-        require_private_directory(holder)
+        require_private_directory(holder, darwin_acl=darwin_acl)
     except ContractError:
         try:
             holder.rmdir()
@@ -1579,12 +1669,12 @@ def _private_sibling(parent: Path, prefix: str) -> Path:
 
 
 def _stage_tree(
-    source: Path, expected: dict[str, Any], parent: Path
+    source: Path, expected: dict[str, Any], parent: Path, *, darwin_acl: bool = False,
 ) -> tuple[Path, list[CreatedEntry]]:
-    staging = _private_sibling(parent, ".sbtd-migration-stage-")
+    staging = _private_sibling(parent, ".sbtd-migration-stage-", darwin_acl=darwin_acl)
     created: list[CreatedEntry] = []
     try:
-        _populate_tree(source, staging, created, preserve_root_metadata=False)
+        _populate_tree(source, staging, created, preserve_root_metadata=False, darwin_acl=darwin_acl)
         if snapshot(staging) != expected:
             _fail(
                 "preservation-failed",
@@ -2030,6 +2120,7 @@ def _replace_directory(
     retired_path: Path | None = None,
     expected_live: os.stat_result | None = None,
     before_withdrawal: Callable[[], None] | None = None,
+    before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
     """Controlled directory replacement behind an already verified backup.
@@ -2085,7 +2176,9 @@ def _replace_directory(
             )
         if captured is not None:
             _require_same_observation(captured, _lstat(retired))
-    except ContractError:
+        if before_publish is not None:
+            before_publish()
+    except (ContractError, OSError, RuntimeError):
         if _lstat(destination) is None:
             try:
                 rename_directory_exclusive(retired, destination)
@@ -2482,7 +2575,9 @@ def _preflight_posix_tree_permissions(
 ) -> None:
     """Rehearse permission replay and the actual rollback publication move."""
     parent = _canonical(target).parent
-    holder = _private_sibling(parent, ".sbtd-retirement-proof-")
+    holder = _private_sibling(
+        parent, ".sbtd-retirement-proof-", darwin_acl=sys.platform == "darwin" and provenance is not None,
+    )
     identity = holder.lstat()
     probe = holder / "entry"
     modes = {
@@ -2562,18 +2657,19 @@ def _restore_posix_directory(
         target = _canonical(target)
     else:
         _require_absent_cleanup_destination(target)
-    require_private_directory(source.parent)
+    darwin_acl = sys.platform == "darwin" and provenance is not None
+    require_private_directory(source.parent, darwin_acl=darwin_acl)
     occupied = _lstat(target) is not None
     if before_publish is not None and occupied:
         raise FileExistsError("the cleanup recovery destination is occupied")
     if os.name != "posix" or state["type"] != "directory" or occupied:
         _fail("state-conflict", "directory permission replay requires an absent POSIX target")
     replay_provenance = {} if require_plain_linux_acl else provenance
-    holder = _private_sibling(target.parent, ".sbtd-retirement-stage-")
+    holder = _private_sibling(target.parent, ".sbtd-retirement-stage-", darwin_acl=darwin_acl)
     identity = holder.lstat()
     retained = False
     try:
-        staged, created = _stage_tree(source, state, holder)
+        staged, created = _stage_tree(source, state, holder, darwin_acl=darwin_acl)
         try:
             _apply_metadata(source, staged)
             _replay_posix_tree_permissions(staged, expected)
@@ -2998,6 +3094,7 @@ def install_reference(
     backup_ref: Mapping[str, Any] | None = None,
     expected_live: os.stat_result | None = None,
     before_withdrawal: Callable[[], None] | None = None,
+    preserve_existing_mode: bool = False,
     before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
 ) -> None:
@@ -3014,7 +3111,11 @@ def install_reference(
     verified private directory — and otherwise refused, never silently
     deleting unrelated paths. The read-only ``before_withdrawal`` guard runs
     only for replacement, after staging and immediately before withdrawing
-    the original directory. Multi-resource transactions are not claimed.
+    the original directory. The replacement runs ``before_publish`` after
+    verifying the set-aside original. If the guard refuses, the original is
+    restored unless the public name is occupied. Multi-resource transactions
+    are not claimed. With ``preserve_existing_mode``, replacing a file keeps
+    its verified mode rather than adopting the source's mode.
     ``on_commit`` receives the verified published object's stat after
     readback, before disposal of any directory stage or set-aside original.
     ``expected_live`` binds replacement to the caller's validated live object.
@@ -3025,6 +3126,9 @@ def install_reference(
         _fail("state-conflict", "install source changed since its recorded state")
     before = _expect_state(expected)
     destination = _target_in_scope(target, scope)
+    preserve_target_mode = preserve_existing_mode and before["type"] == "file"
+    if preserve_target_mode and expected_live is None:
+        expected_live = destination.lstat()
     if snapshot(destination) != before:
         _fail("state-conflict", "install target changed before the authorized install")
     if expected_live is not None:
@@ -3034,7 +3138,8 @@ def install_reference(
             _fail("state-conflict", "a file cannot replace an existing directory")
         temporary = _stage_copy(source, destination.parent)
         _commit_staged(
-            destination, temporary, before, source, source_state["checksum"], before_publish=before_publish,
+            destination, temporary, before, None if preserve_target_mode else source,
+            source_state["checksum"], before_publish=before_publish,
             expected_live=expected_live, on_commit=on_commit,
         )
         return
@@ -3048,7 +3153,7 @@ def install_reference(
         _verified_replacement_backup(backup_ref, before, destination)
         _replace_directory(
             source, source_state, destination, before, expected_live=expected_live,
-            before_withdrawal=before_withdrawal, on_commit=on_commit,
+            before_withdrawal=before_withdrawal, before_publish=before_publish, on_commit=on_commit,
         )
         return
     if destination.is_relative_to(source):

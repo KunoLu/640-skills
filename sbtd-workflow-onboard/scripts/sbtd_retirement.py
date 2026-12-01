@@ -2012,6 +2012,7 @@ def _item(
     after: dict[str, Any] | None,
     desired: dict[str, Any] | None,
     launcher: str | None,
+    presence: str | None,
     evidence: Mapping[str, Any] | None,
     recognized: bool,
     body: str,
@@ -2019,7 +2020,6 @@ def _item(
     backup_ref: dict[str, Any] | None,
 ) -> dict[str, Any]:
     ownership = status
-    presence = _presence(launcher) if launcher else None
     if mode is None or (os.name == "nt" and windows_acl_digest is None):
         write = False
     if presence == "absent":
@@ -2359,6 +2359,7 @@ def _shell_operands(
     """Recognize simple shell invocations; opaque syntax is not negative evidence."""
     words = _CMD_SHELL_WORD if cmd else _POWERSHELL_WORD if powershell else _POSIX_SHELL_WORD
     separators = "();|&\n\r" if not cmd else "()|&\n\r"
+    expansion = "%!" if cmd else "$`"
     argv: list[str] = []
     redirect = False
     offset = 0
@@ -2378,10 +2379,12 @@ def _shell_operands(
         ):
             uncertain_cwd = True
             return
-        yield from _launch_operands(
+        for path in _launch_operands(
             argv, wrapper_args=wrapper_args, depth=depth, uncertain_cwd=uncertain_cwd,
             shell_environ=shell_environ,
-        )
+        ):
+            # Never treat a remaining expansion as part of a literal path.
+            yield None if path is not None and any(mark in path for mark in expansion) else path
         if command in _SHELL_DYNAMIC_CONTEXT or (cmd and command == "call"):
             uncertain_cwd = True
             shell_environ = {} if shell_environ is not None else None
@@ -3149,13 +3152,15 @@ def _classify_file(
         if proven and (not upgrade_launcher or not launcher or upgrade_launcher == launcher)
     }
     unresolved = {entry for entry, launcher in pointed if launcher is None}
-    risks = (unresolved if live_replacement else set()) | {
+    availability = {entry: _presence(launcher) for entry, launcher in shown.items() if launcher}
+    unknown = {entry for entry in writable if availability.get(entry) == "unknown"}
+    risks = (unresolved if live_replacement else set()) | unknown | {
         entry for entry, launcher in shown.items()
         if launcher and (_points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
-                         or _presence(launcher) == "absent")
+                         or availability[entry] == "absent")
     }
     # One atomic edit may preserve safe unowned siblings, never a live unsafe dependency.
-    whole_file_writable = not (risks - writable)
+    whole_file_writable = not (risks - writable or unknown)
     acl_digest = None
     if os.name == "nt" and writable and whole_file_writable:
         try:
@@ -3192,7 +3197,9 @@ def _classify_file(
             status, reason = "unproven", "a launch path could not be resolved safely"
         else:
             status, reason = "unproven", "no attributable managed change was proven"
-        if this_write and not whole_file_writable:
+        if entry in unknown:
+            reason = "the launcher's availability cannot be proved for rollback"
+        elif this_write and not whole_file_writable:
             reason = "another entry in this file has an unproven launcher dependency"
         if this_write and whole_file_writable and os.name == "nt" and acl_digest is None:
             reason = "the Windows permissions could not be verified"
@@ -3212,6 +3219,7 @@ def _classify_file(
             mode=mode, windows_acl_digest=acl_digest, action=action, before=live,
             after=None if not proof or proof.get("conflict") else proof["after"],
             desired=desired, launcher=launcher or None,
+            presence=availability.get(entry) if launcher else None,
             evidence=None if not this_write or not proof or proof.get("conflict") else proof,
             recognized=entry in recognized_names,
             body="remove" if action == "remove-file" else "preserve",
@@ -3988,12 +3996,15 @@ def apply_candidate(
         if not _same_value(_evidence_document(intent_path, vault), intent_document):
             _fail("binding-violation", "saved retirement intent differs from the sealed transition")
 
-    committed = False
     measured = None
 
     def on_commit(observation: os.stat_result | str) -> None:
         nonlocal measured
         measured = _committed_retirement(intent, observation, receipt, vault, files["save_document"])
+
+    def on_withdrawal() -> None:
+        nonlocal measured
+        measured = _save_retirement_completion(_completion_body(intent), receipt, vault, files["save_document"])
 
     try:
         if not _original_matches(target, binding, identity):
@@ -4011,14 +4022,12 @@ def apply_candidate(
             guard = "before_withdrawal" if action == "remove-file" else "before_publish"
             native_options[guard] = lambda: _verified_backup(binding, vault, target)
         if action == "remove-file":
-            files["remove_reference"](target, state, scope=scope, **native_options)
+            files["remove_reference"](target, state, scope=scope, on_commit=on_withdrawal, **native_options)
         else:
             files["write_file"](target, rendered, state, scope=scope, **native_options)
-        if action == "edit" and measured is None:
+        if measured is None:
             _fail("retirement-interrupted", "retirement has no native publication witness")
-        committed = True
-        body = measured["completion_body"] if measured is not None else _completion_body(intent)
-        if not _matches_after(target, body):
+        if not _matches_after(target, measured["completion_body"]):
             _fail("state-conflict", "retirement did not preserve its intended bytes and permissions")
     except (ContractError, OSError) as error:
         if measured is not None:
@@ -4028,16 +4037,14 @@ def apply_candidate(
                 raise
             raise ContractError("operation-failed", "retirement publication succeeded but cleanup failed",
                                 exit_code=3, details=details) from error
-        writes = 1 if committed else 0 if _original_matches(target, binding, identity) else None
+        writes = 0 if _original_matches(target, binding, identity) else None
         details = {**(getattr(error, "details", None) or {}), "writes": writes, "retirement_intent": str(_intent_path(receipt))}
         if isinstance(error, ContractError):
             error.details = details
             raise
         raise ContractError("operation-failed", "retirement could not prove its outcome", exit_code=3, details=details) from error
 
-    if measured is not None:
-        return measured
-    return _save_retirement_completion(body, receipt, vault, files["save_document"])
+    return measured
 
 
 def _assert_backup(backup: Any, state: Any, mode: str | None, vault: Path, target: Path) -> None:

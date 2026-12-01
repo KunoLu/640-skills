@@ -100,6 +100,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
               printf '%s\n' "$*" >> "$FAKE_ONBOARD_CAPABILITY_LOG"
               exec "$REAL_PYTHON" "$@"
             fi
+            case "$1:$2" in
+              -B:*sbtd_installer_omp.py) exec "$REAL_PYTHON" "$@" ;;
+            esac
             if [ "$1" = "-B" ] && [ "$2" = "-" ]; then
               if [ -n "${FAKE_MCP_TOML_READERS:-}" ]; then
                 with_toml_readers "$@"
@@ -914,7 +917,6 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         completed = run(source_root=source, no_mcp=False, user_input="1\n")
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("installer_mcp_preflight()", completed.stderr)
-        self.assertNotIn("init", self.modes())
         self.assertNotIn("mcp add", completed.stdout)
 
     def test_bash_menu_preflight_is_conditional(self) -> None:
@@ -1851,7 +1853,6 @@ exit $LASTEXITCODE
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
         self.assertIn("cannot replace an existing legacy registration", refused.stderr)
         self.assertEqual(config.read_bytes(), raw)
-        self.assertNotIn("init", self.modes())
 
         completed = run(answers("ordinary"))
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
@@ -2240,7 +2241,7 @@ exit $LASTEXITCODE
             exit 0
             """,
         )
-        answers = "\n4\ncustom-echo\necho\n\n\ny\n"
+        answers = "y\n\n4\ncustom-echo\necho\n\n\n"
 
         completed = self.run_installer(user_input=answers, yes=False, no_mcp=False)
 

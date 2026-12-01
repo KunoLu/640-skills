@@ -202,9 +202,9 @@ def archived_codex_home(payload: Mapping[str, Any]) -> Path:
 
 
 def archived_installation_references(
-    payload: Mapping[str, Any], package: Path
+    payload: Mapping[str, Any], package: Path, *, observe_only: bool = False,
 ) -> Iterator[Mapping[str, Any]]:
-    """Check the archived installation set and bind its recorded sources."""
+    """Bind archived paths; only observation may carry an unproven full-tree digest."""
     operations = [
         operation for operation in payload["shared_operations"] if operation["phase"] == "deploy"
     ]
@@ -260,9 +260,12 @@ def archived_installation_references(
             source = _archived_skill_source(package, target.name)
             if target == source:
                 _fail("semantic-violation", "an archived Skill copy names its own source as target")
+            state = operation["change"]["source_ref"]["state"]
             expected = {
                 "path": str(source),
-                "state": {"type": "directory", "checksum": _ARCHIVED_SKILL_TREES[target.name]},
+                "state": state if observe_only and state["type"] == "directory" else {
+                    "type": "directory", "checksum": _ARCHIVED_SKILL_TREES[target.name],
+                },
             }
         else:
             _fail("ownership-conflict", "a historical installation source is not in the archived catalog")
@@ -304,11 +307,19 @@ def archived_onboard_self_installation(payload: Mapping[str, Any]) -> dict[str, 
 def archived_installation_omissions(
     payload: Mapping[str, Any], *, allow_self_install: bool = False,
 ) -> list[str]:
-    """Identify unprovable copy omissions in an already validated archive."""
+    """Identify missing or unproven installation sources in a validated archive."""
     if payload["deployment"]["mode"] != "init":
         return []
     deploy = [operation for operation in payload["shared_operations"] if operation["phase"] == "deploy"]
-    skills = {Path(operation["target"]) for operation in deploy if operation["change"]["kind"] == "copy-directory"}
+    skills = set()
+    unproven = []
+    for operation in deploy:
+        if operation["change"]["kind"] != "copy-directory":
+            continue
+        target = Path(operation["target"])
+        skills.add(target)
+        if operation["change"]["source_ref"]["state"]["checksum"] != _ARCHIVED_SKILL_TREES[target.name]:
+            unproven.append(target.name)
     root = _archived_skills_root(payload, skills)
     # rc.2's same-location filter did not seal alias paths. Current links
     # cannot prove that an omitted copy was unnecessary at deployment time.
@@ -321,6 +332,10 @@ def archived_installation_omissions(
     reasons = []
     if omitted:
         reasons.append(f"No copy was recorded for archived Skills: {', '.join(omitted)}. Their state is not verified.")
+    if unproven:
+        reasons.append(
+            f"Recorded full-tree digests do not prove pristine release Skills: {', '.join(sorted(unproven))}."
+        )
     omp_selected = payload["deployment"]["platform"] == "omp" or any(
         scope["kind"] == "omp-home" for scope in payload["shared_roots"]
     )

@@ -13,7 +13,7 @@ Released rc.2 requires verified_runtime() before migration deployment; that
 path cannot run in this Graft-free fixture.
 
 Each version receives the same absolute paths and starting user tree. Retain raw
-commands, stdout, stderr, and measured path/byte/owner/mode inventories. Compare
+commands, stdout, stderr, and measured path/byte/owner/mode/flag inventories. Compare
 confirmed write responses, authorization inputs, user trees, and private originals.
 Each apply uses its own validated plan. Private upgrade evidence is measured
 and checked against its allowed artifact paths, not compared as equal
@@ -116,7 +116,8 @@ def same(old, new, label, *, canonical=False, indent=2):
 def file_row(path):
     info = path.lstat()
     require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode), f"unexpected fixture entry: {path}")
-    return [info.st_mode, info.st_uid, info.st_gid, digest(path.read_bytes()) if stat.S_ISREG(info.st_mode) else None]
+    return [info.st_mode, info.st_uid, info.st_gid, digest(path.read_bytes()) if stat.S_ISREG(info.st_mode) else None,
+            getattr(info, "st_flags", 0)]
 
 
 def tree(root):
@@ -295,7 +296,8 @@ def installed_delta(old, new, old_source, new_source):
         require(old.get(path) == source_before and new.get(path) == source_after,
                 f"installed difference does not match its source delta: {path}")
         if source_before is not None and source_after is not None:
-            same(source_before[:3], source_after[:3], f"retained package path type, mode and owner: {path}")
+            same(source_before[:3] + source_before[4:], source_after[:3] + source_after[4:],
+                 f"retained package path type, mode, owner and BSD flags: {path}")
         # Keep the verified change explicit in the two compared inventories,
         # including which exact source path and states explain it.
         bound = ["<versioned source>", source_before, source_after]
@@ -739,7 +741,7 @@ def archived_package(git, revision, parent, verified_tree):
                 require(git_blob == identity, f"archive does not match selected Git blob: {member.name}")
                 kind, checksum = stat.S_IFREG, digest(body)
             relative = Path(member.name).relative_to(PACKAGE).as_posix()
-            verified[relative] = [kind | member.mode, *owner, checksum]
+            verified[relative] = [kind | member.mode, *owner, checksum, 0]
         archive.extractall(parent, filter="data")
     return dict(sorted(verified.items()))
 
@@ -763,10 +765,10 @@ def snapshot_worktree(git, package):
         staged = write(package / relative, raw_content)
         mode = 0o755 if info.st_mode & stat.S_IXUSR else 0o644
         staged.chmod(mode)
-        verified[relative.as_posix()] = [stat.S_IFREG | mode, *owner, digest(raw_content)]
+        verified[relative.as_posix()] = [stat.S_IFREG | mode, *owner, digest(raw_content), 0]
         for directory in relative.parents:
             if directory.as_posix() not in verified:
-                verified[directory.as_posix()] = [stat.S_IFDIR | 0o755, *owner, None]
+                verified[directory.as_posix()] = [stat.S_IFDIR | 0o755, *owner, None, 0]
                 (package / directory).chmod(0o755)
     return dict(sorted(verified.items()))
 

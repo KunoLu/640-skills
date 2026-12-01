@@ -1201,7 +1201,9 @@ def _bind_followup_predecessor(
 
     if "graft" in prev_payload["tool_versions"] or legacy_graft_operations(prev_payload):
         _bind_legacy_d7(prev_manifest)
-        validate_deployment_declarations(prev_payload, readonly_legacy=True)
+        validate_deployment_declarations(
+            prev_payload, readonly_legacy=True, archived_observation=historical_limits is not None,
+        )
         reconciled = prev_deployment["payload"].get("reconciliation") is not None
         omissions = contracts.archived_installation_omissions(
             prev_payload, allow_self_install=historical_limits is None,
@@ -1603,7 +1605,7 @@ def _historical_followup_fence_before(
         or result["before"]["type"] != "file" or result["backup_ref"] is None
         or result["backup_ref"]["state"] != result["before"]
     ):
-        _fail("original-unavailable", "the historical followup lacks its retained AGENTS original", 3)
+        _fail("original-unavailable", "the historical followup lacks its retained AGENTS original", exit_code=3)
     backup = result["backup_ref"]
     try:
         original = read_file(Path(backup["path"]), backup["state"]).decode("utf-8")
@@ -1843,7 +1845,7 @@ def validate_legacy_inputs(
             prev_cleanup,
             ancestors,
         ) = _verify_followup_predecessor(
-            manifest, historical_limits=historical_limits if archived_package is not None else None,
+            manifest, historical_limits=historical_limits if observe_archive else None,
         )
         prev_payload = prev_manifest["payload"]
         deployment = payload["deployment"]
@@ -1963,6 +1965,7 @@ def validate_legacy_inputs(
             followup_deployed=_followup_installation_prestates(prev_manifest, prev_deployment),
             cleanup_only=cleanup_only,
             readonly_legacy=readonly_legacy,
+            archived_observation=observe_archive,
         )
         _bind_approved_routing(
             payload, [Path(root) for root in followup_roots], bind_live=False
@@ -2043,12 +2046,17 @@ def validate_legacy_inputs(
                 )
             original = project["sources"][0]
             inventory_root = Path(original["path"])
-            if snapshot(inventory_root) != original["state"]:
+            if observe_archive:
+                assert resolve_original is not None
+                inventory_root = Path(resolve_original(original)["path"])
+            elif snapshot(inventory_root) != original["state"]:
                 from sbtd_migration import _source_backup_paths
 
                 require_private_directory(Path(payload["backup_root"]))
                 inventory_root = _source_backup_paths(manifest)[original["path"]]
             if directory_snapshot(inventory_root)[0] != original["state"]:
+                if observe_archive:
+                    _fail("original-unavailable", "the complete historical original inventory is unavailable", exit_code=3)
                 _fail(
                     "state-conflict", "the complete original inventory is unavailable"
                 )
@@ -2112,12 +2120,14 @@ def validate_legacy_inputs(
                     "a completed batch outcome no longer matches the current state",
                 )
         _validate_shared_operations(
-            payload, successor_roots, resolve_original, archived_package=archived_package
+            payload, successor_roots, resolve_original, archived_package=archived_package,
+            retained_cleanup_targets=retained_cleanup_targets,
         )
         from sbtd_deployment import validate_deployment_declarations
 
         ignored = validate_deployment_declarations(
             payload, stage_results=stage_results, cleanup_only=cleanup_only, readonly_legacy=readonly_legacy,
+            archived_observation=observe_archive,
             archived_no_touch_package=no_touch_package,
         )
         _bind_approved_routing(
@@ -2138,7 +2148,7 @@ def validate_legacy_inputs(
         )
         original = project["sources"][0]
         inventory_root = Path(original["path"])
-        if inventory_root in retained_cleanup_targets:
+        if observe_archive or inventory_root in retained_cleanup_targets:
             assert resolve_original is not None
             inventory_root = Path(resolve_original(original)["path"])
         elif snapshot(inventory_root) != original["state"]:
@@ -2148,6 +2158,8 @@ def validate_legacy_inputs(
             inventory_root = _source_backup_paths(manifest)[original["path"]]
         state, entries = directory_snapshot(inventory_root)
         if state != original["state"]:
+            if observe_archive:
+                _fail("original-unavailable", "the complete historical original inventory is unavailable", exit_code=3)
             _fail("state-conflict", "the complete original inventory is unavailable")
         # The sealed inventory proves the data version and the metadata bytes
         # for every later closure step, live or from the retained backup.
@@ -2171,7 +2183,7 @@ def validate_legacy_inputs(
             "path": str(root / _LEGACY_DIR / _TEMPLATE_HASHES),
             "state": {"type": "file", "checksum": metadata["checksum"]},
         }
-        _check_generated_legacy_bytes(root, inventory_root, entries, hashes, git=git)
+        _check_generated_legacy_bytes(root, inventory_root, entries, hashes, git=git, selected_roots=roots)
         record_no_touch(_check_agents_no_touch_untouched(
             project, archived_package=no_touch_package, check_live=not observe_archive,
         ))
@@ -2198,6 +2210,7 @@ def validate_legacy_inputs(
             hashes,
             inventory_root=inventory_root,
             git=git,
+            selected_roots=roots,
         )
         _check_context_handoffs(
             root,
@@ -2222,9 +2235,10 @@ def validate_legacy_inputs(
         stage_results=stage_results,
         cleanup_only=cleanup_only,
         readonly_legacy=readonly_legacy,
+        archived_observation=observe_archive,
         excluded_cleanup_targets=excluded_cleanup_targets,
     )
-    _bind_approved_routing(payload, roots, bind_live=False)
+    _bind_approved_routing(payload, roots, bind_live=False, observe_archive=observe_archive)
     return ignored
 
 
@@ -2767,6 +2781,14 @@ def _load_routing_approvals(path: Any, vault: Path) -> list[dict[str, Any]]:
     return items
 
 
+def _routing_pause(archived: bool) -> bytes:
+    expected = (
+        contracts.archived_file_reference(_PACKAGE, "assets/migration-paused-agents.txt")["state"]
+        if archived else None
+    )
+    return read_file(_PAUSE_ASSET, expected)
+
+
 def _approved_routing_operations(
     items: Sequence[Mapping[str, Any]],
     roots: Sequence[Path],
@@ -2774,11 +2796,12 @@ def _approved_routing_operations(
     approval_path: Path,
     *,
     bind_live: bool = True,
+    archived_roots: Collection[Path] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[Path, list[dict[str, Any]]]]:
-    """Bind each approved candidate to its live target. Mismatch blocks."""
+    """Bind each approved candidate to the exact live or archived target."""
     from onboard import default_codex_home, omp_agents_target
 
-    pause = read_file(_PAUSE_ASSET)
+    pause = _routing_pause(archived_roots is not None)
     approval_ref = {"path": str(approval_path), "state": snapshot(approval_path)}
     shared: list[dict[str, Any]] = []
     private: dict[Path, list[dict[str, Any]]] = {root: [] for root in roots}
@@ -2794,7 +2817,12 @@ def _approved_routing_operations(
             _fail("approval-conflict", "a routing target is not a live AGENTS.md")
         role = item["role"]
         owner: Path | None = None
-        if role == "codex-global":
+        if archived_roots is not None and role in {"codex-global", "omp-global"}:
+            # rc.2 sealed the role's scope even when another role shared the same root.
+            scope = target.parent if role == "codex-global" else target.parent.parent
+            if scope not in archived_roots:
+                _fail("approval-conflict", "a global routing approval leaves the archived scope")
+        elif role == "codex-global":
             if target != default_codex_home() / "AGENTS.md":
                 _fail(
                     "approval-conflict", "a codex routing approval names another file"
@@ -2895,7 +2923,7 @@ def _routing_rows(
 
 
 def _bind_approved_routing(
-    payload: Mapping[str, Any], roots: Sequence[Path], *, bind_live: bool
+    payload: Mapping[str, Any], roots: Sequence[Path], *, bind_live: bool, observe_archive: bool = False,
 ) -> None:
     """Rebuild the approved set from the sealed approval ref and require a match.
 
@@ -2942,8 +2970,9 @@ def _bind_approved_routing(
     if snapshot(approval_path) != approval["state"]:
         _fail("state-conflict", "the routing approval record changed")
     items = _load_routing_approvals(approval_path, vault)
+    archived_roots = {Path(scope["path"]) for scope in payload["shared_roots"]} if observe_archive else None
     shared, private = _approved_routing_operations(
-        items, roots, vault, approval_path, bind_live=bind_live
+        items, roots, vault, approval_path, bind_live=bind_live, archived_roots=archived_roots,
     )
     expected: list[tuple[str, Path | None, Mapping[str, Any]]] = [
         ("shared", None, operation) for operation in shared
@@ -2974,10 +3003,10 @@ def _routing_key(
     ).decode("utf-8")
 
 
-def project_approved_body(candidate: Mapping[str, Any]) -> bytes:
+def project_approved_body(candidate: Mapping[str, Any], *, observe_archive: bool = False) -> bytes:
     """Pause-stripped body of one signed candidate. Read-only."""
     raw = read_file(Path(candidate["path"]), candidate["state"])
-    pause = read_file(_PAUSE_ASSET)
+    pause = _routing_pause(observe_archive)
     if not raw.startswith(pause):
         _fail(
             "candidate-conflict",
@@ -2990,7 +3019,7 @@ def project_approved_body(candidate: Mapping[str, Any]) -> bytes:
 
 
 def approved_agents_provenance(
-    manifest: Mapping[str, Any],
+    manifest: Mapping[str, Any], *, observe_archive: bool = False,
 ) -> tuple[Mapping[str, Any], dict[str, bytes]]:
     """Re-proved signed AGENTS routing origin and approved project bodies.
 
@@ -3017,13 +3046,13 @@ def approved_agents_provenance(
     if payload.get("routing_approvals") is None:
         return origin, {}
     roots = [Path(project["root"]) for project in payload["projects"]]
-    _bind_approved_routing(payload, roots, bind_live=False)
+    _bind_approved_routing(payload, roots, bind_live=False, observe_archive=observe_archive)
     bodies: dict[str, bytes] = {}
     for _place, _root, operation in _routing_rows(payload):
         if operation["ownership"].get("role") != "demo-project":
             continue
         candidate = operation["change"]["source_ref"]
-        bodies[operation["target"]] = project_approved_body(candidate)
+        bodies[operation["target"]] = project_approved_body(candidate, observe_archive=observe_archive)
     return origin, bodies
 
 
@@ -4244,6 +4273,7 @@ def _git_bytes(
     *,
     environment: Mapping[str, str] | None = None,
     git: Path | None = None,
+    excludes: str | None = None,
 ) -> bytes | None:
     try:
         if git is None:
@@ -4252,24 +4282,83 @@ def _git_bytes(
         else:
             from onboard import native_git_argv, project_git_environment
 
-            env = project_git_environment()
+            env = project_git_environment(smoke=True)
             if environment is not None:
                 env.update(environment)
-            argv = native_git_argv(root, *args, git=git)
+            config = () if excludes is None else ("-c", f"core.excludesFile={excludes}")
+            argv = native_git_argv(root, *config, *args, git=git)
             cwd = Path(argv[0]).parent
-            env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
+            env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0", GIT_CEILING_DIRECTORIES=str(root.parent))
         completed = subprocess.run(
             argv, cwd=cwd, input=stdin, capture_output=True, check=False, env=env,
         )
     except OSError:
         return None
-    if completed.returncode == 128:
-        return None
-    if args[0] == "check-ignore" and completed.returncode not in (0, 1):
-        return None
-    if args[0] != "check-ignore" and completed.returncode != 0:
+    acceptable = (0, 1) if args[0] in {"check-ignore", "config"} else (0,)
+    if completed.returncode not in acceptable:
         return None
     return completed.stdout
+
+
+def _bound_inventory_excludes(root: Path, git: Path, selected_roots: Sequence[Path]) -> str:
+    """Keep the repository config bounded; replay only explicit operator ignore data."""
+    from onboard import project_git_environment
+    from sbtd_project import TaskDataError, open_regular_file
+    from sbtd_upgrade_paths import path_contains
+
+    def regular(path: Path, *, operator: bool) -> bool:
+        path = _canonical(path)
+        info = _lstat(path)
+        if info is None:
+            return False
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or (operator and any(path_contains(path, project) for project in selected_roots or (root,)))
+            or (not operator and not path_contains(path, root))
+        ):
+            _fail("unsafe-path", "Git inventory excludes or configuration leaves its selected scope")
+        return True
+
+    query = ["--no-includes", "--null", "--type=path", "--get", "core.excludesfile"]
+
+    def exclude(raw: bytes, *, operator: bool) -> str:
+        if not raw.endswith(b"\0") or b"\0" in raw[:-1]:
+            _fail("invalid-config", "Git inventory excludes could not be determined")
+        value = os.fsdecode(raw[:-1])
+        if not value or value == os.devnull:
+            return os.devnull
+        path = Path(value) if operator else root / value
+        return str(path) if regular(path, operator=operator) else os.devnull
+
+    local = _git_bytes(root, ["config", *query], git=git)
+    if local is None:
+        _fail("invalid-config", "Git inventory configuration could not be inspected")
+    if local:
+        return exclude(local, operator=False)
+
+    home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or Path.home())
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
+    override = os.environ.get("GIT_CONFIG_GLOBAL")
+    configs = (Path(override),) if override is not None else (home / ".gitconfig", xdg / "config")
+    for path in configs:
+        if str(path) == os.devnull or not regular(path, operator=True):
+            continue
+        # Parse only this already-checked operator file, never its include targets.
+        try:
+            with open_regular_file(path, "operator Git configuration") as source:
+                checked = subprocess.run(
+                    (str(git), "config", "--file", "-", *query), stdin=source,
+                    cwd=git.parent, env={**project_git_environment(smoke=True), "PATH": str(git.parent)},
+                    capture_output=True, check=False, timeout=10,
+                )
+        except (TaskDataError, OSError, subprocess.TimeoutExpired):
+            _fail("invalid-config", "operator Git inventory configuration could not be inspected")
+        if checked.returncode == 0:
+            return exclude(checked.stdout, operator=True)
+        if checked.returncode != 1:
+            _fail("invalid-config", "operator Git inventory configuration could not be inspected")
+    default = xdg / "ignore"
+    return str(default) if regular(default, operator=True) else os.devnull
 
 
 def _legacy_index(
@@ -4279,6 +4368,7 @@ def _legacy_index(
     inventory_root: Path | None = None,
     entries: Sequence[Mapping[str, Any]] = (),
     git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> tuple[set[str], set[str]]:
     """Return (ignored, tracked) paths relative to ``.trellis``.
 
@@ -4297,14 +4387,16 @@ def _legacy_index(
     repo_paths = [f"{prefix}{rel}" for rel in relative_paths]
     if not repo_paths:
         return set(), tracked
+    excludes = _bound_inventory_excludes(root, git, selected_roots) if git is not None else None
     if inventory_root is not None and inventory_root != root / _LEGACY_DIR:
-        ignored = _retained_legacy_ignored(root, inventory_root, entries, relative_paths, git=git)
+        ignored = _retained_legacy_ignored(root, inventory_root, entries, relative_paths, git=git, excludes=excludes)
         return ignored - tracked, tracked
     checked = _git_bytes(
         root,
         ["check-ignore", "-z", "--stdin"],
         b"\0".join(path.encode() for path in repo_paths) + b"\0",
         git=git,
+        excludes=excludes,
     )
     ignored = {
         path.decode()[len(prefix) :]
@@ -4321,6 +4413,7 @@ def _retained_legacy_ignored(
     relative_paths: Sequence[str],
     *,
     git: Path | None = None,
+    excludes: str | None = None,
 ) -> set[str]:
     """Ask Git about the original rule hierarchy, not a re-rooted approximation.
 
@@ -4421,6 +4514,7 @@ def _retained_legacy_ignored(
                 "GIT_OPTIONAL_LOCKS": "0",
             },
             git=git,
+            excludes=excludes,
         )
     if checked is None:
         return set()
@@ -4432,7 +4526,7 @@ def _retained_legacy_ignored(
 
 
 def _fail_unknown(root: Path, relative_paths: Sequence[str], *, git: Path | None = None) -> NoReturn:
-    _ignored, tracked = _legacy_index(root, relative_paths, git=git)
+    _ignored, tracked = _legacy_index(root, (), git=git)
     _fail(
         "unknown-content",
         "tracked or unignored unknown legacy files need an explicit decision",
@@ -4455,6 +4549,7 @@ def _partition_legacy_entries(
     *,
     inventory_root: Path | None = None,
     git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> tuple[list[Mapping[str, Any]], list[str]]:
     """Drop only gitignored paths outside the known layout.
 
@@ -4467,6 +4562,7 @@ def _partition_legacy_entries(
         inventory_root=inventory_root,
         entries=entries,
         git=git,
+        selected_roots=selected_roots,
     )
     classified: list[Mapping[str, Any]] = []
     unknown: list[str] = []
@@ -4489,6 +4585,7 @@ def _check_generated_legacy_bytes(
     hashes: Mapping[str, str],
     *,
     git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> None:
     """Re-prove recorded generated legacy payloads from the sealed inventory.
 
@@ -4536,6 +4633,7 @@ def _check_generated_legacy_bytes(
                     inventory_root=inventory_root,
                     entries=entries,
                     git=git,
+                    selected_roots=selected_roots,
                 )
             if legacy_rel in ignored:
                 continue
@@ -4563,6 +4661,7 @@ def _inventory_coverage(
     *,
     inventory_root: Path | None = None,
     git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> None:
     """Exact bijection between classified legacy files and approvals.
 
@@ -4570,6 +4669,7 @@ def _inventory_coverage(
     """
     classified, unknown = _partition_legacy_entries(
         root, entries, inventory_root=inventory_root, git=git,
+        selected_roots=selected_roots,
     )
     if unknown:
         _fail_unknown(root, unknown, git=git)
@@ -4869,7 +4969,7 @@ def _check_context_handoffs(
             "approval-conflict",
             "a handoff requires identified unfinished legacy context",
         )
-    store = HandoffStore(TaskStore(root, read_only=True, git_policy="bounded", git=git))
+    store = HandoffStore(TaskStore(root, read_only=True, git_policy="bounded" if git is not None else "operator", git=git))
     covered: set[str] = set()
     for item in handoff_items:
         if item["decision"] != "redact" or not item["required"]:
@@ -4957,10 +5057,10 @@ def _check_context_handoffs(
         _fail("private-scope", "handoff tracked state cannot be verified")
     if tracked.returncode == 0 and tracked.stdout:
         _fail("private-scope", "handoff storage must not be tracked")
-    _check_handoff_ignore(root, [Path(item["target_path"]) for item in handoff_items], git_image=store.tasks._ensure_git())
+    _check_handoff_ignore(root, [Path(item["target_path"]) for item in handoff_items], git_image=git)
 
 
-def _check_handoff_ignore(root: Path, targets: Sequence[Path], *, git_image: Path) -> None:
+def _check_handoff_ignore(root: Path, targets: Sequence[Path], *, git_image: Path | None) -> None:
     """Evaluate planned ignore bytes without changing the selected project."""
     import tempfile
 
@@ -4974,7 +5074,7 @@ def _check_handoff_ignore(root: Path, targets: Sequence[Path], *, git_image: Pat
     planned = _append_blocks(current, [operation]) if operation is not None else current
     with tempfile.TemporaryDirectory(prefix="sbtd-handoff-ignore-") as directory:
         sandbox = Path(directory)
-        git = TaskStore(sandbox, git_policy="bounded", git=git_image)
+        git = TaskStore(sandbox, git_policy="bounded" if git_image is not None else "operator", git=git_image)
         initialized = git._git("init", "--quiet")
         if initialized.returncode:
             _fail("private-scope", "handoff ignore protection cannot be verified")

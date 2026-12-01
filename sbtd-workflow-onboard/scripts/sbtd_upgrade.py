@@ -1220,35 +1220,6 @@ def _require_upgrade_withdrawal_clear(
     )
 
 
-def _lock_upgrade_retirement_dependencies(
-    payload: Mapping[str, Any], targets: set[str], gates: ExitStack,
-) -> None:
-    bindings = payload.get("graftRetirement", {}).get("launcher_bindings", ())
-    plan_refs = {
-        reference["path"]: reference
-        for binding in bindings if binding["target"] in targets
-        for domain in binding["domains"] if (retirement := domain["retirement"]) is not None
-        for reference in (retirement["plan_ref"],)
-    }
-    if not plan_refs:
-        return
-    from sbtd_cleanup_legacy import _bound_cleanup_artifact, _cleanup_execution_lock, _require_open_execution, _rollback_key
-
-    keys: set[tuple[str, str]] = set()
-    for name, reference in plan_refs.items():
-        path = Path(name)
-        vault = require_private_directory(path.parent)
-        plan, actual = _bound_cleanup_artifact(path, vault, "plan")
-        if actual != reference or plan["payload"].get("purpose") != "retirement-reset":
-            _fail("binding-violation", "the bound launcher retirement plan changed before locking")
-        keys.add((str(vault), _rollback_key(plan)))
-    # Rollback uses the reset scope key, which need not equal the plan ID.
-    for name, key in sorted(keys):
-        vault = Path(name)
-        gates.enter_context(_cleanup_execution_lock(vault, key))
-        _require_open_execution(vault, key)
-
-
 def _check_decisions(payload: Mapping[str, Any]) -> None:
     decisions = _scope_decisions(payload["scope"])
     for resource in payload["resources"]:
@@ -2359,9 +2330,11 @@ def _apply_upgrade_local(
             **_result_row(action["resource"], "pending", None, action["backup_ref"], action["created_parents"]),
             "attempt_id": attempt_id,
         })
+    from sbtd_launcher_retirement import lock_launcher_retirements
+
     retirement_locks = ExitStack()
     try:
-        _lock_upgrade_retirement_dependencies(payload, {
+        lock_launcher_retirements(payload.get("graftRetirement", {}).get("launcher_bindings", ()), {
             action["resource"]["target"] for action in actions
             if action["resource"]["kind"] == "skill" and action["mechanical_before"]["type"] == "directory"
         }, retirement_locks)
