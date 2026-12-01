@@ -19,7 +19,7 @@ from onboard import native_git_argv
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_deployment_smoke import run_project_smoke
 from sbtd_migration import apply_migration, runtime_versions
-from sbtd_migration_files import snapshot
+from sbtd_migration_files import require_private_directory, snapshot
 from sbtd_migration_plan import plan_migration
 from sbtd_migration_verify import (
     ONBOARD_CLI_BOOTSTRAP,
@@ -396,7 +396,8 @@ def _applied_retained_project(base: Path, name: str = "project", *, git_reposito
             env=environment,
             check=True,
         )
-    vault = _private(base / "vault")
+    vault_path = base / "vault"
+    vault = require_private_directory(vault_path, create=True) if os.name == "nt" else _private(vault_path)
     evidence = _private(base / "evidence")
     with mock.patch.dict(os.environ, environment, clear=True):
         manifest = plan_migration(

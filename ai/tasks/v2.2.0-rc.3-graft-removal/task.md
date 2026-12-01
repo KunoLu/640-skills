@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-01T13:57:05.284384+08:00"
+updated_at: "2026-12-01T20:37:48.211244+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -325,3 +325,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-01T13:55:32.499526+08:00 | blocked | checking | 用户仅批准修复 Windows 测试夹具；CI 全绿后继续完整内审。 | CI 46578452081 的原生 traceback 在夹具准备阶段拒绝非私有 vault。生产 ACL 和测试断言不变。 |
 | 2026-12-01T13:55:45.320059+08:00 | checking | in-progress | OMP：开始修正 Windows USERPROFILE 测试的临时目录。 | 使用既有 retirement_fixture_root，不改 runner TEMP 或生产代码。 |
 | 2026-12-01T13:57:05.284384+08:00 | in-progress | checking | OMP：完成 Windows 私有测试夹具修正，冻结候选，等待同 SHA CI。 | 只将 Windows 专用用例置于 retirement_fixture_root 的子目录；生产 ACL、断言与 CI 必跑清单不变。macOS 定点模块 4 passed，1 skipped，6 subtests passed；Ruff 通过，原生 Windows 选择器发现该用例。见 reports/unit-t3-windows-private-fixture-20261201T135603.xml/md。CI 13/13 后才发起一次完整 OMP 内审，尚未交 agy。 |
+| 2026-12-01T20:34:16.950753+08:00 | checking | blocked | OMP：夹具修正候选 CI 未通过，完整内审未启动。 | 08ea3f37028ca22231ede92c89a4574ac7fd788b；CI 46586737308 为 11/13。Windows 第三分片唯一失败用例仍在 _applied_retained_project 的私有 vault 核验阶段中止，未触及 USERPROFILE 断言；汇总 job 连带失败。原生证据见 reports/ci-46586737308/。已终止因认证失败而反复查询的本地监控；未改生产 ACL、未外审或合入。 |
+| 2026-12-01T20:36:34.013042+08:00 | blocked | checking | 用户批准仅修 Windows 测试 vault 的创建方式；同 SHA CI 全绿后完整内审。 | CI 46586737308 在 _private_vault 调用既有 ACL 检查时拒绝。 |
+| 2026-12-01T20:36:46.171021+08:00 | checking | in-progress | OMP：开始 Windows 测试 vault 定点修正。 | 生产代码、ACL 验证、测试断言、其他临时目录及平台保持不变。 |
+| 2026-12-01T20:37:48.211244+08:00 | in-progress | checking | OMP：完成 Windows 测试 vault 创建修正，冻结候选等待同 SHA CI。 | 仅 _applied_retained_project 在 Windows 用 require_private_directory(vault_path, create=True) 创建并验证实际 vault。生产 ACL、evidence 和 HOME 夹具均未改。本机定点 1 passed、1 Windows-only skipped；Ruff 与 Windows 选择器通过。reports/unit-t3-windows-vault-create-20261201T203709.xml/md；CI 未绿前不启动内审。 |
