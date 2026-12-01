@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-01T20:37:48.211244+08:00"
+updated_at: "2026-12-01T21:56:07.846703+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -329,3 +329,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-01T20:36:34.013042+08:00 | blocked | checking | 用户批准仅修 Windows 测试 vault 的创建方式；同 SHA CI 全绿后完整内审。 | CI 46586737308 在 _private_vault 调用既有 ACL 检查时拒绝。 |
 | 2026-12-01T20:36:46.171021+08:00 | checking | in-progress | OMP：开始 Windows 测试 vault 定点修正。 | 生产代码、ACL 验证、测试断言、其他临时目录及平台保持不变。 |
 | 2026-12-01T20:37:48.211244+08:00 | in-progress | checking | OMP：完成 Windows 测试 vault 创建修正，冻结候选等待同 SHA CI。 | 仅 _applied_retained_project 在 Windows 用 require_private_directory(vault_path, create=True) 创建并验证实际 vault。生产 ACL、evidence 和 HOME 夹具均未改。本机定点 1 passed、1 Windows-only skipped；Ruff 与 Windows 选择器通过。reports/unit-t3-windows-vault-create-20261201T203709.xml/md；CI 未绿前不启动内审。 |
+| 2026-12-01T21:16:26.556708+08:00 | checking | blocked | OMP：Windows 测试 vault 已通过 plan；后续 apply 在读取 manifest 时拒绝其父目录 evidence 的权限。完整内审未启动。 | d3747ad209662df7e73ae1ed3fef61bc43a45b4d；CI 46648061063 为 11/13。Windows 第三分片唯一失败在 _private_document → require_private_directory(path.parent)，不是原先的 _private_vault；汇总随之失败。原生回执见 reports/ci-46648061063/windows-3.json。USERPROFILE 断言未执行。本轮仅获准修改 vault，未改 evidence 或生产 ACL，未交 agy、未合入。 |
+| 2026-12-01T21:54:55.876303+08:00 | blocked | checking | 用户批准仅修 Windows 测试夹具 evidence 目录的创建方式，保持生产 ACL 检查。 | d3747ad 的 CI 46648061063 在 apply 验证 manifest 父目录时失败，vault 预检已通过。 |
+| 2026-12-01T21:55:08.070364+08:00 | checking | in-progress | OMP：开始 Windows evidence 测试夹具修正。 | 仅在 Windows 使用既有私有目录创建函数；不改 vault、测试断言及生产代码。 |
+| 2026-12-01T21:56:07.846703+08:00 | in-progress | checking | OMP：完成 Windows 测试 evidence 目录创建修正；冻结候选等待 CI。 | 仅修改 _applied_retained_project 的 evidence 创建分支，Windows 使用 require_private_directory(create=True)，其他平台、vault、生产 ACL 和断言不变。本机定点 1 passed、1 Windows-only skipped，Ruff 与 Windows 选择器通过。reports/unit-t3-windows-evidence-create-20261201T215524.xml/md。需同 SHA CI 13/13 后执行完整 OMP 内审。 |

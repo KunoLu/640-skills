@@ -398,7 +398,8 @@ def _applied_retained_project(base: Path, name: str = "project", *, git_reposito
         )
     vault_path = base / "vault"
     vault = require_private_directory(vault_path, create=True) if os.name == "nt" else _private(vault_path)
-    evidence = _private(base / "evidence")
+    evidence_path = base / "evidence"
+    evidence = require_private_directory(evidence_path, create=True) if os.name == "nt" else _private(evidence_path)
     with mock.patch.dict(os.environ, environment, clear=True):
         manifest = plan_migration(
             [root], vault, "fixture-custodian", None, tool_versions=runtime_versions(),
