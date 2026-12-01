@@ -254,7 +254,7 @@ class CleanupLegacyFixture:
         self.vault = self.base / "vault"
         self.skills = self.home / ".agent/skills"
         self.project = self.base / "project"
-        self.home.mkdir(mode=0o700)
+        require_private_directory(self.home, create=True)
         require_private_directory(self.vault, create=True)
         self.skills.mkdir(parents=True)
         (self.home / ".codex").mkdir()
