@@ -24,13 +24,14 @@ from sbtd_migration_files import require_private_directory, snapshot
 from test_sbtd_retirement import (
     RC2_GRAFT_FENCE, released_codex_hook_groups, released_codex_hooks_bytes, released_codex_mcp_bytes,
 )
+from tests.retirement_fixture import retirement_fixture_root
 
 
 class GlobalRetirementTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        self.root = retirement_fixture_root(tmp.name)
         self.home = self.root / "home"
         self.codex = self.home / ".codex"
         self.codex.mkdir(parents=True)

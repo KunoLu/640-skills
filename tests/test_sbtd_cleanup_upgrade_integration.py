@@ -40,6 +40,7 @@ from test_sbtd_migration_cleanup import (
     _fake_execute_trellis_uninstall,
     _fake_vendor_adapter,
 )
+from tests.retirement_fixture import retirement_fixture_root
 
 
 class CleanupUpgradeIntegrationTests(unittest.TestCase):
@@ -322,7 +323,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         from tests.test_sbtd_migration_rc3_graft import build_completed_historical, released_verification, _verify
 
         with tempfile.TemporaryDirectory(prefix="rc2-cleanup-hop-") as raw:
-            base = Path(raw).resolve()
+            base = retirement_fixture_root(raw)
             skills = base / "skills"
             installed = base / "released-source" if retained_package else skills / "sbtd-workflow-onboard"
             # The measured old layout is inert. Keep the released policy bytes

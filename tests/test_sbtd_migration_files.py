@@ -36,6 +36,7 @@ from sbtd_migration_files import (
 from sbtd_retirement_permissions import capture as capture_windows_permissions
 from sbtd_retirement_permissions import digest as windows_permissions_digest
 from sbtd_retirement_permissions import file_identity as windows_file_identity
+from tests.retirement_fixture import retirement_fixture_root
 
 ABSENT = {"type": "absent", "checksum": None}
 
@@ -1792,7 +1793,7 @@ def _set_test_windows_ea(handle):
 class WindowsRetirementPermissionTests(unittest.TestCase):
     def test_native_attribute_only_drift_blocks_before_withdrawal(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"original")
             before = snapshot(target)
@@ -1823,7 +1824,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
         import sbtd_retirement_permissions as permissions
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"original")
             before = snapshot(target)
@@ -1851,7 +1852,7 @@ class WindowsRetirementPermissionTests(unittest.TestCase):
 
     def test_exclusive_republication_is_required_before_live_withdrawal(self):
         with tempfile.TemporaryDirectory() as directory:
-            parent = Path(directory).resolve()
+            parent = retirement_fixture_root(directory)
             target = parent / "selected.txt"
             target.write_bytes(b"original")
             _powershell(_SET_RETIREMENT_DACL, target)
@@ -1896,7 +1897,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         import sbtd_retirement_permissions as permissions
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"original")
             before = snapshot(target)
@@ -1921,7 +1922,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         import sbtd_retirement_permissions as permissions
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"original")
             before = snapshot(target)
@@ -1946,7 +1947,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         from tests.test_sbtd_retirement import native_file_acl
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             restored = root / "restored.txt"
             target.write_bytes(b"synthetic original")
@@ -1976,7 +1977,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         from tests.test_sbtd_retirement import native_file_acl
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target, unrelated = root / "live.txt", root / "unrelated.txt"
             target.write_bytes(b"synthetic original")
             unrelated.write_bytes(b"synthetic descriptor fixture")
@@ -2014,7 +2015,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
 
     def test_native_file_guard_refuses_before_withdrawing_original(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"original")
             before = snapshot(target)
@@ -2035,7 +2036,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
 
     def test_retirement_refuses_named_stream_without_modifying_either_stream(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"original")
             descriptor = capture_windows_permissions(target)
@@ -2043,12 +2044,14 @@ Set-Acl -LiteralPath $path -AclObject $acl
             approved = _approved_windows_file(target, descriptor)
             alternate = Path(str(target) + ":fixture-note")
             alternate.write_bytes(b"retain this metadata")
-            with self.assertRaises(ContractError):
+            with self.assertRaises(ContractError) as refused:
                 write_file(target, b"replacement", before, scope=root,
                            windows_permissions=descriptor, windows_mode=approved["expected_windows_mode"],
                            **approved)
-            with self.assertRaises(ContractError):
+            self.assertEqual(refused.exception.code, "permissions-unproven")
+            with self.assertRaises(ContractError) as refused:
                 remove_reference(target, before, scope=root, **approved)
+            self.assertEqual(refused.exception.code, "permissions-unproven")
             self.assertEqual(target.read_bytes(), b"original")
             self.assertEqual(alternate.read_bytes(), b"retain this metadata")
 
@@ -2056,7 +2059,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         import msvcrt
 
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory).resolve() / "selected.txt"
+            target = retirement_fixture_root(directory) / "selected.txt"
             target.write_bytes(b"before")
             descriptor = capture_windows_permissions(target)
             before = snapshot(target)
@@ -2075,7 +2078,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         # Inject only the native attribute. EncryptFileW can provision a user
         # certificate; a test must not create or modify the runner's key store.
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory).resolve() / "selected.txt"
+            target = retirement_fixture_root(directory) / "selected.txt"
             target.write_bytes(b"before")
             before = snapshot(target)
             descriptor = capture_windows_permissions(target)
@@ -2104,7 +2107,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         import sbtd_retirement_permissions as permissions
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "rules"
             target.write_bytes(b"original")
             descriptor = capture_windows_permissions(target)
@@ -2138,7 +2141,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
 
         for removing in (False, True):
             with self.subTest(removing=removing), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory).resolve()
+                root = retirement_fixture_root(directory)
                 target, replacement, saved = (root / name for name in ("rules", "replacement", "saved"))
                 for path in (target, replacement):
                     path.write_bytes(b"original")
@@ -2177,7 +2180,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         import sbtd_retirement_permissions as permissions
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"original")
             before = snapshot(target)
@@ -2227,7 +2230,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("published", "identity"), ("published", "unreadable"), ("published", "extended attributes"),
         ):
             with self.subTest(affected=affected, drift=drift), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory).resolve()
+                root = retirement_fixture_root(directory)
                 target = root / "rules"
                 target.write_bytes(b"original")
                 descriptor = capture_windows_permissions(target)
@@ -2330,7 +2333,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
 
         for cleanup_fails in (False, True):
             with self.subTest(cleanup_fails=cleanup_fails), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory).resolve()
+                root = retirement_fixture_root(directory)
                 target = root / "rules"
                 target.write_bytes(b"original")
                 before = snapshot(target)
@@ -2374,7 +2377,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
 
     def test_protected_file_permissions_survive_writes_removal_and_restore(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             sibling = root / "inherited.txt"
             target.write_bytes(b"before")
@@ -2458,12 +2461,19 @@ Set-Acl -LiteralPath $path -AclObject $acl
 
     def test_unprotected_inherited_dacl_survives_a_write(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory) / "metadata-inheritance"
+            root.mkdir()
+            _powershell(
+                _POWERSHELL_ADD_RULE, root, SBTD_SID="S-1-1-0", SBTD_RIGHTS="ReadAttributes", SBTD_TYPE="Allow",
+            )
             target = root / "selected.txt"
             target.write_bytes(b"before")
             before = _retirement_acl_oracle(target)
             self.assertFalse(before["protected"])
             self.assertTrue(before["inherited"])
+            (metadata_access,) = before["inherited_world_allow"]
+            self.assertTrue(metadata_access & 0x80)
+            self.assertEqual(metadata_access & ~0x00120080, 0)
 
             raw = capture_windows_permissions(target)
             approved = _approved_windows_file(target, raw)
@@ -2478,7 +2488,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         import ctypes
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             target = root / "selected.txt"
             target.write_bytes(b"before")
             identity = target.stat()
@@ -2536,7 +2546,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         from sbtd_retirement_permissions import _file_permission_parts, _pack_file_permissions
 
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
+            root = retirement_fixture_root(directory)
             original = root / "selected.txt"
             target = root / "absent.txt"
             original.write_bytes(b"unchanged")
@@ -2584,6 +2594,9 @@ $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text
     protected = [bool]($raw.ControlFlags -band 4096)
     order = @($raw.DiscretionaryAcl | ForEach-Object { $_.AceType.ToString() })
     inherited = [bool]($raw.DiscretionaryAcl | Where-Object { $_.IsInherited } | Select-Object -First 1)
+    inherited_world_allow = @($raw.DiscretionaryAcl | Where-Object {
+        $_.IsInherited -and $_.AceType -eq 'AccessAllowed' -and $_.SecurityIdentifier.Value -eq 'S-1-1-0'
+    } | ForEach-Object { $_.AccessMask })
     fingerprint = [Convert]::ToBase64String($hash)
 } | ConvertTo-Json -Compress))
 """

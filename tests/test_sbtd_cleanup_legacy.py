@@ -23,6 +23,7 @@ from sbtd_migration_files import (
     require_private_directory,
     snapshot,
 )
+from tests.retirement_fixture import retirement_fixture_root
 
 AGENTS_BEFORE_GRAFT = (
     b"<!-- TRELLIS:START -->\nlegacy route\n<!-- TRELLIS:END -->\n\n"
@@ -248,7 +249,7 @@ def _refuse_gitnexus_removal(path, expected, *, scope, **options):
 
 class CleanupLegacyFixture:
     def __init__(self, base: Path) -> None:
-        self.base = base.resolve()
+        self.base = retirement_fixture_root(base)
         self.home = self.base / "home"
         self.vault = self.base / "vault"
         self.skills = self.home / ".agent/skills"
@@ -4674,10 +4675,9 @@ class RetirementArtifactTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_vendor_overlap_blocks_before_execution(self):
         fixture = self.fixture
-        agents = fixture.project / "AGENTS.md"
-        before = agents.read_bytes()
         descriptor = self._fence_evidence()
         (fixture.project / ".trellis").mkdir()
+        before = (snapshot(fixture.project), snapshot(fixture.home))
         execute = mock.Mock()
         with _fake_vendor(execute=execute):
             envelope, code = plan_cleanup_legacy(
@@ -4686,11 +4686,13 @@ class RetirementArtifactTests(unittest.TestCase):
             )
             self.assertEqual((code, envelope["status"]), (2, "blocked"), envelope)
             self.assertIn("Retire the Graft entry separately", envelope["reason"])
+            self.assertEqual((snapshot(fixture.project), snapshot(fixture.home)), before)
+            sealed = snapshot(fixture.base)
             blocked, code = fixture.apply(Path(envelope["cleanup_legacy"]["plan_path"]), envelope["plan_id"])
-            self.assertEqual((code, blocked["status"]), (2, "blocked"))
+            self.assertEqual((code, blocked["status"]), (2, "blocked"), blocked)
+            self.assertEqual(blocked["reason"], envelope["reason"])
+            self.assertEqual(snapshot(fixture.base), sealed)
         execute.assert_not_called()
-        self.assertEqual(agents.read_bytes(), before)
-        self.assertTrue((fixture.project / ".trellis").is_dir())
 
     def test_manifest_deployment_reset_does_not_touch_skill_or_trellis(self):
         from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy

@@ -35,6 +35,7 @@ from sbtd_retirement import (
     retirement_file_bytes,
 )
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
+from tests.retirement_fixture import retirement_fixture_root
 
 
 # Exact fence from v2.2.0-rc.2:sbtd-workflow-onboard/assets/graft-instructions.txt.
@@ -209,7 +210,7 @@ def _configure_operation(target: Path, owner: str, selector: str, result: dict):
 class RetirementProofTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name).resolve()
+        self.root = retirement_fixture_root(self.tmp.name)
         self.vault = require_private_directory(self.root / "vault", create=True)
         self.home = self.root / "home"
         self.home.mkdir()

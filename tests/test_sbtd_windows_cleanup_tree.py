@@ -17,6 +17,7 @@ from onboard_contracts import ContractError
 from sbtd_migration_files import assert_private_file, require_private_directory, snapshot
 from sbtd_retirement_permissions import file_identity
 from sbtd_windows_cleanup_tree import check_original, check_restored, create_original, observe_tree, remove_tree, restore_tree
+from tests.retirement_fixture import retirement_fixture_root
 from tests.test_sbtd_retirement import native_file_acl
 
 
@@ -25,7 +26,7 @@ class WindowsCleanupTreeTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name).resolve()
+        self.base = retirement_fixture_root(temporary.name)
         self.vault = require_private_directory(self.base / "vault", create=True)
         self.original = self.vault / "fresh-original"
         self.target = self.base / ".trellis"
@@ -159,9 +160,12 @@ class WindowsCleanupTreeTests(unittest.TestCase):
             with self.assertRaises(ContractError) as refused:
                 observe_tree(self.target, for_withdrawal=True)
             self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")
-            for permission_evidence in (approved, unsafe):
-                with self.assertRaises(ContractError):
+            for permission_evidence, code in (
+                (approved, "state-conflict"), (unsafe, "windows-staging-privacy-unproven"),
+            ):
+                with self.assertRaises(ContractError) as refused:
                     create_original(self.target, self.original, state, permission_evidence, private_root=self.vault)
+                self.assertEqual(refused.exception.code, code)
             with self.assertRaises(ContractError) as refused:
                 remove_tree(self.target, state, unsafe, before_withdrawal=guard)
             self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")

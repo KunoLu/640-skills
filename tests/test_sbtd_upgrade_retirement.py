@@ -26,6 +26,7 @@ from sbtd_migration_files import (
     require_private_directory,
     snapshot,
 )
+from tests.retirement_fixture import retirement_fixture_root
 
 
 def _runtime(base: Path) -> dict[str, str]:
@@ -504,7 +505,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_preserve_conflict_refuses_before_plan_or_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, _, installed = _codex_retirement_fixture(
-                Path(directory).resolve(), remove_file=True,
+                retirement_fixture_root(directory), remove_file=True,
             )
             saved = sorted(vault.iterdir())
             scope["decisions"] = {str(config): "preserve"}
@@ -518,7 +519,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             skills = base / "skills"
             installed = skills / "sbtd-workflow-onboard"
             project = installed / "Project"
@@ -545,7 +546,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_upgrade_inventory import build_package, skill_md
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             package = build_package(base)
             skills = base / "skills"
             onboard = skills / "sbtd-workflow-onboard"
@@ -581,7 +582,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "symlink fixture")
     def test_upgrade_applies_and_verifies_disjoint_write_with_historical_graph_link(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             project = base / "project"
             project.mkdir()
             retained = base / "retained"
@@ -612,7 +613,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_upgrade_inventory import build_package, skill_md
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             skills = base / "skills"
             skills.mkdir()
             if os.name == "nt":
@@ -658,7 +659,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_skills_only_upgrade_requires_a_selected_host_for_a_live_launcher(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             skills = base / "skills"
             onboard = skills / "sbtd-workflow-onboard"
             launcher = onboard / "scripts" / "sbtd_graft_entry.py"
@@ -729,7 +730,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_selected_omp_alternate_reports_dependency_without_write_authority(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / ".omp"
             active = home / "profiles" / "work" / "agent" / "mcp.json"
             alternate = active.with_name(".mcp.json")
@@ -757,7 +758,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_omp_upgrade_observes_only_enabled_inherited_user_registrations(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / "home"
             skills = home / "skills"
             onboard = skills / "sbtd-workflow-onboard"
@@ -826,7 +827,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_nested_omp_upgrade_binds_current_effective_home_without_guessing_other_accounts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / "home"
             config_home = home / "nested/omp"
             active = config_home / "profiles/work/agent/mcp.json"
@@ -875,7 +876,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_omp_project_overrides_are_applied_to_selected_session_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / "home"
             active = home / ".omp" / "agent" / "mcp.json"
             active.parent.mkdir(parents=True)
@@ -928,7 +929,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_omp_upgrade_guards_only_the_effective_workspace_plugin_registry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / "home"
             config_name = "selected-omp"
             config_home = home / config_name
@@ -969,7 +970,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_codex_only_observes_hooks_under_its_config_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             host = _host(base, base / "home" / ".codex" / "config.toml")
             project = base / "project"
             project.mkdir()
@@ -991,7 +992,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_selected_project_mcp_blocks_nested_launcher_replacement_without_write_authority(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             skills = base / "skills"
             onboard = skills / "sbtd-workflow-onboard"
             launcher = onboard / "archive" / "old-onboard" / "scripts" / "sbtd_graft_entry.py"
@@ -1051,7 +1052,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_upgrade_observes_selected_cursor_config_without_retirement_authority(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             agent = base / ".omp" / "agent" / "mcp.json"
             project = base / "selected"
             cursor = project / ".cursor" / "mcp.json"
@@ -1087,7 +1088,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_upgrade_inventory import build_package, skill_md
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             package = build_package(base)
             skills = base / "skills"
             onboard = skills / "sbtd-workflow-onboard"
@@ -1125,7 +1126,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_upgrade_inventory import build_package, skill_md, skill_names
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             package = build_package(base)
             onboard = base / "skills" / "sbtd-workflow-onboard"
             scope, vault, config, launcher, installed = _codex_retirement_fixture(
@@ -1171,7 +1172,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         schema = json.loads((SCRIPTS.parent / "upgrade.schema.json").read_text(encoding="utf-8"))
         for platform in ("codex", "omp"):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
-                base = Path(directory).resolve()
+                base = retirement_fixture_root(directory)
                 home = base / "host-home"
                 config = home / ("config.toml" if platform == "codex" else "agent/mcp.json")
                 config.parent.mkdir(parents=True)
@@ -1212,7 +1213,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         for remove_file in (False, True):
             with self.subTest(remove_file=remove_file), tempfile.TemporaryDirectory() as directory:
                 scope, vault, config, _, installed = _codex_retirement_fixture(
-                    Path(directory).resolve(), remove_file=remove_file,
+                    retirement_fixture_root(directory), remove_file=remove_file,
                 )
                 plan = sbtd_upgrade.plan_upgrade(scope, vault)
                 original = config.rename(config.with_suffix(".held"))
@@ -1230,7 +1231,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_recovery_refuses_same_bytes_replacement_after_recovery_plan(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, installed = _codex_retirement_fixture(retirement_fixture_root(directory))
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
             self.assertEqual(receipt["status"], "complete")
@@ -1254,7 +1255,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX in-place file edits")
     def test_posix_recovery_does_not_adopt_an_edit_after_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, _ = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, _ = _codex_retirement_fixture(retirement_fixture_root(directory))
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             upgrade = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
             self.assertEqual(upgrade["status"], "complete")
@@ -1284,7 +1285,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
         for phase in ("upgrade", "recovery"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
-                scope, vault, config, _, _ = _codex_retirement_fixture(Path(directory).resolve())
+                scope, vault, config, _, _ = _codex_retirement_fixture(retirement_fixture_root(directory))
                 plan = sbtd_upgrade.plan_upgrade(scope, vault)
                 if phase == "recovery":
                     upgraded = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
@@ -1320,7 +1321,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         for remove_file in (False, True):
             with self.subTest(remove_file=remove_file), tempfile.TemporaryDirectory() as directory:
                 scope, vault, config, _, installed = _codex_retirement_fixture(
-                    Path(directory).resolve(), remove_file=remove_file,
+                    retirement_fixture_root(directory), remove_file=remove_file,
                 )
                 config.chmod(0o640)
                 before = snapshot(vault)
@@ -1381,7 +1382,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
         for phase in ("edit", "restore-edited", "restore-absent"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
-                base = Path(directory).resolve()
+                base = retirement_fixture_root(directory)
                 scope, vault, config, _, _ = _codex_retirement_fixture(
                     base, remove_file=phase == "restore-absent",
                 )
@@ -1446,7 +1447,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         for remove_file in (False, True):
             with self.subTest(remove_file=remove_file), tempfile.TemporaryDirectory() as directory:
                 scope, vault, config, _, installed = _codex_retirement_fixture(
-                    Path(directory).resolve(), remove_file=remove_file,
+                    retirement_fixture_root(directory), remove_file=remove_file,
                 )
                 plan = sbtd_upgrade.plan_upgrade(scope, vault)
                 before = snapshot(vault)
@@ -1500,7 +1501,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_case_alias_receipt_binds_the_canonical_config_cutover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, alias, _, installed = _codex_retirement_fixture(
-                Path(directory).resolve(), remove_file=True, config_name="CONFIG.TOML",
+                retirement_fixture_root(directory), remove_file=True, config_name="CONFIG.TOML",
             )
             config = alias.with_name("config.toml")
             if not config.is_file():
@@ -1527,7 +1528,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows directory short-name alias")
     def test_upgrade_accepts_physical_config_parent_alias(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, original = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, original = _codex_retirement_fixture(retirement_fixture_root(directory))
             buffer = ctypes.create_unicode_buffer(32768)
             length = ctypes.windll.kernel32.GetShortPathNameW(str(config.parent), buffer, len(buffer))
             self.assertLess(length, len(buffer))
@@ -1548,7 +1549,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_upgrade_inventory import build_runtime_package, skill_md, skill_names
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / "home"
             config_home = home / ".omp"
             agent = config_home / "agent"
@@ -1617,7 +1618,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_graph_disclosure_change_does_not_stale_a_retirement_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, installed = _codex_retirement_fixture(base, remove_file=True)
             project = base / "project"
             project.mkdir()
@@ -1637,7 +1638,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_file_removal_does_not_block_sibling_edit_or_scoped_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, original_config = _codex_retirement_fixture(base, remove_file=True)
             agents, retained_rules, original_agents = _project_fence_fixture(scope, vault, base)
             global_rules = base / "global" / "AGENTS.md"
@@ -1675,7 +1676,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_recovery_restores_skill_before_reactivating_host_config(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             onboard = base / "skills" / "sbtd-workflow-onboard"
             scope, vault, config, launcher, installed = _codex_retirement_fixture(
                 base, remove_file=True, onboard=onboard,
@@ -1721,7 +1722,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_recovery_restores_originally_dangling_registration(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, launcher, installed = _codex_retirement_fixture(
-                Path(directory).resolve(), remove_file=True,
+                retirement_fixture_root(directory), remove_file=True,
             )
             launcher.unlink()
             original_mode = stat.S_IMODE(config.stat().st_mode)
@@ -1755,7 +1756,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_retirement import _result, released_codex_hook_groups, released_codex_hooks_bytes
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             vault = require_private_directory(base / "vault", create=True)
             config = base / ".codex/config.toml"
             config.parent.mkdir()
@@ -1790,7 +1791,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_retirement import _result, released_codex_hook_groups, released_codex_hooks_bytes
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             vault = require_private_directory(base / "vault", create=True)
             config = base / ".codex/config.toml"
             config.parent.mkdir()
@@ -1843,7 +1844,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_recovery_rechecks_launcher_without_skill_restore_step(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, launcher, installed = _codex_retirement_fixture(
-                Path(directory).resolve(), remove_file=True,
+                retirement_fixture_root(directory), remove_file=True,
             )
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
@@ -1872,7 +1873,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_recovery_rechecks_originally_absent_launcher_at_publication(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, launcher, installed = _codex_retirement_fixture(
-                Path(directory).resolve(), remove_file=True,
+                retirement_fixture_root(directory), remove_file=True,
             )
             launcher.unlink()
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
@@ -1910,7 +1911,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         for committed in (False, True):
             with self.subTest(committed=committed), tempfile.TemporaryDirectory() as directory:
                 scope, vault, config, launcher, installed = _codex_retirement_fixture(
-                    Path(directory).resolve(), remove_file=True,
+                    retirement_fixture_root(directory), remove_file=True,
                 )
                 if not committed:
                     launcher.unlink()
@@ -1960,7 +1961,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, _, installed = _codex_retirement_fixture(
-                Path(directory).resolve(), remove_file=True,
+                retirement_fixture_root(directory), remove_file=True,
             )
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             upgrade = sbtd_upgrade._apply_upgrade_local(
@@ -2014,7 +2015,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_upgrade_inventory import build_runtime_package, skill_md, skill_names
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             package = build_runtime_package(base)
             onboard = base / "skills/sbtd-workflow-onboard"
             scope, vault, config, launcher, _ = _codex_retirement_fixture(base, remove_file=True, onboard=onboard)
@@ -2060,7 +2061,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_upgrade_inventory import build_package, skill_names, skill_md
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             package = build_package(base)
             onboard = base / "skills" / "sbtd-workflow-onboard"
             scope, vault, config, launcher, installed = _codex_retirement_fixture(
@@ -2123,7 +2124,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_partial_apply_retries_only_with_bound_removed_file_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, installed = _codex_retirement_fixture(base, remove_file=True)
             agents, retained_rules, original_agents = _project_fence_fixture(scope, vault, base)
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
@@ -2207,7 +2208,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         for outcome in ("retry", "remove", "foreign", "disposal"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
                 scope, vault, config, _, installed = _codex_retirement_fixture(
-                    Path(directory).resolve(), remove_file=outcome == "remove",
+                    retirement_fixture_root(directory), remove_file=outcome == "remove",
                 )
                 plan = sbtd_upgrade.plan_upgrade(scope, vault)
                 release = native._release_removal_holder
@@ -2290,7 +2291,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
     def test_interrupted_posix_retirement_without_completion_stays_unproven(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, installed = _codex_retirement_fixture(retirement_fixture_root(directory))
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             save = sbtd_upgrade._save_once
 
@@ -2343,7 +2344,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_verify_rejects_a_plan_omitting_a_disclosed_retirement(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, installed = _codex_retirement_fixture(base)
             global_rules = base / "AGENTS.md"
             scope["agents_targets"] = [str(global_rules)]
@@ -2368,7 +2369,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_verify_reports_reappeared_registration_and_independent_targets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, installed = _codex_retirement_fixture(base, remove_file=True)
             changed = base / "changed" / "AGENTS.md"
             unchanged = base / "unchanged" / "AGENTS.md"
@@ -2403,7 +2404,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from sbtd_migration_files import _hash_stream
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, _ = _codex_retirement_fixture(base)
             rules = base / "global/AGENTS.md"
             scope["agents_targets"] = [str(rules)]
@@ -2437,7 +2438,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from sbtd_upgrade_cli import run_upgrade
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, original = _codex_retirement_fixture(base)
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             plan_path = base / "plan.json"
@@ -2486,7 +2487,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_verify_reports_config_directory_and_independent_targets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, _, _ = _codex_retirement_fixture(base)
             valid_config = base / "healthy" / "config.toml"
             valid_config.parent.mkdir()
@@ -2541,7 +2542,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from sbtd_retirement import _read_bytes
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, good_config, _, _ = _codex_retirement_fixture(base / "healthy")
             bad_config = base / "unreadable/config.toml"
             bad_config.parent.mkdir()
@@ -2601,7 +2602,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
     def test_verify_nonactive_omp_profile_and_isolate_malformed_domain(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / "home"
             scope, vault, codex, _, installed = _codex_retirement_fixture(home)
             project = base / "project"
@@ -2667,7 +2668,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "symlink fixture")
     def test_verify_uses_explicit_omp_profile_before_ambient_agent_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             home = base / "home"
             scope, vault, codex, _, _ = _codex_retirement_fixture(home)
             codex.unlink()
@@ -2701,7 +2702,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX sealed file ownership")
     def test_posix_retirement_refuses_a_mode_only_plan_without_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, installed = _codex_retirement_fixture(retirement_fixture_root(directory))
             previous = sbtd_upgrade.plan_upgrade(scope, vault)
             payload = previous["payload"]
             (resource,) = payload["resources"]
@@ -2722,7 +2723,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         for remove_file in (False, True):
             with self.subTest(remove_file=remove_file), tempfile.TemporaryDirectory() as directory:
                 scope, vault, config, _, installed = _codex_retirement_fixture(
-                    Path(directory).resolve(), remove_file=remove_file,
+                    retirement_fixture_root(directory), remove_file=remove_file,
                 )
                 default = config.lstat()
                 gid = next((gid for gid in os.getgroups() if gid != default.st_gid), None)
@@ -2761,7 +2762,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         import jsonschema
 
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             scope, vault, config, launcher, installed = _codex_retirement_fixture(base)
             mode = format(stat.S_IMODE(config.stat().st_mode), "04o")
 
@@ -2819,7 +2820,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_scoped_remove_recovery_refuses_foreign_recreation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, config, _, installed = _codex_retirement_fixture(
-                Path(directory).resolve(), remove_file=True,
+                retirement_fixture_root(directory), remove_file=True,
             )
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             (resource,) = plan["payload"]["resources"]
@@ -2896,7 +2897,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_partial_recovery_restores_only_completed_retirement_and_rechecks_drift(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             plan, receipt, (completed, original), (unfinished, _, untouched), _ = self._partial_retirement(
-                Path(directory).resolve(),
+                retirement_fixture_root(directory),
             )
             retired = completed.read_bytes()
             self.assertNotIn(b"sbtd-graft", retired)
@@ -2925,7 +2926,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_partial_recovery_rejects_changed_and_new_retirement_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             plan, receipt, (completed, _), (unfinished, launcher, untouched), (new_target, new_bytes) = (
-                self._partial_retirement(Path(directory).resolve())
+                self._partial_retirement(retirement_fixture_root(directory))
             )
             payload = plan["payload"]
             scope, vault = payload["scope"], payload["backup_root"]
@@ -2967,7 +2968,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         import jsonschema
 
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, original = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, original = _codex_retirement_fixture(retirement_fixture_root(directory))
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             self.assertTrue(plan["payload"].pop("graftRetirement")["candidates"])
             plan["plan_id"] = sbtd_upgrade._digest(plan["payload"])
@@ -2985,7 +2986,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         from tests.test_sbtd_retirement import native_file_acl
 
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, installed = _codex_retirement_fixture(retirement_fixture_root(directory))
             acl = native_file_acl(config, world_rights="ReadData")
             before = snapshot(vault)
             with self.assertRaises(ContractError) as refused:
@@ -3000,7 +3001,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         import sbtd_retirement_permissions as native
 
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, installed = _codex_retirement_fixture(Path(directory).resolve())
+            scope, vault, config, _, installed = _codex_retirement_fixture(retirement_fixture_root(directory))
             _set_windows_fixture_acl(config)
             original_identity = native.file_identity(config)
             original_acl = native.capture(config)
@@ -3056,7 +3057,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
         for action in ("edit", "remove-file"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
                 scope, vault, config, _, installed = _codex_retirement_fixture(
-                    Path(directory).resolve(), remove_file=action == "remove-file",
+                    retirement_fixture_root(directory), remove_file=action == "remove-file",
                 )
                 subprocess.run(["attrib.exe", "+H", str(config)], check=True, capture_output=True, timeout=10)
                 default_acl = _windows_acl_fingerprint(config)
