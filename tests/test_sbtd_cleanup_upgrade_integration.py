@@ -399,6 +399,118 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             self.assertEqual(journal.read_bytes(), original)
             self.assertEqual(list(vault.iterdir()), [journal])
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows cutover")
+    def test_windows_transition_journal_compensates_or_retains_on_cutover_failure(self) -> None:
+        import sbtd_retirement_permissions as permissions
+        from sbtd_cleanup_upgrade import cleanup_transition_gate, cleanup_transition_state, set_cleanup_transition_state
+        from sbtd_migration_files import RetainedObjectError
+
+        manifest_id = "1" * 64
+        pending = {"status": "pending", "transition_id": "2" * 64}
+        ready = {"status": "ready", "cleanup_hash": "3" * 64}
+        rename, delete = permissions._rename_handle, permissions._delete_handle
+        for failure in ("publication", "occupied", "disposal"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as raw:
+                vault = self._windows_transition_vault(retirement_fixture_root(raw))
+                occupant = vault / "fixture-occupant.json"
+                foreign = {"fixture": "occupied"}
+                if failure == "occupied":
+                    save_document(occupant, foreign, private_root=vault)
+                    occupant_id = permissions.file_identity(occupant)
+                attempted_publication = False
+                with cleanup_transition_gate(vault, manifest_id):
+                    journal, absent, _ = cleanup_transition_state(vault, manifest_id)
+                    pinned = set_cleanup_transition_state(journal, absent, manifest_id, **pending)
+                    original = journal.read_bytes()
+                    original_id = permissions.file_identity(journal)
+
+                    def rename_with_fixture_refusal(handle, destination):
+                        nonlocal attempted_publication
+                        if destination == journal and not attempted_publication:
+                            # Inject only at an already vacant, disposable destination.
+                            self.assertFalse(journal.exists())
+                            attempted_publication = True
+                            if failure == "publication":
+                                raise OSError("fixture publication refusal")
+                            if failure == "occupied":
+                                occupant.rename(journal)
+                        rename(handle, destination)
+
+                    def delete_with_fixture_refusal(handle, *, read_only):
+                        if failure == "disposal":
+                            raise OSError("fixture disposition refusal")
+                        delete(handle, read_only=read_only)
+
+                    with (
+                        mock.patch.object(permissions, "_rename_handle", side_effect=rename_with_fixture_refusal),
+                        mock.patch.object(permissions, "_delete_handle", side_effect=delete_with_fixture_refusal),
+                        self.assertRaises(ContractError) as caught,
+                    ):
+                        set_cleanup_transition_state(journal, pinned, manifest_id, **ready)
+
+                if failure == "publication":
+                    self.assertEqual(caught.exception.code, "write-failed")
+                    self.assertEqual(cleanup_transition_state(vault, manifest_id)[1:], (
+                        pinned, {"manifest_id": manifest_id, **pending},
+                    ))
+                    self.assertEqual(permissions.file_identity(journal), original_id)
+                    self.assertEqual(list(vault.iterdir()), [journal])
+                    continue
+
+                self.assertIsInstance(caught.exception, RetainedObjectError)
+                held = journal.with_name(journal.name + ".original")
+                self.assertEqual(caught.exception.retained_refs, [{"path": str(held), "state": pinned}])
+                self.assertEqual(held.read_bytes(), original)
+                self.assertEqual(permissions.file_identity(held), original_id)
+                assert_private_file(held)
+                self.assertEqual(set(vault.iterdir()), {journal, held})
+                with self.assertRaises(RetainedObjectError):
+                    cleanup_transition_state(vault, manifest_id)
+                if failure == "occupied":
+                    self.assertEqual(journal.read_bytes(), canonical_json_bytes(foreign))
+                    self.assertEqual(permissions.file_identity(journal), occupant_id)
+                    journal.rename(occupant)
+                    self.assertFalse(journal.exists())
+                    with self.assertRaises(RetainedObjectError):
+                        cleanup_transition_state(vault, manifest_id)
+                    # Even a caller that skips the reader must not treat this as a first write.
+                    with (
+                        cleanup_transition_gate(vault, manifest_id),
+                        self.assertRaisesRegex(RetainedObjectError, r"preserve .*\.original sibling and reconcile"),
+                    ):
+                        set_cleanup_transition_state(journal, absent, manifest_id, **ready)
+                    self.assertEqual(set(vault.iterdir()), {occupant, held})
+                else:
+                    self.assertEqual(journal.read_bytes(), canonical_json_bytes({"manifest_id": manifest_id, **ready}))
+                    assert_private_file(journal)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows exclusive staging")
+    def test_windows_transition_journal_preserves_occupied_stage_name(self) -> None:
+        import sbtd_migration_files as files
+        from sbtd_cleanup_upgrade import cleanup_transition_gate, cleanup_transition_state, set_cleanup_transition_state
+
+        with tempfile.TemporaryDirectory() as raw:
+            vault = self._windows_transition_vault(retirement_fixture_root(raw))
+            manifest_id = "1" * 64
+            pending = {"status": "pending", "transition_id": "2" * 64}
+            token = "a" * 32
+            foreign = vault / (".sbtd-migration-" + token)
+            foreign_ref = save_document(foreign, {"fixture": "foreign stage"}, private_root=vault)
+            with cleanup_transition_gate(vault, manifest_id):
+                journal, absent, _ = cleanup_transition_state(vault, manifest_id)
+                pinned = set_cleanup_transition_state(journal, absent, manifest_id, **pending)
+                with (
+                    mock.patch.object(files.secrets, "token_hex", return_value=token),
+                    self.assertRaises(ContractError) as caught,
+                ):
+                    set_cleanup_transition_state(journal, pinned, manifest_id, status="ready", cleanup_hash="3" * 64)
+            self.assertEqual(caught.exception.code, "state-conflict")
+            self.assertEqual(cleanup_transition_state(vault, manifest_id)[1:], (
+                pinned, {"manifest_id": manifest_id, **pending},
+            ))
+            self.assertEqual(snapshot(foreign), foreign_ref["state"])
+            self.assertEqual(set(vault.iterdir()), {journal, foreign})
+
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
         check_no_touch: bool = False, check_windows_privacy: bool = False,

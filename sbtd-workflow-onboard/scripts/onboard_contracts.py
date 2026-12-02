@@ -2466,6 +2466,13 @@ def validate_document(value: Any, kind: str, *, for_execution: bool = False) -> 
                 "manifest_id", "apply_id", "verification_id", "previous_receipt_id", "upgrade_context",
             )) or record["deployment_evidence_hash"] != transition["evidence"]["deployment_evidence"]["state"]["checksum"]:
                 _fail("binding-violation", "cleanup receipt does not match its confirmed transition")
+            effect_ids = {effect["resource_id"] for effect in transition["effects"]}
+            results = chain(
+                record["shared_results"],
+                (result for project in record["projects"] for result in project["private_results"]),
+            )
+            if any(result["resource_id"] not in effect_ids for result in results):
+                _fail("binding-violation", "cleanup result has no confirmed transition effect")
     elif kind == "cleanup_transition":
         _check_cleanup_transition(record)
     elif kind == "verification":

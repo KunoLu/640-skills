@@ -382,6 +382,8 @@ Already aligned project rules can remain untouched under exact-template evidence
 
 Ordinary RC upgrades use content comparison and native receipts, not a new local lineage signature. After one Onboard replacement, a verified original migration can bind `--upgrade-plan`, `--upgrade-receipt` and the intact old package. If the old verification listed that package as retained, preview its replacement and confirm the transition separately. Only a version 2 cleanup receipt can authorize the inverse of those non-Graft cleanup writes. Neither version authorizes a followup or restores the old deployment. Proven unrelated discovery-input drift may remain untouched; unrelated retained assets, targets, profiles, tools, vendor footprints and provenance must still match. See [upgrade-backed batch cleanup](sbtd-workflow-onboard/REFERENCE.md#upgrade-backed-batch-cleanup).
 
+If a Windows cleanup journal update stops with a retained original, keep that original and the file now at the journal path, if any. Do not force a retry by removing either file.
+
 On Linux, rc.3 does not issue a v2 directory-cleanup confirmation. The ordinary filesystem API can hide extended attributes, so a byte copy cannot prove the original is restorable. Keep the directory and private evidence. This restriction does not change v1 cleanup.
 
 Standalone retirement on Linux also leaves registration files with an extended POSIX access ACL untouched. Their mode bits alone cannot preserve named grants. This is a file check, not a ban on retiring ordinary files.

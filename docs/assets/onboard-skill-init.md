@@ -23,18 +23,21 @@ flowchart TD
   wantProjAgents --> earlyCheck[完整只读 check-projects, 尊重 AGENTS 选择]
   earlyCheck --> earlySafe{所有所选项目允许安装?}
   earlySafe -->|否| earlyBlock[报告逐项目冲突, 不执行任何安装或配置写入]
-  earlySafe -->|是| cliGate
+  earlySafe -->|是| earlyPlan["展示所选平台和项目的只读计划：plan --action init"]
+  earlyPlan --> retirementGate{退役范围与安装目标均可安全处理？}
+  retirementGate -->|否| earlyBlock
+  retirementGate -->|是| preflight[检查 MCP 写入范围、本地工具与 Skills]
+  preflight --> cliGate
   cliGate["check-agent-cli --platform 唯一平台"] --> cliOk{该平台 version 命令通过?}
   cliOk -->|是| skipCli[already-installed: 不重装]
   cliOk -->|否| npmForCli{npm 可用?}
   npmForCli -->|否| ensureNpm[ensure-npm 后再装 Agent CLI]
   npmForCli -->|是| installCli[按平台安装官方全局包并复验]
-  skipCli --> preflight
+  skipCli --> plan
   ensureNpm --> installCli
-  installCli --> preflight[check: 本地工具与 Skills]
-  preflight --> plan[输出 plan --json 后需用户确认]
+  installCli --> plan["按最终选项再次展示 init 计划，等待确认"]
   plan --> confirm{确认执行 init --yes?}
-  confirm -->|否| abort[不写文件]
+  confirm -->|否| abort[不执行后续 init 写入]
   confirm -->|是| stateCheck[Python 检查所有所选项目状态及安装目标]
   stateCheck --> stateOk{状态及目标允许写入?}
   stateOk -->|否| stateBlock[逐项目报告原因与下一步, Python 零安装写入]

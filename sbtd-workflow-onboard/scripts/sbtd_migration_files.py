@@ -89,10 +89,12 @@ CreatedEntry = tuple[Path, str, str | None]
 class RetainedObjectError(ContractError):
     """A failed cutover retained an unexpected object, not a trusted backup."""
 
+    _message = "a cutover needs explicit reconciliation of its recorded retained paths"
+
     def __init__(self, path: Path, *other_paths: Path) -> None:
         super().__init__(
             "foreign-content-conflict",
-            "a cutover needs explicit reconciliation of its recorded retained paths",
+            self._message,
             exit_code=5,
         )
         self.retained_refs: list[dict[str, Any]] = []
@@ -856,22 +858,26 @@ def _win32_acl_private(handle: int, me: Any, trusted: list[Any], *, protected: b
             api.LocalFree(descriptor)
 
 
+def _private_windows_file_acl_proven(handle: int) -> bool:
+    try:
+        with _retirement_permissions._current_user_sid() as me, _win32_well_known_sids() as trusted:
+            return _win32_acl_private(handle, me, trusted)
+    except (ContractError,) + _WIN32_FAILURES:
+        return False
+
+
 @contextlib.contextmanager
-def _open_private_windows_file(path: Path, *, read_bytes: bool = False) -> Iterator[int]:
-    """Prove file privacy on the handle used for any subsequent read."""
+def _open_private_windows_file(
+    path: Path, access: int = 0, *, share: int = _FILE_SHARE_ALL,
+) -> Iterator[tuple[int, int]]:
+    """Prove file privacy on the handle used for reads or guarded withdrawal."""
     target = _canonical(path)
-    access = _retirement_permissions._READ_DATA if read_bytes else 0
-    share = _FILE_SHARE_READ if read_bytes else _FILE_SHARE_ALL
     proven = False
     try:
-        with (
-            _retirement_permissions._file(target, access, share=share) as (handle, fd),
-            _retirement_permissions._current_user_sid() as me,
-            _win32_well_known_sids() as trusted,
-        ):
-            proven = _win32_acl_private(handle, me, trusted)
+        with _retirement_permissions._file(target, access, share=share) as (handle, fd):
+            proven = _private_windows_file_acl_proven(handle)
             if proven:
-                yield fd
+                yield handle, fd
                 return
     except (ContractError,) + _WIN32_FAILURES:
         if proven:
@@ -885,11 +891,29 @@ def assert_private_file(path: Path) -> None:
         pass
 
 
+class _RetainedWindowsJournalError(RetainedObjectError):
+    _message = "preserve the private Windows journal's .original sibling and reconcile it with any live checkpoint before retrying"
+
+
+def _require_empty_windows_original_slot(target: Path) -> Path:
+    # A crash can leave the original here even when the journal name is absent.
+    held = target.with_name(target.name + ".original")
+    if _lstat(held) is not None:
+        raise _RetainedWindowsJournalError(held)
+    return held
+
+
 def _read_private_windows_file(path: Path) -> bytes | None:
-    if _lstat(_canonical(path)) is None:
+    present = _lstat(_canonical(path)) is not None
+    _require_empty_windows_original_slot(path)
+    if not present:
         return None
     try:
-        with _open_private_windows_file(path, read_bytes=True) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+        with (
+            _open_private_windows_file(path, _retirement_permissions._READ_DATA, share=_FILE_SHARE_READ) as (_, fd),
+            os.fdopen(fd, "rb", closefd=False) as stream,
+        ):
+            _require_empty_windows_original_slot(path)
             return stream.read()
     except OSError:
         _fail("read-failed", "Windows evidence file cannot be read safely")
@@ -2451,7 +2475,9 @@ def _save_private_windows_file(
 ) -> dict[str, Any]:
     """Publish verified bytes on a protected handle; immutable by default.
 
-    Expected-state replacement requires the caller's private writer lock.
+    Expected-state writes require the caller's private writer lock. The two
+    renames are not a single transaction; an interrupted cutover leaves the
+    original in the reserved sibling until explicit reconciliation.
     """
     if os.name != "nt":
         _fail("privacy-unproven", "native Windows file privacy is unavailable")
@@ -2460,41 +2486,72 @@ def _save_private_windows_file(
         _fail("invalid-argument", "a private Windows file cannot replace a directory")
     replace = before["type"] == "file"
 
-    def check_target() -> None:
-        require_private_directory(target.parent)
-        present = _lstat(_canonical(target)) is not None
-        if replace and present:
-            with _open_private_windows_file(target, read_bytes=True) as fd:
-                if _windows_handle_checksum(fd) == before["checksum"]:
-                    return
-        elif not replace and not present:
-            return
-        _fail("state-conflict", "the private Windows write target changed")
-
-    checksum = _bytes_checksum(payload)
-    stage = target.with_name(".sbtd-migration-" + secrets.token_hex(16))
+    permissions = _retirement_permissions
+    destination = _canonical(target)
+    held = None
+    if expected is not None:
+        require_private_directory(destination.parent)
+        held = _require_empty_windows_original_slot(destination)
+        if (_lstat(destination) is not None) != replace:
+            _fail("state-conflict", "the private Windows write target changed")
+    guard = (
+        _open_private_windows_file(destination, permissions._READ_DATA | permissions._DELETE, share=0)
+        if replace else contextlib.nullcontext()
+    )
+    withdrawn = None
     try:
-        if expected is not None:
-            check_target()
-        with _create_private_windows_file(stage) as (handle, fd):
-            with os.fdopen(fd, "wb", closefd=False) as stream:
-                if stream.write(payload) != len(payload):
-                    _fail("write-failed", "the private Windows file write was incomplete")
-                stream.flush()
-                os.fsync(fd)
-            if _windows_handle_checksum(fd) != checksum:
-                _fail("preservation-failed", "the private Windows file differs on readback", exit_code=3)
-            destination = _canonical(target)
-            if expected is not None:
-                check_target()
-            if replace:
-                _retirement_permissions._rename_handle(handle, destination, replace=True)
-            else:
-                _retirement_permissions._rename_handle(handle, destination)
-    except FileExistsError:
-        _fail("state-conflict", "the private Windows file name is occupied and was preserved")
-    except OSError:
-        _fail("write-failed", "the private Windows file could not be saved")
+        with guard as original:
+            if original is not None and _windows_handle_checksum(original[1]) != before["checksum"]:
+                _fail("state-conflict", "the private Windows write target changed")
+            checksum = _bytes_checksum(payload)
+            stage = destination.with_name(".sbtd-migration-" + secrets.token_hex(16))
+            with _create_private_windows_file(stage) as (handle, fd):
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    if stream.write(payload) != len(payload):
+                        _fail("write-failed", "the private Windows file write was incomplete")
+                    stream.flush()
+                    os.fsync(fd)
+                if _windows_handle_checksum(fd) != checksum:
+                    _fail("preservation-failed", "the private Windows file differs on readback", exit_code=3)
+                if expected is not None:
+                    require_private_directory(destination.parent)
+                    _require_empty_windows_original_slot(destination)
+                if original is not None:
+                    assert held is not None
+                    if not _private_windows_file_acl_proven(original[0]):
+                        _fail("privacy-unproven", "the private Windows write target is no longer proven private")
+                    if not os.fstat(original[1]).st_mode & stat.S_IWUSR:
+                        _fail("write-failed", "the private Windows write target is read-only")
+                    permissions._rename_handle(original[0], held)
+                    withdrawn = held
+                try:
+                    permissions._rename_handle(handle, destination)
+                except BaseException:
+                    if original is not None:
+                        try:
+                            permissions._rename_handle(original[0], destination)
+                        except OSError:
+                            pass  # Keep the original under its reserved name.
+                        else:
+                            withdrawn = None
+                    raise
+            # Once published, candidate cleanup must not run on disposal failure.
+            if original is not None:
+                if not _private_windows_file_acl_proven(original[0]):
+                    _fail("privacy-unproven", "the withdrawn Windows original is no longer proven private")
+                permissions._delete_handle(original[0], read_only=False)
+                withdrawn = None
+    except BaseException as error:
+        if withdrawn is not None:
+            retained = _RetainedWindowsJournalError(withdrawn)
+            if isinstance(error, RetainedObjectError):
+                retained.retained_refs.extend(error.retained_refs)
+            raise retained from None
+        if isinstance(error, FileExistsError):
+            _fail("state-conflict", "the private Windows file name is occupied and was preserved")
+        if isinstance(error, OSError):
+            _fail("write-failed", "the private Windows file could not be saved")
+        raise
     return {"path": str(target), "state": {"type": "file", "checksum": checksum}}
 
 

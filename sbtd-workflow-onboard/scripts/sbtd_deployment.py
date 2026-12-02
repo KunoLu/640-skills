@@ -255,6 +255,7 @@ def _declare_approved_agents(
     private: dict[str, list[dict[str, Any]]],
     *,
     check_live: bool,
+    live_candidate_roots: set[str] | None,
 ) -> Mapping[str, Any]:
     """Seal approvals and return the authenticated original project declarations."""
     if payload.get("followup") is not None:
@@ -265,7 +266,9 @@ def _declare_approved_agents(
         project_approved_body,
     )
 
-    origin, bodies = approved_agents_provenance({"payload": payload})
+    origin, bodies = approved_agents_provenance(
+        {"payload": payload}, live_candidate_roots=live_candidate_roots,
+    )
     if not bodies:
         return origin["payload"]
     projects = {project["root"]: project for project in payload["projects"]}
@@ -397,7 +400,10 @@ def _declare_project_agents(
     applied: Mapping[str, Mapping[str, Any]] | None = None,
     projects: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    origin = _declare_approved_agents(payload, private, check_live=check_live)
+    origin = _declare_approved_agents(
+        payload, private, check_live=check_live,
+        live_candidate_roots=None if projects is None else {project["root"] for project in projects},
+    )
     from sbtd_migration_plan import _operation, _project_template_reference, _state_requirement
 
     inherited = {

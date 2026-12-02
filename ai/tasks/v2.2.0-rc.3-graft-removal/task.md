@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T15:12:25.839661+08:00"
+updated_at: "2026-12-02T17:16:46.516137+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -353,3 +353,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T14:59:54.275336+08:00 | blocked | checking | 用户仅授权修复 96c8caf 的五个 Windows 原生失败，不放宽权限检查。 | CI 46824188251 的四个 Windows 分片；同一新候选 CI 全绿后一次完整内审。 |
 | 2026-12-02T15:00:07.515491+08:00 | checking | in-progress | OMP：开始原生 Windows 双根清理、两项 smoke 及两项 split-index 失败的定点修正。 | 保留逐字节、文件访问权限、私有 vault 和真实 Git 索引断言；不执行真实宿主或退役。 |
 | 2026-12-02T15:12:25.839661+08:00 | in-progress | checking | OMP：完成 96c8caf 的五项 Windows 定点修正；冻结候选等待原生 CI。 | smoke 在创建子 HOME 时证明私密，保留启动前拒绝与 Markdown 阶段拒绝两条断言。split-index 夹具在创建时保护 vault/证据及隔离路径；真实 Git 不变。双根测试保留每份规则的精确字节，结束标记自带行终止符。macOS 原生 pytest 44 passed、9 skipped、14 subtests passed，Ruff 通过；Windows 发现 681 项，不等于原生通过。reports/unit-t3-five-windows-20261202T151040.xml/md。新候选 13/13 后一次完整内审。 |
+| 2026-12-02T16:52:36.402657+08:00 | checking | blocked | OMP：完成 4d102a8 一次完整内审；五项 Windows 失败全部关闭，但仍有 4 P2，CHANGES_REQUESTED，达到本轮授权上限。 | CI 46830781662 首次 13/13，五项原失败在 Windows 逐例 passed，四读十写匹配。16 组覆盖 145 个变更文件。原四项 P1 全部关闭，无新 P1。仍有 Windows 日志替换竞态、部分部署回执依赖失败兄弟候选、v2 cleanup 接受计划外结果或报 KeyError、init 手册顺序。两项新增，两项既往部分关闭。见 reports/omp-review-4d102a8.txt/md；未追加修改，未交 agy 或合入。 |
+| 2026-12-02T16:58:06.352848+08:00 | blocked | checking | 用户确认仅处理 4d102a8 剩余四项 P2，限一轮修复、一次完整复审。 | reports/omp-review-4d102a8.txt；保持既有授权及同 SHA 13/13 门禁。 |
+| 2026-12-02T16:58:20.085511+08:00 | checking | in-progress | OMP：开始 Windows 日志替换、部分部署候选复核、v2 回执资源范围与 init 手册顺序返修。 | 保留私密性、并发原件和所有者写入、全批结构、成功项依赖及 v1 兼容；不执行真实宿主或迁移。 |
+| 2026-12-02T17:16:46.516137+08:00 | in-progress | checking | OMP：完成 4d102a8 的四项 P2 返修及定点验收，冻结候选。 | Windows 以验证过的句柄撤走旧日志，仅发布到空名；无法安全补偿则保留原件。部分成功仅回读成功项目及依赖的批准候选，仍校验全批结构；v2 私有和共享结果均须属于已确认的 effects；init 图在 CLI 修复前经过预览及退役检查。macOS pytest 42 passed、6 skipped、45 subtests passed；Ruff 和双语说明／安装器顺序核对通过；Windows 684 项发现，两个新增用例设为原生必跑。reports/unit-t3-four-p2-20261202T171232.xml/md；新候选 CI 13/13 后一次完整内审。 |

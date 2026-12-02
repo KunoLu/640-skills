@@ -705,6 +705,8 @@ python <installed-onboard.py> migration --phase cleanup --manifest <manifest> --
 
 The preview returns exit code 2 until confirmed. Inspect it in private storage. The previous package must match the original retained tree, and the installed package must match the exact upgrade outcome. Use `python -B` when invoking the installed CLI so incidental Python caches do not change the measured package. A retry must name the latest private `cleanup-<id>.json`; an interrupted or unverifiable checkpoint is not consent to repeat the write.
 
+On Windows, an interrupted journal update can leave its original beside the journal. If this happens, stop and preserve both the retained original and anything now at the journal path. A missing journal name is not proof of a first run. Reconcile the evidence before attempting another write; do not delete or rename a file to force a retry.
+
 Version 2 can carry separately sealed legacy Skill directory removals and the exact `.trellis` tree removal. A vendor-side effect such as pruning another directory has no independently bound migration resource to restore. If the preview reports such an effect, it supplies no transition ID: preserve the tree and private evidence. This does not change version 1 vendor behavior.
 
 The transition preview binds permissions at cleanup time for the selected tree and its members. A file can have the old bytes but different access permissions since migration apply. Recovery uses the fresh private original from **this cleanup**, not the earlier apply backup. If the current account cannot prove it can restore the recorded permissions without elevation, preserve the live tree. Never grant the original tree's access rights to files in the private evidence store.
@@ -1148,3 +1150,6 @@ python scripts/onboard.py recovery --phase apply \
 | 只读 Git 盘点 | Given 选定工作树使用 split index；When 绑定的部署、调和或核验读取跟踪状态；Then 不修改真实索引或共享索引的时间戳，Windows 临时副本写入前须私密 |
 | 部分部署与调和 | Given 一项部署失败但其他项目已写入；When 发布回执；Then 只认领有证据的成功项及共享依赖，不以局部成功替代完整的调和或验证 |
 | 存档观察 | Given 旧项目绑定空平台列表但后来出现新宿主目录；When 只读 D7 核验；Then 不将新目录纳入旧范围，继续独立资源的核验，不授权新部署 |
+| Windows 转换日志的并发修改 | Given 已有私有日志即将更新；When 现场已变化或目标名被其他写入者占用；Then 不覆盖新内容，保留可核对的原件，不宣称更新成功 |
+| 部分部署的批准候选 | Given 批次中有失败项目且其独立批准文件已漂移；When 为成功项目发布回执；Then 仍验证全批结构，仅复核成功项目及其依赖的实时证据；共享或成功项的证据不符仍阻断 |
+| 第 2 版清理结果范围 | Given 回执列出不属于已确认转换的资源；When 校验成功或未解决的结果；Then 以受控契约错误拒绝，不把该资源纳入恢复或排除项 |

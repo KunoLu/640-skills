@@ -101,13 +101,14 @@ class _Batch:
             **kwargs,
         )
 
-    def apply(self, manifest, name, *, pretty=False):
+    def apply(self, manifest, name, *, pretty=False, routing_approvals=None):
         manifest_path = self.evidence / f"{name}.json"
         save_document(manifest_path, manifest, private_root=self.evidence)
         if pretty:
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         applied, code = apply_migration(
-            manifest_path, confirmed=True, no_routing_approvals=True
+            manifest_path, confirmed=True, routing_approvals=routing_approvals,
+            no_routing_approvals=routing_approvals is None,
         )
         if code != 0:
             raise AssertionError(applied)
@@ -1329,6 +1330,114 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     shared = _result_index(saved)[rules["resource_id"]]
                     self.assertIn(rules["operation_id"], accepted["shared_operation_ids"])
                     self.assertEqual((shared["status"], shared["after"]), ("succeeded", snapshot(shared_rules)))
+
+    def test_deployment_receipt_scopes_live_approved_candidate_checks_to_successes(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from sbtd_deployment import run_completed_smokes
+        from sbtd_deployment_smoke import run_project_smoke
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+        from tests.test_sbtd_migration_plan import _sign_existing_approval
+
+        _focused_installation_templates(self)
+        pause = (SCRIPTS.parent / "assets" / "migration-paused-agents.txt").read_bytes()
+        for successor, changed, partial in (
+            (False, "sibling", True),
+            (True, "sibling", True),
+            (False, "successful", True),
+            (True, "shared", True),
+            (True, "predecessor", True),
+            (False, "approval", True),
+            (False, "sibling", False),
+        ):
+            with (
+                self.subTest(successor=successor, changed=changed, partial=partial),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                base = Path(directory).resolve()
+                batch = _Batch(base)
+                sibling = legacy_project(base, "sibling")
+                roots = [batch.root, sibling]
+                targets = {
+                    "successful": ("demo-project", batch.agents),
+                    "sibling": ("demo-project", sibling / "AGENTS.md"),
+                }
+                if successor:
+                    shared = batch.codex / "AGENTS.md"
+                    shared.parent.mkdir()
+                    shared.write_bytes(b"# Synthetic shared routing\n")
+                    targets["shared"] = ("codex-global", shared)
+                approval = batch.vault / "routing-approvals.json"
+                paths = {"approval": approval}
+                items = []
+                for label, (role, target) in targets.items():
+                    candidate = paths[label] = batch.vault / f"{label}.md"
+                    candidate.write_bytes(pause + b"\n" + f"# {label} fixture rules\n".encode())
+                    items.append({
+                        "role": role, "target_path": str(target), "before": snapshot(target),
+                        "candidate_ref": {"path": str(candidate), "state": snapshot(candidate)},
+                        "basis": "synthetic custodian approval",
+                    })
+                signer = Ed25519PrivateKey.generate()
+                approval.write_bytes(canonical_json_bytes({"schema_version": 1, "items": items}))
+                _sign_existing_approval(approval, signer)
+                mode = "init" if successor else "init-projects"
+                output = batch.evidence / "deployment.json"
+
+                def fail_sibling_smoke(root, *args, **kwargs):
+                    if partial and root == sibling:
+                        (sibling / ".trellis/workspace/dev01/journal-1.md").write_bytes(b"Fixture revision.\n")
+                    return run_project_smoke(root, *args, **kwargs)
+
+                def revise_after_smokes(*args, **kwargs):
+                    reports, failed = run_completed_smokes(*args, **kwargs)
+                    self.assertEqual(failed, {str(sibling)} if partial else set())
+                    self.assertEqual(set(reports), {str(batch.root)} if partial else set(map(str, roots)))
+                    paths[changed].write_bytes(paths[changed].read_bytes() + b"\n")
+                    return reports, failed
+
+                with (
+                    mock.patch.dict(os.environ, batch.environment),
+                    mock.patch("sbtd_migration_plan._routing_approval_public_key", return_value=signer.public_key()),
+                ):
+                    versions = runtime_versions()
+                    original = plan_migration(
+                        roots, batch.vault, "fixture", None, routing_approvals=approval,
+                        tool_versions=versions, deployment_mode=None if successor else mode,
+                    )
+                    manifest_path, apply_path = batch.apply(original, "original", routing_approvals=approval)
+                    if successor:
+                        paths["predecessor"] = apply_path
+                        manifest = plan_migration(
+                            roots, batch.vault, "fixture", None, tool_versions=versions,
+                            deployment_mode=mode, successor_manifest=manifest_path, successor_apply_receipt=apply_path,
+                        )
+                        manifest_path, apply_path = batch.apply(manifest, "successor")
+                    context = load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None,
+                        mode=mode, roots=roots, hooks_authorized=False,
+                    )
+                    with (
+                        mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=fail_sibling_smoke),
+                        mock.patch("sbtd_deployment.run_completed_smokes", side_effect=revise_after_smokes),
+                    ):
+                        result, code = execute_migration_deployment(context)
+
+                self.assertEqual((code, result["status"]), (5, "failed"), result)
+                if partial and changed == "sibling":
+                    saved = load_document(output.read_bytes(), "deployment_evidence")
+                    self.assertEqual(saved, result["deploymentEvidence"]["evidence"])
+                    accepted, failed = saved["payload"]["projects"]
+                    self.assertEqual((accepted["root"], accepted["status"]), (str(batch.root), "succeeded"))
+                    self.assertEqual((failed["root"], failed["status"]), (str(sibling), "failed"))
+                    self.assertEqual(failed["report_refs"], [])
+                    report, summary = accepted["report_refs"]
+                    for reference in (report, summary):
+                        self.assertEqual(snapshot(Path(reference["path"])), reference["state"])
+                    self.assertEqual(batch.agents.read_bytes(), b"# successful fixture rules\n")
+                else:
+                    self.assertIsNone(result["deploymentEvidence"])
+                    self.assertFalse(output.exists())
 
     def _assert_reconcile_refuses_late_tree_drift(self, manifest_path, apply_path, missing, output, drift):
         from sbtd_migration import _require_reconciliation_provenance

@@ -2798,11 +2798,12 @@ def _approved_routing_operations(
     *,
     bind_live: bool = True,
     archived_roots: Collection[Path] | None = None,
+    live_candidate_roots: Collection[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[Path, list[dict[str, Any]]]]:
     """Bind each approved candidate to the exact live or archived target."""
     from onboard import default_codex_home, omp_agents_target
 
-    pause = _routing_pause(archived_roots is not None)
+    pause = _routing_pause(archived_roots is not None) if live_candidate_roots is None else None
     approval_ref = {"path": str(approval_path), "state": snapshot(approval_path)}
     shared: list[dict[str, Any]] = []
     private: dict[Path, list[dict[str, Any]]] = {root: [] for root in roots}
@@ -2861,19 +2862,25 @@ def _approved_routing_operations(
             before = dict(recorded)
         candidate = item["candidate_ref"]
         candidate_path = Path(candidate.get("path", ""))
+        read_candidate = (
+            live_candidate_roots is None or owner is None or str(owner) in live_candidate_roots
+        )
         if (
             not candidate_path.is_absolute()
             or ".." in candidate_path.parts
             or not candidate_path.is_relative_to(vault)
-            or snapshot(candidate_path) != candidate.get("state")
+            or (read_candidate and snapshot(candidate_path) != candidate.get("state"))
         ):
             _fail("approved-routing-drift", "an approved routing candidate changed")
-        raw = read_file(candidate_path, candidate["state"])
-        if not raw.startswith(pause):
-            _fail(
-                "candidate-conflict",
-                "an approved routing candidate lacks the pause block",
-            )
+        if read_candidate:
+            if pause is None:
+                pause = _routing_pause(archived_roots is not None)
+            raw = read_file(candidate_path, candidate["state"])
+            if not raw.startswith(pause):
+                _fail(
+                    "candidate-conflict",
+                    "an approved routing candidate lacks the pause block",
+                )
         operation = _operation(
             "apply",
             "markdown",
@@ -2925,6 +2932,7 @@ def _routing_rows(
 
 def _bind_approved_routing(
     payload: Mapping[str, Any], roots: Sequence[Path], *, bind_live: bool, observe_archive: bool = False,
+    live_candidate_roots: Collection[str] | None = None,
 ) -> None:
     """Rebuild the approved set from the sealed approval ref and require a match.
 
@@ -2932,6 +2940,8 @@ def _bind_approved_routing(
     hide it. A missing, extra, or substituted operation is rejected. Role,
     target, and candidate changes fail the same comparison. The approval file
     and every declared candidate must stay inside the vault.
+    A partial evidence check narrows only live candidate reads, never the
+    signed set comparison or the shared candidates.
     """
     declared = _routing_rows(payload)
     approval = payload["routing_approvals"]
@@ -2974,6 +2984,7 @@ def _bind_approved_routing(
     archived_roots = {Path(scope["path"]) for scope in payload["shared_roots"]} if observe_archive else None
     shared, private = _approved_routing_operations(
         items, roots, vault, approval_path, bind_live=bind_live, archived_roots=archived_roots,
+        live_candidate_roots=live_candidate_roots,
     )
     expected: list[tuple[str, Path | None, Mapping[str, Any]]] = [
         ("shared", None, operation) for operation in shared
@@ -3021,6 +3032,7 @@ def project_approved_body(candidate: Mapping[str, Any], *, observe_archive: bool
 
 def approved_agents_provenance(
     manifest: Mapping[str, Any], *, observe_archive: bool = False,
+    live_candidate_roots: Collection[str] | None = None,
 ) -> tuple[Mapping[str, Any], dict[str, bytes]]:
     """Re-proved signed AGENTS routing origin and approved project bodies.
 
@@ -3028,9 +3040,11 @@ def approved_agents_provenance(
     predecessor for a successor batch (``_verify_successor_predecessor``).
     The origin's complete signed routing set is rebuilt and bound exactly by
     ``_bind_approved_routing`` with ``bind_live=False``: the approval record,
-    its signature, every target and every candidate state must still match
-    the sealed operations, so preservation is authorized by the signed
-    binding — never by a file name or live-byte prefix. Each returned body
+    its signature, every target and every declared candidate state must
+    match the sealed operations. Partial evidence narrows live project
+    candidate reads to the selected roots, never the shared dependencies.
+    Preservation is authorized by the signed binding — never by a file
+    name or live-byte prefix. Each returned body
     is the exact approved candidate bytes minus the native pause block and
     at most one immediately following formatting blank line, keyed by the
     sealed operation target. Only demo-project replacements carry project
@@ -3047,10 +3061,15 @@ def approved_agents_provenance(
     if payload.get("routing_approvals") is None:
         return origin, {}
     roots = [Path(project["root"]) for project in payload["projects"]]
-    _bind_approved_routing(payload, roots, bind_live=False, observe_archive=observe_archive)
+    _bind_approved_routing(
+        payload, roots, bind_live=False, observe_archive=observe_archive,
+        live_candidate_roots=live_candidate_roots,
+    )
     bodies: dict[str, bytes] = {}
-    for _place, _root, operation in _routing_rows(payload):
+    for _place, root, operation in _routing_rows(payload):
         if operation["ownership"].get("role") != "demo-project":
+            continue
+        if live_candidate_roots is not None and str(root) not in live_candidate_roots:
             continue
         candidate = operation["change"]["source_ref"]
         bodies[operation["target"]] = project_approved_body(candidate, observe_archive=observe_archive)
