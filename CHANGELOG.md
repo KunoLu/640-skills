@@ -36,6 +36,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Windows retirement protects each private backup and journal file before the first write. Upgrade recovery does not treat a byte match or a retry label as proof of publication. Directory recovery rechecks its predecessor before publication; Caveman rollback preserves a held original if its contents changed.
 - Installers check retirement scope before CLI repair. For a signed migration followup, inspect the cleanup plan before applying: a retirement embedded in an ordinary MCP candidate cannot supply the required direct retirement receipt.
 - Linux CI now runs an additional Bash installer preflight on Python 3.10. Windows privacy checks cover the v2 transition journal, bound Git scratch files and both smoke report formats.
+- On Windows, deployment smoke creates and verifies its own private temporary HOME before starting `check-projects`. It no longer depends on that directory inheriting a suitable DACL from the evidence vault.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

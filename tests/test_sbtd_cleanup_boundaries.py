@@ -167,12 +167,12 @@ class LegacyCleanupScopeTests(unittest.TestCase):
             check=True, capture_output=True, timeout=10,
         )
         roots = (parent / "Lab", parent / "lab")
-        legacy = b"<!-- gitnexus:start -->\nlegacy index notes\n<!-- gitnexus:end -->"
+        legacy = b"<!-- gitnexus:start -->\nlegacy index notes\n<!-- gitnexus:end -->\n"
         expected = {}
         for root in roots:
             root.mkdir()
             rules = root / "AGENTS.md"
-            expected[rules.as_posix()] = f"\n# {root.name} project rules\n".encode()
+            expected[rules.as_posix()] = f"# {root.name} project rules\n".encode()
             rules.write_bytes(legacy + expected[rules.as_posix()])
         self.assertFalse(roots[0].samefile(roots[1]))
 

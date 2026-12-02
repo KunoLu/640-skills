@@ -27,7 +27,7 @@ from onboard import PROJECT_AGENTS_TEMPLATE, native_git_argv
 from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy
 from sbtd_deployment_smoke import run_project_smoke
 from sbtd_migration import _cleanup_projects, _now, apply_migration, runtime_versions
-from sbtd_migration_files import snapshot
+from sbtd_migration_files import _private_sibling, snapshot
 from sbtd_migration_plan import plan_migration
 from sbtd_migration_verify import onboard_cli_smoke_command, verify_migration
 from sbtd_reconciliation import reconcile_deployment
@@ -260,7 +260,9 @@ class DeploymentBoundaryTests(unittest.TestCase):
 
     def test_operator_ignored_inventory_survives_deploy_reconcile_and_verify(self):
         with tempfile.TemporaryDirectory() as directory:
-            batch = _Batch(retirement_fixture_root(directory))
+            base = retirement_fixture_root(directory)
+            batch = _Batch(base)
+            scratch = _private_sibling(base, "scratch-")
             batch.agents.unlink()
             (batch.root / ".gitignore").write_bytes(b".gitnexus/\n")
             cache = batch.root / ".trellis/operator-cache/frame.bin"
@@ -269,8 +271,14 @@ class DeploymentBoundaryTests(unittest.TestCase):
             excludes = batch.home / "ignores"
             excludes.write_bytes(b"/.trellis/operator-cache/\n")
             config = batch.home / "gitconfig"
-            environment = _environment(**{**batch.environment, "GIT_CONFIG_GLOBAL": str(config)})
-            with mock.patch.dict(os.environ, environment, clear=True):
+            environment = _environment(
+                **batch.environment, GIT_CONFIG_GLOBAL=str(config),
+                TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch),
+            )
+            with (
+                mock.patch.dict(os.environ, environment, clear=True),
+                mock.patch.object(tempfile, "tempdir", str(scratch)),
+            ):
                 def git(*args):
                     subprocess.run(native_git_argv(batch.root, *args), check=True, capture_output=True, timeout=10)
 
@@ -336,6 +344,7 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 self.assertIn("operator-cache/frame.bin", rejected.exception.details["tracked"])
                 self.assertEqual(index_times(), before_index)
                 self.assertFalse(output.exists())
+                self.assertEqual(list(scratch.iterdir()), [])
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows DACL creation")
     def test_windows_bound_smoke_shadow_is_private_before_copy(self):

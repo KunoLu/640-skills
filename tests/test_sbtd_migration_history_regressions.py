@@ -23,7 +23,7 @@ import onboard_contracts as contracts
 from onboard import native_git_argv, project_git_environment
 from sbtd_deployment import validate_deployment_declarations
 from sbtd_migration import _backup_sources, _prepare_backup_parent, apply_migration, runtime_versions
-from sbtd_migration_files import backup_reference, snapshot
+from sbtd_migration_files import _private_sibling, backup_reference, snapshot
 from sbtd_migration_plan import plan_migration
 
 
@@ -170,14 +170,18 @@ class OperatorHandoffPolicyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             base = retirement_fixture_root(directory)
-            scratch = base / "scratch"
-            scratch.mkdir()
+            scratch = _private_sibling(base, "scratch-")
             environment = {
                 key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "PATHEXT") if key in os.environ
             }
-            environment.update(HOME=str(base), USERPROFILE=str(base), TMPDIR=str(scratch), TEMP=str(scratch))
+            environment.update(
+                HOME=str(base), USERPROFILE=str(base), TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch),
+            )
             fixture = plan_fixture.MigrationHistoricBranchHandoffTests()
-            with mock.patch.dict(os.environ, project_git_environment(environment, smoke=True), clear=True):
+            with (
+                mock.patch.dict(os.environ, project_git_environment(environment, smoke=True), clear=True),
+                mock.patch.object(tempfile, "tempdir", str(scratch)),
+            ):
                 project, vault, home, items, sources, head = fixture.fixture(base)
                 target, _ = fixture.approve(project, vault, items, sources, head)
                 decisions = plan_fixture._decisions(vault, items)

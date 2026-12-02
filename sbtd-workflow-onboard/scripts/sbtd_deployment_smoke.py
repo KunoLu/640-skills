@@ -11,9 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
-import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -469,6 +469,7 @@ def run_project_smoke(
     """Run trusted check-projects and seal the closed projection. Raise on failure."""
     from onboard import _native_git_location
     from sbtd_migration_files import (
+        _private_sibling,
         _save_private_windows_file, require_private_directory, save_document, snapshot, write_file,
     )
 
@@ -504,8 +505,9 @@ def run_project_smoke(
     timed_out = False
     completed = None
     try:
-        with tempfile.TemporaryDirectory(prefix="sbtd-smoke-home-", dir=vault) as raw_home:
-            child_home = require_private_directory(Path(raw_home))
+        child_home = _private_sibling(vault, "sbtd-smoke-home-")
+        home_identity = child_home.lstat()
+        try:
             completed = subprocess.run(
                 command,
                 cwd=child_home,
@@ -519,6 +521,10 @@ def run_project_smoke(
                 timeout=_DEADLINE_SECONDS,
                 check=False,
             )
+        finally:
+            if not os.path.samestat(home_identity, child_home.lstat()):
+                _fail("state-conflict", "the check-projects scratch directory was replaced", 5)
+            shutil.rmtree(child_home)
     except subprocess.TimeoutExpired:
         timed_out = True
     except (OSError, UnicodeError, ValueError, IndexError):

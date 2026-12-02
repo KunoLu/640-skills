@@ -18,7 +18,12 @@ sys.path.insert(0, str(SCRIPTS))
 import onboard_contracts as contracts
 import sbtd_migration_plan
 from onboard_contracts import ContractError
-from sbtd_migration_files import read_file, snapshot
+from sbtd_migration_files import (
+    _windows_create_private_directory,
+    _windows_private_creation,
+    read_file,
+    snapshot,
+)
 from sbtd_migration_plan import plan_migration, validate_legacy_inputs
 
 from tests.test_sbtd_migration_apply import legacy_project
@@ -7060,7 +7065,11 @@ class MigrationHistoricBranchHandoffTests(unittest.TestCase):
             ["git", "rev-parse", "HEAD"], cwd=project, check=True, capture_output=True
         ).stdout.decode("utf-8").strip()
         vault = base / "vault"
-        vault.mkdir(mode=0o700)
+        if os.name == "nt":
+            with _windows_private_creation() as (attributes, _):
+                _windows_create_private_directory(vault, attributes)
+        else:
+            vault.mkdir(mode=0o700)
         home = base / "home"
         home.mkdir(mode=0o700)
         items = []
@@ -7140,7 +7149,7 @@ class MigrationHistoricBranchHandoffTests(unittest.TestCase):
         store = HandoffStore(TaskStore(project, read_only=True))
         name = "2026_09_21-" + hashlib.sha256(task_id.encode()).hexdigest() + ".md"
         candidate = vault / f"handoff-{task_id}.md"
-        candidate.write_text(store._render(handoff), encoding="utf-8")
+        candidate.write_bytes(store._render(handoff).encode("utf-8"))
         target = project / "docs/handoffs" / name
         items.append(
             _item(

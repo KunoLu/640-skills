@@ -39,7 +39,12 @@ from sbtd_deployment import (
     load_deployment_context,
 )
 from sbtd_migration import _result_index, apply_migration, cleanup_migration, runtime_versions
-from sbtd_migration_files import save_document, snapshot
+from sbtd_migration_files import (
+    _windows_create_private_directory,
+    _windows_private_creation,
+    save_document,
+    snapshot,
+)
 from sbtd_migration_plan import _check_followup_predecessor_outcomes, plan_migration
 from sbtd_migration_verify import verify_migration
 from sbtd_reconciliation import reconcile_deployment
@@ -74,8 +79,14 @@ class _Batch:
         self.codex = self.home / ".codex"
         self.vault = base / "vault"
         self.evidence = self.codex if evidence_in_codex else base / "evidence"
-        for path in (self.home, self.vault, self.evidence):
-            path.mkdir(mode=0o700)
+        private_dirs = (self.home, self.vault, self.evidence)
+        if os.name == "nt":
+            with _windows_private_creation() as (attributes, _):
+                for path in private_dirs:
+                    _windows_create_private_directory(path, attributes)
+        else:
+            for path in private_dirs:
+                path.mkdir(mode=0o700)
         self.environment = _isolated_home(
             self.home, self.codex, self.home / ".agent/skills"
         )

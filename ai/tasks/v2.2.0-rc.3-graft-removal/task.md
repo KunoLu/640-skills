@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T14:22:45.902071+08:00"
+updated_at: "2026-12-02T15:12:25.839661+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -349,3 +349,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T13:48:19.172735+08:00 | blocked | checking | 用户确认处理 776e514 的 4 P1 和全部 P2，限一轮修复、一次完整复审。 | 内审 reports/omp-review-776e514.txt，4 P1、14 项产品 P2、5 组证据与手册 P2。 |
 | 2026-12-02T13:48:32.152554+08:00 | checking | in-progress | OMP：开始 776e514 内审限定返修。 | 保持既有兼容例外及授权边界，仅在隔离环境验收；新候选完整 CI 13/13 后一次原生内审。 |
 | 2026-12-02T14:22:45.902071+08:00 | in-progress | checking | OMP：完成 776e514 内审的 4 P1、14 项产品 P2、5 组取证和操作说明返修，冻结新候选。 | 本机隔离定点回归 167 passed、13 skipped、131 subtests passed；Ruff、Bash/Pwsh 解析、双语文档与真实命令形状核对通过；工作区 10 组 rc.2 写入对照匹配。三平台发现检查 Linux 2983、Windows 681、macOS 889；新增原生权限及路径用例须在新 SHA CI 实跑。reports/unit-t3-776-round-20261202T141657.xml/md。新 SHA 全绿后一次完整内审，未外审或合入。 |
+| 2026-12-02T14:48:30.613217+08:00 | checking | blocked | OMP：96c8caf 完整 CI 未通过，按本轮约定停止，不启动完整内审。 | CI 46824188251 attempt 1：8/13。Windows 四个原生分片共 5 个不同失败用例：NTFS 两根清理的前导换行断言；smoke 子 HOME 私密性拒绝；smoke 拒绝后未见预期 JSON；两项分裂索引用例在计划的私有 vault 前置检查被拒。Windows 汇总连带失败。四分片原件在 reports/ci-46824188251/。同一提交的四读十写匹配；本机结果不能替代失败的 Windows。未追加修复、未启动内外审、未合入。 |
+| 2026-12-02T14:59:54.275336+08:00 | blocked | checking | 用户仅授权修复 96c8caf 的五个 Windows 原生失败，不放宽权限检查。 | CI 46824188251 的四个 Windows 分片；同一新候选 CI 全绿后一次完整内审。 |
+| 2026-12-02T15:00:07.515491+08:00 | checking | in-progress | OMP：开始原生 Windows 双根清理、两项 smoke 及两项 split-index 失败的定点修正。 | 保留逐字节、文件访问权限、私有 vault 和真实 Git 索引断言；不执行真实宿主或退役。 |
+| 2026-12-02T15:12:25.839661+08:00 | in-progress | checking | OMP：完成 96c8caf 的五项 Windows 定点修正；冻结候选等待原生 CI。 | smoke 在创建子 HOME 时证明私密，保留启动前拒绝与 Markdown 阶段拒绝两条断言。split-index 夹具在创建时保护 vault/证据及隔离路径；真实 Git 不变。双根测试保留每份规则的精确字节，结束标记自带行终止符。macOS 原生 pytest 44 passed、9 skipped、14 subtests passed，Ruff 通过；Windows 发现 681 项，不等于原生通过。reports/unit-t3-five-windows-20261202T151040.xml/md。新候选 13/13 后一次完整内审。 |
