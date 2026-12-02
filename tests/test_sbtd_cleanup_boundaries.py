@@ -64,6 +64,54 @@ class LegacyCleanupScopeTests(unittest.TestCase):
         original = Path(result["backup_ref"]["path"]) / "db.bin"
         self.assertEqual(original.read_bytes(), b"synthetic project index")
 
+    def test_cleanup_refuses_relative_omp_agent_in_preview_and_apply(self):
+        cwd = self.project.parent
+        override = "selected-agent"
+        config = cwd / override / "mcp.json"
+        session_config = self.project / override / "mcp.json"
+        for target in (config, session_config):
+            target.parent.mkdir()
+            target.write_text(json.dumps({"mcpServers": {
+                "gitnexus": {"command": "gitnexus"}, "neighbor": {"command": "fixture-tool"},
+            }}), encoding="utf-8")
+        session_original = session_config.read_bytes()
+        self.env["PI_CODING_AGENT_DIR"] = str(config.parent)
+        preview, code = self._preview()
+        self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+        sealed = preview["cleanup_legacy"]
+        self.assertEqual(
+            [row["path"] for row in sealed["plan"]["payload"]["shared"]["mcp"]["candidates"]],
+            [str(config)],
+        )
+
+        relative_env = {**self.env, "PI_CODING_AGENT_DIR": override}
+        if os.name == "nt":
+            relative_env["SystemRoot"] = os.environ["SystemRoot"]
+        before = snapshot(cwd)
+        for phase, args in (
+            ("plan", ("--projects-root", str(self.project), "--backup-root", str(self.vault),
+                      "--global-skills-dir", str(self.skills))),
+            ("apply", ("--plan", sealed["plan_path"], "--confirm-cleanup", preview["plan_id"])),
+        ):
+            with self.subTest(phase=phase):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPTS / "onboard.py"), "cleanup-legacy",
+                     "--phase", phase, "--json", *args],
+                    cwd=cwd, env=relative_env, capture_output=True, encoding="utf-8", timeout=30,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr or result.stdout)
+                refused = json.loads(result.stdout)
+                self.assertEqual((refused["status"], refused["plan_id"]), ("blocked", None), refused)
+                self.assertIn("PI_CODING_AGENT_DIR", refused["reason"])
+                self.assertEqual(snapshot(cwd), before)
+
+        cleaned, code = self._apply(preview)
+        self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
+        self.assertEqual(json.loads(config.read_bytes()), {
+            "mcpServers": {"neighbor": {"command": "fixture-tool"}},
+        })
+        self.assertEqual(session_config.read_bytes(), session_original)
+
     def test_absent_launcher_does_not_block_disjoint_gitnexus_cleanup(self):
         index = self._index()
         launcher = index / "sbtd_graft_entry.py"
@@ -109,6 +157,53 @@ class LegacyCleanupScopeTests(unittest.TestCase):
         self.assertEqual((code, blocked["status"]), (2, "blocked"), blocked)
         self.assertEqual((snapshot(index), config.read_bytes()), before)
         self.assertEqual(alias.readlink(), worker)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows case-sensitive project roots")
+    def test_windows_cleanup_keeps_case_distinct_project_roots(self):
+        parent = self.project / "case-sensitive"
+        parent.mkdir()
+        subprocess.run(
+            ["fsutil", "file", "setCaseSensitiveInfo", str(parent), "enable"],
+            check=True, capture_output=True, timeout=10,
+        )
+        roots = (parent / "Lab", parent / "lab")
+        legacy = b"<!-- gitnexus:start -->\nlegacy index notes\n<!-- gitnexus:end -->"
+        expected = {}
+        for root in roots:
+            root.mkdir()
+            rules = root / "AGENTS.md"
+            expected[rules.as_posix()] = f"\n# {root.name} project rules\n".encode()
+            rules.write_bytes(legacy + expected[rules.as_posix()])
+        self.assertFalse(roots[0].samefile(roots[1]))
+
+        preview, code = plan_cleanup_legacy(
+            [*roots, roots[0]], self.vault, skills_root=self.skills, environ=self.env,
+        )
+        self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+        self.assertEqual([row["root"] for row in preview["projects"]], list(map(str, roots)))
+        cleaned, code = self._apply(preview)
+        self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
+        results = cleaned["cleanup_legacy"]["receipt"]["payload"]["results"]
+        self.assertCountEqual([Path(row["path"]).as_posix() for row in results], expected)
+        for name, content in expected.items():
+            self.assertEqual(Path(name).read_bytes(), content)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows project root aliases")
+    def test_windows_cleanup_rejects_aliases_of_selected_project_roots(self):
+        nested = self.project / "nested"
+        nested.mkdir()
+        self._index()
+        alias = self.project.with_name("PROJECT")
+        self.assertTrue(alias.samefile(self.project))
+        self.assertTrue((alias / nested.name).samefile(nested))
+        before = snapshot(self.project.parent)
+        for other in (alias, alias / nested.name):
+            with self.subTest(other=other), self.assertRaises(ContractError) as caught:
+                plan_cleanup_legacy(
+                    [self.project, other], self.vault, skills_root=self.skills, environ=self.env,
+                )
+            self.assertEqual(caught.exception.code, "scope-conflict")
+            self.assertEqual(snapshot(self.project.parent), before)
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows case-sensitive profiles")
     def test_windows_cleanup_keeps_case_distinct_profile_targets(self):

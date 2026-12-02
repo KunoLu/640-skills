@@ -276,6 +276,57 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
                 self.assertEqual(snapshot(Path(operations[resource_id]["target"])), row["after"])
             self.assertEqual(missing.read_bytes(), FORGED)
 
+    def test_followup_reconcile_rechecks_report_and_provenance_after_final_scan(self):
+        import sbtd_deployment as deployment
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            fixture.environment.update(
+                PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"),
+                XDG_DATA_HOME=str(fixture.base / "xdg-data"),
+            )
+            fixture.build()
+            ancestor_missing = _reconciled_predecessor(fixture)
+            proof = fixture.predecessor_proof()
+            followup = fixture.plan_followup()
+            manifest_path, apply_path = _apply_followup_at(fixture, followup, fixture.followup_evidence)
+            deployed, code, missing = fixture.deploy_followup(manifest_path, apply_path)
+            self.assertEqual(code, 0, deployed)
+            missing.unlink()
+            inputs = {path: path.read_bytes() for path in (manifest_path, apply_path)}
+            smoke_dir = fixture.followup_evidence / "deployment-smoke"
+            changed = b"Operator edit during final followup scan.\n"
+            check_profile = deployment._require_published_followup_profile_clear
+
+            for artifact in ("report", "ancestor-provenance"):
+                with self.subTest(artifact=artifact):
+                    existing = set(smoke_dir.glob("*/*.json"))
+                    output = fixture.followup_evidence / f"refused-{artifact}.json"
+                    drifted = None
+
+                    def drift_after_scan(payload, results):
+                        nonlocal drifted
+                        check_profile(payload, results)
+                        report, = set(smoke_dir.glob("*/*.json")) - existing
+                        drifted = report if artifact == "report" else ancestor_missing
+                        drifted.write_bytes(changed)
+
+                    with (
+                        mock.patch.dict(os.environ, fixture.environment),
+                        mock.patch.object(deployment, "_require_published_followup_profile_clear", side_effect=drift_after_scan),
+                        self.assertRaises(ContractError) as refusal,
+                    ):
+                        reconcile_deployment(manifest_path, apply_path, missing, output, confirmed=True)
+                    self.assertEqual(refusal.exception.code, "state-conflict")
+                    self.assertIsNotNone(drifted)
+                    self.assertEqual(drifted.read_bytes(), changed)
+                    self.assertFalse(missing.exists())
+                    self.assertFalse(output.exists())
+                    self.assertEqual({path: path.read_bytes() for path in inputs}, inputs)
+                    assert_proof_intact(self, proof)
+
     def test_followup_planning_fails_closed_when_missing_history_reappears(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())

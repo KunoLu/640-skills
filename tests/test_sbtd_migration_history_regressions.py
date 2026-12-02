@@ -163,6 +163,56 @@ class OperatorHandoffPolicyTests(unittest.TestCase):
                     self.assertFalse(target.exists())
                     self.assertEqual(snapshot(base), before)
 
+    def test_bound_handoff_uses_shadow_split_index_without_refreshing_live_metadata(self):
+        from sbtd_deployment_smoke import require_project_git_scopes
+        from sbtd_migration_plan import validate_legacy_inputs
+        from tests.retirement_fixture import retirement_fixture_root
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = retirement_fixture_root(directory)
+            scratch = base / "scratch"
+            scratch.mkdir()
+            environment = {
+                key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "PATHEXT") if key in os.environ
+            }
+            environment.update(HOME=str(base), USERPROFILE=str(base), TMPDIR=str(scratch), TEMP=str(scratch))
+            fixture = plan_fixture.MigrationHistoricBranchHandoffTests()
+            with mock.patch.dict(os.environ, project_git_environment(environment, smoke=True), clear=True):
+                project, vault, home, items, sources, head = fixture.fixture(base)
+                target, _ = fixture.approve(project, vault, items, sources, head)
+                decisions = plan_fixture._decisions(vault, items)
+                with plan_fixture._home_env(home):
+                    manifest = plan_migration([project], vault, "fixture", decisions, tool_versions=runtime_versions())
+                    image = require_project_git_scopes((project,))
+
+                    def git(*args):
+                        subprocess.run(native_git_argv(project, *args, git=image), check=True, capture_output=True)
+
+                    git("add", "-f", "--", plan_fixture.PLATFORM_REL)
+                    git("update-index", "--split-index")
+                    metadata = project / ".git"
+                    for tracked in (False, True):
+                        with self.subTest(tracked=tracked):
+                            if tracked:
+                                target.parent.mkdir(parents=True)
+                                target.write_bytes(b"Previously staged handoff\n")
+                                git("add", "-f", "--", str(target))
+                                target.unlink()
+                            shared = tuple(metadata.glob("sharedindex.*"))
+                            self.assertTrue(shared)
+                            for path in shared:
+                                os.utime(path, (946684800, 946684800))
+                            before = {path: path.stat().st_mtime_ns for path in (metadata / "index", *shared)}
+                            if tracked:
+                                with self.assertRaises(contracts.ContractError) as rejected:
+                                    validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                                self.assertEqual(rejected.exception.code, "private-scope")
+                            else:
+                                validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                            self.assertEqual({path: path.stat().st_mtime_ns for path in before}, before)
+                            self.assertFalse(target.exists())
+                            self.assertEqual(list(scratch.iterdir()), [])
+
 
 class HistoricalVerifyBoundaryTests(unittest.TestCase):
     def test_cleaned_batch_reports_absence_and_independent_graft_drift(self):

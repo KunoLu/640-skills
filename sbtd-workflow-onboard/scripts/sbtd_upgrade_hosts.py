@@ -612,14 +612,16 @@ def _scope_hosts(
                 if _same_file_entry(config_path, canonical_config):
                     config_aliases.append(config)
                 elif not (
-                    alias_spelling(config_path) == alias_spelling(canonical_config)
-                    and (
-                        same_directory(config_path, canonical_config)
-                        or (
-                            canonical_text in completed_targets
-                            and same_directory(config_path.parent, canonical_config.parent)
-                            and all(_lstat(_canonical(path)) is None for path in (config_path, canonical_config))
-                        )
+                    (
+                        alias_spelling(config_path) == alias_spelling(canonical_config)
+                        and same_directory(config_path, canonical_config)
+                    )
+                    or (
+                        # The sealed selection proved the basename alias before removal.
+                        canonical_text in completed_targets
+                        and alias_spelling(Path(config_path.name)) == alias_spelling(Path(canonical_config.name))
+                        and same_directory(config_path.parent, canonical_config.parent)
+                        and all(_lstat(_canonical(path)) is None for path in (config_path, canonical_config))
                     )
                 ):
                     _fail(
@@ -829,7 +831,7 @@ def _has_live_launcher(paths: Sequence[str]) -> bool:
 
 
 def _omp_scope_context(
-    host: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
+    host: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, for_probe: bool = False,
 ) -> tuple[Path | None, Mapping[str, str]]:
     from sbtd_cleanup_legacy import _home
     from sbtd_omp_sources import _checked_profile, active_omp_paths, omp_config_root
@@ -861,6 +863,23 @@ def _omp_scope_context(
             return None, {}
     if parts is not None and len(parts) == 2 and _same_file_entry(target, root / "agent/mcp.json"):
         return home, {**environ, "OMP_PROFILE": "", "PI_CODING_AGENT_DIR": ""}
+    # Reproduce rc.2's explicit custom domain for the isolated probe only.
+    # Do not carry ambient overrides into this account.
+    if for_probe and config_home.name.casefold() != ".omp":
+        home = config_home.parent
+        explicit = {"PI_CONFIG_DIR": config_home.name}
+        parts = relative_to_directory(target, config_home)
+        if parts is not None and len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
+            explicit["OMP_PROFILE"] = parts[1]
+        elif parts != ("agent", "mcp.json"):
+            return None, {}
+        try:
+            selected = active_omp_paths(home=home, environ=explicit)["target"]
+        except ContractError:
+            return None, {}
+        if str(selected) == str(target):
+            return home, explicit
+        return None, {}
     # A different explicitly selected account supports the conventional layout
     # only. Never apply caller overrides to it or guess a custom root's HOME.
     physical_target = _canonical(target).resolve()
@@ -1832,7 +1851,7 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
     retirement = _retirement()
     try:
         if platform == "omp":
-            home, environ = _omp_scope_context(host)
+            home, environ = _omp_scope_context(host, for_probe=True)
             # A session-relative target is not proven by the updater's cwd.
             require_fixed_omp_agent_directory(environ if home is not None else os.environ)
             omp_environ = _omp_launch_environment(home, environ) if home is not None else {}

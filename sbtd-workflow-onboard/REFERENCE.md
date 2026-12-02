@@ -115,8 +115,8 @@ Normal onboarding:
 1. Resolves the target Agent platform.
 2. May inspect the target Agent CLI read-only before collecting the remaining inputs.
 3. Resolves all project roots and AGENTS scope, then runs complete `check-projects` before any installation or configuration write.
-4. Repairs the selected Agent/npm only after project preflight passes, then runs the global preflight.
-5. Preflight `check` and `plan` disclose retirement for the selected domain. The report grants no removal rights. Ordinary `init` itself does not invoke retirement; reset stops if the affected domain cannot be inspected safely.
+4. Runs the setup preflight and displays the selected domain's retirement plan **before** repairing the Agent CLI or npm. The plan grants no removal rights. An unsafe retirement or overlapping target stops setup before those repairs.
+5. Checks the generic MCP write scope and global tools, then repairs the selected CLI or runtime if needed. Project-only setup skips these global operations. Ordinary `init` does not retire registrations.
 6. Preserves the existing optional RTK, caveman, Java, and Maestro decisions.
 7. For `init`, installs only missing or invalid required external Skills globally. For `reset`, force-reinstalls every required external Skill from the current stable snapshot.
 8. Optionally configures selected generic user/global MCP servers. Ordinary `init` does not retire host entries. `reset` retires a proven entry only when the displayed digest, `--yes`, and an existing private `--retirement-backup-root` are all present. See [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment).
@@ -593,6 +593,8 @@ python <installed-onboard.py> migration --phase plan --projects-root <same-absol
 Followup inputs are plan-only, mutually exclusive with successor/publication/routing approval inputs, and reject hooks. The manifest seals five immutable file references and their IDs under `payload.followup`; preserve those files in their private locations for the entire followup lifetime. Every consumer rechecks their bindings, success states, retained backups and non-overwritten outcomes. Project roots, platforms, vault, custodian and retention are inherited; Git revision is observed again. Missing ignore protection blocks instead of adding a data-migration operation.
 
 When a separately confirmed standalone retirement changed a registration after the signed predecessor completed, pass **both** `--followup-retirement-plan` and `--followup-retirement-receipt` to the followup plan. These are the private `cleanup-legacy` plan and its completed apply receipt, not the migration-batch `--followup-cleanup-receipt`. Supply the same explicitly selected predecessor manifest and deployment evidence bound by the retirement. Keep the referenced originals, journal and receipts in the selected private vault. The binding explains only the proven transition of that resource; missing, partial, rolled-back, unrelated or drifted evidence does not authorize continuation. It neither changes the historical D7 result nor authorizes a new write. Review and confirm the newly sealed deployment separately.
+
+Before applying the standalone cleanup, check its saved candidates. Each proposed retirement must be a direct `kind: graft-retire` candidate for a predecessor target. A retirement embedded in an ordinary MCP cleanup candidate is not eligible. Stop before apply in that case: a completed mixed edit cannot later be converted into the direct retirement evidence required by followup.
 
 Confirmed followup recovery holds that cleanup plan's rollback lock through the inverse writes and receipt save. A competing rollback is refused, not treated as fresh evidence.
 
@@ -1139,3 +1141,10 @@ python scripts/onboard.py recovery --phase apply \
 | Windows 私有证据 | Given 私有 vault 的访问规则不向文件继承；When 退役创建备份或日志；Then 新文件本身必须先具备可验证的私有权限，否则不写入原件或日志内容 |
 | 目录恢复发布 | Given 前驱已在预检通过后变化；When 恢复准备发布新目录或替换目录；Then 在发布前重新核验，不能证明前驱状态时不发布 |
 | Caveman 原件保全 | Given 安装失败且暂存原目录内的文件已变化；When 回退安装；Then 不把已变目录移回有效路径，报告恢复失败并保留原件 |
+| 安装器只读预检 | Given Python 从项目目录启动；When 根安装器加载预检；Then 只从受信的解释器和包路径导入，在修复 CLI 前展示退役计划 |
+| 首次 OMP 菜单 | Given 正常初始化时尚无 OMP 根；When 操作者确认菜单首次创建该根；Then 在已核对的目标补齐规则镜像，不覆盖其他人已写入的规则 |
+| 独立清理的会话范围 | Given OMP 会话可能将相对覆盖值解析到不同路径；When 预览或消费清理计划；Then 未证明范围前不签发或消费退役确认 |
+| Windows v2 转换日志 | Given 私有父目录的权限不向子项继承；When 创建、更新或消费日志；Then 先证明日志本身私密，不能用父目录权限代替 |
+| 只读 Git 盘点 | Given 选定工作树使用 split index；When 绑定的部署、调和或核验读取跟踪状态；Then 不修改真实索引或共享索引的时间戳，Windows 临时副本写入前须私密 |
+| 部分部署与调和 | Given 一项部署失败但其他项目已写入；When 发布回执；Then 只认领有证据的成功项及共享依赖，不以局部成功替代完整的调和或验证 |
+| 存档观察 | Given 旧项目绑定空平台列表但后来出现新宿主目录；When 只读 D7 核验；Then 不将新目录纳入旧范围，继续独立资源的核验，不授权新部署 |

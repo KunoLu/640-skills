@@ -18,6 +18,7 @@ GLOBAL_SKILLS_DIR=""
 CHECK_JSON=""
 AGENT_CLI_JSON=""
 PROJECTS_JSON=""
+OMP_RULES_PLAN=""
 
 usage() {
   cat <<'EOF'
@@ -982,18 +983,24 @@ run_installer_preflight() {
   local kind="$1" target="$2"
   shift 2
   read_common_args
-  "$PYTHON_BIN" -B - "$SOURCE_ROOT/scripts/onboard.py" "$kind" "$target" \
+  "$PYTHON_BIN" -ESB -X utf8 - "$SOURCE_ROOT/scripts/onboard.py" "$kind" "$target" \
     "$@" ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} <<'PY'
-import os
 import sys
 
+# Python 3.10 has no -P; stdin can prepend a cwd spelling even under -E.
+if not getattr(sys.flags, "safe_path", sys.flags.isolated):
+    del sys.path[0]
+
+import os
+import site
 from runpy import run_path
 
-scripts = os.path.dirname(os.path.realpath(sys.argv[1]))
-if getattr(sys.flags, "safe_path", False):
-    sys.path.insert(0, scripts)
-else:
-    sys.path[0] = scripts
+# Restore conventional installed packages after the bootstrap imports.
+os.environ.pop("PYTHONUSERBASE", None)
+if os.environ.get("PYTHONNOUSERSITE"):
+    site.ENABLE_USER_SITE = False
+site.main()
+sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
@@ -1003,7 +1010,10 @@ if not callable(preflight):
     raise SystemExit(f"onboard.py does not expose {name}().")
 if kind == "mcp":
     server_name, *args = args
-    raise SystemExit(preflight(target, args, server_name=server_name))
+    options = {}
+    if args and args[0].startswith("omp-rules:"):
+        options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
+    raise SystemExit(preflight(target, args, server_name=server_name, **options))
 raise SystemExit(preflight(target, args))
 PY
 }
@@ -1016,8 +1026,10 @@ preflight_mcp_scope() {
   if [[ "$PLATFORM" == oh-my-pi ]]; then
     target="$HOME/.omp/agent/mcp.json"
   fi
-  run_installer_preflight mcp_scope "$target" --action "$ACTION" ||
+  if ! OMP_RULES_PLAN="$(run_installer_preflight mcp_scope "$target" --action "$ACTION")"; then
+    if [[ -n "$OMP_RULES_PLAN" ]]; then printf '%s\n' "$OMP_RULES_PLAN"; fi
     die "$(platform_label "$PLATFORM") MCP configuration was not changed. Resolve the selected Onboard preflight above."
+  fi
 }
 
 configure_stdio_mcp() {
@@ -1099,14 +1111,16 @@ configure_omp_stdio() {
     return 0
   fi
   local checked
-  if ! checked="$(run_installer_preflight mcp "$target" "$name" --action "$ACTION")"; then
+  local preflight_args=("$name")
+  if [[ -n "$OMP_RULES_PLAN" ]]; then preflight_args+=("omp-rules:$OMP_RULES_PLAN"); fi
+  if ! checked="$(run_installer_preflight mcp "$target" "${preflight_args[@]}" --action "$ACTION")"; then
     if [[ -n "$checked" ]]; then printf '%s\n' "$checked"; fi
     die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
   fi
 
   if ! "$PYTHON_BIN" -B "$SOURCE_ROOT/scripts/sbtd_installer_omp.py" \
       "$target" "$checked" "$name" "$command" "$args_json" "$env_json"; then
-    die "Oh My Pi MCP configuration could not be safely updated."
+    die "Oh My Pi MCP setup did not complete."
   fi
 }
 
@@ -1187,6 +1201,10 @@ show_plan_and_execute() {
   printf 'Bundled and external Skills: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 ]] && printf 'not touched' || printf 'required global')"
   printf 'External Skill source: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 ]] && printf 'not touched' || printf 'auto (vendored stable; upstream is explicit opt-in)')"
   printf 'MCP: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 || "$NO_MCP" -eq 1 ]] && printf 'skip' || printf 'configure interactively')"
+  if [[ -n "$OMP_RULES_PLAN" ]]; then
+    printf 'OMP global AGENTS: create %s from the global template only if the MCP menu creates the root.\n' \
+      "$HOME/.omp/agent/AGENTS.md"
+  fi
 
   if [[ "$YES" -eq 0 ]]; then
     prompt_yes_no "Proceed with onboard $ACTION?" "n" || die "Installation cancelled."

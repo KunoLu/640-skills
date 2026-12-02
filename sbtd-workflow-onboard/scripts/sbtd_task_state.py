@@ -115,12 +115,17 @@ class TaskStore:
             LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
         )
         if self.git_policy == "operator" and "PATH" in environment:
-            # check-ignore runs in the checkout; resolve the operator's explicit
-            # PATH entries in the caller's directory for both Git consumers.
-            environment["PATH"] = os.pathsep.join(
-                os.path.abspath(entry or os.curdir) for entry in environment["PATH"].split(os.pathsep)
-                if entry or os.name == "posix"
-            )
+            # check-ignore runs in the checkout. Anchor PATH in the caller's
+            # directory without folding ".." across symlink components.
+            cwd = Path.cwd()
+            search = []
+            for entry in environment["PATH"].split(os.pathsep):
+                if not entry and os.name != "posix":
+                    continue
+                path = Path(entry)
+                base = Path(os.path.abspath(path.drive)) if path.drive and not path.root else cwd
+                search.append(str(base / path))
+            environment["PATH"] = os.pathsep.join(search)
         return environment
 
     def _ensure_git(self) -> Path:

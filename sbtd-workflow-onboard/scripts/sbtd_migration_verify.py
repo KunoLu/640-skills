@@ -1265,8 +1265,9 @@ def _load_post_write_attestation(
 
     try:
         attestation = Path(path)
-        require_private_directory(attestation.parent)
-        document = _decode_report(read_file(attestation))
+        if sys.platform != "darwin":
+            require_private_directory(attestation.parent)
+        document = _decode_report(read_file(attestation, darwin_private_root=attestation.parent))
         issuer = _historical_mode_issuer()
     except (contracts.ContractError, OSError, ValueError, TypeError, RuntimeError):
         return {}, None

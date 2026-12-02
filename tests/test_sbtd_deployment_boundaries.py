@@ -260,7 +260,7 @@ class DeploymentBoundaryTests(unittest.TestCase):
 
     def test_operator_ignored_inventory_survives_deploy_reconcile_and_verify(self):
         with tempfile.TemporaryDirectory() as directory:
-            batch = _Batch(Path(directory).resolve())
+            batch = _Batch(retirement_fixture_root(directory))
             batch.agents.unlink()
             (batch.root / ".gitignore").write_bytes(b".gitnexus/\n")
             cache = batch.root / ".trellis/operator-cache/frame.bin"
@@ -280,6 +280,24 @@ class DeploymentBoundaryTests(unittest.TestCase):
                     "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "fixture")
                 mode = "init-projects"
                 manifest, applied = batch.apply(batch.plan(deployment_mode=mode), "plan")
+                git("add", "--", ".gitignore")
+                git("update-index", "--split-index")
+                metadata = batch.root / ".git"
+
+                def index_times():
+                    return {
+                        path: path.stat().st_mtime_ns
+                        for path in (metadata / "index", *metadata.glob("sharedindex.*"))
+                    }
+
+                def age_shared_base():
+                    shared = tuple(metadata.glob("sharedindex.*"))
+                    self.assertTrue(shared)
+                    for path in shared:
+                        os.utime(path, (946684800, 946684800))
+                    return index_times()
+
+                before_index = age_shared_base()
                 output = batch.evidence / "deployment.json"
                 redirected = batch.root / "operator.gitconfig"
                 redirected.write_bytes(config.read_bytes())
@@ -293,17 +311,83 @@ class DeploymentBoundaryTests(unittest.TestCase):
                         self.assertEqual(rejected.exception.code, error_code)
                         self.assertEqual(snapshot(batch.root), before)
                         self.assertFalse(output.exists())
+                self.assertEqual(index_times(), before_index)
                 deployed, code = deployment.execute_migration_deployment(batch.load(manifest, applied, output, mode=mode))
                 self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                self.assertEqual(index_times(), before_index)
                 verified, code = verify_migration(manifest, applied, output)
                 self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                self.assertEqual(index_times(), before_index)
                 output.rename(output.with_name("retained-deployment.json"))
                 reconciled = output.with_name("reconciled.json")
                 result = reconcile_deployment(manifest, applied, output, reconciled, confirmed=True)
                 self.assertEqual(result["evidence"]["payload"]["status"], "succeeded")
+                self.assertEqual(index_times(), before_index)
                 verified, code = verify_migration(manifest, applied, reconciled)
                 self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                self.assertEqual(index_times(), before_index)
                 self.assertEqual(cache.read_bytes(), b"\x00local cache\xff")
+
+                git("add", "-f", "--", ".trellis/operator-cache/frame.bin")
+                before_index = age_shared_base()
+                with self.assertRaises(contracts.ContractError) as rejected:
+                    batch.load(manifest, applied, output, mode=mode)
+                self.assertEqual(rejected.exception.code, "unknown-content")
+                self.assertIn("operator-cache/frame.bin", rejected.exception.details["tracked"])
+                self.assertEqual(index_times(), before_index)
+                self.assertFalse(output.exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows DACL creation")
+    def test_windows_bound_smoke_shadow_is_private_before_copy(self):
+        import shutil
+
+        import sbtd_migration_files as files
+        from onboard import project_scaffold_conflict
+        from sbtd_retirement_permissions import _current_user_sid
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = retirement_fixture_root(directory)
+            root, scratch = base / "project", base / "scratch"
+            root.mkdir()
+            with files._windows_private_creation(inheritable=False) as (attributes, _):
+                files._windows_create_private_directory(scratch, attributes)
+            files.require_private_directory(scratch)
+            copied_members = set()
+            copy = shutil.copyfileobj
+            api = files._win32()
+
+            def copy_after_privacy_proof(source, output):
+                (shadow,) = tuple(scratch.iterdir())
+                with (
+                    files._win32_directory(shadow, files._READ_CONTROL) as holder,
+                    _current_user_sid() as user,
+                ):
+                    self.assertTrue(files._win32_acl_private(holder, user, [], protected=True))
+                    handle = api.msvcrt.get_osfhandle(output.fileno())
+                    self.assertTrue(files._win32_acl_private(handle, user, [], protected=True))
+                self.assertEqual(os.fstat(output.fileno()).st_size, 0)
+                copied_members.update(path.name for path in shadow.iterdir())
+                return copy(source, output)
+
+            with mock.patch.dict(os.environ, _environment(HOME=str(base), USERPROFILE=str(base)), clear=True):
+                image = Path(native_git_argv(root)[0])
+
+                def git(*args):
+                    subprocess.run(native_git_argv(root, *args, git=image), check=True, capture_output=True, timeout=10)
+
+                git("init", "--quiet", "--template=")
+                (root / ".gitignore").touch()
+                (root / ".git/info").mkdir(exist_ok=True)
+                (root / ".git/info/exclude").write_bytes(b"/.sbtd/\n")
+                (root / ".sbtd").mkdir()
+                (root / ".sbtd/developer").write_bytes(b"name=fixture\n")
+                git("add", "--", ".gitignore")
+                git("update-index", "--split-index")
+                with mock.patch.object(shutil, "copyfileobj", side_effect=copy_after_privacy_proof):
+                    self.assertIsNone(project_scaffold_conflict(root, True, smoke_scratch=scratch, git=image))
+            self.assertIn("index", copied_members)
+            self.assertTrue(any(name.startswith("sharedindex.") for name in copied_members))
+            self.assertEqual(list(scratch.iterdir()), [])
 
     def test_command_scope_excludes_survive_bound_deployment_without_other_overrides(self):
         with tempfile.TemporaryDirectory() as directory:

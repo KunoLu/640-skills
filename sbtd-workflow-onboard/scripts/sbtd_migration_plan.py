@@ -2222,6 +2222,7 @@ def validate_legacy_inputs(
             project["source_ref"],
             project["head"],
             git=git,
+            selected_roots=roots,
         )
     _validate_shared_operations(
         payload, sorted(str(root) for root in roots), resolve_original,
@@ -2377,7 +2378,7 @@ def _check_platform_closure(
     observe_archive: bool = False,
 ) -> None:
     """The remaining operations must be exactly the recorded platform files."""
-    if not platforms:
+    if not platforms and not observe_archive:
         _require_no_host_roots(root)
     hashes_reference: Mapping[str, Any] | None = None
     file_targets: set[str] = set()
@@ -4379,6 +4380,24 @@ def _bound_inventory_excludes(root: Path, git: Path, selected_roots: Sequence[Pa
     return str(default) if regular(default, operator=True) else os.devnull
 
 
+def _bound_inventory_tracked(
+    root: Path, relative: str, *, git: Path, selected_roots: Sequence[Path],
+) -> bytes | None:
+    from onboard import _shadow_git_index
+    from sbtd_project import TaskDataError
+
+    try:
+        with _shadow_git_index(root, git=git, selected_roots=tuple(selected_roots)) as shadow:
+            if shadow is None:
+                return None
+            return _git_bytes(
+                root, ["ls-files", "-z", "--", relative], git=git,
+                environment={"GIT_DIR": str(shadow), "GIT_WORK_TREE": str(root)},
+            )
+    except (TaskDataError, OSError, RuntimeError):
+        _fail("invalid-config", "Git inventory tracked state could not be safely isolated")
+
+
 def _legacy_index(
     root: Path,
     relative_paths: Sequence[str],
@@ -4390,11 +4409,15 @@ def _legacy_index(
 ) -> tuple[set[str], set[str]]:
     """Return (ignored, tracked) paths relative to ``.trellis``.
 
-    Ignored follows index-aware ``git check-ignore``: a tracked file is not
-    ignored. If git cannot answer, nothing is treated as ignored.
+    Tracked paths cannot be ignored. Bounded inspection separates the
+    tracked state in a shadow index from ignore rules in the real checkout.
+    If Git cannot answer, nothing is treated as ignored.
     """
     prefix = f"{_LEGACY_DIR}/"
-    listed = _git_bytes(root, ["ls-files", "-z", "--", _LEGACY_DIR], git=git)
+    listed = (
+        _git_bytes(root, ["ls-files", "-z", "--", _LEGACY_DIR]) if git is None
+        else _bound_inventory_tracked(root, _LEGACY_DIR, git=git, selected_roots=selected_roots)
+    )
     if listed is None:
         return set(), set()
     tracked = {
@@ -4411,7 +4434,7 @@ def _legacy_index(
         return ignored - tracked, tracked
     checked = _git_bytes(
         root,
-        ["check-ignore", "-z", "--stdin"],
+        ["check-ignore", "--no-index", "-z", "--stdin"] if git is not None else ["check-ignore", "-z", "--stdin"],
         b"\0".join(path.encode() for path in repo_paths) + b"\0",
         git=git,
         excludes=excludes,
@@ -4421,6 +4444,12 @@ def _legacy_index(
         for path in (checked or b"").split(b"\0")
         if path.startswith(prefix.encode())
     }
+    if git is not None and ignored:
+        # Index-aware check-ignore also excludes directories with tracked entries.
+        for relative in tracked:
+            while "/" in relative:
+                relative = relative.rsplit("/", 1)[0]
+                ignored.discard(relative)
     return ignored - tracked, tracked
 
 
@@ -4543,8 +4572,11 @@ def _retained_legacy_ignored(
     }
 
 
-def _fail_unknown(root: Path, relative_paths: Sequence[str], *, git: Path | None = None) -> NoReturn:
-    _ignored, tracked = _legacy_index(root, (), git=git)
+def _fail_unknown(
+    root: Path, relative_paths: Sequence[str], *,
+    git: Path | None = None, selected_roots: Sequence[Path] = (),
+) -> NoReturn:
+    _ignored, tracked = _legacy_index(root, (), git=git, selected_roots=selected_roots)
     _fail(
         "unknown-content",
         "tracked or unignored unknown legacy files need an explicit decision",
@@ -4655,7 +4687,7 @@ def _check_generated_legacy_bytes(
                 )
             if legacy_rel in ignored:
                 continue
-            _fail_unknown(root, [legacy_rel], git=git)
+            _fail_unknown(root, [legacy_rel], git=git, selected_roots=selected_roots)
         digest = hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
         if digest != hashes[relative] and digest not in _official_alternative_digests(
             official, relative, parts
@@ -4690,7 +4722,7 @@ def _inventory_coverage(
         selected_roots=selected_roots,
     )
     if unknown:
-        _fail_unknown(root, unknown, git=git)
+        _fail_unknown(root, unknown, git=git, selected_roots=selected_roots)
     entries = classified
     empty_task_placeholder = False
     for entry in entries:
@@ -4802,10 +4834,11 @@ def _inventory_coverage(
     if unowned:
         ignored, _tracked = _legacy_index(
             root, unowned, inventory_root=inventory_root, entries=entries, git=git,
+            selected_roots=selected_roots,
         )
         asked = [name for name in unowned if name not in ignored]
         if asked:
-            _fail_unknown(root, asked, git=git)
+            _fail_unknown(root, asked, git=git, selected_roots=selected_roots)
     for name in files:
         top = name.split("/", 1)[0]
         if top in _GENERATED_LEGACY_TOP and (
@@ -4863,6 +4896,7 @@ def _check_context_handoffs(
     head: str | None,
     *,
     git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> None:
     """Bind private continuation summaries to the entire original context.
 
@@ -5070,10 +5104,14 @@ def _check_context_handoffs(
             "approval-required",
             "unfinished workspace context requires approved handoffs",
         )
-    tracked = store.tasks._git("ls-files", "-z", "--", "docs/handoffs")
-    if head is not None and tracked.returncode:
+    if git is None:
+        tracked = store.tasks._git("ls-files", "-z", "--", "docs/handoffs")
+        listed = tracked.stdout if tracked.returncode == 0 else None
+    else:
+        listed = _bound_inventory_tracked(root, "docs/handoffs", git=git, selected_roots=selected_roots)
+    if head is not None and listed is None:
         _fail("private-scope", "handoff tracked state cannot be verified")
-    if tracked.returncode == 0 and tracked.stdout:
+    if listed:
         _fail("private-scope", "handoff storage must not be tracked")
     _check_handoff_ignore(root, [Path(item["target_path"]) for item in handoff_items], git_image=git)
 

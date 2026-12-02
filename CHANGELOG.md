@@ -26,7 +26,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - A historical cleanup can explicitly bind one native upgrade that replaced the retained Onboard package. The version 2 receipt records the transition rather than claiming the package stayed unchanged. It requires a separate preview and confirmation; other retained assets and version 1 receipts keep their original checks.
 - Version 2 recovery binds the permissions measured immediately before cleanup and the corresponding fresh original. An earlier migration backup with matching contents is not evidence of those permissions.
 - Linux version 2 directory cleanup leaves originals in place and issues no confirmation ID: the supported backup cannot prove it preserves hidden filesystem metadata. This does not alter version 1.
-- Standalone Linux registration retirement refuses files with extended POSIX access ACLs instead of dropping named grants. The macOS native CI suite now has 40 minutes; its test selection is unchanged.
+- Standalone Linux registration retirement refuses files with extended POSIX access ACLs instead of dropping named grants. The macOS native CI suite now has 40 minutes and includes required native ACL checks.
 - Regenerate migration plans that contain retired operations. Historical `verify` requires a signed hop from the exact predecessor to the executing successor (`version-conflict` otherwise). It reports byte or trusted permission drift per resource without rerunning smoke or authorizing writes. Matching bytes alone do not prove unchanged permissions.
 - Fresh deployment and reconciliation use a local, read-only `check-projects` and recheck the sealed write targets. For a migration awaiting separate cleanup, this check recognizes only the `.trellis` tree bound to the selected project by its manifest and successful apply receipt. It does not prove business API, host or model acceptance.
 - Recovery no longer deletes or overwrites a file solely because current-state reconciliation found the expected bytes. It preserves that file without invalidating independently proven writes.
@@ -34,6 +34,8 @@ The Chinese and English changelogs are kept consistent version by version and en
 - On macOS, standalone retirement checks native ACLs before trusting evidence or copying original bytes. Failed historical upgrade records cannot authorize recovery against a replacement object merely because its contents match.
 - OMP reset checks the selected sessions even when their launcher is missing. An agent-directory override containing only whitespace is treated as unset for standalone retirement.
 - Windows retirement protects each private backup and journal file before the first write. Upgrade recovery does not treat a byte match or a retry label as proof of publication. Directory recovery rechecks its predecessor before publication; Caveman rollback preserves a held original if its contents changed.
+- Installers check retirement scope before CLI repair. For a signed migration followup, inspect the cleanup plan before applying: a retirement embedded in an ordinary MCP candidate cannot supply the required direct retirement receipt.
+- Linux CI now runs an additional Bash installer preflight on Python 3.10. Windows privacy checks cover the v2 transition journal, bound Git scratch files and both smoke report formats.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

@@ -64,6 +64,40 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(resumed.document.events, ())
         self.assertIn("Keep narrow scope.", resumed.document.text)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlink path resolution")
+    def test_operator_git_preserves_parent_after_symlink_in_relative_path(self) -> None:
+        from onboard import native_git_argv
+
+        caller = self.root.parent / "caller"
+        physical = self.root.parent / "operator"
+        (physical / "child").mkdir(parents=True)
+        (physical / "bin").mkdir()
+        caller.mkdir()
+        (caller / "link").symlink_to(physical / "child", target_is_directory=True)
+        ignore = self.root / ".gitignore"
+        ignore.write_bytes(b"# Operator supplies local protection.\n")
+        excludes = physical / "ignore"
+        excludes.write_bytes(b"/.sbtd/\n")
+        native = native_git_argv(self.root)[0]
+        git = physical / "bin/git"
+        git.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_GIT" -c "core.excludesFile=$FIXTURE_EXCLUDES" "$@"\n')
+        git.chmod(0o700)
+        previous = Path.cwd()
+        try:
+            os.chdir(caller)
+            with mock.patch.dict(os.environ, {
+                "PATH": os.pathsep.join(("link/../bin", str(Path(native).parent))),
+                "FIXTURE_GIT": native, "FIXTURE_EXCLUDES": str(excludes),
+            }):
+                created = TaskStore(self.root).create(
+                    "operator-git", body="Local task.\n", confirmed=True,
+                )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(created.task_path, ".sbtd/tasks/operator-git/task.md")
+        self.assertEqual(TaskStore(self.root).inspect().task_path, created.task_path)
+        self.assertEqual(ignore.read_bytes(), b"# Operator supplies local protection.\n")
+
     def test_partial_ignore_protection_never_authorizes_local_writes(self) -> None:
         for protected in (
             "/.sbtd/active-task.json",

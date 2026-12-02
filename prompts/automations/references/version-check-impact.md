@@ -96,7 +96,7 @@
 
 - 评估发布前环境保留风险时区分主 PRD P3-05（验证环境与旧受管接线的退役及必要保留交接）和 P3-04（私有备份的独立处置）；TEMP 名称、方案确认或任务 done 均不能证明无运行／恢复依赖。自动化仅只读评估，不执行环境删除、Orca HOME 清理或 MCP 替换，不提前宣称 planned 任务完成。
 
-- 评估旧数据兼容性时，区分受支持数据布局与 vendor 卸载 CLI pin；0.6.15 特定用户内容 hash 声明不得升级为生成文件所有权，也不得豁免发布／私有保全批准，0.6.17 原有拒绝边界保留。无宿主项目的空 platforms 只在宿主根真实缺失时成立；验证阶段仍复核宿主出现／漂移与根 marker 操作完整性，不用空列表或可重算 manifest 摘要掩盖缺失操作。版本和元数据须从封存 inventory／原件解析，不能在原件上改版本号过门。
+- 评估旧数据兼容性时，区分受支持数据布局与 vendor 卸载 CLI pin；0.6.15 特定用户内容 hash 声明不得升级为生成文件所有权，也不得豁免发布／私有保全批准，0.6.17 原有拒绝边界保留。新计划和写入阶段仍复核空 platforms 项目的宿主根与 marker；D7 只读存档观察不要求后来新增的宿主根消失，也不将其纳入旧计划。核对其他封存资源，不用空列表或可重算 manifest 摘要掩盖缺失操作。版本和元数据须从封存 inventory／原件解析，不能在原件上改版本号过门。
 
 - 精确模板兼容只接受受信 ownership 资产记录的路径／发行版本／完整内容摘要及可复核来源；评估旧登记不符时，不改项目 `.template-hashes.json`、不动态获取或跟随 latest 扩大钉。混合 AGENTS 只能由既有验签、实际前态及精确候选批准承接，不加入生成文件钉；复核 plan、apply／重试及 retained-original 消费的一致拒绝边界。官方模板版本、旧数据布局和 vendor 卸载 CLI pin 三者分开报告。
 
@@ -110,7 +110,7 @@
 
 <a id="platform-wiring"></a>
 ## 平台接线、协议与隐私
-- 宿主配置格式变化时，沿实际导入核对 `sbtd-workflow-onboard/scripts/`：`sbtd_omp_sources.py` 解析 OMP 配置来源，`sbtd_deployment.py` 校验部署声明，`sbtd_retirement.py` 判定旧条目归属，`sbtd_onboard_retirement.py` 将候选纳入显示的计划。只读检查 `sbtd_probe_links.py` 与 `upgrade verify --probe` 的授权边界；安装器 capability probe 只检查参数解析。不得执行接线或宿主探针。
+- 宿主配置格式变化时，沿实际导入核对 `sbtd-workflow-onboard/scripts/`：`sbtd_omp_sources.py` 解析 OMP 配置来源，`sbtd_deployment.py` 校验部署声明，`sbtd_retirement.py` 判定旧条目归属，`sbtd_onboard_retirement.py` 将候选纳入显示的计划。只读检查 `sbtd_probe_links.py` 与 `upgrade verify --probe` 的授权边界。根安装器在加载所选实现前，由 `installer_source_check.py` 静态核对入口和相关写入模块的 `INSTALLER_WRITE_CONTRACT = 1`；可解析参数不证明支持写入，限定的旧版只读操作另行处理。不得执行接线或宿主探针。
 
 - `.gitattributes` 仅作为载荷原始字节边界的只读评估对象：`sbtd-workflow-onboard/** -text` 防止 checkout 改写固定摘要输入；检查目录摘要统一按相对 POSIX 字符串排序，不按平台路径对象排序。不得为消除校验失败而转换 stable 镜像字节、重写 pin 或放宽私有目录 DACL。
 
@@ -126,6 +126,8 @@
 <a id="ci-native"></a>
 ## CI调度、原生平台与文件权限
 - CI 只读影响范围另包含 `.github/workflows/validation.yml`、`.github/test-weights.json`、`tests/run_ci.py`、`tests/test_sbtd_followup_batch.py` 和 `tests/test_sbtd_reconciliation.py`。评估分片的完整发现集合、互斥 test ID、同 SHA 成功回执与聚合门禁；保留平台原生权限／路径／Shell 行为和最低 TOML 编辑器变体。耗时权重只影响分配，不决定是否运行用例；不能以删安全用例、增加 skip 或只核对 shard 数量冒充覆盖保持。缩小边界夹具输入时保留完整清单生命周期与已安装副本锚点，不缓存安全结论、不复用回执、不省略新鲜校验或漂移阶段；区分并行等待与总 runner 成本，以同环境完整样本验证性能。汇总保留原生 skip 与 subTest 明细，不从父例状态推导跳过事件总数。版本检查不触发 CI、不修改上述文件。
+
+安装器依赖或 Python 启动参数变化时，区分主分片与 Linux 上单独运行的 Python 3.10 安装预检；主解释器通过不能替代该兼容性用例。
 
 ### CI与Win32新增核对点
 

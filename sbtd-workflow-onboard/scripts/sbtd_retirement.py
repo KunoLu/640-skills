@@ -3298,8 +3298,12 @@ def inspect_retirement(
     selections: Mapping[str, Any],
     evidence: Sequence[Mapping[str, Any]] = (),
     allow_unavailable_toml: bool = False,
+    launcher_was_live: bool = False,
 ) -> dict[str, Any]:
-    """Read-only report. A missing file is absent; a link is not."""
+    """Read-only report. A missing file is absent; a link is not.
+
+    A withdrawal may carry forward risk observed before the launcher moved.
+    """
     parsed = _selections(selections)
     if not any(parsed[key] for key in ("configs", "projects", "retiring_launchers", "replacement_roots")) and not evidence:
         return _blank()
@@ -3313,9 +3317,11 @@ def inspect_retirement(
     retiring = _retiring_paths(parsed["retiring_launchers"])
     replacement_roots = tuple(map(Path, parsed["replacement_roots"]))
     # Unbound interpolation is a risk only when the planned work could withdraw a live launcher.
-    possible_launchers = set(parsed["retiring_launchers"])
-    possible_launchers.update(str(root / LEGACY_LAUNCHER_RELATIVE) for root in replacement_roots)
-    live_replacement = any(_presence(path) != "absent" for path in possible_launchers)
+    live_replacement = launcher_was_live
+    if not live_replacement:
+        possible_launchers = set(parsed["retiring_launchers"])
+        possible_launchers.update(str(root / LEGACY_LAUNCHER_RELATIVE) for root in replacement_roots)
+        live_replacement = any(_presence(path) != "absent" for path in possible_launchers)
     items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     unverified: list[dict[str, str]] = []

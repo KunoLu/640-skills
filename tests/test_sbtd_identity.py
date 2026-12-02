@@ -96,6 +96,34 @@ class DeveloperIdentityTests(unittest.TestCase):
         self.assertFalse((linked / ".sbtd").exists())
         self.assertEqual(identity.read_bytes(), b"name=main01\n")
 
+    def test_bounded_linked_checkout_blocks_replaced_main_before_git(self) -> None:
+        from sbtd_task_state import TaskStore
+
+        linked = self.linked_checkout()
+        identity = self.root / ".sbtd/developer"
+        identity.parent.mkdir()
+        identity.write_bytes(b"name=main01\n")
+        store = DeveloperStore(linked, read_only=True, git_policy="bounded")
+        self.assertEqual(store.resolve().name, "main01")
+        git = TaskStore._git
+        marker = self.root / ".git"
+        retained = self.root.parent / "retained-metadata"
+
+        def read_selected(store, *arguments):
+            self.assertEqual(store.root, linked)
+            result = git(store, *arguments)
+            if arguments[:2] == ("worktree", "list"):
+                marker.rename(retained)
+                marker.mkdir()
+            return result
+
+        with mock.patch.object(TaskStore, "_git", new=read_selected):
+            resolved = store.resolve()
+        self.assertEqual(resolved.status, "blocked")
+        self.assertFalse(resolved.first_write_eligible)
+        self.assertEqual(identity.read_bytes(), b"name=main01\n")
+        self.assertFalse((linked / ".sbtd").exists())
+
     def test_invalid_local_identity_never_falls_through_to_valid_main(self) -> None:
         linked = self.linked_checkout()
         main = self.root / ".sbtd/developer"

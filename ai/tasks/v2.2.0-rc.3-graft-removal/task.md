@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T11:59:32.482466+08:00"
+updated_at: "2026-12-02T14:22:45.902071+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -345,3 +345,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T11:45:59.478549+08:00 | blocked | checking | 用户确认按一轮修复、一轮完整复审处理 bb3273a 的 4 P1 和 4 P2。 | CI 46786697147，内审 reports/omp-review-bb3273a.txt；保持既有权限与交付边界。 |
 | 2026-12-02T11:46:12.631304+08:00 | checking | in-progress | OMP：开始 bb3273a 内审限定返修。 | 覆盖旧发布证据、OMP 作用域、Windows 写前隐私、目录恢复、Caveman 原件及 CI 权重；新 SHA 13/13 后仅一次完整内审。 |
 | 2026-12-02T11:59:32.482466+08:00 | in-progress | checking | OMP：完成 bb3273a 八项限定返修和本机回归；冻结新候选，等待同 SHA CI 及一次内审。 | 旧版调和与跳过记录核对发布／前驱链；OMP reset 检查多会话及 dotenv，独立退役空白覆盖按未设置处理；Windows 通过写句柄先证私密；目录发布前复核、Caveman 还原前检查整树；按原生清单移除 Linux 221、Windows 151 个失效权重，保留原测量。macOS 定点 203 passed、5 skipped、237 subtests passed（reports/unit-t3-bb-eight-20261202T115541.xml/md）；Ruff 及双语文档结构通过。新增 Windows 必跑两例，尚待原生执行。未合入、未外审。 |
+| 2026-12-02T13:19:36.235398+08:00 | checking | blocked | OMP：完成 776e514 一次完整内审，CHANGES_REQUESTED；已达本轮上限。 | bb3273a 的 4 P1、4 P2 原路径全部关闭，无早前关闭项重开。新报告另列 4 项 P1，以及产品和取证／说明 P2。16 组覆盖 143 个文件；精确 CI 46806611545 首次 13/13，两个 Windows DACL 用例实际通过，四读十写对照匹配。静态审查不是事故复现。reports/omp-review-776e514.txt/md；未追加修复、外审或合入。 |
+| 2026-12-02T13:48:19.172735+08:00 | blocked | checking | 用户确认处理 776e514 的 4 P1 和全部 P2，限一轮修复、一次完整复审。 | 内审 reports/omp-review-776e514.txt，4 P1、14 项产品 P2、5 组证据与手册 P2。 |
+| 2026-12-02T13:48:32.152554+08:00 | checking | in-progress | OMP：开始 776e514 内审限定返修。 | 保持既有兼容例外及授权边界，仅在隔离环境验收；新候选完整 CI 13/13 后一次原生内审。 |
+| 2026-12-02T14:22:45.902071+08:00 | in-progress | checking | OMP：完成 776e514 内审的 4 P1、14 项产品 P2、5 组取证和操作说明返修，冻结新候选。 | 本机隔离定点回归 167 passed、13 skipped、131 subtests passed；Ruff、Bash/Pwsh 解析、双语文档与真实命令形状核对通过；工作区 10 组 rc.2 写入对照匹配。三平台发现检查 Linux 2983、Windows 681、macOS 889；新增原生权限及路径用例须在新 SHA CI 实跑。reports/unit-t3-776-round-20261202T141657.xml/md。新 SHA 全绿后一次完整内审，未外审或合入。 |

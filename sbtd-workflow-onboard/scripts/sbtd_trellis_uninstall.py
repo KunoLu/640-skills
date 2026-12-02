@@ -1086,7 +1086,6 @@ def execute_trellis_uninstall(
     if before_execute is not None:
         before_execute()
     tool = _recheck_tool(payload["tool"])
-    vendor_environ = _bound_vendor_environ(environment, tool)
     if _checked_root(checked, environment) != checked:
         _fail("scope-conflict", "the project root changed during backup")
     replay_footprint(tool)
@@ -1104,6 +1103,10 @@ def execute_trellis_uninstall(
                 "a manifest path recorded as missing reappeared during backup: "
                 f"{relative}",
             )
+    if before_execute is not None:
+        before_execute()
+    tool = _recheck_tool(payload["tool"])
+    vendor_environ = _bound_vendor_environ(environment, tool)
     command = [tool["path"], "uninstall", "-y"]
     outcome["command"] = command
     outcome["backups"] = {"root": str(backup_dir), "refs": backup_refs}
@@ -1111,8 +1114,6 @@ def execute_trellis_uninstall(
     start_error: str | None = None
     stdout: str | None = None
     stderr: str | None = None
-    if before_execute is not None:
-        before_execute()
     try:
         completed = runner(
             command,

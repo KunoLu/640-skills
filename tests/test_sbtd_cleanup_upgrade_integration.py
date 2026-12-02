@@ -309,6 +309,96 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_windows_versioned_cleanup_withholds_confirmation_for_nonprivate_tree(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, check_windows_privacy=True)
 
+    @staticmethod
+    def _windows_transition_vault(base: Path) -> Path:
+        from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+
+        vault = base / "vault"
+        with _windows_private_creation(inheritable=False) as (attributes, _):
+            _windows_create_private_directory(vault, attributes)
+        return require_private_directory(vault)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows DACLs")
+    def test_windows_transition_journal_privately_replaces_checkpoint(self) -> None:
+        from sbtd_cleanup_upgrade import cleanup_transition_gate, cleanup_transition_state, set_cleanup_transition_state
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as raw:
+            vault = self._windows_transition_vault(retirement_fixture_root(raw))
+            vault_dacl = native_file_acl(vault).split("D:", 1)[1]
+            owner_ace = vault_dacl.partition("(")[2]
+            self.assertTrue(vault_dacl.startswith("P") and owner_ace.startswith("A;;FA;;;"),
+                            "fixture vault needs a protected, non-inheritable owner ACE")
+            manifest_id = "1" * 64
+            pending = {"status": "pending", "transition_id": "2" * 64}
+            ready = {"status": "ready", "cleanup_hash": "3" * 64}
+            with cleanup_transition_gate(vault, manifest_id):
+                journal, absent, saved = cleanup_transition_state(vault, manifest_id)
+                self.assertIsNone(saved)
+                pending_state = set_cleanup_transition_state(journal, absent, manifest_id, **pending)
+                self.assertEqual(cleanup_transition_state(vault, manifest_id)[1:], (
+                    pending_state, {"manifest_id": manifest_id, **pending},
+                ))
+                dacl = native_file_acl(journal).split("D:", 1)[1]
+                self.assertTrue(dacl.startswith("P") and dacl.partition("(")[2] == owner_ace,
+                                "pending journal DACL is not protected with the fixture's owner ACE")
+                ready_state = set_cleanup_transition_state(journal, pending_state, manifest_id, **ready)
+                with self.assertRaises(ContractError) as stale:
+                    set_cleanup_transition_state(journal, pending_state, manifest_id, **pending)
+                self.assertEqual(stale.exception.code, "state-conflict")
+
+            self.assertEqual(cleanup_transition_state(vault, manifest_id)[1:], (
+                ready_state, {"manifest_id": manifest_id, **ready},
+            ))
+            self.assertEqual(journal.read_bytes(), canonical_json_bytes({"manifest_id": manifest_id, **ready}))
+            dacl = native_file_acl(journal).split("D:", 1)[1]
+            self.assertTrue(dacl.startswith("P") and dacl.partition("(")[2] == owner_ace,
+                            "updated journal DACL is not protected with the fixture's owner ACE")
+            self.assertEqual(list(vault.iterdir()), [journal])
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows DACLs")
+    def test_windows_transition_journal_refuses_unproven_privacy_without_writes(self) -> None:
+        import sbtd_migration_files as files
+        from sbtd_cleanup_upgrade import cleanup_transition_gate, cleanup_transition_state, set_cleanup_transition_state
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as raw:
+            vault = self._windows_transition_vault(retirement_fixture_root(raw))
+            manifest_id = "1" * 64
+            pending = {"status": "pending", "transition_id": "2" * 64}
+            ready = {"status": "ready", "cleanup_hash": "3" * 64}
+            prove_acl = files._win32_acl_private
+
+            def refuse_new_file(handle, me, trusted, *, protected=False):
+                return not protected and prove_acl(handle, me, trusted)
+
+            with cleanup_transition_gate(vault, manifest_id):
+                journal, absent, _ = cleanup_transition_state(vault, manifest_id)
+                pinned = set_cleanup_transition_state(journal, absent, manifest_id, **pending)
+                original = journal.read_bytes()
+                before = set(vault.iterdir())
+                with (
+                    mock.patch.object(files, "_win32_acl_private", side_effect=refuse_new_file),
+                    self.assertRaises(ContractError) as write_refusal,
+                ):
+                    set_cleanup_transition_state(journal, pinned, manifest_id, **ready)
+                self.assertEqual(write_refusal.exception.code, "privacy-unproven")
+                self.assertEqual(journal.read_bytes(), original)
+                self.assertEqual(set(vault.iterdir()), before)
+
+                fixture_acl = native_file_acl(journal, world_rights="ReadAttributes")
+                require_private_directory(vault)
+                with self.assertRaises(ContractError) as read_refusal:
+                    cleanup_transition_state(vault, manifest_id)
+                self.assertEqual(read_refusal.exception.code, "privacy-unproven")
+                with self.assertRaises(ContractError) as update_refusal:
+                    set_cleanup_transition_state(journal, pinned, manifest_id, **ready)
+                self.assertEqual(update_refusal.exception.code, "privacy-unproven")
+                self.assertTrue(native_file_acl(journal) == fixture_acl, "refusal changed the fixture's DACL")
+
+            self.assertEqual(journal.read_bytes(), original)
+            self.assertEqual(list(vault.iterdir()), [journal])
+
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
         check_no_touch: bool = False, check_windows_privacy: bool = False,

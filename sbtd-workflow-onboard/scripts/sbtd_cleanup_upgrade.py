@@ -74,10 +74,12 @@ from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_migration_files import (
     _canonical,
     _preflight_posix_tree_permissions,
+    _read_private_windows_file,
     _replay_posix_tree_permissions,
     _require_absent_cleanup_destination,
     _require_plain_posix_permissions,
     _restore_posix_directory,
+    _save_private_windows_file,
     _snapshot_posix_tree_permissions,
     _target_in_scope,
     backup_reference,
@@ -539,11 +541,17 @@ def cleanup_transition_gate(vault: Path, manifest_id: str) -> Iterator[None]:
 
 def cleanup_transition_state(vault: Path, manifest_id: str) -> tuple[Path, dict[str, Any], dict[str, Any] | None]:
     journal = require_private_directory(vault, darwin_acl=True) / f"cleanup-transition-{manifest_id}.json"
-    state = snapshot(journal)
-    if state["type"] == "absent":
-        return journal, state, None
-    raw = read_file(journal, state)
-    if sys.platform == "darwin":
+    if os.name == "nt":
+        raw = _read_private_windows_file(journal)
+        if raw is None:
+            return journal, {"type": "absent", "checksum": None}, None
+        state = {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}
+    else:
+        state = snapshot(journal)
+        if state["type"] == "absent":
+            return journal, state, None
+        raw = read_file(journal, state)
+    if os.name == "nt" or sys.platform == "darwin":
         require_private_directory(vault, darwin_acl=True)
     data = _strict_loads(raw)
     fields = {
@@ -582,14 +590,16 @@ def matches_pending_transition_receipt(
 def set_cleanup_transition_state(
     journal: Path, state: Mapping[str, Any], manifest_id: str, **data: Any,
 ) -> dict[str, Any]:
+    raw = canonical_json_bytes({"manifest_id": manifest_id, **data})
+    if os.name == "nt":
+        return _save_private_windows_file(journal, raw, expected=state)["state"]
+
     def check_vault() -> None:
         require_private_directory(journal.parent, darwin_acl=True)
 
     guard = check_vault if sys.platform == "darwin" else None
     if guard is not None:
         guard()
-    document = {"manifest_id": manifest_id, **data}
-    raw = canonical_json_bytes(document)
     write_file(journal, raw, state, scope=journal.parent, before_publish=guard)
     return {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}
 

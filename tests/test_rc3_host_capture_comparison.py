@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -48,6 +49,59 @@ class ReadOnlyCaptureComparisonTests(unittest.TestCase):
                 with self.subTest(output=output), self.assertRaisesRegex(ValueError, "outside the measured fixture"):
                     read_capture.record(output, "rc2", source, fixture / "project", fixture / "skills")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX read capture")
+    def test_record_exposes_only_native_git_on_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, source, output = self.record_fixture(
+                Path(directory).resolve(),
+                "import json, os, shutil\n"
+                "from pathlib import Path\n"
+                "search = os.get_exec_path()\n"
+                "git = shutil.which('git')\n"
+                "print(json.dumps({'tools': sorted(p.name for p in Path(search[0]).iterdir()) "
+                "if len(search) == 1 else [], 'git': str(Path(git).resolve()) if git else None}))\n",
+            )
+            read_capture.record(output, "rc2", source, fixture / "project", fixture / "skills")
+            native = shutil.which("git", path=os.defpath)
+            self.assertIsNotNone(native)
+            for host in ("codex", "omp"):
+                for action in ("check", "plan"):
+                    observed = json.loads((output / f"rc2-{host}-{action}.json").read_bytes())
+                    self.assertEqual(observed, {"tools": ["git"], "git": str(Path(native).resolve())})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX read capture")
+    def test_record_refuses_fixture_path_with_path_separator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / f"path{os.pathsep}entry"
+            fixture, source, output = self.record_fixture(root, "print('{}')\n")
+            with self.assertRaisesRegex(ValueError, "cannot be represented as one PATH entry"):
+                read_capture.record(output, "rc2", source, fixture / "project", fixture / "skills")
+            self.assertEqual(list(output.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX archive evidence")
+    def test_compare_rejects_unchanged_package_outside_declared_archive(self):
+        git = write_capture.native_git()
+        commit = write_capture.local_git(git, "rev-parse", "HEAD").decode().strip()
+        tree = write_capture.local_git(git, "rev-parse", f"{commit}:{write_capture.PACKAGE}").decode().strip()
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, source, output = self.record_fixture(
+                Path(directory).resolve(),
+                "import json, sys\nprint(json.dumps({'mode': sys.argv[1]}, indent=2))\n",
+            )
+            read_capture.record(output, "rc2", source, fixture / "project", fixture / "skills")
+            receipt_path = output / "rc2-codex-plan.argv.json"
+            receipt = json.loads(receipt_path.read_bytes())
+            self.assertEqual(receipt["packageBefore"], receipt["packageAfter"])
+            archived = write_capture.archived_package(git, commit, tree, extract_to=fixture.parent)
+            with self.assertRaisesRegex(ValueError, "does not match the declared Git archive"):
+                read_capture.verify_package_capture(output, "rc2", archived)
+
+            measured = write_capture.tree(fixture.parent / write_capture.PACKAGE)
+            (output / "rc2-package-tree.json").write_bytes(write_capture.encode(measured, indent=2))
+            digest = read_capture.verify_package_capture(output, "rc2", archived)
+            with self.assertRaisesRegex(ValueError, "does not match its archive-bound inventory"):
+                read_capture.compare(output, "codex", "plan", ("", ""), (digest, ""))
+
     @unittest.skipUnless(os.name == "posix", "POSIX capture reader")
     def test_compare_rejects_pre_whole_fixture_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -60,7 +114,7 @@ class ReadOnlyCaptureComparisonTests(unittest.TestCase):
                 "fixtureBefore": "0" * 64, "fixtureAfter": "0" * 64,
             }), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "whole-fixture capture provenance"):
-                read_capture.compare(output, "codex", "plan", ("", ""))
+                read_capture.compare(output, "codex", "plan", ("", ""), ("", ""))
 
     @unittest.skipUnless(os.name == "posix", "POSIX capture reader")
     def test_windows_record_is_explicitly_unsupported(self):
@@ -75,7 +129,7 @@ class ReadOnlyCaptureComparisonTests(unittest.TestCase):
                 "fixtureAfter": "0" * 64,
             }), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "does not support Windows captures"):
-                read_capture.compare(root, "codex", "plan", ("", ""))
+                read_capture.compare(root, "codex", "plan", ("", ""), ("", ""))
 
 
 class WriteCaptureBoundaryTests(unittest.TestCase):
@@ -122,6 +176,37 @@ class WriteCaptureBoundaryTests(unittest.TestCase):
                 write_capture.same(old, new, "normalized stdout")
         with self.assertRaisesRegex(ValueError, "unexpected difference"):
             write_capture.same({"stop": False}, {"stop": 0}, "retirement disclosure", canonical=True)
+
+    def test_upgrade_checksum_allowlist_preserves_nested_key_order(self):
+        def captured(checksum, package_checksum, *, shuffle=None, extra=None):
+            desired = {"type": "file", "checksum": checksum}
+            row = {
+                "desired": {"checksum": checksum, "type": "file"},
+                "after": desired.copy(),
+                "mechanical_after": desired.copy(),
+            }
+            resource = {"source": {"state": desired.copy()}, "desired": desired.copy()}
+            executor = {"package_state": {"type": "directory", "checksum": package_checksum}}
+            states = {
+                "plan source": resource["source"]["state"], "plan desired": resource["desired"],
+                "executor": executor["package_state"], **row,
+            }
+            if shuffle is not None:
+                state = states[shuffle]
+                first = next(iter(state))
+                state[first] = state.pop(first)
+            if extra is not None:
+                states[extra]["unreviewed"] = True
+            write_capture.normalize_upgrade_states(resource, row, executor, desired, package_checksum)
+            return resource, row, executor
+
+        released = captured("1" * 64, "2" * 64)
+        self.assertEqual(write_capture.encode(released), write_capture.encode(captured("3" * 64, "4" * 64)))
+        for field in ("plan source", "plan desired", "desired", "after", "mechanical_after", "executor"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "unexpected difference"):
+                write_capture.same(released, captured("3" * 64, "4" * 64, shuffle=field), "upgrade parity")
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "differs from"):
+                captured("3" * 64, "4" * 64, extra=field)
 
     @unittest.skipUnless(hasattr(os, "chflags") and hasattr(stat, "UF_NODUMP"), "native BSD file flags")
     def test_nodump_change_is_visible_without_mode_or_content_drift(self):

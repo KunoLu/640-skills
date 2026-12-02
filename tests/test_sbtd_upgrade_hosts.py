@@ -132,6 +132,26 @@ class ScopeValidationTests(unittest.TestCase):
                 hosts.build_host_resources(scope)
             self.assertEqual(caught.exception.code, "scope-conflict")
 
+    def test_absent_codex_alias_rejects_unproven_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _codex_host(base, _runtime(base))
+            canonical = Path(host["config"])
+            canonical.parent.mkdir(parents=True)
+            other = base / "other"
+            other.mkdir()
+            alias = canonical.with_name("CONFIG.TOML")
+            for spelling, completed in (
+                (alias, ()),
+                (alias, (str(canonical.with_name("hooks.json")),)),
+                (other / alias.name, (str(canonical),)),
+                (canonical.with_name("other.toml"), (str(canonical),)),
+            ):
+                host["config"] = str(spelling)
+                with self.subTest(spelling=spelling, completed=completed), self.assertRaises(ContractError) as caught:
+                    hosts.verify_hosts({"hosts": [host]}, completed_targets=completed)
+                self.assertEqual(caught.exception.code, "scope-conflict")
+
     def test_distinct_codex_case_entries_are_not_aliases_even_if_hardlinked(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -311,6 +331,54 @@ class HostPlatformNormalizationTests(unittest.TestCase):
             spawned.Popen.assert_not_called()
             self.assertEqual(result["hosts"][0]["host"]["checks"]["protocol"]["status"], "not-applicable")
             self.assertEqual(result["hosts"][0]["host"]["checks"]["host_load"]["status"], "not-applicable")
+
+    def test_probe_restores_exact_custom_omp_codex_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _omp_host(base, _runtime(base))
+            home = base / "account"
+            config_home = home / "custom-omp"
+            host["config_home"] = str(config_home)
+            project = base / "selected-project"
+            project.mkdir()
+            host["project_roots"] = [str(project)]
+            caller = base / "unselected-account"
+            inherited = home / ".codex" / "config.toml"
+            for config in (inherited, caller / ".codex" / "config.toml"):
+                config.parent.mkdir(parents=True)
+                config.write_bytes(b'[mcp_servers.neighbor]\ncommand = "fixture-only"\n')
+            environment = {
+                "HOME": str(caller), "USERPROFILE": str(caller), "OMP_PROFILE": "ambient",
+                "PI_CONFIG_DIR": "ambient-omp", "CODEX_HOME": str(caller / ".codex"),
+            }
+            for agent, exact in (
+                (config_home / "agent", True),
+                (config_home / "profiles" / "work" / "agent", True),
+                (config_home / "profiles" / "work" / "other", False),
+            ):
+                agent.mkdir(parents=True)
+                config = agent / "mcp.json"
+                config.write_bytes(b"{}\n")
+                settings = agent / "config.yml"
+                settings.write_bytes(b"enabledProviders: [codex]\n")
+                host["config"] = str(config)
+                with (
+                    self.subTest(agent=agent),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(hosts, "_which", return_value=None),
+                    mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected host launch")),
+                    mock.patch.object(hosts, "read_file", wraps=hosts.read_file) as read,
+                ):
+                    result = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                    load = result["hosts"][0]["host"]["checks"]["host_load"]
+                    self.assertEqual(
+                        (load["status"], load["reason"]),
+                        ("unavailable", "host-cli-not-found") if exact else ("failed", "unsafe-registered-server"),
+                    )
+                    expected = {str(config), str(settings)}
+                    if exact:
+                        expected.add(str(inherited))
+                    self.assertEqual({str(call.args[0]) for call in read.call_args_list}, expected)
 
 
     def test_probe_spawns_selected_host_and_refuses_retained_server(self) -> None:

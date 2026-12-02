@@ -12,6 +12,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -461,6 +462,7 @@ def build_completed_historical(
     archived_successor: bool = False,
     archive_scope_alias: bool = False,
     retained_legacy_skills: bool = False,
+    platformless_alpha: bool = False,
 ) -> dict:
     """Model a completed rc.2 deployment without running Graft."""
     import sbtd_migration_plan as migration_plan
@@ -473,10 +475,16 @@ def build_completed_historical(
     )
     from sbtd_migration_files import backup_reference
     from tests.test_sbtd_migration_apply import legacy_project
-    from shutil import copytree
+    from shutil import copytree, rmtree
     from tests.test_sbtd_retirement import RC2_GRAFT_FENCE, released_codex_mcp_bytes
 
     roots = [legacy_project(base, name) for name in ("alpha", "beta")]
+    if platformless_alpha:
+        alpha = roots[0]
+        rmtree(alpha / ".codex")
+        (alpha / ".trellis/.template-hashes.json").write_bytes(
+            canonical_json_bytes({"__version": 2, "hashes": {}})
+        )
     if codex_registration:
         # Only the historical Codex registration needs standalone retirement.
         # Neither project's retained rules should carry an unrelated cleanup marker.
@@ -2529,6 +2537,31 @@ class HistoricalFollowupTests(unittest.TestCase):
 
 
 class PublicVerifyTests(unittest.TestCase):
+    def test_historical_empty_platforms_keeps_later_host_root_and_independent_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base, platformless_alpha=True)
+            alpha, beta = built["roots"]
+            manifest = contracts.load_document(built["manifest_path"].read_bytes(), "manifest")
+            self.assertEqual(manifest["payload"]["projects"][0]["platforms"], [])
+            host = alpha / ".codex"
+            host.mkdir()
+            (host / "config.toml").write_bytes(b"# Local settings added after migration\n")
+            before = snapshot(base)
+
+            observed, code = _verify(built)
+
+            self.assertEqual((code, observed["status"]), (3, "failed"), observed)
+            payload = observed["migration"]["verification"]["payload"]
+            self.assertEqual({row["root"]: row["status"] for row in payload["projects"]}, {
+                str(alpha): "not-verified", str(beta): "failed",
+            })
+            rows = {row["target"]: row for row in payload["legacy_resources"]}
+            self.assertEqual(rows[str(alpha / "graft")]["bytes"], "match")
+            drifted = rows[str(beta / "graft")]
+            self.assertEqual((drifted["bytes"], drifted["status"]), ("differ", "drifted"))
+            self.assertEqual(snapshot(base), before)
+
     def test_historical_ignore_drift_does_not_mask_other_graft_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
@@ -2936,6 +2969,40 @@ class PublicVerifyTests(unittest.TestCase):
                                      "verified" if proof == new_proof else "not-verified")
                     self.assertEqual(rows[str(beta / "graft")]["status"], "drifted")
                     self.assertEqual(snapshot(base), before)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_darwin_mode_sidecar_acl_withholds_proof_but_keeps_byte_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            built = build_completed_historical(base)
+            alpha, beta = built["roots"]
+            sidecar = built["attestation"]
+            sidecar.chmod(0o600)
+            before = snapshot(base)
+            observed, _code = _verify(built)
+            rows = observed["migration"]["verification"]["payload"]["legacy_resources"]
+            rules = str(alpha / "AGENTS.md")
+            self.assertEqual(next(row for row in rows if row["target"] == rules)["status"], "verified")
+
+            subprocess.run(
+                ["/bin/chmod", "+a", "everyone deny execute", str(sidecar)],
+                check=True, capture_output=True,
+            )
+            try:
+                self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
+                observed, code = _verify(built)
+                self.assertEqual((code, observed["status"]), (3, "failed"), observed)
+                payload = observed["migration"]["verification"]["payload"]
+                rows = {row["target"]: row for row in payload["legacy_resources"]}
+                matched = rows[rules]
+                self.assertEqual((matched["bytes"], matched["mode"], matched["status"]),
+                                 ("match", "absent", "not-verified"))
+                self.assertIsNone(matched["mode_source"])
+                drifted = rows[str(beta / "graft")]
+                self.assertEqual((drifted["bytes"], drifted["status"]), ("differ", "drifted"))
+                self.assertEqual(snapshot(base), before)
+            finally:
+                subprocess.run(["/bin/chmod", "-N", str(sidecar)], check=True, capture_output=True)
 
     def test_sidecar_for_another_deployment_is_not_mode_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

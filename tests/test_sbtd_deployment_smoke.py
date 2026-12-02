@@ -91,6 +91,56 @@ class DeploymentSmokeTests(unittest.TestCase):
                 self.assertTrue(verdicts["probe-only"].ignored)
             self.assertEqual(source.read_text(encoding="utf-8"), "/probe-only\n")
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows DACLs")
+    def test_windows_smoke_publishes_protected_json_and_markdown(self):
+        from tests.retirement_fixture import retirement_fixture_root
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = retirement_fixture_root(raw)
+            project = base / "project"
+            project.mkdir()
+            evidence = require_private_directory(base / "evidence", create=True)
+
+            report, summary = run_project_smoke(project, evidence)
+            json_path, markdown_path = Path(report["path"]), Path(summary["path"])
+            self.assertEqual(markdown_path, json_path.with_suffix(".md"))
+            report_dacl = native_file_acl(json_path).split("D:", 1)[1]
+            summary_dacl = native_file_acl(markdown_path).split("D:", 1)[1]
+            self.assertTrue(report_dacl.startswith("P"), "JSON report DACL is not protected")
+            self.assertTrue(summary_dacl.startswith("P") and summary_dacl.partition("(")[2] == report_dacl.partition("(")[2],
+                            "Markdown report DACL differs from the protected JSON report policy")
+            self.assertEqual(summary["state"], snapshot(markdown_path))
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows DACLs")
+    def test_windows_smoke_refuses_unproven_markdown_without_publishing_it(self):
+        import sbtd_migration_files as files
+        from tests.retirement_fixture import retirement_fixture_root
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = retirement_fixture_root(raw)
+            project = base / "project"
+            project.mkdir()
+            evidence = require_private_directory(base / "evidence", create=True)
+            prove_acl = files._win32_acl_private
+            before = snapshot(project)
+
+            def refuse_after_report(handle, me, trusted, *, protected=False):
+                if protected and any(evidence.glob("onboard-cli-smoke-*.json")):
+                    return False
+                return prove_acl(handle, me, trusted, protected=protected)
+
+            with (
+                mock.patch.object(files, "_win32_acl_private", side_effect=refuse_after_report),
+                self.assertRaises(ContractError) as refused,
+            ):
+                run_project_smoke(project, evidence)
+            self.assertEqual(refused.exception.code, "privacy-unproven")
+            report, = evidence.iterdir()
+            self.assertEqual(report.suffix, ".json")
+            self.assertEqual(json.loads(report.read_bytes())["status"], "passed")
+            self.assertEqual(snapshot(project), before)
+
     def test_isolated_check_projects_seals_closed_projection(self):
         with tempfile.TemporaryDirectory() as raw:
             base = Path(raw).resolve()

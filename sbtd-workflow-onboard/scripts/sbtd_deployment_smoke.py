@@ -468,7 +468,9 @@ def run_project_smoke(
 ) -> list[dict[str, Any]]:
     """Run trusted check-projects and seal the closed projection. Raise on failure."""
     from onboard import _native_git_location
-    from sbtd_migration_files import require_private_directory, save_document, snapshot, write_file
+    from sbtd_migration_files import (
+        _save_private_windows_file, require_private_directory, save_document, snapshot, write_file,
+    )
 
     selected = Path(root)
     require_project_smoke_roots((selected,))
@@ -597,5 +599,10 @@ def run_project_smoke(
     if _source_identity(selected, git=git) != (source_ref, source_commit):
         _fail("revision-conflict", "the selected project revision changed during check-projects", 5)
     report_ref = save_document(report_path, document, private_root=vault)
-    write_file(summary_path, summary.encode("utf-8"), _ABSENT, scope=vault)
-    return [report_ref, {"path": str(summary_path), "state": snapshot(summary_path)}]
+    summary_bytes = summary.encode("utf-8")
+    if os.name == "nt":
+        summary_ref = _save_private_windows_file(summary_path, summary_bytes)
+    else:
+        write_file(summary_path, summary_bytes, _ABSENT, scope=vault)
+        summary_ref = {"path": str(summary_path), "state": snapshot(summary_path)}
+    return [report_ref, summary_ref]

@@ -395,6 +395,7 @@ def _declare_project_agents(
     *,
     check_live: bool,
     applied: Mapping[str, Mapping[str, Any]] | None = None,
+    projects: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     origin = _declare_approved_agents(payload, private, check_live=check_live)
     from sbtd_migration_plan import _operation, _project_template_reference, _state_requirement
@@ -405,7 +406,7 @@ def _declare_project_agents(
     original_operations = {project["root"]: project["private_operations"] for project in origin["projects"]}
     source = None
     followup = payload.get("followup") is not None
-    for project in payload["projects"]:
+    for project in payload["projects"] if projects is None else projects:
         root = project["root"]
         target = Path(root) / "AGENTS.md"
         present = _project_agents_present(target)
@@ -1167,12 +1168,14 @@ def _cleanup_safe_input_drift(
 
 def _check_project_agents_declarations(
     payload: Mapping[str, Any], applied: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    projects: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     expected: dict[str, list[dict[str, Any]]] = {
         project["root"]: [] for project in payload["projects"]
     }
-    _declare_project_agents(payload, expected, check_live=False, applied=applied)
-    for project in payload["projects"]:
+    _declare_project_agents(payload, expected, check_live=False, applied=applied, projects=projects)
+    for project in payload["projects"] if projects is None else projects:
         actual = [
             operation
             for operation in project["private_operations"]
@@ -1896,18 +1899,46 @@ def _assemble_deployment_evidence(
     return evidence
 
 
+def _stage_results_for_projects(
+    results: Mapping[str, Mapping[str, Any]], roots: set[str] | None,
+) -> Mapping[str, Mapping[str, Any]]:
+    if roots is None:
+        return results
+    return {
+        rid: row for rid, row in results.items()
+        if not roots.isdisjoint(row["dependent_projects"])
+    }
+
+
+def _check_deployment_source_backups(
+    manifest: Mapping[str, Any], projects: Sequence[Mapping[str, Any]] | None,
+) -> None:
+    from sbtd_migration import _check_source_backups
+
+    if projects is not None:
+        # Restrict only the live readback, not the sealed document or bindings.
+        manifest = {**manifest, "payload": {**manifest["payload"], "projects": projects}}
+    _check_source_backups(manifest)
+
+
 def _check_deployment_apply_originals(
     manifest: Mapping[str, Any], applied_results: Mapping[str, Mapping[str, Any]],
+    *,
+    project_roots: set[str] | None = None,
 ) -> Mapping[str, Any] | None:
-    from sbtd_migration import _check_source_backups, _check_stage_backups, _result_index
+    from sbtd_migration import _check_stage_backups, _result_index
 
-    _check_stage_backups({"apply": applied_results})
+    _check_stage_backups({"apply": _stage_results_for_projects(applied_results, project_roots)})
     if manifest["payload"].get("successor") is not None:
         from sbtd_migration_plan import _verify_successor_predecessor
 
         predecessor, previous_apply = _verify_successor_predecessor(manifest)
-        _check_source_backups(predecessor)
-        _check_stage_backups({"apply": _result_index(previous_apply)})
+        projects = None if project_roots is None else [
+            project for project in predecessor["payload"]["projects"]
+            if project["root"] in project_roots
+        ]
+        _check_deployment_source_backups(predecessor, projects)
+        _check_stage_backups({"apply": _stage_results_for_projects(_result_index(previous_apply), project_roots)})
         return predecessor
     return None
 
@@ -1938,10 +1969,14 @@ def _check_deployment_ignore_protection(payload: Mapping[str, Any]) -> None:
 
 def _check_project_smoke_eligibility(
     payload: Mapping[str, Any], applied: Mapping[str, Mapping[str, Any]],
+    *,
+    projects: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     from sbtd_deployment_smoke import require_retained_batch_trees
 
-    _check_project_agents_declarations(payload, applied)
+    _check_project_agents_declarations(payload, applied, projects=projects)
+    if projects is not None:
+        payload = {**payload, "projects": projects}
     for project in payload["projects"]:
         if not any(op["phase"] == "deploy" for op in project["private_operations"]):
             if not _project_agents_present(Path(project["root"]) / "AGENTS.md"):
@@ -1956,6 +1991,7 @@ def _require_apply_outcomes(
     observed: Mapping[str, Mapping[str, Any]],
     *,
     origin: Mapping[str, Any] | None = None,
+    project_roots: set[str] | None = None,
     for_evidence: bool = False,
 ) -> None:
     """Keep apply outcomes unless a bound deployment superseded them."""
@@ -1969,6 +2005,8 @@ def _require_apply_outcomes(
     for batch in batches:
         for operation in contracts._manifest_operations(batch):
             if operation["phase"] != "apply":
+                continue
+            if project_roots is not None and project_roots.isdisjoint(operation["dependent_projects"]):
                 continue
             rid = operation["resource_id"]
             deployment = observed.get(rid, {})
@@ -2024,7 +2062,6 @@ def save_deployment_evidence(
     from sbtd_deployment_smoke import require_project_smoke_revisions
     from sbtd_migration import (
         _check_reference,
-        _check_source_backups,
         _check_stage_backups,
         _require_reconciliation_provenance,
         _result_index,
@@ -2033,37 +2070,60 @@ def save_deployment_evidence(
 
     manifest = context.manifest
     payload = manifest["payload"]
-    has_success = any(project["status"] == "succeeded" for project in evidence["payload"]["projects"])
+    evidence_projects = evidence["payload"]["projects"]
+    succeeded = {project["root"] for project in evidence_projects if project["status"] == "succeeded"}
+    # Partial execution keeps every observed row. Revalidate acceptance for
+    # successful projects and their dependencies; reconciliation stays batch-wide.
+    project_roots = (
+        succeeded if 0 < len(succeeded) < len(evidence_projects)
+        and evidence["payload"].get("reconciliation") is None else None
+    )
+    projects = None if project_roots is None else [
+        project for project in payload["projects"] if project["root"] in project_roots
+    ]
     provenance = _require_reconciliation_provenance(manifest, evidence)
     applied_results = _result_index(context.applied)
-    if provenance or has_success:
-        _check_source_backups(manifest)
-        _check_deployment_apply_originals(manifest, applied_results)
-        _check_stage_backups({"deploy": results})
-    _check_project_smoke_eligibility(payload, applied_results)
-    if provenance or has_success:
+    origin = None
+    checked_results = _stage_results_for_projects(results, project_roots)
+    if provenance or succeeded:
+        _check_deployment_source_backups(manifest, projects)
+        origin = _check_deployment_apply_originals(manifest, applied_results, project_roots=project_roots)
+        _check_stage_backups({"deploy": checked_results})
+    _check_project_smoke_eligibility(payload, applied_results, projects=projects)
+    if provenance or succeeded:
         for operation in contracts._manifest_operations(payload):
             if operation["phase"] != "deploy":
                 continue
-            observed = results.get(operation["resource_id"])
+            observed = checked_results.get(operation["resource_id"])
             if observed is None or observed["status"] != "succeeded":
                 continue
             _check_reference({"path": operation["target"], "state": observed["after"]})
-        if has_success:
-            require_project_smoke_revisions(payload["projects"], git=context.smoke_git)
-            _require_apply_outcomes(manifest, applied_results, results, for_evidence=True)
-        for project in evidence["payload"]["projects"]:
+        if succeeded:
+            require_project_smoke_revisions(payload["projects"] if projects is None else projects, git=context.smoke_git)
+            _require_apply_outcomes(
+                manifest, applied_results, results, origin=origin, for_evidence=True, project_roots=project_roots,
+            )
+        for project in evidence_projects:
+            if project_roots is not None and project["root"] not in project_roots:
+                continue
             for reference in project["report_refs"]:
                 _check_reference(reference)
-    if has_success:
+    if succeeded:
         _require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
-    for reference in (*provenance, *context.no_touch_refs):
+    for reference in provenance:
         _check_reference(reference)
+    skipped_no_touch = {
+        proof["target"]["path"] for project in payload["projects"]
+        if project["root"] not in project_roots and (proof := project.get("agents_no_touch")) is not None
+    } if project_roots is not None and context.no_touch_refs else ()
+    for reference in context.no_touch_refs:
+        if reference["path"] not in skipped_no_touch:
+            _check_reference(reference)
     with _lock_followup_retirement(payload):
         _refresh_followup_retirement(manifest)
         _require_deployment_inputs_unchanged(context)
         _require_followup_retirement_open(payload)
-        if has_success:
+        if succeeded:
             _require_published_followup_profile_clear(payload, results)
         save_document(
             context.output_path, evidence, private_root=context.manifest_path.parent
@@ -2242,12 +2302,14 @@ def _require_followup_retirement_open(payload: Mapping[str, Any]) -> None:
 
 def _require_launcher_registrations_clear(
     selections: Mapping[str, Any], replacement_roots: Sequence[Path],
+    *, launcher_was_live: bool,
 ) -> None:
     from sbtd_retirement import _points_at_retiring, inspect_retirement
 
-    report = inspect_retirement(selections={
-        **selections, "replacement_roots": list(map(str, replacement_roots)),
-    })
+    report = inspect_retirement(
+        selections={**selections, "replacement_roots": list(map(str, replacement_roots))},
+        launcher_was_live=launcher_was_live,
+    )
     if report["status"] == "blocked" or any(
         item["at_risk"] if item["launcher"] is None else _points_at_retiring(
             item["launcher"]["path"], set(), replacement_roots=replacement_roots,
@@ -2259,7 +2321,7 @@ def _require_launcher_registrations_clear(
 
 def _require_followup_omp_profiles_clear(
     roots: Sequence[str], recorded: Sequence[Path], replacement_roots: Sequence[Path],
-    *, home: Path, replacing_launcher: bool,
+    *, home: Path, replacing_launcher: bool, launcher_was_live: bool,
 ) -> None:
     """Observe active OMP and exact recorded agents without enumerating profiles."""
     from sbtd_onboard_retirement import _launch_context, _observe_registrations
@@ -2305,11 +2367,19 @@ def _require_followup_omp_profiles_clear(
             _require_launcher_registrations_clear(
                 {"configs": [*explicit, *observed], **_launch_context("omp", home, environ)},
                 replacement_roots,
+                launcher_was_live=launcher_was_live,
             )
     except (contracts.ContractError, OSError, RuntimeError, ValueError) as error:
         if isinstance(error, contracts.ContractError) and error.code == _LAUNCHER_DEPENDENCY[0]:
             raise
         _fail("retirement-required", "the selected OMP profile's launcher dependencies could not be observed safely")
+
+
+def _replacement_launcher_may_be_live(root: Path) -> bool:
+    from sbtd_retirement import _walk
+    from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
+
+    return _walk(root / LEGACY_LAUNCHER_RELATIVE) != "absent"
 
 
 def _require_published_followup_profile_clear(
@@ -2318,16 +2388,29 @@ def _require_published_followup_profile_clear(
     """Recheck the same selected host domains after launcher withdrawal."""
     if payload.get("followup") is None or legacy_graft_operations(payload):
         return
-    replaced = [
-        target for op in payload["shared_operations"]
-        if op["change"]["kind"] == "copy-directory"
-        and (target := Path(op["target"])).name == "sbtd-workflow-onboard"
-        and (row := results.get(op["resource_id"])) is not None
-        and row["status"] == "succeeded" and row["before"]["type"] == "directory"
-        and row["before"] != row["after"]
-    ]
+    from sbtd_migration import _check_reference
+
+    replaced = []
+    launcher_was_live = False
+    for op in payload["shared_operations"]:
+        target = Path(op["target"])
+        row = results.get(op["resource_id"])
+        if (
+            op["change"]["kind"] != "copy-directory" or target.name != "sbtd-workflow-onboard"
+            or row is None or row["status"] != "succeeded" or row["before"]["type"] != "directory"
+            or row["before"] == row["after"]
+        ):
+            continue
+        replaced.append(target)
+        if not launcher_was_live:
+            # A resumed or observed cutover has the exact pre-withdrawal tree.
+            original = row["backup_ref"]
+            _check_reference(original, 3)
+            launcher_was_live = _replacement_launcher_may_be_live(Path(original["path"]))
     if replaced:
-        _require_followup_launcher_dependencies_clear(payload, replaced, after_withdrawal=True)
+        _require_followup_launcher_dependencies_clear(
+            payload, replaced, after_withdrawal=True, launcher_was_live=launcher_was_live,
+        )
 
 
 def _followup_predecessor_domains(payload: Mapping[str, Any]) -> tuple[set[str], list[Path]]:
@@ -2358,15 +2441,16 @@ def _require_followup_launcher_dependencies_clear(
     replacement_roots: Sequence[Path],
     *,
     after_withdrawal: bool = False,
-) -> None:
+    launcher_was_live: bool = False,
+) -> bool:
     if not replacement_roots:
-        return
+        return False
     from onboard import user_home
     from sbtd_cleanup_legacy import _omp_launch_environment
-    from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
-    from sbtd_upgrade_hosts import _has_live_launcher, _registration_observations
+    from sbtd_upgrade_hosts import _registration_observations
     from sbtd_upgrade_paths import same_directory
 
+    live_replacement = launcher_was_live or any(_replacement_launcher_may_be_live(root) for root in replacement_roots)
     codex_homes, recorded_omp = _followup_predecessor_domains(payload)
     codex_homes.update(scope["path"] for scope in payload["shared_roots"] if scope["kind"] == "codex-home")
     roots = [project["root"] for project in payload["projects"]]
@@ -2390,13 +2474,13 @@ def _require_followup_launcher_dependencies_clear(
     _require_launcher_registrations_clear(
         {"host": "codex", "configs": [*configs, *codex_project_configs], "codex_environ": launch_environment},
         replacement_roots,
+        launcher_was_live=live_replacement,
     )
     _require_followup_omp_profiles_clear(
         roots, recorded_omp, replacement_roots, home=home,
-        replacing_launcher=after_withdrawal or _has_live_launcher([
-            str(root / LEGACY_LAUNCHER_RELATIVE) for root in replacement_roots
-        ]),
+        replacing_launcher=after_withdrawal or live_replacement, launcher_was_live=live_replacement,
     )
+    return live_replacement
 
 
 def execute_migration_deployment(
@@ -2494,6 +2578,7 @@ def execute_migration_deployment(
         and context.expected_before[operation["resource_id"]] != operation["change"]["source_ref"]["state"]
     }
     _require_followup_launcher_dependencies_clear(payload, sorted(replacements, key=str))
+    live_withdrawal = False
 
     def require_publication_clear(replacement: Path | None = None) -> None:
         if followup:
@@ -2510,12 +2595,15 @@ def execute_migration_deployment(
         _require_deployment_inputs_unchanged(context)
         _require_followup_retirement_open(payload)
         if replacement is not None:
-            _require_followup_launcher_dependencies_clear(payload, (replacement,), after_withdrawal=True)
+            _require_followup_launcher_dependencies_clear(
+                payload, (replacement,), after_withdrawal=True, launcher_was_live=live_withdrawal,
+            )
 
     def require_withdrawal_clear(target: Path) -> None:
+        nonlocal live_withdrawal
         require_publication_clear()
         if target in replacements:
-            _require_followup_launcher_dependencies_clear(payload, (target,))
+            live_withdrawal = _require_followup_launcher_dependencies_clear(payload, (target,))
 
     applied_results = _result_index(context.applied)
     _check_project_smoke_eligibility(payload, applied_results)

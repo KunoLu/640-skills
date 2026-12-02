@@ -19,11 +19,11 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
 if __name__ == "__main__":
     # Installed source directories can themselves be sealed deployment inputs.
@@ -6821,12 +6821,31 @@ def project_status_exit_code(status: object) -> int:
     return 0
 
 
-def _smoke_tracked_files(
-    project_root: Path, paths: list[str], scratch: Path, *, git: Path | None = None,
-) -> subprocess.CompletedProcess[str] | None:
-    """Use the real worktree's tracked state without letting Git touch its index."""
+@contextmanager
+def _open_shadow_git_file(path: Path) -> Iterator[BinaryIO]:
+    if os.name == "nt":
+        from sbtd_migration_files import _create_private_windows_file
+
+        with _create_private_windows_file(path) as (_, fd), os.fdopen(fd, "wb", closefd=False) as target:
+            yield target
+    else:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as target:
+            yield target
+
+
+@contextmanager
+def _shadow_git_index(
+    project_root: Path, scratch: Path | None = None, *,
+    git: Path | None = None, selected_roots: tuple[Path, ...] = (),
+) -> Iterator[Path | None]:
+    """Read tracked state without letting Git touch the live index or its split bases."""
     from onboard_contracts import ContractError, _path_contains
-    from sbtd_migration_files import require_private_directory
+    from sbtd_migration_files import _private_sibling, require_private_directory
+
+    if not os.path.lexists(project_root / ".git"):
+        yield None
+        return
 
     discovered = run_project_command(
         ("git", "rev-parse", "--path-format=absolute", "--show-toplevel",
@@ -6834,39 +6853,56 @@ def _smoke_tracked_files(
         project_root, timeout=60, smoke=True, git=git,
     )
     if discovered is None or discovered.returncode != 0:
-        return None
+        yield None
+        return
     discovered_paths = discovered.stdout.removesuffix("\n").split("\n")
-    if len(discovered_paths) != 3 or not scratch.is_absolute():
-        return None
+    if len(discovered_paths) != 3:
+        raise OSError("Git returned ambiguous index locations")
     top, git_dir, common = map(Path, discovered_paths)
     if not all(path.is_absolute() for path in (top, git_dir, common)) or not top.samefile(project_root):
-        return None
-    scratch = scratch.resolve(strict=True)
+        raise OSError("Git index locations do not belong to the selected checkout")
     git_dir = git_dir.resolve(strict=True)
-    if any(_path_contains(str(path), str(scratch)) for path in (top, git_dir, common)):
-        return None
-    try:
-        require_private_directory(scratch)
-    except ContractError:
-        return None
+    excluded = (top, git_dir, common, *selected_roots)
+    if scratch is None:
+        # Do not use gettempdir(): its write probe could touch a selected checkout.
+        fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp" if os.name == "nt" else Path("/tmp")
+        candidates = tuple(Path(value) for key in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(key)))
+        candidates += (fallback,)
+    else:
+        candidates = (scratch,)
+    for candidate in candidates:
+        if not candidate.is_absolute():
+            continue
+        try:
+            parent = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        if parent.is_dir() and not any(_path_contains(str(path), str(parent)) for path in excluded):
+            break
+    else:
+        raise ContractError("privacy-unproven", "Git shadow index requires scratch outside the selected checkouts")
+    if scratch is not None:
+        require_private_directory(parent)
 
     # GIT_INDEX_FILE alone still lets Git freshen split-index bases in $GIT_DIR.
     # Keep both index layers private; common config and objects are only read.
-    with tempfile.TemporaryDirectory(prefix="sbtd-smoke-index-", dir=scratch) as temporary:
-        shadow = Path(temporary)
-        (shadow / "commondir").write_text(common.as_posix() + "\n", encoding="utf-8")
+    shadow = _private_sibling(parent, "sbtd-smoke-index-")
+    try:
+        with _open_shadow_git_file(shadow / "commondir") as target:
+            target.write((common.as_posix() + "\n").encode("utf-8"))
 
         def copy_index_input(relative: str) -> None:
             source = git_dir / relative
             try:
+                if not source.parent.resolve(strict=True).is_relative_to(git_dir):
+                    raise OSError("Git index input escapes the worktree Git directory")
                 source.lstat()
             except FileNotFoundError:
                 return
-            if not source.parent.resolve(strict=True).is_relative_to(git_dir):
-                raise OSError("Git index input escapes the worktree Git directory")
             target = shadow / relative
-            target.parent.mkdir(exist_ok=True)
-            with open_regular_file(source, "Git smoke index input") as raw, target.open("xb") as copy:
+            if target.parent != shadow:
+                require_private_directory(target.parent, create=True)
+            with open_regular_file(source, "Git shadow index input") as raw, _open_shadow_git_file(target) as copy:
                 shutil.copyfileobj(raw, copy)
 
         for relative in ("HEAD", "index", "config.worktree", "info/sparse-checkout"):
@@ -6875,16 +6911,17 @@ def _smoke_tracked_files(
             for source in git_dir.iterdir():
                 if re.fullmatch(r"sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})", source.name):
                     copy_index_input(source.name)
-        return run_project_command(
-            ("git", f"--git-dir={shadow}", f"--work-tree={project_root}", "ls-files", "-z", "--", *paths),
-            project_root, timeout=60, smoke=True, git=git,
-        )
+        yield shadow
+    finally:
+        shutil.rmtree(shadow)
 
 
 def project_scaffold_conflict(
     project_root: Path, skip_agents: bool, *, smoke_scratch: Path | None = None, git: Path | None = None,
 ) -> str | None:
     """Reject unsafe destinations and newly hiding existing reserved data."""
+    from onboard_contracts import ContractError
+
     names = (".gitignore",) if skip_agents else (".gitignore", "AGENTS.md")
     try:
         for name in names:
@@ -6929,14 +6966,18 @@ def project_scaffold_conflict(
         ):
             return "Adding ignore rules would newly hide existing reserved data or its protection is unverified."
         if smoke_scratch is not None:
-            tracked = _smoke_tracked_files(project_root, existing, smoke_scratch, git=git)
+            with _shadow_git_index(project_root, smoke_scratch, git=git) as shadow:
+                tracked = None if shadow is None else run_project_command(
+                    ("git", f"--git-dir={shadow}", f"--work-tree={project_root}", "ls-files", "-z", "--", *existing),
+                    project_root, timeout=60, smoke=True, git=git,
+                )
         else:
             tracked = run_project_command(
                 ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60
             )
         if tracked is None or tracked.returncode != 0 or tracked.stdout:
             return "Existing reserved data is tracked or its tracked state could not be verified."
-    except (OSError, RuntimeError, TaskDataError, UnicodeError):
+    except (ContractError, OSError, RuntimeError, TaskDataError, UnicodeError):
         return "Project installation targets could not be safely inspected."
     return None
 
@@ -7823,18 +7864,22 @@ def installer_mcp_scope_preflight(menu_target: str, argv: list[str]) -> int:
 
 def installer_mcp_preflight(
     menu_target: str, argv: list[str], *, server_name: str, case_insensitive_omp: bool = False,
+    omp_rules_plan: str | None = None,
 ) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
     return _installer_mcp_preflight(
         menu_target, argv, server_name=server_name, case_insensitive_omp=case_insensitive_omp,
+        omp_rules_plan=omp_rules_plan,
     )
 
 
 def _installer_mcp_preflight(
     menu_target: str, argv: list[str], *, server_name: str | None, case_insensitive_omp: bool = False,
+    omp_rules_plan: str | None = None,
 ) -> int:
     from onboard_contracts import ContractError
-    from sbtd_installer_omp import destination_identity, print_destination_preflight, verify_file
+    from sbtd_installer_omp import destination_identity, destination_token, print_destination_preflight, verify_file
+    from sbtd_migration_files import _lstat
     from sbtd_upgrade_paths import path_contains, paths_overlap
 
     args = build_parser().parse_args(["plan", *argv])
@@ -7890,18 +7935,57 @@ def _installer_mcp_preflight(
         return 2
 
     operations = build_operations(action, args)
+    mirror = None
+    if args.platform == "oh-my-pi" and (scope_only or omp_rules_plan is not None):
+        try:
+            if _lstat(target.parent.parent) is None:
+                selected_rules, explicit = omp_agents_target()
+                selected_rules = selected_rules.resolve()
+                sibling = physical_target.with_name("AGENTS.md")
+                if (
+                    not explicit
+                    and path_contains(selected_rules, sibling) and path_contains(sibling, selected_rules)
+                    # Setup already creates a coalesced global target itself.
+                    and not any(
+                        path_contains(sibling, op.target.resolve()) and path_contains(op.target.resolve(), sibling)
+                        for op in operations if op.source == GLOBAL_AGENTS_TEMPLATE
+                    )
+                ):
+                    omp_identity = destination_identity(physical_target) if scope_only else omp_identity
+                    if omp_identity[-3] is not None or (
+                        omp_rules_plan is not None
+                        and omp_rules_plan != destination_token(physical_target, omp_identity, None)
+                    ):
+                        raise RuntimeError("the approved first-run OMP destination changed")
+                    mirror = Operation("omp global AGENTS.md", GLOBAL_AGENTS_TEMPLATE, sibling, "file")
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            print(f"OMP rules mirror preflight: {error}. No configuration was written.", file=sys.stderr)
+            return 2
     directory_effects = _setup_directory_effects(
         skills_root, operations, build_bundled_skill_migration_plan(action, args),
         build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
         overwrite=action == "reset",
     )
-    if action == "init":
-        writes = (
+    if action == "init" or mirror is not None:
+        writes = [
             op.target for op in operations
             if not op.same_location and (
-                op.kind != "dir" or operation_plan_entry(op)["plannedActionOnInit"] != "skipped-already-valid"
+                action != "init" or op.kind != "dir"
+                or operation_plan_entry(op)["plannedActionOnInit"] != "skipped-already-valid"
             )
-        )
+        ]
+    if mirror is not None:
+        rules = mirror.target
+        try:
+            _check_installer_caveman_overlap(skills_root, [rules])
+            selected_rules = (root / "AGENTS.md" for root in resolve_project_roots(args))
+            for path in (*directory_effects, *writes, *selected_rules):
+                if paths_overlap(rules, path) or paths_overlap(rules, path.resolve()):
+                    raise RuntimeError(f"OMP rules destination {str(rules)!r} overlaps {str(path)!r}")
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            print(f"{error}. No configuration was written.", file=sys.stderr)
+            return 2
+    if action == "init":
         for path in (*directory_effects, *writes):
             if paths_overlap(target, path) or paths_overlap(physical_target, path):
                 print(
@@ -7914,7 +7998,8 @@ def _installer_mcp_preflight(
         from sbtd_onboard_retirement import preview, print_report
 
         view, _, _ = preview(
-            args, action="reset", operations=operations, skills_root=skills_root,
+            args, action="reset", operations=operations if mirror is None else [*operations, mirror],
+            skills_root=skills_root,
             home=user_home(), environ=os.environ, plan_entries=(), directory_effects=directory_effects,
             menu_target=target,
         )
@@ -7923,10 +8008,14 @@ def _installer_mcp_preflight(
             return 2
 
     if scope_only:
+        if mirror is not None:
+            print_destination_preflight(physical_target, omp_identity, None)
         return 0
 
     if omp_identity is not None and omp_identity[-1] is None:
-        print_destination_preflight(physical_target, omp_identity, None)
+        print_destination_preflight(
+            physical_target, omp_identity, None, rules_source=mirror.source if mirror is not None else None,
+        )
         return 0
     fold = case_insensitive_omp and direct_write
     try:

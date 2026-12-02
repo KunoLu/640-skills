@@ -72,7 +72,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         return r"""
             #!/bin/sh
             with_toml_readers() {
-              exec "$REAL_PYTHON" -B -c '
+              flags=-B
+              if [ "$1" = "-ESB" ]; then flags=-ESB; fi
+              exec "$REAL_PYTHON" "$flags" -X utf8 -c '
             import os
             import runpy
             import sys
@@ -82,8 +84,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 sys.modules["tomlkit"] = None
             if readers != "tomllib":
                 sys.modules["tomllib"] = None
-            if sys.argv[1:3] == ["-B", "-"]:
-                sys.argv = sys.argv[2:]
+            if sys.argv[1] == "-ESB":
+                sys.argv = sys.argv[4:]
                 exec(compile(sys.stdin.read(), "<installer MCP preflight>", "exec"))
             else:
                 sys.argv.pop(0)
@@ -103,7 +105,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             case "$1:$2" in
               -B:*sbtd_installer_omp.py) exec "$REAL_PYTHON" "$@" ;;
             esac
-            if [ "$1" = "-B" ] && [ "$2" = "-" ]; then
+            if [ "$1" = "-ESB" ]; then
               if [ -n "${FAKE_MCP_TOML_READERS:-}" ]; then
                 with_toml_readers "$@"
               fi
@@ -1453,7 +1455,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 """
                 #!/bin/sh
                 if [ "$1" = "-" ]; then exec "$REAL_PYTHON" "$@"; fi
-                if [ "$1" = "-IB" ] || { [ "$1" = "-B" ] && [ "$2" = "-" ]; }; then
+                if [ "$1" = "-IB" ] || [ "$1" = "-ESB" ]; then
                   exec "$REAL_PYTHON" "$@"
                 fi
                 case "$2" in

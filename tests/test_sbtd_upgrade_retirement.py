@@ -1528,20 +1528,41 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows directory short-name alias")
     def test_upgrade_accepts_physical_config_parent_alias(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            scope, vault, config, _, original = _codex_retirement_fixture(retirement_fixture_root(directory))
+            scope, vault, config, _, original = _codex_retirement_fixture(
+                retirement_fixture_root(directory), remove_file=True,
+            )
             buffer = ctypes.create_unicode_buffer(32768)
             length = ctypes.windll.kernel32.GetShortPathNameW(str(config.parent), buffer, len(buffer))
             self.assertLess(length, len(buffer))
             if not length or buffer.value.casefold() == str(config.parent).casefold():
                 self.skipTest("requires an available directory short name")
-            alternate = Path(buffer.value) / config.name
-            self.assertTrue(alternate.parent.samefile(config.parent))
+            alternate = Path(buffer.value) / "CONFIG.TOML"
+            self.assertTrue(alternate.samefile(config))
             scope["hosts"][0]["config"] = str(alternate)
+            scope["decisions"] = {str(alternate): "replace"}
 
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             self.assertEqual(plan["payload"]["status"], "planned")
             self.assertEqual([row["target"] for row in plan["payload"]["resources"]], [str(config)])
-            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(plan["payload"]["scope"]["hosts"][0]["config"], str(alternate))
+            self.assertEqual(plan["payload"]["scope"]["decisions"], {str(config): "replace"})
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertFalse(config.exists())
+            self.assertFalse(alternate.exists())
+            with self.assertRaises(ContractError) as caught:
+                hosts.verify_hosts(scope)
+            self.assertEqual(caught.exception.code, "scope-conflict")
+
+            retry = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=receipt)
+            (row,) = retry["payload"]["resources"]
+            self.assertEqual(row["result"], "skipped-complete")
+            self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), original)
+            self.assertEqual(sbtd_upgrade.verify_upgrade(plan, receipt=retry)["status"], "aligned")
+            recovery = sbtd_upgrade.plan_recovery(plan, retry)
+            restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            self.assertEqual(alternate.read_bytes(), original)
 
     def test_omp_case_alias_withdrawal_survives_completed_removal(self) -> None:
         from onboard_contracts import canonical_json_bytes

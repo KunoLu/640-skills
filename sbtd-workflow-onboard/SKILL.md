@@ -296,15 +296,17 @@ python scripts/onboard.py reset --platform codex --projects-root /abs/one,/abs/t
 When Codex and OMP share a live launcher, retire each affected domain first. From a reviewed rc.3 copy, run `plan --action reset --retirement-only` for one `--platform` at a time, with that domain's evidence and private backup root. Review its `graftRetirement.confirmationId`, then run `reset --retirement-only` with the same selection, `--confirm-retirement` and `--yes`. Save the actual `retirementResult` plan and receipt paths for each domain. These steps leave the launcher installed.
 
 ```bash
-# Bash: set these four variables to the two pairs returned above.
+# Set INSTALLED_SKILLS to the absolute live Skills root, not the rc.3 source copy.
 bindings=(--retirement-binding "${CODEX_PLAN:?}" "${CODEX_RECEIPT:?}"
           --retirement-binding "${OMP_PLAN:?}" "${OMP_RECEIPT:?}")
 python -B scripts/onboard.py plan --action reset --platform codex --retirement-domain omp \
-  --projects-root /abs/one "${bindings[@]}" --json
+  --global-skills-dir "${INSTALLED_SKILLS:?}" --projects-root /abs/one "${bindings[@]}" --json
 # Review this new preview, then set RETIREMENT_ID to its graftRetirement.confirmationId.
 python -B scripts/onboard.py reset --platform codex --retirement-domain omp \
-  --projects-root /abs/one "${bindings[@]}" --confirm-retirement "${RETIREMENT_ID:?}" --yes --json
+  --global-skills-dir "${INSTALLED_SKILLS:?}" --projects-root /abs/one "${bindings[@]}" --confirm-retirement "${RETIREMENT_ID:?}" --yes --json
 ```
+
+Use `--retirement-binding` only for the final withdrawal of a live launcher. For a fence-only or already dangling registration, confirm the displayed retirement scope without these withdrawal bindings.
 
 The preview does not write. `--confirm-retirement` must be the displayed digest. `--yes` alone does not authorize retirement. See [Host Wiring and Deployment](REFERENCE.md#codex-and-omp-wiring-and-deployment).
 

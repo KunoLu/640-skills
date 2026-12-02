@@ -23,6 +23,7 @@ param(
 $ErrorActionPreference = "Stop"
 $script:ProjectRoots = @()
 $script:ProjectsOnly = -not [string]::IsNullOrWhiteSpace($InitProjects)
+$script:OmpRulesPlan = $null
 
 if ($ProjectsRoot -and $InitProjects) {
   throw "Use either -ProjectsRoot or -InitProjects, not both."
@@ -778,16 +779,22 @@ function Convert-EnvObjectToHash {
 function Invoke-InstallerPreflight {
   param([string]$Kind, [string]$Target, [string[]]$Extra = @())
   $probe = @'
-import os
 import sys
 
+# Python 3.10 has no -P; stdin can prepend a cwd spelling even under -E.
+if not getattr(sys.flags, "safe_path", sys.flags.isolated):
+    del sys.path[0]
+
+import os
+import site
 from runpy import run_path
 
-scripts = os.path.dirname(os.path.realpath(sys.argv[1]))
-if getattr(sys.flags, "safe_path", False):
-    sys.path.insert(0, scripts)
-else:
-    sys.path[0] = scripts
+# Restore conventional installed packages after the bootstrap imports.
+os.environ.pop("PYTHONUSERBASE", None)
+if os.environ.get("PYTHONNOUSERSITE"):
+    site.ENABLE_USER_SITE = False
+site.main()
+sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
@@ -797,10 +804,13 @@ if not callable(preflight):
     raise SystemExit(f"onboard.py does not expose {name}().")
 if kind == "mcp":
     server_name, *args = args
-    raise SystemExit(preflight(target, args, server_name=server_name, case_insensitive_omp=True))
+    options = {}
+    if args and args[0].startswith("omp-rules:"):
+        options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
+    raise SystemExit(preflight(target, args, server_name=server_name, case_insensitive_omp=True, **options))
 raise SystemExit(preflight(target, args))
 '@
-  $probeArgs = $PythonPrefix + @("-B", "-", (Get-OnboardPy), $Kind, $Target) + $Extra + (Get-CommonArgs)
+  $probeArgs = $PythonPrefix + @("-ESB", "-X", "utf8", "-", (Get-OnboardPy), $Kind, $Target) + $Extra + (Get-CommonArgs)
   $result = $probe | & $PythonExe @probeArgs
   if ($LASTEXITCODE -ne 0) {
     $diagnostics = $result | Where-Object { $_ -notlike "omp-json:*" }
@@ -816,7 +826,7 @@ raise SystemExit(preflight(target, args))
 function Test-McpScope {
   if ($NoMcp -or $DryRun -or $Platform -eq "kimi") { return }
   $target = if ($Platform -eq "oh-my-pi") { Join-Path $HOME ".omp/agent/mcp.json" } else { "-" }
-  Invoke-InstallerPreflight mcp_scope $target @("--action", $Action)
+  $script:OmpRulesPlan = Invoke-InstallerPreflight mcp_scope $target @("--action", $Action)
 }
 
 function Configure-StdioMcp {
@@ -889,7 +899,9 @@ function Configure-OmpStdio {
     Write-Host "+ write Oh My Pi MCP server $Name to $target"
     return
   }
-  $checked = @(Invoke-InstallerPreflight mcp $target @($Name, "--action", $Action))
+  $extra = @($Name)
+  if ($script:OmpRulesPlan) { $extra += "omp-rules:$script:OmpRulesPlan" }
+  $checked = @(Invoke-InstallerPreflight mcp $target ($extra + @("--action", $Action)))
 
   if ($checked.Count -gt 1) {
     $raw = [Convert]::FromBase64String($checked[1].Substring("omp-json:".Length))
@@ -914,7 +926,7 @@ function Configure-OmpStdio {
   )
   ($config | ConvertTo-Json -Depth 20) | & $PythonExe @writeArgs
   if ($LASTEXITCODE -ne 0) {
-    Stop-WithMessage "Oh My Pi MCP configuration could not be safely updated."
+    Stop-WithMessage "Oh My Pi MCP setup did not complete."
   }
 }
 
@@ -993,6 +1005,9 @@ function Show-PlanAndExecute {
   Write-Host ("Bundled and external Skills: " + ($(if ($script:ProjectsOnly) { "not touched" } else { "required global" })))
   Write-Host ("External Skill source: " + ($(if ($script:ProjectsOnly) { "not touched" } else { "auto (vendored stable; upstream is explicit opt-in)" })))
   Write-Host ("MCP: " + ($(if ($script:ProjectsOnly -or $NoMcp) { "skip" } else { "configure interactively" })))
+  if ($script:OmpRulesPlan) {
+    Write-Host "OMP global AGENTS: create $(Join-Path $HOME '.omp/agent/AGENTS.md') from the global template only if the MCP menu creates the root."
+  }
 
   if (-not $Yes) {
     if (-not (Prompt-YesNo "Proceed with onboard $onboardMode?" "n")) {

@@ -499,15 +499,15 @@ def _set_file_attributes(handle: int, attributes: int) -> None:
         _unproved("Windows staged file attributes could not be set")
 
 
-def _rename_handle(handle: int, target: Path) -> None:
-    """Publish an open file only to an absent destination."""
+def _rename_handle(handle: int, target: Path, *, replace: bool = False) -> None:
+    """Atomically rename an open file; replace only when explicitly requested."""
     api = _win32()
     name = _native_path(target).encode("utf-16-le")
     prefix = api.RenameInformation.FileName.offset
     size = max(ctypes.sizeof(api.RenameInformation), prefix + len(name) + 2)
     buffer = ctypes.create_string_buffer(size)
     info = api.RenameInformation.from_buffer(buffer)
-    info.Flags = 0  # ReplaceIfExists is always FALSE.
+    info.Flags = int(replace)  # ReplaceIfExists
     info.FileNameLength = len(name)
     ctypes.memmove(ctypes.addressof(info) + prefix, name, len(name))
     if not api.SetFileInformation(handle, _FILE_INFORMATION_RENAME, buffer, size):

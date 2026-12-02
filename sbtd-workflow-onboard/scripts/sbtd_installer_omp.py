@@ -17,9 +17,14 @@ if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
 
 from onboard_contracts import ContractError
 from sbtd_migration_files import _entry_at, _is_reparse, _lstat, _search_directory_flags
+from sbtd_project import TaskDataError, open_regular_file
 
 
 class DestinationChanged(RuntimeError):
+    pass
+
+
+class RulesMirrorError(RuntimeError):
     pass
 
 
@@ -45,12 +50,20 @@ def verify_file(fd: int, expected: list[int] | None) -> None:
         raise DestinationChanged
 
 
-def print_destination_preflight(
-    path: Path, identity: list[list[int] | None], raw: bytes | None, *, powershell: bool = False,
-) -> None:
+def destination_token(
+    path: Path, identity: list[list[int] | None], raw: bytes | None, *, rules_source: Path | None = None,
+) -> str:
     checksum = None if raw is None else hashlib.sha256(raw).hexdigest()
     # PowerShell 5.1 does not pass embedded JSON quotes reliably as native arguments.
-    print(base64.urlsafe_b64encode(json.dumps([str(path), identity, checksum]).encode()).decode())
+    binding = [str(path), identity, checksum, str(rules_source) if rules_source is not None else None]
+    return base64.urlsafe_b64encode(json.dumps(binding).encode()).decode()
+
+
+def print_destination_preflight(
+    path: Path, identity: list[list[int] | None], raw: bytes | None, *,
+    powershell: bool = False, rules_source: Path | None = None,
+) -> None:
+    print(destination_token(path, identity, raw, rules_source=rules_source))
     if powershell and raw is not None:
         # Only the PowerShell consumer needs the inspected bytes for native JSON merging.
         print("omp-json:" + base64.b64encode(raw).decode())
@@ -91,8 +104,8 @@ def _render(raw: bytes | None, name: str, server: dict) -> bytes:
     return text.replace("\n", os.linesep).encode("utf-8")
 
 
-def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) -> None:
-    physical, identities, checksum = json.loads(base64.urlsafe_b64decode(token))
+def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) -> Path | None:
+    physical, identities, checksum, rules_source = json.loads(base64.urlsafe_b64decode(token))
     path = Path(physical)
 
     def require_current(expected):
@@ -100,6 +113,13 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
             raise DestinationChanged
 
     require_current(identities)
+    rules = path.with_name("AGENTS.md") if rules_source is not None else None
+    if rules is not None:
+        if identities[-3] is not None:
+            raise DestinationChanged
+        with open_regular_file(Path(rules_source), "OMP global rules template") as source:
+            rules_bytes = source.read()
+            rules_mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode) & 0o777
     with ExitStack() as stack:
         parent_fd, pinned = _pin_parent(path, identities[:-1], stack)
         entry = path.name if parent_fd is not None else path
@@ -124,6 +144,18 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
                 stream.seek(0)
                 stream.write(payload)
                 stream.truncate()
+        if rules is not None:
+            # Keep the same pinned parent, and never replace a concurrent rules file.
+            try:
+                if str(target.parent.resolve()) != str(rules.parent) or destination_identity(rules) != [*pinned, None]:
+                    raise DestinationChanged
+                entry = rules.name if parent_fd is not None else rules
+                fd = os.open(entry, flags | os.O_CREAT | os.O_EXCL, rules_mode, dir_fd=parent_fd)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(rules_bytes)
+            except (DestinationChanged, OSError) as error:
+                raise RulesMirrorError(str(rules)) from error
+    return rules
 
 
 def _powershell_payload(_raw: bytes | None) -> bytes:
@@ -139,14 +171,20 @@ def _main() -> int:
             command, arguments, environment = server_args
             server = {"type": "stdio", "command": command, "args": json.loads(arguments), "env": json.loads(environment)}
             render = partial(_render, name=name, server=server)
-        _publish(Path(target), token, render)
+        rules = _publish(Path(target), token, render)
     except DestinationChanged:
         print("The MCP configuration changed after preflight. No configuration was written.", file=sys.stderr)
         return 2
-    except (ContractError, OSError, TypeError, ValueError):
+    except RulesMirrorError as error:
+        print(f"The MCP configuration was updated, but the OMP rules mirror could not be created at {error}.",
+              file=sys.stderr)
+        return 2
+    except (ContractError, TaskDataError, OSError, TypeError, ValueError):
         print("The selected MCP configuration could not be safely updated.", file=sys.stderr)
         return 2
     print(f"wrote {name} MCP server to {target}")
+    if rules is not None:
+        print(f"wrote omp global AGENTS.md to {rules}")
     return 0
 
 

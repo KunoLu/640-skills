@@ -5143,6 +5143,14 @@ class RetirementArtifactTests(unittest.TestCase):
             canonical_json_bytes(document["payload"])
         ).hexdigest()
         path.write_bytes(canonical_json_bytes(document))
+        before = snapshot(fixture.base)
+        refused, code = apply_cleanup_legacy(
+            path, confirm_cleanup=document["plan_id"],
+            environ={**fixture.environ, "PI_CODING_AGENT_DIR": "session-agent"},
+        )
+        self.assertEqual((code, refused["status"], refused["plan_id"]), (2, "blocked", None), refused)
+        self.assertIn("PI_CODING_AGENT_DIR", refused["reason"])
+        self.assertEqual(snapshot(fixture.base), before)
         applied, code = fixture.apply(path, document["plan_id"])
         self.assertEqual(code, 0, applied)
         cleaned = agents.read_bytes()

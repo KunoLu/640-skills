@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
+import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from onboard_arguments import validate_developer_name
-from sbtd_project import TaskDataError, open_regular_file
+from sbtd_project import TaskDataError, _is_windows_reparse_point, open_regular_file
 from sbtd_task_state import GitPolicy, TaskStateError, TaskStore
 
 _IDENTITY_PATH = ".sbtd/developer"
@@ -70,6 +72,23 @@ class DeveloperStore:
         except (OSError, RuntimeError):
             raise TaskStateError("Git worktree ownership path is unavailable") from None
 
+    @staticmethod
+    def _main_marker_matches(root: Path, common: os.stat_result) -> bool:
+        marker = root / ".git"
+        observed = marker.lstat()
+        if (
+            not stat.S_ISDIR(observed.st_mode)
+            or _is_windows_reparse_point(observed)
+            or not observed.st_ino
+            or not os.path.samestat(observed, common)
+        ):
+            return False
+        try:
+            (marker / "commondir").lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
     def _topology(self) -> tuple[str, TaskStore | None]:
         tasks = self.tasks
         root = tasks._git("rev-parse", "--show-toplevel")
@@ -95,6 +114,7 @@ class DeveloperStore:
         common = self._git_path(tasks, "--path-format=absolute", "--git-common-dir")
         if git_dir == common:
             return "non-linked", None
+        common_info = common.stat() if tasks.git_policy == "bounded" else None
         listing = tasks._git("worktree", "list", "--porcelain", "-z")
         if listing.returncode != 0 or not listing.stdout.endswith("\0\0"):
             raise TaskStateError(
@@ -129,6 +149,11 @@ class DeveloperStore:
         main = TaskStore(
             Path(records[0]["worktree"]), read_only=True, git_policy=tasks.git_policy, git=tasks._git_image,
         )
+        # A registry path by itself does not authorize loading Git configuration.
+        if common_info is not None and not self._main_marker_matches(main.root, common_info):
+            raise TaskStateError(
+                "main checkout does not share this repository's verified metadata"
+            )
         actual_main_root = self._git_path(main, "--show-toplevel")
         main_git_dir = self._git_path(main, "--absolute-git-dir")
         main_common = self._git_path(main, "--path-format=absolute", "--git-common-dir")

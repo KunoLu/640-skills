@@ -1248,6 +1248,77 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertEqual(journal.read_bytes(), changed)
             self.assertEqual({path: snapshot(path) for path in before}, before)
 
+    def test_partial_deployment_keeps_independent_success_without_waiving_shared_checks(self):
+        from sbtd_deployment import run_completed_smokes
+        from sbtd_deployment_smoke import run_project_smoke
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        for shared_drift in (False, True):
+            with self.subTest(shared_drift=shared_drift), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                batch = _Batch(base)
+                sibling = legacy_project(base, "sibling")
+                roots = [batch.root, sibling]
+                journal = sibling / ".trellis/workspace/dev01/journal-1.md"
+                developer = sibling / ".sbtd/developer"
+                changed = b"Operator edit during deployment.\n"
+                shared_rules = batch.codex / "AGENTS.md"
+                output = batch.evidence / "deployment.json"
+
+                def drift_failed_project(root, *args, **kwargs):
+                    if root == sibling:
+                        journal.write_bytes(changed)
+                        developer.write_bytes(b"name=changed\n")
+                    return run_project_smoke(root, *args, **kwargs)
+
+                def drift_shared_after_smokes(*args, **kwargs):
+                    observed = run_completed_smokes(*args, **kwargs)
+                    if shared_drift:
+                        shared_rules.write_bytes(changed)
+                    return observed
+
+                with mock.patch.dict(os.environ, batch.environment):
+                    manifest = plan_migration(
+                        roots, batch.vault, "fixture", None,
+                        tool_versions=runtime_versions(), deployment_mode="init", deployment_platform="codex",
+                    )
+                    manifest_path, apply_path = batch.apply(manifest, "plan")
+                    context = load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None,
+                        mode="init", roots=roots, hooks_authorized=False,
+                    )
+                    with (
+                        mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=drift_failed_project),
+                        mock.patch("sbtd_deployment.run_completed_smokes", side_effect=drift_shared_after_smokes),
+                    ):
+                        deployed, code = execute_migration_deployment(context)
+
+                self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                self.assertEqual(journal.read_bytes(), changed)
+                self.assertEqual(developer.read_bytes(), b"name=changed\n")
+                if shared_drift:
+                    self.assertIsNone(deployed["deploymentEvidence"])
+                    self.assertFalse(output.exists())
+                    self.assertEqual(shared_rules.read_bytes(), changed)
+                else:
+                    saved = load_document(output.read_bytes(), "deployment_evidence")
+                    self.assertEqual(saved, deployed["deploymentEvidence"]["evidence"])
+                    projects = {row["root"]: row for row in saved["payload"]["projects"]}
+                    accepted = projects[str(batch.root)]
+                    self.assertEqual(accepted["status"], "succeeded")
+                    self.assertEqual(projects[str(sibling)]["status"], "failed")
+                    report, summary = accepted["report_refs"]
+                    for reference in (report, summary):
+                        self.assertEqual(snapshot(Path(reference["path"])), reference["state"])
+                    rules, = [
+                        op for op in manifest["payload"]["shared_operations"]
+                        if op["phase"] == "deploy" and op["target"] == str(shared_rules)
+                    ]
+                    shared = _result_index(saved)[rules["resource_id"]]
+                    self.assertIn(rules["operation_id"], accepted["shared_operation_ids"])
+                    self.assertEqual((shared["status"], shared["after"]), ("succeeded", snapshot(shared_rules)))
+
     def _assert_reconcile_refuses_late_tree_drift(self, manifest_path, apply_path, missing, output, drift):
         from sbtd_migration import _require_reconciliation_provenance
 
@@ -1769,6 +1840,99 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertEqual(ignore.read_bytes(), unprotected)
             self.assertFalse(output.exists())
             assert_proof_intact(self, proof)
+
+    def test_followup_remembers_live_launcher_during_publication(self):
+        from dataclasses import replace
+
+        import sbtd_deployment as deployment
+        from sbtd_deployment_smoke import run_project_smoke
+        from sbtd_migration_files import rename_directory_exclusive
+        from sbtd_omp_sources import active_omp_paths
+        from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
+        from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates, assert_proof_intact
+
+        _focused_installation_templates(self)
+        catalog = deployment._installation_templates
+        for was_live in (True, False):
+            with self.subTest(was_live=was_live), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                fixture = FollowupMigration(base, via_successor=False)
+                fixture.environment.update(
+                    PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"),
+                    XDG_DATA_HOME=str(base / "xdg-data"),
+                )
+                earlier = base / "earlier-onboard"
+                old_entry = earlier / LEGACY_LAUNCHER_RELATIVE
+                if not was_live:
+                    old_entry = old_entry.with_name("ordinary-fixture.txt")
+                old_entry.parent.mkdir(parents=True)
+                old_entry.write_bytes(b"# inert historical fixture\n")
+
+                def earlier_catalog(roots, *, omp_agents_target=None):
+                    return [
+                        replace(item, source=earlier) if item.target.name == "sbtd-workflow-onboard" else item
+                        for item in catalog(roots, omp_agents_target=omp_agents_target)
+                    ]
+
+                with mock.patch("sbtd_deployment._installation_templates", side_effect=earlier_catalog):
+                    fixture.build()
+                proof = fixture.predecessor_proof()
+                target = fixture.home / ".agent/skills/sbtd-workflow-onboard"
+                launcher = target / LEGACY_LAUNCHER_RELATIVE
+                self.assertEqual(launcher.exists(), was_live)
+                config = active_omp_paths(home=fixture.home, environ=fixture.environment)["target"]
+                assert isinstance(config, Path)
+                config.parent.mkdir(parents=True, exist_ok=True)
+                registration = canonical_json_bytes({"mcpServers": {"unresolved": {
+                    "command": "${SBTD_FIXTURE_UNBOUND_LAUNCHER}",
+                }}})
+                manifest = fixture.plan_followup()
+                applied, code, manifest_path = fixture.apply_followup(manifest)
+                self.assertEqual(code, 0, applied)
+                apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+                apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
+                replacement, = [
+                    op for op in manifest["payload"]["shared_operations"]
+                    if op["target"] == str(target)
+                ]
+                original = snapshot(target)
+
+                def register_after_withdrawal(source, destination):
+                    rename_directory_exclusive(source, destination)
+                    if source == target:
+                        self.assertFalse(target.exists())
+                        config.write_bytes(registration)
+
+                with mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=register_after_withdrawal):
+                    result, code, output = fixture.deploy_followup(manifest_path, apply_path)
+                self.assertEqual(config.read_bytes(), registration)
+                row = next(row for row in result["operationResults"] if row["resource_id"] == replacement["resource_id"])
+                if not was_live:
+                    self.assertEqual((code, result["status"]), (0, "succeeded"), result)
+                    self.assertEqual(snapshot(target), replacement["change"]["source_ref"]["state"])
+                    self.assertFalse(launcher.exists())
+                else:
+                    self.assertEqual((code, result["status"]), (5, "failed"), result)
+                    self.assertEqual((row["status"], row["after"]), ("failed", original))
+                    self.assertEqual(snapshot(target), original)
+                    self.assertEqual(snapshot(Path(row["backup_ref"]["path"])), original)
+                    config.unlink()
+
+                    def register_after_smoke(*args, **kwargs):
+                        refs = run_project_smoke(*args, **kwargs)
+                        config.write_bytes(registration)
+                        return refs
+
+                    with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=register_after_smoke):
+                        refused, code, late_output = fixture.deploy_followup(
+                            manifest_path, apply_path, previous_path=output, output_name="late-registration.json",
+                        )
+                    self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                    self.assertIsNone(refused["deploymentEvidence"])
+                    self.assertFalse(late_output.exists())
+                    self.assertFalse(launcher.exists())
+                    self.assertEqual(config.read_bytes(), registration)
+                assert_proof_intact(self, proof)
 
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

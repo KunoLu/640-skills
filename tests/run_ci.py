@@ -25,6 +25,9 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_rc3_installer_boundaries",
 )
 MACOS_CASES = (
+    "test_sbtd_migration_history_regressions.OperatorHandoffPolicyTests.test_bound_handoff_uses_shadow_split_index_without_refreshing_live_metadata",
+    "test_sbtd_task_state.TaskStoreTests.test_operator_git_preserves_parent_after_symlink_in_relative_path",
+    "test_sbtd_migration_rc3_graft.PublicVerifyTests.test_darwin_mode_sidecar_acl_withholds_proof_but_keeps_byte_drift",
     "test_rc3_launcher_cutover.LauncherCutoverRepairTests.test_ordinary_project_setup_preserves_bsd_source_flags",
     "test_rc3_launcher_cutover.LauncherCutoverRepairTests.test_write_capture_rejects_bsd_flag_drift",
     "test_rc3_launcher_cutover.LauncherCutoverRepairTests.test_file_withdrawal_witness_precedes_posix_disposal",
@@ -69,6 +72,21 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_migration_history_regressions.OperatorHandoffPolicyTests.test_bound_handoff_uses_shadow_split_index_without_refreshing_live_metadata",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_preflight_excludes_project_import_paths",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_creates_first_run_rules",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_preserves_operator_rules",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_respects_active_rules_root",
+    "test_sbtd_cleanup_boundaries.LegacyCleanupScopeTests.test_windows_cleanup_keeps_case_distinct_project_roots",
+    "test_sbtd_cleanup_boundaries.LegacyCleanupScopeTests.test_windows_cleanup_rejects_aliases_of_selected_project_roots",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_transition_journal_privately_replaces_checkpoint",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_transition_journal_refuses_unproven_privacy_without_writes",
+    "test_sbtd_deployment_smoke.DeploymentSmokeTests.test_windows_smoke_publishes_protected_json_and_markdown",
+    "test_sbtd_deployment_smoke.DeploymentSmokeTests.test_windows_smoke_refuses_unproven_markdown_without_publishing_it",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_bound_smoke_shadow_is_private_before_copy",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_operator_ignored_inventory_survives_deploy_reconcile_and_verify",
+    "test_sbtd_identity.DeveloperIdentityTests.test_bounded_linked_checkout_blocks_replaced_main_before_git",
+    "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_upgrade_accepts_physical_config_parent_alias",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_required_skill_failure_does_not_open_mcp_menu",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_refuses_replaced_destination_with_same_state",
     "test_sbtd_native_cleanup_privacy.WindowsCleanupPrivacyTests.test_file_and_tree_holders_are_private_at_creation",

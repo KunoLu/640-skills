@@ -123,6 +123,8 @@ python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" 
 
 不要把上面的 `reset --retirement-only` 凭证交给已签名 rc.2 迁移的后续批次。OMP 后续批次只接受同一组项目的私有 **`cleanup-legacy` 计划及已完成的 apply 回执**；现场字节相同不能证明该转换。见[迁移命令与证据要求](sbtd-workflow-onboard/REFERENCE.md)。
 
+为后续批次执行清理前，先检查保存的计划：每个受影响的注册都必须是独立的 `kind: graft-retire` 候选。若退役嵌在普通 MCP 清理候选内，停在 apply 之前；否则注册可能已被移除，后续批次却不能接受该回执。
+
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。
 
 普通 `init` 保留有效的 Skill 目录。如果修复无效目录会移除启动器，且无法证明所选配置域不受影响，操作就会停止。不要靠删除目录强制修复；对受影响的 Codex 或 OMP 域重新预览 `plan --action reset`。安装器的必装 Skill 写入由受保护的操作统一执行。
@@ -623,6 +625,8 @@ Ignore 不会脱敏、不取消已有 tracked 状态，也不授权删除。任�
 版本检查自动化采用精简主prompt、每轮权限清单及按需影响检查。先核对Orca分配的工作区并保护已有改动，区分证据不可用与“没有更新”，官方工具始终以 `ENTRYPOINT.md` 为固定基线。原始tag与比较版本分别记录。没有已确认的未发布CHANGELOG章节时，发布条目建议留在 `UPDATE.md` 或本轮输出，不由自动化猜下一tag。修改这些源文件不会更新live automation，后者仍须明确 `sync`。
 
 原生全量命令仍为 `python -B -m unittest discover -s tests -p 'test_*.py'`。CI 自动发现完整 Linux 集合，按逐例实测耗时权重分为互不重叠的分片：无fixture的用例逐个分配，类级／模块级fixture保持同片，缺少权重的用例按中位数估算并在各分片清单中列出；Windows 将原生范围分片，消除 PowerShell／Unicode 选择器重叠；macOS 保留原生范围。既有检查名称聚合全部必需分片，任一失败、取消或缺失均不能通过。最低 TOML 编辑器检查使用不同依赖版本，仍独立保留，不当作重复。逐例耗时、skip 原因和中文结果摘要保存为 CI artifact。精确范围见 [workflow](.github/workflows/validation.yml) 与[运行器](tests/run_ci.py)。源码检查、安装副本检查、真实宿主加载与发布验收仍是不同层次的证据。
+
+Linux CI 另用 Python 3.10 执行 Bash 安装器预检，验证该版本解释器的导入隔离。
 
 不依赖完整清单的迁移边界测试仅缩小安装输入：仍保留完整 Onboard 启动器包、多个兄弟 Skill 和全部文件路由操作；完整清单生命周期与已安装副本测试继续作为独立锚点。每个阶段仍调用真实迁移／恢复 API 并重新执行安全校验；小型夹具不授权缓存通过结论、复用回执或省略漂移场景。总 runner 成本与并行墙钟等待分别比较。
 

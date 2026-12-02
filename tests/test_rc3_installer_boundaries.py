@@ -1,8 +1,12 @@
 """Root installer regressions through the real Onboard source and scoped HOME."""
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 import unittest
+import venv
 from pathlib import Path
 from textwrap import dedent
 
@@ -80,7 +84,7 @@ class InstallerBoundaryTests(unittest.TestCase):
                 no_mcp=platform != "oh-my-pi", **options,
             )
 
-        return run, home
+        return run, home, env
 
     def configured_source(self, code):
         source = self.fixture.copy_onboard_source()
@@ -93,7 +97,7 @@ class InstallerBoundaryTests(unittest.TestCase):
         return source
 
     def linked_codex_init(self, *, powershell):
-        run, home = self.wrapper(powershell=powershell)
+        run, home, _ = self.wrapper(powershell=powershell)
         target = home / ".codex/config.toml"
         target.parent.mkdir()
         operator = self.fixture.root / "operator-config.toml"
@@ -119,7 +123,7 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.linked_codex_init(powershell=True)
 
     def required_skill_failure(self, *, powershell):
-        run, home = self.wrapper(powershell=powershell)
+        run, home, _ = self.wrapper(powershell=powershell)
         config = home / ".omp/agent/mcp.json"
         config.parent.mkdir(parents=True)
         original = b'{"mcpServers":{"operator":{"command":"keep"}}}\n'
@@ -146,7 +150,7 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.required_skill_failure(powershell=True)
 
     def omp_destination_drift(self, *, powershell):
-        run, home = self.wrapper(powershell=powershell)
+        run, home, _ = self.wrapper(powershell=powershell)
         config = home / ".omp/agent/mcp.json"
         config.parent.mkdir(parents=True)
         original = b'{"mcpServers":{"operator":{"command":"keep"}}}\n'
@@ -187,3 +191,165 @@ class InstallerBoundaryTests(unittest.TestCase):
 
     def test_powershell_omp_menu_refuses_replaced_destination_with_same_state(self):
         self.omp_destination_drift(powershell=True)
+
+    def preflight_import_paths(self, *, powershell):
+        run, home, env = self.wrapper(powershell=powershell)
+        environment = self.fixture.root / "python"
+        venv.EnvBuilder(system_site_packages=True).create(environment)
+        python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        env["REAL_PYTHON"] = str(python)
+        user_site = Path(subprocess.check_output(
+            [python, "-ISB", "-X", "utf8", "-c", "import site; print(site.getusersitepackages())"],
+            cwd=self.fixture.project_root, env=env, encoding="utf-8", timeout=10,
+        ).strip())
+        self.assertTrue(user_site.resolve().is_relative_to(home), user_site)
+        dist = user_site / "sbtd_preflight_fixture-1.0.dist-info"
+        dist.mkdir(parents=True)
+        (dist / "METADATA").write_text("Name: sbtd-preflight-fixture\nVersion: 1.0\n", encoding="utf-8")
+        alternate = self.fixture.root / "other-imports"
+        alternate.mkdir()
+        env.update(
+            PYTHONPATH=os.pathsep.join((str(alternate), str(self.fixture.project_root), "")),
+            PYTHONUSERBASE=str(alternate),
+            SBTD_FORBIDDEN_IMPORT_DIR=str(alternate),
+            SBTD_FIXTURE_USER_SITE=str(user_site),
+        )
+        source = self.fixture.make_legacy_plan_action_source()
+        (source / "scripts/onboard.py").write_text(dedent("""\
+            import argparse
+            import importlib.metadata
+            import os
+            import sys
+            import sysconfig
+            from pathlib import Path
+
+            INSTALLER_WRITE_CONTRACT = 1
+
+            def installer_setup_preflight(action, argv):
+                paths = {Path(entry).resolve() for entry in sys.path}
+                stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+                if {Path.cwd().resolve(), Path(os.environ["SBTD_FORBIDDEN_IMPORT_DIR"]).resolve()} & paths:
+                    raise SystemExit("Fixture import paths survived preflight isolation.")
+                origin = Path(sys.modules["runpy"].__file__).resolve()
+                if not origin.is_relative_to(stdlib) or Path(__file__).resolve().parent not in paths:
+                    raise SystemExit("Preflight did not use the interpreter and selected package.")
+                user_site = Path(os.environ["SBTD_FIXTURE_USER_SITE"])
+                if importlib.metadata.version("sbtd-preflight-fixture") != "1.0" or user_site.resolve() not in paths:
+                    raise SystemExit("Preflight lost the interpreter's default user install.")
+                if action != "init-projects" or "--projects-root" not in argv:
+                    raise SystemExit("Fixture expected explicit project-only preflight.")
+                return 0
+
+            if __name__ == "__main__":
+                parser = argparse.ArgumentParser()
+                parser.add_argument("mode", choices=("check-projects", "init-projects"))
+                parser.add_argument("--platform")
+                parser.add_argument("--projects-root", type=Path, required=True)
+                parser.add_argument("--skip-project-agents", action="store_true")
+                parser.add_argument("--global-skills-dir")
+                parser.add_argument("--yes", action="store_true")
+                parser.add_argument("--json", action="store_true")
+                args = parser.parse_args()
+                if args.mode == "init-projects" and args.yes:
+                    (args.projects_root / "installed.txt").write_text("confirmed", encoding="utf-8")
+                else:
+                    print('{"projects": []}')
+            """), encoding="utf-8")
+        for safe_path in (False, True) if sys.version_info >= (3, 11) else (False,):
+            with self.subTest(safe_path=safe_path):
+                launcher = self.fixture.bin_dir / ("python" if powershell else "python3")
+                flags = "-BP" if safe_path else "-B"
+                self.fixture.write_executable(launcher, f'#!/bin/sh\nexec "$REAL_PYTHON" {flags} "$@"\n')
+                installed = self.fixture.project_root / "installed.txt"
+                installed.unlink(missing_ok=True)
+                completed = run("codex", source, projects_only=True)
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                self.assertEqual(installed.read_text(encoding="utf-8"), "confirmed")
+                self.assertFalse((home / ".codex").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_preflight_excludes_project_import_paths(self):
+        self.preflight_import_paths(powershell=False)
+
+    def test_powershell_preflight_excludes_project_import_paths(self):
+        self.preflight_import_paths(powershell=True)
+
+    def omp_first_run_rules(self, *, powershell):
+        run, home, _ = self.wrapper(powershell=powershell)
+        root = home / ".omp"
+        rules = root / "agent/AGENTS.md"
+        declined = run("oh-my-pi", user_input="\n")
+        self.assertEqual(declined.returncode, 0, declined.stderr or declined.stdout)
+        self.assertFalse(root.exists())
+        self.assertIn(str(rules), declined.stdout.split("Available MCP options:", 1)[0])
+
+        completed = run("oh-my-pi", user_input="1,2\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        template = installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md"
+        self.assertEqual(rules.read_bytes(), template.read_bytes())
+        config = json.loads(rules.with_name("mcp.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(set(config["mcpServers"]), {"chrome-devtools", "playwright"})
+        self.assertFalse(list(rules.parent.glob("AGENTS.md.*")))
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_creates_first_run_rules(self):
+        self.omp_first_run_rules(powershell=False)
+
+    def test_powershell_omp_menu_creates_first_run_rules(self):
+        self.omp_first_run_rules(powershell=True)
+
+    def omp_first_run_rules_preserve_operator(self, *, powershell):
+        run, home, _ = self.wrapper(powershell=powershell)
+        config = home / ".omp/agent/mcp.json"
+        rules = config.with_name("AGENTS.md")
+        source = self.configured_source("""
+            _preflight = installer_mcp_preflight
+            def installer_mcp_preflight(target, argv, **options):
+                path = Path(target)
+                existing = path.parent.is_dir()
+                status = _preflight(target, argv, **options)
+                if status == 0:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.with_name("AGENTS.md").write_bytes(
+                        b"Operator rules after setup." if existing else b"Operator rules in a newly created root."
+                    )
+                return status
+        """)
+        refused = run("oh-my-pi", source, user_input="1\n")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("configuration changed after preflight", refused.stderr)
+        self.assertFalse(config.exists())
+        self.assertEqual(rules.read_bytes(), b"Operator rules in a newly created root.")
+
+        completed = run("oh-my-pi", source, user_input="1\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertEqual(rules.read_bytes(), b"Operator rules after setup.")
+        self.assertEqual(
+            [item.read_bytes() for item in rules.parent.glob("AGENTS.md.*")],
+            [b"Operator rules in a newly created root."],
+        )
+        self.assertIn("chrome-devtools", json.loads(config.read_text(encoding="utf-8-sig"))["mcpServers"])
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_preserves_operator_rules(self):
+        self.omp_first_run_rules_preserve_operator(powershell=False)
+
+    def test_powershell_omp_menu_preserves_operator_rules(self):
+        self.omp_first_run_rules_preserve_operator(powershell=True)
+
+    def omp_first_run_rules_respect_active_root(self, *, powershell):
+        run, home, env = self.wrapper(powershell=powershell)
+        env["PI_CONFIG_DIR"] = "operator-omp"
+        completed = run("oh-my-pi", user_input="1\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        agent = home / ".omp/agent"
+        self.assertIn("chrome-devtools", json.loads((agent / "mcp.json").read_text(encoding="utf-8-sig"))["mcpServers"])
+        self.assertFalse((agent / "AGENTS.md").exists())
+        self.assertFalse((home / "operator-omp").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_respects_active_rules_root(self):
+        self.omp_first_run_rules_respect_active_root(powershell=False)
+
+    def test_powershell_omp_menu_respects_active_rules_root(self):
+        self.omp_first_run_rules_respect_active_root(powershell=True)

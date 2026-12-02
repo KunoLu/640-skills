@@ -35,6 +35,7 @@ from sbtd_cleanup_targets import (
     remove_toml_server_table,
     strict_json_object,
 )
+from sbtd_launcher_retirement import require_fixed_omp_agent_directory
 from sbtd_migration_files import (
     _canonical,
     _is_reparse,
@@ -59,7 +60,7 @@ from sbtd_migration_files import (
 )
 from sbtd_project import TaskDataError
 from sbtd_retirement_permissions import WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON
-from sbtd_upgrade_paths import _directory_case_sensitive, path_contains
+from sbtd_upgrade_paths import _directory_case_sensitive, path_contains, paths_overlap, same_directory
 
 INSTALLER_WRITE_CONTRACT = 1
 
@@ -354,7 +355,7 @@ def _inspect_selections(
     return {
         "host": host,
         "configs": copied_configs,
-        "projects": list(map(str, dict.fromkeys(_owned_path(item) for item in projects))),
+        "projects": list(dict.fromkeys(str(_owned_path(item)) for item in projects)),
         "vault": None if vault is None else str(vault),
         "retiring_launchers": [str(_owned_path(item)) for item in launchers],
         **({"replacement_roots": _bound_replacement_roots(selections["replacement_roots"], vault)}
@@ -634,26 +635,31 @@ def _cleanup_paths_overlap(first: Path, second: Path) -> bool:
 
 
 def _roots(roots: Sequence[Path], vault: Path | None, homes: Sequence[Path]) -> list[Path]:
-    result: list[Path] = []
+    result: dict[str, Path] = {}
     for root in roots:
+        # Windows Path equality folds even names in case-sensitive directories.
+        name = str(root)
+        if name in result:
+            continue
         _safe_path(root)
-        if not root.is_dir() or any(_same_entry(root, home) for home in homes) or root == Path(root.anchor):
+        if (
+            not root.is_dir() or root == Path(root.anchor)
+            or any(name == str(home) or same_directory(root, home) for home in homes)
+        ):
             _fail("scope-conflict", "select a project, not HOME or a filesystem root")
-        if vault is not None and _cleanup_paths_overlap(root, vault):
+        if vault is not None and paths_overlap(root, vault):
             _fail(
                 "scope-conflict", "backup directory must be outside selected projects"
             )
-        if root in result:
-            continue
-        if any(_cleanup_paths_overlap(root, other) for other in result):
+        if any(paths_overlap(root, other) for other in result.values()):
             _fail(
                 "scope-conflict",
                 "cleanup project roots must be distinct and non-nested",
             )
-        result.append(root)
+        result[name] = root
     if not result:
         _fail("scope-conflict", "cleanup requires explicitly selected project roots")
-    return result
+    return list(result.values())
 
 
 def _all_candidates(plan: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1285,6 +1291,8 @@ def plan_cleanup_legacy(
     vault = require_private_directory(_safe_path(backup_root), darwin_acl=True)
     home = _home(environ)
     selected = _roots(roots, vault, _protected_homes(home, environ))
+    # Standalone cleanup always inspects the selected OMP domain.
+    require_fixed_omp_agent_directory(environ)
     selections = _cleanup_selections(selected, vault, environ)
     _safe_path(skills_root)
     projects = []
@@ -1695,6 +1703,9 @@ def _validate_cleanup_paths(
     *, targets: Collection[str] | None = None, legacy_retry: bool = False,
 ) -> None:
     """Bind write paths without selecting candidates from current contents."""
+    # Apply must also prove the session scope for plans without a Graft block.
+    if targets is None:
+        require_fixed_omp_agent_directory(environ)
     payload = plan["payload"]
     home = _home(environ)
     homes = _protected_homes(home, environ)
@@ -1705,15 +1716,15 @@ def _validate_cleanup_paths(
     for project in payload["projects"]:
         root = Path(project["root"])
         scope = {
-            "trellis-uninstall": root / ".trellis",
-            "directory-remove": root / ".gitnexus",
-            "marker-blocks": root / "AGENTS.md",
+            "trellis-uninstall": str(root / ".trellis"),
+            "directory-remove": str(root / ".gitnexus"),
+            "marker-blocks": str(root / "AGENTS.md"),
         }
         selected = [item for item in project["candidates"] if targets is None or item["path"] in targets]
-        if targets is None or selected or str(scope["marker-blocks"]) in targets:
+        if targets is None or selected or scope["marker-blocks"] in targets:
             roots.append(root)
         for item in selected:
-            if scope.get(item["kind"]) != Path(item["path"]) or (
+            if scope.get(item["kind"]) != item["path"] or (
                 item["kind"] == "trellis-uninstall" and item["root"] != str(root)
             ):
                 _fail("scope-conflict", "project cleanup path or operation is not allowed")
@@ -3181,6 +3192,8 @@ def _apply_preflight_rejection(error: BaseException) -> tuple[dict[str, Any], in
         if details.get("retirement_intent"):
             envelope["cleanup_legacy"]["retirement_intent"] = details["retirement_intent"]
         return envelope, code
+    if isinstance(error, contracts.ContractError) and error.code == "launcher-scope-unproven":
+        return _rejection("apply", error.message)
     return _rejection("apply", _PREFLIGHT_REFUSALS.get(
         getattr(error, "code", None), "cleanup confirmation, scope, identity or evidence validation failed",
     ))
@@ -4492,10 +4505,11 @@ def run_cleanup_legacy(args: Any) -> int:
         TypeError,
         ImportError,
         RuntimeError,
-    ):
+    ) as error:
         envelope, code = _rejection(
             args.phase,
-            "cleanup scope, dependencies or private evidence could not be validated",
+            error.message if isinstance(error, contracts.ContractError) and error.code == "launcher-scope-unproven"
+            else "cleanup scope, dependencies or private evidence could not be validated",
         )
     if args.json:
         # Standalone cleanup envelope, not a migration-schema document.

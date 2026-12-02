@@ -455,6 +455,22 @@ def rc2_preserved_mcp(resources, package, host, baseline, work, before):
     return resource_id, state
 
 
+def normalize_upgrade_states(resource, row, executor, desired, package_checksum):
+    # The isolated executor reads canonical plan JSON; fresh snapshots have
+    # their own key order. Do not rebuild these objects or share one across them.
+    for name, state in (
+        ("plan source state", resource["source"]["state"]),
+        ("plan desired", resource["desired"]),
+        *((name, row[name]) for name in ("desired", "after", "mechanical_after")),
+    ):
+        require(state == desired, f"upgrade {name} differs from the live template goal")
+        state["checksum"] = "<measured global rules template>"
+    package_state = executor["package_state"]
+    require(package_state == {"type": "directory", "checksum": package_checksum},
+            "upgrade executor package state differs from the measured package")
+    package_state["checksum"] = "<measured package>"
+
+
 def upgrade_write(run, work, package, measured, version, host, before):
     vault = work / "vault"
     rules = ".omp/agent/AGENTS.md" if host == "omp" else ".codex/AGENTS.md"
@@ -528,7 +544,10 @@ def upgrade_write(run, work, package, measured, version, host, before):
     require(row["backup_ref"] == {"path": str(retained), "state": row["before"]}
             and file_row(retained) == before["home"][rules], "upgrade original bytes or mode changed")
     executor = receipt["executor"]
-    stage = vault / "self" / f"package-{binding['source']['state']['checksum']}"
+    package_checksum = binding["source"]["state"]["checksum"]
+    require(isinstance(package_checksum, str) and re.fullmatch(r"[a-f0-9]{64}", package_checksum) is not None,
+            "invalid measured upgrade package checksum")
+    stage = vault / "self" / f"package-{package_checksum}"
     same(executor, {"isolated": True, "runner": str(stage / "scripts/sbtd_upgrade.py"),
                     "package_state": binding["source"]["state"]},
          "upgrade executor binding", canonical=True)
@@ -568,12 +587,9 @@ def upgrade_write(run, work, package, measured, version, host, before):
             "upgrade checkpoint does not identify this write batch")
     private_tree(vault, [plan_path, vault / f"upgrade-plan-{plan_id}.json", checkpoint, saved, retained, intent, *proofs],
                  subtrees=[(stage, staged)])
-    for key in ("desired", "after", "mechanical_after"):
-        require(row[key] == desired, f"upgrade {key} differs from the live template goal")
-        row[key] = {"type": "file", "checksum": "<measured global rules template>"}
+    normalize_upgrade_states(resource, row, executor, desired, package_checksum)
     row["backup_ref"]["path"] = str(vault / "originals/<bound-plan>" / retained.name)
     executor["runner"] = str(vault / "self/<bound-package>/scripts/sbtd_upgrade.py")
-    executor["package_state"] = {"type": "directory", "checksum": "<measured package>"}
     body["receipt_id"] = "<sealed receipt>"
     body["receipt_path"] = str(vault / "upgrade-receipt-<sealed-receipt>.json")
     receipt["plan_id"], receipt["baseline_id"] = "<confirmed plan>", "<measured package baseline>"
@@ -590,7 +606,6 @@ def upgrade_write(run, work, package, measured, version, host, before):
     payload.pop("graftRetirement", None)
     plan["plan_id"] = "<confirmed plan>"
     payload["resources"] = resources
-    resource["source"]["state"] = resource["desired"] = row["desired"]
     changed, = resource["details"]["changed"]
     require(changed["desired_sha256"] == desired["checksum"] and
             changed["before_sha256"] == row["before"]["checksum"], "upgrade plan change details are not bound")
@@ -700,6 +715,12 @@ def migration_write(run, work, measured, version, host, before):
                                                "receiptMode": stat.S_IMODE(saved.stat().st_mode)}
 
 
+def native_git():
+    git = shutil.which("git", path=os.defpath)
+    require(git is not None, "native Git must be available in the system search path")
+    return Path(git).resolve()
+
+
 def local_git(git, *args):
     return subprocess.run([git, "-C", ROOT, *args], env={
         "PATH": os.defpath, "HOME": os.environ["HOME"], "XDG_CONFIG_HOME": os.environ["HOME"],
@@ -708,7 +729,17 @@ def local_git(git, *args):
     }, capture_output=True, check=True, timeout=30).stdout
 
 
-def archived_package(git, revision, parent, verified_tree):
+def archive_revisions(git, candidate_ref):
+    require(local_git(git, "rev-parse", "v2.2.0-rc.2^{commit}").decode().strip() == RC2,
+            "local v2.2.0-rc.2 tag must identify the released commit")
+    commit = local_git(git, "rev-parse", "--verify", "--end-of-options", f"{candidate_ref or 'HEAD'}^{{commit}}").decode().strip()
+    old_tree = local_git(git, "rev-parse", f"{RC2}:{PACKAGE}").decode().strip()
+    require(old_tree == RC2_PACKAGE_TREE, "released tag does not bind the pinned Onboard package tree")
+    new_tree = local_git(git, "rev-parse", f"{commit}:{PACKAGE}").decode().strip() if candidate_ref else None
+    return commit, old_tree, new_tree
+
+
+def archived_package(git, revision, verified_tree, *, extract_to=None):
     # Bind each archive member and Git executable bit independently of the
     # package's own inventory implementation.
     entries = local_git(git, "ls-tree", "-r", "-t", "-z", verified_tree)
@@ -722,7 +753,6 @@ def archived_package(git, revision, parent, verified_tree):
                 "the selected Git package tree contains a link or special entry")
         expected[f"{PACKAGE}/{os.fsdecode(name)}"] = (mode, identity if kind == "blob" else None)
     raw = local_git(git, "-c", "tar.umask=0022", "archive", "--format=tar", revision, PACKAGE)
-    owner = os.geteuid(), parent.stat().st_gid
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         members = archive.getmembers()
         require(len(members) == len(expected) and {entry.name for entry in members} == expected.keys(),
@@ -741,8 +771,9 @@ def archived_package(git, revision, parent, verified_tree):
                 require(git_blob == identity, f"archive does not match selected Git blob: {member.name}")
                 kind, checksum = stat.S_IFREG, digest(body)
             relative = Path(member.name).relative_to(PACKAGE).as_posix()
-            verified[relative] = [kind | member.mode, *owner, checksum, 0]
-        archive.extractall(parent, filter="data")
+            verified[relative] = [kind | member.mode, checksum]
+        if extract_to is not None:
+            archive.extractall(extract_to, filter="data")
     return dict(sorted(verified.items()))
 
 
@@ -778,19 +809,13 @@ def write_parity(output, candidate_ref):
     output = output.parent.resolve(strict=True) / output.name
     require(not output.is_relative_to(ROOT / PACKAGE), "capture output cannot be inside the candidate package")
     output.mkdir(mode=0o700)
-    git = shutil.which("git", path=os.defpath)
-    require(git is not None, "native Git must be available in the system search path")
-    require(local_git(git, "rev-parse", "v2.2.0-rc.2^{commit}").decode().strip() == RC2,
-            "local v2.2.0-rc.2 tag must identify the released commit")
-    commit = local_git(git, "rev-parse", "--verify", "--end-of-options", f"{candidate_ref or 'HEAD'}^{{commit}}").decode().strip()
-    old_tree = local_git(git, "rev-parse", f"{RC2}:{PACKAGE}").decode().strip()
-    require(old_tree == RC2_PACKAGE_TREE, "released tag does not bind the pinned Onboard package tree")
+    git = native_git()
+    commit, old_tree, new_tree = archive_revisions(git, candidate_ref)
     released_ignore = local_git(git, "show", f"{RC2}:{PACKAGE}/{PROJECT_IGNORE}")
-    new_tree = local_git(git, "rev-parse", f"{commit}:{PACKAGE}").decode().strip() if candidate_ref else None
     (output / "sources.json").write_bytes(encode({"rc2": RC2, "candidateCommit": commit,
         "candidateSource": "git archive" if candidate_ref else "tracked and unignored worktree files",
         "rc2PackageTree": old_tree, "candidatePackageTree": new_tree,
-        "nativeGit": str(Path(git).resolve()), "python": sys.executable}, indent=2) + b"\n")
+        "nativeGit": str(git), "python": sys.executable}, indent=2) + b"\n")
     old = {}
     with tempfile.TemporaryDirectory(prefix="sbtd-parity-write-") as temporary:
         base = Path(temporary).resolve()
@@ -798,7 +823,7 @@ def write_parity(output, candidate_ref):
         require(not output.is_relative_to(base) and not base.is_relative_to(output),
                 "capture output must be outside the measured scratch tree")
         search.mkdir()
-        (search / "git").symlink_to(Path(git).resolve())
+        (search / "git").symlink_to(git)
         git_link = search / "git"
         scratch_before = file_row(base), file_row(search), git_link.lstat().st_mode, os.readlink(git_link)
         home = work / "home"
@@ -810,7 +835,9 @@ def write_parity(output, candidate_ref):
         unchanged_rules = {}
         for version, revision in (("rc2", RC2), ("rc3", commit if candidate_ref else None)):
             if revision:
-                package_before = archived_package(git, revision, base, old_tree if version == "rc2" else new_tree)
+                archived = archived_package(git, revision, old_tree if version == "rc2" else new_tree, extract_to=base)
+                owner = os.geteuid(), base.stat().st_gid
+                package_before = {path: [mode, *owner, checksum, 0] for path, (mode, checksum) in archived.items()}
             else:
                 package_before = snapshot_worktree(git, package)
             same(package_before, tree(package), "staged package differs from the independent source inventory")

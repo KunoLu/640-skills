@@ -639,6 +639,31 @@ class ExecuteTests(unittest.TestCase):
                     original = fixture.vault / prepared["prepared_id"] / "resources" / f"{index:03d}"
                     self.assertEqual(snapshot(original), resource["before"])
 
+    def test_vendor_launch_rechecks_binding_after_final_guard(self) -> None:
+        for executable in ("node", "tl"):
+            with self.subTest(executable=executable), tempfile.TemporaryDirectory() as directory:
+                fixture = AdapterFixture(Path(directory))
+                prepared, plan = self._prepared(fixture)
+                runner = FakeRunner(plan)
+                original = snapshot(fixture.project)
+                selected = fixture.binary / "node" if executable == "node" else fixture.cli
+                guards = 0
+
+                def guard():
+                    nonlocal guards
+                    guards += 1
+                    if guards == 2:
+                        selected.rename(selected.with_name(selected.name + ".withdrawn"))
+
+                with self.assertRaises(contracts.ContractError) as refusal:
+                    execute_trellis_uninstall(
+                        fixture.project, prepared, fixture.vault,
+                        environ=fixture.environ, runner=runner, before_execute=guard,
+                    )
+                self.assertEqual(refusal.exception.code, "tool-binding")
+                self.assertEqual(runner.uninstall_calls(), [])
+                self.assertEqual(snapshot(fixture.project), original)
+
     def test_execute_runs_vendor_and_records_everything(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = AdapterFixture(Path(directory))
