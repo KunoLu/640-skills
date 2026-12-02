@@ -66,19 +66,22 @@ def _fake_prepare_trellis_uninstall(root: Path) -> dict[str, Any]:
 
 
 def _fake_execute_trellis_uninstall(
-    root: Path, prepared: dict[str, Any], backup_root: Path
+    root: Path, prepared: dict[str, Any], backup_root: Path, *, windows_transition=None,
 ) -> dict[str, Any]:
     target = Path(root) / ".trellis"
     before = snapshot(target)
-    private = Path(backup_root)
-    backup_dir = require_private_directory(
-        private / prepared["prepared_id"], create=True
-    )
-    backup_ref = backup_reference(
-        {"path": str(target), "state": before},
-        backup_dir / "trellis",
-        private_root=private,
-    )
+    if windows_transition is None:
+        private = Path(backup_root)
+        backup_dir = require_private_directory(
+            private / prepared["prepared_id"], create=True
+        )
+        backup_ref = backup_reference(
+            {"path": str(target), "state": before},
+            backup_dir / "trellis",
+            private_root=private,
+        )
+    else:
+        backup_ref = windows_transition.backup_ref
     shutil.rmtree(target)  # Test double only; production never deletes .trellis.
     after = snapshot(target)
     return {
@@ -99,10 +102,13 @@ def _fake_execute_trellis_uninstall(
 
 @contextmanager
 def _fake_vendor_adapter(*, prepare=None, execute=None):
-    def guarded_execute(root, prepared, backup_root, *, before_execute=None):
+    def guarded_execute(root, prepared, backup_root, *, before_execute=None, windows_transition=None):
         if before_execute is not None:
             before_execute()
-        return (execute or _fake_execute_trellis_uninstall)(root, prepared, backup_root)
+        return (execute or _fake_execute_trellis_uninstall)(
+            root, prepared, backup_root,
+            **({"windows_transition": windows_transition} if windows_transition is not None else {}),
+        )
 
     with (
         mock.patch(

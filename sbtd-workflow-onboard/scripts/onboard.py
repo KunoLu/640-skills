@@ -6830,15 +6830,21 @@ def project_status_exit_code(status: object) -> int:
 
 
 @contextmanager
-def _open_shadow_git_file(path: Path) -> Iterator[BinaryIO]:
+def _open_shadow_git_file(path: Path, *, private_root: Path) -> Iterator[BinaryIO]:
     if os.name == "nt":
         from sbtd_migration_files import _create_private_windows_file
 
         with _create_private_windows_file(path) as (_, fd), os.fdopen(fd, "wb", closefd=False) as target:
             yield target
     else:
+        from sbtd_migration_files import _require_darwin_acl_absent, _require_private_darwin_parents
+
+        if sys.platform == "darwin":
+            _require_private_darwin_parents(path, private_root)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as target:
+            if sys.platform == "darwin":
+                _require_darwin_acl_absent(target.fileno())
             yield target
 
 
@@ -6890,13 +6896,16 @@ def _shadow_git_index(
     else:
         raise ContractError("privacy-unproven", "Git shadow index requires scratch outside the selected checkouts")
     if scratch is not None:
-        require_private_directory(parent)
+        require_private_directory(parent, darwin_acl=True)
 
     # GIT_INDEX_FILE alone still lets Git freshen split-index bases in $GIT_DIR.
     # Keep both index layers private; common config and objects are only read.
-    shadow = _private_sibling(parent, "sbtd-smoke-index-")
+    shadow = _private_sibling(parent, "sbtd-smoke-index-", darwin_acl=True)
+    # The system temp parent may be shared. Only an explicit scratch root
+    # must itself be private; otherwise the proof begins at the fresh shadow.
+    private_root = shadow if scratch is None else parent
     try:
-        with _open_shadow_git_file(shadow / "commondir") as target:
+        with _open_shadow_git_file(shadow / "commondir", private_root=private_root) as target:
             target.write((common.as_posix() + "\n").encode("utf-8"))
 
         def copy_index_input(relative: str) -> None:
@@ -6909,8 +6918,11 @@ def _shadow_git_index(
                 return
             target = shadow / relative
             if target.parent != shadow:
-                require_private_directory(target.parent, create=True)
-            with open_regular_file(source, "Git shadow index input") as raw, _open_shadow_git_file(target) as copy:
+                require_private_directory(target.parent, create=True, darwin_acl=True)
+            with (
+                open_regular_file(source, "Git shadow index input") as raw,
+                _open_shadow_git_file(target, private_root=private_root) as copy,
+            ):
                 shutil.copyfileobj(raw, copy)
 
         for relative in ("HEAD", "index", "config.worktree", "info/sparse-checkout"):

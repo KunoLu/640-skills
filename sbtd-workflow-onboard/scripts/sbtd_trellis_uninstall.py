@@ -45,6 +45,7 @@ import shutil
 import stat
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -195,6 +196,10 @@ def _now() -> str:
 
 def _digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(contracts.canonical_json_bytes(payload)).hexdigest()
+
+
+def _transition_footprint_digest(payload: Mapping[str, Any]) -> str:
+    return _digest({key: payload.get(key) for key in ("resources", "tool", "scope", "skipped_missing")})
 
 
 def _scrubbed_environ(environ: Mapping[str, str]) -> dict[str, str]:
@@ -899,10 +904,16 @@ def _checked_prepared(prepared: object) -> dict[str, Any]:
     return dict(prepared)
 
 
-def _private_subdirectory(parent: Path, name: str) -> Path:
+def _private_subdirectory(parent: Path, name: str, *, windows_private: bool = False) -> Path:
     target = parent / name
     try:
-        os.mkdir(target, 0o700)
+        if windows_private:
+            from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+
+            with _windows_private_creation(inheritable=False) as (attributes, _):
+                _windows_create_private_directory(target, attributes)
+        else:
+            os.mkdir(target, 0o700)
     except FileExistsError:
         pass
     except OSError:
@@ -987,6 +998,56 @@ def _save_evidence(directory: Path, document: Mapping[str, Any]) -> dict[str, An
     return save_document(target, document, private_root=directory)
 
 
+@dataclass(frozen=True)
+class _WindowsTransitionOriginal:
+    """The original acquired for one independently confirmed migration transition."""
+
+    manifest: Mapping[str, Any]
+    transition: Mapping[str, Any]
+    backup_ref: Mapping[str, Any]
+
+
+def _bound_windows_transition_original(
+    selected: _WindowsTransitionOriginal, root: Path, backup_root: Path, payload: Mapping[str, Any],
+) -> tuple[dict[str, Any], Mapping[str, Any], Path]:
+    manifest = contracts.validate_document(selected.manifest, "manifest")
+    transition = contracts.validate_document(selected.transition, "cleanup_transition")
+    manifest_id = manifest["manifest_id"]
+    batch = manifest["payload"]
+    target = str(root / TRELLIS_DIR)
+    rid = contracts.resource_id("directory", target)
+    op_id = contracts.operation_id("cleanup", rid, "whole-resource")
+    effect = next((row for row in transition["payload"]["effects"] if row["resource_id"] == rid), None)
+    resources = payload["resources"]
+    if (
+        transition["payload"]["manifest_id"] != manifest_id
+        or not any(project["root"] == str(root) for project in batch["projects"])
+        or not any(
+            op["operation_id"] == op_id and op["change"] == {"kind": "remove"}
+            for op in contracts._manifest_operations(batch)
+        )
+        or effect is None or effect["target"] != target or effect["operation_ids"] != [op_id]
+        or effect["action"] != "vendor-uninstall" or effect["before"]["type"] != "directory"
+        or len(resources) != 1 or resources[0]["path"] != target
+        or resources[0]["kind"] != "vendor-trellis-dir"
+        or resources[0]["before"] != effect["before"] or resources[0]["expected_after"] != effect["after"]
+        or _transition_footprint_digest(payload) != effect["vendor_digest"]
+    ):
+        _fail("binding-violation", "the vendor cleanup does not match its confirmed Windows transition effect")
+    proof = effect["permissions_before"]
+    if proof["kind"] != "windows-dacl":
+        _fail("tree-permissions-unproven", "the vendor cleanup requires native Windows tree evidence")
+    private_root = Path(batch["backup_root"])
+    base = private_root / manifest_id / "cleanup" / rid
+    ref = {
+        "path": str(base / f"transition-{transition['transition_id']}" / "original"),
+        "state": effect["before"],
+    }
+    if str(backup_root) != str(base) or selected.backup_ref != ref:
+        _fail("binding-violation", "the vendor cleanup original does not belong to its confirmed Windows attempt")
+    return ref, proof, private_root
+
+
 def execute_trellis_uninstall(
     root: str | Path,
     prepared: Mapping[str, Any],
@@ -996,6 +1057,7 @@ def execute_trellis_uninstall(
     runner: Callable[..., Any] = subprocess.run,
     before_execute: Callable[[], None] | None = None,
     identity_paths: frozenset[str] = frozenset(),
+    windows_transition: _WindowsTransitionOriginal | None = None,
 ) -> dict[str, Any]:
     """Back up every prepared resource, then run the vendor uninstaller.
 
@@ -1013,6 +1075,8 @@ def execute_trellis_uninstall(
     ``partial`` when effects are changed or unknown), never claimed harmless.
     The full outcome, including ANSI-stripped bounded vendor stdout/stderr,
     is persisted once as private content-addressed evidence beside the backups.
+    Windows v2 migration reuses its independently confirmed native tree
+    original instead of copying it into a second vendor backup.
     Selected composed scrubs also record the identity and mode measured
     alongside their expected post-state; an unstable observation is unknown.
     """
@@ -1025,6 +1089,11 @@ def execute_trellis_uninstall(
     prepared_id = document["prepared_id"]
     resources: list[Mapping[str, Any]] = payload["resources"]
     resource_paths = [_bound_resource_path(checked, resource) for resource in resources]
+    native_original = None
+    if windows_transition is not None:
+        if os.name != "nt" or before_execute is None or payload["status"] != "ready":
+            _fail("scope-conflict", "native original reuse requires a guarded Windows vendor cleanup")
+        native_original = _bound_windows_transition_original(windows_transition, checked, Path(backup_root), payload)
     if identity_paths and (os.name != "posix" or not identity_paths <= {
         str(path) for resource, path in zip(resources, resource_paths)
         if resource["kind"] == "vendor-scrub"
@@ -1073,16 +1142,20 @@ def execute_trellis_uninstall(
     vault = require_private_directory(Path(backup_root))
     if vault.is_relative_to(checked) or checked.is_relative_to(vault):
         _fail("scope-violation", "the backup root must not overlap the project root")
-    backup_dir = _private_subdirectory(vault, prepared_id)
-    backups_dir = _private_subdirectory(backup_dir, "resources")
-    backup_refs: list[dict[str, Any]] = []
-    for index, (resource, path) in enumerate(zip(resources, resource_paths)):
-        reference = backup_reference(
-            {"path": str(path), "state": resource["before"]},
-            backups_dir / f"{index:03d}",
-            private_root=vault,
-        )
-        backup_refs.append(reference)
+    if native_original is None:
+        backup_dir = _private_subdirectory(vault, prepared_id)
+        backups_dir = _private_subdirectory(backup_dir, "resources")
+        backup_refs = [
+            backup_reference(
+                {"path": str(path), "state": resource["before"]},
+                backups_dir / f"{index:03d}",
+                private_root=vault,
+            )
+            for index, (resource, path) in enumerate(zip(resources, resource_paths))
+        ]
+    else:
+        backup_dir = _private_subdirectory(vault, prepared_id, windows_private=True)
+        backup_refs = [native_original[0]]
     if before_execute is not None:
         before_execute()
     tool = _recheck_tool(payload["tool"])
@@ -1105,11 +1178,17 @@ def execute_trellis_uninstall(
             )
     if before_execute is not None:
         before_execute()
+    if native_original is not None:
+        from sbtd_cleanup_upgrade import check_cleanup_original, check_cleanup_tree
+
+        ref, proof, private_root = native_original
+        check_cleanup_tree(resource_paths[0], ref["state"], proof, for_vendor=True)
+        check_cleanup_original(ref, proof, private_root=private_root)
     tool = _recheck_tool(payload["tool"])
     vendor_environ = _bound_vendor_environ(environment, tool)
     command = [tool["path"], "uninstall", "-y"]
     outcome["command"] = command
-    outcome["backups"] = {"root": str(backup_dir), "refs": backup_refs}
+    outcome["backups"] = {"root": str(backup_dir if native_original is None else vault), "refs": backup_refs}
     exit_code: int | None = None
     start_error: str | None = None
     stdout: str | None = None

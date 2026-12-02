@@ -2120,6 +2120,7 @@ def _cleanup_vendor_legacy_tree(
     backup_ref: Mapping[str, Any] | None,
     before_mutation: Callable[[], None] | None = None,
     vendor_digest: str | None = None,
+    transition: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """Retire the legacy project tree through the vendor CLI, never manually.
 
@@ -2129,6 +2130,7 @@ def _cleanup_vendor_legacy_tree(
     post-execution failure, including a conflict outside the legacy tree.
     """
     from sbtd_trellis_uninstall import (
+        _WindowsTransitionOriginal,
         execute_trellis_uninstall,
         prepare_trellis_uninstall,
     )
@@ -2151,8 +2153,13 @@ def _cleanup_vendor_legacy_tree(
     if before_mutation is not None:
         before_mutation()
     _prepare_backup_parent(backup_base / "vendor", vault)
+    native_original = None
+    if os.name == "nt" and transition is not None:
+        assert backup_ref is not None
+        native_original = _WindowsTransitionOriginal(manifest, transition, backup_ref)
     outcome = execute_trellis_uninstall(
-        root, prepared, backup_base, before_execute=before_mutation
+        root, prepared, backup_base, before_execute=before_mutation,
+        **({"windows_transition": native_original} if native_original is not None else {}),
     )
     results = outcome["results"]
 
@@ -2170,6 +2177,12 @@ def _cleanup_vendor_legacy_tree(
         (entry for entry in results if entry["path"] == str(target)), None
     )
     tree_backup = tree_entry.get("backup_ref") if tree_entry is not None else None
+    if native_original is not None and tree_backup != backup_ref:
+        vendor_failure(
+            "original-unavailable",
+            "the vendor uninstall outcome does not reference its bound native original",
+            3,
+        )
     retained = backup_ref if backup_ref is not None else tree_backup
     if retained is None:
         vendor_failure(
@@ -2218,6 +2231,7 @@ def _cleanup_resource(
     *,
     before_mutation: Callable[[], None] | None = None,
     transition_effect: Mapping[str, Any] | None = None,
+    transition: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     first = operations[0]
     target = Path(first["target"])
@@ -2257,6 +2271,7 @@ def _cleanup_resource(
                 backup_ref = _cleanup_vendor_legacy_tree(
                     manifest, first, target, backup_ref, before_mutation=before_mutation,
                     vendor_digest=None if transition_effect is None else transition_effect["vendor_digest"],
+                    transition=transition,
                 )
                 result["backup_ref"] = backup_ref
                 _check_reference(backup_ref, 3)
@@ -2354,7 +2369,8 @@ def _cleanup_resource(
         ):
             # Keep the locator without treating an uncompleted attempt's
             # original as authority for a later, independently confirmed write.
-            retained_refs = [*(retained_refs or ()), result["backup_ref"]]
+            if result["backup_ref"] not in (retained_refs or ()):
+                retained_refs = [*(retained_refs or ()), result["backup_ref"]]
             result["backup_ref"] = None
         if retained_refs:
             result["error"] += "; retained=" + contracts.canonical_json_bytes(
@@ -2446,6 +2462,8 @@ def _cleanup_projects(
 def _transition_vendor_digest(
     manifest: Mapping[str, Any], target: Path, prepared: Mapping[str, Any],
 ) -> str:
+    from sbtd_trellis_uninstall import _transition_footprint_digest
+
     payload = prepared["payload"]
     if payload["status"] != "ready":
         _fail("vendor-unavailable", "no verified vendor uninstall footprint is available for the transition")
@@ -2461,9 +2479,7 @@ def _transition_vendor_digest(
             f"additional vendor effects ({kinds}) lack bound originals and per-effect outcomes "
             "in the migration receipt; preserve the legacy tree and existing private evidence",
         )
-    return contracts._digest({
-        key: payload.get(key) for key in ("resources", "tool", "scope", "skipped_missing")
-    })
+    return _transition_footprint_digest(payload)
 
 
 def _cleanup_package_transition(
@@ -3077,8 +3093,8 @@ def _cleanup_migration(
                         }
             results[rid], failure_exit = _cleanup_resource(
                 manifest, group, candidates[rid], backup_ref,
-                before_mutation=last_cleanup_gate,
-                **({"transition_effect": transition_effects[rid]} if transition is not None else {}),
+                before_mutation=last_cleanup_gate, transition=transition,
+                transition_effect=None if transition is None else transition_effects[rid],
             )
             if results[rid]["status"] != "succeeded":
                 global_error = (

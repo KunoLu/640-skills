@@ -475,7 +475,7 @@ def run_project_smoke(
 
     selected = Path(root)
     require_project_smoke_roots((selected,))
-    vault = require_private_directory(_safe_directory(Path(evidence_dir), "evidence directory"))
+    vault = require_private_directory(_safe_directory(Path(evidence_dir), "evidence directory"), darwin_acl=True)
     if selected == vault or selected.is_relative_to(vault) or vault.is_relative_to(selected):
         _fail("scope-conflict", "evidence directory must not overlap the project root")
     versions = _installed_runtime_versions()
@@ -505,7 +505,7 @@ def run_project_smoke(
     timed_out = False
     completed = None
     try:
-        child_home = _private_sibling(vault, "sbtd-smoke-home-")
+        child_home = _private_sibling(vault, "sbtd-smoke-home-", darwin_acl=True)
         home_identity = child_home.lstat()
         try:
             completed = subprocess.run(

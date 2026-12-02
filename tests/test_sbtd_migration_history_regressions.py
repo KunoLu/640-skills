@@ -218,6 +218,70 @@ class OperatorHandoffPolicyTests(unittest.TestCase):
                             self.assertEqual(list(scratch.iterdir()), [])
 
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACL inheritance")
+    def test_darwin_bound_inventory_and_handoff_refuse_acl_on_fresh_shadow(self):
+        import sbtd_migration_plan as migration_plan
+        from sbtd_deployment_smoke import require_project_git_scopes
+        from tests.test_sbtd_native_cleanup_privacy import _darwin_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            shared_temp = base / "shared-temp"
+            shared_temp.mkdir()
+            shared_temp.chmod(0o1777)
+            environment = project_git_environment(
+                {"PATH": os.environ.get("PATH", ""), "HOME": str(base), "TMPDIR": str(shared_temp)},
+                smoke=True,
+            )
+            fixture = plan_fixture.MigrationHistoricBranchHandoffTests()
+            with (
+                mock.patch.dict(os.environ, environment, clear=True),
+                mock.patch.object(tempfile, "tempdir", str(shared_temp)),
+            ):
+                project, vault, home, items, sources, head = fixture.fixture(base)
+                target, _ = fixture.approve(project, vault, items, sources, head)
+                decisions = plan_fixture._decisions(vault, items)
+                with plan_fixture._home_env(home):
+                    manifest = plan_migration([project], vault, "fixture", decisions, tool_versions=runtime_versions())
+                    image = require_project_git_scopes((project,))
+                    for args in (("add", "-f", "--", plan_fixture.PLATFORM_REL), ("update-index", "--split-index")):
+                        subprocess.run(native_git_argv(project, *args, git=image), check=True, capture_output=True, timeout=10)
+                    metadata = project / ".git"
+                    shared = tuple(metadata.glob("sharedindex.*"))
+                    self.assertTrue(shared)
+                    for path in shared:
+                        os.utime(path, (946684800, 946684800))
+                    times = {path: path.stat().st_mtime_ns for path in (metadata / "index", *shared)}
+                    original, retained = snapshot(project), snapshot(vault)
+
+                    # A shared OS temp parent need not be private if its new child is.
+                    with _darwin_acl(shared_temp, "everyone allow readattr"):
+                        migration_plan.validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                    tracked = migration_plan._bound_inventory_tracked
+                    for phase in (".trellis", "docs/handoffs"):
+                        with self.subTest(consumer=phase):
+                            def read_tracked(root, relative, **kwargs):
+                                if relative != phase:
+                                    return tracked(root, relative, **kwargs)
+                                with (
+                                    _darwin_acl(shared_temp, "everyone allow readattr,file_inherit,directory_inherit"),
+                                    mock.patch.object(shutil, "copyfileobj", side_effect=AssertionError("copy before shadow proof")),
+                                ):
+                                    return tracked(root, relative, **kwargs)
+
+                            with (
+                                mock.patch.object(migration_plan, "_bound_inventory_tracked", read_tracked),
+                                self.assertRaises(contracts.ContractError) as refused,
+                            ):
+                                migration_plan.validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                            self.assertEqual(refused.exception.code, "privacy-unproven")
+                            self.assertEqual(snapshot(project), original)
+                            self.assertEqual(snapshot(vault), retained)
+                            self.assertEqual({path: path.stat().st_mtime_ns for path in times}, times)
+                            self.assertFalse(target.exists())
+                            self.assertEqual(list(shared_temp.iterdir()), [])
+
+
 class HistoricalVerifyBoundaryTests(unittest.TestCase):
     def test_cleaned_batch_reports_absence_and_independent_graft_drift(self):
         with tempfile.TemporaryDirectory() as directory:

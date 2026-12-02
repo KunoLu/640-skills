@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -397,6 +398,103 @@ class DeploymentBoundaryTests(unittest.TestCase):
             self.assertIn("index", copied_members)
             self.assertTrue(any(name.startswith("sharedindex.") for name in copied_members))
             self.assertEqual(list(scratch.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_darwin_bound_shadow_refuses_acls_before_writing_git_metadata(self):
+        import shutil
+
+        from onboard import project_scaffold_conflict
+        from tests.test_sbtd_native_cleanup_privacy import _darwin_acl, _set_darwin_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, scratch, home = (base / name for name in ("project", "scratch", "home"))
+            for path in (root, scratch, home):
+                path.mkdir(mode=0o700)
+            env = _environment(HOME=str(home), USERPROFILE=str(home))
+            with mock.patch.dict(os.environ, env, clear=True):
+                image = Path(native_git_argv(root)[0])
+
+                def git(*args):
+                    subprocess.run(native_git_argv(root, *args, git=image), check=True, capture_output=True, timeout=10)
+
+                git("init", "--quiet", "--template=")
+                metadata = root / ".git"
+                (root / ".gitignore").touch()
+                (root / ".sbtd").mkdir()
+                (root / ".sbtd/developer").write_bytes(b"name=fixture\n")
+                (metadata / "info").mkdir(exist_ok=True)
+                (metadata / "info/exclude").write_bytes(b"/.sbtd/\n")
+                (metadata / "info/sparse-checkout").write_bytes(b"/*\n")
+                git("config", "extensions.worktreeConfig", "true")
+                git("config", "--worktree", "fixture.label", "test")
+                git("add", "--", ".gitignore")
+                git("update-index", "--split-index")
+                shared = tuple(metadata.glob("sharedindex.*"))
+                self.assertTrue(shared)
+                for path in shared:
+                    os.utime(path, (946684800, 946684800))
+                index_times = {path: path.stat().st_mtime_ns for path in (metadata / "index", *shared)}
+                original = snapshot(root)
+
+                def inspect():
+                    return project_scaffold_conflict(root, True, smoke_scratch=scratch, git=image)
+
+                def assert_originals():
+                    self.assertEqual(snapshot(root), original)
+                    self.assertEqual({path: path.stat().st_mtime_ns for path in index_times}, index_times)
+                    self.assertEqual(list(scratch.iterdir()), [])
+
+                self.assertIsNone(inspect())
+                assert_originals()
+                refused = "Project installation targets could not be safely inspected."
+                rule = "everyone allow readattr"
+                with (
+                    _darwin_acl(scratch, rule),
+                    mock.patch.object(shutil, "copyfileobj", side_effect=AssertionError("copy before scratch proof")),
+                ):
+                    self.assertEqual(inspect(), refused)
+                assert_originals()
+
+                open_fd, mkdir, remove_tree = os.open, os.mkdir, shutil.rmtree
+                for relative in ("commondir", "config.worktree", "index", shared[0].name, "info", "info/sparse-checkout"):
+                    with self.subTest(destination=relative):
+                        unproved = []
+                        discarded = []
+
+                        def grant_acl(path):
+                            target = Path(path)
+                            if target.is_relative_to(scratch) and target.parts[len(scratch.parts) + 1 :] == Path(relative).parts:
+                                _set_darwin_acl(target, rule)
+                                unproved.append(target)
+
+                        def create_file(path, flags, *args, **kwargs):
+                            fd = open_fd(path, flags, *args, **kwargs)
+                            if flags & os.O_EXCL:
+                                try:
+                                    grant_acl(path)
+                                except BaseException:
+                                    os.close(fd)
+                                    raise
+                            return fd
+
+                        def create_directory(path, *args, **kwargs):
+                            mkdir(path, *args, **kwargs)
+                            grant_acl(path)
+
+                        def inspect_discarded(path):
+                            for target in unproved:
+                                discarded.append(list(target.iterdir()) if target.is_dir() else target.read_bytes())
+                            remove_tree(path)
+
+                        with (
+                            mock.patch.object(os, "open", create_file),
+                            mock.patch.object(os, "mkdir", create_directory),
+                            mock.patch.object(shutil, "rmtree", inspect_discarded),
+                        ):
+                            self.assertEqual(inspect(), refused)
+                        self.assertEqual(discarded, [[]] if relative == "info" else [b""])
+                        assert_originals()
 
     def test_command_scope_excludes_survive_bound_deployment_without_other_overrides(self):
         with tempfile.TemporaryDirectory() as directory:

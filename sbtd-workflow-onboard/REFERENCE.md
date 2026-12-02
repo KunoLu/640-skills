@@ -1162,3 +1162,5 @@ python scripts/onboard.py recovery --phase apply \
 | 项目保护写入范围 | Given 项目计划不需要新增保护；When 验证仅项目操作；Then 接受合法零写入，拒绝额外的 `.gitignore` 写入 |
 | 免写入模板的部分部署 | Given 只有失败项目依赖的免写入模板发生漂移；When 为独立成功项目发布回执；Then 不回读无关模板，成功项目的目标、模板和共享证据仍须匹配 |
 | 探针与磁盘结果分离 | Given 已绑定的退役备份缺失或漂移；When 请求 `upgrade verify --probe`；Then 不启动探针，报告阻断原因并保留其他独立磁盘结果，不增加恢复权 |
+| Darwin 临时 Git 元数据 | Given 迁移盘点或绑定 smoke 需要独立索引；When 在临时目录打开复制目标；Then 先用原生 ACL 证明目录和打开的目标私密，再写入数据；不能证明则拒绝，不修改真实索引 |
+| Windows v2 厂商清理原件 | Given 本次转换已绑定 `.trellis` 的私有原件；When 准备厂商清理；Then 不向未经逐项权限证明的副本写入原件内容；依据不足时不调用卸载，v1 规则不变 |

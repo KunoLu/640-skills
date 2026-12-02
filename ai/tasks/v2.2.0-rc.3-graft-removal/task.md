@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T00:09:50.175988+08:00"
+updated_at: "2026-12-03T07:31:08.577638+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -371,3 +371,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T23:53:48.575951+08:00 | blocked | checking | 用户确认按一轮修复、一次完整复审处理 2edebe4 报告全部七项 P2。 | reports/omp-review-2edebe4.txt；新候选同一 SHA 13/13 后启动完整内审。 |
 | 2026-12-02T23:54:01.543638+08:00 | checking | in-progress | OMP：开始项目保护、部分回执、探针结果、reset 两条指引、自定义域和对照 baseline 的限定修正。 | 不引入新写入授权，不放宽缺失备份时的探针拒绝，不用局部结果替代批次成功。 |
 | 2026-12-03T00:09:50.175988+08:00 | in-progress | checking | OMP：完成 2edebe4 七项 P2 的限定返修与本机验证，冻结新候选。 | 项目保护写入核对实际需要；部分回执按依赖保留免写入证据；备份异常拒绝探针但保留磁盘结果；显式 OMP 域不受无关目录读取失败影响；reset 两条路径均经预览、CLI、全局检查与 tier 保留；对照器独立核对有序 baseline。本机定点 58 passed、1 skipped、95 subtests passed；跳过项需要大小写敏感目录。Ruff、操作图可达性、双语说明和选择器通过，工作区十写匹配。reports/unit-t3-seven-p2-20261203T000710.xml/md；同 SHA 13/13 后一次内审。 |
+| 2026-12-03T01:21:34.813617+08:00 | checking | blocked | OMP：完成 d085504 一次完整复审；CHANGES_REQUESTED，本轮按约定停止。 | CI 46923539652 首次 13/13，精确候选四读十写匹配。16 组审查覆盖 145 个变更路径。原七项中六项原路径关闭，baseline 键序已保留，但部分摘要仍欠归档字节的独立校验。报告列出 2 P1（Darwin shadow-index 和 Windows v2 vendor 重复备份的原生私密性）、30 项 P2（9+17+4，包含 baseline 项）。静态发现非事故复现；原回归用例保持通过。reports/omp-review-d085504.txt/md；未追加修复、外审或合入。 |
+| 2026-12-03T07:16:13.640820+08:00 | blocked | checking | 用户授权修复 d085504 的两项 P1 并内审；无新 P1 时准备外审提示词。 | reports/omp-review-d085504.txt:8–14；本轮不处理 30 项 P2，不自动发起 agy 外审或合入。 |
+| 2026-12-03T07:16:26.765156+08:00 | checking | in-progress | OMP：开始 Darwin shadow-index 与 Windows v2 vendor 备份的写前隐私修正。 | 新候选完成原生门禁后完整内部复审；两项原 P1 关闭且无未结 P1，才能交付精确 SHA 的可复制外审提示词；内外审与合入验收分开。 |
+| 2026-12-03T07:31:08.577638+08:00 | in-progress | checking | OMP：完成 d085504 的两项 P1 修复与本机定点验证，冻结新候选。 | Darwin 在 shadow index 元数据复制前证明临时目录链和目标句柄 ACL；绑定 smoke 的证据目录、子 HOME 在启动前验证。Windows v2 vendor 路径复用绑定本次的原生私有原件，复核来源／结果后才执行，不另建普通树副本；v1 不变。macOS pytest 64 passed、12 skipped、60 subtests passed；Ruff、双语发布说明与三平台选择器通过。reports/unit-t3-privacy-p1-20261203T072906.xml/md；工作区十写匹配。新 SHA CI 13/13 后完整内审；两项关闭且无开放 P1 才提供 agy 提示词，不等同允许合入。 |

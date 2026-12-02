@@ -25,6 +25,9 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_rc3_installer_boundaries",
 )
 MACOS_CASES = (
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_darwin_bound_shadow_refuses_acls_before_writing_git_metadata",
+    "test_sbtd_deployment_smoke.BoundMigrationSmokeTests.test_darwin_bound_smoke_refuses_unproved_child_home_before_launch",
+    "test_sbtd_migration_history_regressions.OperatorHandoffPolicyTests.test_darwin_bound_inventory_and_handoff_refuse_acl_on_fresh_shadow",
     "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
     "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_checks_no_touch_dependencies_of_successes",
     "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_rechecks_no_touch_template_inside_shared_source",
@@ -80,6 +83,8 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_v2_vendor_reuses_original_on_retry_and_recovery",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_v2_vendor_refuses_unbound_original_and_preserves_partial_outcome",
     "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
     "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_checks_no_touch_dependencies_of_successes",
     "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_rechecks_no_touch_template_inside_shared_source",

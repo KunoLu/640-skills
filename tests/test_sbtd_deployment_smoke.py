@@ -1025,5 +1025,63 @@ class BoundMigrationSmokeTests(unittest.TestCase):
             self.assertEqual({path: path.stat().st_mtime_ns for path in before}, before)
 
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_darwin_bound_smoke_refuses_unproved_child_home_before_launch(self):
+        from tests.test_sbtd_native_cleanup_privacy import _darwin_acl, _set_darwin_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root, evidence, manifest, applied = _applied_retained_project(base, git_repository=True)
+            output = _private(base / "smoke")
+            home = base / "home"
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(home),
+                "CODEX_HOME": str(home / ".codex"),
+                "AGENT_SKILLS_DIR": str(home / ".agent/skills"),
+                "TMPDIR": str(base),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            }
+            context = (manifest, applied)
+            command = onboard_cli_smoke_command(root, context_paths=context)
+            run, mkdtemp = subprocess.run, tempfile.mkdtemp
+            rule = "everyone allow readattr"
+            original = snapshot(root)
+            retained = snapshot(base / "vault")
+            artifacts = snapshot(evidence)
+
+            def refuse_child(argv, **kwargs):
+                self.assertNotEqual(argv, command, "unproved child HOME reached check-projects")
+                return run(argv, **kwargs)
+
+            def create_home_with_acl(*args, **kwargs):
+                created = mkdtemp(*args, **kwargs)
+                if Path(created).parent == output:
+                    _set_darwin_acl(Path(created), rule)
+                return created
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch.object(subprocess, "run", refuse_child):
+                    for phase, setup in (
+                        ("evidence directory", _darwin_acl(output, rule)),
+                        ("new child HOME", mock.patch.object(tempfile, "mkdtemp", create_home_with_acl)),
+                    ):
+                        with self.subTest(phase=phase), setup:
+                            with self.assertRaises(ContractError) as refused:
+                                run_project_smoke(root, output, context_paths=context)
+                            self.assertEqual(refused.exception.code, "privacy-unproven")
+                            self.assertEqual(list(output.iterdir()), [])
+                            self.assertEqual(snapshot(root), original)
+                            self.assertEqual(snapshot(base / "vault"), retained)
+                            self.assertEqual(snapshot(evidence), artifacts)
+                reports = run_project_smoke(root, output, context_paths=context)
+            self.assertEqual(json.loads(Path(reports[0]["path"]).read_bytes())["status"], "passed")
+            self.assertCountEqual(output.iterdir(), [Path(report["path"]) for report in reports])
+            self.assertEqual(snapshot(root), original)
+            self.assertEqual(snapshot(base / "vault"), retained)
+            self.assertEqual(snapshot(evidence), artifacts)
+
+
 if __name__ == "__main__":
     unittest.main()

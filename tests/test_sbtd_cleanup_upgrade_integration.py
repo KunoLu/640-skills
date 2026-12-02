@@ -309,6 +309,14 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_windows_versioned_cleanup_withholds_confirmation_for_nonprivate_tree(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, check_windows_privacy=True)
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows NTFS originals")
+    def test_windows_v2_vendor_reuses_original_on_retry_and_recovery(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, windows_vendor="retry")
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows NTFS originals")
+    def test_windows_v2_vendor_refuses_unbound_original_and_preserves_partial_outcome(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, windows_vendor="partial")
+
     @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
     def test_cleanup_journal_disposal_failure_requires_reconciliation(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, journal_disposal="cleanup")
@@ -318,10 +326,10 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         self._released_batch_cleanup_after_native_hop(retained_package=True, journal_disposal="recovery")
 
     @staticmethod
-    def _windows_transition_vault(base: Path) -> Path:
+    def _windows_transition_vault(base: Path, *, name: str = "vault") -> Path:
         from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
 
-        vault = base / "vault"
+        vault = base / name
         with _windows_private_creation(inheritable=False) as (attributes, _):
             _windows_create_private_directory(vault, attributes)
         return require_private_directory(vault)
@@ -519,10 +527,191 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             self.assertEqual(snapshot(foreign), foreign_ref["state"])
             self.assertEqual(set(vault.iterdir()), {journal, foreign})
 
+    def _windows_v2_vendor_cleanup(
+        self, mode, base, built, manifest, checked_path, confirmation, plan_path, receipt_path,
+    ):
+        from dataclasses import replace
+        from functools import partial
+        from subprocess import CompletedProcess
+
+        import sbtd_trellis_uninstall as vendor
+        from sbtd_cleanup_upgrade import check_cleanup_original
+        from sbtd_recovery import apply_recovery, plan_recovery
+        from tests.test_sbtd_retirement import native_file_acl
+
+        roots = tuple(built["roots"])
+        first, second = (root / ".trellis" for root in roots)
+        trees = (first, second)
+        vault = Path(manifest["payload"]["backup_root"])
+        cleanup_base = vault / manifest["manifest_id"] / "cleanup"
+        scopes = {tree: cleanup_base / resource_id("directory", str(tree)) for tree in trees}
+        observed = {tree: snapshot(tree) for tree in trees}
+        member = Path("workspace/dev01/journal-1.md")
+        descriptors = {tree: native_file_acl(tree / member) for tree in trees}
+        for scope in scopes.values():
+            migration._prepare_backup_parent(scope, vault)
+            self._windows_transition_vault(scope.parent, name=scope.name)
+            dacl = native_file_acl(scope).split("D:", 1)[1]
+            self.assertTrue(dacl.startswith("P") and dacl.partition("(")[2].startswith("A;;FA;;;"))
+
+        package = base / "vendor-fixture"
+        cli = package / "bin/trellis.js"
+        node = package / "node.exe"
+        for path in (cli, node, *(package / relative for relative in vendor._PLANNER_MODULES)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"inert vendor fixture\n")
+        (package / "package.json").write_text(json.dumps({
+            "name": vendor.TRELLIS_PACKAGE_NAME, "version": vendor.SUPPORTED_TRELLIS_VERSIONS[0],
+        }), encoding="utf-8")
+        planner = json.dumps({
+            "status": "ok", "deletions": [], "modifications": [], "pruned_keys": [],
+            "platforms": [], "pruned_dirs": [], "remove_trellis_dir": True,
+        })
+        launched = []
+        retrying = False
+
+        def run(command, *, cwd, **_):
+            root = Path(cwd)
+            self.assertIn(root, roots)
+            if command[0] == str(node):
+                return CompletedProcess(command, 0, planner, "")
+            self.assertEqual(command[0], str(cli))
+            if command[1:] == ["uninstall", "--dry-run"]:
+                return CompletedProcess(command, 0, "Will be deleted (1 entries):\n  - .trellis/\n", "")
+            self.assertEqual(command[1:], ["uninstall", "-y"])
+            tree = root / ".trellis"
+            launched.append(tree)
+            if tree == second and not retrying:
+                return CompletedProcess(command, 1, "", "fixture declined without changes")
+            shutil.rmtree(tree)
+            return CompletedProcess(command, int(tree == second and mode == "partial"), "", "")
+
+        execute_vendor = vendor.execute_trellis_uninstall
+
+        def unexpected_command(*_args, **_kwargs):
+            self.fail("unbound originals must not reach vendor execution or its replay")
+
+        def execute(root, prepared, backup_root, **kwargs):
+            runner = run
+            if Path(root) == second.parent and mode == "partial" and not retrying:
+                selected = kwargs["windows_transition"]
+                old = migration._source_backup_paths(manifest)[str(second)]
+                kwargs["windows_transition"] = replace(selected, backup_ref={
+                    **selected.backup_ref, "path": str(old),
+                })
+                runner = unexpected_command
+            return execute_vendor(root, prepared, backup_root, runner=runner, **kwargs)
+
+        def cleanup(*, previous=None, transition=None):
+            return migration.cleanup_migration(
+                built["manifest_path"], built["apply_path"], built["deployment_path"], checked_path,
+                upgrade_plan_path=plan_path, upgrade_receipt_path=receipt_path, previous_receipt_path=previous,
+                confirm_cleanup=None if transition is None else confirmation,
+                confirm_cleanup_transition=None if transition is None else transition["transition_id"],
+            )
+
+        def original(tree, transition):
+            effect = next(row for row in transition["payload"]["effects"] if row["target"] == str(tree))
+            path = scopes[tree] / f"transition-{transition['transition_id']}" / "original"
+            ref = {"path": str(path), "state": observed[tree]}
+            check_cleanup_original(ref, effect["permissions_before"], private_root=vault)
+            assert_private_file(path / member)
+            return ref
+
+        def receipt_path_for(envelope):
+            receipt = envelope["migration"]["cleanup_receipt"]
+            self.assertEqual(receipt["schema_version"], 2)
+            return receipt, built["evidence"] / f"cleanup-{receipt['cleanup_id']}.json"
+
+        with (
+            mock.patch.object(vendor, "prepare_trellis_uninstall", partial(
+                vendor.prepare_trellis_uninstall, which={"tl": str(cli), "node": str(node)}.get, runner=run,
+            )),
+            mock.patch.object(vendor, "execute_trellis_uninstall", side_effect=execute),
+            mock.patch.object(vendor, "backup_reference", side_effect=AssertionError("Windows v2 recopied a vendor tree")),
+        ):
+            preview, code = cleanup()
+            self.assertEqual(code, 2, preview)
+            initial = preview["migration"]["cleanup_transition"]
+            result, code = cleanup(transition=initial)
+            self.assertEqual((code, result["status"]), (5, "failed"), result)
+            self.assertEqual(launched, [first, second] if mode == "retry" else [first])
+            self.assertEqual(snapshot(second), observed[second])
+            prior, prior_path = receipt_path_for(result)
+            first_ref, unused_ref = (original(tree, initial) for tree in trees)
+            first_row = migration._result_index(prior)[scopes[first].name]
+            second_row = migration._result_index(prior)[scopes[second].name]
+            self.assertEqual(first_row["backup_ref"], first_ref)
+            self.assertIsNone(second_row["backup_ref"])
+            error, _, retained = second_row["error"].partition("; retained=")
+            self.assertEqual(error, "vendor-uninstall-failed" if mode == "retry" else "binding-violation")
+            refs = json.loads(retained)
+            self.assertEqual([ref for ref in refs if ref["state"]["type"] == "directory"], [unused_ref])
+
+            retry, code = cleanup(previous=prior_path)
+            self.assertEqual(code, 2, retry)
+            selected = retry["migration"]["cleanup_transition"]
+            self.assertNotEqual(selected["transition_id"], initial["transition_id"])
+            retrying = True
+            result, code = cleanup(previous=prior_path, transition=selected)
+            self.assertEqual((code, result["status"]), (5, "failed") if mode == "partial" else (0, "cleaned"), result)
+            self.assertEqual(launched.count(first), 1)
+            self.assertEqual(launched[-1], second)
+            latest, latest_path = receipt_path_for(result)
+            if mode == "partial":
+                with self.assertRaises(ContractError) as refused:
+                    cleanup(previous=latest_path)
+                self.assertEqual(refused.exception.code, "unsafe-retry")
+
+        second_ref = original(second, selected)
+        rows = migration._result_index(latest)
+        self.assertEqual(rows[scopes[first].name]["backup_ref"], first_ref)
+        self.assertEqual(rows[scopes[second].name]["backup_ref"], second_ref)
+        self.assertFalse(any(tree.exists() for tree in trees))
+        for tree, expected in (
+            (first, [(first_ref, "removed")]),
+            (second, ([(unused_ref, "failed")] if mode == "retry" else []) +
+             [(second_ref, "partial" if mode == "partial" else "removed")]),
+        ):
+            outcomes = []
+            for attempt in scopes[tree].iterdir():
+                if attempt.name.startswith("transition-"):
+                    self.assertCountEqual([path.name for path in attempt.iterdir()], ["original", "original.windows-tree.json"])
+                    continue
+                evidence, = attempt.iterdir()
+                assert_private_file(evidence)
+                document = json.loads(evidence.read_bytes())
+                row, = document["results"]
+                self.assertEqual(row["path"], str(tree))
+                outcomes.append((row["backup_ref"], document["status"]))
+            self.assertCountEqual(outcomes, expected)
+
+        planned, code = plan_recovery(
+            built["manifest_path"], apply_receipt_path=built["apply_path"],
+            deployment_evidence_path=built["deployment_path"], cleanup_receipt_path=latest_path,
+            verification_path=checked_path, cleanup_upgrade_plan_path=plan_path, cleanup_upgrade_receipt_path=receipt_path,
+        )
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        inverse = planned["recovery"]["plan"]
+        restored_trees = (first,) if mode == "partial" else trees
+        self.assertCountEqual(
+            [step["backup_ref"] for step in inverse["payload"]["steps"]],
+            [first_ref] if mode == "partial" else [first_ref, second_ref],
+        )
+        inverse_path = built["evidence"] / "vendor-recovery.json"
+        save_document(inverse_path, inverse, private_root=built["evidence"])
+        restored, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+        self.assertEqual((code, restored["status"]), (2, "blocked") if mode == "partial" else (0, "restored"), restored)
+        for tree in restored_trees:
+            self.assertEqual(snapshot(tree), observed[tree])
+            self.assertEqual(native_file_acl(tree / member), descriptors[tree])
+        if mode == "partial":
+            self.assertFalse(second.exists())
+
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
         check_no_touch: bool = False, check_windows_privacy: bool = False,
-        journal_disposal: str | None = None,
+        journal_disposal: str | None = None, windows_vendor: str | None = None,
     ) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
@@ -682,11 +871,17 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 mock.patch.object(migration, "_PACKAGE", installed),
                 mock.patch.object(onboard, "PROJECT_AGENTS_TEMPLATE", installed / "templates/agents/AGENTS.project.md"),
                 mock.patch.dict(os.environ, built["environment"]),
-                _fake_vendor_adapter(),
+                _fake_vendor_adapter() if windows_vendor is None else nullcontext(),
                 mock.patch.dict(contracts._ARCHIVED_FILES, built["archive_digests"]),
                 mock.patch.dict(contracts._ARCHIVED_SKILL_TREES, built["archive_skill_trees"], clear=True)
                 if retained_package else nullcontext(),
             ):
+                if windows_vendor is not None:
+                    self._windows_v2_vendor_cleanup(
+                        windows_vendor, base, built, manifest, checked_path,
+                        historical["verification_id"], plan_path, receipt_path,
+                    )
+                    return
                 observed, code = _verify(built)
                 self.assertEqual((code, observed["status"]), (3, "failed") if retained_package else (2, "not-verified"), observed)
                 d7 = observed["migration"]["verification"]
@@ -1100,7 +1295,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
                     prior_cleanup_paths = set(built["evidence"].glob("cleanup-*.json"))
 
-                    def interrupt_second(root, prepared, backup_root):
+                    def interrupt_second(root, prepared, backup_root, *, windows_transition=None):
                         nonlocal unknown_observation
                         if root == second_root:
                             if partial_vendor:
@@ -1111,7 +1306,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                                 # when the primary bytes remain unchanged.
                                 raise ContractError("vendor-uninstall-partial", "isolated unresolved vendor removal")
                             raise ContractError("write-failed", "fixture interruption before the second vendor write")
-                        return _fake_execute_trellis_uninstall(root, prepared, backup_root)
+                        return _fake_execute_trellis_uninstall(root, prepared, backup_root, windows_transition=windows_transition)
 
                     with (
                         _fake_vendor_adapter(execute=interrupt_second),
