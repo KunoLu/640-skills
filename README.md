@@ -384,6 +384,8 @@ Ordinary RC upgrades use content comparison and native receipts, not a new local
 
 If a Windows cleanup journal update stops with a retained original, keep that original and the file now at the journal path, if any. Do not force a retry by removing either file.
 
+During read-only upgrade verification, a missing or changed retirement backup blocks that resource. Inspect the separate Skill and AGENTS results as well. Those results do not authorize apply or recovery without the required originals.
+
 On Linux, rc.3 does not issue a v2 directory-cleanup confirmation. The ordinary filesystem API can hide extended attributes, so a byte copy cannot prove the original is restorable. Keep the directory and private evidence. This restriction does not change v1 cleanup.
 
 Standalone retirement on Linux also leaves registration files with an extended POSIX access ACL untouched. Their mode bits alone cannot preserve named grants. This is a file check, not a ban on retiring ordinary files.

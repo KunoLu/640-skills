@@ -19,6 +19,7 @@ from onboard import missing_file_lines
 from sbtd_identity import DeveloperStore
 from sbtd_migration_files import (
     RetainedObjectError,
+    _RetainedWindowsJournalError,
     _canonical,
     _lstat,
     _require_same_observation,
@@ -2559,6 +2560,28 @@ def _cleanup_transition_preview(transition: Mapping[str, Any]) -> tuple[dict[str
     }, "migration_envelope"), 2
 
 
+def _receipt_persistence_failure(
+    error: Exception, *, phase: str, journal: Path | None, receipt_path: Path | None,
+) -> tuple[str, str, str]:
+    if journal is not None and isinstance(error, _RetainedWindowsJournalError):
+        reason = f"Windows {phase} journal cutover requires reconciliation: retained original"
+        retained = ", ".join(ref["path"] for ref in error.retained_refs)
+        next_step = f"Preserve the canonical journal at {journal} (if present) and all retained files: {retained}. "
+        if receipt_path is not None:
+            reason = f"receipt saved; {reason}"
+            next_step += f"Preserve the saved receipt at {receipt_path}. "
+        return reason, reason, next_step + "Reconcile the journal and its retained original before retrying."
+    if receipt_path is None:
+        return (
+            "cumulative evidence persistence failed",
+            "cumulative receipt could not be saved",
+            "Inspect the declared private evidence directory and reconcile before proceeding.",
+        )
+    reason = f"receipt saved; {phase} journal finalization failed"
+    confirmation = "confirmations" if phase == "cleanup" else "confirmation"
+    return reason, reason, f"Resupply --{phase}-receipt {receipt_path} with the original {confirmation} to finalize this receipt."
+
+
 def cleanup_migration(
     manifest_path: Path,
     apply_receipt_path: Path,
@@ -3174,8 +3197,11 @@ def _cleanup_migration(
                 journal, pending, manifest_id,
                 status="ready", cleanup_hash=saved_receipt["state"]["checksum"],
             )
-    except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
-        reason = "cumulative evidence persistence failed" if saved_receipt is None else "receipt saved; cleanup journal finalization failed"
+    except (contracts.ContractError, TaskDataError, OSError, RuntimeError) as error:
+        reason, project_reason, next_step = _receipt_persistence_failure(
+            error, phase="cleanup", journal=journal if checkpoint is not None else None,
+            receipt_path=destination if saved_receipt is not None else None,
+        )
         summaries = []
         for project in projects:
             diagnostics = [
@@ -3187,8 +3213,7 @@ def _cleanup_migration(
                 {
                     "root": project["root"],
                     "status": "failed",
-                    "reason": ("cumulative receipt could not be saved" if saved_receipt is None else reason)
-                    + "; " + "; ".join(diagnostics),
+                    "reason": project_reason + "; " + "; ".join(diagnostics),
                     "nextStep": "Preserve originals and all reported retained objects; do not claim automatic recovery.",
                 }
             )
@@ -3198,9 +3223,7 @@ def _cleanup_migration(
             "failed",
             summaries,
             reason,
-            ("Inspect the declared private evidence directory and reconcile before proceeding."
-             if saved_receipt is None else
-             f"Resupply --cleanup-receipt {destination} with the original confirmations to finalize this receipt."),
+            next_step,
             identifiers={
                 "manifest_id": manifest["manifest_id"],
                 "verification_id": verification["verification_id"],

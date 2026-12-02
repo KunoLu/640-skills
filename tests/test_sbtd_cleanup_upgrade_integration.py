@@ -309,6 +309,14 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_windows_versioned_cleanup_withholds_confirmation_for_nonprivate_tree(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, check_windows_privacy=True)
 
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
+    def test_cleanup_journal_disposal_failure_requires_reconciliation(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, journal_disposal="cleanup")
+
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
+    def test_recovery_journal_disposal_failure_requires_reconciliation(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, journal_disposal="recovery")
+
     @staticmethod
     def _windows_transition_vault(base: Path) -> Path:
         from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
@@ -514,6 +522,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
         check_no_touch: bool = False, check_windows_privacy: bool = False,
+        journal_disposal: str | None = None,
     ) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
@@ -639,11 +648,28 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     code = onboard_main()
                 return code, json.loads(output.getvalue())
 
-            def interrupt_journal(final_status):
+            journal_error = "fixture private journal I/O detail"
+
+            def interrupt_journal(final_status, *, retain_original=False):
                 def write_state(journal, state, manifest_id, **data):
-                    if data["status"] == final_status:
-                        raise OSError("fixture interrupted journal promotion after saving its receipt")
-                    return set_cleanup_transition_state(journal, state, manifest_id, **data)
+                    if data["status"] != final_status:
+                        return set_cleanup_transition_state(journal, state, manifest_id, **data)
+                    if not retain_original:
+                        raise OSError(journal_error)
+                    if os.name == "nt":
+                        import sbtd_retirement_permissions as permissions
+
+                        with mock.patch.object(permissions, "_delete_handle", side_effect=OSError(journal_error)):
+                            return set_cleanup_transition_state(journal, state, manifest_id, **data)
+
+                    # Exercise the same consumer contract without claiming native Windows proof.
+                    from sbtd_migration_files import _RetainedWindowsJournalError
+
+                    original = json.loads(journal.read_bytes())
+                    set_cleanup_transition_state(journal, state, manifest_id, **data)
+                    held = journal.with_name(journal.name + ".original")
+                    save_document(held, original, private_root=journal.parent, darwin_acl=True)
+                    raise _RetainedWindowsJournalError(held) from OSError(journal_error)
 
                 return mock.patch("sbtd_cleanup_upgrade.set_cleanup_transition_state", side_effect=write_state)
 
@@ -779,6 +805,59 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     if os.name == "nt":
                         self.assertEqual({row["permissions_before"]["kind"] for row in declared["effects"]}, {"windows-dacl"})
                     self.assertEqual(snapshot(base), before)
+                    if journal_disposal is not None:
+                        journal, _, _ = cleanup_transition_state(transition_vault, manifest["manifest_id"])
+                        held = journal.with_name(journal.name + ".original")
+                        disposing_cleanup = journal_disposal == "cleanup"
+                        with interrupt_journal("ready", retain_original=True) if disposing_cleanup else nullcontext():
+                            code, failed = cleanup(
+                                checked_path, historical["verification_id"], *hop,
+                                "--confirm-cleanup-transition", proof["transition_id"],
+                            )
+                        receipt_file, = built["evidence"].glob("cleanup-*.json")
+                        mode, pending_status, final_status = "migration", "pending", "ready"
+                        if not disposing_cleanup:
+                            self.assertEqual((code, failed["status"]), (0, "cleaned"), failed)
+                            planned, code = plan_recovery(
+                                built["manifest_path"], apply_receipt_path=built["apply_path"],
+                                deployment_evidence_path=built["deployment_path"], cleanup_receipt_path=receipt_file,
+                                verification_path=checked_path, cleanup_upgrade_plan_path=plan_path,
+                                cleanup_upgrade_receipt_path=receipt_path,
+                            )
+                            self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+                            inverse = planned["recovery"]["plan"]
+                            inverse_path = built["evidence"] / "cleanup-recovery.json"
+                            save_document(inverse_path, inverse, private_root=built["evidence"])
+                            with interrupt_journal("recovery", retain_original=True):
+                                failed, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+                            receipt_file, = (
+                                path for path in built["evidence"].glob("recovery-*.json")
+                                if not path.name.startswith("recovery-publication-")
+                            )
+                            mode, pending_status, final_status = "recovery", "recovery-pending", "recovery"
+                            self.assertIsNone(failed["receipt_id"])
+                        self.assertEqual((code, failed["status"], failed[mode]), (5, "failed", {}), failed)
+                        self.assertEqual(failed["manifest_id"], manifest["manifest_id"])
+                        self.assertEqual({project["status"] for project in failed["projects"]}, {"failed"})
+                        self.assertIn("receipt saved", failed["reason"])
+                        self.assertIn("retained original", failed["reason"])
+                        guidance = failed["nextStep"]
+                        self.assertIn(f"Preserve the canonical journal at {journal}", guidance)
+                        self.assertIn(str(held), guidance)
+                        self.assertIn(f"Preserve the saved receipt at {receipt_file}", guidance)
+                        self.assertIn("Reconcile the journal and its retained original before retrying", guidance)
+                        self.assertNotIn(f"--{journal_disposal}-receipt", guidance)
+                        self.assertNotIn(journal_error, json.dumps(failed))
+
+                        receipt_hash = snapshot(receipt_file)["checksum"]
+                        pending = json.loads(held.read_bytes())
+                        live = json.loads(journal.read_bytes())
+                        self.assertEqual((pending["status"], pending["receipt_hash"]), (pending_status, receipt_hash))
+                        self.assertEqual((live["status"], live[f"{journal_disposal}_hash"]), (final_status, receipt_hash))
+                        if os.name == "nt":
+                            for path in (journal, held, receipt_file):
+                                assert_private_file(path)
+                        return
                     first_root, second_root = built["roots"]
                     first_tree = first_root / ".trellis"
                     old_original = migration._source_backup_paths(manifest)[str(first_tree)]
@@ -1139,7 +1218,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     saved_path, = set(built["evidence"].glob("cleanup-*.json")) - prior_paths
                     saved_raw = saved_path.read_bytes()
                     saved = load_document(saved_raw, "cleanup_receipt")
-                    self.assertIn(str(saved_path), interrupted["nextStep"])
+                    self.assertIn(f"Resupply --cleanup-receipt {saved_path} with the original confirmations", interrupted["nextStep"])
                     pending_checkpoint = checkpoint()
                     self.assertEqual(pending_checkpoint[1]["status"], "pending")
                     self.assertEqual(pending_checkpoint[1]["receipt_hash"], snapshot(saved_path)["checksum"])
@@ -1346,7 +1425,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 committed_raw = committed_path.read_bytes()
                 committed = load_document(committed_raw, "recovery_receipt")
                 self.assertIn("journal finalization failed", interrupted["reason"])
-                self.assertIn(str(committed_path), interrupted["nextStep"])
+                self.assertIn(f"Resupply --recovery-receipt {committed_path} with the original confirmation", interrupted["nextStep"])
                 pending_checkpoint = checkpoint()
                 self.assertEqual(pending_checkpoint[1]["status"], "recovery-pending")
                 self.assertEqual(pending_checkpoint[1]["receipt_hash"], snapshot(committed_path)["checksum"])

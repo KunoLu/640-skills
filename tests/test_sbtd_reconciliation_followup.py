@@ -296,22 +296,39 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
             self.assertEqual(code, 0, deployed)
             missing.unlink()
             inputs = {path: path.read_bytes() for path in (manifest_path, apply_path)}
+            observed_path = fixture.followup_evidence / "observed.json"
+            with mock.patch.dict(os.environ, fixture.environment):
+                observed = reconcile_deployment(manifest_path, apply_path, missing, observed_path, confirmed=True)
+            self.assertEqual(observed["evidence"]["payload"]["status"], "succeeded")
+            verified, code = fixture.verify(
+                manifest_path, apply_path, observed_path, fixture.followup_evidence / "observed-verification.json",
+            )
+            self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+            saved = observed_path.read_bytes()
+
             smoke_dir = fixture.followup_evidence / "deployment-smoke"
             changed = b"Operator edit during final followup scan.\n"
             check_profile = deployment._require_published_followup_profile_clear
 
-            for artifact in ("report", "ancestor-provenance"):
+            predecessor_paths = {
+                "verification": fixture.verification_path,
+                "cleanup": fixture.cleanup_path,
+                "ancestor-provenance": ancestor_missing,
+            }
+            for artifact in ("report", *predecessor_paths):
                 with self.subTest(artifact=artifact):
                     existing = set(smoke_dir.glob("*/*.json"))
                     output = fixture.followup_evidence / f"refused-{artifact}.json"
-                    drifted = None
+                    drifted = predecessor_paths.get(artifact)
+                    original = proof.get(str(drifted)) if drifted is not None else None
+                    revised = original + b"\n" if original is not None else changed
 
                     def drift_after_scan(payload, results):
                         nonlocal drifted
                         check_profile(payload, results)
-                        report, = set(smoke_dir.glob("*/*.json")) - existing
-                        drifted = report if artifact == "report" else ancestor_missing
-                        drifted.write_bytes(changed)
+                        if drifted is None:
+                            drifted, = set(smoke_dir.glob("*/*.json")) - existing
+                        drifted.write_bytes(revised)
 
                     with (
                         mock.patch.dict(os.environ, fixture.environment),
@@ -321,11 +338,17 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
                         reconcile_deployment(manifest_path, apply_path, missing, output, confirmed=True)
                     self.assertEqual(refusal.exception.code, "state-conflict")
                     self.assertIsNotNone(drifted)
-                    self.assertEqual(drifted.read_bytes(), changed)
+                    self.assertEqual(drifted.read_bytes(), revised)
                     self.assertFalse(missing.exists())
                     self.assertFalse(output.exists())
                     self.assertEqual({path: path.read_bytes() for path in inputs}, inputs)
+                    if original is not None:
+                        drifted.write_bytes(original)
+                    elif drifted == ancestor_missing:
+                        ancestor_missing.unlink()
                     assert_proof_intact(self, proof)
+            self.assertEqual(observed_path.read_bytes(), saved)
+            self.assertEqual(snapshot(ancestor_missing), ABSENT)
 
     def test_followup_planning_fails_closed_when_missing_history_reappears(self):
         with tempfile.TemporaryDirectory() as directory:

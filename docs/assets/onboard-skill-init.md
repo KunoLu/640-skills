@@ -6,7 +6,7 @@
 
 Required Question 4「要不要安装项目 `AGENTS.md`」必须单独确认。「逐项目汇总 AGENTS」只是汇报，不是同意写入。
 
-初始 Agent version 查询可只读提前；所有安装、MCP 和可选项目写入均须等完整项目前置检查通过，Python 写入前再复验。
+初始 Agent version 查询可只读提前。安装器和直接使用 Skill 都须先完成 `check-projects`，再用相同范围预览 `plan --action init`。退役范围或目录交叠检查阻断时，不修复 CLI 或 npm，不写 MCP 或安装可选工具。预览不是退役授权。
 
 ```mermaid
 flowchart TD

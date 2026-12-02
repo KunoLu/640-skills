@@ -23,6 +23,7 @@ from sbtd_migration import (
     _private_document,
     _project_revision,
     _require_reconciliation_provenance,
+    _receipt_persistence_failure,
     _resource_scope,
     _result_index,
     _summary_projects,
@@ -1215,8 +1216,11 @@ def _apply_recovery(
                 journal, receipt_checkpoint, manifest_id, status="recovery", cleanup_hash=cleanup_hash,
                 plan_id=plan["plan_id"], recovery_hash=saved_receipt["state"]["checksum"],
             )
-    except (contracts.ContractError, TaskDataError, OSError, RuntimeError):
-        reason = "cumulative evidence persistence failed" if saved_receipt is None else "receipt saved; recovery journal finalization failed"
+    except (contracts.ContractError, TaskDataError, OSError, RuntimeError) as error:
+        reason, project_reason, next_step = _receipt_persistence_failure(
+            error, phase="recovery", journal=journal if refresh is not None else None,
+            receipt_path=destination if saved_receipt is not None else None,
+        )
         summaries = []
         for project in projects:
             diagnostics = [
@@ -1228,8 +1232,7 @@ def _apply_recovery(
                 {
                     "root": project["root"],
                     "status": "failed",
-                    "reason": ("cumulative receipt could not be saved" if saved_receipt is None else reason)
-                    + "; " + "; ".join(diagnostics),
+                    "reason": project_reason + "; " + "; ".join(diagnostics),
                     "nextStep": "Preserve originals and all reported retained objects; do not claim automatic recovery.",
                 }
             )
@@ -1239,9 +1242,7 @@ def _apply_recovery(
             "failed",
             summaries,
             reason,
-            ("Inspect the declared private evidence directory and reconcile before proceeding."
-             if saved_receipt is None else
-             f"Resupply --recovery-receipt {destination} with the original confirmation to finalize this receipt."),
+            next_step,
             identifiers={
                 "manifest_id": manifest["manifest_id"],
                 "plan_id": plan["plan_id"],

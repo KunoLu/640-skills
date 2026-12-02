@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T17:16:46.516137+08:00"
+updated_at: "2026-12-02T20:17:12.082985+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -357,3 +357,9 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T16:58:06.352848+08:00 | blocked | checking | 用户确认仅处理 4d102a8 剩余四项 P2，限一轮修复、一次完整复审。 | reports/omp-review-4d102a8.txt；保持既有授权及同 SHA 13/13 门禁。 |
 | 2026-12-02T16:58:20.085511+08:00 | checking | in-progress | OMP：开始 Windows 日志替换、部分部署候选复核、v2 回执资源范围与 init 手册顺序返修。 | 保留私密性、并发原件和所有者写入、全批结构、成功项依赖及 v1 兼容；不执行真实宿主或迁移。 |
 | 2026-12-02T17:16:46.516137+08:00 | in-progress | checking | OMP：完成 4d102a8 的四项 P2 返修及定点验收，冻结候选。 | Windows 以验证过的句柄撤走旧日志，仅发布到空名；无法安全补偿则保留原件。部分成功仅回读成功项目及依赖的批准候选，仍校验全批结构；v2 私有和共享结果均须属于已确认的 effects；init 图在 CLI 修复前经过预览及退役检查。macOS pytest 42 passed、6 skipped、45 subtests passed；Ruff 和双语说明／安装器顺序核对通过；Windows 684 项发现，两个新增用例设为原生必跑。reports/unit-t3-four-p2-20261202T171232.xml/md；新候选 CI 13/13 后一次完整内审。 |
+| 2026-12-02T17:51:59.916935+08:00 | checking | blocked | OMP：3628c73 完整 CI 未通过；按一轮约定停止，不启动完整内审。 | CI 46849420225 attempt 1：11/13。Windows 第 2 分片唯一错误：test_windows_transition_journal_privately_replaces_checkpoint 在夹具读取 vault DACL 时 PowerShell 超过 12 秒，未进入日志替换；汇总 job 连带失败。其他三个日志原生用例通过；不能据此关闭四项 P2。四分片报告及摘要保存在 reports/ci-46849420225/；精确候选四读十写匹配。未重跑、未追加修复、未交外审或合入。 |
+| 2026-12-02T18:40:18.359036+08:00 | blocked | checking | 用户确认不改代码，只重跑同 SHA 的失败任务；已发起 CI 失败项重跑。 | 3628c7350ec062dc8ba9cacbebb918d3b735922d；CI 46849420225，仅重跑 Windows 第 2 分片与其汇总。保留 attempt 1 的超时报告。13/13 后一次完整内审，不合入。 |
+| 2026-12-02T19:37:04.922598+08:00 | checking | blocked | OMP：完成 3628c73 同 SHA 失败项重跑和一次完整内审；CHANGES_REQUESTED，按本轮授权停止。 | CI 46849420225 attempt 2：两项重新执行、11 项沿用，13/13；原超时用例实际通过。145 文件、16 个审查分组。4d102a8 四项 P2 中三项原路径关闭，init 安装版 Skill 正文仍未覆盖；较早产品两项重开、一项部分开放，另列 11 项 P2。无新 P1，旧五项 Windows 回归保持通过。reports/omp-review-3628c73.txt/md；未改代码、未外审或合入。 |
+| 2026-12-02T19:53:09.016347+08:00 | blocked | checking | 用户确认一轮修复、一轮完整复审，处理 3628c73 复审中所有未关闭的 P2。 | reports/omp-review-3628c73.txt：直接操作指引一项、产品重开或部分开放三项、另列十一项，共十五项。 |
+| 2026-12-02T19:53:22.112664+08:00 | checking | in-progress | OMP：开始十五项 P2 的有界返修。 | 保持原有关闭项、信任和授权边界；本机隔离验证、精确候选 CI 13/13 后仅一次完整内审。 |
+| 2026-12-02T20:17:12.082985+08:00 | in-progress | checking | OMP：完成 3628c73 复审中十五项 P2 的有界返修及本机回归，冻结候选。 | 改进 OMP 初次镜像、域别名、回执与调和、退役/升级范围、原件保全提示、Git 选择、对照器与操作手册；未放宽原有写权限。本机 pytest 85 passed、7 skipped、114 subtests passed；Ruff、Bash/Pwsh 语法、init/reset 图和直接入口顺序检查通过。工作区十组写入对照匹配；发现 Linux 3012、macOS 911、Windows 700，不替代原生结果。reports/unit-t3-362-open-20261202T201113.xml/md；候选同 SHA 13/13 后一次内审。 |

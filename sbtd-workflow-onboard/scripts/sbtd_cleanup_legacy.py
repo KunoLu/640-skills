@@ -90,6 +90,10 @@ _PRESERVED_REGISTRATION_OVERLAP = (
     "A recursive cleanup or vendor operation overlaps a preserved registration file. "
     "Keep the registration and preview a disjoint cleanup."
 )
+_OMP_RETIREMENT_SCOPE_UNPROVEN = (
+    "OMP retirement cannot prove the effective configuration for the selected sessions. "
+    "Keep the registration and preview again without unproven configuration overlays."
+)
 _ROLLBACK_LAUNCHER_OVERLAP = (
     "Cleanup would remove a live Graft launcher needed for rollback. Preview disjoint cleanup."
 )
@@ -161,6 +165,7 @@ _PREFLIGHT_REFUSALS = {
     "cleanup-lock-unavailable": "The private cleanup plan lock is unavailable; preserve the plan and any lock.",
     "retirement-cleanup-overlap": _PRESERVED_MCP_OVERLAP,
     "registration-cleanup-overlap": _PRESERVED_REGISTRATION_OVERLAP,
+    "omp-retirement-scope-unproven": _OMP_RETIREMENT_SCOPE_UNPROVEN,
     "cleanup-receipt-stale": _REFRESH_CLEANUP_RECEIPT,
     "cleanup-receipt-order-unproven": _UNPROVEN_CLEANUP_RECEIPT_ORDER,
     "cleanup-receipt-required": "Retry this confirmed cleanup plan with the latest --cleanup-receipt.",
@@ -1067,10 +1072,20 @@ def _cleanup_removes_preserved_launcher(
     return False
 
 
-def _cleanup_launcher_conflict(
+def _cleanup_retirement_conflict(
     plan: Mapping[str, Any], pending: Sequence[Mapping[str, Any]],
     done: Mapping[str, Any], progressed: Mapping[str, Any], environ: Mapping[str, str],
 ) -> str | None:
+    for item in pending:
+        graft = _graft_candidate(item)
+        if graft is not None and graft.get("role") == "omp-mcp":
+            from sbtd_upgrade_hosts import _require_static_omp_session
+
+            roots = [Path(project["root"]) for project in plan["payload"]["projects"]]
+            try:
+                _require_static_omp_session(Path(graft["path"]), roots, _home(environ), environ)
+            except (contracts.ContractError, OSError):
+                return "omp-retirement-scope-unproven"
     removals = _cleanup_removals([
         item for item in pending if (advance := progressed.get(item["path"])) is None
         or advance["after"]["type"] != "absent"
@@ -1102,7 +1117,7 @@ def _cleanup_retirement_block(
     pending = [item for item in candidates if item["path"] not in (done or {})]
     if _registration_footprint_overlap(plan, pending, environ, view):
         return _PRESERVED_REGISTRATION_OVERLAP
-    if conflict := _cleanup_launcher_conflict(plan, pending, done or {}, progressed or {}, environ):
+    if conflict := _cleanup_retirement_conflict(plan, pending, done or {}, progressed or {}, environ):
         return _PREFLIGHT_REFUSALS[conflict]
     if not view.get("stop"):
         return None
@@ -2032,7 +2047,7 @@ def _recheck_graft(
         pending = [item for item in _all_candidates(plan) if item["path"] not in done]
         if _registration_footprint_overlap(plan, pending, environ, {}):
             _fail("registration-cleanup-overlap", _PRESERVED_REGISTRATION_OVERLAP)
-        if conflict := _cleanup_launcher_conflict(plan, pending, done, progressed or {}, environ):
+        if conflict := _cleanup_retirement_conflict(plan, pending, done, progressed or {}, environ):
             _fail(conflict, _PREFLIGHT_REFUSALS[conflict])
         return
     if not isinstance(sealed, dict):
@@ -2075,6 +2090,8 @@ def _recheck_graft(
             _fail("retirement-cleanup-overlap", reason)
         if reason == _PRESERVED_REGISTRATION_OVERLAP:
             _fail("registration-cleanup-overlap", reason)
+        if reason == _OMP_RETIREMENT_SCOPE_UNPROVEN:
+            _fail("omp-retirement-scope-unproven", reason)
         if reason == _ROLLBACK_LAUNCHER_OVERLAP:
             _fail("rollback-launcher-overlap", reason)
         if reason == _PRESERVED_LAUNCHER_OVERLAP:
@@ -3178,7 +3195,7 @@ def _check_cleanup_apply_before_lock(
         for item in pending:
             if (graft := _graft_candidate(item)) is not None:
                 _retirement().capture_windows_permissions(Path(item["path"]), graft["windows_acl_digest"])
-    if not reset and (conflict := _cleanup_launcher_conflict(plan, pending, done, progressed, environ)):
+    if not reset and (conflict := _cleanup_retirement_conflict(plan, pending, done, progressed, environ)):
         _fail(conflict, _PREFLIGHT_REFUSALS[conflict])
     _check_linux_cleanup_acls(candidates, done=done, progressed=progressed)
     _preflight_darwin_apply(plan, vault, candidates, done, progressed, marks)
@@ -3426,7 +3443,7 @@ def _apply_cleanup_locked(
         if reset:
             return
         try:
-            if conflict := _cleanup_launcher_conflict(plan, [item], results, progressed, environ):
+            if conflict := _cleanup_retirement_conflict(plan, [item], results, progressed, environ):
                 _fail(conflict, _PREFLIGHT_REFUSALS[conflict])
             if item["kind"] == "mcp-server-remove":
                 if _unproven_mcp_removal(plan, environ, done, progressed, target=item["path"]):

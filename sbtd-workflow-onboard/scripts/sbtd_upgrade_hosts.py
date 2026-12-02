@@ -841,7 +841,14 @@ def _omp_scope_context(
     root = omp_config_root(home, environ)
     raw_override = environ.get("PI_CODING_AGENT_DIR", "")
     override = Path(os.path.abspath(raw_override)) / "mcp.json" if raw_override.strip() else None
-    parts = relative_to_directory(target, root)
+    try:
+        parts = relative_to_directory(target, root)
+    except ContractError as error:
+        if error.code != "unsafe-path":
+            raise
+        # An unsafe ambient root cannot establish context for a safe selection.
+        _canonical(target)
+        parts = override = None
     # An explicit native profile must not consult another profile or an ambient override.
     if parts is not None and len(parts) == 4 and parts[-1] == "mcp.json":
         expected_dirs = ("profiles", "agent")
@@ -868,17 +875,19 @@ def _omp_scope_context(
     if for_probe and config_home.name.casefold() != ".omp":
         home = config_home.parent
         explicit = {"PI_CONFIG_DIR": config_home.name}
-        parts = relative_to_directory(target, config_home)
-        if parts is not None and len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
+        parts = tuple(part.lower() for part in relative_to_directory(target, config_home) or ())
+        if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
             explicit["OMP_PROFILE"] = parts[1]
         elif parts != ("agent", "mcp.json"):
             return None, {}
+        _canonical(target)
         try:
             selected = active_omp_paths(home=home, environ=explicit)["target"]
+            assert isinstance(selected, Path)
+            if _same_file_entry(target, selected):
+                return home, explicit
         except ContractError:
             return None, {}
-        if str(selected) == str(target):
-            return home, explicit
         return None, {}
     # A different explicitly selected account supports the conventional layout
     # only. Never apply caller overrides to it or guess a custom root's HOME.
@@ -982,9 +991,10 @@ def _read_only_scope_hosts(
     return result
 
 
-def _omp_plugin_root_for_replacement(
+def _require_static_omp_session(
     target: Path, projects: Sequence[Path], home: Path, environ: Mapping[str, str],
-) -> Path:
+) -> tuple[Path, str | None]:
+    """Prove the selected MCP domain without opening dotenv inputs."""
     from sbtd_launcher_retirement import require_fixed_omp_agent_directory
     from sbtd_omp_sources import active_omp_paths, omp_config_root
 
@@ -1004,21 +1014,36 @@ def _omp_plugin_root_for_replacement(
     mode = environ.get("NODE_ENV") or "development"
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", mode):
         _fail("invalid-config", "OMP dotenv sources cannot be safely analyzed")
-    dotenv = {path / ".env" for path in (home, omp_config_root(home, environ), config_root, target.parent)}
-    for project in projects:
-        dotenv.update(project / name for name in (".env", ".env.local"))
-        for suffix in {mode, "development", "production", "test"}:
-            dotenv.update((project / f".env.{suffix}", project / f".env.{suffix}.local"))
-    if any(_lstat(_canonical(path.parent) / path.name) is not None for path in sorted(dotenv)):
+    global_roots = (home, omp_config_root(home, environ), config_root, target.parent)
+    project_names = (".env", ".env.local", *(
+        f".env.{suffix}{local}"
+        for suffix in dict.fromkeys((mode, "development", "production", "test"))
+        for local in ("", ".local")
+    ))
+    if any(
+        _lstat(_canonical(Path(root)) / ".env") is not None
+        for root in dict.fromkeys(map(str, global_roots))
+    ) or any(
+        _lstat(root / name) is not None for root in map(_canonical, projects) for name in project_names
+    ):
         _fail("invalid-config", "OMP dotenv sources cannot be safely analyzed")
+    profile = active["profile"]
+    assert profile is None or isinstance(profile, str)
+    return config_root, profile
+
+
+def _omp_plugin_root_for_replacement(
+    target: Path, projects: Sequence[Path], home: Path, environ: Mapping[str, str],
+) -> Path:
+    config_root, profile = _require_static_omp_session(target, projects, home, environ)
 
     xdg = environ.get("XDG_DATA_HOME")
     if os.name == "posix" and xdg:
         if not _is_abs(xdg):
             _fail("invalid-config", "OMP plugin sources cannot be safely analyzed")
         xdg_root = Path(xdg) / "omp"
-        if isinstance(active["profile"], str):
-            xdg_root /= Path("profiles") / active["profile"]
+        if profile is not None:
+            xdg_root /= Path("profiles") / profile
         if _directory_or_absent(str(xdg_root)) == "directory" and _same_file_entry(
             target, config_root / "agent" / "mcp.json",
         ):

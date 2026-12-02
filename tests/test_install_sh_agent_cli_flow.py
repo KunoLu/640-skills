@@ -1804,7 +1804,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
 
     def run_powershell_omp_menu(
         self, runtime, environment, skills, rootless=False, *, action="init", user_input="1\n",
-        source_root=SOURCE_ROOT,
+        source_root=SOURCE_ROOT, global_agents_path=None, yes=True,
     ):
         # Windows PowerShell may initialize $HOME from a native profile lookup.
         return subprocess.run(
@@ -1813,8 +1813,10 @@ $ErrorActionPreference = 'Stop'
 Set-Variable -Name HOME -Value $env:HOME -Force
 $scope = @{}
 if ($env:FIXTURE_PROJECT) { $scope.ProjectsRoot = $env:FIXTURE_PROJECT }
+if ($env:FIXTURE_GLOBAL_AGENTS) { $scope.GlobalAgentsPath = $env:FIXTURE_GLOBAL_AGENTS }
+if ($env:FIXTURE_ASSUME_YES) { $scope.Yes = $true }
 & $env:FIXTURE_INSTALL_PS1 -SourceRoot $env:FIXTURE_SOURCE_ROOT -Platform 'oh-my-pi' @scope `
-  -GlobalSkillsDir $env:FIXTURE_SKILLS -Action $env:FIXTURE_ACTION -SkipProjectAgents -Yes -NoColor
+  -GlobalSkillsDir $env:FIXTURE_SKILLS -Action $env:FIXTURE_ACTION -SkipProjectAgents -NoColor
 exit $LASTEXITCODE
 """],
             input=user_input, env={
@@ -1822,6 +1824,8 @@ exit $LASTEXITCODE
                 "FIXTURE_INSTALL_PS1": str(INSTALL_PS1), "FIXTURE_SOURCE_ROOT": str(source_root),
                 "FIXTURE_PROJECT": "" if rootless else str(self.project_root),
                 "FIXTURE_SKILLS": str(skills), "FIXTURE_ACTION": action,
+                "FIXTURE_GLOBAL_AGENTS": "" if global_agents_path is None else str(global_agents_path),
+                "FIXTURE_ASSUME_YES": "1" if yes else "",
             },
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
         )

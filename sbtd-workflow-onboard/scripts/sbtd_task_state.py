@@ -138,14 +138,17 @@ class TaskStore:
 
     @staticmethod
     def _operator_git(environment: dict[str, str]) -> str | None:
-        return shutil.which("git", path=environment.get("PATH", os.defpath))
+        image = shutil.which("git", path=environment.get("PATH", os.defpath))
+        # Windows may return a caller-relative match; check-ignore changes cwd.
+        return str(Path(image).absolute()) if image is not None else None
 
     def _ignore_verdicts(self, paths: tuple[str, ...]):
         environment = self._git_environment()
         if self.git_policy != "bounded":
-            if self._operator_git(environment) is None:
+            image = self._operator_git(environment)
+            if image is None:
                 return GITIGNORE_PROBE_UNAVAILABLE
-            return gitignore_verdicts(self.root, paths, env=environment)
+            return gitignore_verdicts(self.root, paths, env=environment, git=Path(image))
         return gitignore_verdicts(
             self.root, paths, env=environment, native_git=True, git=self._ensure_git(),
         )

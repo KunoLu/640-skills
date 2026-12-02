@@ -6,6 +6,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -269,6 +270,98 @@ class LauncherCutoverRepairTests(unittest.TestCase):
                 self.assertEqual((code, view["blocked"], view["reason"], view.get("confirmationId")),
                                  (2, True, "invalid-config", None), denied)
                 self.assertEqual(snapshot(fixture.root), before)
+
+    def test_standalone_cleanup_refuses_omp_dotenv_for_config_only_retirement(self):
+        fixture = self.fixture()
+        project = fixture.root / "session"
+        project.mkdir()
+        config, raw = fixture.set_omp_server()
+        vault = require_private_directory(fixture.root / "vault", create=True)
+        original = vault / "omp-before.json"
+        neighbor = {"neighbor": {"command": "fixture-tool"}}
+        original.write_bytes(canonical_json_bytes({"mcpServers": neighbor}))
+        document = json.loads(raw)
+        document["mcpServers"].update(neighbor)
+        live = canonical_json_bytes(document)
+        config.write_bytes(live)
+        evidence = fixture.retirement_args(
+            fixture.historical_result(config, "json", "graft-omp-mcp", backup=original), platform="omp",
+        )[-1]
+
+        def preview():
+            return cleanup.plan_cleanup_legacy(
+                [project], vault, skills_root=fixture.skills, environ=fixture.env, retirement_evidence=evidence,
+            )
+
+        planned, code = preview()
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        sealed = planned["cleanup_legacy"]
+        (candidate,) = sealed["plan"]["payload"]["graftRetirement"]["candidates"]
+        self.assertEqual((candidate["path"], candidate["action"]), (str(config), "edit"))
+        apply = dict(confirm_cleanup=planned["plan_id"], environ=fixture.env)
+        plan_path = Path(sealed["plan_path"])
+
+        overlay = project / ".env.local"
+        overlay.write_bytes(b"FIXTURE_SETTING=local\n")
+        before = snapshot(fixture.root)
+        refused, code = cleanup.apply_cleanup_legacy(plan_path, **apply)
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertEqual(snapshot(fixture.root), before)
+        blocked, code = preview()
+        self.assertEqual((code, blocked["status"]), (2, "blocked"), blocked)
+        self.assertEqual(refused["reason"], blocked["reason"])
+        self.assertEqual(config.read_bytes(), live)
+
+        overlay.unlink()
+        cleaned, code = cleanup.apply_cleanup_legacy(plan_path, **apply)
+        self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
+        self.assertEqual(config.read_bytes(), original.read_bytes())
+        self.assertTrue(fixture.launcher.is_file())
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows case-sensitive reset roots")
+    def test_windows_retirement_only_keeps_case_distinct_project_roots(self):
+        fixture = self.fixture()
+        parent = fixture.root / "case-sensitive"
+        parent.mkdir()
+        subprocess.run(
+            ["fsutil", "file", "setCaseSensitiveInfo", str(parent), "enable"],
+            check=True, capture_output=True, timeout=10,
+        )
+        roots = (parent / "Lab", parent / "lab")
+        vault = require_private_directory(fixture.root / "vault", create=True)
+        expected = {}
+        evidence = []
+        for index, root in enumerate(roots):
+            root.mkdir()
+            backup = vault / f"before-{index}.md"
+            original = f"# {root.name} project rules\n\n".encode()
+            backup.write_bytes(original)
+            rules = root / "AGENTS.md"
+            rules.write_bytes(original + setup_fixtures.RC2_GRAFT_FENCE)
+            evidence.append(fixture.historical_result(rules, "markdown", "graft-agents", backup=backup))
+            expected[str(rules)] = original
+        self.assertFalse(roots[0].samefile(roots[1]))
+        flags = ("--retirement-only", *fixture.retirement_args(*evidence))
+
+        alias = parent.with_name("CASE-SENSITIVE") / roots[0].name
+        self.assertTrue(alias.samefile(roots[0]))
+        before = snapshot(fixture.root)
+        code, refused = fixture.cli("plan", "--action", "reset", "--projects-root", f"{roots[0]},{alias}", *flags)
+        view = refused["graftRetirement"]
+        self.assertEqual((code, view["reason"], view.get("confirmationId")), (2, "scope-conflict", None), refused)
+        self.assertEqual(snapshot(fixture.root), before)
+
+        selected = ("--projects-root", ",".join(map(str, (*roots, roots[0]))))
+        code, planned = fixture.cli("plan", "--action", "reset", *selected, *flags)
+        view = planned["graftRetirement"]
+        self.assertEqual(code, 0, planned)
+        self.assertCountEqual(view["targetsToRetire"], expected)
+        self.assertIsNotNone(view["confirmationId"])
+        code, applied = fixture.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *selected, *flags)
+        self.assertEqual(code, 0, applied)
+        for path, original in expected.items():
+            self.assertEqual(Path(path).read_bytes(), original)
+        self.assertTrue(fixture.launcher.is_file())
 
     def test_standalone_omp_retirement_treats_blank_override_as_unset(self):
         fixture = self.fixture()

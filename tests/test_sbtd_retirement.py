@@ -2851,6 +2851,37 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     self.assertEqual(report["items"], [])
                 self.assertEqual(config.read_bytes(), raw)
 
+    def test_npm_shell_call_registrations_are_unresolved_without_authority(self):
+        config = self.home / "mcp.json"
+        selections = self._select(config)
+        message = "echo fixture"
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
+            for command, args, blocked in (
+                ("npx", ["-c", message], True),
+                ("npx", ["--package=fixture-package", f"--call={message}"], True),
+                ("npx", ["--cache", "fixture-cache", "--call", message], True),
+                ("npm", ["exec", f"-c={message}"], True),
+                ("npm", ["x", "--call", message], True),
+                ("npm", ["--quiet", "exec", "-yc", message], True),
+                ("npx", ["--package", "fixture-package", "fixture-tool"], False),
+                ("npx", ["-y", "fixture-tool", "--call", message], False),
+                ("npm", ["exec", "--", "fixture-tool", "--call", message], False),
+                ("npm", ["--version"], False),
+            ):
+                with self.subTest(command=command, args=args):
+                    raw = self._write(config, {"mcpServers": {"wrapper": {"command": command, "args": args}}})
+                    report = inspect_retirement(selections=selections)
+                    view = render_candidates(report, purpose="reset")
+                    self.assertEqual(view["stop"], blocked)
+                    self.assertEqual(view["candidates"], [])
+                    if blocked:
+                        (item,) = view["blocked"]
+                        self.assertIsNone(item["launcher"])
+                        self.assertFalse(item["write_authority"])
+                    else:
+                        self.assertEqual(report["items"], [])
+                    self.assertEqual(config.read_bytes(), raw)
+
     def test_omp_shell_cwd_and_unknown_operands_block_launcher_withdrawal(self):
         from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
 

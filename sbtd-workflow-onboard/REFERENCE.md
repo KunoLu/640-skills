@@ -156,10 +156,11 @@ Shared commands:
 
 ```bash
 python scripts/onboard.py check-agent-cli --platform codex
+# Run only if the selected init/reset plan and retirement checks allow setup.
 python scripts/onboard.py install-agent-cli --platform codex --yes
 ```
 
-Normal onboarding may probe the target CLI read-only first, but collects the action, project list and AGENTS scope and passes complete project preflight before any CLI installation or repair. Oh My Pi follows the requested npm path and is accepted only when `omp --version` succeeds.
+Normal onboarding may check the CLI version read-only before collecting the remaining inputs. Before any CLI or npm repair, run `check-projects` and then `plan --action init` or `plan --action reset` with the selected platform, roots and AGENTS scope. If the plan cannot prove retirement or directory overlap safe, stop before the install command above. Project-only initialization skips global repair. Oh My Pi is accepted only when `omp --version` succeeds.
 
 ## Optional structural search
 
@@ -1153,3 +1154,8 @@ python scripts/onboard.py recovery --phase apply \
 | Windows 转换日志的并发修改 | Given 已有私有日志即将更新；When 现场已变化或目标名被其他写入者占用；Then 不覆盖新内容，保留可核对的原件，不宣称更新成功 |
 | 部分部署的批准候选 | Given 批次中有失败项目且其独立批准文件已漂移；When 为成功项目发布回执；Then 仍验证全批结构，仅复核成功项目及其依赖的实时证据；共享或成功项的证据不符仍阻断 |
 | 第 2 版清理结果范围 | Given 回执列出不属于已确认转换的资源；When 校验成功或未解决的结果；Then 以受控契约错误拒绝，不把该资源纳入恢复或排除项 |
+| 确认后的首次 OMP 镜像 | Given 计划绑定了首次镜像且经批准的安装先创建其父目录；When 菜单提交；Then 重新核对已批准目标并保留镜像决定，不覆盖新出现的用户规则 |
+| 显式 OMP 域 | Given 所选自定义域不依赖默认 `.omp`；When 验证继承或探测；Then 只检查所选域及其实际依赖，不因无关默认目录阻断 |
+| 退役的本地输入 | Given 选定 OMP 项目可能从 dotenv 加载不同注册或命令无法识别；When 预览和应用；Then 不使用未证明的输入授权写入，无关清理仍独立判断 |
+| 退役备份的独立核验 | Given 一项退役的原件缺失或漂移；When upgrade 只读核验；Then 将该项报告为阻断，继续观察无关资源，apply 和恢复的原件要求不变 |
+| 最终调和核对 | Given 最终扫描后前驱验证或清理回执已变化；When 调和发布证据；Then 锁内重新核对前驱，不发布成功回执 |

@@ -820,6 +820,7 @@ def write_parity(output, candidate_ref):
     with tempfile.TemporaryDirectory(prefix="sbtd-parity-write-") as temporary:
         base = Path(temporary).resolve()
         search, work, package = (base / name for name in ("bin", "fixture", PACKAGE))
+        require(os.pathsep not in str(search), "scratch path cannot be represented as one PATH entry")
         require(not output.is_relative_to(base) and not base.is_relative_to(output),
                 "capture output must be outside the measured scratch tree")
         search.mkdir()

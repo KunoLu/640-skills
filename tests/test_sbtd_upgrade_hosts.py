@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -379,6 +380,135 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                     if exact:
                         expected.add(str(inherited))
                     self.assertEqual({str(call.args[0]) for call in read.call_args_list}, expected)
+
+    def test_custom_omp_plan_and_probe_ignore_unrelated_ambient_root_link(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _omp_host(base, _runtime(base))
+            root = base / "account" / "custom-omp"
+            config = root / "agent" / "mcp.json"
+            config.parent.mkdir(parents=True)
+            config.write_bytes(b"{}\n")
+            config.with_name("config.yml").write_bytes(b"enabledProviders: [codex]\n")
+            project = base / "project"
+            project.mkdir()
+            host.update(config_home=str(root), config=str(config), project_roots=[str(project)])
+            scope = {"hosts": [host]}
+
+            caller = base / "unselected-account"
+            outside = caller / "outside"
+            outside.mkdir(parents=True)
+            ambient = caller / ".omp"
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(ambient), str(outside)],
+                    check=True, capture_output=True, timeout=10,
+                )
+            else:
+                ambient.symlink_to(outside, target_is_directory=True)
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"HOME": str(caller), "USERPROFILE": str(caller)}, clear=True),
+                    mock.patch.object(hosts, "_which", return_value=None),
+                    mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected host launch")),
+                ):
+                    plan = hosts.plan_retirement(scope)
+                    self.assertFalse(plan["disclosure"]["stop"])
+                    self.assertIn(str(config), plan["config_paths"])
+                    result = hosts.verify_hosts(scope, probe=True)
+                    load = result["hosts"][0]["host"]["checks"]["host_load"]
+                    self.assertEqual((load["status"], load["reason"]), ("unavailable", "host-cli-not-found"))
+
+                    host.update(config_home=str(ambient), config=str(ambient / "agent" / "mcp.json"))
+                    with self.assertRaises(ContractError) as denied:
+                        hosts.plan_retirement(scope)
+                    self.assertEqual(denied.exception.code, "unsafe-path")
+                    result = hosts.verify_hosts(scope, probe=True)
+                    self.assertEqual(result["hosts"][0]["disk"]["status"], "blocked")
+                    self.assertTrue(ambient.samefile(outside))
+            finally:
+                if os.name == "nt":
+                    ambient.rmdir()
+
+    def test_custom_omp_probe_case_alias_inherits_only_selected_home_codex(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _omp_host(base, _runtime(base))
+            home = base / "account"
+            root = home / "custom-omp"
+            config = root / "profiles" / "work" / "agent" / "mcp.json"
+            config.parent.mkdir(parents=True)
+            config.write_bytes(b"{}\n")
+            alias = home / "CUSTOM-OMP" / "PROFILES" / "WORK" / "AGENT" / "MCP.JSON"
+            if not alias.is_file() or not alias.samefile(config):
+                self.skipTest("requires a case-insensitive fixture directory")
+            config.with_name("config.yml").write_bytes(b"enabledProviders: [codex]\n")
+            project = base / "project"
+            project.mkdir()
+            host.update(config_home=str(root), config=str(alias), project_roots=[str(project)])
+
+            inherited = home / ".codex" / "config.toml"
+            inherited.parent.mkdir()
+            caller = base / "unselected-account"
+            other_codex = caller / ".codex" / "config.toml"
+            other_codex.parent.mkdir(parents=True)
+            other_codex.write_bytes(b"[\n")
+            environment = {"HOME": str(caller), "USERPROFILE": str(caller), "CODEX_HOME": str(other_codex.parent)}
+            with (
+                mock.patch.dict(os.environ, environment, clear=True),
+                mock.patch.object(hosts, "_which", return_value=None),
+                mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected host launch")),
+            ):
+                for content, expected in (
+                    (b'model = "fixture"\n', ("unavailable", "host-cli-not-found")),
+                    (b"[\n", ("failed", "unsafe-registered-server")),
+                ):
+                    with self.subTest(expected=expected):
+                        inherited.write_bytes(content)
+                        result = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                        load = result["hosts"][0]["host"]["checks"]["host_load"]
+                        self.assertEqual((load["status"], load["reason"]), expected)
+
+    def test_custom_omp_probe_refuses_case_distinct_profile_hardlink(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _omp_host(base, _runtime(base))
+            home = base / "account"
+            root = home / "custom-omp"
+            profiles = root / "profiles"
+            profiles.mkdir(parents=True)
+            if os.name == "nt":
+                subprocess.run(
+                    ["fsutil", "file", "setCaseSensitiveInfo", str(profiles), "enable"],
+                    check=True, capture_output=True, timeout=10,
+                )
+            config = profiles / "work" / "agent" / "mcp.json"
+            config.parent.mkdir(parents=True)
+            config.write_bytes(b"{}\n")
+            other = profiles / "WORK" / "agent" / "mcp.json"
+            if other.is_file():
+                self.skipTest("requires a case-sensitive profiles directory")
+            other.parent.mkdir(parents=True)
+            os.link(config, other)
+            for path in (config, other):
+                path.with_name("config.yml").write_bytes(b"enabledProviders: [codex]\n")
+            project = base / "project"
+            project.mkdir()
+            host.update(config_home=str(root), project_roots=[str(project)])
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}, clear=True),
+                mock.patch.object(hosts, "_which", return_value=None),
+                mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected host launch")),
+            ):
+                for path, expected in (
+                    (config, ("unavailable", "host-cli-not-found")),
+                    (other, ("failed", "unsafe-registered-server")),
+                ):
+                    with self.subTest(profile=path.parent.parent.name):
+                        host["config"] = str(path)
+                        result = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                        load = result["hosts"][0]["host"]["checks"]["host_load"]
+                        self.assertEqual((load["status"], load["reason"]), expected)
 
 
     def test_probe_spawns_selected_host_and_refuses_retained_server(self) -> None:

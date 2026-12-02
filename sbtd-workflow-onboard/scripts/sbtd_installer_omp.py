@@ -9,6 +9,7 @@ import stat
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -28,6 +29,11 @@ class RulesMirrorError(RuntimeError):
     pass
 
 
+class RulesScopeChanged(DestinationChanged):
+    def __init__(self) -> None:
+        super().__init__("the approved first-run OMP destination changed")
+
+
 def _identity(info: os.stat_result | None, *, directory: bool) -> list[int] | None:
     if info is None:
         return None
@@ -45,6 +51,62 @@ def destination_identity(path: Path) -> list[list[int] | None]:
     ]
 
 
+@dataclass
+class RulesMirrorPlan:
+    """First-run approval carried by the installer, never by a stored receipt."""
+
+    target: str
+    physical: str
+    identities: list[list[int] | None]
+    action: str
+    agents_target: str
+    skills_root: str
+
+    @classmethod
+    def from_token(cls, token: str) -> RulesMirrorPlan:
+        return cls(*json.loads(base64.urlsafe_b64decode(token)))
+
+    def token(self) -> str:
+        return _encode_binding([
+            self.target, self.physical, self.identities, self.action, self.agents_target, self.skills_root,
+        ])
+
+    def require_scope(self, action: str, agents_target: Path, skills_root: Path) -> None:
+        if (action, str(agents_target), str(skills_root)) != (self.action, self.agents_target, self.skills_root):
+            raise RulesScopeChanged
+
+    def require_destination(
+        self, target: Path, physical: Path, observed: list[list[int] | None],
+    ) -> None:
+        if (
+            str(target) != self.target or str(physical) != self.physical
+            or observed != self.identities or observed[-1] is not None
+            or _lstat(physical.with_name("AGENTS.md")) is not None
+        ):
+            raise RulesScopeChanged
+
+    def require_current(self) -> None:
+        target = Path(self.target)
+        physical = target.resolve()
+        self.require_destination(target, physical, destination_identity(physical))
+
+    def prepare_setup_parent(self, directory: Path) -> None:
+        """Exclusively create only the part of this setup mkdir needed by MCP."""
+        path = Path(self.physical)
+        for child in (path, path.parent):
+            parent = child.parent
+            count = len(parent.parts)
+            if directory.parts[:count] != parent.parts:
+                continue
+            self.require_current()
+            if self.identities[count - 1] is None:
+                with ExitStack() as stack:
+                    _, created = _pin_parent(child, self.identities[:count], stack)
+                    self.identities[:count] = created
+                    self.require_current()
+            return
+
+
 def verify_file(fd: int, expected: list[int] | None) -> None:
     if _identity(os.fstat(fd), directory=False) != expected:
         raise DestinationChanged
@@ -54,8 +116,11 @@ def destination_token(
     path: Path, identity: list[list[int] | None], raw: bytes | None, *, rules_source: Path | None = None,
 ) -> str:
     checksum = None if raw is None else hashlib.sha256(raw).hexdigest()
+    return _encode_binding([str(path), identity, checksum, str(rules_source) if rules_source is not None else None])
+
+
+def _encode_binding(binding: list) -> str:
     # PowerShell 5.1 does not pass embedded JSON quotes reliably as native arguments.
-    binding = [str(path), identity, checksum, str(rules_source) if rules_source is not None else None]
     return base64.urlsafe_b64encode(json.dumps(binding).encode()).decode()
 
 
@@ -83,6 +148,8 @@ def _pin_parent(path, identities, stack):
         if expected is None:
             # Do not adopt a directory another writer created after preflight.
             os.mkdir(entry, dir_fd=parent_fd)
+            info = _entry_at(parent_fd, directory.name) if parent_fd is not None else _lstat(directory)
+            expected = _identity(info, directory=True)
         if os.name == "nt":
             # Hold every ancestor without FILE_SHARE_DELETE until publication.
             _, fd = stack.enter_context(windows_file(directory, share=3, directory=True))
@@ -91,7 +158,7 @@ def _pin_parent(path, identities, stack):
             stack.callback(os.close, fd)
             parent_fd = fd
         measured = _identity(os.fstat(fd), directory=True)
-        if expected is not None and measured != expected:
+        if measured != expected:
             raise DestinationChanged
         pinned.append(measured)
     return parent_fd, pinned
@@ -115,7 +182,7 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
     require_current(identities)
     rules = path.with_name("AGENTS.md") if rules_source is not None else None
     if rules is not None:
-        if identities[-3] is not None:
+        if identities[-1] is not None or _lstat(rules) is not None:
             raise DestinationChanged
         with open_regular_file(Path(rules_source), "OMP global rules template") as source:
             rules_bytes = source.read()
@@ -129,6 +196,8 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
         if expected_file is None:
             payload = render(None)
             require_current([*pinned, None])
+            if rules is not None and _lstat(rules) is not None:
+                raise DestinationChanged
             fd = os.open(entry, flags | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=parent_fd)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(payload)

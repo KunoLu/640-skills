@@ -776,7 +776,7 @@ function Convert-EnvObjectToHash {
   return $envHash
 }
 
-function Invoke-InstallerPreflight {
+function Invoke-InstallerStep {
   param([string]$Kind, [string]$Target, [string[]]$Extra = @())
   $probe = @'
 import sys
@@ -798,17 +798,17 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-name = f"installer_{kind}_preflight"
-preflight = module.get(name)
-if not callable(preflight):
+name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
+handler = module.get(name)
+if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")
 if kind == "mcp":
     server_name, *args = args
     options = {}
     if args and args[0].startswith("omp-rules:"):
         options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
-    raise SystemExit(preflight(target, args, server_name=server_name, case_insensitive_omp=True, **options))
-raise SystemExit(preflight(target, args))
+    raise SystemExit(handler(target, args, server_name=server_name, case_insensitive_omp=True, **options))
+raise SystemExit(handler(target, args))
 '@
   $probeArgs = $PythonPrefix + @("-ESB", "-X", "utf8", "-", (Get-OnboardPy), $Kind, $Target) + $Extra + (Get-CommonArgs)
   $result = $probe | & $PythonExe @probeArgs
@@ -818,6 +818,9 @@ raise SystemExit(preflight(target, args))
     if ($Kind -eq "setup") {
       Stop-WithMessage "Onboard setup preflight failed. No installation or configuration changes were started."
     }
+    if ($Kind -eq "omp_setup") {
+      Stop-WithMessage "Onboard setup did not complete."
+    }
     Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
   }
   $result
@@ -826,7 +829,7 @@ raise SystemExit(preflight(target, args))
 function Test-McpScope {
   if ($NoMcp -or $DryRun -or $Platform -eq "kimi") { return }
   $target = if ($Platform -eq "oh-my-pi") { Join-Path $HOME ".omp/agent/mcp.json" } else { "-" }
-  $script:OmpRulesPlan = Invoke-InstallerPreflight mcp_scope $target @("--action", $Action)
+  $script:OmpRulesPlan = Invoke-InstallerStep mcp_scope $target @("--action", $Action)
 }
 
 function Configure-StdioMcp {
@@ -849,7 +852,7 @@ function Configure-StdioMcp {
       }
       $cmdArgs += @("--", $Command) + $Args
       if (-not $DryRun) {
-        Invoke-InstallerPreflight mcp "-" @($Name, "--action", $Action)
+        Invoke-InstallerStep mcp "-" @($Name, "--action", $Action)
       }
       Invoke-External "codex" $cmdArgs
     }
@@ -864,7 +867,7 @@ function Configure-StdioMcp {
       }
       $cmdArgs += @($Name, "--", $Command) + $Args
       if (-not $DryRun) {
-        Invoke-InstallerPreflight mcp "-" @($Name, "--action", $Action)
+        Invoke-InstallerStep mcp "-" @($Name, "--action", $Action)
       }
       Invoke-External "claude" $cmdArgs
     }
@@ -901,7 +904,7 @@ function Configure-OmpStdio {
   }
   $extra = @($Name)
   if ($script:OmpRulesPlan) { $extra += "omp-rules:$script:OmpRulesPlan" }
-  $checked = @(Invoke-InstallerPreflight mcp $target ($extra + @("--action", $Action)))
+  $checked = @(Invoke-InstallerStep mcp $target ($extra + @("--action", $Action)))
 
   if ($checked.Count -gt 1) {
     $raw = [Convert]::FromBase64String($checked[1].Substring("omp-json:".Length))
@@ -928,6 +931,7 @@ function Configure-OmpStdio {
   if ($LASTEXITCODE -ne 0) {
     Stop-WithMessage "Oh My Pi MCP setup did not complete."
   }
+  $script:OmpRulesPlan = $null
 }
 
 function Select-AndConfigureMcp {
@@ -1006,7 +1010,7 @@ function Show-PlanAndExecute {
   Write-Host ("External Skill source: " + ($(if ($script:ProjectsOnly) { "not touched" } else { "auto (vendored stable; upstream is explicit opt-in)" })))
   Write-Host ("MCP: " + ($(if ($script:ProjectsOnly -or $NoMcp) { "skip" } else { "configure interactively" })))
   if ($script:OmpRulesPlan) {
-    Write-Host "OMP global AGENTS: create $(Join-Path $HOME '.omp/agent/AGENTS.md') from the global template only if the MCP menu creates the root."
+    Write-Host "OMP global AGENTS: create $(Join-Path $HOME '.omp/agent/AGENTS.md') from the global template when first configuring MCP, if confirmed setup or the menu creates the root."
   }
 
   if (-not $Yes) {
@@ -1018,6 +1022,17 @@ function Show-PlanAndExecute {
   if ($DryRun) {
     Write-Host ""
     Write-Host "Dry run: skipped onboard $onboardMode writes."
+  }
+  elseif ($script:OmpRulesPlan) {
+    $target = Join-Path $HOME ".omp/agent/mcp.json"
+    $report = @(Invoke-InstallerStep omp_setup $target @($Action, $script:OmpRulesPlan, "--yes"))
+    $proof = $report[-1]
+    if ($proof -cnotlike 'omp-rules:*') {
+      $report | Write-Output
+      Stop-WithMessage "Onboard setup did not return the first-run OMP destination proof."
+    }
+    for ($i = 0; $i -lt $report.Count - 1; $i++) { Write-Output $report[$i] }
+    $script:OmpRulesPlan = $proof.Substring("omp-rules:".Length)
   }
   else {
     Invoke-Onboard $onboardMode ($common + @("--yes"))
@@ -1079,7 +1094,7 @@ Show-Logo
 Resolve-InteractiveInputs
 Update-ProjectsCheck
 $onboardMode = if ($script:ProjectsOnly) { "init-projects" } else { $Action }
-Invoke-InstallerPreflight setup $onboardMode
+Invoke-InstallerStep setup $onboardMode
 if (-not $script:ProjectsOnly) {
   Write-Host "`nOnboard preflight:"
   Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))

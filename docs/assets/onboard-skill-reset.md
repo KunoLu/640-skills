@@ -30,7 +30,9 @@ flowchart TD
   earlySafe -->|否| earlyBlock[报告冲突, 不执行全局或项目安装写入]
   earlySafe -->|是| earlyPlan["安装器先取只读 plan --action reset；不修复 CLI 或 Skills"]
   earlyPlan --> earlyRetirement{退役与目录交叠预检允许继续？}
-  earlyRetirement -->|否| earlyBlock
+  earlyRetirement -->|否| sharedProof{"因撤回共享启动器而阻断，且可逐域证明注册归属？"}
+  sharedProof -->|否或证据不足| earlyBlock
+  sharedProof -->|是，停止安装器并单独授权| needConfirm
   earlyRetirement -->|是| cliGate
   cliGate["check-agent-cli --platform 唯一平台"] --> cliOk{该平台 version 命令通过?}
   cliOk -->|是| skipCli[already-installed: 不重装]
@@ -46,10 +48,12 @@ flowchart TD
   retire -->|是| stopRetire["归属与 dangling 分开；无写入权则停止。安装器不代为同意"]
   retire -->|已证明归属，需退役| liveCutover{最终 reset 将撤回仍存在的共享启动器？}
   liveCutover -->|是| needConfirm["从已审查的 rc.3 副本逐域预览和确认 retirement-only，保存各域的计划与完成回执"]
-  needConfirm --> bindPairs["最终 reset 的预览和执行都显式传同一个 --global-skills-dir（现有安装根）及相同的 --retirement-binding PLAN RECEIPT；执行使用新 digest"]
+  needConfirm --> bindPairs["重新预览最终 reset：固定原 --global-skills-dir 和项目，逐域传 --retirement-binding PLAN RECEIPT；不沿用旧确认"]
   liveCutover -->|否，仅围栏或悬空注册| noPairs["核对并确认显示的退役范围，不传启动器撤回绑定"]
   retire -->|无需退役| confirm
-  bindPairs --> confirm{"备份及其余计划项都已核对，且采用支持所需参数的入口？"}
+  bindPairs --> boundSafe{"新的绑定预览是否通过退役和目录交叠检查？"}
+  boundSafe -->|否| earlyBlock
+  boundSafe -->|是，仅用新 digest 和相同绑定执行| confirm{"备份及其余计划项都已核对，且采用支持所需参数的入口？"}
   noPairs --> confirm
   confirm -->|否| abort[不执行 reset，也不退役]
   confirm -->|是| stateCheck[检查所有所选项目状态及安装目标]

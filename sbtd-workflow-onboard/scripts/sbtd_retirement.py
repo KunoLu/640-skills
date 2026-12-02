@@ -132,6 +132,12 @@ _PYTHON_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*t?)?|py")
 _PYTHON_SWITCHES = frozenset("bBdEiIOPqRsStuvx")
 _PYTHON_INFORMATION = frozenset({"--help", "--help-all", "--help-env", "--help-xoptions", "--version"})
 _JS_INTERPRETER = frozenset({"node", "nodejs", "bun", "deno"})
+_NPM_EXEC_COMMANDS = frozenset({"exec", "exe", "x"})
+_NPM_SHORT_OPTIONS = frozenset("?BCDEHLOPSacdfghlmnpqsvwy")
+_NPX_SWITCHES = frozenset({
+    "-y", "--yes", "--no", "--no-install", "--offline", "--prefer-offline", "--prefer-online",
+    "-q", "--quiet", "-s", "--silent", "--verbose", "-g", "--global", "-v", "--version", "-h", "--help",
+})
 _POSIX_SHORT_FLAGS = re.compile(r"-[abCcefhiklmnpqrstuvxBHIPT]+")
 _LITERAL_SHELL_MESSAGE = re.compile(r"(?:echo|printf)(?:[ \t]+[\w.,:/%=-]+)*[ \t]*")
 _HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
@@ -2584,6 +2590,55 @@ def _python_launch_operands(args: Iterator[Any], *, wrapper_args: bool) -> Itera
     # An invocation without a script operand does not name a launcher path.
 
 
+def _npm_call_option(arg: str) -> bool:
+    if not arg.startswith("-"):
+        return False
+    option = arg.lstrip("-").partition("=")[0]
+    return option in {"call", "cal"} or ("c" in option and all(flag in _NPM_SHORT_OPTIONS for flag in option))
+
+
+def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | None]:
+    if npm and (first := next(args, "")) not in _NPM_EXEC_COMMANDS:
+        if first.startswith("-"):
+            # Global options may precede exec; an opaque call is not a path.
+            call, executable = _npm_call_option(first), False
+            for arg in args:
+                if arg == "--":
+                    break
+                call |= _npm_call_option(arg)
+                executable |= arg in _NPM_EXEC_COMMANDS
+                if call and executable:
+                    yield None
+                    break
+        return
+    operand = False
+    maybe_value = False
+    for arg in args:
+        if arg == "--":
+            if not operand:
+                yield next(args, "")
+            return
+        if _npm_call_option(arg):
+            yield None
+            return
+        if not arg.startswith("-"):
+            if not operand:
+                yield arg
+                operand = True
+            # npx stops parsing at its first positional argument; npm exec
+            # continues until --. An opaque option may consume a value.
+            if not npm and not maybe_value:
+                return
+            maybe_value = False
+            continue
+        option, equals, value = arg.partition("=")
+        if not operand and option in {"--package", "-p"}:
+            yield value if equals else next(args, "")
+            maybe_value = False
+        elif not npm:
+            maybe_value = not equals and option not in _NPX_SWITCHES
+
+
 def _launch_operands(
     argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0, uncertain_cwd: bool = False,
     shell_environ: Mapping[str, str] | None = None,
@@ -2643,16 +2698,7 @@ def _launch_operands(
             return
         return
     if name in {"npm", "npx"}:
-        if name == "npm" and next(args, None) not in {"exec", "x"}:
-            return
-        for arg in args:
-            if arg in {"--package", "-p"}:
-                yield next(args, "")
-            elif arg.startswith("--package="):
-                yield arg.partition("=")[2]
-            elif not arg.startswith("-"):
-                yield arg
-                return
+        yield from _npm_launch_operands(args, npm=name == "npm")
         return
     if name in _SHELLS:
         yield from _shell_invocation_operands(

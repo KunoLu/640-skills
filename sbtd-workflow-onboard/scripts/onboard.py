@@ -3122,7 +3122,7 @@ def gitignore_verdicts(
         config_args = ("-c", f"core.excludesFile={excludes}")
     result = run_project_command(
         (
-            "git",
+            str(git) if git is not None else "git",
             *config_args,
             "check-ignore",
             "--no-index",
@@ -4770,6 +4770,13 @@ def execute_external_skill_install(
                 _require_skill_withdrawal_clear(target)
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
+        omp_rules = getattr(args, "_installer_omp_rules", None)
+        if omp_rules is not None:
+            if str(target_dir) != omp_rules.skills_root:
+                from sbtd_installer_omp import RulesScopeChanged
+
+                raise RulesScopeChanged
+            omp_rules.prepare_setup_parent(target_dir)
         staging = stage_external_skills(selected, resolved, target_dir)
         results, transaction = commit_external_skill_transaction(
             selected, resolved, target_dir, staging, reset=reset,
@@ -5361,6 +5368,7 @@ def install_required_external_skills(
         yes=True,
         json=args.json,
         expand_dependencies=overwrite,
+        _installer_omp_rules=getattr(args, "_installer_omp_rules", None),
     )
     selected = parse_skill_names(install_args)
     if target_dir is None:
@@ -7862,6 +7870,49 @@ def installer_mcp_scope_preflight(menu_target: str, argv: list[str]) -> int:
     return _installer_mcp_preflight(menu_target, argv, server_name=None)
 
 
+def installer_omp_setup(menu_target: str, argv: list[str]) -> int:
+    """Run confirmed setup with the same first-run mirror that was displayed."""
+    from sbtd_installer_omp import RulesMirrorPlan, RulesScopeChanged
+
+    action, token, *options = argv
+    parser = build_parser()
+    args = parser.parse_args([action, *options])
+    validate_retirement_args(args, parser=parser)
+    if action == "init":
+        _check_migration_context(parser, args)
+    try:
+        approved = RulesMirrorPlan.from_token(token)
+        if (
+            args.platform != "oh-my-pi" or action not in {"init", "reset"} or not args.yes
+            or approved.target != str(Path(menu_target).absolute())
+            or approved.identities[-3:] != [None, None, None]
+        ):
+            raise RulesScopeChanged
+    except (RuntimeError, TypeError, ValueError) as error:
+        print(f"OMP rules mirror setup: {error}. No setup changes were started.", file=sys.stderr)
+        return 2
+    args._installer_omp_rules = approved
+    code = run(action, args)
+    if code == 0:
+        print(f"omp-rules:{approved.token()}")
+    return code
+
+
+def _installer_mirror_target(physical_target: Path) -> Path | None:
+    from sbtd_upgrade_paths import path_contains
+
+    selected, explicit = omp_agents_target()
+    if explicit:
+        return None
+    selected = selected.resolve()
+    sibling = physical_target.with_name("AGENTS.md")
+    return sibling if path_contains(selected, sibling) and path_contains(sibling, selected) else None
+
+
+def _installer_global_agents(operations: list[Operation]) -> Path:
+    return next(op.target for op in operations if op.label == "codex global AGENTS.md")
+
+
 def installer_mcp_preflight(
     menu_target: str, argv: list[str], *, server_name: str, case_insensitive_omp: bool = False,
     omp_rules_plan: str | None = None,
@@ -7878,7 +7929,9 @@ def _installer_mcp_preflight(
     omp_rules_plan: str | None = None,
 ) -> int:
     from onboard_contracts import ContractError
-    from sbtd_installer_omp import destination_identity, destination_token, print_destination_preflight, verify_file
+    from sbtd_installer_omp import (
+        RulesMirrorPlan, RulesScopeChanged, destination_identity, print_destination_preflight, verify_file,
+    )
     from sbtd_migration_files import _lstat
     from sbtd_upgrade_paths import path_contains, paths_overlap
 
@@ -7936,31 +7989,37 @@ def _installer_mcp_preflight(
 
     operations = build_operations(action, args)
     mirror = None
-    if args.platform == "oh-my-pi" and (scope_only or omp_rules_plan is not None):
-        try:
-            if _lstat(target.parent.parent) is None:
-                selected_rules, explicit = omp_agents_target()
-                selected_rules = selected_rules.resolve()
-                sibling = physical_target.with_name("AGENTS.md")
-                if (
-                    not explicit
-                    and path_contains(selected_rules, sibling) and path_contains(sibling, selected_rules)
-                    # Setup already creates a coalesced global target itself.
-                    and not any(
-                        path_contains(sibling, op.target.resolve()) and path_contains(op.target.resolve(), sibling)
-                        for op in operations if op.source == GLOBAL_AGENTS_TEMPLATE
+    approved = None
+    try:
+        if args.platform == "oh-my-pi" and scope_only and _lstat(target.parent.parent) is None:
+            sibling = _installer_mirror_target(physical_target)
+            if sibling is not None:
+                agents = _installer_global_agents(operations).resolve()
+                # Setup already creates a coalesced global target itself.
+                if not (path_contains(sibling, agents) and path_contains(agents, sibling)):
+                    identity = destination_identity(physical_target)
+                    if identity[-3:] != [None, None, None] or _lstat(sibling) is not None:
+                        raise RulesScopeChanged
+                    approved = RulesMirrorPlan(
+                        str(target), str(physical_target), identity, action, str(agents), str(skills_root),
                     )
-                ):
-                    omp_identity = destination_identity(physical_target) if scope_only else omp_identity
-                    if omp_identity[-3] is not None or (
-                        omp_rules_plan is not None
-                        and omp_rules_plan != destination_token(physical_target, omp_identity, None)
-                    ):
-                        raise RuntimeError("the approved first-run OMP destination changed")
                     mirror = Operation("omp global AGENTS.md", GLOBAL_AGENTS_TEMPLATE, sibling, "file")
-        except (ContractError, OSError, RuntimeError, ValueError) as error:
-            print(f"OMP rules mirror preflight: {error}. No configuration was written.", file=sys.stderr)
-            return 2
+        elif omp_rules_plan is not None:
+            approved = RulesMirrorPlan.from_token(omp_rules_plan)
+            sibling = _installer_mirror_target(physical_target)
+            if sibling is None or omp_identity is None:
+                raise RulesScopeChanged
+            approved.require_scope(action, _installer_global_agents(operations), skills_root)
+            approved.require_destination(target, physical_target, omp_identity)
+            # The originally absent root must not add an implicit setup write.
+            operations = [
+                op for op in operations
+                if op.label != "omp global AGENTS.md" or str(op.target) != str(sibling)
+            ]
+            mirror = Operation("omp global AGENTS.md", GLOBAL_AGENTS_TEMPLATE, sibling, "file")
+    except (ContractError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"OMP rules mirror preflight: {error}. No configuration was written.", file=sys.stderr)
+        return 2
     directory_effects = _setup_directory_effects(
         skills_root, operations, build_bundled_skill_migration_plan(action, args),
         build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
@@ -8008,8 +8067,8 @@ def _installer_mcp_preflight(
             return 2
 
     if scope_only:
-        if mirror is not None:
-            print_destination_preflight(physical_target, omp_identity, None)
+        if approved is not None:
+            print(approved.token())
         return 0
 
     if omp_identity is not None and omp_identity[-1] is None:
@@ -8207,6 +8266,21 @@ def _run_setup(
     # Use the selected action to plan targets, never to dispatch writes.
     planned_action = (getattr(args, "action", None) or "init") if mode == "plan" else mode
     operations = build_operations(planned_action, args)
+    omp_rules = getattr(args, "_installer_omp_rules", None)
+    if omp_rules is not None:
+        from onboard_contracts import ContractError
+        from sbtd_installer_omp import RulesScopeChanged
+
+        try:
+            omp_rules.require_scope(planned_action, _installer_global_agents(operations), global_skills_dir)
+            if _installer_mirror_target(Path(omp_rules.physical)) is None or any(
+                op.label == "omp global AGENTS.md" for op in operations
+            ):
+                raise RulesScopeChanged
+            omp_rules.require_current()
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            print(f"OMP rules mirror setup: {error}. No setup changes were started.", file=sys.stderr)
+            return 2
     bundled_migration_plan = build_bundled_skill_migration_plan(planned_action, args)
     external_migration_plan = (
         {
@@ -8538,6 +8612,8 @@ def _run_setup(
     for op in active_operations:
         backup = backups[op.target][0] if op.target in backups else None
         try:
+            if omp_rules is not None and str(op.target) == omp_rules.agents_target:
+                omp_rules.prepare_setup_parent(op.target.parent)
             action = copy_operation(op, reset=reset)
             failures = verify_operation(op)
             if failures:

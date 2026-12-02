@@ -431,10 +431,10 @@ def reconcile_deployment(
     require_project_smoke_revisions(payload["projects"], git=smoke_git)
     deployment._require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
     with _lock_followup_retirement(payload):
-        _refresh_followup_retirement(manifest)
         deployment._require_deployment_inputs_unchanged(context)
         deployment._require_followup_retirement_open(payload)
         deployment._require_published_followup_profile_clear(payload, results)
+        _refresh_followup_retirement(manifest)
         for project in evidence["payload"]["projects"]:
             for reference in project["report_refs"]:
                 if snapshot(Path(reference["path"])) != reference["state"]:

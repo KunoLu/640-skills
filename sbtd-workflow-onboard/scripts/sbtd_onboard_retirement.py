@@ -373,12 +373,14 @@ def _rootless_codex_check_configs(home: Path, environ: Mapping[str, str]):
 def _physical_project_roots(args) -> list[Path]:
     from sbtd_cleanup_legacy import _safe_path
 
-    # Validate every raw spelling before deduplicating, including aliases of a
-    # root also supplied by its canonical name.
-    return list(dict.fromkeys(
-        _safe_path(Path(value.strip()).expanduser())
-        for value in (getattr(args, "projects_root", None) or "").split(",") if value.strip()
-    ))
+    # Validate every spelling, then keep case-distinct Windows paths for
+    # physical overlap checks.
+    roots = {}
+    for value in (getattr(args, "projects_root", None) or "").split(","):
+        if value := value.strip():
+            root = _safe_path(Path(value).expanduser())
+            roots[str(root)] = root
+    return list(roots.values())
 
 
 def preview(

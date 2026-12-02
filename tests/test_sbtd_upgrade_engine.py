@@ -15,6 +15,7 @@ import copy
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -582,6 +583,45 @@ class UpgradeEngineTests(unittest.TestCase):
         with self.assertRaises(ContractError) as caught:
             self._plan(scope, nested_vault, package)
         self.assertEqual(caught.exception.code, "backup-root-overlap")
+
+    @unittest.skipUnless(os.name == "nt", "native NTFS case-sensitive paths")
+    def test_windows_upgrade_protects_case_distinct_bound_paths(self):
+        skills = self._skills_root()
+        subprocess.run(
+            ["fsutil", "file", "setCaseSensitiveInfo", str(skills), "enable"],
+            check=True, capture_output=True, timeout=30,
+        )
+        target, sibling = skills / "skill-a", skills / "SKILL-A"
+        for root in (target, sibling):
+            root.mkdir()
+            (root / "config.json").write_bytes(b"{}\n")
+        self.assertFalse(target.samefile(sibling))
+        package = self._package(
+            fixture={"baseline_id": "b1", "resources": [self._skill_fixture(target, "payload/skill-a")]},
+            files={"payload/skill-a/SKILL.md": "new\n"},
+        )
+        self._register(package)
+        vault = self._vault()
+        scope = {"schema_version": 1, "skills_roots": [str(skills)], "decisions": {str(target): "replace"}}
+        watched = [str(root / "config.json") for root in (sibling, target)]
+        domain = {"projects": [], "watched": watched[:1], "retirement": None}
+        # Supply observed paths without executing a launcher or creating a retirement receipt.
+        bindings = [{"domains": [domain]}]
+        with mock.patch.object(sbtd_upgrade, "_upgrade_launcher_bindings", return_value=bindings):
+            (resource,) = self._plan(scope, vault, package)["payload"]["resources"]
+            self.assertEqual(resource["decision"], "replace")
+            domain["watched"] = watched
+            with self.assertRaises(ContractError) as overlap:
+                self._plan(scope, vault, package)
+            self.assertEqual(overlap.exception.code, "resource-overlap")
+            domain.update(watched=[], retirement={
+                "plan_ref": {"path": str(self.base / "separate-retirement" / "plan.json")},
+                "retired_paths": watched,
+            })
+            with self.assertRaises(ContractError) as overlap:
+                self._plan(scope, vault, package)
+            self.assertEqual(overlap.exception.code, "resource-overlap")
+        self.assertEqual(list(vault.iterdir()), [])
 
     def test_plan_marks_undecided_drift_blocked_without_leaking_content(self):
         skills = self._skills_root()

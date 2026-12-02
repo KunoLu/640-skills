@@ -979,7 +979,7 @@ PY
 )
 }
 
-run_installer_preflight() {
+run_installer_step() {
   local kind="$1" target="$2"
   shift 2
   read_common_args
@@ -1004,17 +1004,17 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-name = f"installer_{kind}_preflight"
-preflight = module.get(name)
-if not callable(preflight):
+name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
+handler = module.get(name)
+if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")
 if kind == "mcp":
     server_name, *args = args
     options = {}
     if args and args[0].startswith("omp-rules:"):
         options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
-    raise SystemExit(preflight(target, args, server_name=server_name, **options))
-raise SystemExit(preflight(target, args))
+    raise SystemExit(handler(target, args, server_name=server_name, **options))
+raise SystemExit(handler(target, args))
 PY
 }
 
@@ -1026,7 +1026,7 @@ preflight_mcp_scope() {
   if [[ "$PLATFORM" == oh-my-pi ]]; then
     target="$HOME/.omp/agent/mcp.json"
   fi
-  if ! OMP_RULES_PLAN="$(run_installer_preflight mcp_scope "$target" --action "$ACTION")"; then
+  if ! OMP_RULES_PLAN="$(run_installer_step mcp_scope "$target" --action "$ACTION")"; then
     if [[ -n "$OMP_RULES_PLAN" ]]; then printf '%s\n' "$OMP_RULES_PLAN"; fi
     die "$(platform_label "$PLATFORM") MCP configuration was not changed. Resolve the selected Onboard preflight above."
   fi
@@ -1062,7 +1062,7 @@ PY
       cmd+=(-- "$command")
       cmd+=(${args[@]+"${args[@]}"})
       if [[ "$DRY_RUN" -eq 0 ]]; then
-        run_installer_preflight mcp - "$name" --action "$ACTION" ||
+        run_installer_step mcp - "$name" --action "$ACTION" ||
           die "Codex MCP configuration was not changed. Resolve the selected Onboard preflight above."
       fi
       run_cmd "${cmd[@]}"
@@ -1076,7 +1076,7 @@ PY
       done
       cmd+=("$name" -- "$command")
       if [[ "$DRY_RUN" -eq 0 ]]; then
-        run_installer_preflight mcp - "$name" --action "$ACTION" ||
+        run_installer_step mcp - "$name" --action "$ACTION" ||
           die "Claude Code MCP configuration was not changed. Resolve the selected Onboard preflight above."
       fi
       cmd+=(${args[@]+"${args[@]}"})
@@ -1113,7 +1113,7 @@ configure_omp_stdio() {
   local checked
   local preflight_args=("$name")
   if [[ -n "$OMP_RULES_PLAN" ]]; then preflight_args+=("omp-rules:$OMP_RULES_PLAN"); fi
-  if ! checked="$(run_installer_preflight mcp "$target" "${preflight_args[@]}" --action "$ACTION")"; then
+  if ! checked="$(run_installer_step mcp "$target" "${preflight_args[@]}" --action "$ACTION")"; then
     if [[ -n "$checked" ]]; then printf '%s\n' "$checked"; fi
     die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
   fi
@@ -1122,6 +1122,7 @@ configure_omp_stdio() {
       "$target" "$checked" "$name" "$command" "$args_json" "$env_json"; then
     die "Oh My Pi MCP setup did not complete."
   fi
+  OMP_RULES_PLAN=""
 }
 
 select_and_configure_mcp() {
@@ -1202,7 +1203,7 @@ show_plan_and_execute() {
   printf 'External Skill source: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 ]] && printf 'not touched' || printf 'auto (vendored stable; upstream is explicit opt-in)')"
   printf 'MCP: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 || "$NO_MCP" -eq 1 ]] && printf 'skip' || printf 'configure interactively')"
   if [[ -n "$OMP_RULES_PLAN" ]]; then
-    printf 'OMP global AGENTS: create %s from the global template only if the MCP menu creates the root.\n' \
+    printf 'OMP global AGENTS: create %s from the global template when first configuring MCP, if confirmed setup or the menu creates the root.\n' \
       "$HOME/.omp/agent/AGENTS.md"
   fi
 
@@ -1212,6 +1213,19 @@ show_plan_and_execute() {
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '\nDry run: skipped onboard %s writes.\n' "$ACTION"
+  elif [[ -n "$OMP_RULES_PLAN" ]]; then
+    local report proof
+    if ! report="$(run_installer_step omp_setup "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_RULES_PLAN" --yes)"; then
+      printf '%s\n' "$report"
+      die "Onboard setup did not complete."
+    fi
+    proof="${report##*$'\n'}"
+    if [[ "$proof" != omp-rules:* ]]; then
+      printf '%s\n' "$report"
+      die "Onboard setup did not return the first-run OMP destination proof."
+    fi
+    printf '%s\n' "${report%$'\n'*}"
+    OMP_RULES_PLAN="${proof#omp-rules:}"
   else
     run_onboard "$ACTION" ${common[@]+"${common[@]}"} --yes
   fi
@@ -1276,7 +1290,7 @@ main() {
   print_logo
   resolve_interactive_inputs
   refresh_projects_json
-  run_installer_preflight setup "$ACTION" ||
+  run_installer_step setup "$ACTION" ||
     die "Onboard setup preflight failed. No installation or configuration changes were started."
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
     printf '\nOnboard preflight:\n'

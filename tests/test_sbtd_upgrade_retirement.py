@@ -1498,6 +1498,47 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(restored["status"], "complete")
                 self.assertEqual(config.read_bytes(), installed)
 
+    @unittest.skipUnless(sys.platform == "darwin", "native Darwin backup ACLs")
+    def test_darwin_upgrade_retirement_checks_backup_acl_before_copy(self) -> None:
+        from tests.test_sbtd_native_cleanup_privacy import _set_darwin_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, _, installed = _codex_retirement_fixture(retirement_fixture_root(directory))
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            (resource,) = plan["payload"]["resources"]
+            backup = sbtd_upgrade._upgrade_original_path(vault, plan["plan_id"], resource["id"])
+            open_file = os.open
+            observed = []
+
+            def create_with_acl(path, flags, *args, **options):
+                fd = open_file(path, flags, *args, **options)
+                if path == backup and flags & os.O_EXCL:
+                    duplicate = os.dup(fd)
+                    self.addCleanup(os.close, duplicate)
+                    observed.append(duplicate)
+                    _set_darwin_acl(backup, "everyone allow readattr")
+                return fd
+
+            with (
+                mock.patch.object(os, "open", side_effect=create_with_acl),
+                self.assertRaises(ContractError) as refused,
+            ):
+                sbtd_upgrade._apply_upgrade_local(
+                    plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                )
+            self.assertEqual(refused.exception.code, "privacy-unproven")
+            (descriptor,) = observed
+            self.assertEqual(os.fstat(descriptor).st_size, 0)
+            self.assertFalse(backup.exists())
+            self.assertEqual(config.read_bytes(), installed)
+            self.assertEqual(list(vault.glob("upgrade-receipt-*.json")), [])
+
+            receipt = sbtd_upgrade._apply_upgrade_local(
+                plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+            )
+            self.assertEqual(receipt["status"], "complete")
+            self.assertEqual(backup.read_bytes(), installed)
+
     def test_case_alias_receipt_binds_the_canonical_config_cutover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, alias, _, installed = _codex_retirement_fixture(
@@ -2420,6 +2461,57 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(changed.read_bytes(), b"# Independent user edit\n")
             self.assertEqual(snapshot(vault), before)
 
+    def test_verify_unavailable_retirement_backup_keeps_independent_results(self) -> None:
+        from tests.test_sbtd_upgrade_inventory import build_package, skill_md, skill_names
+
+        for fault in ("missing", "changed"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                base = retirement_fixture_root(directory)
+                scope, vault, config, _, _ = _codex_retirement_fixture(base, remove_file=fault == "missing")
+                package = build_package(base)
+                skill = base / "skills" / "alpha-skill"
+                skill.parent.mkdir()
+                rules = base / "global" / "AGENTS.md"
+                scope.update(
+                    skills_roots=[str(skill.parent)], agents_targets=[str(rules)],
+                    decisions={str(skill.parent / name): "preserve" for name in skill_names(package) - {skill.name}},
+                )
+                with mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package):
+                    plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
+                    receipt = sbtd_upgrade._apply_upgrade_local(
+                        plan, confirmed=plan["plan_id"], receipt=None, package_root=package,
+                    )
+                    self.assertEqual(receipt["status"], "complete")
+                    self.assertEqual(sbtd_upgrade.verify_upgrade(plan, receipt=receipt)["status"], "exceptions")
+                    retirement = next(row for row in receipt["payload"]["resources"] if row["target"] == str(config))
+                    backup = Path(retirement["backup_ref"]["path"])
+                    if fault == "missing":
+                        backup.rename(backup.with_suffix(".held"))
+                    else:
+                        backup.write_bytes(b"# Changed fixture original\n")
+                    code = "privacy-unproven" if os.name == "nt" and fault == "missing" else "preservation-failed"
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade._apply_upgrade_local(
+                            plan, confirmed=plan["plan_id"], receipt=receipt, package_root=package,
+                        )
+                    self.assertEqual(refused.exception.code, code)
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.plan_recovery(plan, receipt)
+                    self.assertEqual(refused.exception.code, code)
+
+                    rules.write_bytes(b"# Independent rule edit\n")
+                    (skill / "SKILL.md").write_text(skill_md(skill.name, "Independent Skill edit"), encoding="utf-8")
+                    before = snapshot(base)
+                    with mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")):
+                        verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
+                    self.assertEqual(verified["status"], "blocked")
+                    self.assertEqual(verified["payload"]["receipt_id"], receipt["receipt_id"])
+                    rows = {row["target"]: row for row in verified["payload"]["resources"]}
+                    self.assertEqual((rows[str(config)]["result"], rows[str(config)]["reason"]), ("blocked", code))
+                    self.assertEqual(rows[str(config)]["measured"], snapshot(config))
+                    self.assertEqual((rows[str(rules)]["result"], rows[str(skill)]["result"]), ("drift", "drift"))
+                    self.assertEqual(snapshot(base), before)
+
     @unittest.skipUnless(os.name == "posix", "POSIX file observation")
     def test_verify_binds_config_bytes_and_permissions_to_one_object(self) -> None:
         from sbtd_migration_files import _hash_stream
@@ -3178,6 +3270,9 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     with self.assertRaises(ContractError) as changed:
                         sbtd_upgrade.plan_recovery(plan, receipt)
                     self.assertEqual(changed.exception.code, "backup-conflict")
+                    blocked = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
+                    self.assertEqual(blocked["status"], "blocked")
+                    self.assertEqual(blocked["payload"]["resources"][0]["reason"], "backup-conflict")
                 finally:
                     sidecar.write_bytes(original_descriptor)
 

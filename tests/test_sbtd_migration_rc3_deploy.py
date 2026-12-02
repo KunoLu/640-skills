@@ -1331,6 +1331,84 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     self.assertIn(rules["operation_id"], accepted["shared_operation_ids"])
                     self.assertEqual((shared["status"], shared["after"]), ("succeeded", snapshot(shared_rules)))
 
+    def test_partial_omp_receipt_checks_only_successful_projects_and_their_dependencies(self):
+        from sbtd_deployment import run_completed_smokes
+        from sbtd_deployment_smoke import run_project_smoke
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        for changed, partial in (
+            ("sibling", True), ("successful", True), ("inherited", True),
+            ("workspace-anchor", True), ("sibling", False),
+        ):
+            with self.subTest(changed=changed, partial=partial), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                batch = _Batch(base)
+                sibling = legacy_project(base, "sibling")
+                roots = [batch.root, sibling]
+                inherited = sibling / ".claude"
+                batch.environment.update(
+                    PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(inherited), XDG_DATA_HOME=str(base / "xdg-data"),
+                )
+                configs = {
+                    "sibling": inherited / ".mcp.json",
+                    "successful": batch.root / ".claude/.mcp.json",
+                    "inherited": inherited / "mcp.json",
+                }
+                for config in configs.values():
+                    config.parent.mkdir(parents=True, exist_ok=True)
+                    config.write_bytes(b"{}\n")
+                # Both projects depend on the absent plugin registry at this workspace anchor.
+                workspace = base / ".omp"
+                workspace.mkdir()
+                output = batch.evidence / "deployment.json"
+
+                def fail_sibling_smoke(root, *args, **kwargs):
+                    if partial and root == sibling:
+                        journal = root / ".trellis/workspace/dev01/journal-1.md"
+                        journal.write_bytes(b"Fixture revision.\n")
+                    return run_project_smoke(root, *args, **kwargs)
+
+                def revise_after_smokes(*args, **kwargs):
+                    reports, failed = run_completed_smokes(*args, **kwargs)
+                    self.assertEqual(failed, {str(sibling)} if partial else set())
+                    if changed == "workspace-anchor":
+                        workspace.rmdir()
+                    else:
+                        configs[changed].write_bytes(b"{ }\n")
+                    return reports, failed
+
+                with mock.patch.dict(os.environ, batch.environment):
+                    manifest = plan_migration(
+                        roots, batch.vault, "fixture", None,
+                        tool_versions=runtime_versions(), deployment_mode="init", deployment_platform="omp",
+                    )
+                    manifest_path, apply_path = batch.apply(manifest, "plan")
+                    context = load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None,
+                        mode="init", roots=roots, hooks_authorized=False,
+                    )
+                    with (
+                        mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=fail_sibling_smoke),
+                        mock.patch("sbtd_deployment.run_completed_smokes", side_effect=revise_after_smokes),
+                    ):
+                        deployed, code = execute_migration_deployment(context)
+
+                self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                if partial and changed == "sibling":
+                    self.assertIsNotNone(deployed["deploymentEvidence"])
+                    saved = load_document(output.read_bytes(), "deployment_evidence")
+                    self.assertEqual(saved, deployed["deploymentEvidence"]["evidence"])
+                    accepted, failed = saved["payload"]["projects"]
+                    self.assertEqual((accepted["root"], accepted["status"]), (str(batch.root), "succeeded"))
+                    self.assertEqual((failed["root"], failed["status"]), (str(sibling), "failed"))
+                    self.assertEqual(failed["report_refs"], [])
+                    for reference in accepted["report_refs"]:
+                        self.assertEqual(snapshot(Path(reference["path"])), reference["state"])
+                else:
+                    self.assertIsNone(deployed["deploymentEvidence"])
+                    self.assertFalse(output.exists())
+
     def test_deployment_receipt_scopes_live_approved_candidate_checks_to_successes(self):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 

@@ -135,6 +135,14 @@ class LegacyCleanupScopeTests(unittest.TestCase):
         self._assert_index_cleaned(index)
         self.assertEqual(snapshot(settings), before)
 
+    def test_omp_dotenv_does_not_block_disjoint_gitnexus_cleanup(self):
+        overlay = self.project / ".env.local"
+        raw = b"FIXTURE_SETTING=local\n"
+        overlay.write_bytes(raw)
+
+        self._assert_index_cleaned(self._index())
+        self.assertEqual(overlay.read_bytes(), raw)
+
     @unittest.skipUnless(os.name == "posix", "requires an isolated launcher alias")
     def test_unreadable_omp_settings_do_not_hide_a_known_launcher_dependency(self):
         index = self._index()

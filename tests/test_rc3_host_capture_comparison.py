@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import compare_rc3_host_captures as read_capture
 from tests import compare_rc3_write_captures as write_capture
@@ -133,6 +134,19 @@ class ReadOnlyCaptureComparisonTests(unittest.TestCase):
 
 
 class WriteCaptureBoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX write capture")
+    def test_write_capture_refuses_scratch_with_path_separator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            scratch = root / f"tmp{os.pathsep}split"
+            scratch.mkdir()
+            output = root / "results"
+            with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                with self.assertRaisesRegex(ValueError, "cannot be represented as one PATH entry"):
+                    write_capture.write_parity(output, None)
+            self.assertFalse((output / "rc2").exists())
+            self.assertFalse((output / "rc3").exists())
+
     @unittest.skipUnless(os.name == "posix", "POSIX write capture")
     def test_top_level_writes_and_unexpected_private_evidence_cannot_be_ignored(self):
         with tempfile.TemporaryDirectory() as directory:

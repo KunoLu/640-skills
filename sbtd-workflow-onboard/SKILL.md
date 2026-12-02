@@ -142,7 +142,7 @@ Normal onboarding resolves the Agent first and may inspect its CLI before the re
 | `kimi` | `kimi --version` | `@moonshot-ai/kimi-code@latest` |
 | `oh-my-pi` / `omp` | `omp --version` | `@oh-my-pi/pi-coding-agent@latest` |
 
-After project preflight passes, repair the selected Agent CLI when needed and verify it. A working Agent does not require bootstrapping npm for an optional tool. A refused or unavailable optional tool is not an authorization to install prerequisites.
+For normal `init` or `reset`, passing `check-projects` is not enough. Run the read-only `plan --action init` or `plan --action reset` with the selected platform, roots and options. Inspect `graftRetirement` and directory overlaps. If retirement or scope checks block the action, stop before repairing the CLI, bootstrapping npm, or installing global tools. A plan is not retirement consent. Only after these checks pass, repair the selected CLI if needed and verify it. A working Agent does not need npm for an optional tool the user declined.
 
 Project-only `--init-projects` asks for or accepts the platform but skips this Agent CLI/npm gate and every other global preflight.
 
@@ -284,10 +284,10 @@ python scripts/onboard.py check-projects \
   --projects-root /abs/project-one,/abs/project-two
 ```
 
-Normal plan/init/reset:
+Normal plan/init/reset: use each plan as a checkpoint, not a command sequence to run unattended. If its retirement or scope checks block setup, do not repair the CLI or proceed to the next write.
 
 ```bash
-python scripts/onboard.py plan --platform codex --projects-root /abs/one,/abs/two --json
+python scripts/onboard.py plan --action init --platform codex --projects-root /abs/one,/abs/two --json
 python scripts/onboard.py init --platform codex --projects-root /abs/one,/abs/two --yes
 python scripts/onboard.py plan --action reset --platform codex --projects-root /abs/one,/abs/two --json
 python scripts/onboard.py reset --platform codex --projects-root /abs/one,/abs/two --yes

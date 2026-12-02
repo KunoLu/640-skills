@@ -993,8 +993,12 @@ def _require_proven_input_changes(
 
 
 def _require_current_omp_inputs(
-    payload: Mapping[str, Any], stage_results: Mapping[str, Mapping[str, Any]] | None
+    payload: Mapping[str, Any], stage_results: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    projects: Sequence[Mapping[str, Any]] | None = None,
+    input_scopes: dict[str | None, set[str]] | None = None,
 ) -> None:
+    """Capture scope in preflight; use it only for partial receipt publication."""
     declaration = payload["deployment"]
     if declaration is None or (declaration["mode"], declaration["platform"]) != ("init", "omp"):
         return
@@ -1002,9 +1006,16 @@ def _require_current_omp_inputs(
     from sbtd_omp_sources import discover_omp_sources
 
     sealed = declaration["inputs"]
+    roots = [Path(project["root"]) for project in (payload["projects"] if projects is None else projects)]
+    if projects is None:
+        input_paths = {entry["path"] for entry in sealed}
+    else:
+        assert input_scopes is not None
+        input_paths = input_scopes[None].union(*(input_scopes[project["root"]] for project in projects))
+        sealed = [entry for entry in sealed if entry["path"] in input_paths]
     discovered = discover_omp_sources(
-        [Path(project["root"]) for project in payload["projects"]],
-        home=user_home(), environ=os.environ, input_paths={entry["path"] for entry in sealed},
+        roots, home=user_home(), environ=os.environ, input_paths=input_paths,
+        input_scopes=input_scopes if projects is None else None,
     )["inputs"]
     if sealed != discovered:
         _require_proven_input_changes(payload, sealed, discovered, stage_results)
@@ -1419,6 +1430,7 @@ class DeploymentContext:
     smoke_dirs: dict[str, Path]
     smoke_git: Path
     no_touch_refs: tuple[Mapping[str, Any], ...] = ()
+    omp_input_scopes: dict[str | None, set[str]] | None = None
 
 
 def _require_output_clear_of_missing(
@@ -1714,6 +1726,13 @@ def load_deployment_context(
                     "a prior deployment original is unavailable",
                     3,
                 )
+    omp_input_scopes = None
+    if len(roots) > 1 and (mode, declaration["platform"]) == ("init", "omp"):
+        omp_input_scopes = {}
+        _require_current_omp_inputs(
+            manifest["payload"], {"apply": applied_results, "deploy": prior_results},
+            input_scopes=omp_input_scopes,
+        )
     return DeploymentContext(
         manifest_path,
         output_path,
@@ -1728,6 +1747,7 @@ def load_deployment_context(
         smoke_dirs,
         smoke_git,
         no_touch_refs,
+        omp_input_scopes,
     )
 
 
@@ -2115,7 +2135,10 @@ def save_deployment_evidence(
             for reference in project["report_refs"]:
                 _check_reference(reference)
     if succeeded:
-        _require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
+        _require_current_omp_inputs(
+            payload, {"apply": applied_results, "deploy": results}, projects=projects,
+            input_scopes=context.omp_input_scopes if projects is not None else None,
+        )
     for reference in provenance:
         _check_reference(reference)
     skipped_no_touch = {

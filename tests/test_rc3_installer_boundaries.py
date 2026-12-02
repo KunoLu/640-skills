@@ -68,19 +68,19 @@ class InstallerBoundaryTests(unittest.TestCase):
             TMPDIR=str(self.fixture.root), TEMP=str(self.fixture.root), TMP=str(self.fixture.root),
         )
 
-        def run(platform, source=installer_flow.SOURCE_ROOT, **options):
+        def run(platform, source=installer_flow.SOURCE_ROOT, *, global_skills_dir=self.skills, **options):
             if powershell:
                 if platform == "oh-my-pi":
                     return self.fixture.run_powershell_omp_menu(
-                        runtime, env, self.skills, rootless=True, source_root=source, **options,
+                        runtime, env, global_skills_dir, rootless=True, source_root=source, **options,
                     )
                 return self.fixture.run_powershell_installer(
                     runtime, env, platform=platform, source_root=source, rootless=True,
-                    cwd=self.fixture.project_root, global_skills_dir=self.skills, **options,
+                    cwd=self.fixture.project_root, global_skills_dir=global_skills_dir, **options,
                 )
             return self.fixture.run_installer(
                 platform=platform, source_root=source, rootless=True,
-                cwd=self.fixture.project_root, global_skills_dir=self.skills,
+                cwd=self.fixture.project_root, global_skills_dir=global_skills_dir,
                 no_mcp=platform != "oh-my-pi", **options,
             )
 
@@ -297,6 +297,109 @@ class InstallerBoundaryTests(unittest.TestCase):
 
     def test_powershell_omp_menu_creates_first_run_rules(self):
         self.omp_first_run_rules(powershell=True)
+
+    def omp_setup_creates_root(self, *, powershell, skills):
+        run, home, _ = self.wrapper(powershell=powershell)
+        root = home / ".omp"
+        rules = root / "agent/AGENTS.md"
+        if skills:
+            selected = root / "agent/selected-skills"
+            # Confirm setup and MCP; decline the optional network install.
+            completed = run(
+                "oh-my-pi", action="reset", global_skills_dir=selected,
+                yes=False, user_input="n\n\ny\ny\n1,2\nn\n",
+            )
+            self.assertTrue((selected / "sbtd-task/SKILL.md").is_file(), completed.stdout)
+        else:
+            selected = root / "custom/AGENTS.md"
+            completed = run("oh-my-pi", global_agents_path=selected, user_input="1,2\n")
+            self.assertTrue(selected.is_file(), completed.stdout)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        template = installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md"
+        self.assertEqual(rules.read_bytes(), template.read_bytes())
+        config = json.loads(rules.with_name("mcp.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(set(config["mcpServers"]), {"chrome-devtools", "playwright"})
+        self.assertFalse(list(rules.parent.glob("AGENTS.md.*")))
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_mirror_when_setup_creates_root_for_global_agents(self):
+        self.omp_setup_creates_root(powershell=False, skills=False)
+
+    def test_powershell_omp_mirror_when_setup_creates_root_for_global_agents(self):
+        self.omp_setup_creates_root(powershell=True, skills=False)
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_mirror_when_setup_creates_root_for_skills(self):
+        self.omp_setup_creates_root(powershell=False, skills=True)
+
+    def test_powershell_omp_mirror_when_setup_creates_root_for_skills(self):
+        self.omp_setup_creates_root(powershell=True, skills=True)
+
+    def omp_declines_mcp_after_setup_creates_root(self, *, powershell):
+        run, home, _ = self.wrapper(powershell=powershell)
+        root = home / ".omp"
+        selected = root / "agent/setup-AGENTS.md"
+        completed = run("oh-my-pi", global_agents_path=selected, yes=False, user_input="n\n\ny\nn\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        template = installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md"
+        self.assertEqual(selected.read_bytes(), template.read_bytes())
+        self.assertFalse(selected.with_name("AGENTS.md").exists())
+        self.assertFalse(selected.with_name("mcp.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_setup_created_root_still_requires_mcp_consent(self):
+        self.omp_declines_mcp_after_setup_creates_root(powershell=False)
+
+    def test_powershell_omp_setup_created_root_still_requires_mcp_consent(self):
+        self.omp_declines_mcp_after_setup_creates_root(powershell=True)
+
+    def omp_refuses_unproved_setup_path(self, *, powershell):
+        run, home, _ = self.wrapper(powershell=powershell)
+        selected = home / ".omp/custom/AGENTS.md"
+        agent = selected.parent.with_name("agent")
+        source = self.configured_source("""
+            _preflight = installer_mcp_preflight
+            def installer_mcp_preflight(target, argv, **options):
+                agent = Path(target).parent
+                agent.mkdir()
+                return _preflight(target, argv, **options)
+        """)
+        completed = run("oh-my-pi", source, global_agents_path=selected, user_input="1\n")
+        self.assertTrue(selected.is_file(), completed.stdout)
+        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+        self.assertIn("the approved first-run OMP destination changed", completed.stderr)
+        self.assertFalse((agent / "mcp.json").exists())
+        self.assertFalse((agent / "AGENTS.md").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_mirror_refuses_unproved_agent_after_setup(self):
+        self.omp_refuses_unproved_setup_path(powershell=False)
+
+    def test_powershell_omp_mirror_refuses_unproved_agent_after_setup(self):
+        self.omp_refuses_unproved_setup_path(powershell=True)
+
+    def omp_setup_mirror_preserves_existing_rules(self, *, powershell):
+        run, home, _ = self.wrapper(powershell=powershell)
+        selected = home / ".omp/agent/setup-AGENTS.md"
+        source = self.configured_source("""
+            _preflight = installer_mcp_preflight
+            def installer_mcp_preflight(target, argv, **options):
+                Path(target).with_name("AGENTS.md").write_bytes(b"Operator rules.")
+                return _preflight(target, argv, **options)
+        """)
+        completed = run("oh-my-pi", source, global_agents_path=selected, user_input="1\n")
+        self.assertTrue(selected.is_file(), completed.stdout)
+        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+        self.assertIn("the approved first-run OMP destination changed", completed.stderr)
+        self.assertEqual(selected.with_name("AGENTS.md").read_bytes(), b"Operator rules.")
+        self.assertFalse(selected.with_name("mcp.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_mirror_preserves_rules_added_after_setup(self):
+        self.omp_setup_mirror_preserves_existing_rules(powershell=False)
+
+    def test_powershell_omp_mirror_preserves_rules_added_after_setup(self):
+        self.omp_setup_mirror_preserves_existing_rules(powershell=True)
 
     def omp_first_run_rules_preserve_operator(self, *, powershell):
         run, home, _ = self.wrapper(powershell=powershell)

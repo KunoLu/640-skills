@@ -98,6 +98,29 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(TaskStore(self.root).inspect().task_path, created.task_path)
         self.assertEqual(ignore.read_bytes(), b"# Operator supplies local protection.\n")
 
+    def test_operator_ignore_check_uses_the_selected_git(self) -> None:
+        from onboard import native_git_argv
+
+        # Only the selected operator command supplies this ignore rule.
+        native = native_git_argv(self.root)[0]
+        excludes = self.root.parent / "operator ignores"
+        excludes.write_bytes(b"/.sbtd/\n")
+        ignore = self.root / ".gitignore"
+        ignore.write_bytes(b"# No local protection.\n")
+        if os.name == "nt":
+            selected = self.root.parent / "selected-git.cmd"
+            selected.write_bytes(b'@"%FIXTURE_GIT%" -c "core.excludesFile=%FIXTURE_EXCLUDES%" %*\r\n')
+        else:
+            selected = self.root.parent / "selected-git"
+            selected.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_GIT" -c "core.excludesFile=$FIXTURE_EXCLUDES" "$@"\n')
+            selected.chmod(0o700)
+        with mock.patch.dict(os.environ, {"FIXTURE_GIT": native, "FIXTURE_EXCLUDES": str(excludes)}):
+            store = TaskStore(self.root)
+            with mock.patch.object(store, "_operator_git", return_value=str(selected)):
+                created = store.create("protected-task", body="Operator-protected.\n", confirmed=True)
+        self.assertEqual(created.task_path, ".sbtd/tasks/protected-task/task.md")
+        self.assertEqual(ignore.read_bytes(), b"# No local protection.\n")
+
     def test_partial_ignore_protection_never_authorizes_local_writes(self) -> None:
         for protected in (
             "/.sbtd/active-task.json",
