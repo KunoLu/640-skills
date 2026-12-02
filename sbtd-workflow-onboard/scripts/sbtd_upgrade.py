@@ -3317,7 +3317,7 @@ def verify_upgrade(
     if not isinstance(probe, bool):
         _fail("invalid-argument", "probe must be a boolean")
     completed, retirement_faults = (
-        _verify_completed_retirements(plan, vault, receipt, receipt_rows, probe=probe) if saved else ({}, {})
+        _verify_completed_retirements(plan, vault, receipt, receipt_rows) if saved else ({}, {})
     )
     completed_targets = sorted(row["target"] for row in completed.values())
     directory_faults: set[str] = set()
@@ -3355,9 +3355,15 @@ def verify_upgrade(
         row["target"] for row in sealed.values() if row["decision"] in _WRITABLE
     ):
         _fail("plan-stale", "retirement disclosure names writes omitted from the sealed resource set")
+    # Unverified originals block host execution, not independent disk observations.
+    probe_refused = probe and bool(retirement_faults)
     hosts_report = _verify_host_domains(
-        payload["scope"], probe, sealed_links, completed_targets, domain_faults, returned_registrations,
+        payload["scope"], probe and not probe_refused, None if probe_refused else sealed_links,
+        completed_targets, domain_faults, returned_registrations,
     )
+    if probe_refused:
+        hosts_report["probe"] = True
+        hosts_report["probe_refusal"] = {"status": "blocked", "reason": "retirement-original-unverified"}
 
     resources: list[dict[str, Any]] = []
     exceptions: list[str] = []
@@ -3603,7 +3609,7 @@ def _verify_host_domains(
 
 def _verify_completed_retirements(
     plan: Mapping[str, Any], vault: Path, receipt: Mapping[str, Any] | None,
-    rows: Mapping[str, Mapping[str, Any]], *, probe: bool,
+    rows: Mapping[str, Mapping[str, Any]],
 ) -> tuple[dict[str, Mapping[str, Any]], dict[str, str]]:
     selected = {
         resource["id"]: resource for resource in plan["payload"]["resources"]
@@ -3642,8 +3648,6 @@ def _verify_completed_retirements(
         try:
             _check_retirement_original(backup, vault, binding)
         except (ContractError, OSError) as error:
-            if probe:
-                raise
             faults[identifier] = error.code if isinstance(error, ContractError) else "read-failed"
         else:
             completed[identifier] = row

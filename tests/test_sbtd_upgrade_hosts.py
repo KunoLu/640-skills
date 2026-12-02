@@ -430,6 +430,64 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                 if os.name == "nt":
                     ambient.rmdir()
 
+    def test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _omp_host(base, _runtime(base))
+            home = base / "account"
+            root = home / "custom-omp"
+            config = root / "profiles" / "work" / "agent" / "mcp.json"
+            config.parent.mkdir(parents=True)
+            config.write_bytes(b"{}\n")
+            config.with_name("config.yml").write_bytes(b"enabledProviders: [codex]\n")
+            inherited = home / ".codex" / "config.toml"
+            inherited.parent.mkdir()
+            inherited.write_bytes(b'model = "fixture"\n')
+            project = base / "project"
+            project.mkdir()
+            host.update(config_home=str(root), config=str(config), project_roots=[str(project)])
+            scope = {"hosts": [host]}
+
+            caller = base / "unselected-account"
+            ambient = caller / ".omp"
+            default = ambient / "agent" / "mcp.json"
+            default.parent.mkdir(parents=True)
+            default.write_bytes(b"{}\n")
+            unreadable = {ambient}
+            lstat = Path.lstat
+
+            def inspect(path: Path) -> os.stat_result:
+                if path in unreadable:
+                    raise PermissionError("fixture inspection denied")
+                return lstat(path)
+
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(caller), "USERPROFILE": str(caller)}, clear=True),
+                mock.patch.object(Path, "lstat", inspect),
+                mock.patch.object(hosts, "_which", return_value=None),
+                mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected host launch")),
+            ):
+                plan = hosts.plan_retirement(scope)
+                self.assertFalse(plan["disclosure"]["stop"])
+                self.assertIn(str(config), plan["config_paths"])
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                load = entry["host"]["checks"]["host_load"]
+                self.assertEqual((load["status"], load["reason"]), ("unavailable", "host-cli-not-found"))
+
+                unreadable.add(inherited)
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                load = entry["host"]["checks"]["host_load"]
+                self.assertEqual((load["status"], load["reason"]), ("failed", "unsafe-registered-server"))
+
+                host.update(config_home=str(ambient), config=str(default))
+                with self.assertRaises(ContractError) as denied:
+                    hosts.plan_retirement(scope)
+                self.assertEqual(denied.exception.code, "read-failed")
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["disk"], {
+                    "status": "blocked", "problems": [{"path": str(default), "reason": "read-failed"}],
+                })
+
     def test_custom_omp_probe_case_alias_inherits_only_selected_home_codex(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

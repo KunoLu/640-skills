@@ -2462,7 +2462,24 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(snapshot(vault), before)
 
     def test_verify_unavailable_retirement_backup_keeps_independent_results(self) -> None:
-        from tests.test_sbtd_upgrade_inventory import build_package, skill_md, skill_names
+        from contextlib import redirect_stdout
+
+        import jsonschema
+        from onboard import external_tree_sha256, main
+        from tests.test_sbtd_probe_links import _Rig
+        from tests.test_sbtd_upgrade_inventory import build_package, install_all, skill_md, skill_names
+
+        schema = json.loads((SCRIPTS.parent / "upgrade.schema.json").read_bytes())
+
+        def verify_cli(plan_path: Path, receipt_path: Path, *, probe: bool) -> tuple[int, dict]:
+            argv = [str(SCRIPTS / "onboard.py"), "upgrade", "--phase", "verify",
+                    "--plan", str(plan_path), "--receipt", str(receipt_path), "--json"]
+            if probe:
+                argv.extend(("--probe", "--yes"))
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), redirect_stdout(output):
+                code = main()
+            return code, json.loads(output.getvalue())
 
         for fault in ("missing", "changed"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
@@ -2470,19 +2487,39 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 scope, vault, config, _, _ = _codex_retirement_fixture(base, remove_file=fault == "missing")
                 package = build_package(base)
                 skill = base / "skills" / "alpha-skill"
-                skill.parent.mkdir()
+                install_all(package, skill.parent)
+                project = base / "project"
+                project.mkdir()
+                scope["hosts"][0].update(project_roots=[str(project)], skills_roots=[str(skill.parent)],
+                                         executable=str(base / "runtime" / "python"))
                 rules = base / "global" / "AGENTS.md"
-                scope.update(
-                    skills_roots=[str(skill.parent)], agents_targets=[str(rules)],
-                    decisions={str(skill.parent / name): "preserve" for name in skill_names(package) - {skill.name}},
-                )
+                scope.update(skills_roots=[str(skill.parent)], agents_targets=[str(rules)])
                 with mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package):
                     plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=package)
                     receipt = sbtd_upgrade._apply_upgrade_local(
                         plan, confirmed=plan["plan_id"], receipt=None, package_root=package,
                     )
                     self.assertEqual(receipt["status"], "complete")
-                    self.assertEqual(sbtd_upgrade.verify_upgrade(plan, receipt=receipt)["status"], "exceptions")
+                    plan_path = vault / f"upgrade-plan-{plan['plan_id']}.json"
+                    receipt_path = vault / f"upgrade-receipt-{receipt['receipt_id']}.json"
+                    names = sorted(skill_names(package))
+                    rig = _Rig(self, names)
+                    with (
+                        mock.patch.object(hosts, "_spawn", side_effect=rig._spawn) as spawn,
+                        mock.patch.object(hosts, "_HOST_TIMEOUT", 3),
+                    ):
+                        exit_code, accepted = verify_cli(plan_path, receipt_path, probe=True)
+                    self.assertEqual((exit_code, accepted["status"]), (0, "aligned"), accepted)
+                    jsonschema.validate(accepted, schema)
+                    spawn.assert_called_once()
+                    accepted_payload = accepted["payload"]
+                    self.assertEqual(accepted_payload["receipt_id"], receipt["receipt_id"])
+                    self.assertNotIn("probe_refusal", accepted_payload["hosts"])
+                    (host,) = accepted_payload["hosts"]["hosts"]
+                    self.assertEqual(host["host"]["checks"]["skills"], {"status": "verified", "skills": names})
+                    rows = {row["target"]: row for row in accepted_payload["resources"]}
+                    for target in (config, rules, skill):
+                        self.assertEqual(rows[str(target)]["result"], "aligned")
                     retirement = next(row for row in receipt["payload"]["resources"] if row["target"] == str(config))
                     backup = Path(retirement["backup_ref"]["path"])
                     if fault == "missing":
@@ -2490,6 +2527,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     else:
                         backup.write_bytes(b"# Changed fixture original\n")
                     code = "privacy-unproven" if os.name == "nt" and fault == "missing" else "preservation-failed"
+                    before_retry = snapshot(base)
                     with self.assertRaises(ContractError) as refused:
                         sbtd_upgrade._apply_upgrade_local(
                             plan, confirmed=plan["plan_id"], receipt=receipt, package_root=package,
@@ -2498,19 +2536,47 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     with self.assertRaises(ContractError) as refused:
                         sbtd_upgrade.plan_recovery(plan, receipt)
                     self.assertEqual(refused.exception.code, code)
+                    self.assertEqual(snapshot(base), before_retry)
 
                     rules.write_bytes(b"# Independent rule edit\n")
-                    (skill / "SKILL.md").write_text(skill_md(skill.name, "Independent Skill edit"), encoding="utf-8")
+                    (skill / "SKILL.md").write_bytes(skill_md(skill.name, "Independent Skill edit").encode("utf-8"))
                     before = snapshot(base)
-                    with mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")):
-                        verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
-                    self.assertEqual(verified["status"], "blocked")
-                    self.assertEqual(verified["payload"]["receipt_id"], receipt["receipt_id"])
-                    rows = {row["target"]: row for row in verified["payload"]["resources"]}
-                    self.assertEqual((rows[str(config)]["result"], rows[str(config)]["reason"]), ("blocked", code))
-                    self.assertEqual(rows[str(config)]["measured"], snapshot(config))
-                    self.assertEqual((rows[str(rules)]["result"], rows[str(skill)]["result"]), ("drift", "drift"))
+                    with mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")) as spawn:
+                        for probe in (False, True):
+                            with self.subTest(probe=probe):
+                                exit_code, verified = verify_cli(plan_path, receipt_path, probe=probe)
+                                self.assertEqual((exit_code, verified["status"]), (2, "blocked"))
+                                jsonschema.validate(verified, schema)
+                                payload = verified["payload"]
+                                self.assertEqual(payload["receipt_id"], receipt["receipt_id"])
+                                self.assertEqual(payload["probe"], probe)
+                                if probe:
+                                    self.assertEqual(payload["hosts"]["probe_refusal"], {
+                                        "status": "blocked", "reason": "retirement-original-unverified",
+                                    })
+                                    (host,) = payload["hosts"]["hosts"]
+                                    self.assertEqual(host["host"]["status"], "unverified")
+                                else:
+                                    self.assertNotIn("probe_refusal", payload["hosts"])
+                                rows = {row["target"]: row for row in payload["resources"]}
+                                self.assertEqual((rows[str(config)]["result"], rows[str(config)]["reason"]),
+                                                 ("blocked", code))
+                                self.assertEqual(rows[str(config)]["measured"], snapshot(config))
+                                self.assertEqual((rows[str(rules)]["result"], rows[str(rules)]["measured"]),
+                                                 ("drift", snapshot(rules)))
+                                self.assertEqual((rows[str(skill)]["result"], rows[str(skill)]["measured"]),
+                                                 ("drift", {"type": "directory", "checksum": external_tree_sha256(skill)}))
+                        spawn.assert_not_called()
                     self.assertEqual(snapshot(base), before)
+
+                    intent = sbtd_upgrade._upgrade_intent_path(vault, plan["plan_id"], retirement)
+                    sbtd_upgrade._upgrade_commit_path(intent).unlink()
+                    with mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected spawn")) as spawn:
+                        exit_code, rejected = verify_cli(plan_path, receipt_path, probe=True)
+                    self.assertEqual((exit_code, rejected["status"], rejected["reason"]),
+                                     (2, "blocked", "receipt-mismatch"))
+                    self.assertNotIn("verification_id", rejected)
+                    spawn.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix", "POSIX file observation")
     def test_verify_binds_config_bytes_and_permissions_to_one_object(self) -> None:

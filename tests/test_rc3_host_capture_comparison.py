@@ -222,6 +222,69 @@ class WriteCaptureBoundaryTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "differs from"):
                 captured("3" * 64, "4" * 64, extra=field)
 
+    def test_upgrade_baseline_parity_preserves_order_and_verified_version_deltas(self):
+        def file(body):
+            return [stat.S_IFREG | 0o644, 1, 1, hashlib.sha256(body).hexdigest(), 0]
+
+        sources = {
+            "rc2": {"scripts/onboard.py": file(b"released"), "scripts/retired.py": file(b"old")},
+            "rc3": {"scripts/added.py": file(b"new"), "scripts/extra.py": file(b"extra"),
+                    "scripts/onboard.py": file(b"candidate")},
+        }
+
+        def capture(version):
+            checksum = hashlib.sha256(version.encode()).hexdigest()
+            return {
+                "schema_version": 1,
+                "baseline_id": f"sha256:{checksum}",
+                "source": {"path": "/fixture/package", "state": {"type": "directory", "checksum": checksum}},
+                "catalog": {"sha256": hashlib.sha256(b"unchanged catalog").hexdigest(), "entries": [
+                    {"id": "agent:codex-global", "kind": "agent-template", "targetRole": "codex-global-agents",
+                     "source": {"path": write_capture.GLOBAL_RULES, "sha256": checksum}},
+                    {"id": "skill:sbtd-workflow-onboard", "kind": "bundled-skill",
+                     "targetRole": "skill:sbtd-workflow-onboard",
+                     "source": {"path": ".", "tree_sha256": checksum, "file_count": len(sources[version])}},
+                ]},
+                "runtime": {
+                    "onboard_contracts_schema_sha256": checksum,
+                    "implementation": {path: row[3] for path, row in sources[version].items()},
+                },
+            }
+
+        def retained(baseline):
+            write_capture.normalize_upgrade_baseline(baseline)
+            return {"plan": {"plan": {"payload": {"baseline": baseline}}}}
+
+        released = retained(capture("rc2"))
+
+        def compare(candidate):
+            write_capture.compare_upgrade_evidence(released, retained(candidate), "upgrade parity", sources)
+
+        compare(capture("rc3"))
+        for path, label in (
+            ((), "parent keys at runtime"),
+            (("source", "state"), "source"),
+            (("catalog", "entries", 0, "source"), "catalog"),
+            (("runtime", "implementation"), "rc3 runtime implementation vs measured source"),
+        ):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, f"{label}: unexpected difference"):
+                candidate = target = capture("rc3")
+                for key in path:
+                    target = target[key]
+                first = next(iter(target))
+                target[first] = target.pop(first)
+                compare(candidate)
+
+        candidate = capture("rc3")
+        candidate["catalog"]["entries"][0]["targetRole"] = "project-agents"
+        with self.assertRaisesRegex(ValueError, "catalog: unexpected difference"):
+            compare(candidate)
+
+        candidate = capture("rc3")
+        candidate["runtime"]["implementation"]["scripts/extra.py"] = file(b"not the measured script")[3]
+        with self.assertRaisesRegex(ValueError, "rc3 runtime implementation vs measured source: unexpected difference"):
+            compare(candidate)
+
     @unittest.skipUnless(hasattr(os, "chflags") and hasattr(stat, "UF_NODUMP"), "native BSD file flags")
     def test_nodump_change_is_visible_without_mode_or_content_drift(self):
         with tempfile.TemporaryDirectory() as directory:

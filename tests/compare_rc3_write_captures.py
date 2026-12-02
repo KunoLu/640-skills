@@ -471,6 +471,45 @@ def normalize_upgrade_states(resource, row, executor, desired, package_checksum)
     package_state["checksum"] = "<measured package>"
 
 
+def normalize_upgrade_baseline(baseline):
+    # Normalize only versioned leaves after the ordered archive-inventory check.
+    def normalize_digest(mapping, key, pattern=r"[a-f0-9]{64}"):
+        value = mapping[key]
+        require(isinstance(value, str) and re.fullmatch(pattern, value) is not None,
+                f"invalid measured upgrade baseline {key}")
+        mapping[key] = "<measured versioned digest>"
+
+    normalize_digest(baseline, "baseline_id", r"sha256:[a-f0-9]{64}")
+    normalize_digest(baseline["source"]["state"], "checksum")
+    normalize_digest(baseline["runtime"], "onboard_contracts_schema_sha256")
+    for entry in baseline["catalog"]["entries"]:
+        entry_id, source = entry["id"], entry["source"]
+        if entry_id in ("agent:codex-global", "agent:project", "project:gitignore"):
+            normalize_digest(source, "sha256")
+        elif entry_id in ("skill:sbtd-workflow-onboard", "skill:sbtd-task"):
+            normalize_digest(source, "tree_sha256")
+            if entry_id == "skill:sbtd-workflow-onboard":
+                count = source["file_count"]
+                require(type(count) is int and count >= 0, "invalid measured upgrade package file count")
+                source["file_count"] = "<measured package file count>"
+
+
+def compare_upgrade_evidence(old, new, label, sources):
+    # Only this branch can change key membership. Check its ancestors' order
+    # and all siblings byte-for-byte, then check every script against its source.
+    for field in ("plan", "plan", "payload", "baseline", "runtime", "implementation"):
+        same(list(old), list(new), f"{label} parent keys at {field}")
+        for key, value in old.items():
+            if key != field:
+                same(value, new[key], f"{label} {key}")
+        old, new = old[field], new[field]
+    for version, actual in (("rc2", old), ("rc3", new)):
+        expected = {path: row[3] for path, row in sources[version].items()
+                    if path.startswith("scripts/") and path.count("/") == 1
+                    and path.endswith(".py") and stat.S_ISREG(row[0])}
+        same(expected, actual, f"{label} {version} runtime implementation vs measured source")
+
+
 def upgrade_write(run, work, package, measured, version, host, before):
     vault = work / "vault"
     rules = ".omp/agent/AGENTS.md" if host == "omp" else ".codex/AGENTS.md"
@@ -491,7 +530,8 @@ def upgrade_write(run, work, package, measured, version, host, before):
     plan_id = sealed(plan, "plan_id")
     payload = plan["payload"]
     binding = measured["baseline"]
-    require(payload["baseline"] == binding and payload["status"] == "planned" and payload["backup_root"] == str(vault)
+    same(binding, payload["baseline"], "upgrade plan baseline vs measured package")
+    require(payload["status"] == "planned" and payload["backup_root"] == str(vault)
             and envelope["plan_path"] == str(plan_path) and plan_path.read_bytes() == encode(plan, canonical=True),
             "upgrade confirmation is not bound to the measured package and saved plan")
     resources = payload["resources"][:]
@@ -600,9 +640,7 @@ def upgrade_write(run, work, package, measured, version, host, before):
             {rules}, "upgrade changed more than its sole confirmed user target")
     raw_after = encode(after, indent=2)
     normalize_copy(after["home"][rules], package / GLOBAL_RULES, GLOBAL_RULES, version)
-    # The full baseline is compared to this build's independent inventory above.
-    # Compare everything else in the plan, including its resource, scope and domains.
-    payload["baseline"] = "<measured package inventory>"
+    normalize_upgrade_baseline(payload["baseline"])
     payload.pop("graftRetirement", None)
     plan["plan_id"] = "<confirmed plan>"
     payload["resources"] = resources
@@ -911,6 +949,8 @@ def write_parity(output, candidate_ref):
                         if part == "write stdout":
                             same(earlier, current, f"{label} {part}", canonical=action == "migration",
                                  indent=2 if action in ("init", "reset") else None)
+                        elif action == "upgrade" and part == "plan and retained originals":
+                            compare_upgrade_evidence(earlier, current, f"{label} {part}", source_by_version)
                         else:
                             same(earlier, current, f"{label} {part}")
                     print(f"{label}: matched")

@@ -47,7 +47,7 @@ from sbtd_migration_files import (
     snapshot,
 )
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
-from sbtd_upgrade_paths import alias_spelling, path_contains, relative_to_directory, same_directory
+from sbtd_upgrade_paths import _directory_identity, alias_spelling, path_contains, relative_to_directory, same_directory
 from sbtd_upgrade_paths import same_file_entry as _same_file_entry
 
 __all__ = [
@@ -841,14 +841,26 @@ def _omp_scope_context(
     root = omp_config_root(home, environ)
     raw_override = environ.get("PI_CODING_AGENT_DIR", "")
     override = Path(os.path.abspath(raw_override)) / "mcp.json" if raw_override.strip() else None
-    try:
-        parts = relative_to_directory(target, root)
-    except ContractError as error:
-        if error.code != "unsafe-path":
-            raise
-        # An unsafe ambient root cannot establish context for a safe selection.
-        _canonical(target)
-        parts = override = None
+    target_parts, root_parts = target.parts, root.parts
+    if target_parts[:len(root_parts)] == root_parts:
+        parts = target_parts[len(root_parts):] or None
+    else:
+        parts = None
+        try:
+            identity = _directory_identity(root)
+        except ContractError as error:
+            if error.code not in {"unsafe-path", "read-failed"}:
+                raise
+            # The ambient alias candidate is optional, but the selected path is not.
+            _canonical(target)
+            if error.code == "unsafe-path":
+                override = None
+        else:
+            if identity is not None:
+                for parent in target.parents:
+                    if _directory_identity(parent) == identity:
+                        parts = target_parts[len(parent.parts):]
+                        break
     # An explicit native profile must not consult another profile or an ambient override.
     if parts is not None and len(parts) == 4 and parts[-1] == "mcp.json":
         expected_dirs = ("profiles", "agent")

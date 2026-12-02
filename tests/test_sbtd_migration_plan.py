@@ -6622,6 +6622,7 @@ class MigrationAgentsNoTouchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             project, vault, home = self.fixture(base)
+            (project / ".trellis/.developer").unlink()
             before = _tree_bytes(base)
             with _home_env(home):
                 manifest = plan_migration(
@@ -6645,12 +6646,11 @@ class MigrationAgentsNoTouchTests(unittest.TestCase):
                 if operation["phase"] == "deploy"
             ]
             self.assertEqual(deploy, [])
-            self.assertTrue(
-                all(
-                    operation["target"] != str(project / "AGENTS.md")
-                    for operation in payload_project["private_operations"]
-                )
-            )
+            targets = {
+                operation["target"] for operation in payload_project["private_operations"]
+            }
+            self.assertNotIn(str(project / "AGENTS.md"), targets)
+            self.assertNotIn(str(project / ".gitignore"), targets)
             self.assertFalse(
                 any(
                     operation["change"]["kind"] in {"build-graft", "configure-graft"}
@@ -6660,6 +6660,40 @@ class MigrationAgentsNoTouchTests(unittest.TestCase):
             )
             with _home_env(home):
                 self.assertIsNone(validate_legacy_inputs(manifest, _reader))
+            self.assertEqual(_tree_bytes(base), before)
+
+    def test_project_only_ignore_write_is_refused_when_history_moves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            project, vault, home = self.fixture(base)
+            (project / ".trellis/.developer").unlink()
+            history = project / "graft"
+            _write(history / "index.json", b"{}\n")
+            gitignore = project / ".gitignore"
+            _write(gitignore, b"/scratch/\n")
+            before = _tree_bytes(base)
+            with _home_env(home):
+                manifest = plan_migration(
+                    [project],
+                    vault,
+                    "fixture-custodian",
+                    None,
+                    tool_versions={"onboard": "fixture"},
+                    deployment_mode="init-projects",
+                )
+                operations = manifest["payload"]["projects"][0]["private_operations"]
+                self.assertEqual(
+                    [op["target"] for op in operations if op["owner_kind"] == "gitignore"],
+                    [str(gitignore)],
+                )
+                self.assertIsNone(validate_legacy_inputs(manifest, _strict_reader))
+                self.assertEqual(_tree_bytes(base), before)
+
+                history.rename(base / "retained-history")
+                before = _tree_bytes(base)
+                with self.assertRaises(ContractError) as error:
+                    validate_legacy_inputs(manifest, _strict_reader)
+            self.assertEqual(error.exception.code, "semantic-violation")
             self.assertEqual(_tree_bytes(base), before)
 
     def test_no_touch_successor_batch_carries_proof_and_omits_agents_write(self):

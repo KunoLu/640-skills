@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -125,6 +126,15 @@ class _Batch:
             roots=[self.root],
             hooks_authorized=False,
         )
+
+
+def _align_existing_agents(root: Path, template: bytes) -> None:
+    target = root / "AGENTS.md"
+    hashes_path = root / ".trellis/.template-hashes.json"
+    hashes = json.loads(hashes_path.read_bytes())
+    hashes["hashes"]["AGENTS.md"] = hashlib.sha256(target.read_bytes()).hexdigest()
+    hashes_path.write_text(json.dumps(hashes), encoding="utf-8")
+    target.write_bytes(template)
 
 
 class Rc3DeployCutoverTests(unittest.TestCase):
@@ -1569,11 +1579,7 @@ class Rc3DeployCutoverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             batch = _Batch(Path(directory).resolve())
             template = PROJECT_AGENTS_TEMPLATE.read_bytes()
-            batch.agents.write_bytes(template)
-            hashes_path = batch.root / ".trellis/.template-hashes.json"
-            hashes = json.loads(hashes_path.read_bytes())
-            hashes["hashes"]["AGENTS.md"] = hashlib.sha256(batch.foreign).hexdigest()
-            hashes_path.write_bytes(json.dumps(hashes).encode("utf-8"))
+            _align_existing_agents(batch.root, template)
             drift = template + b"\nConcurrent operator edit.\n"
 
             def edit_after_smoke(*args, **kwargs):
@@ -1598,6 +1604,158 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertEqual(batch.agents.read_bytes(), drift)
             self.assertEqual({path: snapshot(path) for path in before}, before)
+
+    def test_partial_receipt_checks_no_touch_dependencies_of_successes(self):
+        from sbtd_deployment import run_completed_smokes, save_deployment_evidence
+
+        for changed, aligned, partial in (
+            ("sibling", {"sibling"}, True),
+            ("template", {"sibling"}, True),
+            ("project", {"project"}, True),
+            ("template", {"project"}, True),
+            ("template", {"project", "sibling"}, True),
+            ("template", {"sibling"}, False),
+        ):
+            with (
+                self.subTest(changed=changed, aligned=sorted(aligned), partial=partial),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                base = Path(directory).resolve()
+                batch = _Batch(base)
+                sibling = legacy_project(base, "sibling")
+                sibling_agents = sibling / "AGENTS.md"
+                sibling_agents.write_bytes(batch.foreign)
+                roots = [batch.root, sibling]
+                original = b"# Synthetic project rules\n"
+                changed_bytes = original + b"\nOperator edit.\n"
+                # Keep this proof-only input outside the shared runtime fingerprint.
+                template = base / "AGENTS.project.md"
+                template.write_bytes(original)
+                for root in roots:
+                    if root.name in aligned:
+                        _align_existing_agents(root, original)
+                changed_path = {"sibling": sibling_agents, "project": batch.agents, "template": template}[changed]
+                output = batch.evidence / "deployment.json"
+                mode = "init-projects"
+                with (
+                    mock.patch.dict(os.environ, batch.environment),
+                    mock.patch("sbtd_migration_plan._PROJECT_AGENTS_TEMPLATE", template),
+                ):
+                    manifest = plan_migration(
+                        roots, batch.vault, "fixture", None,
+                        tool_versions=runtime_versions(), deployment_mode=mode,
+                    )
+                    projects = manifest["payload"]["projects"]
+                    self.assertEqual(
+                        {Path(project["root"]).name for project in projects if project.get("agents_no_touch")}, aligned,
+                    )
+                    manifest_path, apply_path = batch.apply(manifest, "plan")
+                    context = load_deployment_context(
+                        manifest_path, apply_path, output, previous_path=None,
+                        mode=mode, roots=roots, hooks_authorized=False,
+                    )
+                    if partial:
+                        (sibling / ".trellis/workspace/dev01/journal-1.md").write_bytes(b"Fixture revision.\n")
+                    reports, failed = run_completed_smokes(
+                        projects, (), {}, evidence_dirs=context.smoke_dirs,
+                        context_paths=context.context_paths, git=context.smoke_git,
+                    )
+                    self.assertEqual(failed, {str(sibling)} if partial else set())
+                    self.assertEqual(set(reports), {str(root) for root in roots} - failed)
+                    changed_path.write_bytes(changed_bytes)
+                    if partial and aligned == {"sibling"}:
+                        result = save_deployment_evidence(context, {}, reports, failed_smokes=failed)
+                        saved = load_document(output.read_bytes(), "deployment_evidence")
+                        self.assertEqual(saved, result["evidence"])
+                        self.assertEqual(saved["payload"]["status"], "failed")
+                        accepted, refused = saved["payload"]["projects"]
+                        self.assertEqual((accepted["root"], accepted["status"]), (str(batch.root), "succeeded"))
+                        self.assertEqual((refused["root"], refused["status"]), (str(sibling), "failed"))
+                        self.assertEqual(refused["report_refs"], [])
+                        report, summary = accepted["report_refs"]
+                        for reference in (report, summary):
+                            self.assertEqual(snapshot(Path(reference["path"])), reference["state"])
+                    else:
+                        with self.assertRaises(ContractError) as error:
+                            save_deployment_evidence(context, {}, reports, failed_smokes=failed)
+                        self.assertEqual(error.exception.code, "state-conflict")
+                        self.assertFalse(output.exists())
+                self.assertEqual(changed_path.read_bytes(), changed_bytes)
+
+    def test_partial_receipt_rechecks_no_touch_template_inside_shared_source(self):
+        from sbtd_deployment import run_completed_smokes, save_deployment_evidence
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            batch = _Batch(base)
+            sibling = legacy_project(base, "sibling")
+            roots = [batch.root, sibling]
+            package = base / "fixture-skill"
+            template = package / "templates/agents/AGENTS.project.md"
+            template.parent.mkdir(parents=True)
+            original = b"# Synthetic project rules\n"
+            template.write_bytes(original)
+            _align_existing_agents(sibling, original)
+            output = batch.evidence / "deployment.json"
+
+            with (
+                mock.patch.dict(os.environ, batch.environment),
+                mock.patch("sbtd_migration_plan._PROJECT_AGENTS_TEMPLATE", template),
+                mock.patch("onboard.SKILL_SOURCES", {"sbtd-workflow-onboard": package}),
+            ):
+                manifest = plan_migration(
+                    roots, batch.vault, "fixture", None,
+                    tool_versions=runtime_versions(), deployment_mode="init", deployment_platform="codex",
+                )
+                projects = manifest["payload"]["projects"]
+                self.assertIsNone(projects[0].get("agents_no_touch"))
+                self.assertEqual(projects[1]["agents_no_touch"]["template"]["path"], str(template))
+                manifest_path, apply_path = batch.apply(manifest, "plan")
+                context = load_deployment_context(
+                    manifest_path, apply_path, output, previous_path=None,
+                    mode="init", roots=roots, hooks_authorized=False,
+                )
+                # Supply observed fixture states; do not run installation writes.
+                operations = manifest["payload"]["shared_operations"]
+                shared_skill, = (op for op in operations if op["change"]["kind"] == "copy-directory")
+                self.assertEqual(shared_skill["change"]["source_ref"]["path"], str(package))
+                results = {}
+                for operation in operations:
+                    target = Path(operation["target"])
+                    self.assertTrue(target.is_relative_to(batch.home))
+                    before = snapshot(target)
+                    source = Path(operation["change"]["source_ref"]["path"])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if source == package:
+                        shutil.copytree(source, target)
+                    else:
+                        shutil.copyfile(source, target)
+                    results[operation["resource_id"]] = {
+                        "phase": "deploy", "resource_id": operation["resource_id"],
+                        "operation_ids": [operation["operation_id"]], "dependent_projects": operation["dependent_projects"],
+                        "status": "succeeded", "backup_ref": None, "error": None,
+                        "before": before, "after": snapshot(target),
+                    }
+                (sibling / ".trellis/workspace/dev01/journal-1.md").write_bytes(b"Fixture revision.\n")
+                reports, failed = run_completed_smokes(
+                    projects, operations, results, evidence_dirs=context.smoke_dirs,
+                    context_paths=context.context_paths, git=context.smoke_git,
+                )
+                self.assertEqual(failed, {str(sibling)})
+                self.assertEqual(set(reports), {str(batch.root)})
+                template.write_bytes(b"# Different synthetic project rules\n")
+                with self.assertRaises(ContractError) as error:
+                    save_deployment_evidence(context, results, reports, failed_smokes=failed)
+                self.assertEqual(error.exception.code, "state-conflict")
+                self.assertFalse(output.exists())
+                template.write_bytes(original)
+                save_deployment_evidence(context, results, reports, failed_smokes=failed)
+
+            saved = load_document(output.read_bytes(), "deployment_evidence")
+            self.assertEqual(
+                [(row["root"], row["status"]) for row in saved["payload"]["projects"]],
+                [(str(batch.root), "succeeded"), (str(sibling), "failed")],
+            )
 
     def test_full_successor_rechecks_ignore_protection_after_smoke(self):
         from sbtd_deployment_smoke import run_project_smoke

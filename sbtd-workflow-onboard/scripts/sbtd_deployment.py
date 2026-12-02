@@ -2065,6 +2065,40 @@ def _require_deployment_inputs_unchanged(context: DeploymentContext) -> None:
         _fail("state-conflict", "the bound manifest or apply receipt changed during deployment")
 
 
+def _no_touch_references_for_projects(
+    context: DeploymentContext, project_roots: set[str] | None,
+) -> Iterable[Mapping[str, Any]]:
+    references = context.no_touch_refs
+    if project_roots is None or not references:
+        return references
+    payload = context.manifest["payload"]
+    required_paths = {
+        proof[key]["path"]
+        for project in payload["projects"]
+        if project["root"] in project_roots and (proof := project.get("agents_no_touch")) is not None
+        for key in ("target", "template")
+    }
+    # A successful operation can also depend on the file through a sealed
+    # directory source, such as the complete Onboard Skill.
+    source_trees = set()
+    for operation in contracts._manifest_operations(payload):
+        if project_roots.isdisjoint(operation["dependent_projects"]):
+            continue
+        source = operation["change"].get("source_ref")
+        if source is None:
+            continue
+        if source["state"]["type"] == "directory":
+            source_trees.add(source["path"])
+        else:
+            required_paths.add(source["path"])
+    # Keep the live references from preflight; archived templates are not live inputs.
+    return (
+        reference for reference in references
+        if reference["path"] in required_paths
+        or any(contracts._sealed_path_contains(tree, reference["path"]) for tree in source_trees)
+    )
+
+
 def save_deployment_evidence(
     context: DeploymentContext,
     results: Mapping[str, Mapping[str, Any]],
@@ -2141,13 +2175,8 @@ def save_deployment_evidence(
         )
     for reference in provenance:
         _check_reference(reference)
-    skipped_no_touch = {
-        proof["target"]["path"] for project in payload["projects"]
-        if project["root"] not in project_roots and (proof := project.get("agents_no_touch")) is not None
-    } if project_roots is not None and context.no_touch_refs else ()
-    for reference in context.no_touch_refs:
-        if reference["path"] not in skipped_no_touch:
-            _check_reference(reference)
+    for reference in _no_touch_references_for_projects(context, project_roots):
+        _check_reference(reference)
     with _lock_followup_retirement(payload):
         _refresh_followup_retirement(manifest)
         _require_deployment_inputs_unchanged(context)

@@ -1159,3 +1159,6 @@ python scripts/onboard.py recovery --phase apply \
 | 退役的本地输入 | Given 选定 OMP 项目可能从 dotenv 加载不同注册或命令无法识别；When 预览和应用；Then 不使用未证明的输入授权写入，无关清理仍独立判断 |
 | 退役备份的独立核验 | Given 一项退役的原件缺失或漂移；When upgrade 只读核验；Then 将该项报告为阻断，继续观察无关资源，apply 和恢复的原件要求不变 |
 | 最终调和核对 | Given 最终扫描后前驱验证或清理回执已变化；When 调和发布证据；Then 锁内重新核对前驱，不发布成功回执 |
+| 项目保护写入范围 | Given 项目计划不需要新增保护；When 验证仅项目操作；Then 接受合法零写入，拒绝额外的 `.gitignore` 写入 |
+| 免写入模板的部分部署 | Given 只有失败项目依赖的免写入模板发生漂移；When 为独立成功项目发布回执；Then 不回读无关模板，成功项目的目标、模板和共享证据仍须匹配 |
+| 探针与磁盘结果分离 | Given 已绑定的退役备份缺失或漂移；When 请求 `upgrade verify --probe`；Then 不启动探针，报告阻断原因并保留其他独立磁盘结果，不增加恢复权 |

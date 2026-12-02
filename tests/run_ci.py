@@ -25,6 +25,10 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_rc3_installer_boundaries",
 )
 MACOS_CASES = (
+    "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
+    "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_checks_no_touch_dependencies_of_successes",
+    "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_rechecks_no_touch_template_inside_shared_source",
+    "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_no_touch_drift_after_smoke_blocks_deployment_publication",
     "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_root_link",
     "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_probe_case_alias_inherits_only_selected_home_codex",
     "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_darwin_upgrade_retirement_checks_backup_acl_before_copy",
@@ -76,6 +80,10 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
+    "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_checks_no_touch_dependencies_of_successes",
+    "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_rechecks_no_touch_template_inside_shared_source",
+    "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_no_touch_drift_after_smoke_blocks_deployment_publication",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_cleanup_journal_disposal_failure_requires_reconciliation",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_recovery_journal_disposal_failure_requires_reconciliation",
     "test_sbtd_task_state.TaskStoreTests.test_operator_ignore_check_uses_the_selected_git",
@@ -346,6 +354,11 @@ def required_native_cases(target, identities):
     elif target == "linux":
         required.update((
             case_sensitive,
+            "test_sbtd_migration_plan.MigrationAgentsNoTouchTests.test_project_only_ignore_write_is_refused_when_history_moves",
+            "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
+            "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_checks_no_touch_dependencies_of_successes",
+            "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_rechecks_no_touch_template_inside_shared_source",
+            "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_no_touch_drift_after_smoke_blocks_deployment_publication",
             "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_probe_refuses_case_distinct_profile_hardlink",
             "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_omp_receipt_checks_only_successful_projects_and_their_dependencies",
             "test_sbtd_reconciliation_followup.ReconciledPredecessorFollowupTests.test_followup_reconcile_rechecks_report_and_provenance_after_final_scan",

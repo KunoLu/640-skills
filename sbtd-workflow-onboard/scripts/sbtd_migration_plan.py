@@ -2601,7 +2601,7 @@ def _validate_project_operations(
     elif needs_protection and not protection and _ignore_operation(root, archived_package=archived_package) is not None:
         _fail("semantic-violation", "the required ignore protection is missing")
     if protection:
-        if len(protection) != 1 or not (needs_protection or project_only):
+        if len(protection) != 1 or not needs_protection:
             _fail("semantic-violation", "the ignore protection scope was altered")
         # Later phases see the applied file. Validate the frozen operation,
         # not whether its pre-apply change is still needed in today's file.

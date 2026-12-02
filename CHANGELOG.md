@@ -41,6 +41,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - OMP setup preserves the confirmed first-run rules mirror when setup itself creates its parent. A probe of a selected custom OMP domain no longer depends on an unrelated default directory.
 - Retirement keeps case-distinct NTFS targets in scope. Ambiguous OMP project settings or launcher commands cannot authorize a registration edit or launcher withdrawal. On macOS, upgrade retirement checks backup privacy before copying registration bytes.
 - Partial deployment receipts check OMP inputs for successful projects and their dependencies. Reconciliation rechecks the predecessor receipts after its final scan. Read-only upgrade verification continues with independent resources when a retirement backup cannot be verified.
+- Project-only migration rejects `.gitignore` writes when no protection is needed. Partial deployment receipts no longer depend on a no-touch template used only by a failed project. A refused upgrade probe still returns independent disk results, and an unrelated unreadable default OMP directory does not block a valid explicit domain.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

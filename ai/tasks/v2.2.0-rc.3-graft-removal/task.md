@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T21:48:55.784036+08:00"
+updated_at: "2026-12-03T00:09:50.175988+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -367,3 +367,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T21:39:44.036102+08:00 | blocked | checking | 用户确认仅处理 de4a654 的三个失败，权限与锁检查不放宽。 | CI 46879591984：Linux 2 与 Windows 2/4，完整新 SHA CI 13/13 后一次内审。 |
 | 2026-12-02T21:39:57.010507+08:00 | checking | in-progress | OMP：开始处理对照器临时路径拒绝及两项 Windows 原生超时。 | 保留独立归档验证、原生 ACL 取证与真实跨进程写锁、独立计划成功断言；不操作真实宿主。 |
 | 2026-12-02T21:48:55.784036+08:00 | in-progress | checking | OMP：完成 de4a654 三个原生失败的限定返修，冻结候选等待同 SHA CI。 | 写入对照先拒绝歧义临时路径，未放宽 rc.2 归档验证；Windows 夹具以 Win32 写入并重新读取真实 DACL，保留 deny 与回退拒绝断言；独立升级沿用已存在的小运行时夹具，保留跨进程竞争、独立计划完成、同计划忙及 30 秒期限。未改生产代码。macOS pytest 22 passed、18 skipped、32 subtests passed；Ruff 通过，Linux 3012 与 Windows 700 发现项中包含三个目标用例。reports/unit-t3-three-native-20261202T214746.xml/md。新 SHA 13/13 后一次内审，未外审或合入。 |
+| 2026-12-02T23:48:35.361002+08:00 | checking | blocked | OMP：2edebe4 已完成一次完整内审，三个原生失败全部关闭；CHANGES_REQUESTED，七项 P2 未关闭。 | CI 46895576056 attempt 1：13/13。三项原失败实际通过，权限、真实跨进程写锁及期限未放宽。16 组覆盖 145 文件，无开放 P1。原十五项中十三项原路径关闭，退役备份核验及 reset 指南部分关闭；当前七个发现见 reports/omp-review-2edebe4.txt/md。未追加修复、外审或合入。 |
+| 2026-12-02T23:53:48.575951+08:00 | blocked | checking | 用户确认按一轮修复、一次完整复审处理 2edebe4 报告全部七项 P2。 | reports/omp-review-2edebe4.txt；新候选同一 SHA 13/13 后启动完整内审。 |
+| 2026-12-02T23:54:01.543638+08:00 | checking | in-progress | OMP：开始项目保护、部分回执、探针结果、reset 两条指引、自定义域和对照 baseline 的限定修正。 | 不引入新写入授权，不放宽缺失备份时的探针拒绝，不用局部结果替代批次成功。 |
+| 2026-12-03T00:09:50.175988+08:00 | in-progress | checking | OMP：完成 2edebe4 七项 P2 的限定返修与本机验证，冻结新候选。 | 项目保护写入核对实际需要；部分回执按依赖保留免写入证据；备份异常拒绝探针但保留磁盘结果；显式 OMP 域不受无关目录读取失败影响；reset 两条路径均经预览、CLI、全局检查与 tier 保留；对照器独立核对有序 baseline。本机定点 58 passed、1 skipped、95 subtests passed；跳过项需要大小写敏感目录。Ruff、操作图可达性、双语说明和选择器通过，工作区十写匹配。reports/unit-t3-seven-p2-20261203T000710.xml/md；同 SHA 13/13 后一次内审。 |

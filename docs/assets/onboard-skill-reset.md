@@ -13,6 +13,8 @@
 
 执行前核对已审阅的 v2 包和真实目标，特别确认 bundled Skills 的无备份覆盖风险；需要保留定制内容时先另行授权备份或选择 upgrade。可复制的 reset 提示词见[中文 README](../../README.zh.md#onboard-prompts)和[英文 README](../../README.md#onboard-prompts)；v1 数据迁移不由 reset 执行。
 
+无论使用根安装器还是直接运行 Skill，`check-projects` 通过后，都要先用所选平台、项目和 Skills 根运行只读 `plan --action reset`。退役或目录交叠检查未通过时，不修 CLI、不装 npm。若须分域退役，单独确认每个域并保存回执；随后用绑定回执的新预览重新进入正常检查流程。批准退役不等于批准最终 reset。
+
 ```mermaid
 flowchart TD
   start[Agent 调用 sbtd-workflow-onboard 执行 reset] --> q[解析 Required Questions]
@@ -27,35 +29,31 @@ flowchart TD
   skipProjAgents --> earlyCheck
   wantProjAgents --> earlyCheck[完整只读 check-projects, 尊重 AGENTS 选择]
   earlyCheck --> earlySafe{所有所选项目允许安装?}
-  earlySafe -->|否| earlyBlock[报告冲突, 不执行全局或项目安装写入]
-  earlySafe -->|是| earlyPlan["安装器先取只读 plan --action reset；不修复 CLI 或 Skills"]
+  earlySafe -->|否| earlyBlock[停止本次 reset；保留现场及已有的退役证据]
+  earlySafe -->|是| earlyPlan["安装器和直接 Skill 均先取同范围 plan --action reset；不修 CLI 或 npm"]
   earlyPlan --> earlyRetirement{退役与目录交叠预检允许继续？}
-  earlyRetirement -->|否| sharedProof{"因撤回共享启动器而阻断，且可逐域证明注册归属？"}
+  earlyRetirement -->|否| sharedProof{"仅因共享启动器须分域退役，且各域归属可证明？"}
   sharedProof -->|否或证据不足| earlyBlock
-  sharedProof -->|是，停止安装器并单独授权| needConfirm
-  earlyRetirement -->|是| cliGate
-  cliGate["check-agent-cli --platform 唯一平台"] --> cliOk{该平台 version 命令通过?}
+  sharedProof -->|是，另行授权| needConfirm["从已审查的 rc.3 副本逐域预览和确认 retirement-only，保存各域计划与完成回执"]
+  needConfirm --> bindPairs["固定原平台、项目与 Skills 根，逐域传 --retirement-binding PLAN RECEIPT，重新预览最终 reset"]
+  bindPairs --> boundSafe{绑定后的范围与目录交叠检查通过？}
+  boundSafe -->|否| earlyBlock
+  boundSafe -->|是，保留这些绑定| preflight
+  earlyRetirement -->|是| preflight[核对 MCP 写入范围并执行全局 check：runtime、tools、Skills]
+  preflight --> cliGate["check-agent-cli --platform 唯一平台"]
+  cliGate --> cliOk{该平台 version 命令通过?}
   cliOk -->|是| skipCli[already-installed: 不重装]
   cliOk -->|否| repairCli[只修复缺失或校验失败的 CLI]
-  skipCli --> preflight
-  repairCli --> preflight[check 全局 runtime / tools / Skills]
-  preflight --> preserve{React Bits 已检测到 tier?}
+  skipCli --> preserve
+  repairCli --> preserve{React Bits 已检测到 tier?}
   preserve -->|是| keepTier[保留已检测 tier 和 registry]
   preserve -->|否或不适用| noRb[不询问也不安装 React Bits]
   keepTier --> plan
-  noRb --> plan["用相同平台、根和选项输出 plan --action reset --json"]
-  plan --> retire{"无写入权且指向将替换或已缺失的启动器？"}
-  retire -->|是| stopRetire["归属与 dangling 分开；无写入权则停止。安装器不代为同意"]
-  retire -->|已证明归属，需退役| liveCutover{最终 reset 将撤回仍存在的共享启动器？}
-  liveCutover -->|是| needConfirm["从已审查的 rc.3 副本逐域预览和确认 retirement-only，保存各域的计划与完成回执"]
-  needConfirm --> bindPairs["重新预览最终 reset：固定原 --global-skills-dir 和项目，逐域传 --retirement-binding PLAN RECEIPT；不沿用旧确认"]
-  liveCutover -->|否，仅围栏或悬空注册| noPairs["核对并确认显示的退役范围，不传启动器撤回绑定"]
-  retire -->|无需退役| confirm
-  bindPairs --> boundSafe{"新的绑定预览是否通过退役和目录交叠检查？"}
-  boundSafe -->|否| earlyBlock
-  boundSafe -->|是，仅用新 digest 和相同绑定执行| confirm{"备份及其余计划项都已核对，且采用支持所需参数的入口？"}
-  noPairs --> confirm
-  confirm -->|否| abort[不执行 reset，也不退役]
+  noRb --> plan["用相同范围、最终选项和已有绑定再取 plan --action reset --json；不重复分域退役"]
+  plan --> safeFinal{最终预览仍允许所示目标与效果？}
+  safeFinal -->|否或范围变化| earlyBlock
+  safeFinal -->|是| confirm{"已核对备份并批准最终 reset？有退役效果时须传最终 digest；仅撤回共享启动器时传原绑定"}
+  confirm -->|否| abort[不执行最终 reset；不撤销此前单独确认的退役]
   confirm -->|是| stateCheck[检查所有所选项目状态及安装目标]
   stateCheck --> stateOk{允许写入?}
   stateOk -->|否| stateBlock[逐项目报告, Python 零安装写入]
