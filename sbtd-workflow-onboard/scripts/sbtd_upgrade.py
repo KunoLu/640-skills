@@ -4169,9 +4169,51 @@ def _bound_recovery_rows(
     return rows
 
 
+def _legacy_skipped_publications(
+    receipt: Mapping[str, Any], rows: Mapping[str, Mapping[str, Any]],
+    resources: Mapping[str, Mapping[str, Any]], vault: Path,
+) -> set[str]:
+    """Follow unchanged legacy retry rows back to a recorded execution."""
+    carried = {
+        identifier for identifier, row in rows.items()
+        if row["kind"] in ("agents", "skill", "retirement")
+        and row["result"] == "skipped-complete"
+        and "attempt_id" not in row and "commit_identity" not in row
+    }
+    succeeded: set[str] = set()
+    current = receipt["payload"]
+    while carried and (previous_id := current.get("previous_receipt_id")) is not None:
+        path = vault / f"upgrade-receipt-{previous_id}.json"
+        if _lstat(path) is None:
+            break
+        predecessor = _load_document_file(path)
+        predecessor_id, previous = _validate_upgrade_receipt(predecessor)
+        if predecessor_id != previous_id:
+            _fail("receipt-mismatch", "an upgrade predecessor differs from its receipt link")
+        if previous["sequence"] + 1 != current["sequence"] or any(
+            previous.get(key) != current.get(key) for key in ("plan_id", "baseline_id", "backup_root")
+        ):
+            break
+        previous_rows = _bound_recovery_rows(predecessor, resources)
+        next_carried: set[str] = set()
+        for identifier in carried:
+            row, earlier = rows[identifier], previous_rows[identifier]
+            result = earlier["result"]
+            if result not in ("succeeded", "skipped-complete") or earlier.keys() != row.keys() or any(
+                earlier[key] != value for key, value in row.items() if key != "result"
+            ):
+                continue
+            if result == "succeeded":
+                succeeded.add(identifier)
+            else:
+                next_carried.add(identifier)
+        carried, current = next_carried, previous
+    return succeeded
+
+
 def _recovery_rows(
     plan: Mapping[str, Any], receipt: Mapping[str, Any], vault: Path,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], set[str]]:
     payload = plan["payload"]
     resources = {resource["id"]: resource for resource in payload["resources"]}
     latest = _latest_receipt(
@@ -4222,7 +4264,7 @@ def _recovery_rows(
                     "reason": "unattributed-outcome",
                 })
         rows.append(row)
-    return rows
+    return rows, _legacy_skipped_publications(latest, latest_rows, resources, vault)
 
 
 def _plan_recovery(
@@ -4232,7 +4274,7 @@ def _plan_recovery(
     vault = require_private_directory(Path(plan_payload["backup_root"]))
     receipt_id = _bound_upgrade_receipt(plan, receipt, vault)
     _require_saved(vault / f"upgrade-plan-{plan_id}.json", plan)
-    recovery_rows = _recovery_rows(plan, receipt, vault)
+    recovery_rows, legacy_publications = _recovery_rows(plan, receipt, vault)
     _authorize_recovery_evidence(plan, recovery_rows, vault)
     allowed = {resource["id"]: resource for resource in plan_payload["resources"]}
     steps: list[dict[str, Any]] = []
@@ -4276,7 +4318,23 @@ def _plan_recovery(
             })
             blocked = True
             continue
-        if row["kind"] == "retirement" and row.get("mutated") is True:
+        was_present = row["before"]["type"] != "absent"
+        identity = row.get("commit_identity")
+        # rc.2 also marked byte-only reconciliations as complete. A retry
+        # carries that outcome forward without adding a publication witness.
+        legacy_success = "attempt_id" not in row and (
+            row["result"] == "succeeded" or resource_id in legacy_publications
+        )
+        if row.get("mutated") is not True or (identity is None and not legacy_success):
+            steps.append({
+                **base, "action": "restore" if was_present else "remove",
+                "restore_state": row["before"] if was_present else None,
+                "backup_ref": row.get("backup_ref"), "status": "blocked",
+                "reason": "unattributed-outcome",
+            })
+            blocked = True
+            continue
+        if retirement:
             permissions = _retirement_binding(resource)
             base.update(permissions)
             try:
@@ -4287,25 +4345,13 @@ def _plan_recovery(
                 access, _expected_retirement_access(permissions, after=True)
             ):
                 steps.append({
-                    **base, "action": "restore" if row["before"]["type"] != "absent" else "remove",
-                    "restore_state": row["before"] if row["before"]["type"] != "absent" else None,
+                    **base, "action": "restore" if was_present else "remove",
+                    "restore_state": row["before"] if was_present else None,
                     "backup_ref": row.get("backup_ref"), "status": "blocked",
                     "reason": "live-drift",
                 })
                 blocked = True
                 continue
-        was_present = row["before"]["type"] != "absent"
-        identity = row.get("commit_identity")
-        # rc.2 could mark failed writes as mutated from matching bytes alone.
-        if row.get("mutated") is not True or (row["result"] == "failed" and identity is None):
-            steps.append({
-                **base, "action": "restore" if was_present else "remove",
-                "restore_state": row["before"] if was_present else None,
-                "backup_ref": row.get("backup_ref"), "status": "blocked",
-                "reason": "unattributed-outcome",
-            })
-            blocked = True
-            continue
         if identity is not None:
             if retirement:
                 current_identity = _digest(observed_identity) if live["type"] == "absent" or observed_identity is not None else None

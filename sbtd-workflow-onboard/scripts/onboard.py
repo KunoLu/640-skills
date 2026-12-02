@@ -5945,9 +5945,7 @@ def _restore_caveman_family(
             errors.append(f"Original for {target} retained at {original}")
             continue
         try:
-            identity = original.lstat()
-            if (identity.st_dev, identity.st_ino) != expected[1][""][:2]:
-                raise _ResetSkillStateChanged("the held original was replaced")
+            _require_caveman_entry_state(original, expected)
             rename_directory_exclusive(original, target)
         except (OSError, _ResetSkillStateChanged) as exc:
             errors.append(f"Original for {target} retained at {original}: {exc}")

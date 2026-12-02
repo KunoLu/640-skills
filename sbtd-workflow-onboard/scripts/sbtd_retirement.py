@@ -186,6 +186,7 @@ def _digest(value: Any) -> str:
 def _files():
     try:
         from sbtd_migration_files import (
+            _save_private_windows_file,
             assert_private_file,
             backup_reference,
             preflight_posix_permissions,
@@ -207,6 +208,7 @@ def _files():
         "remove_reference": remove_reference,
         "require_private_directory": require_private_directory,
         "save_document": save_document,
+        "save_private_windows_file": _save_private_windows_file,
         "snapshot": snapshot,
         "write_file": write_file,
     }
@@ -593,7 +595,7 @@ def retain_windows_permissions(path: Path, raw: bytes, expected_digest: str, *, 
     windows_permissions.require_private_file_replay(raw)
     path = _private_permissions_path(path, private_root)
     if _walk(path) == "absent":
-        _files()["write_file"](path, raw, {"type": "absent", "checksum": None}, scope=private_root)
+        _files()["save_private_windows_file"](path, raw)
     read_windows_permissions(path, expected_digest, private_root=private_root)
 
 
@@ -3629,7 +3631,6 @@ def backup_candidate(
     )
     _assert_backup(backup, state, mode, vault, target)
     if raw is not None:
-        files["assert_private_file"](destination)
         retain_windows_permissions(
             destination.with_name(destination.name + ".windows-acl"),
             raw, candidate["windows_acl_digest"], private_root=vault,

@@ -972,6 +972,85 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             self.assertTrue(result["operationResults"])
             self.assertTrue(all(row["status"] == "succeeded" for row in result["operationResults"]))
 
+    def test_replacement_recovery_compensates_failed_publication_revalidation(self):
+        from dataclasses import replace
+
+        from sbtd_migration_plan import _require_followup_ignore_protection
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            fixture = FollowupMigration(base, via_successor=False)
+            earlier = base / "earlier-sbtd-task"
+            earlier.mkdir()
+            (earlier / "SKILL.md").write_bytes(b"---\nname: sbtd-task\n---\nEarlier fixture.\n")
+            target = fixture.home / ".agent/skills/sbtd-task"
+            catalog = sbtd_deployment._installation_templates
+
+            def earlier_catalog(roots, *, omp_agents_target=None):
+                return [
+                    replace(item, source=earlier) if item.target == target else item
+                    for item in catalog(roots, omp_agents_target=omp_agents_target)
+                ]
+
+            with mock.patch("sbtd_deployment._installation_templates", side_effect=earlier_catalog):
+                fixture.build()
+            original = snapshot(earlier)
+            self.assertEqual(snapshot(target), original)
+            applied, code, manifest_path = fixture.apply_followup(fixture.plan_followup())
+            self.assertEqual(code, 0, applied)
+            apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
+            deployed, code, deployment_path = fixture.deploy_followup(manifest_path, apply_path)
+            self.assertEqual(code, 0, deployed)
+            live = snapshot(target)
+            self.assertNotEqual(live, original)
+            identity = target.stat()
+            with mock.patch.dict(os.environ, fixture.environment):
+                planned, code = plan_recovery(
+                    manifest_path, apply_receipt_path=apply_path,
+                    deployment_evidence_path=deployment_path,
+                )
+            self.assertEqual(code, 0, planned)
+            plan = planned["recovery"]["plan"]
+            resource = next(row for row in plan["payload"]["resources"] if row["target"] == str(target))
+            step, = [row for row in plan["payload"]["steps"] if row["resource_id"] == resource["resource_id"]]
+            self.assertEqual((step["expected_current"], step["restore_to"]), (live, original))
+            plan_path = fixture.followup_evidence / "recovery-plan.json"
+            save_document(plan_path, plan, private_root=fixture.followup_evidence)
+
+            def refuse_after_withdrawal(roots):
+                _require_followup_ignore_protection(roots)
+                if not target.exists():
+                    raise ContractError("followup-conflict", "fixture revalidation refused")
+
+            with (
+                mock.patch.dict(os.environ, fixture.environment),
+                mock.patch(
+                    "sbtd_migration_plan._require_followup_ignore_protection",
+                    side_effect=refuse_after_withdrawal,
+                ),
+            ):
+                failed, code = apply_recovery(plan_path, confirm_recovery=plan["plan_id"])
+            self.assertEqual((code, failed["status"]), (5, "failed"), failed)
+            receipt = failed["recovery"]["receipt"]
+            result = next(row for row in receipt["payload"]["results"] if row["step_id"] == step["step_id"])
+            self.assertEqual((result["status"], result["error"]), ("failed", "followup-conflict"))
+            self.assertEqual((result["before"], result["after"]), (live, live))
+            self.assertIn(step["step_id"], receipt["payload"]["pending_step_ids"])
+            self.assertEqual(snapshot(target), live)
+            self.assertTrue(os.path.samestat(target.stat(), identity))
+            self.assertEqual(snapshot(Path(result["protection_ref"]["path"])), live)
+            self.assertEqual(snapshot(Path(step["backup_ref"]["path"])), original)
+            self.assertEqual(list(target.parent.glob(".sbtd-migration-*")), [])
+
+            with mock.patch.dict(os.environ, fixture.environment):
+                restored, code = apply_recovery(
+                    plan_path, confirm_recovery=plan["plan_id"],
+                    previous_receipt_path=fixture.followup_evidence / f"recovery-{receipt['receipt_id']}.json",
+                )
+            self.assertEqual((code, restored["status"]), (0, "restored"), restored)
+            self.assertEqual(snapshot(target), original)
+
     def test_followup_rejects_a_missing_predecessor_document(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())

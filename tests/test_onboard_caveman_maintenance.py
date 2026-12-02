@@ -972,7 +972,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
             "v2.6.0": {name: {"SKILL.md": body} for name, body in after.items()},
         }
         copy_entry = module.copy_caveman_entry
-        for failure in ("copy", "publish", "concurrent-edit", "concurrent-delete", "new-occupant"):
+        for failure in ("copy", "publish", "concurrent-edit", "concurrent-delete", "new-occupant", "held-child-edit"):
             with self.subTest(failure=failure):
                 root = self.root / failure
                 skills = root / "skills"
@@ -981,6 +981,8 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 # This test isolates Caveman writes; the bundled Skill still has
                 # to satisfy reset's real canonical identity check.
                 self.write_skill_in(root, "sbtd-workflow-onboard", b"---\nname: sbtd-workflow-onboard\n---\n")
+                core = skills / "caveman"
+                held_core: Path | None = None
                 edited = skills / "cavecrew" / "SKILL.md"
                 concurrent = b"concurrent Caveman rules\n"
                 new_sibling = skills / "cavecrew-local" / "SKILL.md"
@@ -993,7 +995,8 @@ class CavemanMaintenanceTests(unittest.TestCase):
                     copy_entry(source, destination)
 
                 def publish_with_failure(source: Path, destination: Path) -> None:
-                    if destination == skills / "caveman" and source.parent.name.startswith(".sbtd-caveman-payload-"):
+                    nonlocal held_core
+                    if destination == core and source.parent.name.startswith(".sbtd-caveman-payload-"):
                         self.assertEqual(edited.read_bytes(), CURRENT_CAVECREW)
                         if failure == "concurrent-edit":
                             edited.write_bytes(concurrent)
@@ -1003,8 +1006,13 @@ class CavemanMaintenanceTests(unittest.TestCase):
                             shutil.rmtree(edited.parent)
                         if failure == "new-occupant":
                             self.write_skill_in(root, "caveman", concurrent)
+                        if failure == "held-child-edit":
+                            assert held_core is not None
+                            (held_core / "SKILL.md").write_bytes(concurrent)
                         raise OSError("fixture publication failed")
                     rename_directory_exclusive(source, destination)
+                    if failure == "held-child-edit" and source == core:
+                        held_core = destination
 
                 args = module.build_parser().parse_args([
                     "reset", "--global-skills-dir", str(skills), "--yes", "--json",
@@ -1034,13 +1042,21 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 self.assertEqual(maintenance["status"], "failed", maintenance)
                 self.assertIn("fixture copy failed" if failure == "copy" else "fixture publication failed", maintenance["error"])
                 self.assertEqual(
-                    "restoreError" in maintenance, failure in {"concurrent-edit", "concurrent-delete", "new-occupant"},
+                    "restoreError" in maintenance,
+                    failure in {"concurrent-edit", "concurrent-delete", "new-occupant", "held-child-edit"},
                 )
                 if failure == "concurrent-edit":
                     self.assertEqual(new_sibling.read_bytes(), concurrent)
+                if failure == "held-child-edit":
+                    assert held_core is not None
+                    self.assertIn(str(held_core), maintenance["restoreError"])
+                    self.assertFalse(core.exists())
+                    self.assertEqual((held_core / "SKILL.md").read_bytes(), concurrent)
                 backup = Path(maintenance["backup"])
                 for name, body in before.items():
                     self.assertEqual((backup / name / "SKILL.md").read_bytes(), body)
+                    if name == "caveman" and failure == "held-child-edit":
+                        continue
                     if name == "cavecrew" and failure == "concurrent-delete":
                         self.assertFalse((skills / name).exists())
                         continue

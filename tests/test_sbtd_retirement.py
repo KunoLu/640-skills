@@ -765,6 +765,128 @@ class RetirementProofTests(unittest.TestCase):
         self.assertEqual(_mode(config), original_mode)
         self.assertTrue(native_file_acl(config) == original_acl, "Windows owner, group and DACL changed")
 
+    def _windows_private_artifact_fixture(self, label):
+        parent = require_private_directory(self.vault / label, create=True)
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = """
+$ErrorActionPreference = 'Stop'
+$path = $env:SBTD_ACL_PATH
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$acl = Get-Acl -LiteralPath $path
+$acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$me)", 'Access')
+Set-Acl -LiteralPath $path -AclObject $acl
+"""
+        subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+            env={**os.environ, "SBTD_ACL_PATH": str(parent)}, check=True, capture_output=True, timeout=12,
+        )
+        dacl = native_file_acl(parent).split("D:", 1)[1]
+        self.assertTrue(dacl.startswith("P") and dacl[dacl.index("("):].startswith("(A;;FA;;;"),
+                        "fixture does not have a protected, non-inheritable allow ACE")
+
+        config = self.home / f"{label}.json"
+        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
+        evidence = self._evidence(_result(
+            str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+        ), name=f"{label}-evidence.json")
+        report = inspect_retirement(selections=self._select(config), evidence=evidence)
+        candidate, = render_candidates(report, purpose="reset")["candidates"]
+        execution = {**self._execution(candidate, label),
+                     "receipt_path": parent / "receipt.json", "backup_path": parent / "original"}
+        return config, raw, candidate, execution, dacl[dacl.index("("):]
+
+    @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
+    def test_windows_retirement_artifacts_use_protected_dacls_without_inheritance(self):
+        config, raw, candidate, execution, owner_ace = self._windows_private_artifact_fixture("artifacts")
+        backup, receipt = execution["backup_path"], execution["receipt_path"]
+        backup_candidate(candidate, destination=backup, vault=self.vault)
+        applied = apply_candidate(candidate, **execution)
+        self.assertEqual((applied["writes"], applied["receipt_path"]), (1, str(receipt)))
+        self.assertFalse(config.exists())
+        self.assertEqual(backup.read_bytes(), raw)
+        for artifact in (backup, backup.with_suffix(".windows-acl"), receipt.with_suffix(".json.intent"), receipt):
+            with self.subTest(artifact=artifact.name):
+                dacl = native_file_acl(artifact).split("D:", 1)[1]
+                self.assertTrue(dacl.startswith("P") and dacl[dacl.index("("):] == owner_ace,
+                                "artifact was not protected with only the fixture owner's ACE")
+        self.assertEqual(apply_candidate(candidate, **execution)["result"], "skipped-complete")
+
+    @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
+    def test_windows_retirement_refuses_unproved_artifact_without_writing_bytes(self):
+        import ctypes
+        from ctypes import wintypes
+
+        import sbtd_migration_files as files
+        import sbtd_retirement_permissions as permissions
+
+        api = files._win32()
+        create, security, dispose = api.CreateFileW, api.GetSecurityInfo, permissions._delete_handle
+        size = ctypes.WinDLL("kernel32", use_last_error=True).GetFileSizeEx
+        size.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_longlong)]
+        size.restype = wintypes.BOOL
+        for artifact, attempt in (("backup", 1), ("sidecar", 2), ("intent", 1), ("completion", 2)):
+            with self.subTest(artifact=artifact):
+                config, raw, candidate, execution, _ = self._windows_private_artifact_fixture(artifact)
+                backup, receipt = execution["backup_path"], execution["receipt_path"]
+                parent = backup.parent
+                if artifact in {"intent", "completion"}:
+                    backup_candidate(candidate, destination=backup, vault=self.vault)
+                created, denied, refused_sizes = [], [], []
+
+                def observe_creation(name, access, share, attributes, disposition, flags, template):
+                    handle = create(name, access, share, attributes, disposition, flags, template)
+                    if disposition == 1 and Path(name).parent.name == parent.name:
+                        if handle not in (None, ctypes.c_void_p(-1).value):
+                            created.append(handle)
+                    return handle
+
+                def refuse_readback(handle, *args):
+                    if len(created) == attempt and created[-1] == handle and not denied:
+                        denied.append(handle)
+                        return 5  # ERROR_ACCESS_DENIED; leave the actual DACL unchanged.
+                    return security(handle, *args)
+
+                def measure_before_disposal(handle, *, read_only):
+                    if denied == [handle] and not refused_sizes:
+                        length = ctypes.c_longlong()
+                        self.assertTrue(size(handle, ctypes.byref(length)), "cannot measure the refused file")
+                        refused_sizes.append(length.value)
+                    dispose(handle, read_only=read_only)
+
+                with (
+                    patch.object(api, "CreateFileW", side_effect=observe_creation),
+                    patch.object(api, "GetSecurityInfo", side_effect=refuse_readback),
+                    patch.object(permissions, "_delete_handle", side_effect=measure_before_disposal),
+                ):
+                    if artifact == "completion":
+                        applied = apply_candidate(candidate, **execution)
+                        self.assertEqual((applied["writes"], applied["receipt_path"]), (1, None))
+                    else:
+                        with self.assertRaises(ContractError) as refused:
+                            if artifact == "intent":
+                                apply_candidate(candidate, **execution)
+                            else:
+                                backup_candidate(candidate, destination=backup, vault=self.vault)
+                        self.assertEqual(refused.exception.code, "privacy-unproven")
+
+                self.assertEqual(refused_sizes, [0])
+                preserved = []
+                if artifact != "backup":
+                    preserved.append(backup)
+                    self.assertEqual(backup.read_bytes(), raw)
+                if artifact in {"intent", "completion"}:
+                    preserved.append(backup.with_suffix(".windows-acl"))
+                if artifact == "completion":
+                    preserved.append(receipt.with_suffix(".json.intent"))
+                    self.assertFalse(config.exists())
+                    reconciled = reconcile_candidate(
+                        candidate, **execution, retirement_completion=applied["retirement_completion"],
+                    )
+                    self.assertEqual((reconciled["result"], reconciled["writes"]), ("skipped-complete", 0))
+                else:
+                    self.assertEqual(config.read_bytes(), raw)
+                self.assertCountEqual(list(parent.iterdir()), preserved)
+
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_authority_documents_require_private_files_and_every_vault_parent(self):
         first = require_private_directory(self.vault / "first", create=True)

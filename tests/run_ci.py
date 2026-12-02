@@ -128,6 +128,8 @@ WINDOWS_CASES = (
     "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_windows_upgrade_preview_refuses_content_readable_retirement_without_plan",
     "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_windows_upgrade_recovers_verified_edit_when_original_disposal_fails",
     "test_sbtd_retirement.RetirementProofTests.test_windows_remove_and_restore_preserves_native_descriptor",
+    "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_artifacts_use_protected_dacls_without_inheritance",
+    "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_refuses_unproved_artifact_without_writing_bytes",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_reset_retry_refuses_acl_only_drift",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_retirement_refuses_content_read_acl_before_confirmation",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_composed_cleanup_binds_acl_on_apply_retry_and_rollback",

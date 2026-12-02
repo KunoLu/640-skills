@@ -70,7 +70,7 @@ def require_fixed_omp_agent_directory(environ: Mapping[str, str]) -> None:
     from sbtd_omp_sources import _profile
 
     override = environ.get("PI_CODING_AGENT_DIR", "")
-    if override and not Path(override).is_absolute() and _profile(environ) is None:
+    if override.strip() and not Path(override).is_absolute() and _profile(environ) is None:
         raise ContractError(
             "launcher-scope-unproven",
             "Select an absolute PI_CODING_AGENT_DIR before retiring or withdrawing an OMP launcher.",

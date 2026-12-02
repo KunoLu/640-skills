@@ -611,6 +611,7 @@ _READ_CONTROL = 0x00020000
 _WRITE_DAC = 0x00040000
 _WRITE_OWNER = 0x00080000
 _FILE_SHARE_ALL = 0x00000007
+_CREATE_NEW = 1
 _OPEN_EXISTING = 3
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
@@ -889,8 +890,8 @@ def _windows_acl_proven(path: Path) -> bool:
 
 
 @contextlib.contextmanager
-def _windows_private_creation() -> Iterator[tuple[Any, Any]]:
-    """Supply explicit owner and protected inheritable DACL at native creation."""
+def _windows_private_creation(*, inheritable: bool = True) -> Iterator[tuple[Any, Any]]:
+    """Supply an explicit owner and protected DACL at native creation."""
     api, permissions = _win32(), _retirement_permissions
     with permissions._current_user_sid() as user:
         sid = ctypes.string_at(user, api.GetLengthSid(user))
@@ -898,7 +899,7 @@ def _windows_private_creation() -> Iterator[tuple[Any, Any]]:
         acl = ctypes.create_string_buffer(size)
         _win32_check(api.InitializeAcl(acl, size, _ACL_REVISION))
         _win32_check(api.AddAccessAllowedAceEx(
-            acl, _ACL_REVISION, _OBJECT_AND_CONTAINER_INHERIT, _FILE_ALL_ACCESS, user,
+            acl, _ACL_REVISION, _OBJECT_AND_CONTAINER_INHERIT if inheritable else 0, _FILE_ALL_ACCESS, user,
         ))
         # Leave the primary group to the kernel; it does not grant access.
         control = permissions._SELF_RELATIVE | permissions._DACL_PRESENT | _DACL_PROTECTED
@@ -907,6 +908,48 @@ def _windows_private_creation() -> Iterator[tuple[Any, Any]]:
         descriptor = ctypes.create_string_buffer(header + sid + acl.raw)
         attributes = api.SecurityAttributes(ctypes.sizeof(api.SecurityAttributes), ctypes.addressof(descriptor), 0)
         yield attributes, user
+
+
+@contextlib.contextmanager
+def _create_private_windows_file(path: Path) -> Iterator[tuple[int, int]]:
+    """Create without overwrite and prove privacy on the same handle used for bytes."""
+    api, permissions = _win32(), _retirement_permissions
+    access = _READ_CONTROL | permissions._DELETE | permissions._READ_DATA | permissions._GENERIC_WRITE
+    retained = False
+    try:
+        with _windows_private_creation(inheritable=False) as (attributes, user):
+            handle = api.CreateFileW(
+                permissions._native_path(_canonical(path)), access, 0,
+                ctypes.byref(attributes), _CREATE_NEW, _FILE_FLAG_OPEN_REPARSE_POINT, None,
+            )
+            if handle in (None, permissions._INVALID_HANDLE):
+                if ctypes.get_last_error() in {80, 183}:
+                    raise FileExistsError("the private Windows file name is occupied")
+                _fail("privacy-unproven", "a protected Windows file could not be created")
+            fd = None
+            try:
+                try:
+                    if not _win32_acl_private(handle, user, [], protected=True):
+                        _fail("privacy-unproven", "the new Windows file is not proven private")
+                    fd = api.msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+                except _WIN32_FAILURES:
+                    _fail("privacy-unproven", "the new Windows file could not be verified safely")
+                yield handle, fd
+            except BaseException:
+                try:
+                    readonly = fd is not None and not os.fstat(fd).st_mode & stat.S_IWUSR
+                    permissions._delete_handle(handle, read_only=readonly)
+                except OSError:
+                    retained = True
+                raise
+            finally:
+                if fd is None:
+                    api.CloseHandle(handle)
+                else:
+                    os.close(fd)
+    finally:
+        if retained:
+            raise RetainedObjectError(path) from None
 
 
 def _windows_create_private_directory(path: Path, attributes: Any) -> None:
@@ -1097,17 +1140,22 @@ def _apply_metadata(source: Path, target: Path) -> None:
         _fail("write-failed", "original file metadata cannot be preserved")
 
 
-def _copy_file_fresh(source: Path, target: Path, *, darwin_acl: bool = False) -> str:
+def _copy_file_fresh(
+    source: Path, target: Path, *, darwin_acl: bool = False, windows_private: bool = False,
+) -> str:
     """Create a streamed copy and return the checksum of bytes we wrote."""
     created = False
     digest = hashlib.sha256()
     try:
-        with open_regular_file(source, "migration file") as source_handle:
-            descriptor = os.open(
-                target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600
-            )
-            created = True
-            with os.fdopen(descriptor, "wb") as target_handle:
+        with open_regular_file(source, "migration file") as source_handle, contextlib.ExitStack() as writer:
+            if windows_private:
+                _, descriptor = writer.enter_context(_create_private_windows_file(target))
+            else:
+                descriptor = os.open(
+                    target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600,
+                )
+                created = True
+            with os.fdopen(descriptor, "wb", closefd=not windows_private) as target_handle:
                 if darwin_acl:
                     _require_darwin_acl_absent(target_handle.fileno())
                 while chunk := source_handle.read(_CHUNK):
@@ -2374,6 +2422,29 @@ def _stage_copy(source: Path, parent: Path) -> str:
     return temporary  # type: ignore[return-value]
 
 
+def _save_private_windows_file(target: Path, payload: bytes) -> dict[str, Any]:
+    """Fsync and publish an immutable Windows artifact on its verified handle."""
+    if os.name != "nt":
+        _fail("privacy-unproven", "native Windows file privacy is unavailable")
+    checksum = _bytes_checksum(payload)
+    stage = target.with_name(".sbtd-migration-" + secrets.token_hex(16))
+    try:
+        with _create_private_windows_file(stage) as (handle, fd):
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                if stream.write(payload) != len(payload):
+                    _fail("write-failed", "the private Windows file write was incomplete")
+                stream.flush()
+                os.fsync(fd)
+            if _windows_handle_checksum(fd) != checksum:
+                _fail("preservation-failed", "the private Windows file differs on readback", exit_code=3)
+            _retirement_permissions._rename_handle(handle, _canonical(target))
+    except FileExistsError:
+        _fail("state-conflict", "the private Windows file name is occupied and was preserved")
+    except OSError:
+        _fail("write-failed", "the private Windows file could not be saved")
+    return {"path": str(target), "state": {"type": "file", "checksum": checksum}}
+
+
 def _check_windows_mode(mode: int | None) -> None:
     if mode is not None and (type(mode) is not int or not 0 <= mode <= 0o7777):
         _fail("invalid-argument", "Windows retirement mode is invalid")
@@ -2935,10 +3006,11 @@ def backup_reference(
     and is preserved, never overwritten. Fresh copies stream, preserve
     metadata inside the private ancestor and read back against the source
     state; originals and empty directories survive intact.
-    Regular-file callers may also require native Darwin ACL proof before copy.
+    Fresh Windows files and requested Darwin ACL checks prove privacy before copy.
     """
     source_path, source_state = _reference(source_ref)
     darwin_acl = darwin_acl and sys.platform == "darwin" and source_state["type"] == "file"
+    windows_private = os.name == "nt" and source_state["type"] == "file"
     private = _canonical(private_root) if darwin_acl else require_private_directory(private_root)
     source = _canonical(source_path)
     if snapshot(source) != source_state:
@@ -2964,6 +3036,8 @@ def backup_reference(
         existing = snapshot(target)
     if existing["type"] != "absent":
         if not require_absent and existing == source_state:
+            if windows_private:
+                assert_private_file(target)
             return {"path": str(target), "state": existing}
         _fail(
             "state-conflict",
@@ -2973,12 +3047,12 @@ def backup_reference(
     created: list[CreatedEntry] = []
     try:
         if source_state["type"] == "file":
-            checksum = _copy_file_fresh(source, target, darwin_acl=darwin_acl)
+            checksum = _copy_file_fresh(source, target, darwin_acl=darwin_acl, windows_private=windows_private)
             created.append((target, "file", checksum))
         else:
             _copy_tree_fresh(source, target, created)
     except ContractError as error:
-        if darwin_acl and (error.code == "privacy-unproven" or isinstance(error, RetainedObjectError)):
+        if (darwin_acl or windows_private) and (error.code == "privacy-unproven" or isinstance(error, RetainedObjectError)):
             raise
         if _remove_created(created):
             _fail(
@@ -2989,6 +3063,8 @@ def backup_reference(
             "write-failed",
             "backup copy failed before completion; an incomplete copy may remain",
         )
+    if windows_private:
+        assert_private_file(target)
     readback = _snapshot_private_darwin_file(target, private) if darwin_acl else snapshot(target)
     if readback != source_state:
         removed = _remove_created(created)
@@ -3267,8 +3343,8 @@ def save_document(
     """Canonical-JSON atomic save of a new document inside a private root.
 
     Existing content is never overwritten: receipts stay immutable. The file
-    is staged with fsync, committed without overwrite and read back; the
-    returned object reference describes what is actually on disk.
+    is staged with fsync and read back, then committed without overwrite.
+    Windows stages prove their own protected DACL before accepting bytes.
     """
     if not isinstance(document, Mapping):
         _fail("invalid-argument", "document must be a mapping")
@@ -3283,6 +3359,8 @@ def save_document(
         _fail("write-failed", "document parent is not an existing directory")
     if _lstat(target) is not None:
         _fail("state-conflict", "document already exists and was preserved")
+    if os.name == "nt":
+        return _save_private_windows_file(target, payload)
     if darwin_acl:
         _require_private_darwin_parents(target, private)
     temporary = _stage(target.parent, payload, darwin_acl=darwin_acl)

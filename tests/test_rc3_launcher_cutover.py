@@ -218,6 +218,66 @@ class LauncherCutoverRepairTests(unittest.TestCase):
                                  (2, "launcher-scope-unproven", None), denied)
                 self.assertEqual(snapshot(fixture.root), before)
 
+    def test_directory_reset_refuses_relative_omp_agent_across_selected_sessions(self):
+        fixture = self.fixture()
+        fixture.launcher.unlink()
+        first, second = (fixture.root / name for name in ("first-session", "second-session"))
+        first.mkdir()
+        fixture.skills = second / "skills"
+        override = Path("skills/sbtd-workflow-onboard/session-agent")
+        config = second / override / "mcp.json"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b'{"mcpServers":{"ordinary":{"command":"fixture-tool"}}}\n')
+        fixture.env["PI_CODING_AGENT_DIR"] = str(override)
+        flags = ("--projects-root", f"{first},{second}", "--skip-project-agents")
+        before = snapshot(fixture.root)
+
+        for action, host in (("init", "omp"), ("reset", "codex")):
+            with self.subTest(action=action, host=host):
+                code, plan = fixture.cli("plan", "--action", action, "--platform", host, *flags)
+                self.assertEqual((code, plan["graftRetirement"]["blocked"]), (0, False), plan)
+                self.assertEqual(snapshot(fixture.root), before)
+
+        for command in (("plan", "--action", "reset"), ("reset", "--yes")):
+            with self.subTest(command=command[0]):
+                code, denied = fixture.cli(*command, "--platform", "omp", *flags)
+                view = denied["graftRetirement"]
+                self.assertEqual((code, view["blocked"], view["reason"], view.get("confirmationId")),
+                                 (2, True, "launcher-scope-unproven", None), denied)
+                self.assertEqual(snapshot(fixture.root), before)
+
+    def test_dangling_omp_reset_refuses_project_dotenv_with_zero_writes(self):
+        fixture = self.fixture()
+        fixture.launcher.unlink()
+        project = fixture.root / "session"
+        project.mkdir()
+        config, _ = fixture.set_omp_server()
+        flags = ("--projects-root", str(project), "--skip-project-agents",
+                 *fixture.retirement_args(fixture.historical_result(config, "json", "graft-omp-mcp"), platform="omp"))
+        code, plan = fixture.cli("plan", "--action", "reset", *flags)
+        view = plan["graftRetirement"]
+        self.assertEqual((code, view["targetsToRetire"]), (0, [str(config)]), plan)
+        confirmation = view["confirmationId"]
+        self.assertIsNotNone(confirmation)
+
+        (project / ".env.local").write_bytes(b"FIXTURE_SETTING=local\n")
+        before = snapshot(fixture.root)
+        for command in (("plan", "--action", "reset"), ("reset", "--yes", "--confirm-retirement", confirmation)):
+            with self.subTest(command=command[0]):
+                code, denied = fixture.cli(*command, *flags)
+                view = denied["graftRetirement"]
+                self.assertEqual((code, view["blocked"], view["reason"], view.get("confirmationId")),
+                                 (2, True, "invalid-config", None), denied)
+                self.assertEqual(snapshot(fixture.root), before)
+
+    def test_standalone_omp_retirement_treats_blank_override_as_unset(self):
+        fixture = self.fixture()
+        fixture.env["PI_CODING_AGENT_DIR"] = " \t "
+        config, _ = fixture.set_omp_server()
+        unselected, original = fixture.set_omp_server(config=fixture.root / "unselected-agent/mcp.json")
+        fixture.retire_separately(config, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault")
+        self.assertEqual(unselected.read_bytes(), original)
+
     def test_ordinary_reset_preserves_config_with_relative_omp_agent_override(self):
         fixture = self.fixture()
         fixture.launcher.unlink()

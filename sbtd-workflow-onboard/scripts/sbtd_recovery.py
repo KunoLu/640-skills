@@ -641,11 +641,10 @@ def _execute_step(
                 _fail("preservation-failed", "native directory publication did not produce its witness", 3)
             return result
         else:
-            guard = (
-                {"before_publish": refresh}
-                if refresh is not None and step["restore_to"]["type"] == "file"
-                else {"before_withdrawal": refresh}
-            )
+            before_publish = refresh
+            if step["restore_to"]["type"] == "directory":
+                # The stage witness binds the original before withdrawal, not the empty public name.
+                before_publish = partial(_refresh_followup_retirement, manifest) if followup else None
             install_reference(
                 step["backup_ref"],
                 target,
@@ -653,7 +652,8 @@ def _execute_step(
                 scope=scope,
                 backup_ref=protection,
                 expected_live=published,
-                **guard,
+                before_withdrawal=refresh,
+                before_publish=before_publish,
             )
         result["after"] = snapshot(target)
         if result["after"] != step["restore_to"]:

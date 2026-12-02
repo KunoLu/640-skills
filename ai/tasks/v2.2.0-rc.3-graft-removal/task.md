@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T09:22:24.657042+08:00"
+updated_at: "2026-12-02T11:59:32.482466+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -341,3 +341,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T09:18:34.298156+08:00 | blocked | checking | 用户确认仅修 024cbb5 的三个 CI 失败，候选 13/13 后一次完整内审。 | CI 46772963796；归属、权限及回执检查不得放宽。 |
 | 2026-12-02T09:18:46.926495+08:00 | checking | in-progress | OMP：开始修复同计划重试、开发者预览及目录后代权限回退用例。 | 已对照四份原生分片与三个用例；仅在隔离夹具验证。 |
 | 2026-12-02T09:22:24.657042+08:00 | in-progress | checking | OMP：完成三个失败用例的修正和本机定点验证；冻结候选，等待同 SHA CI。 | 仅改两份测试：失败回执显式续作；隔离 Git 项目区分两名开发者的确认；旧权限凭证使用真实回执发现与链验证。生产归属、权限、回执检查不变。macOS 原生 pytest 7 passed、2 subtests passed，Ruff 未定义名检查通过。reports/unit-t3-three-ci-20261202T091940.xml/md。CI 13/13 后一次完整内审；未外审或合入。 |
+| 2026-12-02T11:42:09.948049+08:00 | checking | blocked | OMP：完成 bb3273a 一次完整内审；CHANGES_REQUESTED，达到已授权轮次上限。 | CI 46786697147 attempt 1 全部 13/13，三个原失败均已核销。16 组审查覆盖 143 个变更文件；4 P1、4 P2，静态发现，非已复现事故。原 12 项中 9 项关闭、3 项部分关闭。见 reports/omp-review-bb3273a.txt/md。未追加修改、未交 agy、未合入。 |
+| 2026-12-02T11:45:59.478549+08:00 | blocked | checking | 用户确认按一轮修复、一轮完整复审处理 bb3273a 的 4 P1 和 4 P2。 | CI 46786697147，内审 reports/omp-review-bb3273a.txt；保持既有权限与交付边界。 |
+| 2026-12-02T11:46:12.631304+08:00 | checking | in-progress | OMP：开始 bb3273a 内审限定返修。 | 覆盖旧发布证据、OMP 作用域、Windows 写前隐私、目录恢复、Caveman 原件及 CI 权重；新 SHA 13/13 后仅一次完整内审。 |
+| 2026-12-02T11:59:32.482466+08:00 | in-progress | checking | OMP：完成 bb3273a 八项限定返修和本机回归；冻结新候选，等待同 SHA CI 及一次内审。 | 旧版调和与跳过记录核对发布／前驱链；OMP reset 检查多会话及 dotenv，独立退役空白覆盖按未设置处理；Windows 通过写句柄先证私密；目录发布前复核、Caveman 还原前检查整树；按原生清单移除 Linux 221、Windows 151 个失效权重，保留原测量。macOS 定点 203 passed、5 skipped、237 subtests passed（reports/unit-t3-bb-eight-20261202T115541.xml/md）；Ruff 及双语文档结构通过。新增 Windows 必跑两例，尚待原生执行。未合入、未外审。 |

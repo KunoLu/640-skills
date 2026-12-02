@@ -957,6 +957,13 @@ class UpgradeEngineTests(unittest.TestCase):
             "old\n",
         )
         self.assertEqual((target / "SKILL.md").stat().st_mtime_ns, mtime)
+        resumed_recovery = sbtd_upgrade.plan_recovery(plan, retry)
+        self.assertEqual(resumed_recovery["payload"]["status"], "planned")
+        skipped = self._apply_local(plan, receipt=retry)
+        self.assertEqual(self._receipt_rows(skipped)[f"skill@{target}"]["result"], "skipped-complete")
+        self.assertEqual(sbtd_upgrade.plan_recovery(plan, retry), resumed_recovery)
+        self.assertEqual(self._apply_recovery_local(resumed_recovery)["status"], "complete")
+        self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "old\n")
 
     def _partial_upgrade(self):
         skills = self._skills_root()
@@ -1900,22 +1907,7 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual((target / "SKILL.md").read_bytes(), original_bytes)
         self.assertEqual((retained_path / "SKILL.md").read_bytes(), original_bytes)
 
-    def test_recovery_blocks_failed_legacy_outcome_without_publication(self):
-        completed = self.base / "completed" / "AGENTS.md"
-        failed = self.base / "failed" / "AGENTS.md"
-        targets = (completed, failed)
-        source = "payload/AGENTS.md"
-        content = b"# Aligned rules\n"
-        package = self._package(
-            fixture={"baseline_id": "b1", "resources": [
-                {"id": f"agents@{target}", "kind": "agents", "source": source, "target": str(target)}
-                for target in targets
-            ]},
-            files={source: content.decode()},
-        )
-        self._register(package)
-        vault = self._vault()
-        plan = self._plan({"schema_version": 1, "agents_targets": list(map(str, targets))}, vault, package)
+    def _persist_legacy_upgrade_installs(self, plan, vault, outcomes):
         plan = self._forge(plan, lambda payload: payload.pop("graftRetirement"))
         plan_id = plan["plan_id"]
         sbtd_upgrade.save_plan(plan, vault / f"upgrade-plan-{plan_id}.json")
@@ -1935,6 +1927,7 @@ class UpgradeEngineTests(unittest.TestCase):
         persist(pending)
         require_private_directory(vault / "intents", create=True)
         rows = []
+        failure = None
         for row in pending:
             target = Path(row["target"])
             intent = {
@@ -1944,15 +1937,39 @@ class UpgradeEngineTests(unittest.TestCase):
             }
             path = sbtd_upgrade._upgrade_intent_path(vault, plan_id, row)
             sbtd_upgrade.save_document(path, {"schema_version": 1, "payload": intent}, private_root=vault)
-            target.parent.mkdir()
-            target.write_bytes(content)
+            result = outcomes[target]
+            reason = "write-failed" if result == "failed" else None
+            if reason is not None:
+                failure = {"resource_id": row["id"], "code": reason}
             observed = snapshot(target)
             rows.append({
-                **row, "result": "failed" if target == failed else "succeeded", "after": observed,
-                "mechanical_after": observed, "mutated": True, "created_parents": [str(target.parent)],
-                "reason": "write-failed" if target == failed else None,
+                **row, "result": result, "after": observed, "mechanical_after": observed,
+                "mutated": True, "reason": reason,
             })
-        receipt = persist(rows, {"resource_id": f"agents@{failed}", "code": "write-failed"})
+        return plan, persist(rows, failure)
+
+    def test_recovery_blocks_failed_legacy_outcome_without_publication(self):
+        completed = self.base / "completed" / "AGENTS.md"
+        failed = self.base / "failed" / "AGENTS.md"
+        targets = (completed, failed)
+        source = "payload/AGENTS.md"
+        content = b"# Aligned rules\n"
+        package = self._package(
+            fixture={"baseline_id": "b1", "resources": [
+                {"id": f"agents@{target}", "kind": "agents", "source": source, "target": str(target)}
+                for target in targets
+            ]},
+            files={source: content.decode()},
+        )
+        self._register(package)
+        vault = self._vault()
+        plan = self._plan({"schema_version": 1, "agents_targets": list(map(str, targets))}, vault, package)
+        for target in targets:
+            target.parent.mkdir()
+            target.write_bytes(content)
+        plan, receipt = self._persist_legacy_upgrade_installs(plan, vault, {
+            completed: "succeeded", failed: "failed",
+        })
 
         recovery = sbtd_upgrade.plan_recovery(plan, receipt)["payload"]
         self.assertEqual(recovery["status"], "blocked")
@@ -1961,6 +1978,69 @@ class UpgradeEngineTests(unittest.TestCase):
             str(failed): ("remove", "blocked", "unattributed-outcome"),
         })
         self.assertEqual(failed.read_bytes(), content)
+
+    def test_recovery_requires_publication_for_legacy_reconciled_and_skipped_outcomes(self):
+        skills = self._skills_root()
+        completed = self.base / "completed" / "AGENTS.md"
+        foreign_agents = self.base / "foreign" / "AGENTS.md"
+        foreign_skill = skills / "skill-a"
+        targets = (completed, foreign_agents, foreign_skill)
+        source = "payload/AGENTS.md"
+        resources = [
+            {"id": f"agents@{target}", "kind": "agents", "source": source, "target": str(target)}
+            for target in (completed, foreign_agents)
+        ]
+        resources.append(self._skill_fixture(foreign_skill, "payload/skill-a"))
+        package = self._package(
+            fixture={"baseline_id": "b1", "resources": resources},
+            files={source: "# Aligned rules\n", "payload/skill-a/SKILL.md": "---\nname: skill-a\n---\n"},
+        )
+        self._register(package)
+        vault = self._vault()
+        plan = self._plan({
+            "schema_version": 1, "agents_targets": list(map(str, targets[:2])), "skills_roots": [str(skills)],
+        }, vault, package)
+        for target in (completed, foreign_agents):
+            target.parent.mkdir()
+            shutil.copyfile(package / source, target)
+        shutil.copytree(package / "payload/skill-a", foreign_skill)
+        plan, receipt = self._persist_legacy_upgrade_installs(plan, vault, {
+            completed: "succeeded", foreign_agents: "reconciled", foreign_skill: "reconciled",
+        })
+        live = {target: (target.stat(), snapshot(target)) for target in targets}
+
+        def assert_recovery_blocked(upgrade_receipt):
+            before = snapshot(vault)
+            recovery = sbtd_upgrade.plan_recovery(plan, upgrade_receipt)
+            self.assertEqual(recovery["payload"]["status"], "blocked")
+            self.assertEqual({
+                step["target"]: (step["action"], step["status"], step["reason"])
+                for step in recovery["payload"]["steps"]
+            }, {
+                str(completed): ("remove", "actionable", None),
+                str(foreign_agents): ("remove", "blocked", "unattributed-outcome"),
+                str(foreign_skill): ("remove", "blocked", "unattributed-outcome"),
+            })
+            with self.assertRaises(ContractError) as caught:
+                sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(caught.exception.code, "blocked-recovery-step")
+            self.assertEqual(snapshot(vault), before)
+            for target, (identity, state) in live.items():
+                self.assertTrue(os.path.samestat(target.stat(), identity))
+                self.assertEqual(snapshot(target), state)
+
+        assert_recovery_blocked(receipt)
+        skipped = self._apply_local(plan, receipt=receipt)
+        self.assertEqual({row["result"] for row in skipped["payload"]["resources"]}, {"skipped-complete"})
+        retried = self._apply_local(plan, receipt=skipped)
+        assert_recovery_blocked(retried)
+
+        # A successful row in the vault is not evidence when its chain is missing a link.
+        Path(skipped["receipt_path"]).unlink()
+        orphaned = sbtd_upgrade.plan_recovery(plan, retried)["payload"]
+        self.assertEqual(orphaned["status"], "blocked")
+        self.assertEqual({step["target"]: step["reason"] for step in orphaned["steps"]},
+                         dict.fromkeys(map(str, targets), "unattributed-outcome"))
 
     def test_install_failure_does_not_claim_foreign_matching_bytes(self):
         for published in (False, True):

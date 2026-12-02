@@ -32,6 +32,8 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Recovery no longer deletes or overwrites a file solely because current-state reconciliation found the expected bytes. It preserves that file without invalidating independently proven writes.
 - Windows retirement preview now also requires proof that staged contents remain private until publication, not just that the original access descriptor can be restored.
 - On macOS, standalone retirement checks native ACLs before trusting evidence or copying original bytes. Failed historical upgrade records cannot authorize recovery against a replacement object merely because its contents match.
+- OMP reset checks the selected sessions even when their launcher is missing. An agent-directory override containing only whitespace is treated as unset for standalone retirement.
+- Windows retirement protects each private backup and journal file before the first write. Upgrade recovery does not treat a byte match or a retry label as proof of publication. Directory recovery rechecks its predecessor before publication; Caveman rollback preserves a held original if its contents changed.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

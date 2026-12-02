@@ -314,6 +314,41 @@ class RecoveryApplyTests(unittest.TestCase):
             protection = receipt["payload"]["results"][0]["protection_ref"]
             self.assertIsNone(protection)
 
+    def test_fresh_directory_restore_refuses_failed_publication_revalidation(self):
+        from sbtd_recovery import _execute_step
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            evidence = require_private_directory(base / "evidence", create=True)
+            source, target = evidence / "original", base / "restored"
+            source.mkdir()
+            (source / "payload").write_bytes(b"retained fixture")
+            absent, original = snapshot(target), snapshot(source)
+            # Current sealed followups are deploy-only. Exercise a fresh
+            # restore at the step boundary with a synthetic readiness refusal.
+            manifest = {"payload": {
+                "projects": [{"root": str(base)}], "shared_roots": [], "followup": {},
+            }}
+            step = {
+                "step_id": "fresh-directory", "resource_id": "fixture", "phase": "cleanup",
+                "operation_ids": ["fixture"], "dependent_projects": [str(base)],
+                "expected_current": absent, "restore_to": original,
+                "backup_ref": {"path": str(source), "state": original},
+            }
+            with mock.patch(
+                "sbtd_recovery._refresh_followup_retirement",
+                side_effect=ContractError("followup-conflict", "fixture revalidation refused"),
+            ):
+                result = _execute_step(
+                    manifest, {"target": str(target)}, evidence / "recovery-plan.json", step,
+                )
+            self.assertEqual((result["status"], result["error"]), ("failed", "followup-conflict"))
+            self.assertEqual((result["before"], result["after"]), (absent, absent))
+            self.assertIsNone(result["protection_ref"])
+            self.assertEqual(snapshot(target), absent)
+            self.assertEqual(snapshot(source), original)
+            self.assertEqual(list(base.iterdir()), [evidence])
+
     def test_recovery_refuses_current_drift_without_restoring(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = self.build(Path(directory).resolve())

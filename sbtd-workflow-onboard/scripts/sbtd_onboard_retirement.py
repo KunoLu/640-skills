@@ -196,7 +196,7 @@ def _private_path(value: str | None) -> Path | None:
 
 def _observe_registrations(
     selections, *, home, environ, replacing_launcher, observation_roots=None,
-    allow_unknown_omp_settings=False,
+    mutating_directories=False, allow_unknown_omp_settings=False,
 ):
     from sbtd_upgrade_hosts import _merge_registration_contexts, _registration_observations, _same_file_entry
 
@@ -206,6 +206,9 @@ def _observe_registrations(
     roots = observation_roots
     if roots is None:
         roots = selections.get("observation_roots", selections["projects"])
+    if host == "omp" and roots and mutating_directories and not replacing_launcher:
+        # The primary is resolved here, not at each selected session root.
+        require_fixed_omp_agent_directory(environ)
     primary = next((Path(row["path"]) for row in selections["configs"]
                     if row["role"] == "omp-mcp"), None)
     configs, paths = _registration_observations(
@@ -246,17 +249,17 @@ def _onboard_retirement_view(
     from sbtd_upgrade_hosts import _has_live_launcher
 
     host = selections["host"]
-    if host == "omp":
-        if purpose == "reset" and evidence:
-            require_fixed_omp_agent_directory(environ)
-        if home is None:
-            home = _home(environ)
+    if host == "omp" and home is None:
+        home = _home(environ)
     context = _launch_context(host, home, environ)
     explicit, configs, paths = _observe_registrations(
         selections, home=home, environ=environ, observation_roots=observation_roots,
+        # A missing launcher does not make evidence-backed retirement safe from dynamic sources.
         replacing_launcher=(
-            host == "omp" and purpose == "reset" and _has_live_launcher(selections["retiring_launchers"])
+            host == "omp" and purpose == "reset"
+            and (bool(evidence) or _has_live_launcher(selections["retiring_launchers"]))
         ),
+        mutating_directories=purpose == "reset" and bool(selections.get("replacement_roots")),
     )
     selected = {**selections, "configs": explicit, **context}
     selected.pop("observation_roots", None)  # Inspection's projects remain the writable fence scope.
@@ -320,6 +323,7 @@ def require_reset_launcher_dependencies_clear(
         return
     explicit, configs, watched = _observe_registrations(
         selections, home=home, environ=environ, replacing_launcher=host == "omp" and live_launcher,
+        mutating_directories=link is None,
     )
     watched.update(row["path"] for row in explicit)
     if any(path_contains(Path(name), target) for name in watched):

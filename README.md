@@ -155,7 +155,11 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 If the preview cannot determine whether a registration's launcher is present or absent, keep the registration. A matching ownership receipt alone does not establish that rollback can restore it safely.
 
+For OMP, check the effective agent directory for each selected session, including project `.env.local` settings. A missing launcher does not prove which registration to retire. If reset cannot establish the affected paths, keep the files and preview again with an unambiguous configuration.
+
 On macOS, use a private retirement vault without an extended ACL. Owner-only mode bits alone do not prove that the evidence or original copies are private. If the privacy check fails, preserve the existing vault; do not change its permissions to force retirement.
+
+On Windows, retirement must create each private backup or journal file with restricted access before writing any contents. A private vault alone is not enough: its access rules might not be inherited by new files.
 
 Rollback checks each registration's recorded launcher state. If a launcher was present, it must still be present. If it was missing, the path must still be vacant: rollback must not enable a newly arrived program. On a mismatch, leave the registration retired and keep the private evidence. Rollback does not reinstall the launcher.
 

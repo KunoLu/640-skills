@@ -1133,3 +1133,9 @@ python scripts/onboard.py recovery --phase apply \
 | 已完成清理后的历史验证 | Given 有受信的 rc.2 部署沿革和完整私有原件，但现场已无 `.trellis`；When 执行历史 verify；Then 分别报告候选缺失和其他资源的核验结果，不把缺失当作已授权清理的证明 |
 | 组合 reset 与并发回退 | Given 同一次 reset 已退役注册、尚未撤回启动器；When 另一进程请求回退；Then 不允许它在启动器撤回前恢复注册 |
 | 旧失败记录的恢复 | Given rc.2 升级失败记录声称发生写入，但缺少可归属的发布证据；When 恢复时发现同字节文件；Then 保留现场文件，不将其认作本次写入 |
+| 旧调和记录及其重试 | Given rc.2 的 `reconciled` 或 `skipped-complete` 记录只有匹配字节，没有可归属的发布证明；When 请求回退该项；Then 保留现场，不用状态名称代替发布证明 |
+| OMP 会话退役范围 | Given 选定会话的相对 agent 目录或项目 dotenv 使注册目标不明；When reset 将替换目录或退役已缺失的启动器注册；Then 不按启动 Onboard 的目录猜测目标，不改注册或受影响的 Skill |
+| OMP 空白目录覆盖 | Given 独立退役的 agent 目录覆盖值仅含空白；When 根据会话配置确定目标；Then 按未设置该变量处理，其余归属和确认要求不变 |
+| Windows 私有证据 | Given 私有 vault 的访问规则不向文件继承；When 退役创建备份或日志；Then 新文件本身必须先具备可验证的私有权限，否则不写入原件或日志内容 |
+| 目录恢复发布 | Given 前驱已在预检通过后变化；When 恢复准备发布新目录或替换目录；Then 在发布前重新核验，不能证明前驱状态时不发布 |
+| Caveman 原件保全 | Given 安装失败且暂存原目录内的文件已变化；When 回退安装；Then 不把已变目录移回有效路径，报告恢复失败并保留原件 |
