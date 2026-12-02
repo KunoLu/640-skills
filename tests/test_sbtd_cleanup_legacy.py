@@ -3554,6 +3554,8 @@ class RetirementArtifactTests(unittest.TestCase):
             failed = plan_reset_retirement(**options, confirm=preview["plan_id"])
         self.assertEqual((failed["status"], failed["writes"]), ("failed", False), failed)
         saved = Path(failed["plan_path"])
+        receipt = Path(failed["receipt_path"])
+        receipt_bytes = receipt.read_bytes()
         sealed_bytes = saved.read_bytes()
         reformatted = json.dumps(json.loads(sealed_bytes), indent=2).encode()
         saved.write_bytes(reformatted)
@@ -3562,10 +3564,19 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual(saved.read_bytes(), reformatted)
         self.assertEqual(config.read_bytes(), original)
         saved.write_bytes(sealed_bytes)
-        applied = plan_reset_retirement(**options, confirm=preview["plan_id"])
-        self.assertEqual((applied["status"], applied["writes"]), ("cleaned", True), applied)
+        refused = plan_reset_retirement(**options, confirm=preview["plan_id"])
+        self.assertEqual((refused["status"], refused["writes"]), ("blocked", False), refused)
+        self.assertIn("--cleanup-receipt", refused["reason"])
+        self.assertEqual(config.read_bytes(), original)
+
+        applied, code = self.fixture.apply(saved, preview["plan_id"], receipt)
+        self.assertEqual((code, applied["status"], applied["writes"]), (0, "cleaned", True), applied)
+        self.assertEqual(
+            applied["cleanup_legacy"]["receipt"]["payload"]["previous_receipt_id"], failed["receipt_id"],
+        )
         self.assertFalse(config.exists())
         self.assertEqual(saved.read_bytes(), sealed_bytes)
+        self.assertEqual(receipt.read_bytes(), receipt_bytes)
 
     def test_reset_after_rollback_requires_fresh_confirmation_and_rejects_old_journal(self):
         from onboard_contracts import ContractError
@@ -5187,6 +5198,7 @@ class RetirementArtifactTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX descendant mode fixture")
     def test_rollback_requires_original_directory_descendant_modes(self):
         from sbtd_cleanup_legacy import rollback_cleanup_legacy
+        from sbtd_migration_files import save_document
 
         fixture = self.fixture
         target = fixture.project / ".gitnexus"
@@ -5195,6 +5207,7 @@ class RetirementArtifactTests(unittest.TestCase):
         plan, plan_id = fixture.prepare()
         applied, code = fixture.apply(plan, plan_id)
         self.assertEqual((code, applied["status"]), (0, "cleaned"), applied)
+        self.assertFalse(target.exists())
         outcome = applied["cleanup_legacy"]
         receipt = Path(outcome["receipt_path"])
         payload = outcome["receipt"]["payload"]
@@ -5212,34 +5225,51 @@ class RetirementArtifactTests(unittest.TestCase):
                 member = backup / relative
                 self.assertEqual(member.stat().st_mode & 0o777, original)
                 member.chmod(widened)
-                self.assertEqual(snapshot(backup), row["before"])
-                refused, code = rollback(receipt)
-                self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
-                self.assertEqual(snapshot(fixture.project), retired)
-                self.assertFalse((fixture.skills / "trellis-workflow").exists())
-                member.chmod(original)
+                try:
+                    self.assertEqual(snapshot(backup), row["before"])
+                    refused, code = rollback(receipt)
+                    self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+                    self.assertEqual(stat.S_IMODE(member.stat().st_mode), widened)
+                    self.assertEqual(snapshot(fixture.project), retired)
+                    self.assertFalse((fixture.skills / "trellis-workflow").exists())
+                finally:
+                    member.chmod(original)
 
-        old_plan = fixture.vault / "cleanup-mode-only-plan.json"
         old_payload = json.loads(plan.read_bytes())["payload"]
-        for candidate in old_payload["projects"][0]["candidates"]:
-            candidate.pop("posix_tree_permissions_before", None)
-        _write_sealed(old_plan, old_payload, "plan_id")
-        old_id = hashlib.sha256(canonical_json_bytes(old_payload)).hexdigest()
-        old_owner_receipt = fixture.vault / "cleanup-mode-only-receipt.json"
+        candidate = next(item for item in old_payload["projects"][0]["candidates"] if item["path"] == str(target))
+        candidate.pop("posix_tree_permissions_before")
+        old_document = _seal_document(old_payload, "plan_id")
+        old_id = old_document["plan_id"]
+        old_plan = fixture.vault / f"cleanup-legacy-plan-{old_id}.json"
+        save_document(old_plan, old_document, private_root=fixture.vault, darwin_acl=True)
         old_owner_payload = _with_fixture_cleanup_backups(fixture.vault, payload, old_id)
-        _write_sealed(old_owner_receipt, old_owner_payload, "receipt_id")
+        old_owner_document = _seal_document(old_owner_payload, "receipt_id")
+        old_owner_receipt = fixture.vault / f"cleanup-legacy-receipt-{old_owner_document['receipt_id']}.json"
+        save_document(old_owner_receipt, old_owner_document, private_root=fixture.vault, darwin_acl=True)
         refused, code = rollback_cleanup_legacy(
             old_plan, confirm_cleanup=old_id, cleanup_receipt_path=old_owner_receipt, environ=fixture.environ,
         )
         self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
         self.assertIn("owner, group and mode", refused["reason"])
         self.assertEqual(snapshot(fixture.project), retired)
+        self.assertFalse((fixture.skills / "trellis-workflow").exists())
 
-        row.pop("descendant_modes_digest_before")
-        old_receipt = fixture.vault / "cleanup-without-descendant-modes.json"
-        _write_sealed(old_receipt, payload, "receipt_id")
-        refused, code = rollback(old_receipt)
+        incomplete_row = dict(row)
+        incomplete_row.pop("descendant_modes_digest_before")
+        # A linked successor tests missing mode evidence without failing the latest-receipt gate.
+        incomplete_document = _seal_document({
+            **payload,
+            "previous_receipt_id": outcome["receipt"]["receipt_id"],
+            "results": [incomplete_row if result is row else result for result in payload["results"]],
+        }, "receipt_id")
+        incomplete_receipt = fixture.vault / f"cleanup-legacy-receipt-{incomplete_document['receipt_id']}.json"
+        save_document(incomplete_receipt, incomplete_document, private_root=fixture.vault, darwin_acl=True)
+        try:
+            refused, code = rollback(incomplete_receipt)
+        finally:
+            incomplete_receipt.unlink()
         self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        self.assertIn("lacks bound descendant modes", refused["reason"])
         self.assertEqual(snapshot(fixture.project), retired)
         self.assertFalse((fixture.skills / "trellis-workflow").exists())
 

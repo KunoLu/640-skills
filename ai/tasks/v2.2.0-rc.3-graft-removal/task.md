@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T07:46:39.418321+08:00"
+updated_at: "2026-12-02T09:22:24.657042+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -337,3 +337,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T07:15:15.861568+08:00 | blocked | checking | 用户确认按一轮修复、一轮完整复审处理 c65f5f1 的全部 7 P1、5 P2。 | 保持原 PRD 与已批准兼容边界。候选 CI 全绿后只做一次同 SHA 完整内审。 |
 | 2026-12-02T07:15:28.241475+08:00 | checking | in-progress | OMP：开始 c65f5f1 有界返修。 | 审查原文 reports/omp-review-c65f5f1.txt；分别核对旧版契约、实际消费者和独立测试。 |
 | 2026-12-02T07:46:39.418321+08:00 | in-progress | checking | OMP：完成 c65f5f1 一轮修复，冻结候选；等待同 SHA 完整 CI 后一次原生完整内审。 | P1：组合 reset 持锁；reset 与 probe 拒绝未证实的相对 OMP 目录；Darwin 独立退役对凭证和备份读写前检查 ACL；旧失败行不得凭相同字节取得恢复权限。#6 由 rc.2 实际生产者与公开后继门核销：唯有 OMP 部署封存 graft-omp-mcp，Codex→OMP 后继拒绝 OMP 前驱，未扩权扫描。P2：回执以同计划前驱定序、限定范围的排除文件、TaskSync 过滤传输环境、普通 Git 不回退、移除 187 条过期权重。本机隔离集成 91 passed、3 skipped、69 subtests passed；10 组写入对照匹配；Ruff 未定义名检查通过；Darwin 五条 ACL 用例进入原生必跑。reports/unit-t3-c65-combined-20261202T074357.xml/md；本机结果不代替 CI、内外审或发布。 |
+| 2026-12-02T08:11:31.197536+08:00 | checking | blocked | OMP：024cbb5 完整 CI 未通过；按一轮约定停止，不启动完整内审。 | CI 46772963796：8/13。原生报告显示 3 个不同失败用例：reset 对同计划重试要求最新回执；开发者 reset 预览在 Linux 和 macOS 提前 blocked；目录后代模式回退先收到旧回执错误而未到达原断言。Linux 汇总随分片失败。Windows 全部分片与汇总成功。reports/ci-46772963796/ 保留四份原生分片和中文摘要。未判定为单纯夹具错误；无额外修复、未交 agy、未合入。 |
+| 2026-12-02T09:18:34.298156+08:00 | blocked | checking | 用户确认仅修 024cbb5 的三个 CI 失败，候选 13/13 后一次完整内审。 | CI 46772963796；归属、权限及回执检查不得放宽。 |
+| 2026-12-02T09:18:46.926495+08:00 | checking | in-progress | OMP：开始修复同计划重试、开发者预览及目录后代权限回退用例。 | 已对照四份原生分片与三个用例；仅在隔离夹具验证。 |
+| 2026-12-02T09:22:24.657042+08:00 | in-progress | checking | OMP：完成三个失败用例的修正和本机定点验证；冻结候选，等待同 SHA CI。 | 仅改两份测试：失败回执显式续作；隔离 Git 项目区分两名开发者的确认；旧权限凭证使用真实回执发现与链验证。生产归属、权限、回执检查不变。macOS 原生 pytest 7 passed、2 subtests passed，Ruff 未定义名检查通过。reports/unit-t3-three-ci-20261202T091940.xml/md。CI 13/13 后一次完整内审；未外审或合入。 |

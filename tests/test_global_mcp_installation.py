@@ -1694,16 +1694,41 @@ class GlobalRetirementTests(unittest.TestCase):
         original = self.set_server()
         project = self.root / "project"
         project.mkdir()
+        # Identity planning needs a verifiable checkout, even with the isolated CLI PATH.
+        git = shutil.which("git")
+        self.assertIsNotNone(git, "Git is required for the developer checkout fixture")
+        git = Path(git).resolve()
+        git_bin = git.parent
+        if os.name == "posix":
+            git_bin = Path(self.env["PATH"])
+            git_bin.mkdir()
+            (git_bin / "git").symlink_to(git)
+        self.env.update(PATH=str(git_bin), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(
+            [str(git), "-C", str(project), "init", "--quiet", "--template="],
+            env=self.env, capture_output=True, check=True, timeout=15,
+        )
         args = (*self.retirement_args(self.historical_result(self.config, "toml", "graft-mcp")),
                 "--projects-root", str(project), "--retirement-domain", "omp")
         code, plan = self.cli("plan", "--action", "reset", "--developer", "alice", *args)
         self.assertEqual(code, 0, plan)
+        (developer,) = plan["developerPlan"]["projects"]
+        self.assertEqual((developer["status"], developer["topology"], developer["name"]),
+                         ("planned", "non-linked", "alice"))
         confirmation = plan["graftRetirement"]["confirmationId"]
         self.assertIsNotNone(confirmation)
         code, refused = self.cli("reset", "--yes", "--confirm-retirement", confirmation,
                                  "--developer", "bob", *args)
-        self.assertEqual((code, refused["retirementResult"]["status"]), (2, "blocked"), refused)
+        (developer,) = refused["developerPlan"]["projects"]
+        self.assertEqual((developer["status"], developer["topology"], developer["name"]),
+                         ("planned", "non-linked", "bob"))
+        bob_confirmation = refused["graftRetirement"]["confirmationId"]
+        self.assertIsNotNone(bob_confirmation)
+        self.assertNotEqual(bob_confirmation, confirmation)
+        result = refused["retirementResult"]
+        self.assertEqual((code, result["status"], result["writes"]), (2, "blocked", False), refused)
         self.assertEqual(self.config.read_bytes(), original)
+        self.assertTrue(self.launcher.is_file())
         self.assertFalse((project / ".sbtd/developer").exists())
 
     def test_reset_refuses_vault_inside_case_alias_of_replaced_skill(self):
