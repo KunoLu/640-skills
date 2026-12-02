@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-02T20:17:12.082985+08:00"
+updated_at: "2026-12-02T21:48:55.784036+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -363,3 +363,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-02T19:53:09.016347+08:00 | blocked | checking | 用户确认一轮修复、一轮完整复审，处理 3628c73 复审中所有未关闭的 P2。 | reports/omp-review-3628c73.txt：直接操作指引一项、产品重开或部分开放三项、另列十一项，共十五项。 |
 | 2026-12-02T19:53:22.112664+08:00 | checking | in-progress | OMP：开始十五项 P2 的有界返修。 | 保持原有关闭项、信任和授权边界；本机隔离验证、精确候选 CI 13/13 后仅一次完整内审。 |
 | 2026-12-02T20:17:12.082985+08:00 | in-progress | checking | OMP：完成 3628c73 复审中十五项 P2 的有界返修及本机回归，冻结候选。 | 改进 OMP 初次镜像、域别名、回执与调和、退役/升级范围、原件保全提示、Git 选择、对照器与操作手册；未放宽原有写权限。本机 pytest 85 passed、7 skipped、114 subtests passed；Ruff、Bash/Pwsh 语法、init/reset 图和直接入口顺序检查通过。工作区十组写入对照匹配；发现 Linux 3012、macOS 911、Windows 700，不替代原生结果。reports/unit-t3-362-open-20261202T201113.xml/md；候选同 SHA 13/13 后一次内审。 |
+| 2026-12-02T20:44:57.712070+08:00 | checking | blocked | OMP：de4a654 完整 CI 未通过；按本轮约定停止，未启动完整内审。 | CI 46879591984 attempt 1：8/13。Linux 第 2 分片的对照路径用例先在 rc.2 tag 解析失败（128）；Windows 第 2 分片的回退 ACL 前置 PowerShell 超时 12 秒；第 4 分片独立升级子进程超时 30 秒。两个汇总 job 连带失败。报告在 reports/ci-46879591984/；同一 SHA 四读十写匹配。十五项修复未核销；未自动重跑、追加修复或外审合入。 |
+| 2026-12-02T21:39:44.036102+08:00 | blocked | checking | 用户确认仅处理 de4a654 的三个失败，权限与锁检查不放宽。 | CI 46879591984：Linux 2 与 Windows 2/4，完整新 SHA CI 13/13 后一次内审。 |
+| 2026-12-02T21:39:57.010507+08:00 | checking | in-progress | OMP：开始处理对照器临时路径拒绝及两项 Windows 原生超时。 | 保留独立归档验证、原生 ACL 取证与真实跨进程写锁、独立计划成功断言；不操作真实宿主。 |
+| 2026-12-02T21:48:55.784036+08:00 | in-progress | checking | OMP：完成 de4a654 三个原生失败的限定返修，冻结候选等待同 SHA CI。 | 写入对照先拒绝歧义临时路径，未放宽 rc.2 归档验证；Windows 夹具以 Win32 写入并重新读取真实 DACL，保留 deny 与回退拒绝断言；独立升级沿用已存在的小运行时夹具，保留跨进程竞争、独立计划完成、同计划忙及 30 秒期限。未改生产代码。macOS pytest 22 passed、18 skipped、32 subtests passed；Ruff 通过，Linux 3012 与 Windows 700 发现项中包含三个目标用例。reports/unit-t3-three-native-20261202T214746.xml/md。新 SHA 13/13 后一次内审，未外审或合入。 |

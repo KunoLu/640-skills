@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import io
 import json
@@ -15,6 +16,8 @@ import tempfile
 import unittest
 from codecs import BOM_UTF8
 from contextlib import redirect_stdout
+from ctypes import wintypes as w
+from functools import cache
 from pathlib import Path
 from unittest.mock import patch
 
@@ -145,37 +148,100 @@ def released_codex_hooks_bytes(document: dict) -> bytes:
     return (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
+@cache
+def _native_acl_witness_api():
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    pointer = ctypes.c_void_p
+    out = ctypes.POINTER(pointer)
+
+    def bind(name, result, *args):
+        function = getattr(security, name)
+        function.restype = result
+        function.argtypes = args
+
+    bind("GetTokenInformation", w.BOOL, w.HANDLE, ctypes.c_int, pointer, w.DWORD, w.LPDWORD)
+    bind("ConvertSidToStringSidW", w.BOOL, pointer, out)
+    bind("ConvertStringSecurityDescriptorToSecurityDescriptorW", w.BOOL, w.LPCWSTR, w.DWORD, out, w.LPDWORD)
+    bind("GetSecurityDescriptorDacl", w.BOOL, pointer, w.LPBOOL, out, w.LPBOOL)
+    bind("SetNamedSecurityInfoW", w.DWORD, w.LPWSTR, ctypes.c_int, w.DWORD, pointer, pointer, pointer, pointer)
+    bind("GetNamedSecurityInfoW", w.DWORD, w.LPCWSTR, ctypes.c_int, w.DWORD, out, out, out, out, out)
+    bind("ConvertSecurityDescriptorToStringSecurityDescriptorW", w.BOOL, pointer, w.DWORD, w.DWORD, out, w.LPDWORD)
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.argtypes = (pointer,)
+    free.restype = pointer
+    return security, free
+
+
+def _set_native_fixture_dacl(path: str, world_rights: str, security, free) -> None:
+    # FileSystemAccessRule includes SYNCHRONIZE in allow ACEs.
+    mask = {"ReadAttributes": 0x80, "ReadData": 0x1, "ReadPermissions": 0x20000}[world_rights] | 0x100000
+    token = ctypes.c_void_p(-6)  # GetCurrentThreadEffectiveToken(), no handle to close.
+    length = w.DWORD()
+    security.GetTokenInformation(token, 1, None, 0, ctypes.byref(length))  # TokenUser
+    if not length.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    user = ctypes.create_string_buffer(length.value)
+    if not security.GetTokenInformation(token, 1, user, length.value, ctypes.byref(length)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    # TOKEN_USER starts with its SID pointer.
+    sid = ctypes.c_void_p()
+    if not security.ConvertSidToStringSidW(ctypes.c_void_p.from_buffer(user), ctypes.byref(sid)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # Deny Guests WriteAttributes; allow the test user full control and Everyone the selected rights.
+        sddl = f"D:P(D;;0x100;;;BG)(A;;FA;;;{ctypes.wstring_at(sid)})(A;;0x{mask:x};;;WD)"
+    finally:
+        free(sid)
+
+    descriptor = ctypes.c_void_p()
+    if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        dacl = ctypes.c_void_p()
+        present, defaulted = w.BOOL(), w.BOOL()
+        if not security.GetSecurityDescriptorDacl(
+            descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not dacl.value:
+            raise AssertionError("Windows ACL fixture did not produce a DACL")
+        # Replace only the protected DACL; leave owner and group untouched.
+        status = security.SetNamedSecurityInfoW(path, 1, 0x80000004, None, None, dacl, None)
+        if status:
+            raise ctypes.WinError(status)
+    finally:
+        free(descriptor)
+
+
 def native_file_acl(path: Path, *, world_rights: str = "") -> str:
-    """Independent PowerShell Win32 oracle; never print the fixture descriptor."""
-    script = """
-$ErrorActionPreference = 'Stop'
-$path = $env:SBTD_ACL_PATH
-$acl = Get-Acl -LiteralPath $path
-if ($env:SBTD_ACL_WORLD_RIGHTS) {
-    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $world = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
-    $guests = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
-    $rule = [System.Security.AccessControl.FileSystemAccessRule]
-    $rights = [Enum]::Parse([System.Security.AccessControl.FileSystemRights], $env:SBTD_ACL_WORLD_RIGHTS)
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetAccessRule($rule::new($me, 'FullControl', 'Allow'))
-    $acl.SetAccessRule($rule::new($world, $rights, 'Allow'))
-    $acl.SetAccessRule($rule::new($guests, 'WriteAttributes', 'Deny'))
-    Set-Acl -LiteralPath $path -AclObject $acl
-    $acl = Get-Acl -LiteralPath $path
-}
-$sections = [System.Security.AccessControl.AccessControlSections]'Owner, Group, Access'
-[Console]::Out.Write($acl.GetSecurityDescriptorSddlForm($sections))
-"""
-    command = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    result = subprocess.run(
-        [str(command), "-NoProfile", "-NonInteractive", "-Command", script],
-        env={**os.environ, "SBTD_ACL_PATH": str(path), "SBTD_ACL_WORLD_RIGHTS": world_rights},
-        capture_output=True, text=True, timeout=12,
-    )
-    if result.returncode or not result.stdout.startswith("O:") or "G:" not in result.stdout or "D:" not in result.stdout:
-        raise AssertionError("Windows ACL witness setup or readback failed")
-    return result.stdout
+    """Independent Win32 fixture readback, without a PowerShell launch or production helpers."""
+    security, free = _native_acl_witness_api()
+    name = str(path)
+    if world_rights:
+        _set_native_fixture_dacl(name, world_rights, security, free)
+
+    sections = 0x7  # Owner, group and DACL.
+    descriptor, text = ctypes.c_void_p(), ctypes.c_void_p()
+    status = security.GetNamedSecurityInfoW(name, 1, sections, None, None, None, None, ctypes.byref(descriptor))
+    if status:
+        raise ctypes.WinError(status)
+    try:
+        if not security.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, sections, ctypes.byref(text), None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        free(descriptor)
+    try:
+        sddl = ctypes.wstring_at(text)
+    finally:
+        free(text)
+    if not sddl.startswith("O:") or "G:" not in sddl or "D:" not in sddl:
+        raise AssertionError("Windows ACL witness readback lacked owner, group or DACL")
+    if world_rights and "D:P" not in sddl:
+        raise AssertionError("Windows ACL fixture DACL is not protected")
+    return sddl
 
 
 def _result(target: str, owner: str, selector: str, before: dict, after: dict, backup=None):

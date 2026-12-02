@@ -141,11 +141,11 @@ class WriteCaptureBoundaryTests(unittest.TestCase):
             scratch = root / f"tmp{os.pathsep}split"
             scratch.mkdir()
             output = root / "results"
-            with mock.patch.object(tempfile, "tempdir", str(scratch)):
+            # No repository or release tags: path refusal must not depend on Git.
+            with mock.patch.object(tempfile, "tempdir", str(scratch)), mock.patch.object(write_capture, "ROOT", root):
                 with self.assertRaisesRegex(ValueError, "cannot be represented as one PATH entry"):
                     write_capture.write_parity(output, None)
-            self.assertFalse((output / "rc2").exists())
-            self.assertFalse((output / "rc3").exists())
+            self.assertFalse(output.exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX write capture")
     def test_top_level_writes_and_unexpected_private_evidence_cannot_be_ignored(self):

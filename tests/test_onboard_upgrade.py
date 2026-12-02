@@ -713,9 +713,16 @@ class UpgradeCliTests(unittest.TestCase):
 
     def test_retry_and_recovery_share_one_writer_through_receipt_publication(self):
         import sbtd_upgrade
+        from tests.test_sbtd_upgrade_inventory import build_runtime_package
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
+            # Keep the real executor and staging checks without unrelated Skill payloads.
+            package = build_runtime_package(root)
+            cli = package / "scripts/onboard.py"
+            self.enterContext(
+                mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package)
+            )
             vault = require_private_directory(root / "vault", create=True)
 
             def prepare(name):
@@ -723,6 +730,7 @@ class UpgradeCliTests(unittest.TestCase):
                 target.parent.mkdir()
                 plan = sbtd_upgrade.plan_upgrade(
                     {"schema_version": 1, "agents_targets": [str(target)]}, vault,
+                    package_root=package,
                 )
                 path = root / f"{name}.json"
                 path.write_text(json.dumps(plan), encoding="utf-8")
@@ -733,7 +741,7 @@ class UpgradeCliTests(unittest.TestCase):
 
             def invoke(args, code=0, reason=None):
                 result = subprocess.run(
-                    [sys.executable, "-B", str(CLI), *args, "--json"],
+                    [sys.executable, "-B", str(cli), *args, "--json"],
                     cwd=root, capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)

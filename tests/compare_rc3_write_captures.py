@@ -808,21 +808,21 @@ def write_parity(output, candidate_ref):
     require(os.name == "posix" and hasattr(tarfile, "data_filter"), "requires POSIX and Python's safe tar data filter")
     output = output.parent.resolve(strict=True) / output.name
     require(not output.is_relative_to(ROOT / PACKAGE), "capture output cannot be inside the candidate package")
-    output.mkdir(mode=0o700)
-    git = native_git()
-    commit, old_tree, new_tree = archive_revisions(git, candidate_ref)
-    released_ignore = local_git(git, "show", f"{RC2}:{PACKAGE}/{PROJECT_IGNORE}")
-    (output / "sources.json").write_bytes(encode({"rc2": RC2, "candidateCommit": commit,
-        "candidateSource": "git archive" if candidate_ref else "tracked and unignored worktree files",
-        "rc2PackageTree": old_tree, "candidatePackageTree": new_tree,
-        "nativeGit": str(git), "python": sys.executable}, indent=2) + b"\n")
-    old = {}
     with tempfile.TemporaryDirectory(prefix="sbtd-parity-write-") as temporary:
         base = Path(temporary).resolve()
         search, work, package = (base / name for name in ("bin", "fixture", PACKAGE))
         require(os.pathsep not in str(search), "scratch path cannot be represented as one PATH entry")
         require(not output.is_relative_to(base) and not base.is_relative_to(output),
                 "capture output must be outside the measured scratch tree")
+        git = native_git()
+        commit, old_tree, new_tree = archive_revisions(git, candidate_ref)
+        released_ignore = local_git(git, "show", f"{RC2}:{PACKAGE}/{PROJECT_IGNORE}")
+        output.mkdir(mode=0o700)
+        (output / "sources.json").write_bytes(encode({"rc2": RC2, "candidateCommit": commit,
+            "candidateSource": "git archive" if candidate_ref else "tracked and unignored worktree files",
+            "rc2PackageTree": old_tree, "candidatePackageTree": new_tree,
+            "nativeGit": str(git), "python": sys.executable}, indent=2) + b"\n")
+        old = {}
         search.mkdir()
         (search / "git").symlink_to(git)
         git_link = search / "git"
