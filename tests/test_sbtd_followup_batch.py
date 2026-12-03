@@ -135,8 +135,16 @@ class FollowupMigration:
         self.vault = base / "vault"
         self.evidence = base / "evidence"
         self.followup_evidence = base / "followup-evidence"
-        for path in (self.home, self.vault, self.evidence, self.followup_evidence):
-            path.mkdir(mode=0o700)
+        private_dirs = (self.home, self.vault, self.evidence, self.followup_evidence)
+        if os.name == "nt":
+            from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+
+            with _windows_private_creation() as (attributes, _):
+                for path in private_dirs:
+                    _windows_create_private_directory(path, attributes)
+        else:
+            for path in private_dirs:
+                path.mkdir(mode=0o700)
         self.environment = {
             "HOME": str(self.home),
             "USERPROFILE": str(self.home),

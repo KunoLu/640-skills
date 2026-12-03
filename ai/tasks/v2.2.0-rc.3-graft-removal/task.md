@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T16:48:44.530161+08:00"
+updated_at: "2026-12-03T17:24:29.494171+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -397,3 +397,5 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T16:47:12.440880+08:00 | blocked | checking | OMP：用户批准仅修原包保全测试的 Windows 私有目录夹具，保留两个子分支和全部校验。 | ci-47054673592/validation.md，候选 698c89d 的失败在建夹具而非撤回或处置。 |
 | 2026-12-03T16:47:27.318358+08:00 | checking | in-progress | OMP：复用既有隔离夹具私有目录，开始针对性验收。 | 不改运行时代码、权限、归属、回执或 CI 选择；strict 模式不变。 |
 | 2026-12-03T16:48:44.530161+08:00 | in-progress | checking | OMP：仅原包保全测试切换到既有 NTFS 私有根夹具；开始精确候选原生 CI。 | unit-t3-windows-vault-fixture-20261203T164801.xml：本机 macOS 1 方法和 withdrawal/disposal 两个子分支通过；Windows 方法仍为 selected + required，Ruff 通过。Windows 原生结论及内审待回。 |
+| 2026-12-03T17:24:03.050546+08:00 | checking | in-progress | OMP：af7ba1c 原生 11/13。只给父目录私有 DACL 不足；原用例在同一夹具构造的 vault 处拒绝。继续同一夹具修正。 | ci-47069963838/validation.md；该轮未启动内审，生产代码及断言保持。 |
+| 2026-12-03T17:24:29.494171+08:00 | in-progress | checking | OMP：FollowupMigration 在 Windows 创建 home、vault 和两个 evidence 目录时直接提供受保护 DACL。等待原生验证。 | unit-t3-windows-vault-explicit-20261203T172304.xml：本机 2 方法和 2 子分支通过，Ruff 通过。 |
