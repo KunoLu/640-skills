@@ -1512,7 +1512,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
             def create_with_acl(path, flags, *args, **options):
                 fd = open_file(path, flags, *args, **options)
-                if path == backup and flags & os.O_EXCL:
+                if flags & os.O_EXCL and backup.exists() and os.path.samestat(os.fstat(fd), backup.stat()):
                     duplicate = os.dup(fd)
                     self.addCleanup(os.close, duplicate)
                     observed.append(duplicate)
