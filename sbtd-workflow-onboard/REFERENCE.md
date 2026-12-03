@@ -808,6 +808,12 @@ Upgrade apply, retry and recovery share a writer lock for the same private plan 
 
 If recovery stops after staging, keep its private receipt and any retained originals. A matching file, matching permissions, or an absent destination is not proof that the interrupted attempt performed the restore or removal. Retry with the same approved plan and `--recovery-receipt`; if that attempt's publication cannot be verified, preserve the evidence for manual reconciliation.
 
+When a replacement or v2 directory cleanup retains a whole withdrawn tree, keep that tree, the backup named in the receipt, and the private record that locates the tree. They serve different purposes. The locator describes intended custody; its existence does not prove the move completed. A retained tree is not a substitute input for automatic recovery. If the named backup or its permission evidence is missing, stop and reconcile the complete tree and its identity against the approved operation. Do not overwrite a new occupant or delete either copy to force a retry.
+
+For a guarded package replacement, look beside the receipt's backup for `<backup-name>.withdrawn/binding.json`. On the same volume, its holder contains `original`; with an external vault, the locator identifies a private holder on the target volume. For direct v2 directory cleanup, check `original-custody.json` beside `original`. If canonical evidence is missing, the custodian must reconcile the locator, native identities, full contents and permission evidence before attempting the existing recovery procedure. An occupied or uncertain path is not permission to overwrite it. Repeated attempts are not a cleanup mechanism; disposition of retained data needs separate approval.
+
+If the backup vault is on another volume, the target-volume holder must not expose the old contents to version control. Where a checkout boundary prevents safe local placement, stop before withdrawal. Do not edit ignore rules or use Git administration directories to force the operation; choose a suitable private vault on the target volume and produce a fresh plan.
+
 Upgrade retirement uses the [upgrade recovery](#upgrade-alignment) plan and its confirmed recovery apply, not a standalone cleanup receipt. To request an initial migration deployment, select `--deployment-mode init` (or `init-projects`) and `--deployment-platform codex` (or `omp`) during `migration --phase plan`. Review and save that manifest, then perform the approved migration apply. Invoke the matching sealed mode with the same project roots, its apply receipt and a new private evidence output:
 
 ```bash
@@ -1183,3 +1189,10 @@ python scripts/onboard.py recovery --phase apply \
 | 原生退役的最后凭据 | Given 独立退役意图、升级原件或所需 Windows 权限副本不再完整；When 操作即将发布或处置最后原件；Then 停止并保全可恢复对象，不为未完成的写入签发成功回执 |
 | 显式观测域与 reset | Given 操作者明确选择一个配置域但没有可撤回的启动器或回执；When reset 的写入覆盖该域；Then 拒绝覆盖，不把观测授权扩大为写授权 |
 | Windows OMP 探测副本 | Given 启动隔离探测需复制 Skill；When 不能证明实际目标目录链和已打开目标文件的 DACL；Then 拒绝复制内容，不启动此次探测 |
+| handoff 与继承的大小写设置 | Given 仓库自身不能确定 Git 的有效大小写设置；When 核验私有 handoff；Then 不依赖用户排除文件，不把只在一种可能设置下成立的规则当作保护 |
+| 部署与升级的原包 | Given 替换 Onboard 或含启动器的 Skill 需要完整原包；When 备份在撤回后或处理后续成员时失去可用性；Then 不得丢失最后一份完整可核验的原包，不凭部分树声明可恢复 |
+| 独立退役与完成见证 | Given 注册即将撤回或替换；When 持久意图、原件或完成记录不能绑定；Then 保全原件以及已经测得的真实见证，不把未完成的操作写成成功 |
+| 主平台域与显式域 | Given `init` 修复或 `reset` 的写入可能覆盖已选域中的有效注册；When 预览或即将写入；Then 重新核验相关域，拒绝覆盖，未选域不获写授权 |
+| 升级源与首次 OMP 安装 | Given 旧流程源仅支持只读检查，或首次安装已绑定的父目录发生变化；When 请求升级写入或继续安装 Skill 与规则；Then 不向旧引擎或替代目录写入，独立的只读检查不因此获得写权限 |
+| 厂商卸载最后一次核验 | Given Windows 正在核验现场，或 Linux 独立清理正在核验备份；When 保留资产的授权或现场文件发生变化；Then 不启动厂商卸载，保留变化后的现场及原件 |
+| Darwin 升级及 v2 目录清理 | Given 即将发布退役编辑或移除文件、目录；When 备份及必要原生权限证明无法覆盖最终变更；Then 不丢弃仍可恢复的原件，不为未完成的变更签发成功回执 |

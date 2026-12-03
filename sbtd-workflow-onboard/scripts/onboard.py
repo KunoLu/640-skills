@@ -36,6 +36,7 @@ if __name__ == "__main__":
 
 if TYPE_CHECKING:
     from sbtd_identity import IdentityResult
+    from sbtd_installer_omp import RulesMirrorPlan
 from onboard_arguments import (
     SingleValueAction,
     WorkflowArgumentParser,
@@ -2775,13 +2776,17 @@ def missing_file_lines(source_text: str, target_text: str) -> list[str]:
     return missing_lines
 
 
-def ensure_file_contains(source: Path, target: Path) -> str:
+def ensure_file_contains(
+    source: Path, target: Path, *, before_write: Callable[[Path], None] | None = None,
+) -> str:
     source_text = source.read_text(encoding="utf-8")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.exists():
         if not source_text.endswith("\n"):
             source_text += "\n"
+        if before_write is not None:
+            before_write(target)
         target.write_text(source_text, encoding="utf-8")
         return "created"
 
@@ -2793,6 +2798,8 @@ def ensure_file_contains(source: Path, target: Path) -> str:
     prefix = "" if not existing or existing.endswith("\n") else "\n"
     separator = "\n" if existing.strip() else ""
     addition = "\n".join(missing_lines) + "\n"
+    if before_write is not None:
+        before_write(target)
     target.write_text(
         f"{existing}{prefix}{separator}{addition}",
         encoding="utf-8",
@@ -2826,11 +2833,33 @@ def _publish_rules_file(staged: Path, target: Path, flags: int) -> None:
 
 
 def copy_operation(
-    operation: Operation, *, reset: _ResetSkillCommit | None = None,
+    operation: Operation, *, reset: _ResetSkillCommit | None = None, omp_rules: RulesMirrorPlan | None = None,
 ) -> str:
     if operation.same_location:
         return "skipped-same-location"
     sealed_states = reset.sealed_states if reset is not None else None
+    if omp_rules is not None:
+        # Every target in the approved first-run tree was absent. Never
+        # back up, skip as already valid, or withdraw a new occupant there.
+        target = operation.target
+        directory = operation.kind == "dir"
+
+        def prepare(staged: Path) -> None:
+            if directory:
+                shutil.copytree(operation.source, staged)
+            else:
+                shutil.copy2(operation.source, staged)
+
+        def authorize() -> None:
+            if reset is not None:
+                if not directory:
+                    _require_project_agents_clear(target, reset.project_rules)
+                reset.require_observation_clear(target)
+            if directory and sealed_states is not None:
+                _require_reset_skill_state(target, sealed_states)
+
+        omp_rules.publish_setup(target, prepare, authorize, directory=directory)
+        return "copied"
     if (
         operation.kind == "dir"
         and operation.skip_when_valid
@@ -2859,9 +2888,9 @@ def copy_operation(
                     flags = operation.source.lstat().st_flags
             else:
                 shutil.copy2(operation.source, staged)
+            _require_project_agents_clear(target, project_rules)
             if reset is not None:
                 reset.require_observation_clear(target)
-            _require_project_agents_clear(target, project_rules)
             if not same_directory(target.parent.resolve(), anchor):
                 raise _ResetSkillStateChanged("the rules parent changed before publication")
             # The backup vacated this name. Never overwrite a new occupant.
@@ -2869,7 +2898,9 @@ def copy_operation(
         return "copied"
     operation.target.parent.mkdir(parents=True, exist_ok=True)
     if operation.kind == "ensure-file-block":
-        return ensure_file_contains(operation.source, operation.target)
+        return ensure_file_contains(
+            operation.source, operation.target, before_write=reset.require_observation_clear if reset else None,
+        )
     # An absent target must still use exclusive creation; the withdrawal
     # callback rechecks sealed existing targets after observing dependencies.
     expected = sealed_states.get(str(operation.target)) if sealed_states is not None else None
@@ -2886,6 +2917,8 @@ def copy_operation(
         action = "overwritten-without-backup"
     else:
         action = "copied"
+        if reset is not None:
+            reset.require_observation_clear(operation.target)
     shutil.copytree(operation.source, operation.target)
     return action
 
@@ -4033,11 +4066,15 @@ def _external_prepare_cleanup_state(
 
 
 def stage_external_skills(
-    selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path
+    selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, *, fresh_root: bool = False,
 ) -> Path:
     target_dir = _external_directory_path(target_dir, allow_absent=True)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".sbtd-external-staging-", dir=target_dir))
+    if fresh_root:
+        target_dir.mkdir()
+        staging = target_dir
+    else:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".sbtd-external-staging-", dir=target_dir))
     identity: os.stat_result | None = None
     copied: dict[str, os.stat_result] = {}
     writing_notices: str | None = None
@@ -4073,7 +4110,7 @@ def stage_external_skills(
         if (
             expected is None
             or identity is None
-            or not _cleanup_external_path(staging, expected, target_dir, identity)
+            or not _cleanup_external_path(staging, expected, staging.parent, identity)
         ):
             raise ExternalCleanupError(exc, staging) from exc
         raise
@@ -4145,6 +4182,23 @@ class _ResetSkillStateChanged(RuntimeError):
     pass
 
 
+def _external_commit_result(
+    name: str, target: Path, source_info: dict[str, object], *, existed: bool,
+) -> dict[str, object]:
+    return {
+        "name": name,
+        "repo": source_info["repo"],
+        "target": str(target),
+        "status": "replaced" if existed else "installed",
+        "phase": "commit",
+        "replacedExisting": existed,
+        "sourceUsed": source_info["sourceUsed"],
+        "sourceRevision": source_info["sourceRevision"],
+        "stableSet": source_info.get("stableSet"),
+        "fallbackReason": source_info.get("fallbackReason"),
+    }
+
+
 @dataclass(frozen=True)
 class _ResetSkillCommit:
     check_registrations: Callable[[Path], None]
@@ -4152,23 +4206,30 @@ class _ResetSkillCommit:
     project_rules: tuple[Path, ...] = ()
     ordinary_skill_links: frozenset[str] = frozenset()
     launcher_bindings: tuple[dict[str, object], ...] = ()
-    check_observation_overlap: Callable[[Path], None] | None = None
+    check_observation_overlap: Callable[..., None] | None = None
 
-    def require_observation_clear(self, target: Path) -> None:
-        if self.check_observation_overlap is not None:
-            self.check_observation_overlap(target)
+    def require_observation_clear(self, *targets: Path) -> None:
+        if self.check_observation_overlap is None:
+            return
+        from onboard_contracts import ContractError
+
+        try:
+            self.check_observation_overlap(*targets)
+        except (ContractError, OSError, RuntimeError, ValueError) as exc:
+            reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
+            raise _ResetSkillStateChanged(reason) from exc
 
     def require_clear(self, target: Path) -> None:
         from onboard_contracts import ContractError
 
         try:
-            self.require_observation_clear(target)
             self.check_registrations(target)
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
         if self.sealed_states is not None:
             _require_reset_skill_state(target, self.sealed_states)
+        self.require_observation_clear(target)
 
 
 def _require_project_agents_clear(target: Path, project_rules: tuple[Path, ...]) -> bool:
@@ -4405,6 +4466,8 @@ def _commit_external_skills(
             before = snapshot(staging / name)
             if before["type"] != "directory":
                 raise RuntimeError(f"staged External Skill is not a real directory: {staging / name}")
+            if reset is not None:
+                reset.require_observation_clear(target)
             try:
                 _publish_external_stage(staging / name, target)
             except ExternalCleanupError:
@@ -4415,20 +4478,7 @@ def _commit_external_skills(
             committed[target] = (before, identity)
             if not os.path.samestat(identity, target.lstat()):
                 raise RuntimeError(f"published External Skill changed: {target}")
-            source_info = resolved[name]
-            result = {
-                "name": name,
-                "repo": source_info["repo"],
-                "target": str(target),
-                "status": "replaced" if existed[name] else "installed",
-                "phase": "commit",
-                "replacedExisting": existed[name],
-                "sourceUsed": source_info["sourceUsed"],
-                "sourceRevision": source_info["sourceRevision"],
-                "stableSet": source_info.get("stableSet"),
-                "fallbackReason": source_info.get("fallbackReason"),
-            }
-            results.append(result)
+            results.append(_external_commit_result(name, target, resolved[name], existed=existed[name]))
 
         for legacy_name in legacy_names:
             if target_dir / legacy_name in moved:
@@ -4780,6 +4830,7 @@ def execute_external_skill_install(
     workspace: tempfile.TemporaryDirectory[str] | None = None
     transaction: dict[str, object]
     retained: list[str] = []
+    outcome_unknown = False
     try:
         targets = [target_dir / name for name in (*selected, *external_transaction_aliases(selected))]
         check_skill_replacement_targets(targets)
@@ -4789,16 +4840,39 @@ def execute_external_skill_install(
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
         omp_rules = getattr(args, "_installer_omp_rules", None)
-        if omp_rules is not None:
-            if str(target_dir) != omp_rules.skills_root:
-                from sbtd_installer_omp import RulesScopeChanged
+        if omp_rules is not None and str(target_dir) != omp_rules.skills_root:
+            from sbtd_installer_omp import RulesScopeChanged
 
-                raise RulesScopeChanged
-            omp_rules.prepare_setup_parent(target_dir)
-        staging = stage_external_skills(selected, resolved, target_dir)
-        results, transaction = commit_external_skill_transaction(
-            selected, resolved, target_dir, staging, reset=reset,
-        )
+            raise RulesScopeChanged
+        if omp_rules is not None and omp_rules.covers_setup_target(target_dir):
+            from sbtd_installer_omp import RulesScopeChanged
+
+            def prepare(staged: Path) -> None:
+                stage_external_skills(selected, resolved, staged, fresh_root=True)
+
+            def authorize() -> None:
+                if reset is not None:
+                    for target in targets:
+                        reset.require_observation_clear(target)
+                    if reset.sealed_states is not None:
+                        for path in reset.sealed_states:
+                            _require_reset_skill_state(Path(path), reset.sealed_states)
+
+            try:
+                omp_rules.publish_setup(target_dir, prepare, authorize, directory=True)
+            except RulesScopeChanged as error:
+                outcome_unknown = error.published
+                raise
+            results = [
+                _external_commit_result(name, target_dir / name, resolved[name], existed=False)
+                for name in selected
+            ]
+            transaction = {"status": "committed", "rolledBack": False, "rollbackErrors": [], "rollbackPath": None}
+        else:
+            staging = stage_external_skills(selected, resolved, target_dir)
+            results, transaction = commit_external_skill_transaction(
+                selected, resolved, target_dir, staging, reset=reset,
+            )
     except Exception as exc:  # noqa: BLE001 - commit handles its own mutation failures.
         results = [
             {"name": name, "repo": EXTERNAL_SKILL_SOURCES[name]["repo"],
@@ -4807,7 +4881,7 @@ def execute_external_skill_install(
             for name in selected
         ]
         transaction = {
-            "status": "aborted-before-commit", "rolledBack": False,
+            "status": "outcome-unknown" if outcome_unknown else "aborted-before-commit", "rolledBack": False,
             "rollbackErrors": [], "rollbackPath": None,
         }
         if isinstance(exc, ExternalCleanupError):
@@ -5360,6 +5434,8 @@ def install_required_external_skills(
     args: argparse.Namespace, *, overwrite: bool = False,
     target_dir: Path | None = None, reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object] | None:
+    omp_rules = getattr(args, "_installer_omp_rules", None)
+    first_run = omp_rules is not None and omp_rules.covers_setup_target(Path(omp_rules.skills_root))
     if overwrite:
         selected = list(EXTERNAL_SKILL_SOURCES)
         if not args.json:
@@ -5368,7 +5444,7 @@ def install_required_external_skills(
                 + ", ".join(selected)
             )
     else:
-        selected = missing_required_external_skills(args)
+        selected = list(EXTERNAL_SKILL_SOURCES) if first_run else missing_required_external_skills(args)
         if not selected:
             return None
         if not args.json:
@@ -5386,7 +5462,7 @@ def install_required_external_skills(
         yes=True,
         json=args.json,
         expand_dependencies=overwrite,
-        _installer_omp_rules=getattr(args, "_installer_omp_rules", None),
+        _installer_omp_rules=omp_rules,
     )
     selected = parse_skill_names(install_args)
     if target_dir is None:
@@ -6241,6 +6317,8 @@ def _install_caveman_payload_staged(
                 for source, expected in candidates.items():
                     target = global_skills_dir / source.name
                     _require_caveman_entry_state(source, expected)
+                    if reset is not None:
+                        reset.require_observation_clear(target)
                     _publish_external_stage(source, target)
                     published[target] = expected
                     _require_caveman_entry_state(target, expected)
@@ -7848,7 +7926,7 @@ def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> 
 
 # Advertise the current mutation guards to the root installers, not to old plans.
 INSTALLER_WRITE_CONTRACT = 1
-INSTALLER_OMP_WRITE_CONTRACT = 2
+INSTALLER_OMP_WRITE_CONTRACT = 3
 
 
 def installer_setup_preflight(action: str, argv: list[str]) -> int:
@@ -7909,6 +7987,7 @@ def installer_mcp_scope_preflight(menu_target: str, argv: list[str]) -> int:
 
 def installer_omp_setup(menu_target: str, argv: list[str]) -> int:
     """Run confirmed setup with the same first-run mirror that was displayed."""
+    from onboard_contracts import ContractError
     from sbtd_installer_omp import RulesMirrorPlan, RulesScopeChanged
 
     action, token, *options = argv
@@ -7931,6 +8010,11 @@ def installer_omp_setup(menu_target: str, argv: list[str]) -> int:
     args._installer_omp_rules = approved
     code = run(action, args)
     if code == 0:
+        try:
+            approved.require_current()
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            print(f"OMP rules mirror setup: {error}. MCP configuration was not started.", file=sys.stderr)
+            return 2
         print(f"omp-rules:{approved.token()}")
     return code
 
@@ -8306,17 +8390,23 @@ def _run_setup(
     planned_action = (getattr(args, "action", None) or "init") if mode == "plan" else mode
     operations = build_operations(planned_action, args)
     omp_rules = getattr(args, "_installer_omp_rules", None)
+    omp_agents = None
+    omp_skills = False
     if omp_rules is not None:
         from onboard_contracts import ContractError
         from sbtd_installer_omp import RulesScopeChanged
 
         try:
-            omp_rules.require_scope(planned_action, _installer_global_agents(operations), global_skills_dir)
+            agents = _installer_global_agents(operations)
+            omp_rules.require_scope(planned_action, agents, global_skills_dir)
             if _installer_mirror_target(Path(omp_rules.physical)) is None or any(
                 op.label == "omp global AGENTS.md" for op in operations
             ):
                 raise RulesScopeChanged
             omp_rules.require_current()
+            if omp_rules.covers_setup_target(agents):
+                omp_agents = agents
+            omp_skills = omp_rules.covers_setup_target(global_skills_dir)
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             print(f"OMP rules mirror setup: {error}. No setup changes were started.", file=sys.stderr)
             return 2
@@ -8357,10 +8447,11 @@ def _run_setup(
             None if ordinary_init else caveman_plan, overwrite=planned_action == "reset",
         ) if planned_action in {"init", "reset"} else {}
     )
+    if planned_action in {"init", "reset"}:
+        retirement_home = user_home()
     if mode in {"plan", "reset"} or bound_init:
         from sbtd_onboard_retirement import preview
 
-        retirement_home = user_home()
         retirement, execution, suppressed = preview(
             args, action=planned_action, operations=operations, skills_root=global_skills_dir,
             home=retirement_home, environ=os.environ, plan_entries=plan_payload["operations"],
@@ -8384,12 +8475,27 @@ def _run_setup(
         plan_payload["developerPlan"] = developer_plan
 
     bindings = retirement.get("launcherRetirements", []) if retirement else []
+    selected_projects = resolve_project_roots(args)
     if bindings:
         from sbtd_onboard_retirement import bound_project_rules
 
         project_rules = bound_project_rules(bindings)
     else:
-        project_rules = tuple(root / "AGENTS.md" for root in resolve_project_roots(args))
+        project_rules = tuple(root / "AGENTS.md" for root in selected_projects)
+
+    observation_guard = None
+    if planned_action in {"init", "reset"}:
+        from functools import partial
+        from sbtd_onboard_retirement import require_setup_observation_domains_clear
+
+        projects = list(map(str, selected_projects))
+        if execution is not None:
+            selections = execution[0]["selections"]
+            projects = selections.get("observation_roots", selections["projects"])
+        observation_guard = partial(
+            require_setup_observation_domains_clear, args=args, projects=projects, home=retirement_home,
+            environ=os.environ, bindings=bindings, rootless_codex_init=ordinary_init and not projects,
+        )
 
     def project_agents_error() -> str | None:
         try:
@@ -8408,9 +8514,17 @@ def _run_setup(
         reset = _ResetSkillCommit(
             lambda target: require_launcher_retirements(bindings, target=target, environ=os.environ), sealed_states,
             project_rules, launcher_bindings=tuple(bindings),
+            check_observation_overlap=observation_guard,
         )
         if preflight_error is None and planned_action == "init" and not (retirement and retirement["blocked"]):
             try:
+                if retirement is None:
+                    reset.require_observation_clear(*directory_effects, *(
+                        op.target for op, row in zip(operations, plan_payload["operations"], strict=True)
+                        if not op.same_location and (
+                            op.kind != "dir" or row["plannedActionOnInit"] != "skipped-already-valid"
+                        )
+                    ))
                 for row in cast(list[dict[str, object]], plan_payload["operations"]):
                     if row.get("plannedActionOnInit") == "overwritten-without-backup":
                         _require_skill_withdrawal_clear(Path(str(row["target"])), reset=reset if bindings else None)
@@ -8422,7 +8536,9 @@ def _run_setup(
                 print(preflight_error, file=sys.stderr)
             if ordinary_init and preflight_error is None:
                 try:
-                    for target in _caveman_directory_effects(global_skills_dir, caveman_plan):
+                    caveman_effects = _caveman_directory_effects(global_skills_dir, caveman_plan)
+                    reset.require_observation_clear(*caveman_effects)
+                    for target in caveman_effects:
                         _require_skill_withdrawal_clear(target)
                 except (_ResetSkillStateChanged, OSError) as exc:
                     caveman_refusal = {
@@ -8528,10 +8644,7 @@ def _run_setup(
             emit_plan_json()
             return 4
         if mode == "reset":
-            from functools import partial
-            from sbtd_onboard_retirement import (
-                apply_reset, require_reset_launcher_dependencies_clear, require_reset_observation_domains_clear,
-            )
+            from sbtd_onboard_retirement import apply_reset, require_reset_launcher_dependencies_clear
 
             # Preview omitted any selectively retired fence from the template
             # writes. Recheck the remaining files before retirement or install.
@@ -8550,12 +8663,6 @@ def _run_setup(
                     emit_plan_json()
                     return code
             ordinary_skill_links = inputs.get("ordinary_skill_links", {})
-            observation_domains = getattr(args, "retirement_domain", None)
-            observation_guard = partial(
-                require_reset_observation_domains_clear,
-                domains=observation_domains, selections=inputs["selections"], home=retirement_home,
-                environ=inputs["environ"],
-            ) if observation_domains else None
             reset = _ResetSkillCommit(partial(
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
@@ -8564,7 +8671,7 @@ def _run_setup(
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
             target_dir=global_skills_dir if sealed_states is not None else None,
-            reset=reset if mode == "reset" or bindings else None,
+            reset=reset,
         )
         plan_payload["requiredExternalInstall"] = external_install
 
@@ -8624,6 +8731,8 @@ def _run_setup(
     for op in active_operations:
         if op.kind != "file":
             continue
+        if op.target == omp_agents:
+            continue  # First-run rules are create-only, not candidates for backup.
         try:
             parent = op.target.parent.resolve()
             live = parent / op.target.name
@@ -8661,9 +8770,10 @@ def _run_setup(
     for op in active_operations:
         backup = backups[op.target][0] if op.target in backups else None
         try:
-            if omp_rules is not None and str(op.target) == omp_rules.agents_target:
-                omp_rules.prepare_setup_parent(op.target.parent)
-            action = copy_operation(op, reset=reset)
+            if op.target == omp_agents or (omp_skills and op.kind == "dir"):
+                action = copy_operation(op, reset=reset, omp_rules=omp_rules)
+            else:
+                action = copy_operation(op, reset=reset)
             failures = verify_operation(op)
             if failures:
                 operation_results.append(
@@ -8747,7 +8857,7 @@ def _run_setup(
             emit_plan_json()
             return developer_exit
 
-    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, reset=reset)
+    bundled_migration_results = [] if omp_skills else run_bundled_skill_migration(bundled_migration_plan, reset=reset)
     failed_bundled_migrations = [
         item for item in bundled_migration_results if item["status"] == "failed"
     ]
@@ -8763,7 +8873,7 @@ def _run_setup(
         emit_plan_json()
         return 4
 
-    migration_results = run_external_migration(external_migration_plan, reset=reset)
+    migration_results = [] if omp_skills else run_external_migration(external_migration_plan, reset=reset)
     failed_migrations = [
         item for item in migration_results if item["status"] == "failed"
     ]
@@ -8783,6 +8893,10 @@ def _run_setup(
     }
     if caveman_refusal is not None:
         caveman_maintenance = caveman_refusal
+    elif omp_skills:
+        # There was no Caveman family in the approved tree. A newly arrived
+        # family is not authorized for maintenance by this first-run setup.
+        caveman_maintenance = {**caveman_plan, "status": "skipped"}
     elif mode in {"init", "reset"}:
         try:
             caveman_maintenance = maintain_caveman_payload(global_skills_dir, reset=reset)

@@ -3814,6 +3814,73 @@ class RetirementArtifactTests(unittest.TestCase):
         no_op, code = fixture.apply(plan, preview["plan_id"], completed_path)
         self.assertEqual((code, no_op["receipt_path"]), (0, str(completed_path)), no_op)
 
+    def test_cumulative_retirement_preserves_witness_after_saved_copy_loss(self):
+        import sbtd_retirement as retirement
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+        from sbtd_migration_files import save_document
+
+        fixture = self.fixture
+        config, record = self._created_codex_config()
+        original, identity = config.read_bytes(), config.lstat()
+        options = self._reset_options(record)
+        preview = plan_reset_retirement(**options, standalone=True)
+        plan_id = preview["plan_id"]
+        journal = fixture.vault / plan_id / "retirement" / "000.json"
+        intent = retirement._intent_path(journal)
+        parked_journal, parked_intent = journal.with_suffix(".parked"), intent.with_suffix(".parked-intent")
+        read = retirement._optional_document
+
+        def lose_journal_after_readback(path, vault):
+            document = read(path, vault)
+            if path == journal and document is not None and not parked_journal.exists():
+                self.assertFalse(config.exists())
+                journal.rename(parked_journal)
+                intent.rename(parked_intent)
+            return document
+
+        with mock.patch.object(retirement, "_optional_document", side_effect=lose_journal_after_readback):
+            failed = plan_reset_retirement(**options, standalone=True, confirm=plan_id)
+        self.assertEqual((failed["status"], failed["writes"]), ("failed", True), failed)
+        plan, receipt = Path(failed["plan_path"]), Path(failed["receipt_path"])
+        (row,) = json.loads(receipt.read_bytes())["payload"]["results"]
+        seal = json.loads(parked_journal.read_bytes())
+        self.assertEqual(row["retirement_completion"], seal)
+        self.assertEqual(row["after"], {"type": "absent", "checksum": None})
+        self.assertIn("publication_error", row)
+        retained, = row["retained_refs"]
+        held = Path(retained["path"])
+        self.assertTrue(os.path.samestat(identity, held.lstat()))
+        self.assertEqual(held.read_bytes(), original)
+        self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), original)
+        self.assertFalse(journal.exists())
+
+        blocked, code = rollback_cleanup_legacy(
+            plan, confirm_cleanup=plan_id, cleanup_receipt_path=receipt, environ=fixture.environ,
+        )
+        self.assertEqual((code, blocked["status"]), (2, "blocked"), blocked)
+        self.assertFalse(config.exists())
+        parked_intent.rename(intent)
+        self.assertEqual(fixture.apply(plan, plan_id)[0]["status"], "blocked")
+
+        def lose_intent_during_retry(path, document, **kwargs):
+            saved = save_document(path, document, **kwargs)
+            if path == journal:
+                intent.rename(parked_intent)
+            return saved
+
+        with mock.patch("sbtd_cleanup_legacy.save_document", side_effect=lose_intent_during_retry):
+            stale, code = fixture.apply(plan, plan_id, receipt)
+        self.assertEqual((code, stale["status"]), (2, "blocked"), stale)
+        self.assertEqual(held.read_bytes(), original)
+        self.assertFalse(config.exists())
+        parked_intent.rename(intent)
+        with mock.patch("sbtd_migration_files.remove_reference", side_effect=AssertionError("no target replay")):
+            resumed, code = fixture.apply(plan, plan_id, receipt)
+        self.assertEqual((code, resumed["status"], resumed["writes"]), (0, "cleaned", False), resumed)
+        self.assertEqual(json.loads(journal.read_bytes()), seal)
+        self.assertEqual(held.read_bytes(), original)
+        self.assertFalse(config.exists())
+
     def test_same_reset_plan_serializes_apply_and_rollback_through_publication(self):
         import sbtd_cleanup_legacy as cleanup
         from sbtd_migration_files import save_document

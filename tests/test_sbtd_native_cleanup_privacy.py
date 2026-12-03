@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -22,6 +23,7 @@ from sbtd_cleanup_upgrade import (
     cleanup_transition_state,
     create_cleanup_original,
     observe_cleanup_tree,
+    remove_cleanup_tree,
     restore_cleanup_tree,
     set_cleanup_transition_state,
 )
@@ -42,6 +44,23 @@ def _darwin_acl(path: Path, rule: str):
         yield
     finally:
         _set_darwin_acl(path, rule, "-a")
+
+
+@contextmanager
+def _mock_external_vault_device(vault: Path):
+    stat_path = Path.stat
+
+    def different_device(path, **options):
+        info = stat_path(path, **options)
+        if path == vault and options.get("follow_symlinks", True):
+            # Use real native custody without mounting a second filesystem.
+            return os.stat_result((*info[:2], info.st_dev + 1, *info[3:]))
+        return info
+
+    with mock.patch.object(Path, "stat", new=different_device), mock.patch.dict(os.environ):
+        os.environ.pop("GIT_DIR", None)
+        os.environ.pop("GIT_WORK_TREE", None)
+        yield
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACL inheritance")
@@ -198,6 +217,151 @@ class DarwinCleanupPrivacyTests(unittest.TestCase):
                 self.assertEqual(restored["provenance"], proof["provenance"])
                 info = target.stat()
                 self.assertEqual(published, [f"{info.st_dev:x}:{info.st_ino:x}"])
+
+    def test_direct_cleanup_retains_intact_native_tree_on_late_original_loss(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            vault = files.require_private_directory(root / "vault", create=True, darwin_acl=True)
+            target = root / "retired"
+            later = target / "nested" / "member"
+            later.parent.mkdir(parents=True)
+            (target / "!notes.md").write_bytes(b"keep the first file too")
+            (target / "empty").mkdir()
+            later.write_bytes(b"late member")
+            later.chmod(0o640)
+            target.chmod(0o750)
+            state = files.snapshot(target)
+            proof = observe_cleanup_tree(target, state, for_withdrawal=True)
+            original_path = vault / "original"
+            original = create_cleanup_original(target, original_path, state, proof, private_root=vault)
+            held = vault / "original-held"
+            missing = original_path / later.relative_to(target)
+            unavailable = root / "unavailable-test-member"
+            identity = later.stat()
+            native_read = files._require_plain_posix_permissions
+
+            def lose_during_native_read(fd, info):
+                mark = native_read(fd, info)
+                if os.path.samestat(info, identity) and held.is_dir() and not unavailable.exists():
+                    missing.rename(unavailable)
+                return mark
+
+            with (
+                mock.patch.object(files, "_require_plain_posix_permissions", side_effect=lose_during_native_read),
+                self.assertRaises(files.RetainedObjectError) as refusal,
+            ):
+                remove_cleanup_tree(
+                    target, state, proof, original, scope=root, private_root=vault, before_withdrawal=lambda: None,
+                )
+
+            self.assertFalse(target.exists())
+            self.assertFalse(missing.exists())
+            self.assertIn({"path": str(held), "state": state}, refusal.exception.retained_refs)
+            self.assertEqual(observe_cleanup_tree(held, state), proof)
+            published = []
+            with self.assertRaises(ContractError):
+                restore_cleanup_tree(
+                    original, target, proof, scope=root, private_root=vault,
+                    before_publish=lambda: None, on_commit=published.append,
+                )
+            self.assertFalse(target.exists())
+            self.assertEqual(published, [])
+            self.assertEqual(observe_cleanup_tree(held, state), proof)
+
+            unavailable.rename(missing)
+            restore_cleanup_tree(
+                original, target, proof, scope=root, private_root=vault,
+                before_publish=lambda: None, on_commit=published.append,
+            )
+            restored = observe_cleanup_tree(target, state)
+            self.assertEqual(restored["entries"], proof["entries"])
+            self.assertEqual(restored["provenance"], proof["provenance"])
+            self.assertEqual(later.read_bytes(), b"late member")
+
+    def test_direct_cleanup_uses_one_private_sibling_when_vault_device_differs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            vault = files.require_private_directory(root / "vault", create=True, darwin_acl=True)
+            target = root / "retired"
+            target.mkdir()
+            (target / "member").write_bytes(b"recoverable original")
+            state = files.snapshot(target)
+            proof = observe_cleanup_tree(target, state, for_withdrawal=True)
+            original = create_cleanup_original(target, vault / "original", state, proof, private_root=vault)
+            with _mock_external_vault_device(vault):
+                remove_cleanup_tree(
+                    target, state, proof, original, scope=root, private_root=vault, before_withdrawal=lambda: None,
+                )
+            self.assertFalse(target.exists())
+            locator = json.loads((vault / "original-custody.json").read_bytes())
+            held = Path(locator["held"])
+            self.assertEqual(held.parent.parent, root)
+            self.assertEqual(files.require_private_directory(held.parent, darwin_acl=True), held.parent)
+            self.assertEqual(observe_cleanup_tree(held, state), proof)
+            self.assertEqual(locator["original"], original)
+
+            restore_cleanup_tree(
+                original, target, proof, scope=root, private_root=vault,
+                before_publish=lambda: None, on_commit=lambda _: None,
+            )
+            restored = observe_cleanup_tree(target, state, for_withdrawal=True)
+            with (
+                _mock_external_vault_device(vault),
+                self.assertRaises((ContractError, FileExistsError)),
+            ):
+                remove_cleanup_tree(
+                    target, state, restored, original, scope=root, private_root=vault, before_withdrawal=lambda: None,
+                )
+            self.assertEqual(observe_cleanup_tree(target, state), restored)
+            self.assertEqual(observe_cleanup_tree(held, state), proof)
+            self.assertEqual(list(root.glob(".sbtd-cleanup-held-*")), [held.parent])
+
+    def test_direct_cleanup_refuses_cross_volume_custody_in_checkout(self):
+        for placement in ("directory", "gitfile", "late-gitfile", "worktree-override"):
+            with self.subTest(placement=placement), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                vault = files.require_private_directory(root / "vault", create=True, darwin_acl=True)
+                checkout = root / "checkout"
+                target = checkout / "nested" / "retired"
+                target.mkdir(parents=True)
+                (target / "member").write_bytes(b"keep ignored synthetic data private")
+                ignores = checkout / ".gitignore"
+                ignores.write_bytes(b"/nested/retired/\n")
+                marker = checkout / ".git"
+                admin = marker if placement == "directory" else root / "git-admin"
+                admin.mkdir()
+                (admin / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+                (admin / "objects").mkdir()
+                (admin / "refs").mkdir()
+
+                def bind_checkout():
+                    marker.write_text(f"gitdir: {admin}\n", encoding="utf-8")
+
+                if placement == "gitfile":
+                    bind_checkout()
+                state = files.snapshot(target)
+                proof = observe_cleanup_tree(target, state, for_withdrawal=True)
+                original = create_cleanup_original(target, vault / "original", state, proof, private_root=vault)
+                before_withdrawal = bind_checkout if placement == "late-gitfile" else lambda: None
+                routing = (
+                    {"GIT_DIR": str(admin), "GIT_WORK_TREE": str(checkout)}
+                    if placement == "worktree-override" else {}
+                )
+                with (
+                    _mock_external_vault_device(vault), mock.patch.dict(os.environ, routing),
+                    self.assertRaises(ContractError) as refused,
+                ):
+                    remove_cleanup_tree(
+                        target, state, proof, original, scope=checkout, private_root=vault,
+                        before_withdrawal=before_withdrawal,
+                    )
+                self.assertEqual(refused.exception.code, "private-scope")
+                self.assertEqual(marker.exists(), placement != "worktree-override")
+                self.assertEqual(observe_cleanup_tree(target, state), proof)
+                self.assertEqual(files.snapshot(Path(original["path"])), state)
+                self.assertEqual(ignores.read_bytes(), b"/nested/retired/\n")
+                self.assertEqual(list(target.parent.iterdir()), [target])
+                self.assertEqual((vault / "original-custody.json").exists(), placement == "late-gitfile")
 
     def test_checkpoint_requires_native_vault_privacy(self):
         with tempfile.TemporaryDirectory() as directory:

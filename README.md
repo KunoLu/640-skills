@@ -133,6 +133,8 @@ On Windows, a file with a named data stream is not a retirement candidate: the o
 
 For the OMP MCP menu, use an Onboard source that supports the current destination checks. If the installer refuses an older source or cannot bind a newly created parent directory, stop and reselect the source or destination. Do not create the configuration by following the refused path.
 
+For an upgrade that writes files, select a source that supports the current backup and recovery safeguards. An older source may qualify for read-only inspection without qualifying for a write. If `init` repair or `reset` would overwrite a selected domain’s registration, keep the registration and recheck the proposed targets. Selecting a domain for observation does not authorize retirement.
+
 From the installed Onboard directory, run the plan and inspect its JSON. Only after approving its targets, set `PLAN_PATH` to `cleanup_legacy.plan_path` and `PLAN_ID` to the top-level `plan_id`.
 
 ```bash

@@ -2280,6 +2280,7 @@ def _preflight_vendor(
     descendant_modes: Mapping[str, str] | None = None,
     composed: Mapping[str, Mapping[str, Any]] | None = None,
     darwin_metadata: Mapping[str, Any] | None = None,
+    before_live: Callable[[], None] | None = None,
 ) -> None:
     resources = _vendor_resources(candidate)
     mode_bound = not (legacy_retry and "vendor_modes_before" not in candidate)
@@ -2288,7 +2289,20 @@ def _preflight_vendor(
     tree_permissions = _bound_tree_permissions(candidate, resources, legacy_retry=legacy_retry)
     if owners and not mode_bound:
         _fail("vendor-mode-unproven", _VENDOR_MODE_UNPROVEN)
+    # Finish every recursive original read before checking the live footprint.
     for index, (path, resource) in enumerate(resources.items()):
+        backup = _vendor_backup_path(vault, candidate, index)
+        if require_backups or os.path.lexists(backup):
+            original = {
+                "before": resource["before"], "mode_before": modes.get(path),
+                "backup_ref": {"path": str(backup), "state": resource["before"]},
+            }
+            if descendant_modes is not None and path in descendant_modes:
+                original["descendant_modes_digest_before"] = descendant_modes[path]
+            _preflight_backup(original, vault, Path(path), check_mode=mode_bound, darwin_metadata=darwin_metadata)
+    if before_live is not None:
+        before_live()
+    for path, resource in resources.items():
         target = Path(path)
         if snapshot(target) != resource["before"] or (mode_bound and _mode_text(target) != modes[path]):
             _fail("state-conflict", "a vendor target changed after its pre-state was recorded")
@@ -2296,19 +2310,9 @@ def _preflight_vendor(
             _check_tree_permissions(target, tree_permissions[path])
         _check_cleanup_darwin_metadata(target, resource["before"], darwin_metadata)
         _check_linux_cleanup_acl(target, resource["before"])
-        subtree = {}
         if descendant_modes is not None and path in descendant_modes:
-            digest = descendant_modes[path]
-            if _descendant_modes_digest(target) != digest:
+            if _descendant_modes_digest(target) != descendant_modes[path]:
                 _fail("state-conflict", "a vendor target's descendant modes changed before execution")
-            subtree["descendant_modes_digest_before"] = digest
-        backup = _vendor_backup_path(vault, candidate, index)
-        if require_backups or os.path.lexists(backup):
-            _preflight_backup({
-                "before": resource["before"], "mode_before": modes.get(path),
-                "backup_ref": {"path": str(backup), "state": resource["before"]},
-                **subtree,
-            }, vault, target, check_mode=mode_bound, darwin_metadata=darwin_metadata)
         if path in owners:
             _posix_live_file(target, modes[path], owners[path])
             if rehearse_permissions:
@@ -3008,25 +3012,29 @@ def _persist_measured_retirements(
     module = _retirement()
     if not module._same_value(saved, previous):
         _fail("binding-violation", "the cumulative retirement receipt changed")
-    missing = []
-    for row in measured:
+
+    def verify_completion(row: Mapping[str, Any]) -> bool:
+        target = Path(row["path"])
         path = Path(row["retirement_receipt"])
         document = row["retirement_completion"]
         intent, completed, durable = module._journal(path, vault, document)
         if (
             intent is None or completed is None or completed["plan_id"] != previous["payload"]["plan_id"]
-            or completed["target"] != row["path"] or not module._matches_after(Path(row["path"]), completed)
+            or completed["target"] != row["path"]
         ):
             _fail("binding-violation", "embedded retirement completion no longer matches its intent and effect")
-        module._verified_backup(completed, vault, Path(row["path"]))
-        if not durable:
-            missing.append((path, document))
+        module._verified_backup(completed, vault, target)
+        if not module._matches_after(target, completed):
+            _fail("binding-violation", "the measured retirement effect changed before journal publication")
+        return durable
+
+    missing = [row for row in measured if not verify_completion(row)]
     if missing and not explicit:
         _fail("retirement-journal-pending", _RETIREMENT_JOURNAL_PENDING)
-    for path, document in missing:
+    for row in missing:
         try:
-            save_document(path, document, private_root=vault, darwin_acl=True)
-            if not module._same_value(module._optional_document(path, vault), document):
+            save_document(Path(row["retirement_receipt"]), row["retirement_completion"], private_root=vault, darwin_acl=True)
+            if not verify_completion(row):
                 _fail("retirement-journal-pending", _RETIREMENT_JOURNAL_PENDING)
         except (contracts.ContractError, OSError) as error:
             raise contracts.ContractError(
@@ -3093,17 +3101,15 @@ def _cleanup_apply_result(plan, receipt, destination, *, writes=False, retained=
     elif ((payload.get("graftRetirement") or {}).get("view") or {}).get("stop"):
         envelope["graftRetirement"] = {"status": "blocked", "scope": "legacy-only"}
         envelope["reason"] = _LEGACY_ONLY_NOTICE
-    if status == "failed" and any(
-        row.get("retirement_completion") is not None for row in receipt["payload"]["results"]
-    ):
-        envelope["writes"] = writes
-        envelope["reason"] = _RETIREMENT_JOURNAL_PENDING
-    elif status == "failed" and any("publication_error" in row for row in receipt["payload"]["results"]):
+    if status == "failed" and any("publication_error" in row for row in receipt["payload"]["results"]):
         envelope["writes"] = writes
         envelope["reason"] = (
-            "Retirement publication was verified, but disposal or final readback failed. "
-            "Preserve the private originals and resume with this receipt."
+            "Retirement was measured, but its final proof or disposal failed. "
+            "Preserve the originals and retry this confirmed plan with --cleanup-receipt."
         )
+    elif status == "failed" and any(row.get("retirement_completion") is not None for row in receipt["payload"]["results"]):
+        envelope["writes"] = writes
+        envelope["reason"] = _RETIREMENT_JOURNAL_PENDING
     return envelope, 0 if status == "cleaned" else 3
 
 
@@ -3538,21 +3544,26 @@ def _apply_cleanup_locked(
                 }
 
                 darwin_vendor = sys.platform == "darwin"
+                linux_vendor = sys.platform.startswith("linux")
 
                 def verify_vendor_footprint() -> _DarwinCutoverObservation | None:
                     original = _bind_darwin_vendor_backup(
                         row["backup_ref"], vault, code="backup-conflict",
                         message="the private cleanup original changed before vendor execution",
                     ) if darwin_vendor else None
+                    if linux_vendor:
+                        _preflight_backup(row, vault, path, darwin_metadata=darwin_metadata)
                     _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
                         descendant_modes=row["vendor_descendant_modes_before"], composed=composed,
                         darwin_metadata=darwin_metadata,
+                        before_live=(lambda: recheck_write_scope(item)) if linux_vendor else None,
                     )
                     return original
 
                 def before_vendor() -> None:
-                    recheck_write_scope(item)
+                    if not linux_vendor:
+                        recheck_write_scope(item)
                     if not darwin_vendor:
                         verify_vendor_footprint()
 
@@ -3653,6 +3664,9 @@ def _apply_cleanup_locked(
             if graft is not None and (measured := details.get("retirement_outcome")) is not None:
                 row = {
                     **_completed_retirement(item, measured, options, index),
+                    # This measurement survives a lost per-target receipt, but
+                    # never supplies the intent or authority needed for rollback.
+                    "retirement_completion": _retirement()._record(measured["completion_body"], "receipt_id"),
                     "publication_error": row["error"],
                     **({"retained_refs": retained} if retained else {}),
                 }

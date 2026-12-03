@@ -177,15 +177,18 @@ class InstallerBoundaryTests(unittest.TestCase):
         source = self.fixture.copy_onboard_source()
         scripts = [source / "scripts" / name for name in ("onboard.py", "sbtd_installer_omp.py")]
         current = {script: script.read_bytes() for script in scripts}
-        # bb0cd24 declares the general contract v1 but no scoped OMP contract.
-        # Model only the historical admission boundary, not the older writer.
-        for outdated in (scripts, scripts[:1], scripts[1:]):
-            with self.subTest(outdated=[script.name for script in outdated]):
+        # bb0cd24 had no scoped OMP contract. The preceding writer advertised
+        # v2 before setup itself carried native parent bindings to publication.
+        for outdated, old_declaration in (
+            (scripts, b""), (scripts[:1], b""), (scripts[1:], b""),
+            (scripts, b"INSTALLER_OMP_WRITE_CONTRACT = 2\n"),
+        ):
+            with self.subTest(outdated=[script.name for script in outdated], declared=bool(old_declaration)):
                 for script, raw in current.items():
                     if script in outdated:
                         raw = b"".join(
-                            line for line in raw.splitlines(keepends=True)
-                            if not line.startswith(b"INSTALLER_OMP_WRITE_CONTRACT = ")
+                            old_declaration if line.startswith(b"INSTALLER_OMP_WRITE_CONTRACT = ") else line
+                            for line in raw.splitlines(keepends=True)
                         )
                     script.write_bytes(raw)
                 refused = run("oh-my-pi", source, rootless=False, user_input=OMP_MENU_INPUT)
@@ -539,16 +542,21 @@ class InstallerBoundaryTests(unittest.TestCase):
                 yes=False, user_input="n\n\ny\ny\n1,2\nn\n",
             )
             self.assertTrue((selected / "sbtd-task/SKILL.md").is_file(), completed.stdout)
+            self.assertTrue((selected / "diagnosing-bugs/SKILL.md").is_file(), completed.stdout)
         else:
             selected = root / "custom/AGENTS.md"
             completed = run("oh-my-pi", global_agents_path=selected, user_input="1,2\n")
             self.assertTrue(selected.is_file(), completed.stdout)
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         template = installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md"
+        if not skills:
+            self.assertEqual(selected.read_bytes(), template.read_bytes())
         self.assertEqual(rules.read_bytes(), template.read_bytes())
         config = json.loads(rules.with_name("mcp.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(set(config["mcpServers"]), {"chrome-devtools", "playwright"})
         self.assertFalse(list(rules.parent.glob("AGENTS.md.*")))
+        for parent in (home, root, rules.parent, selected if skills else selected.parent):
+            self.assertFalse(list(parent.glob(".sbtd-omp-setup-*")), completed.stderr)
 
     @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
     def test_bash_omp_mirror_when_setup_creates_root_for_global_agents(self):
@@ -563,6 +571,103 @@ class InstallerBoundaryTests(unittest.TestCase):
 
     def test_powershell_omp_mirror_when_setup_creates_root_for_skills(self):
         self.omp_setup_creates_root(powershell=True, skills=True)
+
+    def omp_setup_holds_parent_during_staging(self, *, powershell, phase):
+        run, home, _ = self.wrapper(powershell=powershell)
+        agent = home / ".omp/agent"
+        skills = agent / "selected-skills"
+        detached = agent.with_name("detached-agent")
+        target = {"external": skills, "bundled": skills / "sbtd-task", "rules": agent / "setup-AGENTS.md"}[phase]
+        event = self.fixture.root / "setup-staging-event"
+        source = self.configured_source(f"""
+            agent = Path({str(agent)!r})
+            detached = Path({str(detached)!r})
+            target = Path({str(target)!r})
+            event = Path({str(event)!r})
+            phase = {phase!r}
+
+            def concurrent_operator_write():
+                try:
+                    agent.rename(detached)
+                except OSError as error:
+                    if os.name != "nt" or error.winerror not in {{5, 32}}:
+                        raise
+                    event.write_text("rename refused", encoding="ascii")
+                else:
+                    if os.name == "nt":
+                        raise AssertionError("the Windows first-run parent was movable during setup")
+                    agent.mkdir()
+                    event.write_text("parent detached", encoding="ascii")
+                if phase == "rules":
+                    target.write_bytes(b"Operator rules.")
+                else:
+                    target.mkdir(parents=True)
+                    (target / "operator.txt").write_bytes(b"Operator data.")
+
+            _stage = stage_external_skills
+            def stage_external_skills(selected, resolved, directory, **kwargs):
+                if phase == "external" and directory.name == target.name:
+                    concurrent_operator_write()
+                return _stage(selected, resolved, directory, **kwargs)
+
+            _copy = copy_operation
+            def copy_operation(operation, **kwargs):
+                if phase == "external" or operation.target != target:
+                    return _copy(operation, **kwargs)
+                name = "copy2" if phase == "rules" else "copytree"
+                original = getattr(shutil, name)
+                def at_staging(*args, **options):
+                    setattr(shutil, name, original)
+                    concurrent_operator_write()
+                    return original(*args, **options)
+                setattr(shutil, name, at_staging)
+                try:
+                    return _copy(operation, **kwargs)
+                finally:
+                    setattr(shutil, name, original)
+        """)
+        selection = {"global_agents_path": target} if phase == "rules" else {"global_skills_dir": skills}
+        refused = run("oh-my-pi", source, user_input="1\n", **selection)
+        diagnostics = refused.stdout + refused.stderr
+        self.assertNotEqual(refused.returncode, 0, diagnostics)
+        self.assertTrue(event.is_file(), diagnostics)
+        self.assertEqual(event.read_text(encoding="ascii"), "rename refused" if os.name == "nt" else "parent detached")
+        self.assertIn("the approved first-run OMP destination changed", diagnostics)
+        self.assertNotIn("Available MCP options:", refused.stdout)
+        self.assertFalse((agent / "mcp.json").exists())
+        self.assertFalse((agent / "AGENTS.md").exists())
+        if phase == "rules":
+            self.assertEqual(target.read_bytes(), b"Operator rules.")
+            self.assertFalse(list(agent.glob("setup-AGENTS.md.*")))
+        else:
+            self.assertEqual([(entry.name, entry.read_bytes()) for entry in target.iterdir()],
+                             [("operator.txt", b"Operator data.")])
+        if os.name == "nt":
+            self.assertFalse(detached.exists())
+        else:
+            self.assertFalse((detached / target.relative_to(agent)).exists())
+            self.assertFalse(list(detached.glob(".sbtd-*")))
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_external_staging_keeps_parent_binding(self):
+        self.omp_setup_holds_parent_during_staging(powershell=False, phase="external")
+
+    def test_powershell_omp_external_staging_keeps_parent_binding(self):
+        self.omp_setup_holds_parent_during_staging(powershell=True, phase="external")
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_bundled_staging_keeps_parent_binding(self):
+        self.omp_setup_holds_parent_during_staging(powershell=False, phase="bundled")
+
+    def test_powershell_omp_bundled_staging_keeps_parent_binding(self):
+        self.omp_setup_holds_parent_during_staging(powershell=True, phase="bundled")
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_rules_staging_keeps_parent_binding(self):
+        self.omp_setup_holds_parent_during_staging(powershell=False, phase="rules")
+
+    def test_powershell_omp_rules_staging_keeps_parent_binding(self):
+        self.omp_setup_holds_parent_during_staging(powershell=True, phase="rules")
 
     def omp_declines_mcp_after_setup_creates_root(self, *, powershell):
         run, home, _ = self.wrapper(powershell=powershell)

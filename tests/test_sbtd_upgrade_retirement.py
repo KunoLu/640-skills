@@ -1630,6 +1630,65 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(receipt["status"], "complete")
             self.assertEqual(backup.read_bytes(), installed)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin file cutover")
+    def test_darwin_upgrade_rechecks_backup_and_intent_at_native_cutover(self) -> None:
+        import sbtd_migration_files as native
+
+        for remove_file in (False, True):
+            for fault in ("intact", "backup", "intent"):
+                with self.subTest(remove_file=remove_file, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    scope, vault, config, _, installed = _codex_retirement_fixture(
+                        retirement_fixture_root(directory), remove_file=remove_file,
+                    )
+                    plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                    (resource,) = plan["payload"]["resources"]
+                    backup = sbtd_upgrade._upgrade_original_path(vault, plan["plan_id"], resource["id"])
+                    live = config.lstat()
+                    read_provenance = native._darwin_member_provenance
+                    observed = []
+
+                    def after_native_read(path, info, **kwargs):
+                        mark = read_provenance(path, info, **kwargs)
+                        at_cutover = (
+                            path.name == "original" and path.parent.name.startswith(".sbtd-migration-held-")
+                            if remove_file else
+                            path == config and any(config.parent.glob(".sbtd-retirement-stage-*"))
+                        )
+                        if not observed and at_cutover:
+                            intent, = (vault / "intents").glob("intent-*.json")
+                            self.assertEqual(backup.read_bytes(), installed)
+                            self.assertEqual(json.loads(intent.read_bytes())["payload"]["target"], str(config))
+                            selected = {"intact": None, "backup": backup, "intent": intent}[fault]
+                            observed.append(selected)
+                            if selected is not None:
+                                selected.rename(selected.with_name(selected.name + ".parked"))
+                        return mark
+
+                    with mock.patch.object(native, "_darwin_member_provenance", side_effect=after_native_read):
+                        result = sbtd_upgrade._apply_upgrade_local(
+                            plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                    selected, = observed
+                    if fault != "intact":
+                        self.assertEqual(result["status"], "failed")
+                        (row,) = result["payload"]["resources"]
+                        self.assertIs(row["mutated"], False)
+                        self.assertNotIn("commit_identity", row)
+                        self.assertEqual(list((vault / "intents").glob("commit-intent-*.json")), [])
+                        self.assertTrue(os.path.samestat(live, config.lstat()))
+                        self.assertEqual(config.read_bytes(), installed)
+                        self.assertEqual(stat.S_IMODE(config.lstat().st_mode), stat.S_IMODE(live.st_mode))
+                        self.assertEqual(list(config.parent.glob(".sbtd-migration-held-*")), [])
+                        selected.with_name(selected.name + ".parked").rename(selected)
+                        result = sbtd_upgrade._apply_upgrade_local(
+                            plan, confirmed=plan["plan_id"], receipt=result, package_root=SCRIPTS.parent,
+                        )
+                    self.assertEqual(result["status"], "complete", result)
+                    self.assertEqual(snapshot(config), resource["desired"])
+                    self.assertEqual(backup.read_bytes(), installed)
+                    if not remove_file:
+                        self.assertIn(b'model = "keep-me"', config.read_bytes())
+
     def test_case_alias_receipt_binds_the_canonical_config_cutover(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             scope, vault, alias, _, installed = _codex_retirement_fixture(

@@ -61,6 +61,7 @@ mechanical and payload states. Any drift raises; it never weakens.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import sys
@@ -72,21 +73,28 @@ from typing import Any, NoReturn
 
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_migration_files import (
+    RetainedObjectError,
     _canonical,
+    _entry_at,
+    _open_darwin_observation_parent,
     _open_private_darwin_directory,
     _preflight_posix_tree_permissions,
     _read_private_windows_file,
+    _release_removal_holder,
     _replay_posix_tree_permissions,
     _require_absent_cleanup_destination,
     _require_plain_posix_permissions,
+    _require_same_observation,
     _restore_posix_directory,
     _save_private_windows_file,
     _snapshot_posix_tree_permissions,
+    _snapshot_private_darwin_backup,
     _target_in_scope,
     backup_reference,
     read_file,
-    remove_reference,
+    require_custody_outside_checkout,
     require_private_directory,
+    save_document,
     snapshot,
     write_file,
 )
@@ -670,6 +678,18 @@ def _private_posix_original_path(
     yield path, None
 
 
+def _check_posix_cleanup_original(
+    backup_ref: Mapping[str, Any], proof: Mapping[str, Any], *, private_root: Path,
+    identities: dict[str, str] | None = None,
+) -> None:
+    with _private_posix_original_path(Path(backup_ref["path"]), private_root) as (path, recheck):
+        observed = _snapshot_posix_tree_permissions(path, member_identities=identities)
+        if observed != (backup_ref["state"], proof["entries"], proof["provenance"]):
+            _fail("preservation-failed", "the private pre-cleanup original bytes or permissions changed", exit_code=3)
+        if recheck is not None:
+            recheck()
+
+
 def check_cleanup_original(
     backup_ref: Mapping[str, Any], proof: Mapping[str, Any], *, private_root: Path,
 ) -> None:
@@ -678,12 +698,8 @@ def check_cleanup_original(
 
         check_original(backup_ref, proof["entries"], private_root=private_root)
     elif os.name == "posix" and proof["kind"] == "posix-mode-owner":
-        with _private_posix_original_path(Path(backup_ref["path"]), private_root) as (path, recheck):
-            # Original filesystem identities bind withdrawal, not a private copy or a restore.
-            if _snapshot_posix_tree_permissions(path) != (backup_ref["state"], proof["entries"], proof["provenance"]):
-                _fail("preservation-failed", "the private pre-cleanup original bytes or permissions changed", exit_code=3)
-            if recheck is not None:
-                recheck()
+        # Original live identities bind withdrawal, not a private copy or restore.
+        _check_posix_cleanup_original(backup_ref, proof, private_root=private_root)
     else:
         _fail("tree-permissions-unproven", "the pre-cleanup permission evidence is not native to this platform")
 
@@ -709,19 +725,128 @@ def create_cleanup_original(
     return original
 
 
+@contextmanager
+def _cleanup_custody(
+    target: Path, backup_ref: Mapping[str, Any], private_root: Path,
+) -> Iterator[tuple[Path, Path, Callable[[], None]]]:
+    """Give the exact attempt one private custody name and a durable locator."""
+    original = _target_in_scope(Path(backup_ref["path"]), private_root)
+    if paths_overlap(target, original):
+        _fail("scope-conflict", "cleanup custody overlaps the live tree")
+    locator = original.with_name(original.name + "-custody.json")
+    _require_absent_cleanup_destination(locator)
+    holder_info = None
+    if target.stat().st_dev == original.parent.stat().st_dev:
+        held, custody_root = original.with_name(original.name + "-held"), private_root
+    else:
+        # Rename is only safe on the live filesystem. Never allocate another
+        # holding name for the same attempt or adopt a preexisting directory.
+        require_custody_outside_checkout(target.parent)
+        key = hashlib.sha256(canonical_json_bytes([str(target), backup_ref])).hexdigest()
+        custody_root = target.parent / f".sbtd-cleanup-held-{key}"
+        held = custody_root / "original"
+        if os.name == "nt":
+            from sbtd_windows_cleanup_tree import create_private_custody_parent
+
+            holder_info = create_private_custody_parent(custody_root)
+        else:
+            os.mkdir(custody_root, 0o700)
+            holder_info = custody_root.lstat()
+    try:
+        _require_absent_cleanup_destination(held)
+        require_private_directory(held.parent, darwin_acl=True)
+        ref = save_document(
+            locator, {"target": str(target), "original": backup_ref, "held": str(held), "status": "intended"},
+            private_root=private_root, darwin_acl=True,
+        )
+
+        def recheck() -> None:
+            if holder_info is not None:
+                _require_same_observation(holder_info, custody_root.lstat(), identity_only=True)
+                require_private_directory(custody_root, darwin_acl=True)
+            if os.name == "nt":
+                raw = _read_private_windows_file(locator)
+                unchanged = raw is not None and hashlib.sha256(raw).hexdigest() == ref["state"]["checksum"]
+            else:
+                unchanged = _snapshot_private_darwin_backup(locator, private_root) == ref["state"]
+            if not unchanged:
+                _fail("state-conflict", "the private cleanup custody locator changed")
+            if holder_info is not None:
+                require_custody_outside_checkout(custody_root.parent)
+
+        yield held, custody_root, recheck
+    except (ContractError, OSError, RuntimeError) as error:
+        if holder_info is not None and not isinstance(error, RetainedObjectError):
+            try:
+                _release_removal_holder(custody_root, holder_info)
+            except RetainedObjectError as retained:
+                raise retained from error
+        raise
+
+
+def _rename_darwin_cleanup(source_parent: int, source: str, custody_parent: int, held: str) -> None:
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameatx_np", None)
+    if rename is None:
+        _fail("tree-permissions-unproven", "exclusive Darwin cleanup withdrawal is unavailable")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if rename(source_parent, os.fsencode(source), custody_parent, os.fsencode(held), 0x4):  # RENAME_EXCL
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def remove_cleanup_tree(
-    target: Path, state: Mapping[str, Any], proof: Mapping[str, Any], *, scope: Path, before_withdrawal: Callable[[], None],
+    target: Path, state: Mapping[str, Any], proof: Mapping[str, Any], backup_ref: Mapping[str, Any], *,
+    scope: Path, private_root: Path, before_withdrawal: Callable[[], None],
 ) -> None:
-    if os.name == "nt":
+    """Withdraw a v2 live tree intact; only the canonical backup grants recovery."""
+    if backup_ref["state"] != state:
+        _fail("preservation-failed", "the cleanup original does not describe the confirmed pre-cleanup state", exit_code=3)
+    target = _target_in_scope(target, scope)
+    custody = _cleanup_custody(target, backup_ref, private_root)
+    if os.name == "nt" and proof["kind"] == "windows-dacl":
         from sbtd_windows_cleanup_tree import remove_tree
 
-        remove_tree(_target_in_scope(target, scope), state, proof["entries"], before_withdrawal=before_withdrawal)
-    else:
-        remove_reference(
-            target, state, scope=scope, expected_posix_tree_permissions=proof["entries"],
-            expected_posix_tree_provenance=proof["provenance"], expected_posix_tree_identities=proof["identities"],
-            before_withdrawal=before_withdrawal,
+        remove_tree(
+            target, state, proof["entries"], backup_ref, private_root=private_root,
+            custody=custody, before_withdrawal=before_withdrawal,
         )
+        return
+    if sys.platform != "darwin" or proof["kind"] != "posix-mode-owner":
+        _fail("tree-permissions-unproven", "cleanup withdrawal requires a native preservable directory; preserve the directory")
+    check_cleanup_tree(target, state, proof, for_withdrawal=True)
+    original_ids: dict[str, str] = {}
+    _check_posix_cleanup_original(backup_ref, proof, private_root=private_root, identities=original_ids)
+
+    def check_original() -> None:
+        ids: dict[str, str] = {}
+        _check_posix_cleanup_original(backup_ref, proof, private_root=private_root, identities=ids)
+        if ids != original_ids:
+            _fail("state-conflict", "a bound pre-cleanup original changed identity")
+
+    with (
+        custody as (held, custody_root, recheck_custody),
+        _open_darwin_observation_parent(target, None) as (parent, _),
+        _open_private_darwin_directory(held.parent, custody_root) as (destination, recheck_destination),
+    ):
+        before_withdrawal()
+        identity = _entry_at(parent, target.name)
+        check_original()
+        recheck_destination()
+        check_cleanup_tree(target, state, proof, for_withdrawal=True)
+        recheck_custody()
+        _require_same_observation(os.fstat(parent), target.parent.lstat(), identity_only=True)
+        _require_same_observation(identity, _entry_at(parent, target.name))
+        _rename_darwin_cleanup(parent, target.name, destination, held.name)
+        try:
+            _require_same_observation(identity, _entry_at(destination, held.name), identity_only=True)
+            check_cleanup_tree(held, state, proof)
+            check_original()
+            recheck_custody()
+            recheck_destination()
+            _require_same_observation(os.fstat(parent), target.parent.lstat(), identity_only=True)
+            _require_absent_cleanup_destination(target)
+        except (ContractError, OSError, RuntimeError) as error:
+            raise RetainedObjectError(held) from error
 
 
 def restore_cleanup_tree(

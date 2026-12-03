@@ -25,6 +25,15 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_rc3_installer_boundaries",
 )
 BOUND_SCOPE_CASES = (
+    "test_sbtd_migration_history_regressions.HandoffIgnoreReplayTests.test_inherited_ignore_case_requires_protection_in_both_modes",
+    "test_sbtd_handoff.HandoffTests.test_ambiguous_ignore_case_never_authorizes_a_private_handoff",
+    "test_sbtd_upgrade_engine.UpgradeEngineTests.test_launcher_replacement_keeps_recoverable_native_original",
+    "test_sbtd_retirement.RetirementProofTests.test_receipt_save_failure_retains_a_measured_completion_for_rollback",
+    "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_cumulative_retirement_preserves_witness_after_saved_copy_loss",
+    "test_global_mcp_installation.GlobalRetirementTests.test_init_protects_selected_observation_domains_without_launcher_or_receipt",
+    "test_global_mcp_installation.GlobalRetirementTests.test_init_rechecks_selected_observation_overlap_at_skill_withdrawal",
+    "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_primary_observation_at_rules_backup_and_publication",
+    "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_receipt_bound_observation_at_rules_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_protects_explicit_observation_domains_without_launcher_or_receipt",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_explicit_observation_overlap_at_writes",
     "test_sbtd_task_state.TaskStoreTests.test_default_user_excludes_do_not_authorize_local_state",
@@ -39,6 +48,10 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_retirement.RetirementProofTests.test_rootless_omp_observes_only_launcher_operands_without_authority",
 )
 POSIX_CUTOVER_CASES = (
+    "test_install_sh_agent_cli_flow.BashInstallerAgentCliFlowTests.test_bash_upgrade_refuses_v1_engine_before_writes",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_external_staging_keeps_parent_binding",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_bundled_staging_keeps_parent_binding",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_rules_staging_keeps_parent_binding",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_refuses_old_contract_before_writes",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_refuses_unbound_created_parent",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_preserves_bound_redirect",
@@ -49,6 +62,11 @@ POSIX_CUTOVER_CASES = (
 )
 
 MACOS_CASES = (
+    "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
+    "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_darwin_upgrade_rechecks_backup_and_intent_at_native_cutover",
+    "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_direct_cleanup_retains_intact_native_tree_on_late_original_loss",
+    "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_direct_cleanup_uses_one_private_sibling_when_vault_device_differs",
+    "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_direct_cleanup_refuses_cross_volume_custody_in_checkout",
     "test_sbtd_migration_cleanup.CleanupMigrationTests.test_cleanup_vendor_rechecks_retained_asset_at_launch",
     "test_sbtd_cleanup_boundaries.DarwinVendorBackupPrivacyTests.test_legacy_vendor_rechecks_selected_registration_at_launch",
     "test_sbtd_cleanup_boundaries.LegacyCleanupScopeTests.test_darwin_nonvendor_backup_refuses_unproved_file_before_original_bytes",
@@ -133,6 +151,11 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_direct_cleanup_keeps_intact_tree_when_original_evidence_is_lost",
+    "test_install_sh_agent_cli_flow.BashInstallerAgentCliFlowTests.test_powershell_upgrade_refuses_v1_engine_before_writes",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_external_staging_keeps_parent_binding",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_bundled_staging_keeps_parent_binding",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_rules_staging_keeps_parent_binding",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_refuses_old_contract_before_writes",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_refuses_unbound_created_parent",
     "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
@@ -423,6 +446,7 @@ def required_native_cases(target, identities):
             case_sensitive,
             *BOUND_SCOPE_CASES,
             *POSIX_CUTOVER_CASES,
+            "test_sbtd_cleanup_boundaries.LinuxVendorBackupTests.test_standalone_vendor_rechecks_live_scope_after_backup_scans",
             "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
             "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_upgrade_retirement_refuses_named_acl_on_staged_file",
             "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_upgrade_retirement_rechecks_private_original_at_mutation",

@@ -52,7 +52,7 @@ def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", ve
 
 def _check_omp_contract(script: Path, writer: Path) -> bool:
     return script.parent == writer.parent and all(
-        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 2) for component in (script, writer)
+        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 3) for component in (script, writer)
     )
 
 
@@ -84,7 +84,8 @@ def main() -> int:
         )
     try:
         compatible = _has_write_contract(script) and all(
-            _has_write_contract(script.with_name(name)) for name in validators
+            _has_write_contract(script.with_name(name), version=2 if name == "sbtd_upgrade.py" else 1)
+            for name in validators
         )
     except (OSError, SyntaxError, ValueError):
         compatible = False

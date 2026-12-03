@@ -309,6 +309,100 @@ class LegacyCleanupScopeTests(unittest.TestCase):
             self.assertEqual(json.loads(Path(name).read_bytes()), content)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux cleanup proofs")
+class LinuxVendorBackupTests(unittest.TestCase):
+    def test_standalone_vendor_rechecks_live_scope_after_backup_scans(self):
+        for drift in ("unchanged", "tree-member", "earlier-file", "missing-path", "registration"):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as directory:
+                fixture = AdapterFixture(Path(directory))
+                (fixture.project / "AGENTS.md").write_bytes(b"# synthetic project rules\n")
+                skills = fixture.home / "skills"
+                skills.mkdir()
+                tree = fixture.project / ".trellis"
+                launcher = tree / "workspace/sbtd_graft_entry.py"
+                launcher.write_bytes(b"# inert fixture; never executed\n")
+                config = fixture.home / "selected-codex/config.toml"
+                config.parent.mkdir()
+                fixture.environ["CODEX_HOME"] = str(config.parent)
+                registration = (
+                    f"[mcp_servers.fixture]\ncommand = {json.dumps(sys.executable)}\n"
+                    f"args = {json.dumps([str(launcher), 'mcp'])}\n"
+                ).encode()
+                skipped = fixture.project / ".codex/hooks.json"
+                skipped.parent.mkdir()
+                plan = _plan_payload(deletions=[
+                    {"path": ".claude/settings.json", "missing": False},
+                    {"path": ".codex/hooks.json", "missing": True},
+                ], modifications=[], pruned_dirs=[])
+                vendor = FakeRunner(plan, uninstall=_apply_plan(fixture.project, plan) if drift == "unchanged" else None)
+                replays = 0
+
+                def run(command, **options):
+                    nonlocal replays
+                    result = vendor(command, **options)
+                    if command[1] == "--input-type=module":
+                        replays += 1
+                    return result
+
+                execute = vendor_adapter.execute_trellis_uninstall
+                with (
+                    mock.patch.object(vendor_adapter, "prepare_trellis_uninstall", partial(
+                        vendor_adapter.prepare_trellis_uninstall, runner=vendor, which=fixture.which,
+                    )),
+                    mock.patch.object(vendor_adapter, "execute_trellis_uninstall", partial(execute, runner=run)),
+                ):
+                    preview, code = plan_cleanup_legacy(
+                        [fixture.project], fixture.vault, skills_root=skills, environ=fixture.environ,
+                    )
+                    self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+                    planned = preview["cleanup_legacy"]
+                    candidate, = planned["plan"]["payload"]["projects"][0]["candidates"]
+                    prepared = candidate["trellis"]
+                    vendor_backups = fixture.vault / prepared["prepared_id"] / "resources"
+                    copies = {
+                        Path(resource["path"]): (vendor_backups / f"{index:03d}", resource["before"])
+                        for index, resource in enumerate(prepared["payload"]["resources"])
+                    }
+                    late, saved = {
+                        "tree-member": (tree / "workspace/dev01/notes.md", b"synthetic operator save\n"),
+                        "earlier-file": (fixture.project / ".claude/settings.json", b'{"hooks": {}, "fixture": "edited"}\n'),
+                        "missing-path": (skipped, b'{"hooks": {}}\n'),
+                        "registration": (config, registration),
+                    }.get(drift, (None, b""))
+                    scan = migration_files._scan_directory
+                    edited = False
+
+                    def save_during_backup(root, **options):
+                        nonlocal edited
+                        if replays == 2 and root == copies[tree][0] and not edited and late is not None:
+                            late.write_bytes(saved)
+                            edited = True
+                        return scan(root, **options)
+
+                    with mock.patch.object(migration_files, "_scan_directory", side_effect=save_during_backup):
+                        result, code = apply_cleanup_legacy(
+                            Path(planned["plan_path"]), confirm_cleanup=preview["plan_id"], environ=fixture.environ,
+                        )
+                accepted = drift == "unchanged"
+                self.assertEqual((code, result["status"]), (0, "cleaned") if accepted else (3, "failed"), result)
+                row, = result["cleanup_legacy"]["receipt"]["payload"]["results"]
+                self.assertEqual(row["status"], "succeeded" if accepted else "failed")
+                self.assertEqual(snapshot(Path(row["backup_ref"]["path"])), copies[tree][1])
+                for original, expected in copies.values():
+                    self.assertEqual(snapshot(original), expected)
+                if accepted:
+                    self.assertEqual(vendor.uninstall_calls(), [[str(fixture.cli), "uninstall", "-y"]])
+                    self.assertTrue(all(not path.exists() for path in copies))
+                    self.assertFalse(skipped.exists())
+                else:
+                    self.assertEqual(row["error"], "preserved-launcher-overlap" if drift == "registration" else "state-conflict")
+                    self.assertEqual(vendor.uninstall_calls(), [])
+                    self.assertEqual(late.read_bytes(), saved)
+                    for path, (_, expected) in copies.items():
+                        if path != late and not late.is_relative_to(path):
+                            self.assertEqual(snapshot(path), expected)
+
+
 @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin v2 tree proof")
 class VendorCleanupBoundaryTests(unittest.TestCase):
     def test_vendor_replay_cannot_leave_native_proof_stale_at_launch(self):

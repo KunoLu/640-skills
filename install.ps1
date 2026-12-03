@@ -803,7 +803,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 2:
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 3:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
 name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
 handler = module.get(name)

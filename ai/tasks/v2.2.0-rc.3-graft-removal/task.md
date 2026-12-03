@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T19:23:57.774659+08:00"
+updated_at: "2026-12-03T22:37:53.613752+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -407,3 +407,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T19:21:19.243616+08:00 | blocked | checking | 用户限定修复 Windows 部署备份子目录的原生创建路径；拒绝预建夹具及放宽检查。 | ci-47083154470/validation.md；两分支在 _verified_replacement_backup:2075 拒绝，生产部署目录创建和回读为本轮范围。 |
 | 2026-12-03T19:21:32.853620+08:00 | checking | in-progress | OMP：核对仅部署备份路径的新建及既有目录权限证明，保留其他 writer 和回执。 | 原 Windows 红灯与两个原生分支提供现成回归证据，需求已明确，未完整调用 grill。 |
 | 2026-12-03T19:23:57.774659+08:00 | in-progress | checking | OMP：部署在 Windows 原生创建缺失的备份子目录，已有目录不改权限；持柄验证到备份结束，保留原有发布与回执校验。开始精确 SHA 原生 CI。 | unit-t3-deploy-parent-cutover-20261203T192223.xml，本机 4 passed、6 subtests passed；Ruff、Windows 必跑清单及双语说明一致性通过。未改测试夹具。Windows 原生及内审结论尚无。 |
+| 2026-12-03T20:54:40.390735+08:00 | checking | blocked | OMP 完整内审 CHANGES_REQUESTED：Windows 部署备份父目录回归关闭；前 14 项关闭 10 项、部分关闭 4 项，额外 8 项 P1，共 12 项开放，尚不能交付外审提示词。 | 680850e729172b8949d97baa40cec77c787e8603；CI 47095574654 首次 13/13，原生用例通过，四读十写匹配；reports/omp-review-680850e.txt 及同 stem 中文汇总。未发起 agy 或合并。 |
+| 2026-12-03T21:54:27.217504+08:00 | blocked | checking | OMP：用户确认只修 680850e 完整复审的十二项开放 P1，新候选 13/13 才再内审。 | reports/omp-review-680850e.txt：4 项部分关闭，8 项额外 P1。strict、分支、权限与外审门禁不变。 |
+| 2026-12-03T21:54:41.005962+08:00 | checking | in-progress | OMP：开始十二项限定修正及相应原生控制；未授权任何 P2、外审启动或发布。 | 同 SHA 原 CI 13/13 与原生报告为保留行为基线；复审原文逐项限定路径。不需要完整 grill，范围与验收条件已明确。 |
+| 2026-12-03T22:37:53.613752+08:00 | in-progress | checking | OMP：完成十二项 P1 限定实现与集成修正，推送候选以取证。未审、未判关闭。 | unit-t3-twelve-p1-final-20261203T223056.xml：macOS 88 passed，13 skipped，119 subtests passed。unit-t3-twelve-p1-repair-20261203T223014.xml：6 passed，6 subtests passed。保留首次失败记录。Ruff、两种安装器语法、三平台必跑清单、旧版写入拒绝/只读放行及十项写入对照通过。 |

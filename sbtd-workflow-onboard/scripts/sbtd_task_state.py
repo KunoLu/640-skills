@@ -142,8 +142,40 @@ class TaskStore:
         # Windows may return a caller-relative match; check-ignore changes cwd.
         return str(Path(image).absolute()) if image is not None else None
 
-    def _ignore_verdicts(self, paths: tuple[str, ...]):
+    def _ignore_case_modes(self, *, live: bool = False) -> tuple[bool, ...]:
+        """Return the possible case modes without inheriting operator config."""
+        from onboard import _smoke_git_config_scope
+
+        image = self._ensure_git()
+        if not _smoke_git_config_scope(self.root, git=image):
+            if live:
+                raise TaskStateError("handoff Git configuration cannot be inspected safely")
+            return False, True
+        if any(os.environ.get(key) for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")):
+            return False, True
+        checkout = self
+        if self.git_policy == "operator":
+            selected = self._operator_git(self._git_environment())
+            if selected is None or Path(selected).resolve() != image:
+                # A wrapper can supply its own case mode. Never use it for proof.
+                return False, True
+            checkout = TaskStore(self.root, read_only=True, git_policy="bounded", git=image)
+        result = checkout._git("config", "--no-includes", "--type=bool", "--get", "core.ignoreCase")
+        case = result.stdout.rstrip("\r\n")
+        if result.returncode == 0 and case in {"true", "false"}:
+            return (case == "true",)
+        if result.returncode == 1 and not result.stdout and not result.stderr:
+            # System and global config are disabled; absent does not mean false.
+            return False, True
+        raise TaskStateError("checkout ignore case behavior cannot be verified")
+
+    def _ignore_verdicts(self, paths: tuple[str, ...], *, ignore_case: bool | None = None):
         environment = self._git_environment()
+        if ignore_case is not None:
+            environment.update(
+                GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.ignoreCase",
+                GIT_CONFIG_VALUE_0="true" if ignore_case else "false",
+            )
         if self.git_policy != "bounded":
             image = self._operator_git(environment)
             if image is None:

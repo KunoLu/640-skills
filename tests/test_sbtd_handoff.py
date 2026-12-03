@@ -14,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sbtd-workflow-onboard/scripts"))
 
+from onboard import project_git_environment
 from sbtd_handoff import HandoffPolicy, HandoffStore
 from sbtd_project import TaskDataError, open_regular_file
 from sbtd_task_state import TaskStateError, TaskStore
@@ -25,13 +26,9 @@ class HandoffTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve() / "project"
         self.root.mkdir()
-        self.env = {
-            **os.environ,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-        }
+        self.env = project_git_environment(smoke=True)
         subprocess.run(
-            ["git", "init", "-b", "main", str(self.root)],
+            ["git", "init", "--template=", "-b", "main", str(self.root)],
             env=self.env,
             capture_output=True,
             check=True,
@@ -322,6 +319,46 @@ class HandoffTests(unittest.TestCase):
         saved = self._save(handoffs)
         self.assertEqual(saved.status, "saved")
         self.assertFalse(handoffs.protect(confirmed=True))
+
+    def test_ambiguous_ignore_case_never_authorizes_a_private_handoff(self) -> None:
+        self._git("config", "--local", "core.ignoreCase", "false")
+        self._git("config", "--local", "--unset", "core.ignoreCase")
+        home = self.root.parent / "fixture-home"
+        home.mkdir()
+        config = home / "fixture.gitconfig"
+        config.write_bytes(b"[core]\n\tignoreCase = true\n")
+        nested = self.root / "docs/.gitignore"
+        nested.parent.mkdir()
+        nested.write_bytes(b"!/HANDOFFS/\n")
+        environment = dict(
+            self.env, HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(home),
+            GIT_CONFIG_GLOBAL=str(config),
+        )
+        with patch.dict(os.environ, environment, clear=True):
+            handoffs = HandoffStore(self._make_task(self.root))
+            blocked = self._save(handoffs, confirmed=False)
+            self.assertEqual(blocked.status, "unprotected")
+            self.assertFalse(blocked.persisted)
+            self.assertFalse((self.root / "docs/handoffs").exists())
+            self.assertEqual(nested.read_bytes(), b"!/HANDOFFS/\n")
+            self.assertEqual(self._save(handoffs).status, "unprotected")
+            self.assertFalse((self.root / "docs/handoffs").exists())
+
+            self._git("config", "--local", "core.ignoreCase", "false")
+            planned = self._save(handoffs, confirmed=False)
+            self.assertEqual(planned.status, "pending-confirmation")
+            self.assertFalse((self.root / "docs/handoffs").exists())
+            with patch.dict(os.environ, {
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.ignoreCase",
+                "GIT_CONFIG_VALUE_0": "true",
+            }):
+                self.assertEqual(self._save(handoffs, confirmed=False).status, "unprotected")
+            self._git("config", "--local", "--unset", "core.ignoreCase")
+
+            nested.write_bytes(b"/fixture-doc.note\n")
+            saved = self._save(handoffs)
+            self.assertEqual(saved.status, "saved")
+            self.assertEqual(handoffs.load(saved.path)["content"]["remaining"], ["verify change"])
 
     def test_protect_does_not_hide_unknown_existing_data(self) -> None:
         (self.root / ".gitignore").write_text("/.sbtd/\n", encoding="utf-8")

@@ -14,9 +14,10 @@ sys.path.insert(0, str(SCRIPTS))
 
 import sbtd_migration_files as files
 from onboard_contracts import ContractError
+from sbtd_cleanup_upgrade import remove_cleanup_tree
 from sbtd_migration_files import assert_private_file, require_private_directory, snapshot
 from sbtd_retirement_permissions import file_identity
-from sbtd_windows_cleanup_tree import check_original, check_restored, create_original, observe_tree, remove_tree, restore_tree
+from sbtd_windows_cleanup_tree import check_original, check_restored, create_original, observe_tree, restore_tree
 from tests.retirement_fixture import retirement_fixture_root
 from tests.test_sbtd_retirement import native_file_acl
 
@@ -40,6 +41,13 @@ class WindowsCleanupTreeTests(unittest.TestCase):
 
     def _guard(self):
         self.assertFalse(self.target.exists())
+
+    def _remove(self, state, permissions, *, before_withdrawal):
+        remove_cleanup_tree(
+            self.target, state, {"kind": "windows-dacl", "entries": permissions},
+            {"path": str(self.original), "state": state},
+            scope=self.base, private_root=self.vault, before_withdrawal=before_withdrawal,
+        )
 
     def test_windows_cleanup_tree_restores_protected_nested_native_metadata(self):
         self.member.chmod(stat.S_IREAD)
@@ -72,12 +80,14 @@ class WindowsCleanupTreeTests(unittest.TestCase):
             create_original(self.target, self.original, state, permissions, private_root=self.vault)
         self.assertEqual(snapshot(self.base), before)
 
-        remove_tree(
-            self.target, state, permissions,
+        self._remove(
+            state, permissions,
             before_withdrawal=lambda: check_original(backup, permissions, private_root=self.vault),
         )
         self.assertFalse(self.target.exists())
         self.assertEqual(list(self.base.iterdir()), [self.vault])
+        held = self.original.with_name(self.original.name + "-held")
+        self.assertEqual(observe_tree(held), (state, permissions))
         restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=self._guard)
         self.assertEqual(snapshot(self.target), state)
         self.assertNotEqual(file_identity(self.member), original_identity)
@@ -99,8 +109,8 @@ class WindowsCleanupTreeTests(unittest.TestCase):
                 create_original(self.target, self.original, state, permissions, private_root=self.vault)
             self.assertEqual(caught.exception.code, "state-conflict")
             with self.assertRaises(ContractError) as caught:
-                remove_tree(
-                    self.target, state, permissions,
+                self._remove(
+                    state, permissions,
                     before_withdrawal=lambda: self.fail("unproved tree reached the removal gate"),
                 )
             self.assertEqual(caught.exception.code, "state-conflict")
@@ -139,8 +149,8 @@ class WindowsCleanupTreeTests(unittest.TestCase):
                         observe_tree(self.target, for_withdrawal=True)
                     self.assertEqual(refused.exception.code, "permissions-unproven")
                     with self.assertRaises(ContractError):
-                        remove_tree(
-                            self.target, state, permissions,
+                        self._remove(
+                            state, permissions,
                             before_withdrawal=lambda: self.fail("unproved live tree reached withdrawal"),
                         )
                 self.assertEqual(snapshot(self.base), before)
@@ -167,7 +177,7 @@ class WindowsCleanupTreeTests(unittest.TestCase):
                     create_original(self.target, self.original, state, permission_evidence, private_root=self.vault)
                 self.assertEqual(refused.exception.code, code)
             with self.assertRaises(ContractError) as refused:
-                remove_tree(self.target, state, unsafe, before_withdrawal=guard)
+                self._remove(state, unsafe, before_withdrawal=guard)
             self.assertEqual(refused.exception.code, "windows-staging-privacy-unproven")
         stage.assert_not_called()
         guard.assert_not_called()
@@ -201,7 +211,7 @@ class WindowsCleanupTreeTests(unittest.TestCase):
     def test_windows_cleanup_tree_rechecks_private_native_proof_at_restore_cutover(self):
         state, permissions = observe_tree(self.target)
         backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)
-        remove_tree(self.target, state, permissions, before_withdrawal=lambda: None)
+        self._remove(state, permissions, before_withdrawal=lambda: None)
         sidecar, = self.vault.glob("*.windows-tree.json")
         original_proof = sidecar.read_bytes()
 
@@ -270,10 +280,76 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         self.assertEqual((holder / "unclaimed.txt").read_bytes(), b"retain private stage residue")
         check_original(backup, permissions, private_root=self.vault)
 
+    def test_windows_direct_cleanup_keeps_intact_tree_when_original_evidence_is_lost(self):
+        import sbtd_windows_cleanup_tree as trees
+
+        (self.target / "!notes.md").write_bytes(b"keep the first file too")
+        relative = self.member.relative_to(self.target)
+        native_read = trees._member
+        stat_path = Path.stat
+        for loss in ("member", "sidecar"):
+            with self.subTest(loss=loss):
+                state, permissions = observe_tree(self.target, for_withdrawal=True)
+                original = self.vault / f"original-{loss}"
+                backup = create_original(self.target, original, state, permissions, private_root=self.vault)
+                locator = original.with_name(original.name + "-custody.json")
+                sidecar = original.with_name(original.name + ".windows-tree.json")
+                missing = original / relative if loss == "member" else sidecar
+                unavailable = self.vault / f"unavailable-{loss}"
+                held = None
+
+                def selected_custody():
+                    nonlocal held
+                    held = Path(json.loads(locator.read_bytes())["held"])
+
+                def different_device(path, **options):
+                    info = stat_path(path, **options)
+                    if loss == "sidecar" and path == self.vault and options.get("follow_symlinks", True):
+                        return os.stat_result((*info[:2], info.st_dev + 1, *info[3:]))
+                    return info
+
+                def lose_during_native_read(path, *args):
+                    item = native_read(path, *args)
+                    if held is not None and path == held / relative and not unavailable.exists():
+                        missing.rename(unavailable)
+                    return item
+
+                with (
+                    mock.patch.object(Path, "stat", new=different_device),
+                    mock.patch.dict(os.environ),
+                    mock.patch.object(trees, "_member", side_effect=lose_during_native_read),
+                    self.assertRaises(files.RetainedObjectError) as refusal,
+                ):
+                    os.environ.pop("GIT_DIR", None)
+                    os.environ.pop("GIT_WORK_TREE", None)
+                    remove_cleanup_tree(
+                        self.target, state, {"kind": "windows-dacl", "entries": permissions}, backup,
+                        scope=self.base, private_root=self.vault, before_withdrawal=selected_custody,
+                    )
+
+                self.assertFalse(self.target.exists())
+                self.assertFalse(missing.exists())
+                self.assertIsNotNone(held)
+                if loss == "sidecar":
+                    self.assertEqual(held.parent.parent, self.base)
+                    self.assertEqual(require_private_directory(held.parent), held.parent)
+                else:
+                    self.assertEqual(held.parent, self.vault)
+                self.assertIn({"path": str(held), "state": state}, refusal.exception.retained_refs)
+                self.assertEqual(observe_tree(held), (state, permissions))
+                with self.assertRaises(ContractError):
+                    restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=self._guard)
+                self.assertFalse(self.target.exists())
+                self.assertEqual(observe_tree(held), (state, permissions))
+
+                unavailable.rename(missing)
+                restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=self._guard)
+                check_restored(self.target, backup, permissions, private_root=self.vault)
+
     def test_windows_cleanup_tree_reports_commit_before_holder_disposal(self):
         state, permissions = observe_tree(self.target)
         backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)
-        remove_tree(self.target, state, permissions, before_withdrawal=lambda: None)
+        self._remove(state, permissions, before_withdrawal=lambda: None)
         committed = []
         release = files._release_removal_holder
 

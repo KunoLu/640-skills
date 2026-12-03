@@ -740,6 +740,140 @@ class UpgradeEngineTests(unittest.TestCase):
         verification = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
         self.assertEqual(verification["payload"]["status"], "aligned")
 
+    def test_launcher_replacement_keeps_recoverable_native_original(self):
+        import sbtd_migration_files as native
+        from tests.retirement_fixture import retirement_fixture_root
+
+        self.base = retirement_fixture_root(self.base)
+        require_withdrawal = sbtd_upgrade._require_upgrade_withdrawal_clear
+        report_publication = native._report_publication
+        select_original_slot = native._replacement_original_slot
+        for cutoff in ("withdrawal", "publication", "external-vault", "external-checkout", "healthy"):
+            with self.subTest(cutoff=cutoff), mock.patch.dict(os.environ):
+                os.environ.pop("GIT_DIR", None)
+                os.environ.pop("GIT_WORK_TREE", None)
+                skills = self._skills_root(f"skills-{cutoff}")
+                target = skills / "sbtd-workflow-onboard"
+                (target / "nested" / "empty").mkdir(parents=True)
+                (target / "nested" / "user.txt").write_bytes(b"keep this user file\n")
+                (target / "SKILL.md").write_bytes(b"old workflow\n")
+                original = snapshot(target)
+                identity = target.stat()
+                resource_id = f"skill@{target}"
+                fixture = {"baseline_id": cutoff, "resources": [self._skill_fixture(target, "payload/onboard")]}
+                package = self._package(
+                    name=f"package-{cutoff}", fixture=fixture,
+                    files={"payload/onboard/SKILL.md": "new workflow\n"},
+                )
+                self._register(package)
+                vault = self._vault(f"vault-{cutoff}")
+                scope = {
+                    "schema_version": 1, "skills_roots": [str(skills)],
+                    "decisions": {str(target): "replace"},
+                }
+                plan = self._plan(scope, vault, package)
+                backup = sbtd_upgrade._upgrade_original_path(vault, plan["plan_id"], resource_id)
+                unavailable = backup.with_name("fixture-offline")
+                locator_path = backup.with_name(f"{backup.name}.withdrawn") / "binding.json"
+
+                def select_slot(path, destination, live_device, vault_device):
+                    # Simulate device selection only; custody and both native renames are real.
+                    if cutoff in {"external-vault", "external-checkout"}:
+                        vault_device = -1
+                    return select_original_slot(path, destination, live_device, vault_device)
+
+                def check_then_withdraw(*args):
+                    require_withdrawal(*args)
+                    if cutoff == "withdrawal" and args[1]["target"] == str(target):
+                        backup.rename(unavailable)
+
+                def publish_then_lose_copy(destination, *args):
+                    report_publication(destination, *args)
+                    if destination == target and cutoff in {"publication", "external-vault"}:
+                        backup.rename(unavailable)
+
+                with (
+                    mock.patch.object(sbtd_upgrade, "_require_upgrade_withdrawal_clear", new=check_then_withdraw),
+                    mock.patch.object(native, "_report_publication", new=publish_then_lose_copy),
+                    mock.patch.object(native, "_replacement_original_slot", new=select_slot),
+                ):
+                    if cutoff == "external-checkout":
+                        for override in ("GIT_DIR", "GIT_WORK_TREE"):
+                            with mock.patch.dict(os.environ, {override: str(skills)}):
+                                with self.assertRaises(ContractError) as refused:
+                                    self._apply_local(plan)
+                                self.assertEqual(refused.exception.code, "private-scope")
+                            self.assertTrue(os.path.samestat(identity, target.stat()))
+                            self.assertEqual(snapshot(target), original)
+                            self.assertFalse(locator_path.exists())
+                        (skills / ".git").write_bytes(b"gitdir: fixture-worktree\n")
+                        with self.assertRaises(ContractError) as refused:
+                            self._apply_local(plan)
+                        self.assertEqual(refused.exception.code, "private-scope")
+                        self.assertTrue(os.path.samestat(identity, target.stat()))
+                        self.assertEqual(snapshot(target), original)
+                        self.assertFalse(locator_path.exists())
+                        continue
+                    receipt = self._apply_local(plan)
+                row = self._receipt_rows(receipt)[resource_id]
+                self.assertEqual(row["backup_ref"], {"path": str(backup), "state": original})
+                if cutoff == "withdrawal":
+                    self.assertEqual(receipt["status"], "failed")
+                    self.assertNotIn("commit_identity", row)
+                    self.assertEqual(snapshot(target), original)
+                    self.assertTrue(os.path.samestat(identity, target.stat()))
+                    self.assertEqual(snapshot(unavailable), original)
+                    self.assertFalse(locator_path.exists())
+                    continue
+
+                self.assertEqual((target / "SKILL.md").read_bytes(), b"new workflow\n")
+                self.assertRegex(row["commit_identity"], r"^[0-9a-f]{64}$")
+                locator = json.loads(locator_path.read_bytes())
+                held = Path(locator["held_ref"]["path"])
+                if cutoff == "external-vault":
+                    self.assertEqual(held.parent.parent, target.parent)
+                    self.assertTrue(held.parent.name.startswith(".sbtd-package-withdrawn-"))
+                else:
+                    self.assertEqual(held, locator_path.parent / "original")
+                self.assertTrue(os.path.samestat(identity, held.stat()))
+                self.assertEqual(snapshot(held), original)
+                self.assertEqual(locator["target"], str(target))
+                self.assertEqual(locator["backup_ref"], row["backup_ref"])
+                self.assertEqual(locator["held_ref"], {"path": str(held), "state": original})
+                self.assertEqual(locator["identity"], [identity.st_dev, identity.st_ino])
+                self.assertEqual(locator["holder_identity"], [held.parent.stat().st_dev, held.parent.stat().st_ino])
+                if cutoff == "healthy":
+                    self.assertEqual(receipt["status"], "complete")
+                    self.assertEqual(snapshot(backup), original)
+                    retried = self._apply_local(plan, receipt)
+                    self.assertEqual(self._receipt_rows(retried)[resource_id]["result"], "skipped-complete")
+                    later = self._package(
+                        name="later-package", fixture={**fixture, "baseline_id": "later"},
+                        files={"payload/onboard/SKILL.md": "later workflow\n"},
+                    )
+                    self._register(later)
+                    later_plan = self._plan(scope, vault, later)
+                    later_receipt = self._apply_local(later_plan)
+                    self.assertEqual(later_receipt["status"], "complete")
+                    self.assertEqual((target / "SKILL.md").read_bytes(), b"later workflow\n")
+                    self.assertEqual(snapshot(held), original)
+                    continue
+
+                self.assertEqual(receipt["status"], "failed")
+                self.assertTrue(row["mutated"])
+                self.assertFalse(backup.exists())
+                self.assertEqual(receipt["payload"]["failure"]["retained_refs"], [locator["held_ref"]])
+                # Reconstitute only the absent canonical copy, leaving native custody untouched.
+                native.backup_reference(locator["held_ref"], backup, private_root=vault)
+                with self.assertRaises(ContractError) as refused:
+                    self._apply_local(plan, receipt)
+                self.assertEqual(refused.exception.code, "foreign-content-conflict")
+                recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                self.assertEqual(self._apply_recovery_local(recovery)["status"], "complete")
+                self.assertEqual(snapshot(target), original)
+                self.assertTrue(os.path.samestat(identity, held.stat()))
+                self.assertEqual(snapshot(held), original)
+
     def test_apply_requires_matching_confirmation(self):
         skills = self._skills_root()
         target = skills / "skill-a"

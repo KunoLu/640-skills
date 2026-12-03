@@ -1,4 +1,4 @@
-"""Join read-only retirement discovery to ordinary Onboard plan and reset.
+"""Join read-only retirement discovery to Onboard plan, init, and reset.
 
 Discovery never enumerates accounts. Only a confirmed reset can retire selected
 configuration; launcher withdrawal can also use separately completed receipts.
@@ -196,7 +196,7 @@ def _private_path(value: str | None) -> Path | None:
 
 def _observe_registrations(
     selections, *, home, environ, replacing_launcher, observation_roots=None,
-    mutating_directories=False, allow_unknown_omp_settings=False,
+    mutating_directories=False, allow_unknown_omp_settings=False, watch_missing=False,
 ):
     from sbtd_upgrade_hosts import _merge_registration_contexts, _registration_observations, _same_file_entry
 
@@ -215,6 +215,7 @@ def _observe_registrations(
         host, primary, [Path(root) for root in roots], home=home, environ=environ,
         replacing_launcher=replacing_launcher,
         allow_unknown_omp_settings=allow_unknown_omp_settings,
+        watch_missing=watch_missing,
     )
     explicit = [{f"{host}_cwds": roots, **row} for row in selections["configs"]]
     observed = []
@@ -228,36 +229,94 @@ def _observe_registrations(
     return explicit, observed, paths
 
 
-def _observation_domain_paths(domains, *, projects, home, environ) -> set[str]:
+def _selected_host(args) -> str | None:
+    platform = (getattr(args, "platform", None) or "").strip().lower().replace("_", "-")
+    return {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
+
+
+def _configured_names(host, configs):
+    for row in configs:
+        path = row["path"]
+        yield path
+        if host == "omp":
+            yield str(Path(path).with_name(".mcp.json"))
+
+
+def _registration_paths(scope, *, home, environ, replacing_launcher=False) -> set[str]:
+    _, _, watched = _observe_registrations(
+        scope, home=home, environ=environ, replacing_launcher=replacing_launcher,
+        mutating_directories=True, watch_missing=True,
+    )
+    watched.update(_configured_names(scope["host"], scope["configs"]))
+    return watched
+
+
+def _observation_domain_paths(domains, *, projects, home, environ, rootless_codex_init=False) -> set[str]:
     from sbtd_cleanup_legacy import _domain_paths
 
     watched: set[str] = set()
     for host in dict.fromkeys(domains):
-        configs = _domain_paths(host, home, environ)
-        _, _, paths = _observe_registrations(
-            {"host": host, "configs": configs, "projects": projects},
-            home=home, environ=environ, replacing_launcher=False, mutating_directories=True,
-        )
-        watched.update(paths)
-        watched.update(row["path"] for row in configs)
-        if host == "omp":
-            watched.update(str(Path(row["path"]).with_name(".mcp.json")) for row in configs)
+        if host == "codex" and rootless_codex_init:
+            configs, linked = _rootless_codex_check_configs(home, environ)
+            if linked:
+                watched.update(row["path"] for row in linked)
+            else:
+                configs = _domain_paths(host, home, environ)
+        else:
+            configs = _domain_paths(host, home, environ)
+        watched.update(_registration_paths(
+            {"host": host, "configs": configs, "projects": projects}, home=home, environ=environ,
+        ))
     return watched
 
 
-def require_reset_observation_domains_clear(
-    target: Path, *, domains, selections, home: Path, environ,
+def _bound_observation_paths(bindings, *, environ) -> set[str]:
+    from sbtd_launcher_retirement import launcher_domain_context
+
+    watched: set[str] = set()
+    seen = set()
+    for binding in bindings:
+        for domain in binding["domains"]:
+            watched.update(domain["watched"])
+            if retirement := domain["retirement"]:
+                watched.update(retirement["retired_paths"])
+                watched.add(str(Path(retirement["plan_ref"]["path"]).parent))
+            key = domain["host"], tuple(sorted(domain["context"].items()))
+            if key not in seen:
+                seen.add(key)
+                home, context = launcher_domain_context(domain, environ)
+                watched.update(_registration_paths(
+                    domain, home=home, environ=context, replacing_launcher=domain["host"] == "omp",
+                ))
+    return watched
+
+
+def _overlaps_observed(target: Path, physical: Path, observed: Path, observed_physical: Path) -> bool:
+    return paths_overlap(target, observed) or paths_overlap(physical, observed_physical)
+
+
+def require_setup_observation_domains_clear(
+    *targets: Path, args, projects, home: Path, environ, bindings=(), rootless_codex_init=False,
 ) -> None:
-    """Recheck explicit observation against a reset write, without retirement authority."""
+    """Refresh only selected observation scopes; a protected name never grants write authority."""
+    if not targets:
+        return
+    domains = getattr(args, "retirement_domain", None) or ()
+    if host := _selected_host(args):
+        domains = (host, *domains)
+    if bindings:
+        projects = sorted(set(projects) | {str(rule.parent) for rule in bound_project_rules(bindings)})
     watched = _observation_domain_paths(
-        domains, projects=selections.get("observation_roots", selections["projects"]),
-        home=home, environ=environ,
+        domains, projects=projects, home=home, environ=environ, rootless_codex_init=rootless_codex_init,
     )
-    physical = target.resolve()
-    for name in watched:
-        path = Path(name)
-        if paths_overlap(target, path) or paths_overlap(physical, path.resolve()):
-            raise ContractError("scope-conflict", "a reset write overlaps an explicitly selected host configuration")
+    watched.update(_bound_observation_paths(bindings, environ=environ))
+    if not watched:
+        return
+    observed = [(path, path.resolve()) for path in map(Path, watched)]
+    for target in targets:
+        physical = target.resolve()
+        if any(_overlaps_observed(target, physical, path, resolved) for path, resolved in observed):
+            raise ContractError("scope-conflict", f"setup write at {target} overlaps an explicitly selected host configuration")
 
 
 def _launch_context(host, home, environ):
@@ -275,7 +334,7 @@ def _launch_context(host, home, environ):
 
 def _onboard_retirement_view(
     selections, evidence, *, environ, home=None, purpose="reset", observation_roots=None,
-    allow_unavailable_toml=False,
+    allow_unavailable_toml=False, watch_missing=False,
 ):
     from sbtd_cleanup_legacy import _home, _inspect_graft, _retirement
     from sbtd_upgrade_hosts import _has_live_launcher
@@ -291,7 +350,8 @@ def _onboard_retirement_view(
             host == "omp" and purpose == "reset"
             and (bool(evidence) or _has_live_launcher(selections["retiring_launchers"]))
         ),
-        mutating_directories=purpose == "reset" and bool(selections.get("replacement_roots")),
+        mutating_directories=watch_missing or (purpose == "reset" and bool(selections.get("replacement_roots"))),
+        watch_missing=watch_missing,
     )
     selected = {**selections, "configs": explicit, **context}
     selected.pop("observation_roots", None)  # Inspection's projects remain the writable fence scope.
@@ -426,11 +486,11 @@ def preview(
         pairs = getattr(args, "retirement_binding", None) or ()
         selected_domains = getattr(args, "retirement_domain", None) or ()
         withdrawing = not retirement_only and (action == "reset" or bool(pairs or selected_domains))
+        watch_installation = not retirement_only and action in {"init", "reset"}
 
         # Excluding a template does not exclude the project's registrations.
         include_rules = not getattr(args, "skip_project_agents", False)
-        platform = (getattr(args, "platform", None) or "").strip().lower().replace("_", "-")
-        host = {"codex": "codex", "oh-my-pi": "omp", "omp": "omp"}.get(platform)
+        host = _selected_host(args)
         vault = _private_path(getattr(args, "retirement_backup_root", None))
         descriptor = _private_path(getattr(args, "retirement_evidence", None))
         if vault is not None:
@@ -510,7 +570,7 @@ def preview(
         })
         selections = {"host": host, "configs": configs, "projects": [str(p) for p in roots],
                       "vault": str(vault) if vault else None, "retiring_launchers": replaced}
-        if action == "reset" and not include_rules and selected_projects:
+        if action in {"init", "reset"} and not include_rules and selected_projects:
             selections["observation_roots"] = list(map(str, selected_projects))
         if withdrawing:
             selections["replacement_roots"] = sorted(map(str, directories))
@@ -520,6 +580,7 @@ def preview(
             selections, evidence, environ=environ, home=home, purpose=purpose,
             observation_roots=list(map(str, selected_projects)),
             allow_unavailable_toml=action in {"check", "init"} and not withdrawing and not evidence,
+            watch_missing=watch_installation,
         )
         candidates = render["candidates"] if action == "reset" else []
         if candidates and not physical_projects and _physical_project_roots(args) != selected_projects:
@@ -527,27 +588,29 @@ def preview(
         # A proven project fence is a selective write. Installing a whole
         # template afterwards would destroy both the user's rules and rollback.
         project_rules = [root / "AGENTS.md" for root in selected_projects]
-        watched = set(observed_paths) | {str(item["path"]) for item in (*configs, *report["items"])}
-        if host == "omp":
-            watched.update(str(Path(config["path"]).with_name(".mcp.json")) for config in configs)
-        if action == "reset" and selected_domains:
-            # These paths only veto installation; they are not retirement candidates.
+        watched = observed_paths | set(_configured_names(host, configs))
+        if action == "reset":
+            watched.update(str(item["path"]) for item in report["items"])
+        if watch_installation and selected_domains:
+            # Observation paths never become retirement candidates.
             watched.update(_observation_domain_paths(
-                selected_domains, projects=list(map(str, selected_projects)), home=home, environ=environ,
+                (kind for kind in selected_domains if kind != host),
+                projects=list(map(str, selected_projects)), home=home, environ=environ,
             ))
+        watched.update(row["path"] for row in linked_configs)
         if menu_target is not None:
             watched.add(str(menu_target))
-        watched_targets = [Path(name).resolve() for name in watched]
-        if menu_target is not None:
-            watched_targets.append(menu_target)
-        watched_files = watched | {str(path) for path in project_rules if os.path.lexists(path)}
+        watched_entries = [(path, path.resolve()) for path in map(Path, sorted(watched))]
+        existing_rules = [str(path) for path in project_rules if action == "reset" and os.path.lexists(path)]
+        directory_entries = watched_entries + [
+            (path, path.resolve()) for path in map(Path, sorted(set(existing_rules) - watched))
+        ]
         directory_overlaps = [
-            {"installationTarget": str(target), "retirementPath": name}
+            {"installationTarget": str(target), "retirementPath": str(path)}
             for target in directories
-            for name in sorted(watched_files)
-            if action == "reset" and (
-                path_contains(Path(name), target) or path_contains(Path(name).resolve(), target)
-            )
+            for physical in (target.resolve(),)
+            for path, resolved in directory_entries
+            if watch_installation and _overlaps_observed(target, physical, path, resolved)
         ]
         fences = {
             Path(candidate["path"]).resolve() for candidate in candidates
@@ -561,16 +624,19 @@ def preview(
             if operations[index].kind == "file" and target.is_file()
             and any(target.samefile(fence) for fence in fences)
         }
-        unsafe_overlap = action == "reset" and (
+        unsafe_overlap = watch_installation and (
             bool(directory_overlaps) or any(
-                any(path_contains(target, path) for path in watched_targets) and index not in suppressed
+                index not in suppressed and any(
+                    _overlaps_observed(operations[index].target, target, path, resolved)
+                    for path, resolved in watched_entries
+                )
                 for index, target in write_targets.items()
             )
         )
         stop = bool(report["status"] == "blocked" or render["stop"] or unsafe_overlap)
         reason = render.get("stop_reason")
         if unsafe_overlap:
-            reason = "Another installation would overwrite a preserved retirement target. Exclude that target and preview again."
+            reason = "An installation write overlaps a preserved host configuration or retirement target. Exclude that target and preview again."
         if candidates and vault is None:
             stop, reason = True, "Select an existing private --retirement-backup-root before confirming retirement."
         launcher_bindings = []
@@ -607,15 +673,13 @@ def preview(
                 ):
                     raise ContractError("scope-conflict", "a Skill replacement contains a bound retirement project")
                 installation = (*directories, *(target for index, target in write_targets.items() if index not in suppressed))
-                for binding in launcher_bindings:
-                    for domain in binding["domains"]:
-                        protected = list(map(Path, domain["watched"]))
-                        if retirement := domain["retirement"]:
-                            protected.extend(map(Path, retirement["retired_paths"]))
-                            protected.append(Path(retirement["plan_ref"]["path"]).parent)
-                        if any(path_contains(target, path) or path_contains(path, target)
-                               for target in installation for path in protected):
-                            raise ContractError("scope-conflict", "an installation write overlaps a bound retirement domain or vault")
+                protected = [(path, path.resolve()) for path in map(Path, _bound_observation_paths(
+                    launcher_bindings, environ=environ,
+                ))]
+                for target in installation:
+                    physical = target.resolve()
+                    if any(_overlaps_observed(target, physical, path, resolved) for path, resolved in protected):
+                        raise ContractError("scope-conflict", "an installation write overlaps a bound retirement domain or vault")
             except ContractError as error:
                 stop, reason, guidance = True, error.code, error.message
         plan_id = retirement_id = None
@@ -694,7 +758,8 @@ def preview(
             )
         if ordinary_skill_links:
             inputs["ordinary_skill_links"] = ordinary_skill_links
-        execution = (inputs, retirement_id) if action == "reset" and not stop else None
+        # Init shares only the observation roots; it never has a retirement plan ID.
+        execution = (inputs, retirement_id) if action in {"init", "reset"} and not stop else None
         return public, execution, suppressed
     except (ContractError, ValueError, OSError, RuntimeError) as error:
         return {"status": "blocked", "blocked": True, "items": [], "reason": getattr(error, "code", "unsafe-retirement-input"),

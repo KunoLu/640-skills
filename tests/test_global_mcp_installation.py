@@ -2030,6 +2030,192 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(config.read_bytes(), raw)
                 self.assertTrue(os.path.samestat(identity, config.lstat()))
 
+    def test_init_protects_selected_observation_domains_without_launcher_or_receipt(self):
+        self.launcher.unlink()
+        target = self.launcher.parent.parent
+        domain = target / "provider"
+        domain.mkdir()
+        config = domain / "mcp.json"
+        raw = b'{"mcpServers":{"keep":{"command":"fixture-tool"}}}\n'
+        config.write_bytes(raw)
+        self.env["CLAUDE_CONFIG_DIR"] = str(domain)
+        unselected = self.home / ".omp/profiles/unselected/agent/settings.json"
+        unselected.parent.mkdir(parents=True)
+        unselected.write_bytes(b"inert unselected fixture\n")
+        rules = self.root / "global-rules.md"
+        before = snapshot(target)
+        for scope in (("--platform", "omp"), ("--platform", "codex", "--retirement-domain", "omp")):
+            with self.subTest(scope=scope):
+                flags = (*scope, "--global-agents-path", str(rules))
+                code, planned = self.cli("plan", "--action", "init", *flags)
+                self.assertEqual(code, 2, planned)
+                view = planned["graftRetirement"]
+                self.assertIn({"installationTarget": str(target), "retirementPath": str(config)}, view["directoryOverlaps"])
+                self.assertEqual(view["targetsToRetire"], [])
+                self.assertIsNone(view["confirmationId"])
+                code, refused = self.cli("init", "--yes", *flags)
+                self.assertEqual(code, 2, refused)
+                self.assertNotIn("retirementResult", refused)
+                self.assertEqual(snapshot(target), before)
+                self.assertFalse(rules.exists())
+
+        # A disjoint observed source stays read-only and does not prevent repair.
+        provider = self.root / "retained-provider"
+        domain.rename(provider)
+        self.env["CLAUDE_CONFIG_DIR"] = str(provider)
+        code, repaired = self.cli("init", "--yes", "--platform", "omp", "--global-agents-path", str(rules))
+        self.assertEqual(code, 0, repaired)
+        self.assertNotIn("retirementResult", repaired)
+        self.assertEqual((target / "SKILL.md").read_bytes(), (SCRIPTS.parent / "SKILL.md").read_bytes())
+        self.assertEqual((provider / "mcp.json").read_bytes(), raw)
+        self.assertEqual(unselected.read_bytes(), b"inert unselected fixture\n")
+
+    def test_init_rechecks_selected_observation_overlap_at_skill_withdrawal(self):
+        import onboard
+
+        self.launcher.unlink()
+        settings = self.home / ".omp/agent/settings.json"
+        settings.parent.mkdir(parents=True)
+        raw = b'{"mcpServers":{"keep":{"command":"fixture-tool"}}}\n'
+        stage = onboard.stage_external_skills
+
+        def enable_after_staging(*args, **kwargs):
+            staged = stage(*args, **kwargs)
+            settings.write_bytes(b"{}\n")
+            return staged
+
+        for scope, name in ((("--platform", "omp"), "primary"),
+                            (("--platform", "codex", "--retirement-domain", "omp"), "explicit")):
+            with self.subTest(domain=name):
+                skills = self.root / name
+                target = skills / "sbtd-workflow-onboard"
+                config = target / "provider/mcp.json"
+                config.parent.mkdir(parents=True)
+                config.write_bytes(raw)
+                note = target / "operator-note.txt"
+                note.write_bytes(b"preserve with registration\n")
+                before = snapshot(target)
+                identity = target.lstat()
+                settings.write_bytes(b'{"disabledProviders":["claude"]}\n')
+                self.env["CLAUDE_CONFIG_DIR"] = str(config.parent)
+                argv = ["onboard.py", "init", "--yes", "--json", "--global-skills-dir", str(skills), *scope]
+                with (
+                    patch.dict(os.environ, self.env, clear=True),
+                    patch.object(sys, "argv", argv),
+                    patch.object(onboard, "stage_external_skills", side_effect=enable_after_staging),
+                    redirect_stdout(io.StringIO()) as output,
+                    redirect_stderr(io.StringIO()),
+                ):
+                    code = onboard.main()
+                result = json.loads(output.getvalue())
+                self.assertEqual(code, 3, result)
+                (failed,) = [row for row in result["operationResults"] if row["status"] == "failed"]
+                self.assertEqual(failed["target"], str(target))
+                self.assertIn("selected host configuration", failed["reason"])
+                self.assertNotIn("retirementResult", result)
+                self.assertEqual(snapshot(target), before)
+                self.assertTrue(os.path.samestat(identity, target.lstat()))
+
+    def _reset_with_provider_activation(self, settings, config, flags, *, phase):
+        import onboard
+
+        backup_path = onboard.backup_path
+        copy_file = shutil.copy2
+
+        def before_backup(path):
+            backup = backup_path(path)
+            if phase == "backup" and path == config:
+                settings.write_bytes(b"{}\n")
+            return backup
+
+        def after_staging(source, destination, *args, **kwargs):
+            copied = copy_file(source, destination, *args, **kwargs)
+            staged = Path(destination)
+            if (
+                phase == "publication" and source == onboard.GLOBAL_AGENTS_TEMPLATE
+                and staged.parent.parent == config.parent and staged.parent.name.startswith(".sbtd-rules-stage-")
+            ):
+                self.assertFalse(config.exists())  # The original is held, not recreated by the fixture.
+                settings.write_bytes(b"{}\n")
+            return copied
+
+        argv = ["onboard.py", "reset", "--yes", "--json", "--global-skills-dir", str(self.skills), *flags]
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", argv),
+            patch.object(onboard, "backup_path", side_effect=before_backup),
+            patch.object(shutil, "copy2", side_effect=after_staging),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            code = onboard.main()
+        self.assertEqual(settings.read_bytes(), b"{}\n")
+        return code, json.loads(output.getvalue()), error.getvalue()
+
+    def test_reset_rechecks_primary_observation_at_rules_backup_and_publication(self):
+        self.launcher.unlink()
+        settings = self.home / ".omp/agent/settings.json"
+        settings.parent.mkdir(parents=True)
+        config = self.root / "provider/mcp.json"
+        config.parent.mkdir()
+        self.env["CLAUDE_CONFIG_DIR"] = str(config.parent)
+        flags = ("--platform", "omp", "--global-agents-path", str(config))
+        raw = b'{"mcpServers":{"keep":{"command":"fixture-tool"}}}\n'
+        config.write_bytes(raw)
+        identity = config.lstat()
+        for phase in ("backup", "publication"):
+            with self.subTest(phase=phase):
+                settings.write_bytes(b'{"disabledProviders":["claude"]}\n')
+                code, result, error = self._reset_with_provider_activation(settings, config, flags, phase=phase)
+                self.assertEqual(code, 3, result)
+                self.assertFalse(result["graftRetirement"]["blocked"], result)
+                self.assertIn("selected host configuration", error)
+                self.assertEqual(result["backups"], [])
+                self.assertNotIn("retirementResult", result)
+                self.assertEqual(config.read_bytes(), raw)
+                self.assertTrue(os.path.samestat(identity, config.lstat()))
+
+    def test_reset_rechecks_receipt_bound_observation_at_rules_publication(self):
+        self.set_server()
+        codex = self.retire_separately(self.config, "toml", "graft-mcp", host="codex", vault_name="codex-vault")
+        original_env = self.env.copy()
+        other_home = self.root / "bound-home"
+        agent = other_home / ".omp/agent"
+        agent.mkdir(parents=True)
+        settings = agent / "settings.json"
+        settings.write_bytes(b'{"disabledProviders":["claude"]}\n')
+        config = other_home / "provider/mcp.json"
+        config.parent.mkdir()
+        raw = b'{"mcpServers":{"keep":{"command":"fixture-tool"}}}\n'
+        config.write_bytes(raw)
+        identity = config.lstat()
+        self.env.update(HOME=str(other_home), USERPROFILE=str(other_home), CLAUDE_CONFIG_DIR=str(config.parent))
+        omp, _ = self.set_omp_server(config=agent / "mcp.json")
+        retired = self.retire_separately(omp, "json", "graft-omp-mcp", host="omp", vault_name="omp-vault")
+        self.env = original_env
+
+        flags = ("--retirement-binding", codex["plan_path"], codex["receipt_path"],
+                 "--retirement-binding", retired["plan_path"], retired["receipt_path"])
+        overlap = (*flags, "--global-agents-path", str(config))
+        code, planned = self.cli("plan", "--action", "reset", *overlap)
+        self.assertEqual(code, 0, planned)
+        confirmation = planned["graftRetirement"]["confirmationId"]
+        self.assertIsNotNone(confirmation)
+        code, result, error = self._reset_with_provider_activation(
+            settings, config, (*overlap, "--confirm-retirement", confirmation), phase="publication",
+        )
+        self.assertEqual(code, 3, result)
+        self.assertIn("selected host configuration", error)
+        self.assertEqual(result["backups"], [])
+        self.assertNotIn("retirementResult", result)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertTrue(os.path.samestat(identity, config.lstat()))
+
+        # Failure of a rules write does not undo disjoint, approved launcher withdrawal.
+        installed = self.launcher.parent.parent / "SKILL.md"
+        self.assertEqual(installed.read_bytes(), (SCRIPTS.parent / "SKILL.md").read_bytes())
+        self.assertFalse(self.launcher.exists())
+
     def test_renamed_launcher_reference_blocks_reset_before_installation(self):
         raw = self.set_server(name="renamed")
         for present in (True, False):

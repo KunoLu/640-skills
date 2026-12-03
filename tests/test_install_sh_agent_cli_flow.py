@@ -535,6 +535,56 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def test_powershell_upgrade_probe_requires_current_engine_and_adapter(self) -> None:
         self.assert_upgrade_probe_requires_current_engine_and_adapter(self.powershell_fake_onboard_environment())
 
+
+    def assert_upgrade_refuses_v1_engine(self, powershell=None) -> None:
+        source = self.make_legacy_plan_action_source()
+        scripts = source / "scripts"
+        for name in ("onboard.py", "sbtd_upgrade_cli.py", "sbtd_upgrade_hosts.py"):
+            shutil.copyfile(SOURCE_ROOT / "scripts" / name, scripts / name)
+        engine = scripts / "sbtd_upgrade.py"
+        # 95a6880 advertised v1 despite lacking the current native guards.
+        # Exercise the admission boundary without running the historical writer.
+        engine.write_text("INSTALLER_WRITE_CONTRACT = 1\n", encoding="utf-8")
+        plan = str(self.root / "plan.json")
+        receipt = str(self.root / "receipt.json")
+        verify = ("--phase=verify", "--plan", plan, "--json")
+        recovery = ("--phase=plan", "--upgrade-plan", plan, "--upgrade-receipt", receipt)
+        for mode, args in (("upgrade", verify), ("recovery", recovery), ("upgrade", ("--help",))):
+            with self.subTest(read_only=mode, args=args):
+                self.log_path.unlink(missing_ok=True)
+                forwarded = self.run_workflow_mode(mode, *args, source_root=source, powershell=powershell)
+                self.assertEqual(forwarded.returncode, 0, forwarded.stderr)
+                self.assertEqual(self.modes(), [mode])
+
+        writes = (
+            ("upgrade", ("--phase", "plan", "--scope", plan, "--backup-root", str(self.root))),
+            ("upgrade", ("--phase", "apply", "--plan", plan, "--confirm-plan", "fixture", "--yes")),
+            ("upgrade", (*verify, "--probe", "--yes")),
+            ("recovery", (*recovery, "--output", str(self.root / "recovery.json"))),
+            ("recovery", ("--phase=apply", "--upgrade-recovery-plan", plan, "--confirm-recovery", "fixture", "--yes")),
+        )
+        for mode, args in writes:
+            with self.subTest(refused=mode, args=args):
+                self.log_path.unlink(missing_ok=True)
+                refused = self.run_workflow_mode(mode, *args, source_root=source, powershell=powershell)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn("not compatible with this action", refused.stderr)
+                self.assertFalse(self.log_path.exists())
+
+        shutil.copyfile(SOURCE_ROOT / "scripts" / engine.name, engine)
+        for mode, args in writes:
+            with self.subTest(current=mode, args=args):
+                self.log_path.unlink(missing_ok=True)
+                forwarded = self.run_workflow_mode(mode, *args, source_root=source, powershell=powershell)
+                self.assertEqual(forwarded.returncode, 0, forwarded.stderr)
+                self.assertEqual(self.modes(), [mode])
+
+    def test_bash_upgrade_refuses_v1_engine_before_writes(self) -> None:
+        self.assert_upgrade_refuses_v1_engine()
+
+    def test_powershell_upgrade_refuses_v1_engine_before_writes(self) -> None:
+        self.assert_upgrade_refuses_v1_engine(self.powershell_fake_onboard_environment())
+
     def assert_recovery_requires_current_writer(
         self, powershell: tuple[str, dict[str, str]] | None = None,
     ) -> None:

@@ -366,6 +366,7 @@ class HandoffIgnoreReplayTests(unittest.TestCase):
             ("false", self.rules[Path("docs/.gitignore")], False),
             ("false", b"!/HANDOFFS/\n", False),
             ("true", b"!/HANDOFFS/\n", True),
+            ("true", b"!/handoffs/\n/HANDOFFS/\n", False),
             ("false", b"!/handoffs/\n", True),
         )
         for ignore_case, rule, blocked in cases:
@@ -387,6 +388,54 @@ class HandoffIgnoreReplayTests(unittest.TestCase):
                 self.assertFalse(self.target.exists())
                 self.assertEqual(snapshot(self.base), before)
                 self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_inherited_ignore_case_requires_protection_in_both_modes(self):
+        from sbtd_deployment_smoke import require_project_git_scopes
+        from sbtd_migration_plan import validate_legacy_inputs
+
+        self.git_config("--local", "core.ignoreCase", "false")
+        self.git_config("--local", "--unset", "core.ignoreCase")
+        manifest = self.plan()
+        manifest_path = self.vault / "handoff-plan.json"
+        manifest_path.write_bytes(contracts.canonical_json_bytes(manifest))
+        image = require_project_git_scopes((self.project,))
+        inherited = self.base / "fixture.gitconfig"
+        docs_ignore = self.project / "docs/.gitignore"
+        for case, rule, settings in (
+            ("true", b"!/HANDOFFS/\n", {"GIT_CONFIG_GLOBAL": str(inherited)}),
+            ("false", b"!/handoffs/\n/HANDOFFS/\n",
+             {"GIT_CONFIG_SYSTEM": str(inherited), "GIT_CONFIG_NOSYSTEM": "0"}),
+        ):
+            inherited.write_bytes(f"[core]\n\tignoreCase = {case}\n".encode("ascii"))
+            docs_ignore.write_bytes(rule)
+            before = snapshot(self.base)
+            with self.subTest(ignore_case=case), mock.patch.dict(os.environ, settings):
+                ordinary = subprocess.run(
+                    native_git_argv(self.project, "config", "--type=bool", "--get", "core.ignoreCase", git=image),
+                    check=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(ordinary.stdout.strip(), case.encode("ascii"))
+                with self.assertRaises(contracts.ContractError) as plan:
+                    self.plan()
+                with self.assertRaises(contracts.ContractError) as bound:
+                    validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                with self.assertRaises(contracts.ContractError) as apply:
+                    apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
+                self.assertEqual(
+                    (plan.exception.code, bound.exception.code, apply.exception.code),
+                    ("private-scope", "private-scope", "private-scope"),
+                )
+            self.assertFalse(self.target.exists())
+            self.assertEqual(snapshot(self.base), before)
+            self.assertEqual(list(self.scratch.iterdir()), [])
+
+        docs_ignore.write_bytes(self.rules[Path("docs/.gitignore")])
+        inherited.write_bytes(b"[core]\n\tignoreCase = true\n")
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(inherited)):
+            receipt, code = apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.target.read_bytes(), (self.vault / "handoff-alpha.md").read_bytes())
+        self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_ambient_excludes_do_not_protect_migration_handoffs(self):
         from sbtd_deployment_smoke import require_project_git_scopes

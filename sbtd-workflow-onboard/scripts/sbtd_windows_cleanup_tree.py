@@ -10,6 +10,7 @@ import json
 import os
 import stat
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -345,6 +346,7 @@ def check_restored(
 
 
 def _delete_members(root: Path, members: Mapping[str, Any]) -> None:
+    """Dispose of a rehearsal or failed replay stage, never a live original."""
     with _parents(root) as volume:
         # Dispose of all descendants before their parents, irrespective of
         # whether a filename sorts before the root marker.
@@ -361,16 +363,43 @@ def _delete_members(root: Path, members: Mapping[str, Any]) -> None:
 
 
 def remove_tree(
-    target: Path, state: Mapping[str, Any], expected_permissions: Mapping[str, str], *,
+    target: Path, state: Mapping[str, Any], expected_permissions: Mapping[str, str], backup_ref: Mapping[str, Any], *,
+    private_root: Path, custody: AbstractContextManager[tuple[Path, Path, Callable[[], None]]],
     before_withdrawal: Callable[[], None],
 ) -> None:
     target = files._canonical(target)
-    members = _collect(target, for_withdrawal=True)
+    live_entries: _CutoverEntries = {}
+    members = _collect(target, for_withdrawal=True, cutover=live_entries)
     if _state(members) != state or _digests(members) != expected_permissions:
         _fail("the live Windows tree differs from the sealed cleanup", code="state-conflict")
     _require_private_replay(members)
-    before_withdrawal()
-    _delete_members(target, members)
+    check_original_at_cutover = bind_original(backup_ref, expected_permissions, private_root=private_root)
+    with custody as (held, _, recheck_custody), _parents(held) as custody_volume, _parents(target) as volume:
+        if custody_volume != volume:
+            _fail("Windows cleanup custody must be on the live NTFS volume")
+        before_withdrawal()
+        _recheck_cutover(target, live_entries)
+        moved = False
+        try:
+            with win._file(target, win._DELETE | win._READ_DATA, share=1, directory=True) as (handle, fd):
+                if _member(target, handle, fd, volume) != members[_ROOT]:
+                    _fail("the Windows cleanup root changed before withdrawal", code="state-conflict")
+                check_original_at_cutover()
+                files.require_private_directory(held.parent)
+                recheck_custody()
+                # A late proof failure must leave a whole original, not a partially disposed tree.
+                win._rename_handle(handle, held)
+                moved = True
+            if _collect(held) != members:
+                _fail("withdrawn Windows tree failed native readback", code="state-conflict")
+            check_original_at_cutover()
+            recheck_custody()
+            files.require_private_directory(held.parent)
+            files._require_absent_cleanup_destination(target)
+        except (ContractError, OSError, RuntimeError) as error:
+            if moved:
+                raise files.RetainedObjectError(held) from error
+            raise
 
 
 def _prove_private_creation(handle: int, user: Any) -> None:
@@ -392,6 +421,18 @@ def create_private_original_parent(path: Path, *, private_root: Path) -> None:
     path = _private_backup_path(path, private_root)
     with _parents(path), files._windows_private_creation() as creation, _create_private_directory(path, creation):
         pass
+
+
+def create_private_custody_parent(path: Path) -> os.stat_result:
+    """Create the cross-volume hold with protected privacy before any move."""
+    with _parents(path), files._windows_private_creation() as (attributes, user):
+        files._windows_create_private_directory(path, attributes)
+        try:
+            with win._file(path, share=3, directory=True) as (handle, fd):
+                _prove_private_creation(handle, user)
+                return os.fstat(fd)
+        except (ContractError, OSError, RuntimeError) as error:
+            raise files.RetainedObjectError(path) from error
 
 
 @contextlib.contextmanager

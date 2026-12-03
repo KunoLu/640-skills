@@ -322,10 +322,17 @@ class HandoffStore:
                     "handoff directory is tracked or its tracked status is unknown"
                 )
             probes = (HANDOFFS_DIR + "/", HANDOFFS_DIR + "/handoff.md")
-            verdicts = self.tasks._ignore_verdicts(probes)
-            if isinstance(verdicts, str):
-                raise TaskStateError("handoff protection cannot be verified by Git")
-            return all(verdicts[relative].ignored for relative in probes)
+            modes = self.tasks._ignore_case_modes(live=True)
+            proof = TaskStore(
+                self.tasks.root, read_only=True, git_policy="bounded", git=self.tasks._ensure_git(),
+            )
+            for mode in modes:
+                verdicts = proof._ignore_verdicts(probes, ignore_case=mode)
+                if isinstance(verdicts, str):
+                    raise TaskStateError("handoff protection cannot be verified by Git")
+                if not all(verdicts[relative].ignored for relative in probes):
+                    return False
+            return True
         # Without Git, only an exact root-anchored rule counts; the last
         # matching positive or negation decides whether it is still effective.
         target = self.tasks._path(".gitignore")

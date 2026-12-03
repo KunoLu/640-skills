@@ -2202,7 +2202,6 @@ class Rc3DeployCutoverTests(unittest.TestCase):
 
         import sbtd_deployment as deployment
         from sbtd_deployment_smoke import run_project_smoke
-        from sbtd_migration_files import rename_directory_exclusive
         from sbtd_omp_sources import active_omp_paths
         from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
         from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates, assert_proof_intact
@@ -2253,13 +2252,15 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 ]
                 original = snapshot(target)
 
-                def register_after_withdrawal(source, destination):
-                    rename_directory_exclusive(source, destination)
-                    if source == target:
+                check_dependencies = deployment._require_followup_launcher_dependencies_clear
+
+                def register_after_withdrawal(payload, roots, **options):
+                    if roots == (target,) and options.get("after_withdrawal") and not config.exists():
                         self.assertFalse(target.exists())
                         config.write_bytes(registration)
+                    return check_dependencies(payload, roots, **options)
 
-                with mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=register_after_withdrawal):
+                with mock.patch.object(deployment, "_require_followup_launcher_dependencies_clear", new=register_after_withdrawal):
                     result, code, output = fixture.deploy_followup(manifest_path, apply_path)
                 self.assertEqual(config.read_bytes(), registration)
                 row = next(row for row in result["operationResults"] if row["resource_id"] == replacement["resource_id"])
@@ -2294,14 +2295,15 @@ class Rc3DeployCutoverTests(unittest.TestCase):
         from dataclasses import replace
 
         import sbtd_deployment as deployment
+        import sbtd_migration_files as native
         from tests.retirement_fixture import retirement_fixture_root
         from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates
 
         _focused_installation_templates(self)
         catalog = deployment._installation_templates
         check_dependencies = deployment._require_followup_launcher_dependencies_clear
-        rename = os.rename
-        for cutoff in ("withdrawal", "disposal"):
+        report_publication = native._report_publication
+        for cutoff in ("withdrawal", "descendant", "disposal", "healthy"):
             with self.subTest(cutoff=cutoff), tempfile.TemporaryDirectory() as directory:
                 base = retirement_fixture_root(directory)
                 fixture = FollowupMigration(base, via_successor=False)
@@ -2339,87 +2341,61 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     resource = replacement["resource_id"]
                     backup = fixture.vault / manifest["manifest_id"] / "deploy" / resource
                     unavailable = backup.with_name("fixture-unavailable")
-                    probe = {"callback_entered": False, "target_matched": False, "backup_moved": False}
+                    held = backup.with_name(f"{backup.name}.withdrawn") / "original"
 
-                    def substitute_after_withdrawal_guard(payload, roots, **options):
-                        probe["callback_entered"] = True
-                        live = check_dependencies(payload, roots, **options)
+                    def check_then_withdraw(payload, roots, **options):
+                        result = check_dependencies(payload, roots, **options)
                         if roots == (target,) and not options.get("after_withdrawal"):
-                            probe["target_matched"] = True
-                            rename(backup, unavailable)
-                            probe["backup_moved"] = True
-                            shutil.copytree(unavailable, backup)
-                        return live
+                            if cutoff == "withdrawal":
+                                backup.rename(unavailable)
+                                shutil.copytree(unavailable, backup)
+                            elif cutoff == "descendant":
+                                member = backup / "nested" / "notes.txt"
+                                member.rename(unavailable)
+                                member.write_bytes(unavailable.read_bytes())
+                        return result
 
-                    def make_backup_unavailable_at_member_capture(source, destination, **options):
-                        probe["callback_entered"] = True
-                        rename(source, destination, **options)
-                        if (
-                            isinstance(source, Path) and source.name == "original.txt"
-                            and source.parent.parent == target.parent
-                            and source.parent.name.startswith(".sbtd-migration-retired-")
-                        ):
-                            probe["target_matched"] = True
-                            rename(backup, unavailable)
-                            probe["backup_moved"] = True
+                    def publish_then_lose_copy(destination, *args):
+                        report_publication(destination, *args)
+                        if destination == target and cutoff == "disposal":
+                            backup.rename(unavailable)
 
-                    fault = (
-                        mock.patch.object(
-                            deployment, "_require_followup_launcher_dependencies_clear",
-                            new=substitute_after_withdrawal_guard,
-                        )
-                        if cutoff == "withdrawal" else
-                        mock.patch.object(os, "rename", new=make_backup_unavailable_at_member_capture)
-                    )
-                    # execute_resource translates the exception to a generic row error.
-                    # Observe the real write and re-raise unchanged; never log payloads.
-                    install = deployment.install_reference
-
-                    def observe_install(reference, destination, *args, **kwargs):
-                        try:
-                            return install(reference, destination, *args, **kwargs)
-                        except (ContractError, OSError, RuntimeError) as error:
-                            if destination == target:
-                                causes = []
-                                exc = error
-                                for _ in range(3):
-                                    if exc is None:
-                                        break
-                                    tb = exc.__traceback__
-                                    sites = []
-                                    while tb is not None:
-                                        sites.append(f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}")
-                                        tb = tb.tb_next
-                                    causes.append((type(exc).__name__, getattr(exc, "code", None),
-                                                   getattr(exc, "winerror", None), sites[-4:]))
-                                    exc = exc.__cause__ or exc.__context__
-                                probe["install_failure"] = causes
-                            raise
-
-                    with fault, contextlib.ExitStack() as diagnostics:
-                        if os.name == "nt":
-                            diagnostics.enter_context(mock.patch.object(deployment, "install_reference", new=observe_install))
+                    with (
+                        mock.patch.object(deployment, "_require_followup_launcher_dependencies_clear", new=check_then_withdraw),
+                        mock.patch.object(native, "_report_publication", new=publish_then_lose_copy),
+                    ):
                         result, code, _ = fixture.deploy_followup(manifest_path, apply_path)
 
                 row = next(row for row in result["operationResults"] if row["resource_id"] == resource)
-                if os.name == "nt":
-                    probe.update(cutoff=cutoff, exit_code=code, row_status=row["status"], row_error=row["error"])
-                    print("Windows followup fixture:", probe, flush=True)
-                self.assertEqual((code, result["status"], row["status"]), (5, "failed", "failed"), result)
-                self.assertEqual(snapshot(unavailable), original, probe if os.name == "nt" else None)
-                if cutoff == "withdrawal":
+                if cutoff in {"withdrawal", "descendant"}:
+                    self.assertEqual((code, result["status"], row["status"]), (5, "failed", "failed"), result)
+                    self.assertEqual(snapshot(backup), original)
+                    self.assertTrue(unavailable.exists())
                     self.assertEqual(row["after"], original)
                     self.assertEqual(snapshot(target), original)
                     self.assertTrue(os.path.samestat(identity, target.stat()))
                     self.assertNotIn("publication", row)
-                else:
-                    self.assertFalse(backup.exists())
-                    self.assertEqual(snapshot(target), replacement["change"]["source_ref"]["state"])
-                    held, = target.parent.glob(".sbtd-migration-retired-*")
-                    self.assertTrue(os.path.samestat(identity, held.stat()))
-                    self.assertEqual(snapshot(held), original)
+                    self.assertFalse(held.exists())
+                    continue
+                goal = replacement["change"]["source_ref"]["state"]
+                self.assertEqual(snapshot(target), goal)
+                if cutoff == "disposal":
+                    self.assertEqual((code, result["status"], row["status"]), (5, "failed", "failed"), result)
+                    self.assertEqual(row["publication"]["state"], goal)
                     retained = json.loads(row["disposal_error"].split("; retained=", 1)[1])
                     self.assertIn({"path": str(held), "state": original}, retained)
+                else:
+                    self.assertEqual((code, result["status"], row["status"]), (0, "succeeded", "succeeded"), result)
+                    backup.rename(unavailable)
+                self.assertFalse(backup.exists())
+                self.assertEqual(snapshot(unavailable), original)
+                self.assertTrue(os.path.samestat(identity, held.stat()))
+                self.assertEqual(snapshot(held), original)
+                binding = json.loads((held.parent / "binding.json").read_bytes())
+                self.assertEqual(binding["target"], str(target))
+                self.assertEqual(binding["backup_ref"], row["backup_ref"])
+                self.assertEqual(binding["held_ref"], {"path": str(held), "state": original})
+                self.assertEqual(binding["identity"], [identity.st_dev, identity.st_ino])
 
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

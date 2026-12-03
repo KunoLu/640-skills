@@ -561,17 +561,17 @@ class RetirementProofTests(unittest.TestCase):
                 replacement.write_bytes(raw)
                 replacement.chmod(0o640)
                 wanted = replacement.lstat() if change == "identity" else config.lstat()
-                rename = os.rename
+                from sbtd_migration_files import rename_entry_exclusive
 
-                def drift_at_capture(source, destination, *args, **kwargs):
+                def drift_at_capture(source, destination):
                     if Path(source) == config:
                         if change == "identity":
                             replacement.replace(config)
                         else:
                             config.chmod(0o600)
-                    return rename(source, destination, *args, **kwargs)
+                    return rename_entry_exclusive(source, destination)
 
-                with patch("sbtd_migration_files.os.rename", side_effect=drift_at_capture):
+                with patch("sbtd_migration_files.rename_entry_exclusive", side_effect=drift_at_capture):
                     with self.assertRaises(ContractError):
                         apply_candidate(candidate, **execution)
                 self.assertEqual(config.read_bytes(), raw)
@@ -625,7 +625,7 @@ class RetirementProofTests(unittest.TestCase):
                 self.assertEqual(execution["backup_path"].read_bytes(), raw)
                 self.assertEqual(execution["receipt_path"].exists(), phase == "restore")
 
-    @unittest.skipUnless(os.name == "nt" or sys.platform.startswith("linux"), "native retirement file cutover")
+    @unittest.skipUnless(os.name == "nt" or sys.platform == "darwin" or sys.platform.startswith("linux"), "native file cutover")
     def test_native_retirement_requires_intent_and_backup_at_cutover(self):
         import sbtd_migration_files as native
 
@@ -653,6 +653,10 @@ class RetirementProofTests(unittest.TestCase):
                     (candidate,) = render_candidates(report, purpose="reset")["candidates"]
                     self.assertEqual(candidate["action"], action)
                     execution = self._execution(candidate, name)
+                    if sys.platform == "darwin":
+                        execution["expected"]["darwin_provenance"] = native._snapshot_darwin_file_provenance(
+                            config, candidate["before"],
+                        )
                     backup, receipt = execution["backup_path"], execution["receipt_path"]
                     intent = receipt.with_name(receipt.name + ".intent")
                     backup_candidate(candidate, destination=backup, vault=self.vault)
@@ -663,6 +667,13 @@ class RetirementProofTests(unittest.TestCase):
 
                         def at_cutoff(_fd, result):
                             return result == candidate["before"]["checksum"]
+                    elif sys.platform == "darwin":
+                        reader = "_darwin_member_provenance"
+
+                        def at_cutoff(path, _result):
+                            if action == "remove-file":
+                                return path.name == "original" and path.parent.name.startswith(".sbtd-migration-held-")
+                            return path == config and any(config.parent.glob(".sbtd-retirement-stage-*"))
                     elif action == "edit":
                         reader = "_require_plain_linux_file_acl"
 
@@ -767,7 +778,16 @@ class RetirementProofTests(unittest.TestCase):
             return save_document(path, document, **kwargs)
 
         with patch("sbtd_migration_files.save_document", side_effect=persist):
-            outcome = apply_candidate(candidate, **execution)
+            if os.name == "nt":
+                with self.assertRaises(ContractError) as refused:
+                    apply_candidate(candidate, **execution)
+                outcome = refused.exception.details["retirement_outcome"]
+                retained, = refused.exception.retained_refs
+                held = Path(retained["path"])
+                self.assertEqual(held.read_bytes(), raw)
+                self.assertTrue(os.path.samestat(original, held.lstat()))
+            else:
+                outcome = apply_candidate(candidate, **execution)
         self.assertEqual((outcome["writes"], outcome["receipt_path"]), (1, None))
         self.assertEqual(outcome["backup_ref"], backup)
         self.assertFalse(config.exists())
@@ -847,6 +867,8 @@ class RetirementProofTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_remove_and_restore_preserves_native_descriptor(self):
+        import sbtd_retirement_permissions as native
+
         config = self.home / "mcp.json"
         raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
         original_mode = _mode(config)
@@ -884,10 +906,29 @@ class RetirementProofTests(unittest.TestCase):
             )
         self.assertTrue(config.is_file())
         self.assertTrue(native_file_acl(config, world_rights="ReadAttributes") == original_acl)
-        retired = apply_candidate(
-            candidate, scope=config.parent, vault=self.vault, expected=expected,
-            receipt_path=receipt, plan_id=plan_id,
-        )
+        original_id = native.file_identity(config)
+        disposed = []
+
+        def dispose_after_witness(handle, *, read_only):
+            if native._file_identity(handle) == original_id:
+                self.assertFalse(config.exists())
+                completed = json.loads(receipt.read_bytes())
+                self.assertEqual(completed, _seal(completed["payload"], "receipt_id"))
+                intent = json.loads(receipt.with_name(receipt.name + ".intent").read_bytes())
+                self.assertEqual(completed["payload"]["intent_id"], intent["intent_id"])
+                self.assertEqual(completed["payload"]["after"], {"type": "absent", "checksum": None})
+                self.assertEqual(Path(completed["payload"]["backup_ref"]["path"]).read_bytes(), raw)
+                disposed.append(True)
+            delete(handle, read_only=read_only)
+
+        delete = native._delete_handle
+        with patch.object(native, "_delete_handle", side_effect=dispose_after_witness):
+            retired = apply_candidate(
+                candidate, scope=config.parent, vault=self.vault, expected=expected,
+                receipt_path=receipt, plan_id=plan_id,
+            )
+        self.assertEqual(disposed, [True])
+        self.assertEqual(list(config.parent.glob(".sbtd-migration-held-*")), [])
         self.assertFalse(config.exists())
         backup = Path(retired["backup_ref"]["path"])
         sidecar = backup.with_name(backup.name + ".windows-acl")
@@ -1019,7 +1060,11 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     patch.object(permissions, "_delete_handle", side_effect=measure_before_disposal),
                 ):
                     if artifact == "completion":
-                        applied = apply_candidate(candidate, **execution)
+                        with self.assertRaises(ContractError) as refused:
+                            apply_candidate(candidate, **execution)
+                        applied = refused.exception.details["retirement_outcome"]
+                        retained, = refused.exception.retained_refs
+                        self.assertEqual(Path(retained["path"]).read_bytes(), raw)
                         self.assertEqual((applied["writes"], applied["receipt_path"]), (1, None))
                     else:
                         with self.assertRaises(ContractError) as refused:

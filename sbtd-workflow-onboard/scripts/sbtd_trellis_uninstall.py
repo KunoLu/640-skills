@@ -1094,8 +1094,8 @@ def execute_trellis_uninstall(
     ``tl uninstall -y`` run in the project root. Recursive Darwin backup
     verification precedes the final replay; it can bind a caller's primary
     original with ``verify_darwin_footprint``. The caller's read-only authority
-    guard runs before and after the planner replay. Bounded live and backup
-    checks follow the last authority and tool binding checks on native paths.
+    guard runs before and after the final planner replay and its footprint scan.
+    Native paths then recheck their bound live and backup observations.
     None of these checks make the vendor process atomic
     with respect to other project writers.
     Darwin callers with a nested ``backup_root`` bind it to their actual
@@ -1236,8 +1236,6 @@ def execute_trellis_uninstall(
     if _checked_root(checked, environment) != checked:
         _fail("scope-conflict", "the project root changed during backup")
     final_plan = _run_planner(checked, tool, runner, environment)
-    if native_original is not None and before_execute is not None:
-        before_execute()
     latest = replay_footprint(final_plan, observe=observe_native_live)
     for resource, path, current in zip(resources, resource_paths, latest):
         if (current["before"] if darwin or native_original is not None else snapshot(path)) != resource["before"]:
@@ -1245,11 +1243,8 @@ def execute_trellis_uninstall(
                 "state-conflict",
                 "a prepared uninstall resource changed during backup",
             )
-    if native_original is None:
-        if darwin_vault is None:
-            check_skipped_paths()
-        if before_execute is not None:
-            before_execute()
+    if before_execute is not None:
+        before_execute()
     tool = _recheck_tool(payload["tool"])
     vendor_environ = _bound_vendor_environ(environment, tool)
     command = [tool["path"], "uninstall", "-y"]
@@ -1259,12 +1254,11 @@ def execute_trellis_uninstall(
             observation.recheck()
         for observation in live_observations:
             observation.recheck()
-        check_skipped_paths()
     elif recheck_native_original is not None:
         assert recheck_native_live is not None
         recheck_native_original()
         recheck_native_live()
-        check_skipped_paths()
+    check_skipped_paths()
     outcome["command"] = command
     outcome["backups"] = {"root": str(backup_dir if native_original is None else base), "refs": backup_refs}
     exit_code: int | None = None

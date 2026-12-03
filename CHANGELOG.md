@@ -52,6 +52,9 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Vendor cleanup rechecks live state and authorization before launch. On macOS, standalone cleanup and followup recovery require private destinations before copying originals. Windows OMP probes apply the same first-write rule to Skill copies.
 - Retirement, checkpoint replacement and followup package deployment retain recoverable originals when required backups, permission records or durable intent cannot be verified at cutover.
 - On Windows, deployment creates missing backup directories with private permissions rather than relying on inherited access. Existing directories must pass ownership and access checks; deployment does not change their permissions.
+- Mutating upgrade commands require a compatible write engine. First-run OMP setup must keep using its approved directory. A registration in a selected observation domain can block `init` repair or `reset`, but does not grant retirement authority.
+- Handoff protection must account for inherited Git case settings. Windows vendor cleanup rechecks retained-asset authorization after the live scan; Linux standalone cleanup rechecks live files after the backup scan.
+- Package replacement and direct v2 directory cleanup preserve a complete withdrawn original rather than depending on a backup check before the first file deletion. Keep retained trees and private evidence for reconciliation. A locator does not authorize restore or deletion.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

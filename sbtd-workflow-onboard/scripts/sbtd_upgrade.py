@@ -104,12 +104,14 @@ from sbtd_migration_files import (
     _require_same_observation,
     _snapshot_darwin_file_provenance,
     backup_reference,
+    bind_replacement_backup,
     directory_snapshot,
     install_reference,
     preflight_posix_permissions,
     read_file,
     remove_reference,
     rename_directory_exclusive,
+    replacement_custody_path,
     require_private_directory,
     restore_directory_reference,
     save_document,
@@ -131,7 +133,8 @@ __all__ = [
     "verify_upgrade",
 ]
 
-INSTALLER_WRITE_CONTRACT = 1
+# Upgrade and upgrade recovery require the final native original/backup guards.
+INSTALLER_WRITE_CONTRACT = 2
 
 PLAN_SCHEMA = "upgrade-plan"
 RECEIPT_SCHEMA = "upgrade-receipt"
@@ -1488,12 +1491,16 @@ def _require_upgrade_disposal(
     if not isinstance(refs, list) or not refs:
         _fail("state-conflict", "upgrade publication is verified but disposal requires manual reconciliation")
     held = []
+    backup = _upgrade_original_path(vault, plan_id, failure["resource_id"])
+    custody = {replacement_custody_path(backup), replacement_custody_path(backup, local_target=target)}
     for item in refs:
         ref = _expect_mapping(item, "retained upgrade reference")
         path = Path(_expect_abs_path(ref.get("path"), "retained upgrade path"))
         parts = relative_to_directory(path, target.parent)
-        if same_file_entry(path, target) or not parts or not parts[0].startswith(
-            (".sbtd-retirement-stage-", ".sbtd-migration-retired-", ".sbtd-migration-held-", ".sbtd-migration-stage-")
+        if path not in custody and (
+            same_file_entry(path, target) or not parts or not parts[0].startswith(
+                (".sbtd-retirement-stage-", ".sbtd-migration-retired-", ".sbtd-migration-held-", ".sbtd-migration-stage-")
+            )
         ):
             _fail("receipt-mismatch", "a retained upgrade path is outside its staging scope")
         if _lstat(_canonical(path)) is not None:
@@ -2266,6 +2273,9 @@ def _apply_upgrade_local(
         intents_dir = _ensure_private_subdir(vault, "intents")
         batch_dir = _ensure_private_subdir(vault, "originals") / plan_id[:16]
         require_private_directory(batch_dir, create=True)
+    launcher_targets = {
+        binding["target"] for binding in payload.get("graftRetirement", {}).get("launcher_bindings", ())
+    }
     for action in actions:
         resource = action["resource"]
         backup_ref: dict[str, Any] | None = None
@@ -2287,6 +2297,11 @@ def _apply_upgrade_local(
                     _retain_preflight_error(error, vault, "upgrade", plan_id=plan_id, resource_id=resource["id"])
         if resource["before"]["type"] != "absent":
             destination = _upgrade_original_path(vault, plan_id, resource["id"])
+            live = Path(resource["target"])
+            replacement_live = live.lstat() if (
+                resource["kind"] == "skill" and action["mechanical_before"]["type"] == "directory"
+                and (live.name.casefold() == "sbtd-workflow-onboard" or resource["target"] in launcher_targets)
+            ) else None
             backup_ref = backup_reference(
                 {
                     "path": resource["target"],
@@ -2294,8 +2309,12 @@ def _apply_upgrade_local(
                 },
                 destination,
                 private_root=vault,
-                darwin_acl=bool(permissions),
+                darwin_acl=bool(permissions) or replacement_live is not None,
             )
+            if replacement_live is not None:
+                action["replacement_backup"] = bind_replacement_backup(
+                    backup_ref, private_root=vault, target=live, expected_live=replacement_live,
+                )
             if permissions:
                 _require_retirement_identity(target, identity, permissions["mode_before"], owner)
                 if (
@@ -2304,14 +2323,17 @@ def _apply_upgrade_local(
                 ):
                     _fail("state-conflict", "retirement bytes or permissions changed before preservation")
                 _require_retirement_original_metadata(destination, resource["before"], permissions)
-                if sys.platform.startswith("linux"):
+                if sys.platform.startswith("linux") or _DARWIN_PROVENANCE in permissions:
                     original = _bound_retirement_original(resource, backup_ref, vault, plan_id)
                     preserved = _lstat(_canonical(destination))
                     if preserved is None:
                         _fail("preservation-failed", "retirement original disappeared before it could be bound", exit_code=3)
-                    action["preserve_linux_original"] = partial(
-                        _check_linux_retirement_original, original, vault, permissions["mode_before"], preserved,
-                    )
+                    if _DARWIN_PROVENANCE in permissions:
+                        action["darwin_original"] = preserved
+                    else:
+                        action["preserve_linux_original"] = partial(
+                            _check_linux_retirement_original, original, vault, permissions["mode_before"], preserved,
+                        )
             if _WINDOWS_ACL in permissions:
                 from sbtd_migration_files import preflight_windows_permissions
                 from sbtd_retirement import retain_windows_permissions
@@ -2384,7 +2406,15 @@ def _apply_upgrade_local(
                 intent["identity_before"] = resource["details"]["identity_before"]
             action["mechanical_desired"] = intent["mechanical_desired"]
             intent_path = _upgrade_intent_path(vault, plan_id, {"id": resource["id"], "attempt_id": attempt_id})
-            _save_once(intent_path, {"schema_version": 1, "payload": intent}, vault)
+            intent_document = {"schema_version": 1, "payload": intent}
+            if _DARWIN_PROVENANCE in intent:
+                reference = save_document(intent_path, intent_document, private_root=vault, darwin_acl=True)
+                action["preserve_darwin_retirement"] = partial(
+                    _check_darwin_retirement_cutover, action["backup_ref"], action["darwin_original"], vault,
+                    intent, intent_path, reference["state"],
+                )
+            else:
+                _save_once(intent_path, intent_document, vault)
             try:
                 created_parents = _ensure_parent_directories(Path(resource["target"]))
                 action["created_parents"] = created_parents
@@ -3084,6 +3114,36 @@ def _check_linux_retirement_original(
     _require_same_observation(preserved, _lstat(_canonical(path)))
 
 
+def _check_darwin_retirement_cutover(
+    backup: Mapping[str, Any], original: os.stat_result, vault: Path, binding: Mapping[str, Any],
+    intent_path: Path, intent_state: Mapping[str, Any],
+) -> None:
+    from sbtd_migration_files import (
+        _open_private_darwin_file,
+        _require_private_darwin_parents,
+        _snapshot_private_darwin_file,
+    )
+
+    path = Path(backup["path"])
+    intent_info = _lstat(_canonical(intent_path))
+    if intent_info is None:
+        _fail("intent-missing", "retirement requires the durable write intent")
+    with _open_private_darwin_file(path, vault) as stream:
+        fd = stream.fileno()
+        _require_same_observation(original, os.fstat(fd))
+        if (
+            f"{stat.S_IMODE(original.st_mode):04o}" != binding["mode_before"]
+            or _hash_stream(stream) != backup["state"]["checksum"]
+            or _require_plain_posix_permissions(fd, original) != binding[_DARWIN_PROVENANCE]
+        ):
+            _fail("preservation-failed", "the private retirement original no longer matches its seal", exit_code=3)
+        if _snapshot_private_darwin_file(intent_path, vault) != intent_state:
+            _fail("intent-mismatch", "the durable retirement intent changed before cutover")
+    _require_private_darwin_parents(intent_path, vault)
+    _require_same_observation(intent_info, _lstat(_canonical(intent_path)))
+    _require_same_observation(original, _lstat(_canonical(path)))
+
+
 def _check_windows_retirement_original(
     path: Path, vault: Path, checksum: str, mode: int,
     identities: tuple[str, str], sidecar_checksum: str,
@@ -3214,20 +3274,14 @@ def _write_resource(
         else:
             replay = {"posix_mode": int(mode_before, 8), "posix_owner": tuple(permissions[_POSIX_OWNER])}
             guard.update(_retirement_posix_options(permissions))
-        preserve = None
         if sys.platform.startswith("linux"):
             guard["before_cutover"] = mutation["preserve_linux_original"]
         elif _DARWIN_PROVENANCE in permissions:
-            if backup_ref is None:
-                _fail("preservation-failed", "retirement requires its private original", exit_code=3)
-            preserve = partial(
-                _require_retirement_original_metadata, Path(backup_ref["path"]), expected, permissions,
-            )
+            guard["before_cutover"] = mutation["preserve_darwin_retirement"]
         if sealed["details"].get("action") == "remove-file":
             mutation["mutation_started"] = True
             remove_reference(
                 target, expected, scope=scope, **guard,
-                before_withdrawal=preserve,
                 on_commit=lambda: mutation.update(published=None),
             )
             return
@@ -3238,7 +3292,7 @@ def _write_resource(
             _fail("render-drift", "freshly rendered retirement content differs from the sealed desired state")
         mutation["mutation_started"] = True
         write_file(
-            target, bytes(content), expected, scope=scope, **guard, **replay, before_publish=preserve,
+            target, bytes(content), expected, scope=scope, **guard, **replay,
             on_commit=lambda observation: mutation.update(published=observation),
         )
         return
@@ -3293,6 +3347,7 @@ def _install_verified_payload(
         expected,
         scope=scope,
         backup_ref=backup_ref,
+        replacement_backup=mutation.get("replacement_backup"),
         before_withdrawal=before_withdrawal,
         on_commit=lambda observation: mutation.update(published=observation),
     )

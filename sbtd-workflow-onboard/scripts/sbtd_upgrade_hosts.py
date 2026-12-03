@@ -913,11 +913,13 @@ def _omp_project_policy(
 
 
 def _claude_registration_paths(
-    primary: Path, fallback: Path, directory_faults: set[str] | None,
+    primary: Path, fallback: Path, directory_faults: set[str] | None, *, watched: set[str] | None = None,
 ) -> list[Path]:
     """OMP uses the first Claude file with a nonempty server map."""
     paths = []
     for path in (primary, fallback):
+        if watched is not None:
+            watched.add(str(path))
         kind = _regular_or_absent(str(path), directory_faults=directory_faults)
         if kind == "absent":
             continue
@@ -1243,8 +1245,10 @@ def _registration_observations(
     directory_faults: set[str] | None = None,
     for_probe: bool = False,
     allow_unknown_omp_settings: bool = False,
+    watch_missing: bool = False,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Observe selected projects and the selected agent's user-provider scope."""
+    # Setup guards also reserve selected names while an original is held aside.
     paths: set[str] = set()
     # Windows Path equality folds case even in case-sensitive directories.
     registrations: dict[str, dict[str, Any]] = {}
@@ -1252,6 +1256,8 @@ def _registration_observations(
 
     def add(path: Path, role: str, cwd: Path | None, *, local: bool = False, provider: str = "") -> None:
         key = str(path)
+        if watch_missing:
+            paths.add(key)
         row = registrations.setdefault(key, {
             "role": role, "path": key, **({"project_local": True} if local else {}),
         })
@@ -1295,7 +1301,9 @@ def _registration_observations(
         def add_claude(primary: Path, fallback: Path, cwd: Path | None, *, local: bool = False) -> None:
             pair = str(primary), str(fallback)
             if pair not in claude_sources:
-                claude_sources[pair] = _claude_registration_paths(primary, fallback, directory_faults)
+                claude_sources[pair] = _claude_registration_paths(
+                    primary, fallback, directory_faults, watched=paths if watch_missing else None,
+                )
             for path in claude_sources[pair]:
                 add(path, "omp-mcp", cwd, local=local, provider="claude")
 

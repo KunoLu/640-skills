@@ -2137,6 +2137,8 @@ def _cleanup_vendor_legacy_tree(
     blocked before execution; a failing vendor may leave partial changes.
     Preserve the complete footprint's backups and measured outcome for every
     post-execution failure, including a conflict outside the legacy tree.
+    Native launch refreshes caller authority without repeating the adapter's
+    recursive footprint scan or replacing its bound original proof.
     """
     from sbtd_trellis_uninstall import (
         _WindowsTransitionOriginal,
@@ -2349,7 +2351,9 @@ def _cleanup_resource(
 
                         assert before_mutation is not None
                         remove_cleanup_tree(
-                            target, before, transition_effect["permissions_before"], scope=scope, before_withdrawal=before_mutation,
+                            target, before, transition_effect["permissions_before"], backup_ref,
+                            scope=scope, private_root=Path(manifest["payload"]["backup_root"]),
+                            before_withdrawal=before_mutation,
                         )
                 else:
                     if not isinstance(value, bytes):

@@ -12,7 +12,7 @@ import stat
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from sbtd_migration_files import _entry_at, _is_reparse, _lstat, _search_directo
 from sbtd_project import TaskDataError, open_regular_file
 
 
-INSTALLER_OMP_WRITE_CONTRACT = 2
+INSTALLER_OMP_WRITE_CONTRACT = 3
 _WINDOWS_TRAVERSE = 0x0020
 
 
@@ -37,8 +37,10 @@ class RulesMirrorError(RuntimeError):
 
 
 class RulesScopeChanged(DestinationChanged):
-    def __init__(self) -> None:
-        super().__init__("the approved first-run OMP destination changed")
+    def __init__(self, *, published: bool = False) -> None:
+        self.published = published
+        detail = " after publication into the held parent" if published else ""
+        super().__init__("the approved first-run OMP destination changed" + detail)
 
 
 def _identity(info: os.stat_result | None, *, directory: bool) -> list[int] | None:
@@ -88,6 +90,7 @@ class RulesMirrorPlan:
     action: str
     agents_target: str
     skills_root: str
+    _setup_directories: dict[Path, list[int]] = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
     def from_token(cls, token: str) -> RulesMirrorPlan:
@@ -106,7 +109,7 @@ class RulesMirrorPlan:
         self, target: Path, physical: Path, observed: list[list[int] | None],
     ) -> None:
         if (
-            str(target) != self.target or str(physical) != self.physical
+            str(target) != self.target or physical != Path(self.physical)
             or observed != self.identities or observed[-1] is not None
             or _lstat(physical.with_name("AGENTS.md")) is not None
         ):
@@ -120,24 +123,86 @@ class RulesMirrorPlan:
             raise RulesScopeChanged from error
         self.require_destination(target, physical, destination_identity(physical))
 
-    def prepare_setup_parent(self, directory: Path) -> None:
-        """Exclusively create only the part of this setup mkdir needed by MCP."""
-        path = Path(self.physical)
-        for child in (path, path.parent):
-            parent = child.parent
-            count = len(parent.parts)
-            if directory.parts[:count] != parent.parts:
-                continue
+    @property
+    def _setup_root(self) -> Path:
+        return Path(self.physical).parent.parent
+
+    def covers_setup_target(self, target: Path) -> bool:
+        from sbtd_upgrade_paths import path_contains
+
+        root = self._setup_root
+        return target.parts[:len(root.parts)] == root.parts or path_contains(target, root)
+
+    def _record_setup_directory(self, path: Path, identity: list[int]) -> None:
+        self._setup_directories[path] = identity
+        for parent in (self._setup_root, Path(self.physical).parent):
+            if len(parent.parts) == len(path.parts) and _identity(_lstat(parent), directory=True) == identity:
+                self.identities[len(parent.parts) - 1] = identity
+                break
+
+    def publish_setup(
+        self, target: Path, prepare: Callable[[Path], None], authorize: Callable[[], None], *, directory: bool,
+    ) -> None:
+        """Publish a fresh first-run target into its bound parent, never a replacement."""
+        if not self.covers_setup_target(target):
+            raise RulesScopeChanged
+        mcp = Path(self.physical)
+        approved = dict(zip(reversed(mcp.parents), self.identities[:-1], strict=True))
+        approved.update(self._setup_directories)
+        parents = tuple(reversed(target.parents))
+        published = False
+
+        def approved_identity(path: Path) -> list[int] | None:
+            if path in approved:
+                return approved[path]
+            # An alias can reuse only an inode already held for this setup.
+            from sbtd_upgrade_paths import alias_spelling
+
+            spelling = alias_spelling(path)
+            for bound, expected in approved.items():
+                if expected is not None and spelling == alias_spelling(bound):
+                    if _identity(_lstat(path), directory=True) == expected:
+                        return expected
+            return None
+
+        def require_parents() -> None:
             self.require_current()
-            if self.identities[count - 1] is None:
-                try:
-                    with ExitStack() as stack:
-                        _, created = _pin_parent(child, self.identities[:count], stack)
-                        self.identities[:count] = created
-                        self.require_current()
-                except DestinationChanged as error:
-                    raise RulesScopeChanged from error
-            return
+            if any(
+                _identity(_lstat(path), directory=True) != identity
+                for path, identity in zip(parents, identities, strict=True)
+            ):
+                raise DestinationChanged
+
+        try:
+            self.require_current()
+            with ExitStack() as stack:
+                descriptors, identities = _pin_parent(target, [approved_identity(path) for path in parents], stack)
+                for path, identity in zip(parents, identities, strict=True):
+                    if len(path.parts) >= len(self._setup_root.parts):
+                        self._record_setup_directory(path, identity)
+                require_parents()
+                # POSIX can rename an open parent. Keep path-based payload staging
+                # outside the first-run tree and publish with the actual directory fd.
+                anchor = target.parent if os.name == "nt" else self._setup_root.parent
+                staging = _setup_workspace(anchor, descriptors[len(anchor.parts) - 1], stack)
+                staged = staging.path / target.name
+                prepare(staged)
+                authorize()
+                require_parents()
+                staging.require_current()
+                identity = staging.publish(staged, target, descriptors[-1], directory=directory)
+                published = True
+                if directory:
+                    self._record_setup_directory(target, identity)
+                require_parents()
+                if _identity(_lstat(target), directory=directory) != identity:
+                    raise DestinationChanged
+        except (DestinationChanged, FileExistsError) as error:
+            raise RulesScopeChanged(published=published) from error
+        except (ContractError, OSError, ValueError) as error:
+            if published:
+                raise RulesScopeChanged(published=True) from error
+            raise
 
 
 def verify_file(fd: int, expected: list[int] | None) -> None:
@@ -283,9 +348,11 @@ def _create_windows_parent(parent: int, name: str, stack: ExitStack) -> tuple[in
     return handle, fd
 
 
-def _pin_parent(path, identities, stack):
+def _pin_parent(
+    path: Path, identities: list[list[int] | None], stack: ExitStack,
+) -> tuple[list[int], list[list[int]]]:
     parent_fd = parent_handle = None
-    pinned = []
+    descriptors, pinned = [], []
     if os.name == "nt":
         from sbtd_retirement_permissions import _file as windows_file
 
@@ -307,6 +374,7 @@ def _pin_parent(path, identities, stack):
             fd = os.open(entry, _search_directory_flags(), dir_fd=parent_fd)
             stack.callback(os.close, fd)
         measured = _identity(os.fstat(fd), directory=True)
+        assert measured is not None  # An fstat is never an absent entry.
         if expected is None:
             named = _entry_at(parent_fd, directory.name) if parent_fd is not None else _lstat(directory)
             if _identity(named, directory=True) != measured:
@@ -315,8 +383,80 @@ def _pin_parent(path, identities, stack):
             raise DestinationChanged
         if os.name != "nt":
             parent_fd = fd
+        descriptors.append(fd)
         pinned.append(measured)
-    return parent_fd, pinned
+    return descriptors, pinned
+
+
+@dataclass(frozen=True)
+class _SetupWorkspace:
+    path: Path
+    descriptor: int
+    identity: os.stat_result
+
+    def require_current(self) -> None:
+        named = _lstat(self.path)
+        if named is None or _is_reparse(named) or not os.path.samestat(self.identity, named):
+            raise DestinationChanged
+
+    def publish(self, staged: Path, target: Path, parent: int, *, directory: bool) -> list[int]:
+        if os.name == "nt":
+            from sbtd_retirement_permissions import _DELETE, _file, _rename_handle
+
+            # The destination's entire chain denies delete sharing. Keep the
+            # candidate open through the no-replace move as well.
+            if _lstat(target) is not None:
+                raise DestinationChanged
+            with _file(staged, _DELETE, share=3, directory=directory) as (handle, descriptor):
+                identity = _identity(os.fstat(descriptor), directory=directory)
+                assert identity is not None
+                _rename_handle(handle, target)
+                return identity
+        identity = _identity(_entry_at(self.descriptor, staged.name), directory=directory)
+        if identity is None:
+            raise DestinationChanged
+        _rename_posix_parent(self.descriptor, parent, target.name)
+        return identity
+
+
+def _setup_workspace(anchor: Path, parent: int, stack: ExitStack) -> _SetupWorkspace:
+    name = ".sbtd-omp-setup-" + secrets.token_hex(16)
+    path = anchor / name
+    if os.name == "nt":
+        import msvcrt
+
+        handles = stack.enter_context(ExitStack())
+        _, descriptor = _create_windows_parent(msvcrt.get_osfhandle(parent), name, handles)
+    else:
+        os.mkdir(name, 0o700, dir_fd=parent)
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, descriptor)
+    identity = os.fstat(descriptor)
+
+    def remove_empty_workspace() -> None:
+        try:
+            if os.name == "nt":
+                handles.close()
+                workspace.require_current()
+                path.rmdir()
+            elif (named := _entry_at(parent, name)) is not None and os.path.samestat(identity, named):
+                os.rmdir(name, dir_fd=parent)
+        except (ContractError, DestinationChanged, OSError):
+            # A failed staging operation may leave a candidate. Never remove
+            # an unknown or repopulated tree while trying to report the failure.
+            print(f"OMP setup staging was retained; inspect {path}.", file=sys.stderr)
+
+    workspace = _SetupWorkspace(path, descriptor, identity)
+    stack.callback(remove_empty_workspace)
+    if os.name == "posix":
+        if identity.st_uid != os.geteuid() or identity.st_mode & 0o077:
+            raise DestinationChanged
+        if sys.platform == "darwin":
+            from sbtd_migration_files import _require_darwin_acl_absent
+
+            _require_darwin_acl_absent(descriptor)
+    workspace.require_current()
+    return workspace
 
 
 def _render(raw: bytes | None, name: str, server: dict) -> bytes:
@@ -348,7 +488,8 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
         payload = render(None)
         require_current(identities)
     with ExitStack() as stack:
-        parent_fd, pinned = _pin_parent(path, identities[:-1], stack)
+        descriptors, pinned = _pin_parent(path, identities[:-1], stack)
+        parent_fd = descriptors[-1] if os.name != "nt" else None
         entry = path.name if parent_fd is not None else path
         # Never truncate before checking both the object and the bytes.
         flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)

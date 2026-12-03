@@ -323,7 +323,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows NTFS originals")
     def test_windows_v2_vendor_refuses_stale_launch_proofs(self) -> None:
-        for mode in ("late-live", "late-sidecar"):
+        for mode in ("late-live", "late-sidecar", "late-retained"):
             with self.subTest(mode=mode):
                 self._released_batch_cleanup_after_native_hop(retained_package=True, windows_vendor=mode)
 
@@ -667,6 +667,9 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         late = first / "workspace/dev01/saved-draft.md"
         draft = b"synthetic operator draft\n"
         edited_sidecar = b'{"fixture":"later private metadata"}\n'
+        retained_asset = first.parent / ".sbtd/developer"
+        retained_edit = b"name=laterfixture\n"
+        refuse_launch = mode in ("late-live", "late-sidecar", "late-retained")
         retrying = False
 
         def run(command, *, cwd, **_):
@@ -678,7 +681,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             if command[1:] == ["uninstall", "--dry-run"]:
                 return CompletedProcess(command, 0, "Will be deleted (1 entries):\n  - .trellis/\n", "")
             self.assertEqual(command[1:], ["uninstall", "-y"])
-            self.assertNotIn(mode, ("late-live", "late-sidecar"), "stale proof must not reach vendor launch")
+            self.assertFalse(refuse_launch, "stale proof must not reach vendor launch")
             tree = root / ".trellis"
             launched.append(tree)
             if tree == second and not retrying:
@@ -731,6 +734,17 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     return result
 
                 runner = edit_after_replay
+            if mode == "late-retained":
+                collect = native_tree._collect
+
+                def save_during_live_observation(path, **options):
+                    members = collect(path, **options)
+                    if path == first and options.get("cutover") is not None:
+                        retained_asset.write_bytes(retained_edit)
+                    return members
+
+                with mock.patch.object(native_tree, "_collect", side_effect=save_during_live_observation):
+                    return execute_vendor(root, prepared, backup_root, runner=run, **kwargs)
             if Path(root) == second.parent and mode == "partial" and not retrying:
                 selected = kwargs["windows_transition"]
                 old = migration._source_backup_paths(manifest)[str(second)]
@@ -773,7 +787,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             initial = preview["migration"]["cleanup_transition"]
             result, code = cleanup(transition=initial)
             self.assertEqual((code, result["status"]), (5, "failed"), result)
-            if mode in ("late-live", "late-sidecar"):
+            if refuse_launch:
                 self.assertEqual(launched, [])
                 receipt, _ = receipt_path_for(result)
                 row = migration._result_index(receipt)[scopes[first].name]
@@ -783,11 +797,15 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 if mode == "late-live":
                     self.assertEqual(late.read_bytes(), draft)
                     original(first, initial)
-                else:
+                elif mode == "late-sidecar":
                     self.assertEqual(snapshot(first), observed[first])
                     backup = scopes[first] / f"transition-{initial['transition_id']}" / "original"
                     self.assertEqual(snapshot(backup), observed[first])
                     self.assertEqual(backup.with_name("original.windows-tree.json").read_bytes(), edited_sidecar)
+                else:
+                    self.assertEqual(retained_asset.read_bytes(), retained_edit)
+                    self.assertEqual(snapshot(first), observed[first])
+                    original(first, initial)
                 return
             self.assertEqual(launched, [first, second] if mode == "retry" else [first])
             self.assertEqual(snapshot(second), observed[second])
@@ -863,7 +881,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             self.assertFalse(second.exists())
 
     def _darwin_direct_skill_backup(self, cleanup, options, confirmation, preview, vault, evidence) -> None:
-        from sbtd_cleanup_upgrade import check_cleanup_original
+        from sbtd_cleanup_upgrade import check_cleanup_original, observe_cleanup_tree
         from tests.test_sbtd_native_cleanup_privacy import _set_darwin_acl
 
         effects = preview["payload"]["effects"]
@@ -917,6 +935,8 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         check_cleanup_original(result["backup_ref"], direct["permissions_before"], private_root=vault)
         retained = Path(result["backup_ref"]["path"]) / destination.name
         self.assertEqual(retained.read_bytes(), b"preserve this original\n")
+        held = retained.parent.with_name("original-held")
+        self.assertEqual(observe_cleanup_tree(held, direct["before"]), direct["permissions_before"])
 
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
@@ -1461,13 +1481,13 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         completed_skill, partial_skill = shared_skills
                         completed_before = snapshot(completed_skill)
 
-                        def interrupt_shared(target, state, permissions, *, scope, before_withdrawal):
+                        def interrupt_shared(target, state, permissions, backup_ref, **options):
                             if target == partial_skill:
-                                before_withdrawal()
+                                options["before_withdrawal"]()
                                 (target / "later.md").unlink()
                                 (target / "outside.txt").write_bytes(b"not a restorable original")
                                 raise ContractError("foreign-content-conflict", "isolated interrupted Skill removal")
-                            remove_cleanup_tree(target, state, permissions, scope=scope, before_withdrawal=before_withdrawal)
+                            remove_cleanup_tree(target, state, permissions, backup_ref, **options)
 
                         with mock.patch("sbtd_cleanup_upgrade.remove_cleanup_tree", side_effect=interrupt_shared):
                             code, partial = cleanup(checked_path, historical["verification_id"], *extra)

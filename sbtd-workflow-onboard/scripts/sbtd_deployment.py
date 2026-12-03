@@ -28,6 +28,7 @@ from sbtd_migration_files import (
     _lstat,
     _require_same_observation,
     backup_reference,
+    bind_replacement_backup,
     install_reference,
     read_file,
     require_private_directory,
@@ -556,28 +557,20 @@ def execute_resource(
         if private_root.is_relative_to(root):
             _prepare_target_parents(private_root, root)
             require_private_directory(private_root, create=True)
-        recheck_backup = None
+        replacement_backup = None
+        expected_live = _canonical(target).lstat() if guard_replacement_backup else None
         if before["type"] != "absent":
             with _deployment_backup_parents(backup_path, private_root):
                 result["backup_ref"] = backup_reference(
                     {"path": str(target), "state": before},
                     backup_path,
                     private_root=private_root,
+                    darwin_acl=guard_replacement_backup,
                 )
-            if guard_replacement_backup:
-                identity = _canonical(backup_path).lstat()
-                if not identity.st_ino:
-                    _fail("preservation-failed", "the deployment backup has no stable object identity", 3)
-
-                def require_original() -> None:
-                    _require_same_observation(identity, _lstat(_canonical(backup_path)))
-                    if snapshot(backup_path) != before:
-                        _fail("original-unavailable", "the exact deployment backup is unavailable", 3)
-                    require_private_directory(private_root)
-                    require_private_directory(backup_path.parent)
-                    _require_same_observation(identity, _lstat(_canonical(backup_path)))
-
-                recheck_backup = require_original
+                if expected_live is not None:
+                    replacement_backup = bind_replacement_backup(
+                        result["backup_ref"], private_root=private_root, target=target, expected_live=expected_live,
+                    )
         if snapshot(target) != before:
             _fail(
                 "state-conflict",
@@ -600,7 +593,7 @@ def execute_resource(
                 before_withdrawal=before_withdrawal,
                 before_publish=before_publish,
                 on_commit=on_commit,
-                recheck_backup=recheck_backup,
+                replacement_backup=replacement_backup,
             )
         cutover_finished = True
         after = snapshot(target)
@@ -620,13 +613,20 @@ def execute_resource(
         )
         if isinstance(error, contracts.ContractError) and error.code == _LAUNCHER_DEPENDENCY[0]:
             result["error"] = _LAUNCHER_DEPENDENCY[1]
+        elif guard_replacement_backup and isinstance(error, contracts.ContractError) and error.code in {
+            "cross-volume-custody", "private-scope",
+        }:
+            result["error"] = error.message
+        retained = getattr(error, "retained_refs", None)
         if published is not None:
             result["publication"] = {"state": goal, "identity": contracts._stage_publication_identity(published)}
             if not cutover_finished:
                 disposal = error.code if isinstance(error, contracts.ContractError) else "operation-io-failed"
-                if retained := getattr(error, "retained_refs", None):
+                if retained:
                     disposal += "; retained=" + contracts.canonical_json_bytes(retained).decode("utf-8")
                 result["disposal_error"] = disposal
+        elif retained:
+            result["error"] += "; retained=" + contracts.canonical_json_bytes(retained).decode("utf-8")
         try:
             after = snapshot(target)
             if published is not None and after == goal:
