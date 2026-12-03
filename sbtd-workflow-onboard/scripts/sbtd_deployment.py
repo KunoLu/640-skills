@@ -566,6 +566,7 @@ def execute_resource(
                     backup_path,
                     private_root=private_root,
                     darwin_acl=guard_replacement_backup,
+                    windows_private_tree=guard_replacement_backup,
                 )
                 if expected_live is not None:
                     replacement_backup = bind_replacement_backup(

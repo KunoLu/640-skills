@@ -151,6 +151,8 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_bound_deployment_creates_private_package_backup",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_bound_deployment_refuses_unproven_package_backup",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_direct_cleanup_keeps_intact_tree_when_original_evidence_is_lost",
     "test_install_sh_agent_cli_flow.BashInstallerAgentCliFlowTests.test_powershell_upgrade_refuses_v1_engine_before_writes",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_external_staging_keeps_parent_binding",
@@ -446,6 +448,9 @@ def required_native_cases(target, identities):
             case_sensitive,
             *BOUND_SCOPE_CASES,
             *POSIX_CUTOVER_CASES,
+            "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_followup_rechecks_recorded_omp_profile_and_selected_codex_hooks",
+            "test_global_mcp_installation.GlobalRetirementTests.test_upgrade_holds_exact_retirement_locks_through_withdrawal_and_receipt",
+            "test_sbtd_migration_rc3_graft.HistoricalFollowupTests.test_signed_followup_rechecks_the_bound_omp_profile_not_only_active_omp",
             "test_sbtd_cleanup_boundaries.LinuxVendorBackupTests.test_standalone_vendor_rechecks_live_scope_after_backup_scans",
             "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
             "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_upgrade_retirement_refuses_named_acl_on_staged_file",

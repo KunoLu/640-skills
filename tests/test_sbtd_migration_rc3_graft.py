@@ -2164,10 +2164,11 @@ class HistoricalFollowupTests(unittest.TestCase):
         from sbtd_cleanup_legacy import _CLEANUP_BUSY, _rollback_paths, rollback_cleanup_legacy
         from sbtd_deployment import execute_migration_deployment, load_deployment_context
         from sbtd_deployment_smoke import require_retained_batch_trees, run_project_smoke
-        from sbtd_migration_files import _stage_tree, rename_directory_exclusive
+        from sbtd_migration_files import _stage_tree
         from sbtd_reconciliation import reconcile_deployment
         from onboard import user_home
         from sbtd_omp_sources import active_omp_paths
+        from tests.retirement_fixture import observe_package_cutover
 
         agent.mkdir(parents=True)
         primary = agent / "mcp.json"
@@ -2234,21 +2235,27 @@ class HistoricalFollowupTests(unittest.TestCase):
         )
         lock_refusals = []
 
-        def rollback_during_directory_swap(source, destination):
-            if source == target or destination == target:
-                rejected, code = rollback_cleanup_legacy(
-                    Path(bound["plan_ref"]["path"]),
-                    confirm_cleanup=bound["plan_id"], cleanup_receipt_path=Path(bound["receipt_ref"]["path"]),
-                    environ=retirement_env,
-                )
-                lock_refusals.append((code, rejected["status"], rejected["reason"]))
-                self.assertFalse(rollback_intent.exists())
-            return rename_directory_exclusive(source, destination)
+        def require_busy(phase):
+            rejected, code = rollback_cleanup_legacy(
+                Path(bound["plan_ref"]["path"]),
+                confirm_cleanup=bound["plan_id"], cleanup_receipt_path=Path(bound["receipt_ref"]["path"]),
+                environ=retirement_env,
+            )
+            lock_refusals.append((phase, code, rejected["status"], rejected["reason"]))
+            self.assertFalse(rollback_intent.exists())
 
-        with mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=rollback_during_directory_swap):
+        with observe_package_cutover(
+            self, target,
+            before_withdrawal=lambda: require_busy("withdrawal"),
+            before_publication=lambda: require_busy("publication"),
+        ):
             deployed, code = execute_migration_deployment(completed)
-        self.assertEqual(lock_refusals, [(2, "blocked", _CLEANUP_BUSY)] * 2)
+        self.assertEqual(lock_refusals, [
+            ("withdrawal", 2, "blocked", _CLEANUP_BUSY),
+            ("publication", 2, "blocked", _CLEANUP_BUSY),
+        ])
         self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+        self.assertFalse(launcher.exists())
         verified, code = verify_migration(*context.context_paths, completed.output_path)
         self.assertEqual((code, verified["status"]), (0, "verified"), verified)
         unselected = agent.parent / "unselected-omp-agent"

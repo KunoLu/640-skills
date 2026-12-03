@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.retirement_fixture import retirement_fixture_root
+from tests.retirement_fixture import observe_package_cutover, retirement_fixture_root
 from tests.test_sbtd_deployment_smoke import _applied_retained_project, _migration_arguments, _run_cli
 from tests.test_sbtd_followup_batch import _focused_installation_templates
 from tests.test_sbtd_migration_cleanup import _fake_execute_trellis_uninstall, _fake_prepare_trellis_uninstall
@@ -175,6 +175,7 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 context = load(output)
                 prior.write_bytes(registration)
                 before = snapshot(target)
+                original = target.lstat()
                 with self.assertRaises(contracts.ContractError) as refused:
                     deployment.execute_migration_deployment(context)
                 self.assertEqual(refused.exception.code, "retirement-required")
@@ -183,17 +184,26 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 prior.unlink()
 
-                from sbtd_migration_files import rename_directory_exclusive
+                withdrawal_hits = 0
 
-                def restore_hook_during_swap(source, destination):
-                    rename_directory_exclusive(source, destination)
-                    if source == target:
-                        hooks.write_bytes(hook_registration)
+                def restore_hook_after_withdrawal():
+                    nonlocal withdrawal_hits
+                    withdrawal_hits += 1
+                    hooks.write_bytes(hook_registration)
 
-                with mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=restore_hook_during_swap):
+                with observe_package_cutover(self, target, after_withdrawal=restore_hook_after_withdrawal):
                     refused, code = deployment.execute_migration_deployment(context)
+                self.assertEqual(withdrawal_hits, 1)
                 self.assertEqual((code, refused["status"]), (5, "failed"), refused)
                 self.assertEqual(snapshot(target), before)
+                self.assertTrue(os.path.samestat(original, target.lstat()))
+                resource_id = next(
+                    operation["resource_id"] for operation in context.manifest["payload"]["shared_operations"]
+                    if operation["target"] == str(target)
+                )
+                row, = (row for row in refused["operationResults"] if row["resource_id"] == resource_id)
+                self.assertEqual((row["status"], row["error"]), ("failed", deployment._LAUNCHER_DEPENDENCY[1]))
+                self.assertNotIn("publication", row)
                 self.assertEqual(hooks.read_bytes(), hook_registration)
                 self.assertTrue(output.is_file())
                 hooks.unlink()
@@ -356,6 +366,118 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 self.assertEqual(index_times(), before_index)
                 self.assertFalse(output.exists())
                 self.assertEqual(list(scratch.iterdir()), [])
+
+    @staticmethod
+    def _windows_bound_package(base):
+        import sbtd_migration_files as files
+
+        vault = files.require_private_directory(base / "vault", create=True)
+        target, source = base / "sbtd-workflow-onboard", base / "candidate"
+        with files._windows_private_creation(inheritable=False) as (attributes, _):
+            for relative in (".", "nested", "nested/empty"):
+                files._windows_create_private_directory(target / relative, attributes)
+        with files._create_private_windows_file(target / "nested/notes.txt") as (_, fd):
+            os.write(fd, b"old package notes\n")
+        source.mkdir()
+        (source / "SKILL.md").write_bytes(b"candidate package\n")
+        selector = "skill"
+        resource = contracts.resource_id("shared-root", str(target))
+        operation = {
+            "target": str(target), "selector": selector, "resource_id": resource,
+            "operation_id": contracts.operation_id("deploy", resource, selector), "dependent_projects": [],
+            "change": {"kind": "copy-directory", "source_ref": {"path": str(source), "state": snapshot(source)}},
+        }
+        return operation, target, vault
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows package backup ACLs")
+    def test_windows_bound_deployment_creates_private_package_backup(self):
+        from sbtd_migration_files import backup_reference, restore_directory_reference
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            operation, target, vault = self._windows_bound_package(base)
+            metadata = {}
+            for index, relative in enumerate((".", "nested", "nested/empty", "nested/notes.txt")):
+                member = target / relative
+                moment = 1_700_000_000_000_000_000 + index * 1_000_000_000
+                os.utime(member, ns=(moment, moment))
+                if member.is_file():
+                    member.chmod(stat.S_IREAD)
+                info = member.stat()
+                metadata[relative] = info, native_file_acl(member)
+            before = snapshot(target)
+            backup = vault / "batch/deploy/original"
+            self.assertFalse(backup.exists())
+            result = deployment.execute_resource(
+                operation, expected=before, root=base, private_root=vault, backup_path=backup,
+                guard_replacement_backup=True,
+            )
+            goal = operation["change"]["source_ref"]["state"]
+            self.assertEqual((result["status"], result["before"], result["after"]), ("succeeded", before, goal), result)
+            self.assertEqual(result["backup_ref"], {"path": str(backup), "state": before})
+            self.assertEqual(snapshot(backup), before)
+            self.assertEqual((backup / "nested/notes.txt").read_bytes(), b"old package notes\n")
+            self.assertEqual(list((backup / "nested/empty").iterdir()), [])
+            held = backup.with_name("original.withdrawn") / "original"
+            copy_identities = {}
+            for relative, (original, original_acl) in metadata.items():
+                copy, saved = backup / relative, held / relative
+                copied = copy.stat()
+                copy_identities[relative] = copied
+                self.assertFalse(os.path.samestat(copied, original))
+                self.assertEqual((copied.st_mode, copied.st_mtime_ns), (original.st_mode, original.st_mtime_ns))
+                owner = original_acl.split("G:", 1)[0]
+                acl = native_file_acl(copy)
+                self.assertTrue(acl.startswith(f"{owner}G:"), relative)
+                dacl = acl.split("D:", 1)[1]
+                self.assertTrue(dacl.startswith("P"), relative)
+                self.assertEqual(dacl.partition("(")[2], f"A;;FA;;;{owner.removeprefix('O:')})")
+                self.assertEqual(native_file_acl(saved), original_acl)
+                self.assertTrue(os.path.samestat(saved.stat(), original))
+
+            self.assertEqual(
+                backup_reference({"path": str(held), "state": before}, backup, private_root=vault, windows_private_tree=True),
+                result["backup_ref"],
+            )
+            restore_directory_reference(result["backup_ref"], target, goal, scope=base)
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(snapshot(held), before)
+            for relative, copied in copy_identities.items():
+                self.assertTrue(os.path.samestat((backup / relative).stat(), copied))
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows package backup ACLs")
+    def test_windows_bound_deployment_refuses_unproven_package_backup(self):
+        from sbtd_migration_files import backup_reference
+        from tests.test_sbtd_retirement import native_file_acl
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            operation, target, vault = self._windows_bound_package(base)
+            before, live = snapshot(target), target.stat()
+            backup = vault / "recorded-original"
+            source = {"path": str(target), "state": before}
+            backup_reference(source, backup, private_root=vault, windows_private_tree=True)
+            member = backup / "nested/notes.txt"
+            acl = native_file_acl(member, world_rights="ReadAttributes")
+            original, copied = backup.stat(), member.stat()
+
+            with self.assertRaises(contracts.ContractError) as refused:
+                backup_reference(source, backup, private_root=vault, windows_private_tree=True)
+            self.assertEqual(refused.exception.code, "privacy-unproven")
+            result = deployment.execute_resource(
+                operation, expected=before, root=base, private_root=vault, backup_path=backup,
+                guard_replacement_backup=True,
+                before_withdrawal=lambda: self.fail("an unproven backup reached live withdrawal"),
+            )
+            self.assertEqual((result["status"], result["backup_ref"], result["after"]), ("blocked", None, before), result)
+            self.assertEqual(snapshot(backup), before)
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(native_file_acl(member), acl)
+            self.assertTrue(os.path.samestat(backup.stat(), original))
+            self.assertTrue(os.path.samestat(member.stat(), copied))
+            self.assertTrue(os.path.samestat(target.stat(), live))
+            self.assertFalse(backup.with_name("recorded-original.withdrawn").exists())
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows DACL creation")
     def test_windows_bound_smoke_shadow_is_private_before_copy(self):

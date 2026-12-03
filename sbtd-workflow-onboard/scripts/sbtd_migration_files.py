@@ -630,6 +630,7 @@ _TRUSTED_SID_STRINGS = ("S-1-5-18", "S-1-5-32-544")  # SYSTEM, Administrators
 _READ_CONTROL = 0x00020000
 _WRITE_DAC = 0x00040000
 _WRITE_OWNER = 0x00080000
+_WRITE_ATTRIBUTES = 0x00000100
 _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_ALL = 0x00000007
 _CREATE_NEW = 1
@@ -1830,6 +1831,63 @@ def _snapshot_posix_tree_permissions(
     return {"type": "directory", "checksum": checksum}, permissions, provenance
 
 
+def _apply_windows_backup_metadata(source_fd: int, handle: int, fd: int) -> None:
+    """Preserve mode and timestamps without reopening or replaying an ACL."""
+    win = _retirement_permissions
+    api = win._win32()
+    source = win._basic_information(_win32().msvcrt.get_osfhandle(source_fd))
+    info = api.BasicInformation()
+    info.LastAccessTime, info.LastWriteTime = source.LastAccessTime, source.LastWriteTime
+    readonly = stat.FILE_ATTRIBUTE_READONLY
+    attributes = os.fstat(fd).st_file_attributes & ~(stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_NORMAL | readonly)
+    info.Attributes = (attributes | (source.Attributes & readonly)) or stat.FILE_ATTRIBUTE_NORMAL
+    if not api.SetFileInformation(handle, win._FILE_INFORMATION_BASIC, ctypes.byref(info), ctypes.sizeof(info)):
+        _fail("write-failed", "original Windows package metadata cannot be preserved")
+
+
+def _copy_private_windows_tree(source: Path, target: Path, volume: int) -> dict[str, os.stat_result]:
+    """Stream into exclusive native creations; retain identities for readback."""
+    win = _retirement_permissions
+    created: dict[str, os.stat_result] = {}
+
+    def remember(relative: str, fd: int, *, directory: bool) -> None:
+        info = os.fstat(fd)
+        if not info.st_ino or info.st_dev != volume or _is_reparse(info) or not (
+            stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        ):
+            _fail("privacy-unproven", "the opened Windows backup member is not a proven local object")
+        created[relative] = info
+
+    def copy_member(entry: Path, output: Path, relative: str) -> None:
+        info = entry.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        if _is_reparse(info) or not (directory or stat.S_ISREG(info.st_mode)):
+            _fail("unsafe-path", "the Windows package source contains an unsafe entry")
+        with _open_windows_observed(entry, info, read_bytes=not directory) as (incoming, _):
+            if directory:
+                _windows_create_private_directory(output, attributes)
+                with win._file(output, win._READ_DATA | _WRITE_ATTRIBUTES, share=3, directory=True) as (handle, fd):
+                    remember(relative, fd, directory=True)
+                    if not _win32_acl_private(handle, user, [], protected=True):
+                        _fail("privacy-unproven", "a new Windows package backup directory is not private")
+                    for child in _list_children(entry):
+                        name = child.name if relative == "." else f"{relative}/{child.name}"
+                        copy_member(Path(child.path), output / child.name, name)
+                    _apply_windows_backup_metadata(incoming, handle, fd)
+            else:
+                with _create_private_windows_file(output) as (handle, fd):
+                    remember(relative, fd, directory=False)
+                    while chunk := os.read(incoming, _CHUNK):
+                        if os.write(fd, chunk) != len(chunk):
+                            _fail("write-failed", "the private Windows package backup write was incomplete")
+                    os.fsync(fd)
+                    _apply_windows_backup_metadata(incoming, handle, fd)
+
+    with _windows_private_creation(inheritable=False) as (attributes, user):
+        copy_member(source, target, ".")
+    return created
+
+
 def _copy_tree_fresh(
     source: Path, target: Path, created: list[CreatedEntry] | None, *, observe_root: bool = False,
     darwin_private_root: Path | None = None,
@@ -2112,7 +2170,9 @@ def _open_replacement_tree(path: Path) -> Iterator[tuple[Path | int, os.stat_res
             yield fd, info, None
 
 
-def _bind_replacement_tree(path: Path, state: Mapping[str, Any]) -> tuple[os.stat_result, Callable[[], None]]:
+def _bind_replacement_tree(
+    path: Path, state: Mapping[str, Any], *, created: Mapping[str, os.stat_result] | None = None,
+) -> tuple[os.stat_result, Callable[[], None]]:
     observed: dict[str, tuple[os.stat_result, int | None]] = {}
     with _open_replacement_tree(path) as (root, identity, change_time):
         checksum, _ = _scan_directory(root, observations=observed)
@@ -2127,13 +2187,19 @@ def _bind_replacement_tree(path: Path, state: Mapping[str, Any]) -> tuple[os.sta
             # Same-volume renames preserve ACLs; a private parent alone cannot
             # protect a directly addressable member with a broader DACL.
             with _retirement_permissions._current_user_sid() as user, _win32_well_known_sids() as trusted:
+                if created is not None and len(created) != len(observed) + 1:
+                    _fail("state-conflict", "the Windows package backup membership changed during creation")
                 for relative, expected in chain(
                     ((".", identity),), ((name, observation[0]) for name, observation in observed.items()),
                 ):
+                    if created is not None:
+                        _require_same_observation(created.get(relative), expected, identity_only=True)
                     member = _canonical(path / relative)
                     with _win32_open_entry(member, _READ_CONTROL, directory=stat.S_ISDIR(expected.st_mode)) as (handle, fd):
                         _require_same_observation(expected, os.fstat(fd), identity_only=True)
-                        if not _win32_acl_private(handle, user, trusted):
+                        if not _win32_acl_private(
+                            handle, user, trusted if created is None else [], protected=created is not None,
+                        ):
                             _fail("privacy-unproven", "a Windows package member does not have private access")
             _recheck_directory_members(root, observed)
 
@@ -4091,10 +4157,54 @@ def _commit_staged(
 # Public mutation interfaces
 # ---------------------------------------------------------------------------
 
+def _backup_private_windows_tree(
+    source: Path, target: Path, state: Mapping[str, Any], vault: Path, parent: os.stat_result, *, require_absent: bool,
+) -> None:
+    if target == vault:
+        _fail("scope-violation", "the Windows package backup must be below its private vault")
+    win = _retirement_permissions
+    try:
+        with contextlib.ExitStack() as held:
+            user = held.enter_context(win._current_user_sid())
+            trusted = held.enter_context(_win32_well_known_sids())
+            handles = []
+            # Keep the verified vault chain named while creating and reading back the backup.
+            for directory in reversed(target.parents):
+                if not directory.is_relative_to(vault):
+                    continue
+                handle, fd = held.enter_context(win._file(directory, win._READ_DATA, share=3, directory=True))
+                info = os.fstat(fd)
+                if not info.st_ino or not _win32_acl_private(handle, user, trusted):
+                    _fail("privacy-unproven", "the Windows package backup parent is not proven private")
+                _require_same_observation(parent if directory == target.parent else _lstat(directory), info, identity_only=True)
+                handles.append(handle)
+            existing = _lstat(target)
+            if existing is not None and (require_absent or not stat.S_ISDIR(existing.st_mode)):
+                _fail("state-conflict", "backup destination is occupied and was preserved")
+            created = _copy_private_windows_tree(source, target, parent.st_dev) if existing is None else None
+            try:
+                identity, _ = _bind_replacement_tree(target, state, created=created)
+            except ContractError as error:
+                if error.code != "original-unavailable":
+                    raise
+                if existing is not None:
+                    _fail("state-conflict", "backup destination already holds different content and was preserved")
+                _fail("preservation-failed", "Windows package backup readback differs from the source state", exit_code=3)
+            if existing is not None:
+                _require_same_observation(existing, identity)
+            if not all(_win32_acl_private(handle, user, trusted) for handle in handles):
+                _fail("privacy-unproven", "the Windows package backup parent is no longer proven private")
+    except FileExistsError:
+        _fail("state-conflict", "backup destination is occupied and was preserved")
+    except _WIN32_FAILURES:
+        # Do not clean up an uncertain tree by pathname.
+        _fail("write-failed", "the private Windows package backup could not be completed; preserve any partial copy")
+
+
 
 def backup_reference(
     source_ref: Mapping[str, Any], destination: Path, *, private_root: Path, require_absent: bool = False,
-    darwin_acl: bool = False,
+    darwin_acl: bool = False, windows_private_tree: bool = False,
 ) -> dict[str, Any]:
     """Preserve one complete original inside a verified private root.
 
@@ -4104,7 +4214,7 @@ def backup_reference(
     and is preserved, never overwritten. Fresh copies stream, preserve
     metadata inside the private ancestor and read back against the source
     state; originals and empty directories survive intact.
-    Fresh Windows files and requested Darwin file/tree backups prove privacy before copy.
+    Fresh Windows files and requested private tree backups prove privacy before copy.
     """
     source_path, source_state = _reference(source_ref)
     darwin_acl = darwin_acl and sys.platform == "darwin"
@@ -4121,6 +4231,9 @@ def backup_reference(
     parent_info = _lstat(target.parent)
     if parent_info is None or not stat.S_ISDIR(parent_info.st_mode):
         _fail("write-failed", "backup destination parent is not an existing directory")
+    if windows_private_tree and os.name == "nt" and source_state["type"] == "directory":
+        _backup_private_windows_tree(source, target, source_state, private, parent_info, require_absent=require_absent)
+        return {"path": str(target), "state": source_state}
     if darwin_acl:
         info = _lstat(target)
         if info is None:

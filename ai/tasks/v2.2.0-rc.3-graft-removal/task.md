@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T22:37:53.613752+08:00"
+updated_at: "2026-12-04T00:01:42.990822+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -411,3 +411,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T21:54:27.217504+08:00 | blocked | checking | OMP：用户确认只修 680850e 完整复审的十二项开放 P1，新候选 13/13 才再内审。 | reports/omp-review-680850e.txt：4 项部分关闭，8 项额外 P1。strict、分支、权限与外审门禁不变。 |
 | 2026-12-03T21:54:41.005962+08:00 | checking | in-progress | OMP：开始十二项限定修正及相应原生控制；未授权任何 P2、外审启动或发布。 | 同 SHA 原 CI 13/13 与原生报告为保留行为基线；复审原文逐项限定路径。不需要完整 grill，范围与验收条件已明确。 |
 | 2026-12-03T22:37:53.613752+08:00 | in-progress | checking | OMP：完成十二项 P1 限定实现与集成修正，推送候选以取证。未审、未判关闭。 | unit-t3-twelve-p1-final-20261203T223056.xml：macOS 88 passed，13 skipped，119 subtests passed。unit-t3-twelve-p1-repair-20261203T223014.xml：6 passed，6 subtests passed。保留首次失败记录。Ruff、两种安装器语法、三平台必跑清单、旧版写入拒绝/只读放行及十项写入对照通过。 |
+| 2026-12-03T23:18:57.895040+08:00 | checking | blocked | OMP：0caadb4 第一次完整 CI 4/13；Windows、Linux 测试失败，macOS 套件取消，未满足内审门禁。 | reports/ci-47128930243/validation.md + 7 份原生分片；53 个不同失败方法，45 个 Windows 方法含相同包成员私密性拒绝。四读十写匹配；未内审、未授权 P2 或合入。 |
+| 2026-12-03T23:45:11.981741+08:00 | blocked | checking | OMP：用户确认修复上一轮只读核查定位的 Windows 备份副本及 Linux 撤回探针，不放宽权限、锁或失败断言。 | ci-47128930243/validation.md 和原生堆栈：bind_replacement_backup:2188；Linux 目录句柄撤回不经过旧测试接口。 |
+| 2026-12-03T23:45:25.694712+08:00 | checking | in-progress | OMP：只处理两个已定位原因，其他未定位失败保留。 | strict 模式、同 SHA CI 13/13 后整份内审及 P1 门禁不变。 |
+| 2026-12-04T00:01:42.990822+08:00 | in-progress | checking | OMP：已定位的 Windows 备份树成员私有创建与 Linux 三个撤回探针完成定点验证。等待精确候选原生 CI。 | unit-t3-backup-probes-joined-20261203T235915.xml：10 passed，2 Windows-only skipped，21 subtests passed；单独锁用例 1 passed，每次完成回执保存均要求锁实际阻止回滚。Ruff、三平台用例清单通过；Windows 原生、完整 CI 与内审待证。 |

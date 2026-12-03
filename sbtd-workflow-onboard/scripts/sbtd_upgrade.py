@@ -2310,6 +2310,7 @@ def _apply_upgrade_local(
                 destination,
                 private_root=vault,
                 darwin_acl=bool(permissions) or replacement_live is not None,
+                windows_private_tree=replacement_live is not None,
             )
             if replacement_live is not None:
                 action["replacement_backup"] = bind_replacement_backup(

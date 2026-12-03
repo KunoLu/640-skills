@@ -1186,6 +1186,7 @@ python scripts/onboard.py recovery --phase apply \
 | Windows checkpoint | Given 候选 checkpoint 的权限或已发布路径发生变化；When 准备替换或释放上一份记录；Then 停止并保全已验证的记录，不把发生漂移的候选作为可信回执 |
 | 后续部署的原包 | Given 旧 Onboard 已绑定到备份；When 撤回原包或处置已保全的原包前备份不再可验证；Then 恢复或保留原包，不声称替换成功 |
 | Windows 部署备份目录 | Given 需要保全现有部署目标；When 创建缺失的备份子目录或复用已有目录；Then 新目录在创建时即设置私有 DACL，已有目录只验证、不改权限；无法证明私密时不写备份或撤回现场 |
+| Windows 原包备份副本 | Given 升级或部署需要保全现有包；When 在 vault 创建目录树副本；Then 备份根、嵌套目录和新文件都在创建时取得私有权限，文件在写入内容前通过校验；不修改现场包、已撤回原件或既有副本的权限来使校验通过 |
 | 原生退役的最后凭据 | Given 独立退役意图、升级原件或所需 Windows 权限副本不再完整；When 操作即将发布或处置最后原件；Then 停止并保全可恢复对象，不为未完成的写入签发成功回执 |
 | 显式观测域与 reset | Given 操作者明确选择一个配置域但没有可撤回的启动器或回执；When reset 的写入覆盖该域；Then 拒绝覆盖，不把观测授权扩大为写授权 |
 | Windows OMP 探测副本 | Given 启动隔离探测需复制 Skill；When 不能证明实际目标目录链和已打开目标文件的 DACL；Then 拒绝复制内容，不启动此次探测 |

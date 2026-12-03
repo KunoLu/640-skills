@@ -864,7 +864,7 @@ class UpgradeEngineTests(unittest.TestCase):
                 self.assertFalse(backup.exists())
                 self.assertEqual(receipt["payload"]["failure"]["retained_refs"], [locator["held_ref"]])
                 # Reconstitute only the absent canonical copy, leaving native custody untouched.
-                native.backup_reference(locator["held_ref"], backup, private_root=vault)
+                native.backup_reference(locator["held_ref"], backup, private_root=vault, windows_private_tree=True)
                 with self.assertRaises(ContractError) as refused:
                     self._apply_local(plan, receipt)
                 self.assertEqual(refused.exception.code, "foreign-content-conflict")

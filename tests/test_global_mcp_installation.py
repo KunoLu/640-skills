@@ -24,7 +24,7 @@ from sbtd_migration_files import require_private_directory, snapshot
 from test_sbtd_retirement import (
     RC2_GRAFT_FENCE, released_codex_hook_groups, released_codex_hooks_bytes, released_codex_mcp_bytes,
 )
-from tests.retirement_fixture import retirement_fixture_root
+from tests.retirement_fixture import observe_package_cutover, retirement_fixture_root
 
 
 class GlobalRetirementTests(unittest.TestCase):
@@ -329,7 +329,6 @@ class GlobalRetirementTests(unittest.TestCase):
     def test_upgrade_holds_exact_retirement_locks_through_withdrawal_and_receipt(self):
         import sbtd_cleanup_legacy as cleanup
         import sbtd_upgrade as upgrade
-        from sbtd_migration_files import rename_directory_exclusive
         from tests.test_sbtd_upgrade_inventory import skill_names
 
         onboard = self.launcher.parent.parent
@@ -353,7 +352,7 @@ class GlobalRetirementTests(unittest.TestCase):
             retirement = cleanup._read_document(path, "plan_id", vault=path.parent)
             retirement_paths.append((path, Path(pair["receipt_path"]), retirement["plan_id"], cleanup._rollback_key(retirement)))
         exact_locks = sorted((str(path.parent), key) for path, _, _, key in retirement_paths)
-        seen = set()
+        seen = []
         save = upgrade._save_once
         lock = cleanup._cleanup_execution_lock
 
@@ -364,13 +363,11 @@ class GlobalRetirementTests(unittest.TestCase):
                 )
                 self.assertEqual((code, response["status"], response["reason"]), (2, "blocked", cleanup._CLEANUP_BUSY))
                 self.assertTrue(all(not marker.exists() for marker in cleanup._rollback_paths(path.parent, key)))
-            seen.add(phase)
+            seen.append(phase)
 
-        def withdraw(source, destination):
-            if source == onboard:
-                self.assertTrue(self.launcher.is_file())
-                require_busy("withdrawal")
-            return rename_directory_exclusive(source, destination)
+        def withdraw():
+            self.assertTrue(self.launcher.is_file())
+            require_busy("withdrawal")
 
         def publish(path, document, private_root):
             if path.name.startswith("upgrade-receipt-") and document["payload"]["status"] == "complete":
@@ -384,7 +381,7 @@ class GlobalRetirementTests(unittest.TestCase):
             patch.dict(os.environ, self.env, clear=True),
             lock(unrelated_vault, unrelated_key),
             patch.object(cleanup, "_cleanup_execution_lock", wraps=lock) as acquired,
-            patch("sbtd_migration_files.rename_directory_exclusive", side_effect=withdraw),
+            observe_package_cutover(self, onboard, before_withdrawal=withdraw),
             patch.object(upgrade, "_save_once", side_effect=publish),
         ):
             plan = upgrade.plan_upgrade(scope, vault)
@@ -392,7 +389,8 @@ class GlobalRetirementTests(unittest.TestCase):
                 plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
             )
             self.assertEqual(receipt["status"], "complete")
-            self.assertEqual(seen, {"withdrawal", "publication"})
+            self.assertEqual(seen[:1], ["withdrawal"])
+            self.assertEqual(set(seen[1:]), {"publication"})
             self.assertEqual([(str(call.args[0]), call.args[1]) for call in acquired.call_args_list[:2]], exact_locks)
             self.assertTrue((unrelated_vault / f"cleanup-legacy-lock-{unrelated_key}").exists())
         for directory, key in exact_locks:
