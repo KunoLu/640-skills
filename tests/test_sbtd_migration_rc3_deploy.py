@@ -2339,22 +2339,29 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     resource = replacement["resource_id"]
                     backup = fixture.vault / manifest["manifest_id"] / "deploy" / resource
                     unavailable = backup.with_name("fixture-unavailable")
+                    probe = {"callback_entered": False, "target_matched": False, "backup_moved": False}
 
                     def substitute_after_withdrawal_guard(payload, roots, **options):
+                        probe["callback_entered"] = True
                         live = check_dependencies(payload, roots, **options)
                         if roots == (target,) and not options.get("after_withdrawal"):
+                            probe["target_matched"] = True
                             rename(backup, unavailable)
+                            probe["backup_moved"] = True
                             shutil.copytree(unavailable, backup)
                         return live
 
                     def make_backup_unavailable_at_member_capture(source, destination, **options):
+                        probe["callback_entered"] = True
                         rename(source, destination, **options)
                         if (
                             isinstance(source, Path) and source.name == "original.txt"
                             and source.parent.parent == target.parent
                             and source.parent.name.startswith(".sbtd-migration-retired-")
                         ):
+                            probe["target_matched"] = True
                             rename(backup, unavailable)
+                            probe["backup_moved"] = True
 
                     fault = (
                         mock.patch.object(
@@ -2364,12 +2371,42 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                         if cutoff == "withdrawal" else
                         mock.patch.object(os, "rename", new=make_backup_unavailable_at_member_capture)
                     )
-                    with fault:
+                    # execute_resource translates the exception to a generic row error.
+                    # Observe the real write and re-raise unchanged; never log payloads.
+                    install = deployment.install_reference
+
+                    def observe_install(reference, destination, *args, **kwargs):
+                        try:
+                            return install(reference, destination, *args, **kwargs)
+                        except (ContractError, OSError, RuntimeError) as error:
+                            if destination == target:
+                                causes = []
+                                exc = error
+                                for _ in range(3):
+                                    if exc is None:
+                                        break
+                                    tb = exc.__traceback__
+                                    sites = []
+                                    while tb is not None:
+                                        sites.append(f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}")
+                                        tb = tb.tb_next
+                                    causes.append((type(exc).__name__, getattr(exc, "code", None),
+                                                   getattr(exc, "winerror", None), sites[-4:]))
+                                    exc = exc.__cause__ or exc.__context__
+                                probe["install_failure"] = causes
+                            raise
+
+                    with fault, contextlib.ExitStack() as diagnostics:
+                        if os.name == "nt":
+                            diagnostics.enter_context(mock.patch.object(deployment, "install_reference", new=observe_install))
                         result, code, _ = fixture.deploy_followup(manifest_path, apply_path)
 
                 row = next(row for row in result["operationResults"] if row["resource_id"] == resource)
+                if os.name == "nt":
+                    probe.update(cutoff=cutoff, exit_code=code, row_status=row["status"], row_error=row["error"])
+                    print("Windows followup fixture:", probe, flush=True)
                 self.assertEqual((code, result["status"], row["status"]), (5, "failed", "failed"), result)
-                self.assertEqual(snapshot(unavailable), original)
+                self.assertEqual(snapshot(unavailable), original, probe if os.name == "nt" else None)
                 if cutoff == "withdrawal":
                     self.assertEqual(row["after"], original)
                     self.assertEqual(snapshot(target), original)

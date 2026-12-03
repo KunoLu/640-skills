@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T17:24:29.494171+08:00"
+updated_at: "2026-12-03T18:08:49.915327+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -399,3 +399,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T16:48:44.530161+08:00 | in-progress | checking | OMP：仅原包保全测试切换到既有 NTFS 私有根夹具；开始精确候选原生 CI。 | unit-t3-windows-vault-fixture-20261203T164801.xml：本机 macOS 1 方法和 withdrawal/disposal 两个子分支通过；Windows 方法仍为 selected + required，Ruff 通过。Windows 原生结论及内审待回。 |
 | 2026-12-03T17:24:03.050546+08:00 | checking | in-progress | OMP：af7ba1c 原生 11/13。只给父目录私有 DACL 不足；原用例在同一夹具构造的 vault 处拒绝。继续同一夹具修正。 | ci-47069963838/validation.md；该轮未启动内审，生产代码及断言保持。 |
 | 2026-12-03T17:24:29.494171+08:00 | in-progress | checking | OMP：FollowupMigration 在 Windows 创建 home、vault 和两个 evidence 目录时直接提供受保护 DACL。等待原生验证。 | unit-t3-windows-vault-explicit-20261203T172304.xml：本机 2 方法和 2 子分支通过，Ruff 通过。 |
+| 2026-12-03T17:58:04.239866+08:00 | checking | blocked | OMP：8aab038 首次 CI 11/13。Windows 已越过夹具 vault 权限检查，但原包保全测试的两个分支未见应被保全的备份目录。 | ci-47075742964/validation.md 及原生八组分片，测试第 2372 行；现有断言不能区分切换点之前拒绝和测试回调未命中。保持权限、归属、回执和原断言，不启动内审。 |
+| 2026-12-03T18:07:51.937177+08:00 | blocked | checking | OMP：用户仅授权 Windows 测试夹具记录回调命中与失败原因。 | ci-47075742964/validation.md；不修生产代码，不更改断言或放行要求。 |
+| 2026-12-03T18:08:06.818721+08:00 | checking | in-progress | OMP：在原测试观察两个故障注入点，记录目标操作的异常类别、错误码和代码位置。 | 原 11/13 未触发完整内审；当前改动仅诊断。 |
+| 2026-12-03T18:08:49.915327+08:00 | in-progress | checking | OMP：仅加入 Windows 夹具诊断并保留原异常与断言，提交候选等待原生结果。 | unit-t3-windows-vault-diagnostics-20261203T180808.xml；本机 macOS 1 passed、2 subtests passed，Ruff 通过；Windows 原生诊断待 CI。 |
