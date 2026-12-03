@@ -51,6 +51,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - The OMP MCP menu requires a compatible destination writer and refuses an unbound new parent. Reset protects explicitly selected observation domains even without a retirement receipt. Handoff checks use the checkout’s ignore semantics, not personal Git exclusions.
 - Vendor cleanup rechecks live state and authorization before launch. On macOS, standalone cleanup and followup recovery require private destinations before copying originals. Windows OMP probes apply the same first-write rule to Skill copies.
 - Retirement, checkpoint replacement and followup package deployment retain recoverable originals when required backups, permission records or durable intent cannot be verified at cutover.
+- On Windows, deployment creates missing backup directories with private permissions rather than relying on inherited access. Existing directories must pass ownership and access checks; deployment does not change their permissions.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

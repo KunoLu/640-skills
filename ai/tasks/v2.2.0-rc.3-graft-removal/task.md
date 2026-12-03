@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T18:08:49.915327+08:00"
+updated_at: "2026-12-03T19:23:57.774659+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -403,3 +403,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T18:07:51.937177+08:00 | blocked | checking | OMP：用户仅授权 Windows 测试夹具记录回调命中与失败原因。 | ci-47075742964/validation.md；不修生产代码，不更改断言或放行要求。 |
 | 2026-12-03T18:08:06.818721+08:00 | checking | in-progress | OMP：在原测试观察两个故障注入点，记录目标操作的异常类别、错误码和代码位置。 | 原 11/13 未触发完整内审；当前改动仅诊断。 |
 | 2026-12-03T18:08:49.915327+08:00 | in-progress | checking | OMP：仅加入 Windows 夹具诊断并保留原异常与断言，提交候选等待原生结果。 | unit-t3-windows-vault-diagnostics-20261203T180808.xml；本机 macOS 1 passed、2 subtests passed，Ruff 通过；Windows 原生诊断待 CI。 |
+| 2026-12-03T18:55:44.492060+08:00 | checking | blocked | 诊断候选 10afc7a 原生 CI 11/13，两处分支均提前拒绝：部署备份直接父目录无法证明私密。按授权止于诊断，不修改生产。 | reports/ci-47083154470/validation.md 和 Windows 分片 2：withdrawal 回调进入但目标未命中，disposal 未进入；两者 backup_moved=false；_verified_replacement_backup:2075 privacy-unproven。同 SHA 四读十写匹配，未启动内外审。 |
+| 2026-12-03T19:21:19.243616+08:00 | blocked | checking | 用户限定修复 Windows 部署备份子目录的原生创建路径；拒绝预建夹具及放宽检查。 | ci-47083154470/validation.md；两分支在 _verified_replacement_backup:2075 拒绝，生产部署目录创建和回读为本轮范围。 |
+| 2026-12-03T19:21:32.853620+08:00 | checking | in-progress | OMP：核对仅部署备份路径的新建及既有目录权限证明，保留其他 writer 和回执。 | 原 Windows 红灯与两个原生分支提供现成回归证据，需求已明确，未完整调用 grill。 |
+| 2026-12-03T19:23:57.774659+08:00 | in-progress | checking | OMP：部署在 Windows 原生创建缺失的备份子目录，已有目录不改权限；持柄验证到备份结束，保留原有发布与回执校验。开始精确 SHA 原生 CI。 | unit-t3-deploy-parent-cutover-20261203T192223.xml，本机 4 passed、6 subtests passed；Ruff、Windows 必跑清单及双语说明一致性通过。未改测试夹具。Windows 原生及内审结论尚无。 |

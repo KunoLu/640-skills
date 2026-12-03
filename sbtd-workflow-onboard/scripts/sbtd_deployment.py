@@ -13,8 +13,8 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -462,6 +462,39 @@ def _approved_agents_after(operation: Mapping[str, Any]) -> dict[str, str]:
     return {"type": "file", "checksum": operation["selector"].removeprefix(APPROVED_AGENTS + ":")}
 
 
+@contextmanager
+def _deployment_backup_parents(backup: Path, vault: Path) -> Iterator[None]:
+    require_private_directory(vault)
+    if os.name != "nt":
+        _prepare_target_parents(backup, vault)
+        yield
+        return
+
+    from sbtd_migration_files import (
+        _win32_acl_private, _win32_well_known_sids,
+        _windows_create_private_directory, _windows_private_creation,
+    )
+    from sbtd_retirement_permissions import _file as windows_file
+
+    target = _canonical(backup)
+    if target == vault or not target.is_relative_to(vault):
+        _fail("scope-conflict", "deployment backup must remain inside the private vault")
+    # Hold each verified directory without delete sharing until the backup is written.
+    with ExitStack() as held:
+        attributes, user = held.enter_context(_windows_private_creation())
+        trusted = held.enter_context(_win32_well_known_sids())
+        for current in reversed(target.parents):
+            if not current.is_relative_to(vault):
+                continue
+            created = current != vault and _lstat(current) is None
+            if created:
+                _windows_create_private_directory(current, attributes)
+            handle, _ = held.enter_context(windows_file(current, share=3, directory=True))
+            if not _win32_acl_private(handle, user, [] if created else trusted, protected=created):
+                _fail("privacy-unproven", "deployment backup directory access cannot be proven private")
+        yield
+
+
 def execute_resource(
     operation: Mapping[str, Any],
     *,
@@ -525,13 +558,12 @@ def execute_resource(
             require_private_directory(private_root, create=True)
         recheck_backup = None
         if before["type"] != "absent":
-            require_private_directory(private_root)
-            _prepare_target_parents(backup_path, private_root)
-            result["backup_ref"] = backup_reference(
-                {"path": str(target), "state": before},
-                backup_path,
-                private_root=private_root,
-            )
+            with _deployment_backup_parents(backup_path, private_root):
+                result["backup_ref"] = backup_reference(
+                    {"path": str(target), "state": before},
+                    backup_path,
+                    private_root=private_root,
+                )
             if guard_replacement_backup:
                 identity = _canonical(backup_path).lstat()
                 if not identity.st_ino:
