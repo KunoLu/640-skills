@@ -2294,6 +2294,7 @@ class Rc3DeployCutoverTests(unittest.TestCase):
         from dataclasses import replace
 
         import sbtd_deployment as deployment
+        from tests.retirement_fixture import retirement_fixture_root
         from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates
 
         _focused_installation_templates(self)
@@ -2302,7 +2303,7 @@ class Rc3DeployCutoverTests(unittest.TestCase):
         rename = os.rename
         for cutoff in ("withdrawal", "disposal"):
             with self.subTest(cutoff=cutoff), tempfile.TemporaryDirectory() as directory:
-                base = Path(directory).resolve()
+                base = retirement_fixture_root(directory)
                 fixture = FollowupMigration(base, via_successor=False)
                 fixture.environment.update(
                     PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"),

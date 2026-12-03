@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T15:00:55.321094+08:00"
+updated_at: "2026-12-03T16:48:44.530161+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -393,3 +393,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T14:07:52.014953+08:00 | blocked | checking | OMP：用户确认仅处理 95a6880 完整内审中的 14 项 P1；禁止放宽安全边界。 | reports/omp-review-95a6880.txt；待新候选 CI 13/13 后一次完整内审；无开放 P1 后给外审提示词。 |
 | 2026-12-03T14:08:17.313985+08:00 | checking | in-progress | OMP：开始 2 项部分关闭问题和 12 项额外 P1 的限定修复。 | 现有原生 CI 用例和复审原文限定验收；不改其他 P2/P3、未经授权的目标及回执。 |
 | 2026-12-03T15:00:55.321094+08:00 | in-progress | checking | OMP：本轮 14 项 P1 限定修正完成定点验证，开始新候选原生 CI，内审未开始。 | reports/unit-t3-fourteen-p1-final-20261203T144645.xml：120 passed、8 skipped、88 subtests passed。本轮目录/文件处置接口接合失败另行留存，修正后 4 项及 6 子测试全过。Ruff、Bash/PowerShell 语法、旧源双包装器拒绝及十项写入基线通过。 |
+| 2026-12-03T15:46:34.816837+08:00 | checking | blocked | 候选 698c89d 首次 CI 11/13；Windows 分片 2 一个方法的两个分支未进入被测切换点，完整内审门禁未达。 | reports/ci-47054673592/validation.md 及分片原件。fixture vault 原生 DACL 无法证明私密；Windows 汇总随分片拒绝。四读十写匹配，未审、未外审。 |
+| 2026-12-03T16:47:12.440880+08:00 | blocked | checking | OMP：用户批准仅修原包保全测试的 Windows 私有目录夹具，保留两个子分支和全部校验。 | ci-47054673592/validation.md，候选 698c89d 的失败在建夹具而非撤回或处置。 |
+| 2026-12-03T16:47:27.318358+08:00 | checking | in-progress | OMP：复用既有隔离夹具私有目录，开始针对性验收。 | 不改运行时代码、权限、归属、回执或 CI 选择；strict 模式不变。 |
+| 2026-12-03T16:48:44.530161+08:00 | in-progress | checking | OMP：仅原包保全测试切换到既有 NTFS 私有根夹具；开始精确候选原生 CI。 | unit-t3-windows-vault-fixture-20261203T164801.xml：本机 macOS 1 方法和 withdrawal/disposal 两个子分支通过；Windows 方法仍为 selected + required，Ruff 通过。Windows 原生结论及内审待回。 |
