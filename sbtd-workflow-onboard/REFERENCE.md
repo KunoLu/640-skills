@@ -1169,6 +1169,7 @@ python scripts/onboard.py recovery --phase apply \
 | 厂商清理末次现场检查 | Given 已完成备份且仍在验证备份树；When 现场 `.trellis` 增加不属于原件的内容；Then 保留现场，拒绝启动卸载 |
 | Darwin v2 非厂商原件与恢复 | Given 转换包含普通 Skill 树；When 复制原件、恢复权限或发布；Then 在写入前证明目标私密，在放宽暂存内容权限及发布前复核外层目录；不确定时拒绝 |
 | handoff 规则重放 | Given 需重现历史 ignore 规则；When 选择临时区并写入规则；Then 临时区不在选定工作树内，规则写入前核验目录链及目标文件 |
+| Windows handoff 重放 | Given 选定工作树含嵌套 ignore 规则或 split index；When 核验 handoff；Then 仅在选定工作树及 Git 管理目录外的私有临时区重放规则，保留嵌套优先级，不改写现场索引；无法证明子目录私密时，在写入规则前拒绝 |
 | 安装器目标与启动依赖 | Given 配置被重定向到未经确认的路径，或相对启动入口缺少可证明的会话目录；When 写入 MCP 或撤回启动器；Then 分别拒绝未绑定目标、保留未决依赖，不把普通数据参数识别为启动入口 |
 | 直接绑定 smoke 拒绝 | Given 所选根不符合绑定范围；When 运行只读检查；Then 在读取可选项目元数据前拒绝，不在阻断报告中返回脚本文本 |
 | Linux 最终备份复核 | Given 退役计划已确认但所绑定的原件在执行期间丢失或漂移；When 即将移除或替换现场文件；Then 不执行该变更，不报告其成功 |

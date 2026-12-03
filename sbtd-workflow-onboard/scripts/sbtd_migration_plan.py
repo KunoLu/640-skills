@@ -53,6 +53,7 @@ from urllib.parse import unquote, urlsplit
 
 import onboard_contracts as contracts
 from onboard_contracts import ContractError
+import sbtd_retirement_permissions as windows_permissions
 from sbtd_identity import DeveloperStore
 from sbtd_migration_files import (
     _canonical,
@@ -61,6 +62,8 @@ from sbtd_migration_files import (
     _mkdir_private_darwin,
     _private_sibling,
     _require_same_observation,
+    _win32_acl_private,
+    _windows_private_creation,
     directory_snapshot,
     read_file,
     require_private_directory,
@@ -4499,9 +4502,16 @@ def _open_git_ignore_file(path: Path, private_root: Path) -> Iterator[BinaryIO]:
 def _remove_git_ignore_entry(path: Path, created: os.stat_result, purpose: str) -> None:
     directory = stat.S_ISDIR(created.st_mode)
     try:
-        _require_same_observation(
-            created, _lstat(_canonical(path)), identity_only=directory or os.name == "nt",
-        )
+        if os.name == "nt":
+            with windows_permissions._file(
+                path, windows_permissions._DELETE, share=0, directory=directory,
+            ) as (handle, fd):
+                if not created.st_ino:
+                    raise OSError("Windows scratch identity is unavailable")
+                _require_same_observation(created, os.fstat(fd), identity_only=True)
+                windows_permissions._delete_handle(handle, read_only=False)
+            return
+        _require_same_observation(created, _lstat(_canonical(path)), identity_only=directory)
         # Never recursively remove an occupied scratch directory.
         (path.rmdir if directory else path.unlink)()
     except (ContractError, OSError):
@@ -4513,22 +4523,33 @@ def _private_git_ignore_scratch(
     excluded: tuple[Path, ...], purpose: str,
 ) -> Iterator[tuple[Path, Callable[[Path], None], Callable[[Path, bytes], None]]]:
     from onboard import _git_scratch_parent
+    from sbtd_migration_files import _windows_create_private_directory
 
-    try:
-        parent = _git_scratch_parent(excluded)
-        if parent is None:
-            _fail("privacy-unproven", f"{purpose} Git ignore replay requires scratch outside the selected checkouts")
-        sandbox = _private_sibling(parent, f"sbtd-{purpose}-ignore-", darwin_acl=True)
-        scratch_identity = sandbox.lstat()
-    except (OSError, RuntimeError):
-        _fail("privacy-unproven", f"private {purpose} Git ignore scratch could not be created")
     with ExitStack() as cleanup:
-        cleanup.callback(_remove_git_ignore_entry, sandbox, scratch_identity, purpose)
+        try:
+            parent = _git_scratch_parent(excluded)
+            if parent is None:
+                _fail("privacy-unproven", f"{purpose} Git ignore replay requires scratch outside the selected checkouts")
+            sandbox = _private_sibling(parent, f"sbtd-{purpose}-ignore-", darwin_acl=True)
+            cleanup.callback(_remove_git_ignore_entry, sandbox, sandbox.lstat(), purpose)
+            creation = cleanup.enter_context(_windows_private_creation()) if os.name == "nt" else None
+        except (OSError, RuntimeError):
+            _fail("privacy-unproven", f"private {purpose} Git ignore scratch could not be created")
 
         def make_directory(path: Path) -> None:
             try:
                 if sys.platform == "darwin":
                     identity = _mkdir_private_darwin(path, sandbox)
+                elif creation is not None:
+                    attributes, user = creation
+                    _windows_create_private_directory(_canonical(path.parent) / path.name, attributes)
+                    identity = path.lstat()
+                    cleanup.callback(_remove_git_ignore_entry, path, identity, purpose)
+                    with windows_permissions._file(path, directory=True) as (handle, fd):
+                        _require_same_observation(identity, os.fstat(fd), identity_only=True)
+                        if not identity.st_ino or not _win32_acl_private(handle, user, [], protected=True):
+                            _fail("privacy-unproven", f"a new {purpose} Git ignore directory is not proven private")
+                    return
                 else:
                     path.mkdir(mode=0o700)
                     identity = require_private_directory(path).lstat()

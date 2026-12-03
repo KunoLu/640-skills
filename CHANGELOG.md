@@ -47,6 +47,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - macOS cleanup rechecks the live vendor footprint after the backup scan. Version 2 protects non-vendor originals before copying, and recovery checks its private staging area before restoring access permissions and publishing. Handoff ignore replay checks scratch privacy before writing rules.
 - OMP setup refuses unbound MCP redirections. Launcher withdrawal stops if a relative executable or script cannot be resolved in the session’s scope. Direct bound smoke rejects an out-of-scope project before inspecting optional project metadata.
 - Linux upgrade retirement rechecks the bound original immediately before removing or replacing the live registration.
+- On Windows, handoff verification can replay nested ignore rules in private scratch without modifying the checkout or its split index. It still refuses any scratch directory whose ownership or permissions cannot be proved.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

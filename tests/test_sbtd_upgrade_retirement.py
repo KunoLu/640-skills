@@ -1558,19 +1558,30 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                         self.assertEqual(snapshot(vault), before)
                         self.assertEqual(snapshot(config), retired)
                 if remove_file:
+                    original = backup.lstat()
+                    staged = []
+
                     def stage_with_acl(parent, content, **options):
                         pending = _stage(parent, content, **options)
                         if parent.parent == config.parent and parent.name.startswith(".sbtd-retirement-stage-"):
-                            set_acl(pending, "+a")
+                            candidate = Path(pending)
+                            self.assertFalse(os.path.samestat(original, candidate.lstat()))
+                            set_acl(candidate, "+a")
+                            staged.append(candidate)
                         return pending
 
                     with mock.patch("sbtd_migration_files._stage", side_effect=stage_with_acl):
                         refused = sbtd_upgrade._apply_recovery_local(
                             recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=SCRIPTS.parent,
                         )
+                    # The fresh private candidate must pass its privacy check before metadata replay.
                     self.assertEqual((refused["status"], refused["payload"]["failure"]["code"]),
-                                     ("failed", "tree-permissions-unproven"))
+                                     ("failed", "privacy-unproven"))
+                    (candidate,) = staged
+                    self.assertFalse(candidate.parent.exists())
                     self.assertFalse(config.exists())
+                    self.assertEqual(list((vault / "intents").glob("commit-rintent-*.json")), [])
+                    self.assertTrue(os.path.samestat(original, backup.lstat()))
                     self.assertEqual(backup.read_bytes(), installed)
                 restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
                 self.assertEqual(restored["status"], "complete")

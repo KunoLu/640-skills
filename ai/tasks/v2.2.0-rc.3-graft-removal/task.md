@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T12:11:15.738891+08:00"
+updated_at: "2026-12-03T12:53:23.448899+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -385,3 +385,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T11:29:26.798603+08:00 | blocked | checking | 用户确认只修 bb0cd24 完整内审列出的 8 项 P1。 | reports/omp-review-bb0cd24.txt:32–59。新候选 CI 13/13 后完整内审，无开放 P1 后提供可复制外审提示词；不代发 agy 或合入。 |
 | 2026-12-03T11:29:41.770685+08:00 | checking | in-progress | OMP：开始八项 P1 的限定修正。 | 覆盖 vendor 最后现场门禁、v2 非 vendor 原件、Darwin 恢复暂存与 handoff、OMP 重定向、未决执行别名、直接 bound smoke 和 Linux 退役最终备份。不附带 P2 修复。 |
 | 2026-12-03T12:11:15.738891+08:00 | in-progress | checking | OMP：仅本轮 8 项 P1 修正已就绪，等待新候选的三平台 CI 与完整内审。 | unit-t3-eight-p1-20261203T120340.xml：macOS 148 passed、8 skipped、170 subtests passed；保留首轮失败记录，未豁免原生权限或回执检查；精确 SHA CI 和复审尚未完成。 |
+| 2026-12-03T12:42:31.276632+08:00 | checking | blocked | 候选 aa3e470 的首次完整 CI 8/13；未满足 13/13，不能启动内审或提供外审提示词。 | reports/ci-47033365925/validation.md 和原生 8 份分片：1 个 macOS ACL 拒绝码用例，3 个 Windows handoff 用例。精确候选读 4/4、写 10/10 与 rc.2 匹配。 |
+| 2026-12-03T12:49:22.225325+08:00 | blocked | checking | OMP：用户仅授权修 aa3e470 的四个原生失败；仍须取得同一候选 13/13。 | ci-47033365925/validation.md；既有严格任务、分支和 8 项 P1 后续复审范围不变。 |
+| 2026-12-03T12:49:39.503311+08:00 | checking | in-progress | OMP：开始 macOS ACL 拒绝码和 Windows 三个 handoff 原生回归。 | 4 个原生失败是现成红灯；保留权限／归属／回执边界，不扩展至历史 P2。 |
+| 2026-12-03T12:53:23.448899+08:00 | in-progress | checking | OMP：完成四项失败的限定修正；macOS 明确私有恢复候选的拒绝阶段，Windows 使用私有子目录并绑定清理身份。开始新候选 CI。 | 本机 macOS：unit-t3-four-native-targeted-20261203T125223.xml 4 测试及 9 子测试通过；unit-t3-four-native-controls-20261203T125237.xml 9 测试及 15 子测试通过。Ruff/三平台 scope/双语条目数通过。尚非 Windows 原生通过或完整内审结论。 |
