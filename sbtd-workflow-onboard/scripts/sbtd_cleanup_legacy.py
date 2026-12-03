@@ -45,6 +45,7 @@ from sbtd_migration_files import (
     _require_plain_linux_file_acl,
     _restore_posix_directory,
     _snapshot_darwin_file_provenance,
+    _snapshot_private_darwin_backup,
     _snapshot_posix_tree_permissions,
     _tree_entries,
     assert_private_file,
@@ -3351,6 +3352,11 @@ def _apply_cleanup_locked(
     vendor_descendant_modes: dict[str, dict[str, str]] = {}
     # Preserve every original before the vendor can edit another candidate (AGENTS).
     try:
+        darwin_vendor_paths = {
+            path for item in candidates
+            if item["kind"] == "trellis-uninstall" and item["path"] not in done
+            for path in _vendor_resources(item)
+        } if sys.platform == "darwin" else set()
         for index, item in enumerate(candidates):
             if item["path"] in done:
                 continue
@@ -3369,7 +3375,8 @@ def _apply_cleanup_locked(
             destination = vault / plan["plan_id"] / "cleanup" / f"{index:03d}"
             _check_cleanup_darwin_metadata(Path(item["path"]), item["before"], darwin_metadata)
             _check_linux_cleanup_acl(Path(item["path"]), item["before"])
-            _prepare_backup_parent(destination, vault)
+            darwin_vendor = item["path"] in darwin_vendor_paths
+            _prepare_backup_parent(destination, vault, darwin_acl=darwin_vendor)
             graft = _graft_candidate(item)
             mode = _mode_text(Path(item["path"]))
             if mode is None or (graft is not None and mode != graft.get("mode")):
@@ -3408,6 +3415,7 @@ def _apply_cleanup_locked(
                     {"path": item["path"], "state": item["before"]},
                     destination,
                     private_root=vault,
+                    darwin_acl=darwin_vendor,
                 )
             backups[item["path"]] = backup
             modes_before[item["path"]] = mode
@@ -3534,6 +3542,10 @@ def _apply_cleanup_locked(
 
                 def before_vendor() -> None:
                     recheck_write_scope(item)
+                    if sys.platform == "darwin":
+                        original = row["backup_ref"]
+                        if _snapshot_private_darwin_backup(Path(original["path"]), vault) != original["state"]:
+                            _fail("backup-conflict", "the private cleanup original changed before vendor execution")
                     _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
                         descendant_modes=row["vendor_descendant_modes_before"], composed=composed,

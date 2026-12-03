@@ -1164,3 +1164,5 @@ python scripts/onboard.py recovery --phase apply \
 | 探针与磁盘结果分离 | Given 已绑定的退役备份缺失或漂移；When 请求 `upgrade verify --probe`；Then 不启动探针，报告阻断原因并保留其他独立磁盘结果，不增加恢复权 |
 | Darwin 临时 Git 元数据 | Given 迁移盘点或绑定 smoke 需要独立索引；When 在临时目录打开复制目标；Then 先用原生 ACL 证明目录和打开的目标私密，再写入数据；不能证明则拒绝，不修改真实索引 |
 | Windows v2 厂商清理原件 | Given 本次转换已绑定 `.trellis` 的私有原件；When 准备厂商清理；Then 不向未经逐项权限证明的副本写入原件内容；依据不足时不调用卸载，v1 规则不变 |
+| Darwin 历史 ignore 重放 | Given 历史验证需要用 Git 重放原始规则；When 临时位置位于某个选中 checkout 内，或临时目录链、打开的目标文件不能证明私密；Then 不在那里写入规则内容，不改工作树；只在已证明安全的位置重放 |
+| Darwin 旧版厂商备份 | Given 厂商清理需要备份原件；When 新建或复用备份目录并复制文件；Then 在写入内容前核验 vault 至目标的目录和打开文件的原生 ACL；不能证明私密时保留原件，不启动卸载 |

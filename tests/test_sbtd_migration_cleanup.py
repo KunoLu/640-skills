@@ -102,7 +102,7 @@ def _fake_execute_trellis_uninstall(
 
 @contextmanager
 def _fake_vendor_adapter(*, prepare=None, execute=None):
-    def guarded_execute(root, prepared, backup_root, *, before_execute=None, windows_transition=None):
+    def guarded_execute(root, prepared, backup_root, *, before_execute=None, windows_transition=None, darwin_private_root=None):
         if before_execute is not None:
             before_execute()
         return (execute or _fake_execute_trellis_uninstall)(
@@ -391,6 +391,49 @@ class CleanupMigrationTests(unittest.TestCase):
                 fixture.cleanup(confirm_cleanup=fixture.verification["verification_id"])
             self.assertEqual(_tree_bytes(fixture.base), before)
             self.assertEqual(list(fixture.evidence.glob("cleanup-*.json")), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin vault ACLs")
+    def test_cleanup_vendor_proves_manifest_vault_above_its_backup_base(self):
+        from functools import partial
+
+        import sbtd_trellis_uninstall as vendor
+        from tests.test_sbtd_native_cleanup_privacy import _darwin_acl
+        from tests.test_sbtd_trellis_uninstall import AdapterFixture, FakeRunner, _plan_payload
+
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as tool_directory:
+            fixture = self.build(Path(directory).resolve())
+            tool = AdapterFixture(Path(tool_directory))
+            plan = _plan_payload(
+                deletions=[{"path": ".trellis/.version", "missing": False}], modifications=[], pruned_dirs=[],
+            )
+            runner = FakeRunner(plan)
+            execute = vendor.execute_trellis_uninstall
+            batch = fixture.vault / fixture.manifest["manifest_id"]
+            attempted = []
+            before = snapshot(fixture.root)
+
+            def execute_with_drift(root, prepared, backup_root, **options):
+                attempted.append(backup_root / prepared["prepared_id"])
+                # The nested base is already allocated and private. Only its
+                # manifest-level ancestor loses native proof before backup.
+                with _darwin_acl(batch, "everyone deny writeextattr"):
+                    return execute(root, prepared, backup_root, runner=runner, **options)
+
+            with (
+                mock.patch.object(vendor, "prepare_trellis_uninstall", partial(
+                    vendor.prepare_trellis_uninstall, which=tool.which, runner=runner,
+                )),
+                mock.patch.object(vendor, "execute_trellis_uninstall", side_effect=execute_with_drift),
+            ):
+                refusal, code = fixture.cleanup(fake_vendor=False, confirm_cleanup=fixture.verification["verification_id"])
+            self.assertNotEqual(code, 0, refusal)
+            (destination,) = attempted
+            self.assertFalse(destination.exists())
+            self.assertEqual(snapshot(fixture.root), before)
+            self.assertEqual(runner.uninstall_calls(), [])
+            (project,) = refusal["migration"]["cleanup_receipt"]["payload"]["projects"]
+            (row,) = project["private_results"]
+            self.assertEqual(row["error"], "privacy-unproven")
 
     def test_a_retained_asset_changed_after_verification_blocks_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -44,6 +44,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -52,6 +53,8 @@ from typing import Any, NoReturn
 
 import onboard_contracts as contracts
 from sbtd_migration_files import (
+    _mkdir_private_darwin,
+    _snapshot_private_darwin_backup,
     backup_reference,
     read_file,
     require_private_directory,
@@ -904,9 +907,14 @@ def _checked_prepared(prepared: object) -> dict[str, Any]:
     return dict(prepared)
 
 
-def _private_subdirectory(parent: Path, name: str, *, windows_private: bool = False) -> Path:
+def _private_subdirectory(
+    parent: Path, name: str, *, windows_private: bool = False, darwin_private_root: Path | None = None,
+) -> Path:
     target = parent / name
     try:
+        if darwin_private_root is not None:
+            _mkdir_private_darwin(target, darwin_private_root, exist_ok=True)
+            return target
         if windows_private:
             from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
 
@@ -1058,6 +1066,7 @@ def execute_trellis_uninstall(
     before_execute: Callable[[], None] | None = None,
     identity_paths: frozenset[str] = frozenset(),
     windows_transition: _WindowsTransitionOriginal | None = None,
+    darwin_private_root: Path | None = None,
 ) -> dict[str, Any]:
     """Back up every prepared resource, then run the vendor uninstaller.
 
@@ -1071,6 +1080,8 @@ def execute_trellis_uninstall(
     runs before the final replay and again after the footprint and target
     checks. These checks cannot make the vendor process atomic with respect
     to other project writers.
+    Darwin callers with a nested ``backup_root`` bind it to their actual
+    vault with ``darwin_private_root``. The backup layout is unchanged.
     Failures after launch are measured (``failed`` when nothing changed,
     ``partial`` when effects are changed or unknown), never claimed harmless.
     The full outcome, including ANSI-stripped bounded vendor stdout/stderr,
@@ -1139,22 +1150,25 @@ def execute_trellis_uninstall(
                 f"a prepared uninstall resource changed after preparation: "
                 f"{resource['relative']}",
             )
-    vault = require_private_directory(Path(backup_root))
+    base = require_private_directory(Path(backup_root))
+    darwin_vault = (base if darwin_private_root is None else darwin_private_root) if sys.platform == "darwin" else None
+    vault = base if darwin_vault is None else darwin_vault
     if vault.is_relative_to(checked) or checked.is_relative_to(vault):
         _fail("scope-violation", "the backup root must not overlap the project root")
     if native_original is None:
-        backup_dir = _private_subdirectory(vault, prepared_id)
-        backups_dir = _private_subdirectory(backup_dir, "resources")
+        backup_dir = _private_subdirectory(base, prepared_id, darwin_private_root=darwin_vault)
+        backups_dir = _private_subdirectory(backup_dir, "resources", darwin_private_root=darwin_vault)
         backup_refs = [
             backup_reference(
                 {"path": str(path), "state": resource["before"]},
                 backups_dir / f"{index:03d}",
                 private_root=vault,
+                darwin_acl=darwin_vault is not None,
             )
             for index, (resource, path) in enumerate(zip(resources, resource_paths))
         ]
     else:
-        backup_dir = _private_subdirectory(vault, prepared_id, windows_private=True)
+        backup_dir = _private_subdirectory(base, prepared_id, windows_private=True)
         backup_refs = [native_original[0]]
     if before_execute is not None:
         before_execute()
@@ -1187,8 +1201,12 @@ def execute_trellis_uninstall(
     tool = _recheck_tool(payload["tool"])
     vendor_environ = _bound_vendor_environ(environment, tool)
     command = [tool["path"], "uninstall", "-y"]
+    if darwin_vault is not None:
+        for ref in backup_refs:
+            if _snapshot_private_darwin_backup(Path(ref["path"]), darwin_vault) != ref["state"]:
+                _fail("state-conflict", "a private vendor backup changed before execution")
     outcome["command"] = command
-    outcome["backups"] = {"root": str(backup_dir if native_original is None else vault), "refs": backup_refs}
+    outcome["backups"] = {"root": str(backup_dir if native_original is None else base), "refs": backup_refs}
     exit_code: int | None = None
     start_error: str | None = None
     stdout: str | None = None

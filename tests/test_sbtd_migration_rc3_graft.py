@@ -372,7 +372,12 @@ def _install_lineage(directory: Path, predecessor: str, successor: str):
     return private, public, pair
 
 
-def _smoke_refs(evidence: Path, root: Path, started: str, finished: str) -> list[dict]:
+def _smoke_refs(
+    evidence: Path, root: Path, started: str, finished: str, *,
+    source_ref: str | None = None, head: str | None = None,
+) -> list[dict]:
+    if source_ref is None:
+        source_ref = "HEAD" if head is not None else "non-git"
     report = evidence / f"smoke-{root.name}.json"
     summary = evidence / f"smoke-{root.name}.md"
     summary.write_text("合成契约夹具；不证明真实host部署。\n", encoding="utf-8")
@@ -381,8 +386,8 @@ def _smoke_refs(evidence: Path, root: Path, started: str, finished: str) -> list
             {
                 "repositoryKey": "fixture/project",
                 "projectRoot": str(root),
-                "sourceRef": "non-git",
-                "sourceCommit": None,
+                "sourceRef": source_ref,
+                "sourceCommit": head,
                 "worktreeState": "unknown",
                 "sourceRevision": "unknown",
                 "evidenceSource": "developer-local",
@@ -412,8 +417,8 @@ def _smoke_refs(evidence: Path, root: Path, started: str, finished: str) -> list
                 "trigger": "manual",
                 "repository": {
                     "repositoryKey": "fixture/project",
-                    "sourceRef": "non-git",
-                    "sourceCommit": None,
+                    "sourceRef": source_ref,
+                    "sourceCommit": head,
                     "worktreeState": "unknown",
                 },
                 "sourceRevision": "unknown",
@@ -856,7 +861,10 @@ def build_completed_historical(
                 **common,
                 "status": "succeeded",
                 "private_results": deploy_results,
-                "report_refs": _smoke_refs(evidence, root, report_started, report_finished),
+                "report_refs": _smoke_refs(
+                    evidence, root, report_started, report_finished,
+                    source_ref=project["source_ref"], head=project["head"],
+                ),
             }
         )
     apply_document = seal_document(

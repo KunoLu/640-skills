@@ -6848,13 +6848,35 @@ def _open_shadow_git_file(path: Path, *, private_root: Path) -> Iterator[BinaryI
             yield target
 
 
+def _git_scratch_parent(excluded: tuple[Path, ...], scratch: Path | None = None) -> Path | None:
+    from onboard_contracts import _path_contains
+
+    if scratch is None:
+        # Do not use gettempdir(): its write probe could touch a selected checkout.
+        fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp" if os.name == "nt" else Path("/tmp")
+        candidates = tuple(Path(value) for key in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(key)))
+        candidates += (fallback,)
+    else:
+        candidates = (scratch,)
+    for candidate in candidates:
+        if not candidate.is_absolute():
+            continue
+        try:
+            parent = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        if parent.is_dir() and not any(_path_contains(str(path), str(parent)) for path in excluded):
+            return parent
+    return None
+
+
 @contextmanager
 def _shadow_git_index(
     project_root: Path, scratch: Path | None = None, *,
     git: Path | None = None, selected_roots: tuple[Path, ...] = (),
 ) -> Iterator[Path | None]:
     """Read tracked state without letting Git touch the live index or its split bases."""
-    from onboard_contracts import ContractError, _path_contains
+    from onboard_contracts import ContractError
     from sbtd_migration_files import _private_sibling, require_private_directory
 
     if not os.path.lexists(project_root / ".git"):
@@ -6876,24 +6898,8 @@ def _shadow_git_index(
     if not all(path.is_absolute() for path in (top, git_dir, common)) or not top.samefile(project_root):
         raise OSError("Git index locations do not belong to the selected checkout")
     git_dir = git_dir.resolve(strict=True)
-    excluded = (top, git_dir, common, *selected_roots)
-    if scratch is None:
-        # Do not use gettempdir(): its write probe could touch a selected checkout.
-        fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp" if os.name == "nt" else Path("/tmp")
-        candidates = tuple(Path(value) for key in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(key)))
-        candidates += (fallback,)
-    else:
-        candidates = (scratch,)
-    for candidate in candidates:
-        if not candidate.is_absolute():
-            continue
-        try:
-            parent = candidate.resolve(strict=True)
-        except FileNotFoundError:
-            continue
-        if parent.is_dir() and not any(_path_contains(str(path), str(parent)) for path in excluded):
-            break
-    else:
+    parent = _git_scratch_parent((top, git_dir, common, *selected_roots), scratch)
+    if parent is None:
         raise ContractError("privacy-unproven", "Git shadow index requires scratch outside the selected checkouts")
     if scratch is not None:
         require_private_directory(parent, darwin_acl=True)

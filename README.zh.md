@@ -386,6 +386,8 @@ Linux 独立退役也会保留带扩展 POSIX 访问 ACL 的注册文件。仅�
 
 在 macOS 上，若迁移检查不能证明 Git 临时索引私密，会在复制仓库元数据前停止。请使用原生访问权限合适的临时目录，不要放宽仓库或 vault 权限来强行通过。
 
+历史核验重放保留的 `.gitignore` 规则、旧版厂商清理备份原件时，也须在写入前证明目标私密。仅凭 vault 私密，不能证明复用的备份目录或新打开的文件也私密。
+
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

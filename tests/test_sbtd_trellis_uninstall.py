@@ -840,10 +840,8 @@ class ExecuteTests(unittest.TestCase):
             prepared, plan = self._prepared(fixture)
             original_backup = adapter.backup_reference
 
-            def concurrent_edit(source_ref, destination, *, private_root):
-                result = original_backup(
-                    source_ref, destination, private_root=private_root
-                )
+            def concurrent_edit(source_ref, destination, **options):
+                result = original_backup(source_ref, destination, **options)
                 if source_ref["path"] == str(fixture.project / ".claude"):
                     with open(fixture.project / "AGENTS.md", "ab") as handle:
                         handle.write(b"concurrent user edit\n")
@@ -910,10 +908,8 @@ class ExecuteTests(unittest.TestCase):
             prepared, _ = self._prepared(fixture, plan)
             original_backup = adapter.backup_reference
 
-            def concurrent_create(source_ref, destination, *, private_root):
-                result = original_backup(
-                    source_ref, destination, private_root=private_root
-                )
+            def concurrent_create(source_ref, destination, **options):
+                result = original_backup(source_ref, destination, **options)
                 (codex / "hooks.json").write_text("created mid-backup\n")
                 return result
 

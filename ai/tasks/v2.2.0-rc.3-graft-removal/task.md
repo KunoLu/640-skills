@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T07:31:08.577638+08:00"
+updated_at: "2026-12-03T09:41:18.426387+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -375,3 +375,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T07:16:13.640820+08:00 | blocked | checking | 用户授权修复 d085504 的两项 P1 并内审；无新 P1 时准备外审提示词。 | reports/omp-review-d085504.txt:8–14；本轮不处理 30 项 P2，不自动发起 agy 外审或合入。 |
 | 2026-12-03T07:16:26.765156+08:00 | checking | in-progress | OMP：开始 Darwin shadow-index 与 Windows v2 vendor 备份的写前隐私修正。 | 新候选完成原生门禁后完整内部复审；两项原 P1 关闭且无未结 P1，才能交付精确 SHA 的可复制外审提示词；内外审与合入验收分开。 |
 | 2026-12-03T07:31:08.577638+08:00 | in-progress | checking | OMP：完成 d085504 的两项 P1 修复与本机定点验证，冻结新候选。 | Darwin 在 shadow index 元数据复制前证明临时目录链和目标句柄 ACL；绑定 smoke 的证据目录、子 HOME 在启动前验证。Windows v2 vendor 路径复用绑定本次的原生私有原件，复核来源／结果后才执行，不另建普通树副本；v1 不变。macOS pytest 64 passed、12 skipped、60 subtests passed；Ruff、双语发布说明与三平台选择器通过。reports/unit-t3-privacy-p1-20261203T072906.xml/md；工作区十写匹配。新 SHA CI 13/13 后完整内审；两项关闭且无开放 P1 才提供 agy 提示词，不等同允许合入。 |
+| 2026-12-03T09:08:25.285165+08:00 | checking | blocked | OMP：febf259 原两项 P1 全部关闭，但内审发现另外两项 Darwin P1；外审准备条件未满足。 | CI 46995379186 attempt 1 全部 13/13，新增三项 macOS、两项 Windows 原生测试通过，四读十写匹配。16 组审查覆盖 145 路径，CHANGES_REQUESTED。新增 D7 retained-ignore 重放写前 ACL 缺口；原 P2 #24 中 legacy vendor 复制子项升为 P1。原 30 项 P2 仍有未结部分，另列 5 项 P2。见 reports/omp-review-febf259.txt/md；未发起 agy、未发布外审提示词、未合入。 |
+| 2026-12-03T09:18:19.562503+08:00 | blocked | checking | 用户仅授权修复 febf259 内审的两项 macOS P1；同一新候选 CI 13/13 后内审，无开放 P1 时提供可复制外审提示词。 | reports/omp-review-febf259.txt:23–30。P2 不在本轮范围；只准备独立 agy 审查，不代为启动外审或合入。 |
+| 2026-12-03T09:18:32.902788+08:00 | checking | in-progress | OMP：开始 Darwin D7 ignore 重放与旧版 vendor 原件备份的写前 ACL 修正。 | 确认临时目录与打开目标、复用嵌套目录及首字节前拒绝；保留已核销的 shadow index 与 Windows v2 原件复用行为。 |
+| 2026-12-03T09:41:18.426387+08:00 | in-progress | checking | OMP：完成 febf259 两项 macOS P1 的写前 ACL 修正与本机定点验收；冻结新候选。 | D7 ignore 重放使用选定 checkout 之外的受保护临时区，核对目录链和打开的文件后才写入。Darwin 厂商原件复制覆盖主备份及适配器备份、新建和复用目录、目标 fd 和调用方实际 vault。首轮本机发现缺少 sys 导入和两个旧测试拦截器未转发 darwin_acl，保留失败原件；修正后同范围 77 passed、1 Windows-only skipped、65 subtests passed，新增 Darwin 12/12 均实跑。Ruff、双语记录与 3 平台发现通过。reports/unit-t3-macos-privacy-final-20261203T093920.xml/md。CI 13/13 后完整内审；仅当两项关闭且无新 P1 时提供可复制 agy 外审提示词，不自动发起外审。 |

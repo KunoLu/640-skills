@@ -43,11 +43,12 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, NoReturn, cast
+from typing import Any, BinaryIO, NoReturn, cast
 from urllib.parse import unquote, urlsplit
 
 import onboard_contracts as contracts
@@ -55,7 +56,11 @@ from onboard_contracts import ContractError
 from sbtd_identity import DeveloperStore
 from sbtd_migration_files import (
     _canonical,
+    _create_private_darwin_file,
     _lstat,
+    _mkdir_private_darwin,
+    _private_sibling,
+    _require_same_observation,
     directory_snapshot,
     read_file,
     require_private_directory,
@@ -4449,7 +4454,10 @@ def _legacy_index(
         return set(), tracked
     excludes = _bound_inventory_excludes(root, git, selected_roots) if git is not None else None
     if inventory_root is not None and inventory_root != root / _LEGACY_DIR:
-        ignored = _retained_legacy_ignored(root, inventory_root, entries, relative_paths, git=git, excludes=excludes)
+        ignored = _retained_legacy_ignored(
+            root, inventory_root, entries, relative_paths, git=git, excludes=excludes,
+            selected_roots=selected_roots,
+        )
         return ignored - tracked, tracked
     checked = _git_bytes(
         root,
@@ -4472,6 +4480,34 @@ def _legacy_index(
     return ignored - tracked, tracked
 
 
+@contextmanager
+def _open_retained_ignore(path: Path, private_root: Path) -> Iterator[BinaryIO]:
+    if sys.platform == "darwin":
+        with (
+            _create_private_darwin_file(path, private_root) as (fd, recheck),
+            os.fdopen(fd, "wb", buffering=0, closefd=False) as target,
+        ):
+            recheck()
+            yield target
+    else:
+        from onboard import _open_shadow_git_file
+
+        with _open_shadow_git_file(path, private_root=private_root) as target:
+            yield target
+
+
+def _remove_retained_ignore_entry(path: Path, created: os.stat_result) -> None:
+    directory = stat.S_ISDIR(created.st_mode)
+    try:
+        _require_same_observation(
+            created, _lstat(_canonical(path)), identity_only=directory or os.name == "nt",
+        )
+        # Never recursively remove an occupied scratch directory.
+        (path.rmdir if directory else path.unlink)()
+    except (ContractError, OSError):
+        _fail("privacy-unproven", "retained Git ignore scratch could not be removed safely")
+
+
 def _retained_legacy_ignored(
     root: Path,
     inventory_root: Path,
@@ -4480,24 +4516,29 @@ def _retained_legacy_ignored(
     *,
     git: Path | None = None,
     excludes: str | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> set[str]:
     """Ask Git about the original rule hierarchy, not a re-rooted approximation.
 
     Only ignore files enter a private temporary tree. No payload, repository,
     index or worktree registration is copied or changed.
     """
-    import tempfile
+    from onboard import _git_scratch_parent
 
     git_dir = _git_bytes(root, ["rev-parse", "--absolute-git-dir"], git=git)
     git_top = _git_bytes(root, ["rev-parse", "--show-toplevel"], git=git)
-    if git_dir is None or git_top is None:
+    git_common = _git_bytes(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], git=git)
+    if git_dir is None or git_top is None or git_common is None:
         return set()
     directory = Path(os.fsdecode(git_dir.rstrip(b"\n")))
     top = Path(os.fsdecode(git_top.rstrip(b"\n")))
+    common = Path(os.fsdecode(git_common.rstrip(b"\n")))
     if (
         not directory.is_absolute()
         or not directory.is_dir()
         or not top.is_absolute()
+        or not common.is_absolute()
+        or not common.is_dir()
         or not root.is_relative_to(top)
     ):
         return set()
@@ -4515,22 +4556,49 @@ def _retained_legacy_ignored(
         f"{_LEGACY_DIR}/{relative}" + ("/" if relative in directories else ""): relative
         for relative in relative_paths
     }
-    with tempfile.TemporaryDirectory(prefix="sbtd-retained-ignore-") as temporary:
-        sandbox = require_private_directory(
-            Path(temporary).resolve() / "rules", create=True
-        )
-        project = sandbox / project_relative
-        legacy = project / _LEGACY_DIR
-        legacy.mkdir(parents=True, exist_ok=True)
-        directory_ids: set[tuple[int, int]] = set()
-        for relative in sorted(directories, key=lambda path: (path.count("/"), path)):
-            target = legacy / relative
-            target.mkdir(parents=True, exist_ok=True)
-            info = target.stat()
-            identity = (info.st_dev, info.st_ino)
-            if identity in directory_ids:
+    try:
+        parent = _git_scratch_parent((top, directory, common, *selected_roots))
+        if parent is None:
+            _fail("privacy-unproven", "retained Git ignore replay requires scratch outside the selected checkouts")
+        sandbox = _private_sibling(parent, "sbtd-retained-ignore-", darwin_acl=True)
+        scratch_identity = sandbox.lstat()
+    except (OSError, RuntimeError):
+        _fail("privacy-unproven", "private retained Git ignore scratch could not be created")
+    with ExitStack() as cleanup:
+        cleanup.callback(_remove_retained_ignore_entry, sandbox, scratch_identity)
+
+        def make_directory(path: Path) -> None:
+            try:
+                if sys.platform == "darwin":
+                    identity = _mkdir_private_darwin(path, sandbox)
+                else:
+                    path.mkdir(mode=0o700)
+                    identity = require_private_directory(path).lstat()
+            except FileExistsError:
                 _fail("ownership-conflict", "retained directory aliases cannot be reproduced")
-            directory_ids.add(identity)
+            except OSError:
+                _fail("privacy-unproven", "private retained Git ignore directories could not be created")
+            cleanup.callback(_remove_retained_ignore_entry, path, identity)
+
+        def write_ignore(path: Path, content: bytes) -> None:
+            try:
+                with _open_retained_ignore(path, sandbox) as target:
+                    if target.write(content) != len(content):
+                        _fail("write-failed", "the retained Git ignore copy was incomplete")
+                    target.flush()
+                    identity = os.fstat(target.fileno())
+            except OSError:
+                _fail("privacy-unproven", "a private retained Git ignore file could not be created")
+            cleanup.callback(_remove_retained_ignore_entry, path, identity)
+
+        project = sandbox
+        for name in project_relative.parts:
+            project /= name
+            make_directory(project)
+        legacy = project / _LEGACY_DIR
+        make_directory(legacy)
+        for relative in sorted(directories, key=lambda path: (path.count("/"), path)):
+            make_directory(legacy / relative)
         for entry in entries:
             if entry["type"] == "file" and (legacy / entry["path"]).is_dir():
                 _fail("ownership-conflict", "retained file and directory aliases conflict")
@@ -4541,8 +4609,7 @@ def _retained_legacy_ignored(
                 continue
             content = read_file(source, state)
             target = sandbox / ancestor.relative_to(top) / ".gitignore"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+            write_ignore(target, content)
         for parent, siblings in files_by_directory.items():
             relative = PurePosixPath(parent) / ".gitignore"
             source = inventory_root.joinpath(*relative.parts)
@@ -4568,7 +4635,7 @@ def _retained_legacy_ignored(
                 source, {"type": "file", "checksum": entry["checksum"]}
             )
             target = legacy / relative
-            target.write_bytes(content)
+            write_ignore(target, content)
         checked = _git_bytes(
             project,
             ["check-ignore", "--no-index", "-z", "--stdin"],

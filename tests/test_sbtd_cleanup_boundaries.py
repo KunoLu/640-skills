@@ -7,19 +7,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard" / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import sbtd_trellis_uninstall as vendor_adapter
 from onboard_contracts import ContractError
 from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy
-from sbtd_cleanup_upgrade import check_cleanup_tree, observe_cleanup_tree
+from sbtd_cleanup_upgrade import check_cleanup_tree, create_cleanup_original, observe_cleanup_tree
 from sbtd_migration_files import require_private_directory, snapshot
 from sbtd_trellis_uninstall import execute_trellis_uninstall
 from tests.retirement_fixture import retirement_fixture_root
-from tests.test_sbtd_trellis_uninstall import AdapterFixture, FakeRunner, _plan_payload
+from tests.test_sbtd_native_cleanup_privacy import _darwin_acl, _set_darwin_acl
+from tests.test_sbtd_trellis_uninstall import AdapterFixture, FakeRunner, _apply_plan, _plan_payload
 
 
 class LegacyCleanupScopeTests(unittest.TestCase):
@@ -283,3 +289,224 @@ class VendorCleanupBoundaryTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(member.stat().st_mode), mode)
             original = fixture.vault / prepared["prepared_id"] / "resources/000"
             self.assertEqual(snapshot(original), state)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires native Darwin backup ACLs")
+class DarwinVendorBackupPrivacyTests(unittest.TestCase):
+    _ACL = "everyone deny writeextattr"
+
+    def _case(self):
+        fixture = AdapterFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        empty = fixture.project / ".trellis/workspace/empty"
+        empty.mkdir()
+        empty.chmod(0o750)
+        (fixture.project / "AGENTS.md").chmod(0o640)
+        prepared, _ = fixture.prepare()
+        base = fixture.vault / "manifest/cleanup/resource"
+        for directory in (*reversed(base.parents[:2]), base):
+            directory.mkdir(mode=0o700)
+        resources = base / prepared["prepared_id"] / "resources"
+        copies = {
+            row["relative"]: resources / f"{index:03d}"
+            for index, row in enumerate(prepared["payload"]["resources"])
+        }
+        return fixture, prepared, base, copies
+
+    def _execute(self, fixture, prepared, base, runner, **kwargs):
+        return execute_trellis_uninstall(
+            fixture.project, prepared, base, environ=fixture.environ, runner=runner,
+            darwin_private_root=fixture.vault, **kwargs,
+        )
+
+    def _copy_without_removal(self, fixture, prepared, base):
+        runner = FakeRunner(_plan_payload(), uninstall=lambda *_a, **_kw: SimpleNamespace(
+            returncode=1, stdout="", stderr="fixture declined without changes",
+        ))
+        outcome = self._execute(fixture, prepared, base, runner)
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(len(runner.uninstall_calls()), 1)
+
+    def _deny_new_directory(self, target):
+        mkdir = os.mkdir
+
+        def mkdir_with_acl(path, mode=0o777, *, dir_fd=None):
+            mkdir(path, mode, dir_fd=dir_fd)
+            if path in (target, str(target)) or (
+                path == target.name and dir_fd is not None
+                and os.path.samestat(os.fstat(dir_fd), target.parent.stat())
+            ):
+                _set_darwin_acl(target, self._ACL)
+
+        return mock.patch.object(os, "mkdir", side_effect=mkdir_with_acl)
+
+    def test_private_vendor_files_and_trees_are_copied_and_reused(self):
+        fixture, prepared, base, copies = self._case()
+        before = {name: snapshot(fixture.project / name) for name in copies}
+        self._copy_without_removal(fixture, prepared, base)
+        self.assertEqual({name: snapshot(path) for name, path in copies.items()}, before)
+        self.assertEqual({name: snapshot(fixture.project / name) for name in copies}, before)
+        identities = {name: path.stat().st_ino for name, path in copies.items()}
+        plan = _plan_payload()
+        runner = FakeRunner(plan, uninstall=_apply_plan(fixture.project, plan))
+        outcome = self._execute(fixture, prepared, base, runner)
+        self.assertEqual(outcome["status"], "removed")
+        self.assertFalse((fixture.project / ".trellis").exists())
+        self.assertEqual(len(runner.uninstall_calls()), 1)
+        self.assertEqual({name: path.stat().st_ino for name, path in copies.items()}, identities)
+        self.assertEqual({name: snapshot(path) for name, path in copies.items()}, before)
+        self.assertEqual(stat.S_IMODE(copies["AGENTS.md"].stat().st_mode), 0o640)
+        empty = copies[".trellis"] / "workspace/empty"
+        self.assertEqual(list(empty.iterdir()), [])
+        self.assertEqual(stat.S_IMODE(empty.stat().st_mode), 0o750)
+
+    def test_vendor_refuses_acl_on_reused_holders_and_nested_originals(self):
+        fixture, prepared, base, copies = self._case()
+        self._copy_without_removal(fixture, prepared, base)
+        tree = copies[".trellis"]
+        before = snapshot(fixture.project)
+        preserved = snapshot(fixture.vault)
+        for path in (
+            fixture.vault, base.parent, base, tree.parent.parent, tree.parent,
+            copies["AGENTS.md"], tree / "workspace", tree / "workspace/dev01/notes.md",
+        ):
+            with self.subTest(path=path.relative_to(fixture.vault)), _darwin_acl(path, self._ACL):
+                runner = FakeRunner(_plan_payload())
+                with self.assertRaises(ContractError) as refusal:
+                    self._execute(fixture, prepared, base, runner)
+                self.assertEqual(refusal.exception.code, "privacy-unproven")
+                self.assertEqual(runner.uninstall_calls(), [])
+                self.assertEqual(snapshot(fixture.project), before)
+                self.assertEqual(snapshot(fixture.vault), preserved)
+
+    def test_vendor_proves_new_directories_before_populating(self):
+        for location in ("prepared", "nested"):
+            with self.subTest(location=location):
+                fixture, prepared, base, copies = self._case()
+                before = snapshot(fixture.project)
+                target = base / prepared["prepared_id"] if location == "prepared" else copies[".trellis"] / "workspace"
+                runner = FakeRunner(_plan_payload())
+                with self._deny_new_directory(target), self.assertRaises(ContractError) as refusal:
+                    self._execute(fixture, prepared, base, runner)
+                self.assertEqual(refusal.exception.code, "privacy-unproven")
+                self.assertEqual(list(target.iterdir()), [])
+                self.assertEqual(snapshot(fixture.project), before)
+                self.assertEqual(runner.uninstall_calls(), [])
+
+    def test_vendor_proves_file_fd_and_actual_vault_before_first_byte(self):
+        for drift in ("file", "nested-file", "directory", "vault", "occupied"):
+            with self.subTest(drift=drift), ExitStack() as stack:
+                fixture, prepared, base, copies = self._case()
+                before = snapshot(fixture.project)
+                target = copies[".trellis"] / "workspace/dev01/notes.md" if drift == "nested-file" else copies["AGENTS.md"]
+                opened = []
+                foreign = []
+                native_open = os.open
+                runner = FakeRunner(_plan_payload())
+
+                def open_with_drift(path, flags, mode=0o777, *, dir_fd=None):
+                    fd = native_open(path, flags, mode, dir_fd=dir_fd)
+                    if flags & os.O_EXCL and (
+                        path in (target, str(target)) or path == target.name and dir_fd is not None
+                        and os.path.samestat(os.fstat(dir_fd), target.parent.stat())
+                    ):
+                        duplicate = os.dup(fd)
+                        stack.callback(os.close, duplicate)
+                        opened.append(duplicate)
+                        if drift == "vault":
+                            stack.enter_context(_darwin_acl(fixture.vault, self._ACL))
+                        elif drift == "directory":
+                            stack.enter_context(_darwin_acl(target.parent, self._ACL))
+                        else:
+                            _set_darwin_acl(target, self._ACL)
+                        if drift == "occupied":
+                            target.rename(target.with_suffix(".with-denial"))
+                            with target.open("xb"):
+                                pass
+                            foreign.append(target.stat().st_ino)
+                    return fd
+
+                with mock.patch.object(os, "open", side_effect=open_with_drift), self.assertRaises(ContractError) as refusal:
+                    self._execute(fixture, prepared, base, runner)
+                self.assertEqual(refusal.exception.code, "privacy-unproven")
+                fd, = opened
+                self.assertEqual(os.fstat(fd).st_size, 0)
+                if drift == "occupied":
+                    self.assertEqual(target.stat().st_ino, foreign[0])
+                    self.assertEqual(target.read_bytes(), b"")
+                    self.assertEqual(target.with_suffix(".with-denial").read_bytes(), b"")
+                else:
+                    self.assertFalse(target.exists())
+                self.assertEqual(snapshot(fixture.project), before)
+                self.assertEqual(runner.uninstall_calls(), [])
+
+    def test_vendor_refuses_privacy_revoked_after_final_caller_guard(self):
+        fixture, prepared, base, copies = self._case()
+        before = snapshot(fixture.project)
+        runner = FakeRunner(_plan_payload())
+        calls = 0
+        with ExitStack() as stack:
+            def guard():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    stack.enter_context(_darwin_acl(copies[".trellis"] / "workspace", self._ACL))
+
+            with self.assertRaises(ContractError) as refusal:
+                self._execute(fixture, prepared, base, runner, before_execute=guard)
+            self.assertEqual(refusal.exception.code, "privacy-unproven")
+            self.assertEqual(snapshot(fixture.project), before)
+            self.assertEqual(runner.uninstall_calls(), [])
+            self.assertEqual(snapshot(copies[".trellis"]), snapshot(fixture.project / ".trellis"))
+
+    def test_legacy_cleanup_proves_primary_before_vendor_adapter(self):
+        fixture = AdapterFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        (fixture.project / "AGENTS.md").write_bytes(b"# synthetic project rules\n")
+        skills = fixture.home / "skills"
+        skills.mkdir()
+        plan = _plan_payload(
+            deletions=[{"path": ".trellis/workflow.md", "missing": False}], modifications=[], pruned_dirs=[],
+        )
+        runner = FakeRunner(plan)
+        production_execute = vendor_adapter.execute_trellis_uninstall
+        with (
+            mock.patch.object(vendor_adapter, "prepare_trellis_uninstall", partial(
+                vendor_adapter.prepare_trellis_uninstall, runner=runner, which=fixture.which,
+            )),
+            mock.patch.object(vendor_adapter, "execute_trellis_uninstall", partial(production_execute, runner=runner)),
+        ):
+            preview, code = plan_cleanup_legacy(
+                [fixture.project], fixture.vault, skills_root=skills, environ=fixture.environ,
+            )
+            self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+            artifact = preview["cleanup_legacy"]
+            path = Path(artifact["plan_path"])
+            plan_id = preview["plan_id"]
+            candidate, = artifact["plan"]["payload"]["projects"][0]["candidates"]
+            self.assertEqual(candidate["kind"], "trellis-uninstall")
+            destination = fixture.vault / plan_id / "cleanup/000"
+            before = snapshot(fixture.project)
+            with self._deny_new_directory(destination):
+                refusal, code = apply_cleanup_legacy(path, confirm_cleanup=plan_id, environ=fixture.environ)
+        self.assertEqual(code, 3, refusal)
+        self.assertEqual(list(destination.iterdir()), [])
+        self.assertFalse((fixture.vault / candidate["trellis"]["prepared_id"]).exists())
+        self.assertEqual(snapshot(fixture.project), before)
+        self.assertEqual(runner.uninstall_calls(), [])
+
+    def test_transition_primary_proves_its_intermediate_chain_before_copy(self):
+        fixture, _, base, _ = self._case()
+        target = fixture.project / ".trellis"
+        state = snapshot(target)
+        proof = observe_cleanup_tree(target, state, for_withdrawal=True, for_vendor=True)
+        parent = base / "transition-attempt"
+        parent.mkdir(mode=0o700)
+        destination = parent / "original"
+        with _darwin_acl(base.parent, self._ACL), self.assertRaises(ContractError) as refusal:
+            create_cleanup_original(target, destination, state, proof, private_root=fixture.vault, darwin_acl=True)
+        self.assertEqual(refusal.exception.code, "privacy-unproven")
+        self.assertEqual(list(parent.iterdir()), [])
+        self.assertEqual(snapshot(target), state)
+        original = create_cleanup_original(target, destination, state, proof, private_root=fixture.vault, darwin_acl=True)
+        self.assertEqual(original["path"], str(destination))
+        self.assertEqual(snapshot(destination), state)
+        self.assertEqual(snapshot(target), state)

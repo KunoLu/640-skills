@@ -220,7 +220,7 @@ class DarwinRetirementPrivacyTests(unittest.TestCase):
 
         def create_with_acl(path, flags, *args, **options):
             fd = open_file(path, flags, *args, **options)
-            if path == backup and flags & os.O_EXCL:
+            if path == backup.name and flags & os.O_EXCL:
                 self.addCleanup(os.close, duplicate := os.dup(fd))
                 observed.append(duplicate)
                 _set_darwin_acl(backup, "everyone allow readattr")

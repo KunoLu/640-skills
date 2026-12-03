@@ -679,6 +679,7 @@ def check_cleanup_original(
 
 def create_cleanup_original(
     target: Path, destination: Path, state: Mapping[str, Any], proof: Mapping[str, Any], *, private_root: Path,
+    darwin_acl: bool = False,
 ) -> dict[str, Any]:
     check_cleanup_tree(target, state, proof)
     if os.name == "nt":
@@ -690,6 +691,7 @@ def create_cleanup_original(
         _preflight_posix_tree_permissions(target, proof["entries"], provenance=proof["provenance"])
         original = backup_reference(
             {"path": str(target), "state": state}, destination, private_root=private_root, require_absent=True,
+            darwin_acl=darwin_acl,
         )
         _replay_posix_tree_permissions(destination, proof["entries"])
     check_cleanup_original(original, proof, private_root=private_root)

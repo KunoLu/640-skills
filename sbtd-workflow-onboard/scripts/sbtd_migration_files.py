@@ -1115,38 +1115,155 @@ def require_private_directory(path: Path, *, create: bool = False, darwin_acl: b
     return target
 
 
+def _prove_private_darwin_directory(fd: int) -> os.stat_result:
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        _fail("privacy-unproven", "a Darwin vault directory needs private ownership and mode")
+    _require_darwin_acl_absent(fd)
+    return info
+
+
+@contextlib.contextmanager
+def _open_private_darwin_directory(
+    directory: Path, private_root: Path,
+) -> Iterator[tuple[int, Callable[[], None]]]:
+    """Hold the nofollow chain from the exact vault to the operation's parent."""
+    root = _canonical(private_root)
+    if not directory.is_relative_to(root) or ".." in directory.parts:
+        _fail("scope-violation", "the private directory must be inside its Darwin vault")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        chain: list[tuple[Path | str, int | None, int]] = []
+
+        def open_directory(name: Path | str, parent: int | None) -> int:
+            try:
+                fd = os.open(name, flags, dir_fd=parent)
+            except OSError:
+                _fail("privacy-unproven", "a Darwin vault directory could not be opened safely")
+            stack.callback(os.close, fd)
+            chain.append((name, parent, fd))
+            return fd
+
+        fd = open_directory(root, None)
+        for name in directory.relative_to(root).parts:
+            fd = open_directory(name, fd)
+
+        def recheck() -> None:
+            try:
+                observations = [_prove_private_darwin_directory(member) for _, _, member in chain]
+                for (name, parent, _), info in zip(chain, observations):
+                    _require_same_observation(info, os.stat(name, dir_fd=parent, follow_symlinks=False))
+            except OSError:
+                _fail("privacy-unproven", "the Darwin vault directory chain could not be rechecked")
+
+        recheck()
+        yield fd, recheck
+
+
 def _require_private_darwin_parents(path: Path, private_root: Path) -> None:
-    if path == private_root or not path.is_relative_to(private_root):
-        _fail("scope-violation", "the private file must be inside its Darwin vault")
-    parent = require_private_directory(private_root, darwin_acl=True)
-    for name in path.relative_to(parent).parts[:-1]:
-        parent = require_private_directory(parent / name, darwin_acl=True)
+    with _open_private_darwin_directory(path.parent, private_root):
+        pass
+
+
+def _mkdir_private_darwin(path: Path, private_root: Path, *, exist_ok: bool = False) -> os.stat_result:
+    with _open_private_darwin_directory(path.parent, private_root) as (parent, recheck):
+        try:
+            os.mkdir(path.name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            if not exist_ok:
+                raise
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        except OSError:
+            _fail("privacy-unproven", "the Darwin backup directory could not be opened safely")
+        try:
+            info = _prove_private_darwin_directory(fd)
+            recheck()
+            _require_same_observation(info, _entry_at(parent, path.name))
+            return info
+        finally:
+            os.close(fd)
+
+
+def _prove_private_darwin_member(fd: int, info: os.stat_result) -> None:
+    if info.st_uid != os.geteuid() or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+        _fail("privacy-unproven", "private Darwin evidence needs current ownership and singly linked files")
+    _require_darwin_acl_absent(fd)
+
+
+@contextlib.contextmanager
+def _create_private_darwin_file(path: Path, private_root: Path) -> Iterator[tuple[int, Callable[[], None]]]:
+    """Create without overwrite; prove the chain and the fd that receives bytes."""
+    with _open_private_darwin_directory(path.parent, private_root) as (parent, recheck_parent):
+        fd = os.open(
+            path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent,
+        )
+        try:
+            def recheck() -> None:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                    _fail("privacy-unproven", "a fresh Darwin backup file needs private mode")
+                _prove_private_darwin_member(fd, info)
+                recheck_parent()
+                _require_same_observation(info, _entry_at(parent, path.name))
+
+            recheck()
+            yield fd, recheck
+        except (OSError, ContractError, TaskDataError):
+            # Never unlink an occupant or discard bytes once privacy is uncertain.
+            try:
+                own = os.fstat(fd)
+                if own.st_size == 0 and own.st_nlink == 1:
+                    _require_same_observation(own, _entry_at(parent, path.name))
+                    os.unlink(path.name, dir_fd=parent)
+            except (OSError, ContractError):
+                pass
+            raise
+        finally:
+            os.close(fd)
 
 
 @contextlib.contextmanager
 def _open_private_darwin_file(path: Path, private_root: Path) -> Iterator[Any]:
     """Use the same nofollow file descriptor for native privacy and bytes."""
     target = _canonical(path)
-    _require_private_darwin_parents(target, private_root)
-    info = _lstat(target)
-    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-        _fail("privacy-unproven", "private Darwin evidence must be a singly linked file owned by the current user")
     try:
-        parent = os.open(target.parent, _search_directory_flags())
-        try:
+        with _open_private_darwin_directory(target.parent, private_root) as (parent, recheck):
+            info = _entry_at(parent, target.name)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                _fail("privacy-unproven", "private Darwin evidence must be a regular file")
             with _open_observed_at(parent, target.name, info) as fd, os.fdopen(fd, "rb", closefd=False) as handle:
-                _require_darwin_acl_absent(fd)
+                _prove_private_darwin_member(fd, info)
+                recheck()
                 yield handle
-        finally:
-            os.close(parent)
+                recheck()
     except OSError:
         _fail("privacy-unproven", "the private Darwin file could not be observed safely")
-    _require_same_observation(info, _lstat(_canonical(target)))
 
 
 def _snapshot_private_darwin_file(path: Path, private_root: Path) -> dict[str, Any]:
     with _open_private_darwin_file(path, private_root) as handle:
         return {"type": "file", "checksum": _hash_stream(handle)}
+
+
+def _snapshot_private_darwin_backup(path: Path, private_root: Path) -> dict[str, Any]:
+    target = _canonical(path)
+    info = _lstat(target)
+    if info is not None and stat.S_ISREG(info.st_mode):
+        return _snapshot_private_darwin_file(target, private_root)
+    if info is None or not stat.S_ISDIR(info.st_mode):
+        _fail("privacy-unproven", "the private Darwin backup is not a regular file or directory")
+    try:
+        with _open_private_darwin_directory(target.parent, private_root) as (parent, recheck):
+            with _open_observed_at(parent, target.name, info) as fd:
+                # Backup members keep the original modes behind the private chain.
+                _prove_private_darwin_member(fd, info)
+                recheck()
+                checksum, _ = _scan_directory(fd, member=lambda fd, _, info: _prove_private_darwin_member(fd, info))
+                recheck()
+    except OSError:
+        _fail("privacy-unproven", "the private Darwin backup tree could not be observed safely")
+    return {"type": "directory", "checksum": checksum}
 
 
 def _scope_root(scope: Path) -> Path:
@@ -1179,10 +1296,13 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
-def _apply_metadata(source: Path, target: Path) -> None:
+def _apply_metadata(source: Path, target: Path | int) -> None:
     info = source.lstat()
     try:
-        os.chmod(target, stat.S_IMODE(info.st_mode))
+        if isinstance(target, int):
+            os.fchmod(target, stat.S_IMODE(info.st_mode))
+        else:
+            os.chmod(target, stat.S_IMODE(info.st_mode))
         os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
     except OSError:
         _fail("write-failed", "original file metadata cannot be preserved")
@@ -1190,30 +1310,43 @@ def _apply_metadata(source: Path, target: Path) -> None:
 
 def _copy_file_fresh(
     source: Path, target: Path, *, darwin_acl: bool = False, windows_private: bool = False,
+    darwin_private_root: Path | None = None,
 ) -> str:
     """Create a streamed copy and return the checksum of bytes we wrote."""
     created = False
     digest = hashlib.sha256()
     try:
         with open_regular_file(source, "migration file") as source_handle, contextlib.ExitStack() as writer:
+            recheck = None
             if windows_private:
                 _, descriptor = writer.enter_context(_create_private_windows_file(target))
+            elif darwin_private_root is not None:
+                descriptor, recheck = writer.enter_context(_create_private_darwin_file(target, darwin_private_root))
             else:
                 descriptor = os.open(
                     target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600,
                 )
                 created = True
-            with os.fdopen(descriptor, "wb", closefd=not windows_private) as target_handle:
+            with os.fdopen(
+                descriptor, "wb", buffering=-1 if recheck is None else 0,
+                closefd=not windows_private and recheck is None,
+            ) as target_handle:
                 if darwin_acl:
                     _require_darwin_acl_absent(target_handle.fileno())
                 while chunk := source_handle.read(_CHUNK):
+                    if recheck is not None:
+                        recheck()
                     written = target_handle.write(chunk)
                     if written != len(chunk):
                         _fail("write-failed", "copy did not accept the complete chunk")
                     digest.update(chunk)
                 target_handle.flush()
                 os.fsync(target_handle.fileno())
-            _apply_metadata(source, target)
+            if recheck is None:
+                _apply_metadata(source, target)
+            else:
+                recheck()
+                _apply_metadata(source, descriptor)
         return digest.hexdigest()
     except (TaskDataError, ContractError, OSError) as error:
         if created:
@@ -1546,50 +1679,72 @@ def _snapshot_posix_tree_permissions(
 
 
 def _copy_tree_fresh(
-    source: Path, target: Path, created: list[CreatedEntry], *, observe_root: bool = False,
+    source: Path, target: Path, created: list[CreatedEntry] | None, *, observe_root: bool = False,
+    darwin_private_root: Path | None = None,
 ) -> os.stat_result | None:
     """Entry-by-entry tree copy into a fresh target; not atomic and never so claimed."""
+    identity = None
     try:
-        os.mkdir(target, 0o700)
+        if darwin_private_root is None:
+            os.mkdir(target, 0o700)
+        else:
+            identity = _mkdir_private_darwin(target, darwin_private_root)
     except OSError:
         _fail("write-failed", "directory copy target cannot be created")
-    created.append((target, "directory", None))
-    identity = _lstat(target) if observe_root else None
-    _populate_tree(source, target, created)
+    if created is not None:
+        created.append((target, "directory", None))
+    if observe_root and identity is None:
+        identity = _lstat(target)
+    _populate_tree(source, target, created, darwin_private_root=darwin_private_root, darwin_root_identity=identity)
     return identity
 
 
 def _populate_tree(
     source: Path,
     target: Path,
-    created: list[CreatedEntry],
+    created: list[CreatedEntry] | None,
     *,
     preserve_root_metadata: bool = True,
     darwin_acl: bool = False,
+    darwin_private_root: Path | None = None,
+    darwin_root_identity: os.stat_result | None = None,
 ) -> None:
     """Populate an existing empty target with the complete source tree."""
     entries = _tree_entries(source)
-    directories = [(source, target)]
+    directories = [(source, target, darwin_root_identity)]
     for relative, kind, entry in entries:
         destination = target / relative
         if kind == "directory":
+            identity = None
             try:
-                os.mkdir(destination, 0o700)
+                if darwin_private_root is None:
+                    os.mkdir(destination, 0o700)
+                else:
+                    identity = _mkdir_private_darwin(destination, darwin_private_root)
             except OSError:
                 _fail("write-failed", "directory copy target cannot be created")
-            created.append((destination, "directory", None))
+            if created is not None:
+                created.append((destination, "directory", None))
             if darwin_acl:
                 require_private_directory(destination, darwin_acl=True)
-            directories.append((entry, destination))
+            directories.append((entry, destination, identity))
         else:
-            checksum = _copy_file_fresh(entry, destination, darwin_acl=darwin_acl)
-            created.append((destination, "file", checksum))
+            checksum = _copy_file_fresh(
+                entry, destination, darwin_acl=darwin_acl, darwin_private_root=darwin_private_root,
+            )
+            if created is not None:
+                created.append((destination, "file", checksum))
     # Directory metadata last, children before parents, so populating the
     # tree cannot disturb preserved timestamps.
-    for source_dir, target_dir in reversed(directories):
+    for source_dir, target_dir, identity in reversed(directories):
         if target_dir == target and not preserve_root_metadata:
             continue
-        _apply_metadata(source_dir, target_dir)
+        if darwin_private_root is None:
+            _apply_metadata(source_dir, target_dir)
+        else:
+            with _open_private_darwin_directory(target_dir, darwin_private_root) as (fd, _):
+                _require_same_observation(identity, os.fstat(fd), identity_only=True)
+                _apply_metadata(source_dir, fd)
 
 
 def _remove_created(created: list[CreatedEntry]) -> bool:
@@ -1793,13 +1948,17 @@ def _private_sibling(parent: Path, prefix: str, *, darwin_acl: bool = False) -> 
         return holder
 
     holder = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    identity = holder.lstat() if darwin_acl and sys.platform == "darwin" else None
     try:
         require_private_directory(holder, darwin_acl=darwin_acl)
     except ContractError:
-        try:
-            holder.rmdir()
-        except OSError:
-            raise RetainedObjectError(holder) from None
+        if identity is not None:
+            _release_removal_holder(holder, identity)
+        else:
+            try:
+                holder.rmdir()
+            except OSError:
+                raise RetainedObjectError(holder) from None
         raise
     return holder
 
@@ -3116,10 +3275,10 @@ def backup_reference(
     and is preserved, never overwritten. Fresh copies stream, preserve
     metadata inside the private ancestor and read back against the source
     state; originals and empty directories survive intact.
-    Fresh Windows files and requested Darwin ACL checks prove privacy before copy.
+    Fresh Windows files and requested Darwin file/tree backups prove privacy before copy.
     """
     source_path, source_state = _reference(source_ref)
-    darwin_acl = darwin_acl and sys.platform == "darwin" and source_state["type"] == "file"
+    darwin_acl = darwin_acl and sys.platform == "darwin"
     windows_private = os.name == "nt" and source_state["type"] == "file"
     private = _canonical(private_root) if darwin_acl else require_private_directory(private_root)
     source = _canonical(source_path)
@@ -3136,12 +3295,11 @@ def backup_reference(
     if darwin_acl:
         info = _lstat(target)
         if info is None:
-            _require_private_darwin_parents(target, private)
             existing = _ABSENT
-        elif require_absent or not stat.S_ISREG(info.st_mode):
+        elif require_absent or stat.S_ISREG(info.st_mode) != (source_state["type"] == "file"):
             _fail("state-conflict", "backup destination is occupied and was preserved")
         else:
-            existing = _snapshot_private_darwin_file(target, private)
+            existing = _snapshot_private_darwin_backup(target, private)
     else:
         existing = snapshot(target)
     if existing["type"] != "absent":
@@ -3154,15 +3312,21 @@ def backup_reference(
             "fresh backup destination is occupied and was preserved" if require_absent
             else "backup destination already holds different content and was preserved",
         )
-    created: list[CreatedEntry] = []
+    darwin_root = private if darwin_acl else None
+    created: list[CreatedEntry] | None = None if darwin_acl else []
     try:
         if source_state["type"] == "file":
-            checksum = _copy_file_fresh(source, target, darwin_acl=darwin_acl, windows_private=windows_private)
-            created.append((target, "file", checksum))
+            checksum = _copy_file_fresh(
+                source, target, darwin_private_root=darwin_root, windows_private=windows_private,
+            )
+            if created is not None:
+                created.append((target, "file", checksum))
         else:
-            _copy_tree_fresh(source, target, created)
+            _copy_tree_fresh(source, target, created, darwin_private_root=darwin_root)
     except ContractError as error:
-        if (darwin_acl or windows_private) and (error.code == "privacy-unproven" or isinstance(error, RetainedObjectError)):
+        # A guarded Darwin write may already have lost its private chain.
+        # Leave partial entries untrusted; do not clean them up by pathname.
+        if created is None or (windows_private and (error.code == "privacy-unproven" or isinstance(error, RetainedObjectError))):
             raise
         if _remove_created(created):
             _fail(
@@ -3175,9 +3339,9 @@ def backup_reference(
         )
     if windows_private:
         assert_private_file(target)
-    readback = _snapshot_private_darwin_file(target, private) if darwin_acl else snapshot(target)
+    readback = _snapshot_private_darwin_backup(target, private) if darwin_acl else snapshot(target)
     if readback != source_state:
-        removed = _remove_created(created)
+        removed = created is not None and _remove_created(created)
         _fail(
             "preservation-failed",
             "backup readback does not match the source state"

@@ -6,6 +6,7 @@ import hashlib
 import os
 import py_compile
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -280,6 +281,205 @@ class OperatorHandoffPolicyTests(unittest.TestCase):
                             self.assertEqual({path: path.stat().st_mtime_ns for path in times}, times)
                             self.assertFalse(target.exists())
                             self.assertEqual(list(shared_temp.iterdir()), [])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+class RetainedIgnorePrivacyTests(unittest.TestCase):
+    _ancestor = Path(".gitignore")
+    _retained = Path(".trellis/scripts/nested/.gitignore")
+    _ancestor_rule = b"/.trellis/ancestor-fixture.note\n"
+    _retained_rules = b"/.gitignore\n/retained-fixture.note\n"
+
+    def setUp(self):
+        from tests.test_sbtd_migration_apply import legacy_project
+
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = project_git_environment(smoke=True)
+        environment.update(HOME=str(self.base / "home"), USERPROFILE=str(self.base / "home"))
+        environment.update({key: str(self.scratch) for key in ("TMPDIR", "TEMP", "TMP")})
+        self.enterContext(mock.patch.dict(os.environ, environment, clear=True))
+
+        def project_with_ignore_rules(base, name):
+            root = legacy_project(base, name)
+            (root / self._ancestor).write_bytes(self._ancestor_rule)
+            (root / ".trellis/ancestor-fixture.note").write_bytes(b"synthetic ancestor input\n")
+            nested = root / self._retained.parent
+            nested.mkdir(parents=True)
+            (root / self._retained).write_bytes(self._retained_rules)
+            (nested / "retained-fixture.note").write_bytes(b"synthetic retained input\n")
+            for args in (
+                ("init", "--quiet", "--template="),
+                (
+                    "-c", "user.name=fixture", "-c", "user.email=fixture@test",
+                    "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}",
+                    "commit", "--quiet", "--allow-empty", "-m", "synthetic fixture",
+                ),
+            ):
+                subprocess.run(native_git_argv(root, *args), check=True, capture_output=True)
+            return root
+
+        with mock.patch(
+            "tests.test_sbtd_migration_apply.legacy_project", side_effect=project_with_ignore_rules,
+        ):
+            self.built = build_completed_historical(self.base, drift=False)
+        for root in self.built["roots"]:
+            (root / ".trellis").rename(self.base / f"withdrawn-{root.name}")
+
+    def test_darwin_retained_ignore_replays_privately_outside_every_checkout(self):
+        alpha, beta = self.built["roots"]
+        (beta / "graft/INDEX.md").write_bytes(b"later synthetic drift\n")
+        before = snapshot(self.base)
+        real_run, real_mkdir = subprocess.run, os.mkdir
+
+        def observe_mkdir(path, *args, **kwargs):
+            created = Path(os.fsdecode(path))
+            if created.is_absolute():
+                self.assertFalse(any(created.is_relative_to(root) for root in (alpha, beta)))
+            return real_mkdir(path, *args, **kwargs)
+
+        for placement in ("ordinary", "checkout-roots"):
+            with self.subTest(placement=placement):
+                replayed = set()
+                configured = (self.scratch, self.scratch, self.scratch) if placement == "ordinary" else (
+                    beta, alpha, alpha / ".git",
+                )
+                expected_parent = self.scratch if placement == "ordinary" else Path("/tmp").resolve()
+
+                def observe_git(argv, **kwargs):
+                    environment = kwargs.get("env") or {}
+                    if "check-ignore" in argv and (value := environment.get("GIT_WORK_TREE")):
+                        tree = Path(value)
+                        replayed.add(tree)
+                        self.assertEqual(tree.parent, expected_parent)
+                        self.assertIn(self._ancestor_rule, (tree / self._ancestor).read_bytes())
+                        self.assertEqual((tree / self._retained).read_bytes(), self._retained_rules)
+                        self.assertEqual(
+                            {path.relative_to(tree) for path in tree.rglob("*") if path.is_file()},
+                            {self._ancestor, self._retained},
+                        )
+                        for path in (tree, *tree.rglob("*")):
+                            self.assertEqual(path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO), 0)
+                    return real_run(argv, **kwargs)
+
+                with (
+                    mock.patch.dict(os.environ, dict(zip(("TMPDIR", "TEMP", "TMP"), map(str, configured)))),
+                    mock.patch.object(os, "mkdir", side_effect=observe_mkdir),
+                    mock.patch.object(subprocess, "run", side_effect=observe_git),
+                ):
+                    envelope, code = _verify(self.built)
+                self.assertEqual((code, envelope["status"]), (3, "failed"), envelope)
+                projects = envelope["migration"]["verification"]["payload"]["projects"]
+                self.assertEqual({row["root"]: row["status"] for row in projects}, {
+                    str(alpha): "not-verified", str(beta): "failed",
+                })
+                self.assertTrue(replayed)
+                self.assertTrue(all(not tree.exists() for tree in replayed))
+                self.assertEqual(snapshot(self.base), before)
+
+    def _at_destination_creation(self, relative, probe):
+        real_open = os.open
+
+        def observe_open(name, flags, mode=0o777, *, dir_fd=None):
+            def create():
+                return real_open(name, flags, mode, dir_fd=dir_fd)
+
+            path = Path(os.fsdecode(name))
+            if flags & os.O_CREAT and path.name == ".gitignore":
+                for tree in self.scratch.iterdir():
+                    target = tree / relative
+                    if path == target or (
+                        dir_fd is not None and not path.is_absolute() and target.parent.is_dir()
+                        and os.path.samestat(os.fstat(dir_fd), target.parent.stat())
+                    ):
+                        return probe(target, create)
+            return create()
+
+        return mock.patch.object(os, "open", side_effect=observe_open)
+
+    def test_darwin_retained_ignore_refuses_both_destination_acls_before_bytes(self):
+        before = snapshot(self.base)
+        for relative in (self._ancestor, self._retained):
+            with self.subTest(destination=relative):
+                observed = []
+
+                def deny(target, create):
+                    fd = create()
+                    try:
+                        observed.append(os.dup(fd))
+                        subprocess.run(
+                            ["/bin/chmod", "+a", "everyone deny execute", str(target)],
+                            check=True, capture_output=True,
+                        )
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    return fd
+
+                try:
+                    with self._at_destination_creation(relative, deny):
+                        with self.assertRaises(contracts.ContractError) as error:
+                            _verify(self.built)
+                    self.assertEqual(error.exception.code, "privacy-unproven")
+                    (destination,) = observed
+                    self.assertEqual(os.fstat(destination).st_size, 0)
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+                    self.assertEqual(snapshot(self.base), before)
+                finally:
+                    for fd in observed:
+                        os.close(fd)
+
+    def test_darwin_retained_ignore_refuses_unproven_directory_chain(self):
+        from tests.test_sbtd_native_cleanup_privacy import _darwin_acl, _set_darwin_acl
+
+        before = snapshot(self.base)
+        with _darwin_acl(self.scratch, "everyone deny writeattr,file_inherit,directory_inherit"):
+            with self.assertRaises(contracts.ContractError) as error:
+                _verify(self.built)
+            self.assertEqual(error.exception.code, "privacy-unproven")
+            self.assertEqual(list(self.scratch.iterdir()), [])
+
+        real_mkdir = os.mkdir
+        denied = []
+
+        def deny_directory(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, mode, dir_fd=dir_fd)
+            if dir_fd is not None and name == "scripts":
+                for tree in self.scratch.iterdir():
+                    legacy = tree / ".trellis"
+                    if legacy.is_dir() and os.path.samestat(os.fstat(dir_fd), legacy.stat()):
+                        denied.append(legacy / name)
+                        _set_darwin_acl(denied[-1], "everyone deny writeattr")
+                        break
+
+        with mock.patch.object(os, "mkdir", side_effect=deny_directory):
+            with self.assertRaises(contracts.ContractError) as error:
+                _verify(self.built)
+        self.assertEqual(error.exception.code, "privacy-unproven")
+        (parent,) = denied
+        self.assertFalse((parent / "nested").exists())
+        self.assertFalse(any(self.scratch.rglob(".gitignore")))
+        self.assertEqual(snapshot(self.base), before)
+
+    def test_darwin_retained_ignore_keeps_an_occupied_destination(self):
+        before = snapshot(self.base)
+        occupied = []
+        marker = b"synthetic unowned content\n"
+
+        def occupy(target, create):
+            with target.open("xb") as stream:
+                stream.write(marker)
+            occupied.append((target, target.stat()))
+            return create()
+
+        with self._at_destination_creation(self._retained, occupy):
+            with self.assertRaises(contracts.ContractError) as error:
+                _verify(self.built)
+        self.assertEqual(error.exception.code, "privacy-unproven")
+        ((target, written),) = occupied
+        self.assertTrue(os.path.samestat(written, target.stat()))
+        self.assertEqual(target.read_bytes(), marker)
+        self.assertEqual(snapshot(self.base), before)
 
 
 class HistoricalVerifyBoundaryTests(unittest.TestCase):
