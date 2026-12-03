@@ -863,13 +863,67 @@ class UpgradeCliTests(unittest.TestCase):
                 "shell_profiles": [{"path": str(profile), "shell": "bash", "bin": str(root / "bin")}],
             }), encoding="utf-8")
             plan_path = vault / "plan.json"
+            # The isolated executor converts the exception into a receipt. Observe
+            # it there, in the test-owned copy, before planning seals that copy.
+            diagnostic = root / "windows-apply-stage.txt"
+            if os.name == "nt":
+                from textwrap import dedent, indent
+
+                engine = source / "scripts/sbtd_upgrade.py"
+                code = engine.read_text(encoding="utf-8")
+                marker = '                failure = {"resource_id": resource["id"], "code": error.code}'
+                self.assertEqual(code.count(marker), 1, "upgrade failure observer is not bound")
+                observer = dedent(f"""\
+                    def record_fixture_stage():
+                        from traceback import walk_tb
+                        stages = []
+                        category = "unclassified"
+                        bound = action.get("replacement_backup")
+                        for frame, _ in walk_tb(error.__traceback__):
+                            if frame.f_globals.get("__name__") != "sbtd_migration_files":
+                                continue
+                            name = frame.f_code.co_name
+                            stages.append(name)
+                            if name == "_bind_replacement_tree" and bound is not None:
+                                values = frame.f_locals
+                                role = {{bound.target: "live", bound.path: "backup", bound.custody: "withdrawn"}}.get(values["path"])
+                                if role is not None:
+                                    relative = values.get("relative")
+                                    if relative is None:
+                                        member = "tree"
+                                    elif relative == ".":
+                                        member = "root"
+                                    else:
+                                        import stat
+                                        member = "directory-member" if stat.S_ISDIR(values["expected"].st_mode) else "file-member"
+                                    category = role + "/" + member
+                            elif name == "_hold_replacement_custody":
+                                category = "custody-holder"
+                            elif name == "_read_private_windows_file" and category == "custody-holder":
+                                category = "custody-record"
+                            elif name == "_stage_tree":
+                                category = "staging-tree"
+                        Path({str(diagnostic)!r}).write_text(
+                            "stage=" + " > ".join(stages) + "; object=" + category, encoding="utf-8",
+                        )
+                    if Path(resource["target"]) == Path({str(old)!r}):
+                        try:
+                            record_fixture_stage()
+                        except OSError:
+                            pass  # Diagnostics must not replace the real failure or prevent its receipt.
+                """)
+                engine.write_text(code.replace(marker, indent(observer, " " * 16) + marker), encoding="utf-8")
 
             def invoke(package, *arguments):
                 result = subprocess.run(
                     [sys.executable, "-B", str(package / "scripts/onboard.py"), *arguments, "--json"],
                     capture_output=True, text=True, timeout=900, check=False,
                 )
-                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                detail = ""
+                if result.returncode and os.name == "nt" and package == source and arguments[:3] == ("upgrade", "--phase", "apply"):
+                    detail = (diagnostic.read_text(encoding="utf-8") if diagnostic.is_file()
+                              else "stage=unobserved; object=unclassified") + "\n"
+                self.assertEqual(result.returncode, 0, detail + result.stderr + result.stdout)
                 return json.loads(result.stdout)
 
             plan = invoke(source, "upgrade", "--phase", "plan", "--scope", str(scope),

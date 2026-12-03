@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-04T00:01:42.990822+08:00"
+updated_at: "2026-12-04T07:28:25.919320+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -415,3 +415,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T23:45:11.981741+08:00 | blocked | checking | OMP：用户确认修复上一轮只读核查定位的 Windows 备份副本及 Linux 撤回探针，不放宽权限、锁或失败断言。 | ci-47128930243/validation.md 和原生堆栈：bind_replacement_backup:2188；Linux 目录句柄撤回不经过旧测试接口。 |
 | 2026-12-03T23:45:25.694712+08:00 | checking | in-progress | OMP：只处理两个已定位原因，其他未定位失败保留。 | strict 模式、同 SHA CI 13/13 后整份内审及 P1 门禁不变。 |
 | 2026-12-04T00:01:42.990822+08:00 | in-progress | checking | OMP：已定位的 Windows 备份树成员私有创建与 Linux 三个撤回探针完成定点验证。等待精确候选原生 CI。 | unit-t3-backup-probes-joined-20261203T235915.xml：10 passed，2 Windows-only skipped，21 subtests passed；单独锁用例 1 passed，每次完成回执保存均要求锁实际阻止回滚。Ruff、三平台用例清单通过；Windows 原生、完整 CI 与内审待证。 |
+| 2026-12-04T00:29:24.264590+08:00 | checking | blocked | OMP：09c0d51 同 SHA CI 3/13。Windows 私有备份新建与拒绝用例、Linux 三个真实撤回探针原生通过；仍有其他失败，未启动完整内审。 | reports/ci-47145702212/validation.md 与七个原生分片。Windows 原 45 个共同报错方法有 21 个转绿，最终共 29 个不同失败方法；两个 macOS 任务取消。精确候选四读十写匹配。 |
+| 2026-12-04T07:27:08.324833+08:00 | blocked | checking | 用户仅授权第一个 Windows 升级用例记录真实失败阶段与对象类别。 | ci-47145702212/validation.md：upgrade --phase apply 报 partial/privacy-unproven；禁止修改权限和失败断言。 |
+| 2026-12-04T07:27:21.896815+08:00 | checking | in-progress | OMP：仅在测试自有包的隔离执行器里观察已有异常，记录阶段/类别，不写生产、权限或回执。 | 测试：UpgradeCliTests.test_installed_copy_retries_and_recovers_without_original_source；不重现漏洞，不碰实际宿主。 |
+| 2026-12-04T07:28:25.919320+08:00 | in-progress | checking | OMP：第一个 Windows 升级用例已增加阶段与对象分类诊断；原错误、返回码与成功断言均保留。 | reports/unit-t3-win-upgrade-stage-local-20261204T072748.xml：本机 1 passed，Ruff 通过，临时诊断副本编译通过。生产文件、权限与回执无变更，等待精确候选 Windows 原生报告。 |
