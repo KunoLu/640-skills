@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T12:53:23.448899+08:00"
+updated_at: "2026-12-03T15:00:55.321094+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -389,3 +389,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T12:49:22.225325+08:00 | blocked | checking | OMP：用户仅授权修 aa3e470 的四个原生失败；仍须取得同一候选 13/13。 | ci-47033365925/validation.md；既有严格任务、分支和 8 项 P1 后续复审范围不变。 |
 | 2026-12-03T12:49:39.503311+08:00 | checking | in-progress | OMP：开始 macOS ACL 拒绝码和 Windows 三个 handoff 原生回归。 | 4 个原生失败是现成红灯；保留权限／归属／回执边界，不扩展至历史 P2。 |
 | 2026-12-03T12:53:23.448899+08:00 | in-progress | checking | OMP：完成四项失败的限定修正；macOS 明确私有恢复候选的拒绝阶段，Windows 使用私有子目录并绑定清理身份。开始新候选 CI。 | 本机 macOS：unit-t3-four-native-targeted-20261203T125223.xml 4 测试及 9 子测试通过；unit-t3-four-native-controls-20261203T125237.xml 9 测试及 15 子测试通过。Ruff/三平台 scope/双语条目数通过。尚非 Windows 原生通过或完整内审结论。 |
+| 2026-12-03T14:06:10.007232+08:00 | checking | blocked | OMP 完整内审 CHANGES_REQUESTED：原 8 项中 6 项关闭、2 项部分关闭；另有 12 项，共 14 项开放 P1，外审门禁未满足。 | 候选 95a6880152cdb93e72e555468215a3fff4bd3702，CI 47038560504 13/13；四个失败均原生通过，rc.2 四读十写匹配。reports/omp-review-95a6880.txt 及同名中文汇总。未发起外审或合并。 |
+| 2026-12-03T14:07:52.014953+08:00 | blocked | checking | OMP：用户确认仅处理 95a6880 完整内审中的 14 项 P1；禁止放宽安全边界。 | reports/omp-review-95a6880.txt；待新候选 CI 13/13 后一次完整内审；无开放 P1 后给外审提示词。 |
+| 2026-12-03T14:08:17.313985+08:00 | checking | in-progress | OMP：开始 2 项部分关闭问题和 12 项额外 P1 的限定修复。 | 现有原生 CI 用例和复审原文限定验收；不改其他 P2/P3、未经授权的目标及回执。 |
+| 2026-12-03T15:00:55.321094+08:00 | in-progress | checking | OMP：本轮 14 项 P1 限定修正完成定点验证，开始新候选原生 CI，内审未开始。 | reports/unit-t3-fourteen-p1-final-20261203T144645.xml：120 passed、8 skipped、88 subtests passed。本轮目录/文件处置接口接合失败另行留存，修正后 4 项及 6 子测试全过。Ruff、Bash/PowerShell 语法、旧源双包装器拒绝及十项写入基线通过。 |

@@ -2840,6 +2840,8 @@ def copy_operation(
         )
     ):
         return "skipped-already-valid"
+    if reset is not None and operation.kind != "dir":
+        reset.require_observation_clear(operation.target)
     if operation.kind == "file":
         from sbtd_migration_files import _copy_file_fresh
         from sbtd_upgrade_paths import same_directory
@@ -2857,6 +2859,8 @@ def copy_operation(
                     flags = operation.source.lstat().st_flags
             else:
                 shutil.copy2(operation.source, staged)
+            if reset is not None:
+                reset.require_observation_clear(target)
             _require_project_agents_clear(target, project_rules)
             if not same_directory(target.parent.resolve(), anchor):
                 raise _ResetSkillStateChanged("the rules parent changed before publication")
@@ -3051,6 +3055,7 @@ def gitignore_verdicts(
     native_git: bool = False,
     smoke: bool = False,
     git: Path | None = None,
+    repository_only: bool = False,
 ) -> dict[str, GitignoreVerdict] | str:
     """Resolve every probe in one `git check-ignore` pass.
 
@@ -3124,6 +3129,9 @@ def gitignore_verdicts(
                 return GITIGNORE_PROBE_ERROR
             excludes = str(physical)
         config_args = ("-c", f"core.excludesFile={excludes}")
+    elif repository_only:
+        # An explicit empty file also suppresses Git's implicit XDG ignore file.
+        config_args = ("-c", f"core.excludesFile={os.devnull}")
     result = run_project_command(
         (
             str(git) if git is not None else "git",
@@ -4144,11 +4152,17 @@ class _ResetSkillCommit:
     project_rules: tuple[Path, ...] = ()
     ordinary_skill_links: frozenset[str] = frozenset()
     launcher_bindings: tuple[dict[str, object], ...] = ()
+    check_observation_overlap: Callable[[Path], None] | None = None
+
+    def require_observation_clear(self, target: Path) -> None:
+        if self.check_observation_overlap is not None:
+            self.check_observation_overlap(target)
 
     def require_clear(self, target: Path) -> None:
         from onboard_contracts import ContractError
 
         try:
+            self.require_observation_clear(target)
             self.check_registrations(target)
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
@@ -7834,6 +7848,7 @@ def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> 
 
 # Advertise the current mutation guards to the root installers, not to old plans.
 INSTALLER_WRITE_CONTRACT = 1
+INSTALLER_OMP_WRITE_CONTRACT = 2
 
 
 def installer_setup_preflight(action: str, argv: list[str]) -> int:
@@ -8514,7 +8529,9 @@ def _run_setup(
             return 4
         if mode == "reset":
             from functools import partial
-            from sbtd_onboard_retirement import apply_reset, require_reset_launcher_dependencies_clear
+            from sbtd_onboard_retirement import (
+                apply_reset, require_reset_launcher_dependencies_clear, require_reset_observation_domains_clear,
+            )
 
             # Preview omitted any selectively retired fence from the template
             # writes. Recheck the remaining files before retirement or install.
@@ -8533,11 +8550,17 @@ def _run_setup(
                     emit_plan_json()
                     return code
             ordinary_skill_links = inputs.get("ordinary_skill_links", {})
+            observation_domains = getattr(args, "retirement_domain", None)
+            observation_guard = partial(
+                require_reset_observation_domains_clear,
+                domains=observation_domains, selections=inputs["selections"], home=retirement_home,
+                environ=inputs["environ"],
+            ) if observation_domains else None
             reset = _ResetSkillCommit(partial(
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
                 bindings=bindings, ordinary_skill_links=ordinary_skill_links,
-            ), sealed_states, project_rules, frozenset(ordinary_skill_links), tuple(bindings))
+            ), sealed_states, project_rules, frozenset(ordinary_skill_links), tuple(bindings), observation_guard)
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
             target_dir=global_skills_dir if sealed_states is not None else None,
@@ -8613,6 +8636,8 @@ def _run_setup(
                 raise _ResetSkillStateChanged("the rules original has no usable identity")
             backup = backup_path(live)
             _require_project_agents_clear(op.target, project_rules)
+            if reset is not None:
+                reset.require_observation_clear(op.target)
             if not same_directory(op.target.parent.resolve(), parent):
                 raise _ResetSkillStateChanged("the rules parent changed before backup")
             _require_same_observation(before, op.target.lstat())

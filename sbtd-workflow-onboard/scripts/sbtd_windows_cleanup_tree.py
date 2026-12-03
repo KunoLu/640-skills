@@ -29,6 +29,8 @@ _WRITE_ATTRIBUTES = 0x100
 _FILE_CASE_SENSITIVE_INFO = 23
 _ROOT = "."
 _EMPTY_HASH = hashlib.sha256(b"").hexdigest()
+_Stamp = tuple[int, int, int, int, int, int]
+_CutoverEntries = dict[Path, tuple[_Stamp, str, str]]
 
 
 def _fail(message: str, *, code: str = "tree-permissions-unproven") -> NoReturn:
@@ -92,7 +94,7 @@ def _ordinary_directory(path: Path, handle: int) -> None:
         _fail("Windows directory data streams could not be proved absent")
 
 
-def _stamp(handle: int, fd: int) -> tuple[int, int, int, int, int, int]:
+def _stamp(handle: int, fd: int) -> _Stamp:
     info = win._basic_information(handle)
     entry = os.fstat(fd)
     return entry.st_mode, entry.st_size, info.Attributes, info.CreationTime, info.LastWriteTime, info.ChangeTime
@@ -131,10 +133,13 @@ def _digests(members: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
-def _collect(root: Path, *, private: bool = False, for_withdrawal: bool = False) -> dict[str, Any]:
+def _collect(
+    root: Path, *, private: bool = False, for_withdrawal: bool = False,
+    cutover: _CutoverEntries | None = None,
+) -> dict[str, Any]:
     root = files._canonical(root)
     members: dict[str, Any] = {}
-    stamps: dict[str, tuple[int, int, int, int, int, int]] = {}
+    stamps: dict[str, _Stamp] = {}
     with _parents(root) as volume, contextlib.ExitStack() as stack:
         user = stack.enter_context(win._current_user_sid()) if private else None
         trusted = stack.enter_context(files._win32_well_known_sids()) if private else []
@@ -174,6 +179,9 @@ def _collect(root: Path, *, private: bool = False, for_withdrawal: bool = False)
                         visit(Path(child.path), name, directory=stat.S_ISDIR(info.st_mode), check=check)
                 if stamp != _stamp(handle, fd):
                     _fail("a Windows tree member changed during observation", code="state-conflict")
+                if check and cutover is not None:
+                    member = members[relative]
+                    cutover[path] = stamp, member["identity"], member["descriptor"]
 
         try:
             visit(root, _ROOT, directory=True, check=False)
@@ -183,6 +191,33 @@ def _collect(root: Path, *, private: bool = False, for_withdrawal: bool = False)
         if stamps:
             _fail("Windows tree membership changed during observation", code="state-conflict")
     return members
+
+
+def _recheck_cutover(
+    root: Path, entries: _CutoverEntries, *, private_root: Path | None = None,
+) -> None:
+    if private_root is not None:
+        _private_backup_path(root, private_root)
+    with _parents(root), contextlib.ExitStack() as stack:
+        user = stack.enter_context(win._current_user_sid()) if private_root is not None else None
+        trusted = stack.enter_context(files._win32_well_known_sids()) if private_root is not None else []
+        # NTFS ChangeTime and directory stamps bind bytes and membership without
+        # another content scan. Reprove streams and permissions on each handle.
+        for path, (stamp, identity, descriptor) in entries.items():
+            directory = stat.S_ISDIR(stamp[0])
+            with win._file(path, win._READ_DATA, share=1, directory=directory) as (handle, fd):
+                if private_root is not None and not files._win32_acl_private(handle, user, trusted):
+                    _fail("the private original changed privacy before vendor launch", code="privacy-unproven")
+                if directory:
+                    _ordinary_directory(path, handle)
+                else:
+                    win._require_preservable_file(handle)
+                if (
+                    win._file_identity(handle) != identity
+                    or win._read_handle(handle).hex() != descriptor
+                    or _stamp(handle, fd) != stamp
+                ):
+                    _fail("a bound Windows cleanup entry changed before vendor launch", code="state-conflict")
 
 
 def _require_private_replay(members: Mapping[str, Any]) -> None:
@@ -197,13 +232,24 @@ def _require_private_replay(members: Mapping[str, Any]) -> None:
 
 def observe_tree(
     target: Path, *, for_withdrawal: bool = False, for_vendor: bool = False,
+    cutover: _CutoverEntries | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Read-only tree binding, optionally proving live DELETE access without disposition."""
-    members = _collect(target, for_withdrawal=for_withdrawal or for_vendor)
+    members = _collect(target, for_withdrawal=for_withdrawal or for_vendor, cutover=cutover)
     _require_private_replay(members)
     if for_vendor and any(item["attrs"] & _READONLY for item in members.values()):
         _fail("Windows vendor cleanup cannot prove safe withdrawal of a read-only member")
     return _state(members), _digests(members)
+
+
+def bind_vendor_tree(
+    target: Path, state: Mapping[str, Any], permissions: Mapping[str, str],
+) -> Callable[[], None]:
+    entries: _CutoverEntries = {}
+    live, observed_permissions = observe_tree(target, for_vendor=True, cutover=entries)
+    if live != state or observed_permissions != permissions:
+        _fail("the live Windows tree differs from the sealed cleanup", code="state-conflict")
+    return lambda: _recheck_cutover(target, entries)
 
 
 def _private_backup_path(path: Path, private_root: Path) -> Path:
@@ -222,6 +268,7 @@ def _sidecar(path: Path) -> Path:
 
 def _verified_original(
     backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], private_root: Path,
+    *, cutover: _CutoverEntries | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     source, state = files._reference(backup_ref)
     source = _private_backup_path(source, private_root)
@@ -235,11 +282,17 @@ def _verified_original(
             if not files._win32_acl_private(handle, user, trusted):
                 _fail("the native descriptor evidence is not private", code="privacy-unproven")
             win._require_preservable_file(handle)
+            stamp = _stamp(handle, fd) if cutover is not None else None
             with os.fdopen(fd, "rb", closefd=False) as stream:
                 document = json.load(stream, object_pairs_hook=_reject_json_duplicates)
             win._require_preservable_file(handle)
             if not files._win32_acl_private(handle, user, trusted):
                 _fail("the native descriptor evidence changed privacy while reading", code="privacy-unproven")
+            if cutover is not None and stamp is not None:
+                identity, descriptor = win._file_identity(handle), win._read_handle(handle).hex()
+                if _stamp(handle, fd) != stamp:
+                    _fail("the native descriptor evidence changed while reading", code="state-conflict")
+                cutover[sidecar] = stamp, identity, descriptor
     except (ValueError, TypeError, RecursionError):
         _fail("the private native descriptor evidence is malformed", code="binding-violation")
     if (
@@ -250,7 +303,7 @@ def _verified_original(
         _fail("the private native descriptor evidence differs from the sealed cleanup", code="binding-violation")
     members = document["members"]
     _require_private_replay(members)
-    backup_members = _collect(source, private=True)
+    backup_members = _collect(source, private=True, cutover=cutover)
     if _state(backup_members) != state or backup_members.keys() != members.keys() or any(
         item["checksum"] != members[relative]["checksum"] for relative, item in backup_members.items()
     ):
@@ -262,6 +315,14 @@ def check_original(
     backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], *, private_root: Path,
 ) -> None:
     _verified_original(backup_ref, expected_permissions, private_root)
+
+
+def bind_original(
+    backup_ref: Mapping[str, Any], expected_permissions: Mapping[str, str], *, private_root: Path,
+) -> Callable[[], None]:
+    entries: _CutoverEntries = {}
+    source, _ = _verified_original(backup_ref, expected_permissions, private_root, cutover=entries)
+    return lambda: _recheck_cutover(source, entries, private_root=private_root)
 
 
 def _matches_replay(actual: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:

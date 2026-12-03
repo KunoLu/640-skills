@@ -44,6 +44,7 @@ from sbtd_migration_files import (
     _posix_tree_permissions,
     _preflight_posix_tree_permissions,
     _require_plain_linux_file_acl,
+    _require_private_darwin_parents,
     _restore_posix_directory,
     _snapshot_darwin_file_provenance,
     _snapshot_posix_tree_permissions,
@@ -1707,7 +1708,7 @@ def _goal(candidate: Mapping[str, Any], backup: Mapping[str, Any], *, vault: Pat
         "trellis-uninstall",
     }:
         return {"type": "absent", "checksum": None}
-    raw = read_file(Path(backup["path"]), backup["state"])
+    raw = read_file(Path(backup["path"]), backup["state"], darwin_private_root=vault)
     return {
         "type": "file",
         "checksum": hashlib.sha256(_render(candidate, raw, vault=vault)).hexdigest(),
@@ -2919,7 +2920,8 @@ def _previous_receipt(
             ):
                 _fail("binding-violation", "cleanup receipt backup is not bound to this plan operation")
             if require_receipt_scope and candidate["kind"] == "mcp-server-remove" and backup:
-                servers = _legacy_server_table(read_file(Path(backup["path"]), row["before"]), candidate["format"])
+                raw = read_file(Path(backup["path"]), row["before"], darwin_private_root=vault)
+                servers = _legacy_server_table(raw, candidate["format"])
                 if candidate["keys"] != _gitnexus_names(servers, "gitnexus"):
                     _fail("binding-violation", "restore keys do not match the retained legacy configuration")
             if require_receipt_scope and candidate["kind"] == "skill-directory" and backup:
@@ -3352,11 +3354,7 @@ def _apply_cleanup_locked(
     vendor_descendant_modes: dict[str, dict[str, str]] = {}
     # Preserve every original before the vendor can edit another candidate (AGENTS).
     try:
-        darwin_vendor_paths = {
-            path for item in candidates
-            if item["kind"] == "trellis-uninstall" and item["path"] not in done
-            for path in _vendor_resources(item)
-        } if sys.platform == "darwin" else set()
+        darwin_acl = sys.platform == "darwin"
         for index, item in enumerate(candidates):
             if item["path"] in done:
                 continue
@@ -3375,8 +3373,7 @@ def _apply_cleanup_locked(
             destination = vault / plan["plan_id"] / "cleanup" / f"{index:03d}"
             _check_cleanup_darwin_metadata(Path(item["path"]), item["before"], darwin_metadata)
             _check_linux_cleanup_acl(Path(item["path"]), item["before"])
-            darwin_vendor = item["path"] in darwin_vendor_paths
-            _prepare_backup_parent(destination, vault, darwin_acl=darwin_vendor)
+            _prepare_backup_parent(destination, vault, darwin_acl=darwin_acl)
             graft = _graft_candidate(item)
             mode = _mode_text(Path(item["path"]))
             if mode is None or (graft is not None and mode != graft.get("mode")):
@@ -3415,7 +3412,7 @@ def _apply_cleanup_locked(
                     {"path": item["path"], "state": item["before"]},
                     destination,
                     private_root=vault,
-                    darwin_acl=darwin_vendor,
+                    darwin_acl=darwin_acl,
                 )
             backups[item["path"]] = backup
             modes_before[item["path"]] = mode
@@ -3540,12 +3537,13 @@ def _apply_cleanup_locked(
                     if "graft" in other and other["path"] in vendor_paths
                 }
 
-                def before_vendor() -> _DarwinCutoverObservation | None:
-                    recheck_write_scope(item)
+                darwin_vendor = sys.platform == "darwin"
+
+                def verify_vendor_footprint() -> _DarwinCutoverObservation | None:
                     original = _bind_darwin_vendor_backup(
                         row["backup_ref"], vault, code="backup-conflict",
                         message="the private cleanup original changed before vendor execution",
-                    ) if sys.platform == "darwin" else None
+                    ) if darwin_vendor else None
                     _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
                         descendant_modes=row["vendor_descendant_modes_before"], composed=composed,
@@ -3553,9 +3551,15 @@ def _apply_cleanup_locked(
                     )
                     return original
 
+                def before_vendor() -> None:
+                    recheck_write_scope(item)
+                    if not darwin_vendor:
+                        verify_vendor_footprint()
+
                 outcome = execute_trellis_uninstall(
                     Path(item["root"]), item["trellis"], vault, environ=environ,
                     before_execute=before_vendor,
+                    **({"verify_darwin_footprint": verify_vendor_footprint} if darwin_vendor else {}),
                     **({"identity_paths": frozenset(composed)} if composed else {}),
                 )
                 row["vendor"] = outcome
@@ -3601,7 +3605,7 @@ def _apply_cleanup_locked(
                        if sys.platform.startswith("linux") and current_states[str(path)]["type"] == "directory" else {}),
                 )
             else:
-                original = read_file(Path(backups[str(path)]["path"]), item["before"])
+                original = read_file(Path(backups[str(path)]["path"]), item["before"], darwin_private_root=vault)
                 file_options = {}
                 live_mode = current_modes.get(str(path))
                 if os.name == "posix":
@@ -3948,7 +3952,7 @@ def _retired_matches(
 
 def _preflight_backup(
     row: Mapping[str, Any], vault: Path, live: Path, *, check_mode: bool = True,
-    darwin_metadata: Mapping[str, Any] | None = None,
+    darwin_metadata: Mapping[str, Any] | None = None, embedded: bool = False,
 ) -> Any:
     backup = row.get("backup_ref")
     if not isinstance(backup, Mapping) or "path" not in backup or "state" not in backup:
@@ -3969,11 +3973,12 @@ def _preflight_backup(
         or _descendant_modes_digest(backup_path) != row["descendant_modes_digest_before"]
     ):
         _fail("state-conflict", "restore backup descendant modes do not match the recorded modes")
-    if not check_mode or row["before"]["type"] == "absent":
-        return mark
-    mode = row.get("mode_before")
-    if not isinstance(mode, str) or _mode_text(backup_path) != mode:
-        _fail("state-conflict", "restore backup mode does not match the recorded mode")
+    if check_mode and row["before"]["type"] != "absent":
+        mode = row.get("mode_before")
+        if not isinstance(mode, str) or _mode_text(backup_path) != mode:
+            _fail("state-conflict", "restore backup mode does not match the recorded mode")
+    if sys.platform == "darwin" and row["before"]["type"] != "absent" and not embedded:
+        _require_private_darwin_parents(backup_path, vault)
     return mark
 
 
@@ -4250,7 +4255,7 @@ def _restore_retired(
             file_options.update(native_options, before_publish=verify_backup)
         write_file(
             path,
-            read_file(Path(row["backup_ref"]["path"]), row["before"]),
+            read_file(Path(row["backup_ref"]["path"]), row["before"], darwin_private_root=vault),
             row["after"],
             scope=path.parent,
             **file_options,
@@ -4395,7 +4400,7 @@ def _prepare_cleanup_rollback(
             _fail("binding-violation", "nested file permissions do not agree with the enclosing original")
         _preflight_backup({
             **row, "backup_ref": {"path": str(original), "state": row["before"]},
-        }, vault, target, darwin_metadata=darwin_metadata)
+        }, vault, target, darwin_metadata=darwin_metadata, embedded=True)
         if target in launchers_by_target:
             _fail("scope-conflict", "the restore directory overlaps a retirement registration")
         covered.setdefault(parent, []).append((row, target))

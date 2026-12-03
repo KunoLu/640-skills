@@ -625,6 +625,100 @@ class RetirementProofTests(unittest.TestCase):
                 self.assertEqual(execution["backup_path"].read_bytes(), raw)
                 self.assertEqual(execution["receipt_path"].exists(), phase == "restore")
 
+    @unittest.skipUnless(os.name == "nt" or sys.platform.startswith("linux"), "native retirement file cutover")
+    def test_native_retirement_requires_intent_and_backup_at_cutover(self):
+        import sbtd_migration_files as native
+
+        previous = {"theme": "dark"}
+        historic = self.vault / "historic.json"
+        old = self._write(historic, previous, omp_output=True)
+        faults = ["intact", "missing-intent", "different-intent", "missing-backup"]
+        if os.name == "nt":
+            faults.append("missing-acl")
+        for action in ("edit", "remove-file"):
+            for fault in faults:
+                with self.subTest(action=action, fault=fault):
+                    name = f"{action}-{fault}"
+                    config = self.home / f"{name}.json"
+                    original = previous if action == "edit" else {}
+                    raw = self._write(config, {
+                        **original, "mcpServers": {"sbtd-graft": self._server(self._global())},
+                    }, omp_output=True)
+                    before = snapshot(historic) if original else {"type": "absent", "checksum": None}
+                    evidence = self._evidence(_result(
+                        str(config), "json", "graft-omp-mcp", before, snapshot(config),
+                        {"path": str(historic), "state": before} if original else None,
+                    ))
+                    report = inspect_retirement(selections=self._select(config), evidence=evidence)
+                    (candidate,) = render_candidates(report, purpose="reset")["candidates"]
+                    self.assertEqual(candidate["action"], action)
+                    execution = self._execution(candidate, name)
+                    backup, receipt = execution["backup_path"], execution["receipt_path"]
+                    intent = receipt.with_name(receipt.name + ".intent")
+                    backup_candidate(candidate, destination=backup, vault=self.vault)
+                    original_id = config.lstat()
+
+                    if os.name == "nt":
+                        reader = "_windows_handle_checksum"
+
+                        def at_cutoff(_fd, result):
+                            return result == candidate["before"]["checksum"]
+                    elif action == "edit":
+                        reader = "_require_plain_linux_file_acl"
+
+                        def at_cutoff(path, _result):
+                            return path == config and any(config.parent.glob(".sbtd-retirement-stage-*"))
+                    else:
+                        reader = "_hash_file"
+
+                        def at_cutoff(path, _result):
+                            return path.name == "original" and path.parent.name.startswith(".sbtd-migration-held-")
+
+                    read = getattr(native, reader)
+                    checked = False
+
+                    def after_native_read(operand, *args, **kwargs):
+                        nonlocal checked
+                        result = read(operand, *args, **kwargs)
+                        if not checked and at_cutoff(operand, result):
+                            checked = True
+                            self.assertTrue(intent.is_file())
+                            self.assertEqual(backup.read_bytes(), raw)
+                            if fault == "different-intent":
+                                altered = json.loads(intent.read_bytes())["payload"]
+                                altered["transition"]["plan_id"] = _sha(b"other fixture plan")
+                                intent.write_bytes(canonical_json_bytes(_seal(altered, "intent_id")))
+                            elif fault != "intact":
+                                withdrawn = {
+                                    "missing-intent": intent,
+                                    "missing-backup": backup,
+                                    "missing-acl": backup.with_name(backup.name + ".windows-acl"),
+                                }[fault]
+                                withdrawn.rename(withdrawn.with_suffix(".unavailable"))
+                        return result
+
+                    with patch.object(native, reader, side_effect=after_native_read):
+                        if fault == "intact":
+                            result = apply_candidate(candidate, **execution)
+                        else:
+                            with self.assertRaises(ContractError) as refused:
+                                apply_candidate(candidate, **execution)
+                    self.assertTrue(checked)
+                    if fault == "intact":
+                        self.assertEqual((result["writes"], result["receipt_path"]), (1, str(receipt)))
+                        self.assertEqual(backup.read_bytes(), raw)
+                        self.assertEqual(reconcile_candidate(candidate, **execution)["result"], "skipped-complete")
+                        if action == "edit":
+                            self.assertEqual(config.read_bytes(), old)
+                        else:
+                            self.assertFalse(config.exists())
+                    else:
+                        self.assertFalse(receipt.exists())
+                        self.assertNotIn("retirement_outcome", refused.exception.details)
+                        self.assertEqual(config.read_bytes(), raw)
+                        self.assertEqual(_mode(config), candidate["mode"])
+                        self.assertTrue(os.path.samestat(original_id, config.lstat()))
+
     def test_later_plan_with_same_candidate_id_keeps_separate_backups(self):
         config = self.home / "mcp.json"
         retained = []

@@ -98,6 +98,7 @@ def _fake_vendor_prepare(root, *, environ=None):
 def _fake_vendor_execute(
     root, prepared, backup_root, *, environ=None, before_execute=None, partial=False,
     identity_paths=frozenset(),
+    verify_darwin_footprint=None,
     scrubbed=None,
 ):
     """Run test-double vendor effects with real private backups and measures."""
@@ -113,6 +114,8 @@ def _fake_vendor_execute(
         )
         for index, resource in enumerate(resources)
     ]
+    if verify_darwin_footprint is not None:
+        verify_darwin_footprint()
     if before_execute is not None:
         before_execute()
     for resource in resources:
@@ -1552,12 +1555,12 @@ class CleanupLegacyTests(unittest.TestCase):
         state.write_bytes(b"{}")
 
         with ExitStack() as stack:
-            def execute(*args, before_execute, **kwargs):
+            def execute(*args, verify_darwin_footprint, **kwargs):
                 def inject_before_vendor():
                     stack.enter_context(_darwin_resource_fork(state))
-                    before_execute()
+                    return verify_darwin_footprint()
 
-                return _fake_vendor_execute(*args, before_execute=inject_before_vendor, **kwargs)
+                return _fake_vendor_execute(*args, verify_darwin_footprint=inject_before_vendor, **kwargs)
 
             with _fake_vendor(execute=execute):
                 plan, plan_id = fixture.prepare()
@@ -2395,8 +2398,8 @@ class CleanupLegacyTests(unittest.TestCase):
             ).hexdigest()
             return prepared
 
-        def execute_with_extra(root, prepared, backup_root, *, environ=None, before_execute=None):
-            outcome = _fake_vendor_execute(root, prepared, backup_root, environ=environ, before_execute=before_execute)
+        def execute_with_extra(root, prepared, backup_root, **kwargs):
+            outcome = _fake_vendor_execute(root, prepared, backup_root, **kwargs)
             agents.write_bytes(vendor_after)
             outcome["results"][0]["after"] = snapshot(agents)
             outcome["results"][0]["status"] = "scrubbed"

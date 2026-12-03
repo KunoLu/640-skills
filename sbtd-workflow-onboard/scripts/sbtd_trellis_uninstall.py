@@ -1077,7 +1077,8 @@ def execute_trellis_uninstall(
     *,
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
-    before_execute: Callable[[], _DarwinCutoverObservation | None] | None = None,
+    before_execute: Callable[[], None] | None = None,
+    verify_darwin_footprint: Callable[[], _DarwinCutoverObservation | None] | None = None,
     identity_paths: frozenset[str] = frozenset(),
     windows_transition: _WindowsTransitionOriginal | None = None,
     darwin_private_root: Path | None = None,
@@ -1090,11 +1091,12 @@ def execute_trellis_uninstall(
     anything runs; an ``absent`` one is a verified no-op. Only after every
     potential vendor mutation is preserved inside ``backup_root`` — and every
     ``skipped_missing`` path is re-proven absent — does the absolute
-    ``tl uninstall -y`` run in the project root. The caller's read-only guard
-    runs twice. On Darwin both guards and recursive backup reads precede
-    the final replay. The last guard can return the bound observation of its
-    primary original. Only known-entry and absence checks follow the final
-    binding checks. None of these checks make the vendor process atomic
+    ``tl uninstall -y`` run in the project root. Recursive Darwin backup
+    verification precedes the final replay; it can bind a caller's primary
+    original with ``verify_darwin_footprint``. The caller's read-only authority
+    guard runs before and after the planner replay. Bounded live and backup
+    checks follow the last authority and tool binding checks on native paths.
+    None of these checks make the vendor process atomic
     with respect to other project writers.
     Darwin callers with a nested ``backup_root`` bind it to their actual
     vault with ``darwin_private_root``. The backup layout is unchanged.
@@ -1149,9 +1151,8 @@ def execute_trellis_uninstall(
         return outcome
 
     def replay_footprint(
-        tool: Mapping[str, Any], *, observe: Callable[[Path], dict[str, Any]] | None = None,
+        replay: Mapping[str, Any], *, observe: Callable[[Path], dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        replay = _run_planner(checked, tool, runner, environment)
         replay_resources, replay_skipped = _resources(checked, replay, observe=observe)
         if (
             _scope_fingerprint(replay_resources, replay_skipped) != payload["scope"]
@@ -1164,7 +1165,7 @@ def execute_trellis_uninstall(
         for relative in payload["skipped_missing"]:
             target = _join_root(checked, _checked_relative(relative))
             present = (
-                _lstat(_canonical(target)) is not None if darwin_vault is not None
+                _lstat(_canonical(target)) is not None if darwin_vault is not None or native_original is not None
                 else snapshot(target) != _ABSENT
             )
             if present:
@@ -1178,7 +1179,8 @@ def execute_trellis_uninstall(
     live_observations: list[_DarwinCutoverObservation] | None = [] if darwin else None
     tool = _recheck_tool(payload["tool"])
     initial = replay_footprint(
-        tool, observe=(lambda path: _snapshot_darwin_observed(path, observations=live_observations)) if darwin else None,
+        _run_planner(checked, tool, runner, environment),
+        observe=(lambda path: _snapshot_darwin_observed(path, observations=live_observations)) if darwin else None,
     )
     for resource, path, current in zip(resources, resource_paths, initial):
         if (current["before"] if darwin else snapshot(path)) != resource["before"]:
@@ -1211,28 +1213,43 @@ def execute_trellis_uninstall(
         before_execute()
     if darwin_vault is not None:
         backup_observations = [_bind_darwin_vendor_backup(ref, darwin_vault) for ref in backup_refs]
-        if before_execute is not None and (primary := before_execute()) is not None:
+        if verify_darwin_footprint is not None and (primary := verify_darwin_footprint()) is not None:
             backup_observations.append(primary)
+    recheck_native_original: Callable[[], None] | None = None
+    recheck_native_live: Callable[[], None] | None = None
+    observe_native_live: Callable[[Path], dict[str, Any]] | None = None
+    if native_original is not None:
+        from sbtd_windows_cleanup_tree import bind_original, bind_vendor_tree
+
+        ref, proof, private_root = native_original
+        recheck_native_original = bind_original(ref, proof["entries"], private_root=private_root)
+
+        def observe_windows_live(path: Path) -> dict[str, Any]:
+            nonlocal recheck_native_live
+            if path != resource_paths[0]:
+                _fail("scope-conflict", "the vendor plan changed after preparation")
+            recheck_native_live = bind_vendor_tree(path, ref["state"], proof["entries"])
+            return ref["state"]
+
+        observe_native_live = observe_windows_live
     tool = _recheck_tool(payload["tool"])
     if _checked_root(checked, environment) != checked:
         _fail("scope-conflict", "the project root changed during backup")
-    latest = replay_footprint(tool)
+    final_plan = _run_planner(checked, tool, runner, environment)
+    if native_original is not None and before_execute is not None:
+        before_execute()
+    latest = replay_footprint(final_plan, observe=observe_native_live)
     for resource, path, current in zip(resources, resource_paths, latest):
-        if (current["before"] if darwin else snapshot(path)) != resource["before"]:
+        if (current["before"] if darwin or native_original is not None else snapshot(path)) != resource["before"]:
             _fail(
                 "state-conflict",
                 "a prepared uninstall resource changed during backup",
             )
-    if darwin_vault is None:
-        check_skipped_paths()
+    if native_original is None:
+        if darwin_vault is None:
+            check_skipped_paths()
         if before_execute is not None:
             before_execute()
-    if native_original is not None:
-        from sbtd_cleanup_upgrade import check_cleanup_original, check_cleanup_tree
-
-        ref, proof, private_root = native_original
-        check_cleanup_tree(resource_paths[0], ref["state"], proof, for_vendor=True)
-        check_cleanup_original(ref, proof, private_root=private_root)
     tool = _recheck_tool(payload["tool"])
     vendor_environ = _bound_vendor_environ(environment, tool)
     command = [tool["path"], "uninstall", "-y"]
@@ -1242,6 +1259,11 @@ def execute_trellis_uninstall(
             observation.recheck()
         for observation in live_observations:
             observation.recheck()
+        check_skipped_paths()
+    elif recheck_native_original is not None:
+        assert recheck_native_live is not None
+        recheck_native_original()
+        recheck_native_live()
         check_skipped_paths()
     outcome["command"] = command
     outcome["backups"] = {"root": str(backup_dir if native_original is None else base), "refs": backup_refs}

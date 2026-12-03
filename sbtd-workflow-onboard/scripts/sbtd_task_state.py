@@ -148,9 +148,10 @@ class TaskStore:
             image = self._operator_git(environment)
             if image is None:
                 return GITIGNORE_PROBE_UNAVAILABLE
-            return gitignore_verdicts(self.root, paths, env=environment, git=Path(image))
+            return gitignore_verdicts(self.root, paths, env=environment, git=Path(image), repository_only=True)
         return gitignore_verdicts(
             self.root, paths, env=environment, native_git=True, git=self._ensure_git(),
+            repository_only=True,
         )
 
     def _git(self, *arguments: str) -> subprocess.CompletedProcess[str]:

@@ -471,6 +471,7 @@ def execute_resource(
     backup_path: Path,
     before_withdrawal: Callable[[], None] | None = None,
     before_publish: Callable[[], None] | None = None,
+    guard_replacement_backup: bool = False,
 ) -> dict[str, Any]:
     """One observed resource result; caller persists cumulative stage evidence."""
     if graft_operation(operation):
@@ -522,6 +523,7 @@ def execute_resource(
         if private_root.is_relative_to(root):
             _prepare_target_parents(private_root, root)
             require_private_directory(private_root, create=True)
+        recheck_backup = None
         if before["type"] != "absent":
             require_private_directory(private_root)
             _prepare_target_parents(backup_path, private_root)
@@ -530,6 +532,20 @@ def execute_resource(
                 backup_path,
                 private_root=private_root,
             )
+            if guard_replacement_backup:
+                identity = _canonical(backup_path).lstat()
+                if not identity.st_ino:
+                    _fail("preservation-failed", "the deployment backup has no stable object identity", 3)
+
+                def require_original() -> None:
+                    _require_same_observation(identity, _lstat(_canonical(backup_path)))
+                    if snapshot(backup_path) != before:
+                        _fail("original-unavailable", "the exact deployment backup is unavailable", 3)
+                    require_private_directory(private_root)
+                    require_private_directory(backup_path.parent)
+                    _require_same_observation(identity, _lstat(_canonical(backup_path)))
+
+                recheck_backup = require_original
         if snapshot(target) != before:
             _fail(
                 "state-conflict",
@@ -552,6 +568,7 @@ def execute_resource(
                 before_withdrawal=before_withdrawal,
                 before_publish=before_publish,
                 on_commit=on_commit,
+                recheck_backup=recheck_backup,
             )
         cutover_finished = True
         after = snapshot(target)
@@ -2687,6 +2704,7 @@ def execute_migration_deployment(
                 backup_path=vault / manifest["manifest_id"] / "deploy" / resource,
                 before_publish=partial(require_publication_clear, target) if target in replacements else require_publication_clear,
                 before_withdrawal=partial(require_withdrawal_clear, target),
+                guard_replacement_backup=target in replacements,
             )
             if old is not None and old["backup_ref"] is not None:
                 result["backup_ref"] = old["backup_ref"]

@@ -1427,6 +1427,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
     def test_linux_upgrade_retirement_rechecks_private_original_at_mutation(self) -> None:
         from contextlib import ExitStack
 
+        import sbtd_migration_files as files
         from tests.test_sbtd_cleanup_legacy import _linux_named_access_acl
 
         faults = {
@@ -1452,43 +1453,44 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                     plan = sbtd_upgrade.plan_upgrade(scope, vault)
                     (resource,) = plan["payload"]["resources"]
                     backup = sbtd_upgrade._upgrade_original_path(vault, plan["plan_id"], resource["id"])
-                    if remove_file:
-                        mutate = sbtd_upgrade.remove_reference
-                        callback = "before_withdrawal"
-                    else:
-                        mutate = sbtd_upgrade.write_file
-                        callback = "before_publish"
+                    check = "_hash_file" if remove_file else "_require_plain_linux_file_acl"
+                    observe = getattr(files, check)
+                    injected = False
 
-                    def with_backup_fault(*args, **options):
-                        check = options[callback]
+                    def observe_and_drift(path, *args, **options):
+                        nonlocal injected
+                        result = observe(path, *args, **options)
+                        at_cutover = (
+                            path.name == "original" and path.parent.name.startswith(".sbtd-migration-held-")
+                            if remove_file else
+                            path == config and any(config.parent.glob(".sbtd-retirement-stage-*/.sbtd-migration-*"))
+                        )
+                        if injected or not at_cutover:
+                            return result
+                        injected = True
+                        self.assertEqual(backup.read_bytes(), installed)
+                        if fault == "missing":
+                            backup.unlink()
+                        elif fault == "bytes":
+                            backup.write_bytes(b"# Changed fixture original\n")
+                        elif fault == "mode":
+                            backup.chmod(0o600)
+                        elif fault == "acl":
+                            cleanup.enter_context(_linux_named_access_acl(backup))
+                        elif fault == "privacy":
+                            backup.parent.chmod(0o750)
+                        else:
+                            copy = backup.with_suffix(".fixture-copy")
+                            copy.write_bytes(installed)
+                            copy.chmod(0o640)
+                            copy.replace(backup)
+                        return result
 
-                        def at_cutover():
-                            self.assertEqual(backup.read_bytes(), installed)
-                            if fault == "missing":
-                                backup.unlink()
-                            elif fault == "bytes":
-                                backup.write_bytes(b"# Changed fixture original\n")
-                            elif fault == "mode":
-                                backup.chmod(0o600)
-                            elif fault == "acl":
-                                cleanup.enter_context(_linux_named_access_acl(backup))
-                            elif fault == "privacy":
-                                backup.parent.chmod(0o750)
-                            else:
-                                copy = backup.with_suffix(".fixture-copy")
-                                copy.write_bytes(installed)
-                                copy.chmod(0o640)
-                                copy.replace(backup)
-                            if check is not None:
-                                check()
-
-                        options[callback] = at_cutover
-                        return mutate(*args, **options)
-
-                    with mock.patch.object(sbtd_upgrade, mutate.__name__, with_backup_fault):
+                    with mock.patch.object(files, check, side_effect=observe_and_drift):
                         refused = sbtd_upgrade._apply_upgrade_local(
                             plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
                         )
+                    self.assertTrue(injected)
                     self.assertEqual(refused["status"], "failed")
                     (row,) = refused["payload"]["resources"]
                     self.assertEqual((row["result"], row["reason"]), ("failed", reason))
@@ -3263,6 +3265,78 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             self.assertEqual(snapshot(vault), before)
             self.assertEqual(config.read_bytes(), installed)
             self.assertEqual(native_file_acl(config), acl)
+
+    @unittest.skipUnless(os.name == "nt", "native Windows upgrade retirement originals")
+    def test_windows_upgrade_rechecks_original_and_sidecar_at_native_cutovers(self) -> None:
+        import msvcrt
+
+        import sbtd_migration_files as files
+        import sbtd_retirement_permissions as native
+        from tests.test_sbtd_retirement import native_file_acl
+
+        for cutoff in ("edit", "remove", "dispose"):
+            for artifact in ("original", "sidecar"):
+                with self.subTest(cutoff=cutoff, artifact=artifact), tempfile.TemporaryDirectory() as directory:
+                    scope, vault, config, _, installed = _codex_retirement_fixture(
+                        retirement_fixture_root(directory), remove_file=cutoff == "remove",
+                    )
+                    acl = native_file_acl(config, world_rights="ReadAttributes")
+                    identity = native.file_identity(config)
+                    plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                    (resource,) = plan["payload"]["resources"]
+                    backup = sbtd_upgrade._upgrade_original_path(vault, plan["plan_id"], resource["id"])
+                    selected = backup if artifact == "original" else backup.with_suffix(".windows-acl")
+                    displaced = selected.with_name(f"{selected.name}.fixture-held")
+                    checksum = files._windows_handle_checksum
+                    mutate = sbtd_upgrade.remove_reference if cutoff == "remove" else sbtd_upgrade.write_file
+
+                    def change_after_read(fd):
+                        result = checksum(fd)
+                        if displaced.exists():
+                            return result
+                        if cutoff == "dispose":
+                            at_cutover = config.is_file() and any(
+                                config.parent.glob(".sbtd-retirement-stage-*/original")
+                            )
+                        else:
+                            at_cutover = native._file_identity(msvcrt.get_osfhandle(fd)) == identity
+                        if at_cutover:
+                            selected.rename(displaced)
+                        return result
+
+                    def with_fixture_drift(*args, **options):
+                        with mock.patch.object(files, "_windows_handle_checksum", side_effect=change_after_read):
+                            return mutate(*args, **options)
+
+                    with mock.patch.object(sbtd_upgrade, mutate.__name__, with_fixture_drift):
+                        refused = sbtd_upgrade._apply_upgrade_local(
+                            plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                    self.assertTrue(displaced.is_file(), "the native reader did not reach the fixture fault")
+                    self.assertEqual(refused["status"], "failed")
+                    (row,) = refused["payload"]["resources"]
+                    self.assertEqual(row["result"], "failed")
+                    commits = list((vault / "intents").glob("commit-intent-*.json"))
+                    if cutoff == "dispose":
+                        self.assertIs(row["mutated"], True)
+                        self.assertRegex(row["commit_identity"], r"^[0-9a-f]{64}$")
+                        (witness,) = commits
+                        proof = json.loads(witness.read_bytes())
+                        self.assertEqual(proof["identity"], row["commit_identity"])
+                        self.assertEqual(proof["disposal_failure"]["code"], "foreign-content-conflict")
+                        (retained,) = refused["payload"]["failure"]["retained_refs"]
+                        original = Path(retained["path"])
+                        self.assertEqual(snapshot(config), resource["desired"])
+                        self.assertEqual(native_file_acl(config), acl)
+                    else:
+                        self.assertIs(row["mutated"], False)
+                        self.assertNotIn("commit_identity", row)
+                        self.assertEqual(commits, [])
+                        self.assertEqual(list(config.parent.glob(".sbtd-retirement-stage-*")), [])
+                        original = config
+                    self.assertEqual(original.read_bytes(), installed)
+                    self.assertEqual(native.file_identity(original), identity)
+                    self.assertEqual(native_file_acl(original), acl)
 
     @unittest.skipUnless(os.name == "nt", "native Windows publication witness")
     def test_windows_upgrade_recovers_verified_edit_when_original_disposal_fails(self) -> None:

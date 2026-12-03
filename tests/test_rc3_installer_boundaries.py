@@ -71,18 +71,18 @@ class InstallerBoundaryTests(unittest.TestCase):
             TMPDIR=str(self.fixture.root), TEMP=str(self.fixture.root), TMP=str(self.fixture.root),
         )
 
-        def run(platform, source=installer_flow.SOURCE_ROOT, *, global_skills_dir=self.skills, **options):
+        def run(platform, source=installer_flow.SOURCE_ROOT, *, global_skills_dir=self.skills, rootless=True, **options):
             if powershell:
                 if platform == "oh-my-pi":
                     return self.fixture.run_powershell_omp_menu(
-                        runtime, env, global_skills_dir, rootless=True, source_root=source, **options,
+                        runtime, env, global_skills_dir, rootless=rootless, source_root=source, **options,
                     )
                 return self.fixture.run_powershell_installer(
-                    runtime, env, platform=platform, source_root=source, rootless=True,
+                    runtime, env, platform=platform, source_root=source, rootless=rootless,
                     cwd=self.fixture.project_root, global_skills_dir=global_skills_dir, **options,
                 )
             return self.fixture.run_installer(
-                platform=platform, source_root=source, rootless=True,
+                platform=platform, source_root=source, rootless=rootless,
                 cwd=self.fixture.project_root, global_skills_dir=global_skills_dir,
                 no_mcp=platform != "oh-my-pi", **options,
             )
@@ -151,6 +151,137 @@ class InstallerBoundaryTests(unittest.TestCase):
 
     def test_powershell_required_skill_failure_does_not_open_mcp_menu(self):
         self.required_skill_failure(powershell=True)
+
+    def omp_menu_refuses_old_contract_before_writes(self, *, powershell):
+        run, home, env = self.wrapper(powershell=powershell)
+        project = self.fixture.project_root
+        package = project / "package.json"
+        original = b'{"name":"fixture-project"}\n'
+        package.write_bytes(original)
+        (project / "e2e").mkdir()
+        optional_write = self.fixture.root / "optional-npm-write"
+        env["SBTD_FIXTURE_OPTIONAL_WRITE"] = str(optional_write)
+        self.fixture.write_executable(self.fixture.bin_dir / "node", """
+            #!/bin/sh
+            [ "$1" = "--version" ] || exit 99
+            printf 'v22.0.0\\n'
+        """)
+        self.fixture.write_executable(self.fixture.bin_dir / "npm", """
+            #!/bin/sh
+            case "$1" in
+              --version) printf '10.0.0\\n';;
+              install) printf 'unexpected optional install\\n' > "$SBTD_FIXTURE_OPTIONAL_WRITE"; exit 99;;
+              *) exit 99;;
+            esac
+        """)
+        source = self.fixture.copy_onboard_source()
+        scripts = [source / "scripts" / name for name in ("onboard.py", "sbtd_installer_omp.py")]
+        current = {script: script.read_bytes() for script in scripts}
+        # bb0cd24 declares the general contract v1 but no scoped OMP contract.
+        # Model only the historical admission boundary, not the older writer.
+        for outdated in (scripts, scripts[:1], scripts[1:]):
+            with self.subTest(outdated=[script.name for script in outdated]):
+                for script, raw in current.items():
+                    if script in outdated:
+                        raw = b"".join(
+                            line for line in raw.splitlines(keepends=True)
+                            if not line.startswith(b"INSTALLER_OMP_WRITE_CONTRACT = ")
+                        )
+                    script.write_bytes(raw)
+                refused = run("oh-my-pi", source, rootless=False, user_input=OMP_MENU_INPUT)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn("current OMP MCP installer write contract", refused.stderr)
+                self.assertNotIn("Available MCP options:", refused.stdout)
+                self.assertFalse(optional_write.exists())
+                self.assertEqual(package.read_bytes(), original)
+                self.assertFalse((project / ".gitignore").exists())
+                self.assertFalse((self.skills / "sbtd-task").exists())
+                self.assertFalse((home / ".codex").exists())
+                self.assertFalse((home / ".omp").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_refuses_old_contract_before_writes(self):
+        self.omp_menu_refuses_old_contract_before_writes(powershell=False)
+
+    def test_powershell_omp_menu_refuses_old_contract_before_writes(self):
+        self.omp_menu_refuses_old_contract_before_writes(powershell=True)
+
+    def omp_refuses_unbound_created_parent(self, *, powershell):
+        run, home, env = self.wrapper(powershell=powershell)
+        root = home / ".omp"
+        agent = root / "agent"
+        retained = root / "retained-agent"
+        observation = self.fixture.root / "parent-observation"
+        source = self.configured_source(f"""
+            agent = Path({str(agent)!r})
+            retained = Path({str(retained)!r})
+            observation = Path({str(observation)!r})
+            collision = os.environ["SBTD_FIXTURE_PARENT_EVENT"] == "collision"
+
+            def occupy():
+                agent.mkdir()
+                info = agent.stat()
+                observation.write_text(f"{{info.st_dev}}:{{info.st_ino}}", encoding="ascii")
+
+            if os.name == "nt":
+                _create = _create_windows_parent
+                def _create_windows_parent(parent, name, stack):
+                    if name == "agent" and collision:
+                        occupy()
+                    handles = _create(parent, name, stack)
+                    if name == "agent":
+                        try:
+                            agent.rename(retained)
+                        except OSError as error:
+                            if error.winerror not in {{5, 32}}:
+                                raise
+                            observation.write_text("rename refused", encoding="ascii")
+                        else:
+                            raise AssertionError("new Windows parent did not deny delete sharing")
+                    return handles
+            else:
+                _rename = _rename_posix_parent
+                def _rename_posix_parent(stage, parent, name):
+                    if name == "agent" and collision:
+                        occupy()
+                    _rename(stage, parent, name)
+                    if name == "agent":
+                        agent.rename(retained)
+                        occupy()
+        """, script_name="sbtd_installer_omp.py")
+
+        for event in ("collision", "after-create"):
+            with self.subTest(event=event):
+                env["SBTD_FIXTURE_PARENT_EVENT"] = event
+                completed = run("oh-my-pi", source, user_input=OMP_MENU_INPUT)
+                if os.name == "nt" and event == "after-create":
+                    self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                    self.assertEqual(observation.read_text(encoding="ascii"), "rename refused")
+                    config = json.loads((agent / "mcp.json").read_text(encoding="utf-8-sig"))
+                    self.assertEqual(config["mcpServers"]["fixture-menu"]["command"], "fixture-command")
+                    template = installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md"
+                    self.assertEqual((agent / "AGENTS.md").read_bytes(), template.read_bytes())
+                    self.assertFalse(retained.exists())
+                    continue
+                self.assertNotEqual(completed.returncode, 0, completed.stdout)
+                self.assertIn("configuration changed after preflight", completed.stderr)
+                info = agent.stat()
+                self.assertEqual(observation.read_text(encoding="ascii"), f"{info.st_dev}:{info.st_ino}")
+                self.assertEqual(list(agent.iterdir()), [])
+                if event == "after-create":
+                    self.assertEqual(list(retained.iterdir()), [])
+                    retained.rmdir()
+                self.assertEqual(list(root.iterdir()), [agent])
+                agent.rmdir()
+                root.rmdir()
+                observation.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_refuses_unbound_created_parent(self):
+        self.omp_refuses_unbound_created_parent(powershell=False)
+
+    def test_powershell_omp_refuses_unbound_created_parent(self):
+        self.omp_refuses_unbound_created_parent(powershell=True)
 
     def omp_destination_drift(self, *, powershell):
         run, home, _ = self.wrapper(powershell=powershell)

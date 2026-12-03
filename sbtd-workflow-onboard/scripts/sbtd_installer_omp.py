@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import errno
 import hashlib
 import json
 import os
+import secrets
 import stat
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 
 if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
@@ -19,6 +22,10 @@ if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
 from onboard_contracts import ContractError
 from sbtd_migration_files import _entry_at, _is_reparse, _lstat, _search_directory_flags
 from sbtd_project import TaskDataError, open_regular_file
+
+
+INSTALLER_OMP_WRITE_CONTRACT = 2
+_WINDOWS_TRAVERSE = 0x0020
 
 
 class DestinationChanged(RuntimeError):
@@ -84,7 +91,7 @@ class RulesMirrorPlan:
 
     @classmethod
     def from_token(cls, token: str) -> RulesMirrorPlan:
-        return cls(*json.loads(base64.urlsafe_b64decode(token)))
+        return cls(*_decode_binding(token))
 
     def token(self) -> str:
         return _encode_binding([
@@ -123,10 +130,13 @@ class RulesMirrorPlan:
                 continue
             self.require_current()
             if self.identities[count - 1] is None:
-                with ExitStack() as stack:
-                    _, created = _pin_parent(child, self.identities[:count], stack)
-                    self.identities[:count] = created
-                    self.require_current()
+                try:
+                    with ExitStack() as stack:
+                        _, created = _pin_parent(child, self.identities[:count], stack)
+                        self.identities[:count] = created
+                        self.require_current()
+                except DestinationChanged as error:
+                    raise RulesScopeChanged from error
             return
 
 
@@ -144,7 +154,14 @@ def destination_token(
 
 def _encode_binding(binding: list) -> str:
     # PowerShell 5.1 does not pass embedded JSON quotes reliably as native arguments.
-    return base64.urlsafe_b64encode(json.dumps(binding).encode()).decode()
+    return base64.urlsafe_b64encode(json.dumps([INSTALLER_OMP_WRITE_CONTRACT, binding]).encode()).decode()
+
+
+def _decode_binding(token: str) -> list:
+    version, binding = json.loads(base64.urlsafe_b64decode(token))
+    if version != INSTALLER_OMP_WRITE_CONTRACT:
+        raise ValueError("the OMP installer proof uses a different write contract")
+    return binding
 
 
 def print_destination_preflight(
@@ -157,8 +174,117 @@ def print_destination_preflight(
         print("omp-json:" + base64.b64encode(raw).decode())
 
 
+def _rename_posix_parent(stage_fd: int, parent_fd: int, name: str) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        rename, exclusive = libc.renameatx_np, 0x4  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename, exclusive = libc.renameat2, 1  # RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "exclusive directory publication is unavailable")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    entry = os.fsencode(name)
+    if rename(stage_fd, entry, parent_fd, entry, exclusive):
+        code = ctypes.get_errno()
+        if code == errno.EEXIST:
+            raise DestinationChanged
+        raise OSError(code, os.strerror(code))
+
+
+def _create_posix_parent(parent_fd: int, name: str, stack: ExitStack) -> int:
+    # mkdir cannot return a descriptor. Bind the candidate inside a private
+    # scratch directory on the same filesystem, then expose it without replacement.
+    stage = ".sbtd-omp-parent-" + secrets.token_hex(16)
+    os.mkdir(stage, 0o700, dir_fd=parent_fd)
+    stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        stage_info = os.fstat(stage_fd)
+        if stage_info.st_uid != os.geteuid() or stage_info.st_mode & 0o077:
+            raise DestinationChanged
+        if sys.platform == "darwin":
+            from sbtd_migration_files import _require_darwin_acl_absent
+
+            _require_darwin_acl_absent(stage_fd)
+        try:
+            os.mkdir(name, dir_fd=stage_fd)
+            fd = os.open(name, _search_directory_flags(), dir_fd=stage_fd)
+            stack.callback(os.close, fd)
+            created = os.fstat(fd)
+            try:
+                _rename_posix_parent(stage_fd, parent_fd, name)
+            finally:
+                remaining = _entry_at(stage_fd, name)
+                if remaining is not None and os.path.samestat(created, remaining):
+                    os.rmdir(name, dir_fd=stage_fd)
+            return fd
+        finally:
+            remaining = _entry_at(parent_fd, stage)
+            if remaining is not None and os.path.samestat(stage_info, remaining):
+                os.rmdir(stage, dir_fd=parent_fd)
+    finally:
+        os.close(stage_fd)
+
+
+@cache
+def _windows_parent_creator():
+    from ctypes import wintypes as w
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = [("length", w.USHORT), ("capacity", w.USHORT), ("buffer", w.LPWSTR)]
+
+    class ObjectAttributes(ctypes.Structure):
+        _fields_ = [
+            ("length", w.ULONG), ("root", w.HANDLE), ("name", ctypes.POINTER(UnicodeString)),
+            ("flags", w.ULONG), ("security", ctypes.c_void_p), ("quality", ctypes.c_void_p),
+        ]
+
+    create = ctypes.WinDLL("ntdll").NtCreateFile
+    create.restype = w.LONG
+    create.argtypes = (
+        ctypes.POINTER(w.HANDLE), w.ULONG, ctypes.POINTER(ObjectAttributes), ctypes.c_void_p,
+        ctypes.c_void_p, w.ULONG, w.ULONG, w.ULONG, w.ULONG, ctypes.c_void_p, w.ULONG,
+    )
+
+    def create_parent(parent: int, name: str) -> int:
+        native = ctypes.create_unicode_buffer(name)
+        capacity = ctypes.sizeof(native)
+        path = UnicodeString(capacity - ctypes.sizeof(w.WCHAR), capacity, ctypes.cast(native, w.LPWSTR))
+        # Do not follow a reparse point that occupied the name after preflight.
+        attributes = ObjectAttributes(ctypes.sizeof(ObjectAttributes), parent, ctypes.pointer(path), 0x1040)
+        handle = w.HANDLE()
+        io_status = (ctypes.c_void_p * 2)()  # IO_STATUS_BLOCK: status union, ULONG_PTR information.
+        status = create(
+            ctypes.byref(handle), _WINDOWS_TRAVERSE | 0x00100080,  # SYNCHRONIZE | FILE_READ_ATTRIBUTES
+            ctypes.byref(attributes), io_status, None, 0,
+            3, 2, 0x21,  # Share read/write, FILE_CREATE, DIRECTORY_FILE | SYNCHRONOUS_IO_NONALERT.
+            None, 0,
+        )
+        if status & 0xffffffff == 0xc0000035:  # STATUS_OBJECT_NAME_COLLISION
+            raise DestinationChanged
+        if status:
+            raise OSError(f"could not create an OMP parent directory (NTSTATUS 0x{status & 0xffffffff:08x})")
+        return handle.value
+
+    return create_parent
+
+
+def _create_windows_parent(parent: int, name: str, stack: ExitStack) -> tuple[int, int]:
+    import msvcrt
+    from sbtd_retirement_permissions import _win32
+
+    # Exclusive creation returns the object and denies delete sharing in the same call.
+    handle = _windows_parent_creator()(parent, name)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _win32().CloseHandle(handle)
+        raise
+    stack.callback(os.close, fd)
+    return handle, fd
+
+
 def _pin_parent(path, identities, stack):
-    parent_fd = None
+    parent_fd = parent_handle = None
     pinned = []
     if os.name == "nt":
         from sbtd_retirement_permissions import _file as windows_file
@@ -168,21 +294,27 @@ def _pin_parent(path, identities, stack):
         info = _entry_at(parent_fd, directory.name) if parent_fd is not None else _lstat(directory)
         if _identity(info, directory=True) != expected:
             raise DestinationChanged
-        if expected is None:
-            # Do not adopt a directory another writer created after preflight.
-            os.mkdir(entry, dir_fd=parent_fd)
-            info = _entry_at(parent_fd, directory.name) if parent_fd is not None else _lstat(directory)
-            expected = _identity(info, directory=True)
         if os.name == "nt":
-            # Hold every ancestor without FILE_SHARE_DELETE until publication.
-            _, fd = stack.enter_context(windows_file(directory, share=3, directory=True))
+            if expected is None:
+                parent_handle, fd = _create_windows_parent(parent_handle, directory.name, stack)
+            else:
+                parent_handle, fd = stack.enter_context(
+                    windows_file(directory, _WINDOWS_TRAVERSE, share=3, directory=True)
+                )
+        elif expected is None:
+            fd = _create_posix_parent(parent_fd, directory.name, stack)
         else:
             fd = os.open(entry, _search_directory_flags(), dir_fd=parent_fd)
             stack.callback(os.close, fd)
-            parent_fd = fd
         measured = _identity(os.fstat(fd), directory=True)
-        if measured != expected:
+        if expected is None:
+            named = _entry_at(parent_fd, directory.name) if parent_fd is not None else _lstat(directory)
+            if _identity(named, directory=True) != measured:
+                raise DestinationChanged
+        elif measured != expected:
             raise DestinationChanged
+        if os.name != "nt":
+            parent_fd = fd
         pinned.append(measured)
     return parent_fd, pinned
 
@@ -195,7 +327,7 @@ def _render(raw: bytes | None, name: str, server: dict) -> bytes:
 
 
 def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) -> Path | None:
-    physical, identities, checksum, rules_source = json.loads(base64.urlsafe_b64decode(token))
+    physical, identities, checksum, rules_source = _decode_binding(token)
     path = Path(physical)
 
     def require_current(expected):

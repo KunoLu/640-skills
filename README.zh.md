@@ -131,6 +131,8 @@ python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" 
 
 Windows 文件带有命名数据流时不作为退役候选：普通字节备份无法恢复该数据流。安装源版本过旧、不支持显式退役确认时，安装器在初始化之前拒绝执行。
 
+使用 OMP MCP 菜单时，请选择支持现行目标检查的 Onboard 安装源。如果安装器拒绝旧源，或无法确认新建父目录的身份，请停止并重新选择安装源或目标，不要沿被拒绝的路径手工创建配置。
+
 在已安装的 Onboard 目录执行 plan 并检查 JSON。确认目标后，才将 `PLAN_PATH` 设为 `cleanup_legacy.plan_path`、`PLAN_ID` 设为顶层 `plan_id`。
 
 ```bash

@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -430,6 +431,38 @@ class FollowupMigration:
             "cleanup_path": self.followup_evidence
             / ("cleanup-" + cleanup_receipt["cleanup_id"] + ".json"),
         }
+
+@contextmanager
+def _deny_darwin_recovery_stage(target):
+    from sbtd_recovery import install_reference
+    from tests.test_sbtd_native_cleanup_privacy import _set_darwin_acl
+
+    open_file = os.open
+    observed = []
+    with ExitStack() as cleanup:
+        def deny_creation(path, flags, *args, dir_fd=None):
+            fd = open_file(path, flags, *args, dir_fd=dir_fd)
+            if flags & os.O_EXCL:
+                candidate = Path(path)
+                if dir_fd is not None:
+                    candidate, = (
+                        entry for entry in target.parent.rglob(candidate.name)
+                        if os.path.samestat(os.fstat(fd), entry.stat())
+                    )
+                cleanup.callback(os.close, duplicate := os.dup(fd))
+                observed.append(duplicate)
+                _set_darwin_acl(candidate, "everyone deny writeextattr")
+            return fd
+
+        def install(source, destination, *args, **options):
+            if destination != target:
+                return install_reference(source, destination, *args, **options)
+            with mock.patch.object(os, "open", side_effect=deny_creation):
+                return install_reference(source, destination, *args, **options)
+
+        with mock.patch("sbtd_recovery.install_reference", side_effect=install):
+            yield observed
+
 
 class FollowupNoTouchAgentsTests(unittest.TestCase):
     """An already-aligned project AGENTS.md survives the whole batch chain."""
@@ -973,6 +1006,13 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             self.assertTrue(all(row["status"] == "succeeded" for row in result["operationResults"]))
 
     def test_replacement_recovery_compensates_failed_publication_revalidation(self):
+        self._check_replacement_recovery()
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_darwin_replacement_recovery_refuses_unproved_destination_before_bytes(self):
+        self._check_replacement_recovery(probe_acl=True)
+
+    def _check_replacement_recovery(self, *, probe_acl=False):
         from dataclasses import replace
 
         from sbtd_migration_plan import _require_followup_ignore_protection
@@ -983,6 +1023,9 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             earlier = base / "earlier-sbtd-task"
             earlier.mkdir()
             (earlier / "SKILL.md").write_bytes(b"---\nname: sbtd-task\n---\nEarlier fixture.\n")
+            if probe_acl:
+                earlier.chmod(0o750)
+                (earlier / "SKILL.md").chmod(0o640)
             target = fixture.home / ".agent/skills/sbtd-task"
             catalog = sbtd_deployment._installation_templates
 
@@ -1023,18 +1066,31 @@ class FollowupPredecessorGateTests(unittest.TestCase):
                 if not target.exists():
                     raise ContractError("followup-conflict", "fixture revalidation refused")
 
+            @contextmanager
+            def fault():
+                if probe_acl:
+                    with _deny_darwin_recovery_stage(target) as observed:
+                        yield
+                        (rejected,) = observed
+                        self.assertEqual(os.fstat(rejected).st_size, 0)
+                else:
+                    with mock.patch(
+                        "sbtd_migration_plan._require_followup_ignore_protection",
+                        side_effect=refuse_after_withdrawal,
+                    ):
+                        yield
+
             with (
                 mock.patch.dict(os.environ, fixture.environment),
-                mock.patch(
-                    "sbtd_migration_plan._require_followup_ignore_protection",
-                    side_effect=refuse_after_withdrawal,
-                ),
+                fault(),
             ):
                 failed, code = apply_recovery(plan_path, confirm_recovery=plan["plan_id"])
             self.assertEqual((code, failed["status"]), (5, "failed"), failed)
             receipt = failed["recovery"]["receipt"]
             result = next(row for row in receipt["payload"]["results"] if row["step_id"] == step["step_id"])
-            self.assertEqual((result["status"], result["error"]), ("failed", "followup-conflict"))
+            self.assertEqual((result["status"], result["error"]), (
+                "failed", "privacy-unproven" if probe_acl else "followup-conflict",
+            ))
             self.assertEqual((result["before"], result["after"]), (live, live))
             self.assertIn(step["step_id"], receipt["payload"]["pending_step_ids"])
             self.assertEqual(snapshot(target), live)
@@ -1050,6 +1106,10 @@ class FollowupPredecessorGateTests(unittest.TestCase):
                 )
             self.assertEqual((code, restored["status"]), (0, "restored"), restored)
             self.assertEqual(snapshot(target), original)
+            self.assertEqual(restored["recovery"]["receipt"]["schema_version"], 1)
+            if probe_acl:
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((target / "SKILL.md").stat().st_mode), 0o640)
 
     def test_followup_rejects_a_missing_predecessor_document(self):
         with tempfile.TemporaryDirectory() as directory:

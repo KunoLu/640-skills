@@ -1632,6 +1632,10 @@ class VerifyHostsProbeLinkTests(_LinksCase):
 
     def test_authorized_probe_passes_for_omp_host(self) -> None:
         scope, package, root, link, physical, host = self._aligned_scope("omp")
+        nested = physical / "notes"
+        nested.mkdir()
+        (nested / "guide.txt").write_bytes(b"authorized fixture payload\n")
+        (nested / "empty").mkdir()
         document = probe_links.prepare_link_authorization(
             plan_id="1" * 64,
             hosts=[{"id": "omp-account", "skills_roots": [str(root)]}],
@@ -1662,9 +1666,24 @@ class VerifyHostsProbeLinkTests(_LinksCase):
             copy = agent / "skills" / "linked-skill"
             self.assertFalse(copy.is_symlink())
             self.assertEqual(_tree_bytes(copy), expected_tree)
+            if os.name == "nt":
+                from tests.test_sbtd_retirement import native_file_acl
+
+                projected = fixture / "skills-roots"
+                self.assertEqual(_tree_bytes(projected / "0" / "linked-skill"), expected_tree)
+                self.assertTrue((copy / "notes" / "empty").is_dir())
+                active = agent / "skills"
+                for path in (agent, projected, *projected.rglob("*"), active, *active.rglob("*")):
+                    sddl = native_file_acl(path)
+                    owner = sddl.split("G:", 1)[0].removeprefix("O:")
+                    dacl = sddl.split("D:", 1)[1]
+                    self.assertTrue(dacl.startswith("P"), path)
+                    self.assertEqual(dacl.count("("), 1, path)
+                    self.assertIn(f";;;{owner})", dacl)
             return rig._spawn(argv, env=env, cwd=cwd)
 
         with (
+            mock.patch.dict(os.environ, {"HOME": str(self.base), "USERPROFILE": str(self.base)}, clear=True),
             mock.patch.object(tempfile, "tempdir", str(project)),
             mock.patch.object(hosts, "_spawn", side_effect=private_spawn),
         ):
@@ -1716,6 +1735,100 @@ class VerifyHostsProbeLinkTests(_LinksCase):
         self.assertEqual(load["status"], "failed")
         self.assertEqual(load["reason"], "unsafe-path")
         self.assertEqual(rig.host_spawns(), [])
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows probe DACLs")
+    def test_windows_omp_probe_refuses_unproved_directories_and_file_dacl_before_writes(self) -> None:
+        import ctypes
+
+        import sbtd_migration_files as files
+        import sbtd_retirement_permissions as windows
+
+        scope, package, root, link, physical, host = self._aligned_scope("omp")
+        notes = physical / "notes"
+        notes.mkdir()
+        (notes / "guide.txt").write_bytes(b"isolated fixture payload\n" * 4)
+        before = _tree_bytes(physical)
+        document = _prepare("1" * 64, root, link, physical, host["id"])
+        scratch = self.base / "scratch"
+        scratch.mkdir()
+        rig = _Rig(self, ["alpha", "linked-skill"]).install()
+        api = files._win32()
+        read_acl = api.GetSecurityInfo
+        final_name = windows._win32().FinalName
+        create_file = files._create_private_windows_file
+        chunk = 32
+
+        for phase, proof, already_written in (
+            ("skills-roots/0", "notes", 0),
+            ("agent/skills", "agent", 0),
+            ("agent/skills", "skills", 0),
+            ("agent/skills", "notes", 0),
+            ("agent/skills", "file", 0),
+            ("agent/skills", "file", chunk),
+        ):
+            with self.subTest(phase=phase, proof=proof, already_written=already_written):
+                relative = Path(phase) / "linked-skill" / "notes" / "guide.txt"
+                candidate = None
+                refusals: list[int] = []
+                sizes: list[int] = []
+
+                @contextlib.contextmanager
+                def observe_writer(path):
+                    nonlocal candidate
+                    with create_file(path) as (handle, fd):
+                        if path.parts[-len(relative.parts):] != relative.parts:
+                            yield handle, fd
+                            return
+                        fixture = path.parents[len(relative.parts) - 1]
+                        self.assertEqual(fixture.parent.parent, scratch)
+                        witness = {
+                            "agent": fixture / "agent",
+                            "skills": fixture / "agent" / "skills",
+                            "notes": path.parent,
+                        }.get(proof)
+                        candidate = handle, fd, witness
+                        try:
+                            yield handle, fd
+                        finally:
+                            sizes.append(os.fstat(fd).st_size)
+                            candidate = None
+
+                def refuse_dacl(handle, *args):
+                    if candidate is not None:
+                        writing, fd, witness = candidate
+                        size = os.fstat(fd).st_size
+                        if size >= already_written:
+                            if witness is None:
+                                checked = handle == writing
+                            else:
+                                name = ctypes.create_unicode_buffer(final_name(handle, None, 0, 0))
+                                checked = final_name(handle, name, len(name), 0) and (
+                                    os.path.normcase(name.value) == os.path.normcase(windows._native_path(witness))
+                                )
+                            if checked:
+                                refusals.append(size)
+                                return 5  # ERROR_ACCESS_DENIED; leave the native DACL unchanged.
+                    return read_acl(handle, *args)
+
+                with (
+                    mock.patch.dict(os.environ, {"HOME": str(self.base), "USERPROFILE": str(self.base)}, clear=True),
+                    mock.patch.object(tempfile, "tempdir", str(scratch)),
+                    mock.patch.object(files, "_CHUNK", chunk),
+                    mock.patch.object(files, "_create_private_windows_file", side_effect=observe_writer),
+                    mock.patch.object(api, "GetSecurityInfo", side_effect=refuse_dacl),
+                ):
+                    (entry,) = hosts.verify_hosts(
+                        scope, package_root=package, probe=True, link_authorizations=[_entry(document)],
+                    )["hosts"]
+
+                self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "privacy-unproven")
+                self.assertEqual(refusals, [already_written])
+                self.assertEqual(sizes, [already_written])
+                self.assertEqual(rig.spawns, [])
+                self.assertEqual(list(scratch.iterdir()), [])
+                self.assertEqual(_tree_bytes(physical), before)
+                self.assertTrue(link.is_symlink())
+
 
     def test_replaced_link_with_plain_directory_invalidates_authorization(self) -> None:
         scope, package, root, link, physical, _host = self._aligned_scope()

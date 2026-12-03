@@ -35,18 +35,24 @@ def _selected_phase(options: list[str]) -> str | None:
     return phases[0] if len(phases) == 1 else None
 
 
-def _has_write_contract(script: Path) -> bool:
+def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", version: int = 1) -> bool:
     # Inspect the declaration before importing anything from the selected package.
     tree = ast.parse(script.read_bytes(), filename=str(script))
     return any(
         isinstance(node, ast.Assign)
         and len(node.targets) == 1
         and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id == "INSTALLER_WRITE_CONTRACT"
+        and node.targets[0].id == name
         and isinstance(node.value, ast.Constant)
         and type(node.value.value) is int
-        and node.value.value == 1
+        and node.value.value == version
         for node in tree.body
+    )
+
+
+def _check_omp_contract(script: Path, writer: Path) -> bool:
+    return script.parent == writer.parent and all(
+        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 2) for component in (script, writer)
     )
 
 
@@ -54,9 +60,18 @@ def main() -> int:
     source, mode, *options = sys.argv[1:]
     if "--" in options:
         options = options[:options.index("--")]
-    if mode != "setup" and _legacy_read_only(mode, options):
+    if mode not in {"setup", "omp-mcp"} and _legacy_read_only(mode, options):
         return 0
     script = Path(source).resolve()
+    if mode == "omp-mcp":
+        try:
+            (writer,) = options
+            if _check_omp_contract(script, Path(writer).resolve(strict=True)):
+                return 0
+        except (OSError, RuntimeError, SyntaxError, ValueError):
+            pass
+        print("The selected Onboard does not provide the current OMP MCP installer write contract.", file=sys.stderr)
+        return 1
     validators = _WORKFLOW_VALIDATORS.get(mode, ())
     if mode == "migration" and _selected_phase(options) == "reconcile":
         validators += ("sbtd_reconciliation.py",)

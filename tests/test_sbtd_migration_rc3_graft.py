@@ -1575,6 +1575,10 @@ class HistoricalFollowupTests(unittest.TestCase):
     def test_followup_recovery_rechecks_binding_at_final_file_publication(self):
         self._complete_historical_followup(codex_registration=True, drift_during_file_restore=True)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_darwin_followup_file_restore_refuses_unproved_destination_before_bytes(self):
+        self._complete_historical_followup(codex_registration=True, drift_during_file_restore="acl")
+
     def test_followup_recovery_holds_retirement_lock_through_receipt(self):
         self._complete_historical_followup(codex_registration=True, check_recovery_lock=True)
 
@@ -2051,6 +2055,7 @@ class HistoricalFollowupTests(unittest.TestCase):
                         if drift_during_file_restore:
                             self._assert_recovery_preserves_file_after_staging(
                                 recovery_path, recovery_plan, receipt_path,
+                                deny_stage_acl=drift_during_file_restore == "acl",
                             )
                             return
                         stable = snapshot(base)
@@ -2462,7 +2467,7 @@ class HistoricalFollowupTests(unittest.TestCase):
         self.assertFalse((cleanup_plan.parent / f"cleanup-legacy-lock-{bound['plan_id']}").exists())
         self.assertEqual(config.read_bytes(), retired)
 
-    def _assert_recovery_preserves_file_after_staging(self, path, plan, retirement_receipt):
+    def _assert_recovery_preserves_file_after_staging(self, path, plan, retirement_receipt, *, deny_stage_acl=False):
         import sbtd_recovery as recovery
         from sbtd_migration_files import _stage_copy
 
@@ -2477,21 +2482,32 @@ class HistoricalFollowupTests(unittest.TestCase):
         original = Path(step["backup_ref"]["path"])
         retired = retirement_receipt.read_bytes()
 
-        def stage_then_drift(source, parent):
-            staged = _stage_copy(source, parent)
-            if source == original and parent == target.parent:
+        def stage_then_drift(source, parent, **options):
+            staged = _stage_copy(source, parent, **options)
+            if source == original:
                 retirement_receipt.write_bytes(retired + b"\n")
             return staged
 
-        with mock.patch("sbtd_migration_files._stage_copy", side_effect=stage_then_drift):
+        if deny_stage_acl:
+            from tests.test_sbtd_followup_batch import _deny_darwin_recovery_stage
+
+            fault = _deny_darwin_recovery_stage(target)
+        else:
+            fault = mock.patch("sbtd_migration_files._stage_copy", side_effect=stage_then_drift)
+        with fault as observed:
             result, code = recovery.apply_recovery(path, confirm_recovery=plan["plan_id"])
+            if deny_stage_acl:
+                (rejected,) = observed
+                self.assertEqual(os.fstat(rejected).st_size, 0)
         self.assertEqual((code, result["status"]), (5, "failed"), result)
-        self.assertEqual(retirement_receipt.read_bytes(), retired + b"\n")
+        self.assertEqual(retirement_receipt.read_bytes(), retired if deny_stage_acl else retired + b"\n")
         failed = result["recovery"]["receipt"]["payload"]["results"][-1]
         self.assertEqual(failed["step_id"], step["step_id"])
         self.assertEqual((failed["status"], failed["before"], failed["after"]), (
             "failed", step["expected_current"], step["expected_current"],
         ))
+        if deny_stage_acl:
+            self.assertEqual(failed["error"], "privacy-unproven")
         self.assertEqual(snapshot(target), step["expected_current"])
         self.assertEqual(snapshot(original), step["restore_to"])
 
@@ -2511,9 +2527,9 @@ class HistoricalFollowupTests(unittest.TestCase):
         original = Path(failed_step["backup_ref"]["path"])
         self.assertEqual(failed_step["restore_to"]["type"], "directory")
 
-        def stage_then_close(source, state, parent):
-            staged = _stage_tree(source, state, parent)
-            if source == original and parent == shared_target.parent:
+        def stage_then_close(source, state, parent, **options):
+            staged = _stage_tree(source, state, parent, **options)
+            if source == original:
                 close_retirement()
             return staged
 

@@ -102,7 +102,12 @@ def _fake_execute_trellis_uninstall(
 
 @contextmanager
 def _fake_vendor_adapter(*, prepare=None, execute=None):
-    def guarded_execute(root, prepared, backup_root, *, before_execute=None, windows_transition=None, darwin_private_root=None):
+    def guarded_execute(
+        root, prepared, backup_root, *, before_execute=None, verify_darwin_footprint=None,
+        windows_transition=None, darwin_private_root=None,
+    ):
+        if verify_darwin_footprint is not None:
+            verify_darwin_footprint()
         if before_execute is not None:
             before_execute()
         return (execute or _fake_execute_trellis_uninstall)(
@@ -434,6 +439,52 @@ class CleanupMigrationTests(unittest.TestCase):
             (project,) = refusal["migration"]["cleanup_receipt"]["payload"]["projects"]
             (row,) = project["private_results"]
             self.assertEqual(row["error"], "privacy-unproven")
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin vendor cutover")
+    def test_cleanup_vendor_rechecks_retained_asset_at_launch(self):
+        from functools import partial
+
+        import sbtd_trellis_uninstall as vendor
+        from tests.test_sbtd_trellis_uninstall import AdapterFixture, FakeRunner, _plan_payload
+
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as tool_directory:
+            fixture = self.build(Path(directory).resolve())
+            tool = AdapterFixture(Path(tool_directory))
+            plan = _plan_payload(deletions=[], modifications=[], pruned_dirs=[])
+            runner = FakeRunner(plan)
+            tree = fixture.root / ".trellis"
+            before = snapshot(tree)
+            retained = fixture.root / ".sbtd/developer"
+            saved = retained.read_bytes() + b"\n# synthetic operator note\n"
+            replays = 0
+
+            def replay(command, **kwargs):
+                nonlocal replays
+                result = runner(command, **kwargs)
+                if command[1] == "--input-type=module":
+                    replays += 1
+                    if replays == 2:
+                        retained.write_bytes(saved)
+                return result
+
+            with (
+                mock.patch.object(vendor, "prepare_trellis_uninstall", partial(
+                    vendor.prepare_trellis_uninstall, which=tool.which, runner=runner,
+                )),
+                mock.patch.object(vendor, "execute_trellis_uninstall", partial(
+                    vendor.execute_trellis_uninstall, runner=replay,
+                )),
+            ):
+                refused, code = fixture.cleanup(
+                    fake_vendor=False, confirm_cleanup=fixture.verification["verification_id"],
+                )
+            self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+            (project,) = refused["migration"]["cleanup_receipt"]["payload"]["projects"]
+            (row,) = project["private_results"]
+            self.assertEqual((row["error"], row["after"]), ("state-conflict", before))
+            self.assertEqual(retained.read_bytes(), saved)
+            self.assertEqual(snapshot(tree), before)
+            self.assertEqual(runner.uninstall_calls(), [])
 
     def test_a_retained_asset_changed_after_verification_blocks_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

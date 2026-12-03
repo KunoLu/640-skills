@@ -25,7 +25,7 @@ from sbtd_migration_files import (
     _require_same_observation, _scan_directory, _search_directory_flags, _tree_entries, read_file,
     require_private_directory,
 )
-from sbtd_upgrade_paths import path_contains
+from sbtd_upgrade_paths import path_contains, paths_overlap
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
 
 def _skill_seal(value: Any) -> str:
@@ -226,6 +226,38 @@ def _observe_registrations(
         else:
             observed.append(row)
     return explicit, observed, paths
+
+
+def _observation_domain_paths(domains, *, projects, home, environ) -> set[str]:
+    from sbtd_cleanup_legacy import _domain_paths
+
+    watched: set[str] = set()
+    for host in dict.fromkeys(domains):
+        configs = _domain_paths(host, home, environ)
+        _, _, paths = _observe_registrations(
+            {"host": host, "configs": configs, "projects": projects},
+            home=home, environ=environ, replacing_launcher=False, mutating_directories=True,
+        )
+        watched.update(paths)
+        watched.update(row["path"] for row in configs)
+        if host == "omp":
+            watched.update(str(Path(row["path"]).with_name(".mcp.json")) for row in configs)
+    return watched
+
+
+def require_reset_observation_domains_clear(
+    target: Path, *, domains, selections, home: Path, environ,
+) -> None:
+    """Recheck explicit observation against a reset write, without retirement authority."""
+    watched = _observation_domain_paths(
+        domains, projects=selections.get("observation_roots", selections["projects"]),
+        home=home, environ=environ,
+    )
+    physical = target.resolve()
+    for name in watched:
+        path = Path(name)
+        if paths_overlap(target, path) or paths_overlap(physical, path.resolve()):
+            raise ContractError("scope-conflict", "a reset write overlaps an explicitly selected host configuration")
 
 
 def _launch_context(host, home, environ):
@@ -498,6 +530,11 @@ def preview(
         watched = set(observed_paths) | {str(item["path"]) for item in (*configs, *report["items"])}
         if host == "omp":
             watched.update(str(Path(config["path"]).with_name(".mcp.json")) for config in configs)
+        if action == "reset" and selected_domains:
+            # These paths only veto installation; they are not retirement candidates.
+            watched.update(_observation_domain_paths(
+                selected_domains, projects=list(map(str, selected_projects)), home=home, environ=environ,
+            ))
         if menu_target is not None:
             watched.add(str(menu_target))
         watched_targets = [Path(name).resolve() for name in watched]

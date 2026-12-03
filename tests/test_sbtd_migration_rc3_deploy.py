@@ -2290,6 +2290,99 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     self.assertEqual(config.read_bytes(), registration)
                 assert_proof_intact(self, proof)
 
+    def test_followup_replacement_preserves_original_when_exact_backup_is_unavailable(self):
+        from dataclasses import replace
+
+        import sbtd_deployment as deployment
+        from tests.test_sbtd_followup_batch import FollowupMigration, _focused_installation_templates
+
+        _focused_installation_templates(self)
+        catalog = deployment._installation_templates
+        check_dependencies = deployment._require_followup_launcher_dependencies_clear
+        rename = os.rename
+        for cutoff in ("withdrawal", "disposal"):
+            with self.subTest(cutoff=cutoff), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory).resolve()
+                fixture = FollowupMigration(base, via_successor=False)
+                fixture.environment.update(
+                    PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"),
+                    XDG_DATA_HOME=str(base / "xdg-data"),
+                )
+                target = fixture.home / ".agent/skills/sbtd-workflow-onboard"
+                earlier, candidate = base / "earlier-package", base / "candidate-package"
+                (earlier / "nested").mkdir(parents=True)
+                (earlier / "original.txt").write_bytes(b"fixture original\n")
+                (earlier / "nested" / "notes.txt").write_bytes(b"another original member\n")
+                candidate.mkdir()
+                (candidate / "candidate.txt").write_bytes(b"fixture replacement\n")
+                package = earlier
+
+                def select_fixture_package(roots, *, omp_agents_target=None):
+                    return [
+                        replace(item, source=package) if item.target == target else item
+                        for item in catalog(roots, omp_agents_target=omp_agents_target)
+                    ]
+
+                with mock.patch.object(deployment, "_installation_templates", new=select_fixture_package):
+                    fixture.build()
+                    original, identity = snapshot(target), target.stat()
+                    package = candidate
+                    manifest = fixture.plan_followup()
+                    applied, code, manifest_path = fixture.apply_followup(manifest)
+                    self.assertEqual(code, 0, applied)
+                    apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+                    apply_path = fixture.followup_evidence / f"apply-{apply_id}.json"
+                    replacement, = [
+                        op for op in manifest["payload"]["shared_operations"] if op["target"] == str(target)
+                    ]
+                    resource = replacement["resource_id"]
+                    backup = fixture.vault / manifest["manifest_id"] / "deploy" / resource
+                    unavailable = backup.with_name("fixture-unavailable")
+
+                    def substitute_after_withdrawal_guard(payload, roots, **options):
+                        live = check_dependencies(payload, roots, **options)
+                        if roots == (target,) and not options.get("after_withdrawal"):
+                            rename(backup, unavailable)
+                            shutil.copytree(unavailable, backup)
+                        return live
+
+                    def make_backup_unavailable_at_member_capture(source, destination, **options):
+                        rename(source, destination, **options)
+                        if (
+                            isinstance(source, Path) and source.name == "original.txt"
+                            and source.parent.parent == target.parent
+                            and source.parent.name.startswith(".sbtd-migration-retired-")
+                        ):
+                            rename(backup, unavailable)
+
+                    fault = (
+                        mock.patch.object(
+                            deployment, "_require_followup_launcher_dependencies_clear",
+                            new=substitute_after_withdrawal_guard,
+                        )
+                        if cutoff == "withdrawal" else
+                        mock.patch.object(os, "rename", new=make_backup_unavailable_at_member_capture)
+                    )
+                    with fault:
+                        result, code, _ = fixture.deploy_followup(manifest_path, apply_path)
+
+                row = next(row for row in result["operationResults"] if row["resource_id"] == resource)
+                self.assertEqual((code, result["status"], row["status"]), (5, "failed", "failed"), result)
+                self.assertEqual(snapshot(unavailable), original)
+                if cutoff == "withdrawal":
+                    self.assertEqual(row["after"], original)
+                    self.assertEqual(snapshot(target), original)
+                    self.assertTrue(os.path.samestat(identity, target.stat()))
+                    self.assertNotIn("publication", row)
+                else:
+                    self.assertFalse(backup.exists())
+                    self.assertEqual(snapshot(target), replacement["change"]["source_ref"]["state"])
+                    held, = target.parent.glob(".sbtd-migration-retired-*")
+                    self.assertTrue(os.path.samestat(identity, held.stat()))
+                    self.assertEqual(snapshot(held), original)
+                    retained = json.loads(row["disposal_error"].split("; retained=", 1)[1])
+                    self.assertIn({"path": str(held), "state": original}, retained)
+
     def test_historical_followup_still_requires_completed_predecessor_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

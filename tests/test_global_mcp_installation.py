@@ -1928,6 +1928,108 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertFalse((domain / "AGENTS.md").exists())
                 self.assertEqual(self.launcher.read_bytes(), b"synthetic old launcher; must not execute\n")
 
+    def test_reset_protects_explicit_observation_domains_without_launcher_or_receipt(self):
+        self.launcher.unlink()
+        target = self.launcher.parent.parent
+        domain = target / "private-domain"
+        domain.mkdir()
+        config = domain / "config.toml"
+        raw = b'[mcp_servers.keep]\ncommand = "fixture-tool"\n'
+        config.write_bytes(raw)
+        self.env["CODEX_HOME"] = str(domain)
+        rules = self.root / "global-rules.md"
+        flags = ("--retirement-domain", "codex", "--global-agents-path", str(rules))
+        before = snapshot(self.skills)
+        for command in (("plan", "--action", "reset"), ("reset", "--yes")):
+            with self.subTest(command=command):
+                code, result = self.cli(*command, *flags)
+                view = result["graftRetirement"]
+                self.assertEqual((code, view["blocked"]), (2, True), result)
+                self.assertIn({"installationTarget": str(target), "retirementPath": str(config)}, view["directoryOverlaps"])
+                self.assertEqual(view["targetsToRetire"], [])
+                self.assertIsNone(view["confirmationId"])
+                self.assertEqual(snapshot(self.skills), before)
+                self.assertFalse(rules.exists())
+
+        from onboard import installer_mcp_scope_preflight
+
+        menu = self.home / ".omp/agent/mcp.json"
+        with patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()):
+            code = installer_mcp_scope_preflight(str(menu), [
+                "--action", "reset", "--platform", "oh-my-pi", "--global-skills-dir", str(self.skills), *flags,
+            ])
+        self.assertEqual(code, 2)
+        self.assertEqual(snapshot(self.skills), before)
+        self.assertFalse(menu.parent.exists())
+
+        # Explicit observation remains read-only when no installation target overlaps.
+        config.rename(self.config)
+        self.env["CODEX_HOME"] = str(self.codex)
+        untouched = self.home / ".omp/profiles/unselected/agent/mcp.json"
+        untouched.parent.mkdir(parents=True)
+        untouched.write_bytes(b"inert unselected configuration\n")
+        code, result = self.cli("reset", "--yes", *flags)
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("retirementResult", result)
+        self.assertTrue((target / "SKILL.md").is_file())
+        self.assertTrue(rules.is_file())
+        self.assertEqual(self.config.read_bytes(), raw)
+        self.assertEqual(untouched.read_bytes(), b"inert unselected configuration\n")
+
+    def test_reset_rechecks_explicit_observation_overlap_at_writes(self):
+        import onboard
+
+        self.launcher.unlink()
+        settings = self.home / ".omp/agent/settings.json"
+        settings.parent.mkdir(parents=True)
+        raw = b'{"mcpServers":{"keep":{"command":"fixture-tool"}}}\n'
+        stage = onboard.stage_external_skills
+
+        def enable_selected_provider(*args, **kwargs):
+            staged = stage(*args, **kwargs)
+            settings.write_bytes(b"{}\n")
+            return staged
+
+        for nested in (True, False):
+            with self.subTest(nested=nested):
+                skills = self.root / ("nested-skills" if nested else "rules-skills")
+                target = skills / "writing-for-agents"
+                domain = target / "provider" if nested else self.root / "provider"
+                domain.mkdir(parents=True, exist_ok=True)
+                if nested:
+                    (target / "SKILL.md").write_bytes(b"---\nname: writing-for-agents\n---\nold\n")
+                config = domain / "mcp.json"
+                config.write_bytes(raw)
+                identity = config.lstat()
+                settings.write_bytes(b'{"disabledProviders":["claude"]}\n')
+                self.env["CLAUDE_CONFIG_DIR"] = str(domain)
+                rules = self.root / "global-rules.md" if nested else config
+                flags = ("--platform", "codex", "--retirement-domain", "omp", "--global-agents-path", str(rules))
+                argv = ["onboard.py", "reset", "--yes", "--json", "--global-skills-dir", str(skills), *flags]
+                with (
+                    patch.dict(os.environ, self.env, clear=True),
+                    patch.object(sys, "argv", argv),
+                    patch.object(onboard, "stage_external_skills", side_effect=enable_selected_provider),
+                    redirect_stdout(io.StringIO()) as output,
+                    redirect_stderr(io.StringIO()) as errors,
+                ):
+                    code = onboard.main()
+                result = json.loads(output.getvalue())
+                self.assertFalse(result["graftRetirement"]["blocked"], result)
+                if nested:
+                    self.assertEqual(code, 4, result)
+                    install = result["requiredExternalInstall"]
+                    self.assertEqual(install["transaction"]["status"], "aborted-before-commit")
+                    self.assertIn("explicitly selected host configuration", install["results"][0]["error"])
+                    self.assertEqual((target / "SKILL.md").read_bytes(), b"---\nname: writing-for-agents\n---\nold\n")
+                else:
+                    self.assertEqual(code, 3, result)
+                    self.assertIn("explicitly selected host configuration", errors.getvalue())
+                    self.assertEqual(result["backups"], [])
+                self.assertNotIn("retirementResult", result)
+                self.assertEqual(config.read_bytes(), raw)
+                self.assertTrue(os.path.samestat(identity, config.lstat()))
+
     def test_renamed_launcher_reference_blocks_reset_before_installation(self):
         raw = self.set_server(name="renamed")
         for present in (True, False):

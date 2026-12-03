@@ -23,6 +23,7 @@ param(
 $ErrorActionPreference = "Stop"
 $script:ProjectRoots = @()
 $script:ProjectsOnly = -not [string]::IsNullOrWhiteSpace($InitProjects)
+$script:OmpWriter = $null
 $script:OmpRulesPlan = $null
 
 if ($ProjectsRoot -and $InitProjects) {
@@ -530,6 +531,10 @@ function Resolve-InteractiveInputs {
     $script:ProjectsRoot = $InitProjects
   }
   else {
+    if ($Platform -eq "oh-my-pi" -and -not $NoMcp -and -not $DryRun) {
+      $script:OmpWriter = Join-Path $SourceRoot "scripts/sbtd_installer_omp.py"
+      Assert-SourceCompatibility "omp-mcp" @($script:OmpWriter)
+    }
     Update-AgentCliCheck
     if (-not $Action) {
       $script:Action = Select-One "Onboard action:" @("init", "reset")
@@ -798,6 +803,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 2:
+    raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
 name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
@@ -925,7 +932,7 @@ function Configure-OmpStdio {
   $config.mcpServers | Add-Member -MemberType NoteProperty -Name $Name -Value $server -Force
   $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
   $writeArgs = $PythonPrefix + @(
-    "-B", (Join-Path $SourceRoot "scripts/sbtd_installer_omp.py"), $target, $checked[0], $Name, "--powershell"
+    "-B", $script:OmpWriter, $target, $checked[0], $Name, "--powershell"
   )
   ($config | ConvertTo-Json -Depth 20) | & $PythonExe @writeArgs
   if ($LASTEXITCODE -ne 0) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import partial
@@ -538,16 +539,18 @@ def plan_recovery(
 
 
 def _protection_ref(
-    plan_path: Path, step: Mapping[str, Any], before: Mapping[str, Any], target: Path
+    plan_path: Path, step: Mapping[str, Any], before: Mapping[str, Any], target: Path,
+    *, darwin_acl: bool = False,
 ) -> Mapping[str, Any] | None:
     if before["type"] == "absent":
         return None
     destination = plan_path.parent / "protection" / step["step_id"]
-    _prepare_backup_parent(destination, plan_path.parent)
+    _prepare_backup_parent(destination, plan_path.parent, darwin_acl=darwin_acl)
     return backup_reference(
         {"path": str(target), "state": before},
         destination,
         private_root=plan_path.parent,
+        darwin_acl=darwin_acl,
     )
 
 
@@ -598,11 +601,12 @@ def _execute_step(
             _check_stage_publication(target, stage_publication)
             if stage_publication is not None else None
         )
-        protection = _protection_ref(plan_path, step, before, target)
+        followup = manifest["payload"].get("followup") is not None
+        darwin_acl = sys.platform == "darwin" and followup
+        protection = _protection_ref(plan_path, step, before, target, darwin_acl=darwin_acl)
         result["protection_ref"] = protection
         if protection is not None:
             _refresh_followup_retirement(manifest)
-        followup = manifest["payload"].get("followup") is not None
 
         def refresh_bound_write() -> None:
             if followup:
@@ -655,6 +659,7 @@ def _execute_step(
                 expected_live=published,
                 before_withdrawal=refresh,
                 before_publish=before_publish,
+                darwin_private_root=Path(manifest["payload"]["backup_root"]) if darwin_acl else None,
             )
         result["after"] = snapshot(target)
         if result["after"] != step["restore_to"]:

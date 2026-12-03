@@ -803,7 +803,9 @@ def _win32_well_known_sids() -> Iterator[list[Any]]:
             api.LocalFree(sid)
 
 
-def _win32_acl_private(handle: int, me: Any, trusted: list[Any], *, protected: bool = False) -> bool:
+def _win32_acl_private(
+    handle: int, me: Any, trusted: list[Any], *, protected: bool = False, owner_full_control: bool = False,
+) -> bool:
     api = _win32()
     owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     status = api.GetSecurityInfo(
@@ -819,7 +821,7 @@ def _win32_acl_private(handle: int, me: Any, trusted: list[Any], *, protected: b
     try:
         if status != 0:
             return False
-        if protected:
+        if protected or owner_full_control:
             control, revision = ctypes.c_ushort(), ctypes.c_ulong()
             if not (
                 api.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision))
@@ -840,6 +842,8 @@ def _win32_acl_private(handle: int, me: Any, trusted: list[Any], *, protected: b
                 _ACL_SIZE_INFORMATION_CLASS,
             )
         )
+        if owner_full_control and size.AceCount != 1:
+            return False
         for index in range(size.AceCount):
             ace = ctypes.c_void_p()
             _win32_check(api.GetAce(dacl, index, ctypes.byref(ace)))
@@ -847,9 +851,16 @@ def _win32_acl_private(handle: int, me: Any, trusted: list[Any], *, protected: b
             if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
                 return False
             # ACCESS_ALLOWED_ACE: header, access mask, then the SID.
-            sid = ctypes.c_void_p(ace.value + ctypes.sizeof(header) + 4)
+            mask = ace.value + ctypes.sizeof(header)
+            sid = ctypes.c_void_p(mask + 4)
             if not api.IsValidSid(sid):
                 return False
+            if owner_full_control:
+                return (
+                    header.AceFlags == 0
+                    and ctypes.c_uint32.from_address(mask).value == _FILE_ALL_ACCESS
+                    and bool(api.EqualSid(sid, me))
+                )
             if not any(api.EqualSid(sid, candidate) for candidate in (me, *trusted)):
                 return False
         return True
@@ -1131,7 +1142,7 @@ class _HeldDarwinPath(NamedTuple):
 
 @contextlib.contextmanager
 def _open_private_darwin_directory(
-    directory: Path, private_root: Path | _HeldDarwinPath,
+    directory: Path, private_root: Path | _HeldDarwinPath, *, stored_members: bool = False,
 ) -> Iterator[tuple[int, Callable[[], None]]]:
     """Hold the nofollow chain from the exact vault to the operation's parent."""
     if isinstance(private_root, _HeldDarwinPath):
@@ -1157,9 +1168,16 @@ def _open_private_darwin_directory(
         for name in directory.relative_to(root).parts:
             fd = open_directory(name, fd)
 
+        def observe(member: int) -> os.stat_result:
+            if not stored_members:
+                return _prove_private_darwin_directory(member)
+            info = os.fstat(member)
+            _prove_private_darwin_member(member, info)
+            return info
+
         def recheck() -> None:
             try:
-                observations = [_prove_private_darwin_directory(member) for _, _, member in chain]
+                observations = [observe(member) for _, _, member in chain]
                 for (name, parent, _), info in zip(chain, observations):
                     _require_same_observation(info, os.stat(name, dir_fd=parent, follow_symlinks=False))
                 if held is not None:
@@ -1220,7 +1238,7 @@ def _create_private_darwin_file(
     """Create without overwrite; prove the chain and the fd that receives bytes."""
     with _open_private_darwin_directory(path.parent, private_root) as (parent, recheck_parent):
         fd = os.open(
-            path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent,
+            path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent,
         )
         try:
             def recheck() -> None:
@@ -1248,11 +1266,13 @@ def _create_private_darwin_file(
 
 
 @contextlib.contextmanager
-def _open_private_darwin_file(path: Path, private_root: Path) -> Iterator[Any]:
+def _open_private_darwin_file(path: Path, private_root: Path | _HeldDarwinPath) -> Iterator[Any]:
     """Use the same nofollow file descriptor for native privacy and bytes."""
     target = _canonical(path)
     try:
-        with _open_private_darwin_directory(target.parent, private_root) as (parent, recheck):
+        with _open_private_darwin_directory(
+            target.parent, private_root, stored_members=isinstance(private_root, _HeldDarwinPath),
+        ) as (parent, recheck):
             info = _entry_at(parent, target.name)
             if info is None or not stat.S_ISREG(info.st_mode):
                 _fail("privacy-unproven", "private Darwin evidence must be a regular file")
@@ -1260,6 +1280,7 @@ def _open_private_darwin_file(path: Path, private_root: Path) -> Iterator[Any]:
                 _prove_private_darwin_member(fd, info)
                 recheck()
                 yield handle
+                _prove_private_darwin_member(fd, os.fstat(fd))
                 recheck()
     except OSError:
         _fail("privacy-unproven", "the private Darwin file could not be observed safely")
@@ -1421,12 +1442,17 @@ def _apply_metadata(source: Path, target: Path | int, *, preserve_mode: bool = T
 def _copy_file_fresh(
     source: Path, target: Path, *, windows_private: bool = False,
     darwin_private_root: Path | _HeldDarwinPath | None = None, preserve_mode: bool = True,
+    darwin_source: _HeldDarwinPath | None = None,
 ) -> str:
     """Create a streamed copy and return the checksum of bytes we wrote."""
     created = False
     digest = hashlib.sha256()
     try:
-        with open_regular_file(source, "migration file") as source_handle, contextlib.ExitStack() as writer:
+        reader = (
+            open_regular_file(source, "migration file") if darwin_source is None
+            else _open_private_darwin_file(source, darwin_source)
+        )
+        with reader as source_handle, contextlib.ExitStack() as writer:
             recheck = None
             if windows_private:
                 _, descriptor = writer.enter_context(_create_private_windows_file(target))
@@ -1816,6 +1842,7 @@ def _populate_tree(
     preserve_mode: bool = True,
     darwin_private_root: Path | _HeldDarwinPath | None = None,
     darwin_root_identity: os.stat_result | None = None,
+    darwin_source: _HeldDarwinPath | None = None,
 ) -> None:
     """Populate an existing empty target with the complete source tree."""
     entries = _tree_entries(source)
@@ -1837,6 +1864,7 @@ def _populate_tree(
         else:
             checksum = _copy_file_fresh(
                 entry, destination, darwin_private_root=darwin_private_root, preserve_mode=preserve_mode,
+                darwin_source=darwin_source,
             )
             if created is not None:
                 created.append((destination, "file", checksum))
@@ -1956,6 +1984,7 @@ def withdraw_directory_reference(
 
 def discard_withdrawn_directory(
     path: Path, expected: Mapping[str, Any], *, scope: Path, expected_live: os.stat_result | None = None,
+    before_cutover: Callable[[], None] | None = None,
 ) -> None:
     """Dispose of a private stage or set-aside directory, never a live install.
 
@@ -1963,10 +1992,19 @@ def discard_withdrawn_directory(
     so failure restores the same inode, not a new occupant of its path.
     """
     root = _target_in_scope(path, scope)
+    if before_cutover is not None and (
+        expected_live is None or not expected_live.st_ino or not stat.S_ISDIR(expected_live.st_mode)
+    ):
+        _fail("invalid-argument", "guarded directory disposal requires the captured directory identity")
 
     def guard(*, identity_only: bool = False) -> None:
         if expected_live is not None:
             _require_same_observation(expected_live, _lstat(root), identity_only=identity_only)
+
+    def guard_disposal() -> None:
+        assert before_cutover is not None
+        before_cutover()
+        guard(identity_only=True)
 
     guard()
     observed, entries = directory_snapshot(root)
@@ -1991,6 +2029,7 @@ def discard_withdrawn_directory(
         remove_reference(
             root, expected, scope=scope,
             before_withdrawal=functools.partial(guard, identity_only=True) if expected_live is not None else None,
+            before_tree_disposal=guard_disposal if before_cutover is not None else None,
         )
 
 
@@ -2075,18 +2114,25 @@ def _private_sibling(parent: Path, prefix: str, *, darwin_acl: bool = False) -> 
 
 def _stage_tree(
     source: Path, expected: dict[str, Any], parent: Path, *, darwin_stage: _HeldDarwinPath | None = None,
+    darwin_source: _HeldDarwinPath | None = None,
+    observations: list[_DarwinCutoverObservation] | None = None,
 ) -> tuple[Path, list[CreatedEntry]]:
     staging = _private_sibling(parent, ".sbtd-migration-stage-") if darwin_stage is None else darwin_stage.path
     identity = None if darwin_stage is None else os.fstat(darwin_stage.fd)
     created: list[CreatedEntry] = []
     try:
         _populate_tree(
-            source, staging, created, preserve_root_metadata=False, preserve_mode=darwin_stage is None,
-            darwin_private_root=darwin_stage,
+            source, staging, created, preserve_root_metadata=False,
+            preserve_mode=darwin_stage is None or darwin_source is not None,
+            darwin_private_root=darwin_stage, darwin_source=darwin_source,
         )
         if darwin_stage is not None:
             darwin_stage.recheck()
-        if snapshot(staging) != expected:
+        observed = (
+            snapshot(staging) if observations is None else
+            _snapshot_darwin_observed(staging, private_root=staging.parent, observations=observations)
+        )
+        if observed != expected:
             _fail(
                 "preservation-failed",
                 "complete staged directory differs from its approved image",
@@ -2098,11 +2144,77 @@ def _stage_tree(
     return staging, created
 
 
+@contextlib.contextmanager
+def _stage_darwin_tree(
+    source: _DarwinCutoverObservation, state: dict[str, Any], parent: Path,
+) -> Iterator[tuple[Path, list[CreatedEntry], os.stat_result, Callable[[bool], None], Callable[[Path], None]]]:
+    """Stage a generic tree with Darwin privacy, without native metadata replay."""
+    holder_path = _private_sibling(parent, ".sbtd-migration-stage-", darwin_acl=True)
+    holder_identity = holder_path.lstat()
+    retain_holder = False
+    try:
+        with _hold_private_darwin_directory(holder_path, holder_identity, holder_path) as holder:
+            staging = holder_path / "original"
+            stage_identity = _mkdir_private_darwin(staging, holder)
+            with _hold_private_darwin_directory(staging, stage_identity, holder) as candidate:
+                assert source.private_root is not None
+                observations: list[_DarwinCutoverObservation] = []
+                with _open_private_darwin_directory(source.path.parent, source.private_root) as (src_parent, check_parent):
+                    def check_source_root() -> None:
+                        _require_same_observation(source.root, _entry_at(src_parent, source.path.name))
+                        check_parent()
+
+                    with _open_observed_at(src_parent, source.path.name, source.root) as src_fd:
+                        _prove_private_darwin_member(src_fd, source.root)
+                        staging, created = _stage_tree(
+                            source.path, state, holder_path, darwin_stage=candidate,
+                            darwin_source=_HeldDarwinPath(source.path, src_fd, check_source_root),
+                            observations=observations,
+                        )
+                staged, = observations
+
+                def prepare_publish(restore_root_mode: bool) -> None:
+                    source.recheck()
+                    candidate.recheck()
+                    _require_same_observation(staged.root, os.fstat(candidate.fd))
+                    # An absent install adopts the original root metadata. A
+                    # generic replacement keeps the reserved writable mode.
+                    if restore_root_mode:
+                        os.utime(candidate.fd, ns=(source.root.st_atime_ns, source.root.st_mtime_ns))
+                    if restore_root_mode or not source.root.st_mode & stat.S_IWUSR:
+                        os.fchmod(candidate.fd, stat.S_IMODE(source.root.st_mode))
+                    staged._replace(root=os.fstat(candidate.fd)).recheck()
+                    holder.recheck()
+
+                def verify_published(target: Path) -> None:
+                    info = os.fstat(candidate.fd)
+                    _require_same_observation(info, _lstat(_canonical(target)))
+                    _prove_private_darwin_member(candidate.fd, info)
+
+                    def prove_member(fd: int, relative: str, member: os.stat_result) -> None:
+                        _prove_private_darwin_member(fd, member)
+
+                    checksum, _ = _scan_directory(candidate.fd, member=prove_member)
+                    if checksum != state["checksum"]:
+                        _fail("preservation-failed", "published directory differs from the verified stage", exit_code=3)
+                    _require_same_observation(info, os.fstat(candidate.fd))
+                    _require_same_observation(info, _lstat(_canonical(target)))
+
+                yield staging, created, stage_identity, prepare_publish, verify_published
+    except RetainedObjectError:
+        retain_holder = True
+        raise
+    finally:
+        if not retain_holder:
+            _release_removal_holder(holder_path, holder_identity)
+
+
 def _capture_and_remove_file(
     target: Path, before: Mapping[str, Any], *, holder: Path | None = None,
     expected_posix_identity: os.stat_result | None = None,
     expected_live: os.stat_result | None = None,
     check_captured: Callable[[Path, os.stat_result], bool] | None = None,
+    before_cutover: Callable[[], None] | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
     """Capture the name before verification so a public-name swap is retained."""
@@ -2116,6 +2228,7 @@ def _capture_and_remove_file(
     own_holder = holder is None
     if holder is None:
         holder = _private_sibling(target.parent, ".sbtd-migration-held-")
+    holder_identity = holder.lstat() if before_cutover is not None else None
     held = holder / "original"
     if _lstat(held) is not None:
         raise RetainedObjectError(holder)
@@ -2177,18 +2290,48 @@ def _capture_and_remove_file(
             "foreign-content-conflict",
             "a replacement was restored without deleting its content",
         )
+    if before_cutover is not None:
+        try:
+            before_cutover()
+            _require_same_observation(held_info, _lstat(_canonical(held)))
+            _require_same_observation(None, _lstat(_canonical(target)))
+        except (ContractError, OSError) as error:
+            try:
+                _require_same_observation(held_info, _lstat(_canonical(held)), identity_only=True)
+                rename_entry_exclusive(held, _canonical(target))
+            except (ContractError, OSError):
+                raise RetainedObjectError(held) from error
+            try:
+                _require_same_observation(held_info, _lstat(_canonical(target)), identity_only=True)
+                if own_holder:
+                    assert holder_identity is not None
+                    _release_removal_holder(holder, holder_identity)
+            except (ContractError, OSError):
+                raise RetainedObjectError(target, holder) from error
+            raise
     try:
         if on_commit is not None:
             on_commit()
-        if expected_live is not None:
+            # Saving the witness can itself take time. On a late refusal, keep
+            # the captured file and do not retract a witnessed withdrawal.
+            if before_cutover is not None:
+                before_cutover()
+        if before_cutover is not None:
+            _require_same_observation(None, _lstat(_canonical(target)))
+            _require_same_observation(held_info, _lstat(_canonical(held)))
+        elif expected_live is not None:
             _require_same_observation(held_info, _lstat(held))
         held.unlink()
-        if own_holder:
+        if own_holder and holder_identity is None:
             holder.rmdir()
     except (ContractError, OSError) as error:
+        if before_cutover is not None:
+            raise RetainedObjectError(held) from error
         if on_commit is not None or expected_live is not None:
             raise RetainedObjectError(holder) from error
         raise
+    if own_holder and holder_identity is not None:
+        _release_removal_holder(holder, holder_identity)
 
 
 def _add_note(error: BaseException, note: str) -> None:
@@ -2214,7 +2357,8 @@ def _release_removal_holder(holder: Path, identity: os.stat_result) -> None:
 
 def _capture_and_remove_plain_linux_file(
     target: Path, before: Mapping[str, Any], info: os.stat_result, *,
-    holder: Path | None = None, on_commit: Callable[[], None] | None = None,
+    holder: Path | None = None, before_cutover: Callable[[], None] | None = None,
+    on_commit: Callable[[], None] | None = None,
 ) -> None:
     _require_plain_linux_file_acl(target, info)
 
@@ -2223,7 +2367,8 @@ def _capture_and_remove_plain_linux_file(
         return _hash_file(held) == before["checksum"]
 
     _capture_and_remove_file(
-        target, before, holder=holder, expected_live=info, check_captured=check_captured, on_commit=on_commit,
+        target, before, holder=holder, expected_live=info, check_captured=check_captured,
+        before_cutover=before_cutover, on_commit=on_commit,
     )
 
 
@@ -2231,8 +2376,8 @@ def _remove_directory_files(
     target: Path, entries: list[dict[str, Any]], posix_tree: Mapping[str, list[int]] | None,
     posix_provenance: Mapping[str, str] | None,
     posix_identities: Mapping[str, str] | None,
-    *, require_plain_linux_acl: bool = False,
-) -> None:
+    *, require_plain_linux_acl: bool = False, before_cutover: Callable[[], None] | None = None,
+) -> bool:
     # Reuse only a same-parent, same-operation holder. ACLs are checked afresh
     # before every capture; no privacy result survives across files or calls.
     holder: Path | None = None
@@ -2278,9 +2423,13 @@ def _remove_directory_files(
             if require_plain_linux_acl:
                 if info is None:
                     info = member.lstat()
-                _capture_and_remove_plain_linux_file(member, state, info, holder=holder)
+                _capture_and_remove_plain_linux_file(member, state, info, holder=holder, before_cutover=before_cutover)
             elif posix_provenance is None:
-                _capture_and_remove_file(member, state, holder=holder, expected_posix_identity=info)
+                if before_cutover is not None and info is None:
+                    info = member.lstat()
+                _capture_and_remove_file(
+                    member, state, holder=holder, expected_posix_identity=info, before_cutover=before_cutover,
+                )
             else:
                 assert info is not None
                 mark = posix_provenance.get(entry["path"])
@@ -2292,7 +2441,9 @@ def _remove_directory_files(
 
                 _capture_and_remove_file(
                     member, state, holder=holder, expected_posix_identity=info, check_captured=check_captured,
+                    before_cutover=before_cutover,
                 )
+            before_cutover = None
     except RetainedObjectError:
         # Preserve the primary retained path (possibly holder/original) and
         # its evidence instead of replacing it with a failed rmdir diagnostic.
@@ -2323,6 +2474,7 @@ def _remove_directory_files(
         if holder is not None:
             assert identity is not None
             _release_removal_holder(holder, identity)
+    return bool(files)
 
 
 def _check_posix_identity(
@@ -2353,18 +2505,30 @@ def remove_reference(
     expected_darwin_provenance: tuple[str | None] | None = None,
     require_plain_linux_acl: bool = False,
     before_withdrawal: Callable[[], None] | None = None,
+    before_cutover: Callable[[], None] | None = None,
+    before_tree_disposal: Callable[[], None] | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
     """Remove only the captured entries; concurrent additions are retained.
 
     Callers preserve the original first. The read-only ``before_withdrawal``
     guard runs after validation and before withdrawal.
+    For an identity-bound file, ``before_cutover`` rechecks durable evidence
+    after the final bytes check and before disposal. On POSIX it also runs
+    before ``on_commit`` so a refused withdrawal can still be restored.
+    A withdrawn tree runs ``before_tree_disposal`` before its first irreversible removal.
     A file's ``on_commit`` runs only after its verified withdrawal.
     This is a single-controller operation, not a cross-process transaction:
     partial removal is reported, never hidden.
     """
     target = _target_in_scope(path, scope)
     before = _expect_state(expected)
+    if before_cutover is not None and (
+        before["type"] != "file" or expected_posix_identity is None and expected_windows_identity is None
+    ):
+        _fail("invalid-argument", "a durable cutover guard requires an identity-bound file")
+    if before_tree_disposal is not None and (before["type"] != "directory" or before_withdrawal is None):
+        _fail("invalid-argument", "a tree disposal guard requires a guarded directory withdrawal")
     if on_commit is not None and before["type"] != "file":
         _fail("invalid-argument", "a removal witness requires an existing file")
     _check_posix_identity(expected_posix_identity, before, single_link=True)
@@ -2404,7 +2568,7 @@ def remove_reference(
         _check_windows_mode(expected_windows_mode)
         _remove_windows_file(
             target, before["checksum"], expected_windows_digest, expected_windows_mode, expected_windows_identity,
-            before_withdrawal=before_withdrawal,
+            before_withdrawal=before_withdrawal, before_cutover=before_cutover,
         )
         if on_commit is not None:
             on_commit()
@@ -2444,7 +2608,9 @@ def remove_reference(
                 assert expected_posix_identity is not None
                 if expected_live is not None:
                     _require_same_observation(expected_live, expected_posix_identity)
-                _capture_and_remove_plain_linux_file(target, before, expected_posix_identity, on_commit=on_commit)
+                _capture_and_remove_plain_linux_file(
+                    target, before, expected_posix_identity, before_cutover=before_cutover, on_commit=on_commit,
+                )
             elif expected_darwin_provenance is not None:
                 assert expected_posix_identity is not None
                 mark, = expected_darwin_provenance
@@ -2454,20 +2620,22 @@ def remove_reference(
                     target, before, expected_posix_identity=expected_posix_identity,
                     expected_live=expected_live,
                     check_captured=lambda held, info: _darwin_member_provenance(held, info, checksum=before["checksum"]) == mark,
-                    on_commit=on_commit,
+                    before_cutover=before_cutover, on_commit=on_commit,
                 )
             else:
                 _capture_and_remove_file(
                     target, before, expected_posix_identity=expected_posix_identity,
-                    expected_live=expected_live, on_commit=on_commit,
+                    expected_live=expected_live, before_cutover=before_cutover, on_commit=on_commit,
                 )
             return
         if expected_posix_tree_identities is not None:
             _check_darwin_tree_member_identity(target.lstat(), expected_posix_tree_identities, ".")
-        _remove_directory_files(
+        removed_files = _remove_directory_files(
             target, entries, expected_posix_tree_permissions, expected_posix_tree_provenance, expected_posix_tree_identities,
-            require_plain_linux_acl=require_plain_linux_acl,
+            require_plain_linux_acl=require_plain_linux_acl, before_cutover=before_tree_disposal,
         )
+        if removed_files:
+            before_tree_disposal = None
         directories = sorted(
             (entry for entry in entries if entry["type"] == "directory"),
             key=lambda entry: len(Path(entry["path"]).parts),
@@ -2487,9 +2655,12 @@ def remove_reference(
                 and _posix_metadata(info) != expected_posix_tree_permissions[entry["path"]]
             ):
                 _fail("state-conflict", "a directory member changed permissions before removal")
+            if require_plain_linux_acl:
+                _require_plain_linux_entry_acl(member, info, directory=True)
+            if before_tree_disposal is not None:
+                before_tree_disposal()
+                before_tree_disposal = None
             if expected_posix_tree_provenance is None:
-                if require_plain_linux_acl:
-                    _require_plain_linux_entry_acl(member, info, directory=True)
                 member.rmdir()
             else:
                 _remove_darwin_directory(member, info, expected_posix_tree_provenance.get(entry["path"]))
@@ -2498,9 +2669,11 @@ def remove_reference(
             _check_darwin_tree_member_identity(info, expected_posix_tree_identities, ".")
             if expected_posix_tree_permissions is not None and _posix_metadata(info) != expected_posix_tree_permissions["."]:
                 _fail("state-conflict", "directory permissions changed before removal")
+        if require_plain_linux_acl:
+            _require_plain_linux_entry_acl(target, info, directory=True)
+        if before_tree_disposal is not None:
+            before_tree_disposal()
         if expected_posix_tree_provenance is None:
-            if require_plain_linux_acl:
-                _require_plain_linux_entry_acl(target, info, directory=True)
             target.rmdir()
         else:
             _remove_darwin_directory(target, info, expected_posix_tree_provenance.get("."))
@@ -2533,123 +2706,144 @@ def _replace_directory(
     before_withdrawal: Callable[[], None] | None = None,
     before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
+    recheck_backup: Callable[[], None] | None = None,
+    darwin_source: _DarwinCutoverObservation | None = None,
 ) -> None:
     """Controlled directory replacement behind an already verified backup.
 
     The complete candidate is staged in the target's parent and read back
     first, the before-state is re-verified, and only then is the original
-    set aside and the candidate moved in. Failure before the swap keeps the
-    original; failure during the swap restores it; anything unrecoverable
-    is reported as partial with the original surviving in the verified
-    backup. No cross-process compare-and-swap is claimed.
+    set aside and the candidate moved in. A refused backup check leaves the
+    original live or held intact for reconciliation. Tree disposal is not
+    atomic against uncoordinated writers.
     """
     parent = destination.parent
     retired = (
         _retired_sibling(destination, retired_path)
         if retired_path is not None else _fresh_sibling(parent, ".sbtd-migration-retired-")
     )
-    staging, created = _stage_tree(source, source_state, parent)
-    try:
-        mode = stat.S_IMODE(source.lstat().st_mode)
-        staged_identity = staging.lstat()
-        if snapshot(destination) != before:
+    if recheck_backup is not None and expected_live is None:
+        expected_live = destination.lstat()
+    stage = (
+        contextlib.nullcontext((*_stage_tree(source, source_state, parent), None, None, None))
+        if darwin_source is None else _stage_darwin_tree(darwin_source, source_state, parent)
+    )
+    with stage as (staging, created, staged_identity, prepare_publish, verify_published):
+        remove_stage = functools.partial(_remove_staging, staging, created, expected_identity=staged_identity)
+        try:
+            mode = None
+            if darwin_source is None:
+                mode = stat.S_IMODE(source.lstat().st_mode)
+                staged_identity = staging.lstat()
+            if snapshot(destination) != before:
+                _fail(
+                    "state-conflict",
+                    "install target changed while the replacement was staged",
+                )
+            if before_withdrawal is not None:
+                before_withdrawal()
+            if recheck_backup is not None:
+                recheck_backup()
+            if expected_live is not None:
+                _require_same_observation(expected_live, _lstat(destination))
+        except (ContractError, OSError, RuntimeError):
+            remove_stage()
+            raise
+        try:
+            rename_directory_exclusive(destination, retired)
+        except FileExistsError as exc:
+            remove_stage()
+            raise RetainedObjectError(retired) from exc
+        except OSError:
+            remove_stage()
             _fail(
-                "state-conflict",
-                "install target changed while the replacement was staged",
+                "write-failed",
+                "directory replacement could not set the original aside; the original was preserved",
             )
-        if before_withdrawal is not None:
-            before_withdrawal()
-        if expected_live is not None:
-            _require_same_observation(expected_live, _lstat(destination))
-    except (ContractError, OSError, RuntimeError):
-        _remove_staging(staging, created)
-        raise
-    try:
-        rename_directory_exclusive(destination, retired)
-    except FileExistsError as exc:
-        _remove_staging(staging, created)
-        raise RetainedObjectError(retired) from exc
-    except OSError:
-        _remove_staging(staging, created)
-        _fail(
-            "write-failed",
-            "directory replacement could not set the original aside; the original was preserved",
-        )
-    captured = None
-    try:
-        if expected_live is not None:
-            captured = _lstat(retired)
-            _require_same_observation(expected_live, captured, identity_only=True)
-        if snapshot(retired) != before:
-            _fail(
-                "foreign-content-conflict",
-                "the set-aside original changed during replacement",
-            )
-        if captured is not None:
-            _require_same_observation(captured, _lstat(retired))
-        if before_publish is not None:
-            before_publish()
-    except (ContractError, OSError, RuntimeError):
-        if _lstat(destination) is None:
+        captured = None
+        try:
+            if expected_live is not None:
+                captured = _lstat(retired)
+                _require_same_observation(expected_live, captured, identity_only=True)
+            if snapshot(retired) != before:
+                _fail(
+                    "foreign-content-conflict",
+                    "the set-aside original changed during replacement",
+                )
+            if captured is not None:
+                _require_same_observation(captured, _lstat(retired))
+            if before_publish is not None:
+                before_publish()
+            if prepare_publish is not None:
+                prepare_publish(restore_root_mode)
+        except (ContractError, OSError, RuntimeError):
+            if _lstat(destination) is None:
+                try:
+                    rename_directory_exclusive(retired, destination)
+                except OSError:
+                    raise RetainedObjectError(retired) from None
+            remove_stage()
+            if _lstat(retired) is not None:
+                raise RetainedObjectError(retired) from None
+            raise
+        try:
+            rename_directory_exclusive(staging, destination)
+        except OSError:
+            if _lstat(destination) is not None:
+                raise RetainedObjectError(retired, staging, destination) from None
             try:
                 rename_directory_exclusive(retired, destination)
             except OSError:
                 raise RetainedObjectError(retired) from None
-        _remove_staging(staging, created)
-        if _lstat(retired) is not None:
-            raise RetainedObjectError(retired) from None
-        raise
-    try:
-        rename_directory_exclusive(staging, destination)
-    except OSError:
-        if _lstat(destination) is not None:
-            raise RetainedObjectError(retired, staging, destination) from None
-        try:
-            rename_directory_exclusive(retired, destination)
-        except OSError:
-            raise RetainedObjectError(retired) from None
-        _remove_staging(staging, created)
-        _fail(
-            "write-failed",
-            "directory replacement failed before commit; the original was restored",
-        )
-    if snapshot(destination) != source_state:
-        damaged: Path | None = None
-        try:
-            damaged = _fresh_sibling(parent, ".sbtd-migration-damaged-")
-            rename_directory_exclusive(destination, damaged)
-            rename_directory_exclusive(retired, destination)
-        except OSError:
-            retained = [retired, destination]
-            if damaged is not None:
-                retained.append(damaged)
-            raise RetainedObjectError(*retained) from None
-        raise RetainedObjectError(damaged)
-    # Only the verified new inode takes the backup's mode on restore.
-    if os.name == "posix" and (restore_root_mode or not mode & stat.S_IWUSR):
-        try:
-            fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            remove_stage()
+            _fail(
+                "write-failed",
+                "directory replacement failed before commit; the original was restored",
+            )
+        if verify_published is not None:
             try:
-                if not os.path.samestat(staged_identity, os.fstat(fd)):
-                    raise RetainedObjectError(retired, destination)
-                os.fchmod(fd, mode)
-            finally:
-                os.close(fd)
-        except OSError as exc:
-            raise RetainedObjectError(retired, destination) from exc
-    if on_commit is not None:
+                verify_published(destination)
+            except (ContractError, OSError, RuntimeError) as error:
+                raise RetainedObjectError(retired, destination) from error
+        elif snapshot(destination) != source_state:
+            damaged: Path | None = None
+            try:
+                damaged = _fresh_sibling(parent, ".sbtd-migration-damaged-")
+                rename_directory_exclusive(destination, damaged)
+                rename_directory_exclusive(retired, destination)
+            except OSError:
+                retained = [retired, destination]
+                if damaged is not None:
+                    retained.append(damaged)
+                raise RetainedObjectError(*retained) from None
+            raise RetainedObjectError(damaged)
+        # Only the verified new inode takes the backup's mode on restore.
+        if mode is not None and os.name == "posix" and (restore_root_mode or not mode & stat.S_IWUSR):
+            try:
+                fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if not os.path.samestat(staged_identity, os.fstat(fd)):
+                        raise RetainedObjectError(retired, destination)
+                    os.fchmod(fd, mode)
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                raise RetainedObjectError(retired, destination) from exc
+        if on_commit is not None:
+            try:
+                _report_publication(destination, staged_identity, on_commit)
+            except (ContractError, OSError, RuntimeError) as error:
+                raise RetainedObjectError(retired, destination) from error
+        # Recheck and remove only the captured old entries. A changed set-aside
+        # tree is retained and reported; recursive deletion would erase new work.
         try:
-            _report_publication(destination, staged_identity, on_commit)
-        except (ContractError, OSError, RuntimeError) as error:
-            raise RetainedObjectError(retired, destination) from error
-    # Recheck and remove only the captured old entries. A changed set-aside
-    # tree is retained and reported; recursive deletion would erase new work.
-    try:
-        discard_withdrawn_directory(retired, before, scope=parent, expected_live=captured)
-    except (ContractError, OSError) as error:
-        if isinstance(error, RetainedObjectError):
-            raise
-        raise RetainedObjectError(retired) from None
+            discard_withdrawn_directory(
+                retired, before, scope=parent, expected_live=captured, before_cutover=recheck_backup,
+            )
+        except (ContractError, OSError) as error:
+            if isinstance(error, RetainedObjectError):
+                raise
+            raise RetainedObjectError(retired) from None
 
 
 # ---------------------------------------------------------------------------
@@ -2742,8 +2936,22 @@ def _stage(
     return temporary
 
 
-def _stage_copy(source: Path, parent: Path) -> str:
+def _stage_copy(
+    source: Path, parent: Path, *, darwin_stage: _HeldDarwinPath | None = None,
+    darwin_private_root: Path | None = None,
+) -> str:
     """Stream one verified source file into a same-directory staging file."""
+    if darwin_stage is not None:
+        assert darwin_private_root is not None
+        with (
+            _open_private_darwin_file(source, darwin_private_root) as reader,
+            os.fdopen(darwin_stage.fd, "wb", buffering=0, closefd=False) as writer,
+        ):
+            while chunk := reader.read(_CHUNK):
+                darwin_stage.recheck()
+                if writer.write(chunk) != len(chunk):
+                    _fail("write-failed", "copy did not accept the complete chunk")
+        return str(darwin_stage.path)
     temporary: str | None = None
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".sbtd-migration-", dir=parent)
@@ -2764,6 +2972,20 @@ def _stage_copy(source: Path, parent: Path) -> str:
             _unlink_quiet(Path(temporary))
         _fail("write-failed", "staged write cannot be prepared")
     return temporary  # type: ignore[return-value]
+
+
+def _require_windows_checkpoint_candidate(handle: int, fd: int) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1:
+        _fail("state-conflict", "the Windows checkpoint candidate is not a single-link regular file")
+    try:
+        with _retirement_permissions._current_user_sid() as user:
+            # Privacy alone would also allow a DACL that prevents the next read.
+            if _win32_acl_private(handle, user, [], owner_full_control=True):
+                return
+    except (ContractError,) + _WIN32_FAILURES:
+        pass
+    _fail("privacy-unproven", "the Windows checkpoint candidate is no longer proven private and readable")
 
 
 def _save_private_windows_file(
@@ -2801,6 +3023,7 @@ def _save_private_windows_file(
                 _fail("state-conflict", "the private Windows write target changed")
             checksum = _bytes_checksum(payload)
             stage = destination.with_name(".sbtd-migration-" + secrets.token_hex(16))
+            post_publish_error: BaseException | None = None
             with _create_private_windows_file(stage) as (handle, fd):
                 with os.fdopen(fd, "wb", closefd=False) as stream:
                     if stream.write(payload) != len(payload):
@@ -2821,6 +3044,8 @@ def _save_private_windows_file(
                     permissions._rename_handle(original[0], held)
                     withdrawn = held
                 try:
+                    if expected is not None:
+                        _require_windows_checkpoint_candidate(handle, fd)
                     permissions._rename_handle(handle, destination)
                 except BaseException:
                     if original is not None:
@@ -2831,12 +3056,23 @@ def _save_private_windows_file(
                         else:
                             withdrawn = None
                     raise
-            # Once published, candidate cleanup must not run on disposal failure.
-            if original is not None:
-                if not _private_windows_file_acl_proven(original[0]):
-                    _fail("privacy-unproven", "the withdrawn Windows original is no longer proven private")
-                permissions._delete_handle(original[0], read_only=False)
-                withdrawn = None
+                if original is not None:
+                    try:
+                        if not _private_windows_file_acl_proven(original[0]):
+                            _fail("privacy-unproven", "the withdrawn Windows original is no longer proven private")
+                        # Zero desired access leaves the candidate's exclusive share mode intact.
+                        published = Path(permissions._native_path(_canonical(destination)))
+                        with _win32_open_entry(published, 0, directory=False) as (named, _):
+                            if permissions._file_identity(named) != permissions._file_identity(handle):
+                                _fail("state-conflict", "the published Windows checkpoint does not name the candidate")
+                            _require_windows_checkpoint_candidate(handle, fd)
+                            permissions._delete_handle(original[0], read_only=False)
+                            withdrawn = None
+                    except BaseException as error:
+                        # Leave the public name alone. The original blocks reads and retries until reconciled.
+                        post_publish_error = error
+            if post_publish_error is not None:
+                raise post_publish_error
     except BaseException as error:
         if withdrawn is not None:
             retained = _RetainedWindowsJournalError(withdrawn)
@@ -2906,6 +3142,7 @@ def _windows_replay_stage(
     expected_identity: str | None = None,
     expected_mode: int | None = None,
     before_publish: Callable[[], None] | None = None,
+    before_cutover: Callable[[], None] | None = None,
     on_commit: Callable[[str], None] | None = None,
 ) -> None:
     if before is None and content:
@@ -2975,6 +3212,14 @@ def _windows_replay_stage(
                         guard = contextlib.nullcontext()
                     with guard as original:
                         try:
+                            if before_cutover is not None:
+                                try:
+                                    before_cutover()
+                                except OSError as error:
+                                    guard_failure = error
+                                    raise
+                                assert original is not None and expected_identity is not None and expected_mode is not None
+                                _require_windows_original(*original, expected_identity, expected_mode, raw)
                             if original is not None and permissions._capture_file_permissions(handle) != raw:
                                 _fail("state-conflict", "staged Windows file permissions changed while verifying the original")
                             permissions._rename_handle(handle, _canonical(destination))
@@ -3009,6 +3254,10 @@ def _windows_replay_stage(
                             retained.remove(destination)
                         if original is not None:
                             live, live_fd = original
+                            if before_cutover is not None:
+                                before_cutover()
+                                if permissions._capture_file_permissions(handle) != raw:
+                                    _fail("state-conflict", "published Windows file permissions changed before original disposal")
                             # Share modes do not block metadata-only access.
                             _require_windows_original(live, live_fd, expected_identity, expected_mode, raw)
                             permissions._delete_handle(live, read_only=not expected_mode & stat.S_IWUSR)
@@ -3310,6 +3559,7 @@ def _restore_posix_directory(
 def _remove_windows_file(
     target: Path, checksum: str, expected_digest: str, expected_mode: int, expected_identity: str,
     *, before_withdrawal: Callable[[], None] | None = None,
+    before_cutover: Callable[[], None] | None = None,
 ) -> None:
     permissions = _retirement_permissions
     raw = permissions.capture(target)
@@ -3324,12 +3574,25 @@ def _remove_windows_file(
         try:
             if _windows_handle_checksum(fd) != checksum:
                 _fail("state-conflict", "retirement file bytes changed before Windows removal")
+            if before_cutover is not None:
+                before_cutover()
             _require_windows_original(handle, fd, expected_identity, expected_mode, raw)
             permissions._delete_handle(handle, read_only=not expected_mode & stat.S_IWUSR)
         except OSError:
             _fail("write-failed", "the verified Windows file could not be removed")
     if snapshot(target) != _ABSENT:
         _fail("preservation-failed", "Windows removal did not leave the target absent", exit_code=3)
+
+
+def _verify_darwin_copy(fd: int, expected_checksum: str) -> os.stat_result:
+    info = os.fstat(fd)
+    _prove_private_darwin_member(fd, info)
+    os.lseek(fd, 0, os.SEEK_SET)
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        if _hash_stream(stream) != expected_checksum:
+            _fail("preservation-failed", "Darwin staged copy differs from its approved bytes", exit_code=3)
+    _require_same_observation(info, os.fstat(fd))
+    return info
 
 
 def _commit_staged(
@@ -3346,6 +3609,7 @@ def _commit_staged(
     expected_darwin_provenance: tuple[str | None] | None = None,
     require_plain_linux_acl: bool = False,
     before_publish: Callable[[], None] | None = None,
+    before_cutover: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
     darwin_stage: tuple[_HeldDarwinPath, _HeldDarwinPath] | None = None,
 ) -> None:
@@ -3357,10 +3621,11 @@ def _commit_staged(
     """
     pending: str | None = temporary
     darwin_holder, darwin_file = darwin_stage if darwin_stage is not None else (None, None)
+    mode_only_darwin = darwin_file is not None and staged_owner is None and staged_mode is not None
     try:
         if darwin_file is not None:
             darwin_file.recheck()
-        if expected_darwin_provenance is None and _hash_file(Path(pending)) != expected_checksum:
+        if not mode_only_darwin and expected_darwin_provenance is None and _hash_file(Path(pending)) != expected_checksum:
             _fail(
                 "preservation-failed",
                 "staged candidate differs from its approved bytes; no publication occurred",
@@ -3394,7 +3659,7 @@ def _commit_staged(
         staged_identity = (
             _lstat(Path(pending))
             if on_commit is not None or expected_darwin_provenance is not None or require_plain_linux_acl
-            else None
+            or before_cutover is not None else None
         )
         if expected_darwin_provenance is not None:
             mark, = expected_darwin_provenance
@@ -3436,14 +3701,36 @@ def _commit_staged(
                     _replay_posix_metadata(
                         fd, [*staged_owner, stat.S_IFREG | staged_mode], before_mode=darwin_file.recheck,
                     )
-                staged_identity = os.fstat(fd)
+                elif mode_only_darwin:
+                    assert staged_mode is not None
+                    os.fchmod(fd, staged_mode)
+                    if stat.S_IMODE(os.fstat(fd).st_mode) != staged_mode:
+                        _fail("preservation-failed", "Darwin staged copy mode differs from its original", exit_code=3)
+                staged_identity = _verify_darwin_copy(fd, expected_checksum) if mode_only_darwin else os.fstat(fd)
                 os.fsync(fd)
+                if before_cutover is not None:
+                    before_cutover()
                 _prove_private_darwin_member(fd, os.fstat(fd))
                 _require_same_observation(staged_identity, _entry_at(darwin_holder.fd, darwin_file.path.name))
                 if expected_posix_identity is not None:
                     _require_same_observation(expected_posix_identity, _lstat(target))
+                if expected_live is not None:
+                    _require_same_observation(expected_live, _lstat(_canonical(target)))
                 darwin_holder.recheck()
-            if absent:
+            elif before_cutover is not None:
+                before_cutover()
+                # The durable evidence check may read another file. Bind the
+                # final names to the observations whose bytes we just proved.
+                _require_same_observation(staged_identity, _lstat(_canonical(Path(pending))))
+                _require_same_observation(expected_posix_identity, _lstat(_canonical(target)))
+            if mode_only_darwin:
+                assert darwin_file is not None and darwin_holder is not None
+                if absent:
+                    os.link(darwin_file.path.name, target, src_dir_fd=darwin_holder.fd, follow_symlinks=False)
+                else:
+                    os.replace(darwin_file.path.name, target, src_dir_fd=darwin_holder.fd)
+                    pending = None
+            elif absent:
                 os.link(pending, target)
             else:
                 os.replace(pending, target)
@@ -3476,6 +3763,18 @@ def _commit_staged(
             assert published is not None
             if published.st_nlink != 1 or _darwin_member_provenance(target, published, checksum=expected_checksum) != mark:
                 _fail("preservation-failed", "the committed file differs from the staged Darwin provenance", exit_code=3)
+        except (ContractError, OSError) as error:
+            raise RetainedObjectError(target) from error
+    elif mode_only_darwin:
+        assert darwin_file is not None and staged_mode is not None
+        try:
+            published = _lstat(_canonical(target))
+            _require_same_observation(staged_identity, published, identity_only=True)
+            observed = _verify_darwin_copy(darwin_file.fd, expected_checksum)
+            _require_same_observation(published, observed)
+            _require_same_observation(observed, _lstat(target))
+            if stat.S_IMODE(observed.st_mode) != staged_mode:
+                _fail("preservation-failed", "published Darwin copy mode differs from its original", exit_code=3)
         except (ContractError, OSError) as error:
             raise RetainedObjectError(target) from error
     elif _hash_file(target) != expected_checksum:
@@ -3608,6 +3907,7 @@ def write_file(
     expected_windows_mode: int | None = None,
     windows_mode: int | None = None,
     before_publish: Callable[[], None] | None = None,
+    before_cutover: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result | str], None] | None = None,
 ) -> None:
     """Write one file inside ``scope`` against its expected before-state.
@@ -3619,6 +3919,9 @@ def write_file(
     owner and group explicitly; the staging directory is not evidence.
     A read-only ``before_publish`` guard runs after staging and before the
     final target checks and publication.
+    For an identity-bound file, ``before_cutover`` rechecks durable evidence
+    after final byte verification. Windows also calls it after readback and
+    the witness, before disposing of the held original.
     ``on_commit`` receives the verified published object's stat, or its
     native file ID for Windows permission replay, before original disposal.
     """
@@ -3628,6 +3931,10 @@ def write_file(
     before = _expect_state(expected)
     if before["type"] == "directory":
         _fail("invalid-argument", "write_file cannot replace a directory")
+    if before_cutover is not None and (
+        before["type"] != "file" or expected_posix_identity is None and expected_windows_identity is None
+    ):
+        _fail("invalid-argument", "a durable cutover guard requires an identity-bound file")
     _check_posix_identity(expected_posix_identity, before)
     if expected_darwin_provenance is not None and (
         sys.platform != "darwin" or before["type"] == "file" and expected_posix_identity is None
@@ -3658,7 +3965,7 @@ def write_file(
         _windows_replay_stage(
             target, payload, windows_permissions, windows_mode, before=before,
             expected_identity=expected_windows_identity, expected_mode=expected_windows_mode,
-            before_publish=before_publish, on_commit=on_commit,
+            before_publish=before_publish, before_cutover=before_cutover, on_commit=on_commit,
         )
         return
     mode = None
@@ -3706,7 +4013,7 @@ def write_file(
                     expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
                     expected_darwin_provenance=expected_darwin_provenance,
                     require_plain_linux_acl=require_plain_linux_acl, darwin_stage=darwin_stage,
-                    before_publish=before_publish, on_commit=on_commit,
+                    before_publish=before_publish, before_cutover=before_cutover, on_commit=on_commit,
                 )
         finally:
             _release_removal_holder(holder, identity)
@@ -3760,6 +4067,8 @@ def install_reference(
     preserve_existing_mode: bool = False,
     before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
+    darwin_private_root: Path | None = None,
+    recheck_backup: Callable[[], None] | None = None,
 ) -> None:
     """Install one verified source file or directory at ``target``.
 
@@ -3782,16 +4091,27 @@ def install_reference(
     ``on_commit`` receives the verified published object's stat after
     readback, before disposal of any directory stage or set-aside original.
     ``expected_live`` binds replacement to the caller's validated live object.
+    For replacement, ``recheck_backup`` rechecks the exact backup just before
+    withdrawal and again before the first irreversible disposal.
+    Darwin followup recovery supplies ``darwin_private_root`` to prove privacy
+    during staging and publication without granting native metadata replay.
     """
     source_path, source_state = _reference(source_ref)
     source = _canonical(source_path)
-    if snapshot(source) != source_state:
+    darwin_source = None
+    if darwin_private_root is None:
+        observed = snapshot(source)
+    else:
+        observations: list[_DarwinCutoverObservation] = []
+        observed = _snapshot_darwin_observed(source, private_root=darwin_private_root, observations=observations)
+        darwin_source, = observations
+    if observed != source_state:
         _fail("state-conflict", "install source changed since its recorded state")
     before = _expect_state(expected)
     destination = _target_in_scope(target, scope)
     preserve_target_mode = preserve_existing_mode and before["type"] == "file"
-    if preserve_target_mode and expected_live is None:
-        expected_live = destination.lstat()
+    if before["type"] == "file" and (preserve_target_mode or darwin_source is not None) and expected_live is None:
+        expected_live = _lstat(destination)
     if snapshot(destination) != before:
         _fail("state-conflict", "install target changed before the authorized install")
     if expected_live is not None:
@@ -3799,6 +4119,28 @@ def install_reference(
     if source_state["type"] == "file":
         if before["type"] == "directory":
             _fail("state-conflict", "a file cannot replace an existing directory")
+        if darwin_source is not None:
+            holder_path = _private_sibling(destination.parent, ".sbtd-migration-stage-", darwin_acl=True)
+            holder_identity = holder_path.lstat()
+            try:
+                with _hold_private_darwin_directory(holder_path, holder_identity, holder_path) as holder:
+                    candidate = holder_path / "original"
+                    with _create_private_darwin_file(candidate, holder) as (fd, recheck):
+                        staged = _HeldDarwinPath(candidate, fd, recheck)
+                        temporary = _stage_copy(
+                            source, holder_path, darwin_stage=staged, darwin_private_root=darwin_private_root,
+                        )
+                        info = expected_live if preserve_target_mode else darwin_source.root
+                        assert info is not None
+                        _commit_staged(
+                            destination, temporary, before, None, source_state["checksum"],
+                            expected_live=expected_live, staged_mode=stat.S_IMODE(info.st_mode),
+                            darwin_stage=(holder, staged), before_publish=before_publish,
+                            before_cutover=darwin_source.recheck, on_commit=on_commit,
+                        )
+            finally:
+                _release_removal_holder(holder_path, holder_identity)
+            return
         temporary = _stage_copy(source, destination.parent)
         _commit_staged(
             destination, temporary, before, None if preserve_target_mode else source,
@@ -3817,10 +4159,29 @@ def install_reference(
         _replace_directory(
             source, source_state, destination, before, expected_live=expected_live,
             before_withdrawal=before_withdrawal, before_publish=before_publish, on_commit=on_commit,
+            recheck_backup=recheck_backup, darwin_source=darwin_source,
         )
         return
     if destination.is_relative_to(source):
         _fail("invalid-argument", "install destination lies inside its source")
+    if darwin_source is not None:
+        with _stage_darwin_tree(darwin_source, source_state, destination.parent) as stage:
+            staging, created, identity, prepare_publish, verify_published = stage
+            try:
+                if before_publish is not None:
+                    before_publish()
+                prepare_publish(True)
+                rename_directory_exclusive(staging, destination)
+            except (ContractError, OSError, RuntimeError):
+                _remove_staging(staging, created, expected_identity=identity)
+                raise
+            try:
+                verify_published(destination)
+                if on_commit is not None:
+                    _report_publication(destination, identity, on_commit)
+            except (ContractError, OSError, RuntimeError) as error:
+                raise RetainedObjectError(destination) from error
+        return
     staging, staged_entries = _stage_tree(source, source_state, destination.parent)
     created: list[CreatedEntry] = []
     failure: ContractError | OSError | RuntimeError | None = None

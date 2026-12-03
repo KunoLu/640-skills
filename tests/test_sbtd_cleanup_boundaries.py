@@ -71,6 +71,63 @@ class LegacyCleanupScopeTests(unittest.TestCase):
         original = Path(result["backup_ref"]["path"]) / "db.bin"
         self.assertEqual(original.read_bytes(), b"synthetic project index")
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_darwin_nonvendor_backup_refuses_unproved_file_before_original_bytes(self):
+        for kind in ("selected-config", "directory"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+                base = retirement_fixture_root(directory)
+                project = base / "project"
+                project.mkdir()
+                skills = base / "skills"
+                skills.mkdir()
+                home = require_private_directory(base / "home", create=True)
+                vault = require_private_directory(base / "vault", create=True)
+                environ = {"HOME": str(home), "USERPROFILE": str(home), "PATH": ""}
+                if kind == "selected-config":
+                    codex = base / "selected-codex"
+                    codex.mkdir()
+                    environ["CODEX_HOME"] = str(codex)
+                    target = original = codex / "config.toml"
+                    content = b'[mcp_servers.gitnexus]\ncommand = "gitnexus"\n'
+                else:
+                    target = project / ".gitnexus"
+                    target.mkdir()
+                    original = target / "fixture-index.bin"
+                    content = b"isolated index original\n"
+                original.write_bytes(content)
+                original.chmod(0o640)
+                before = snapshot(target)
+                preview, code = plan_cleanup_legacy([project], vault, skills_root=skills, environ=environ)
+                self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+                plan_path = Path(preview["cleanup_legacy"]["plan_path"])
+                plan_id = preview["plan_id"]
+                backup = vault / plan_id / "cleanup/000"
+                member = backup if kind == "selected-config" else backup / original.name
+                open_file = os.open
+                observed = []
+
+                def deny_private_copy(path, flags, *args, dir_fd=None):
+                    fd = open_file(path, flags, *args, dir_fd=dir_fd)
+                    if flags & os.O_EXCL and Path(path).name == member.name and (
+                        Path(path) == member or dir_fd is not None
+                        and os.path.samestat(os.fstat(dir_fd), member.parent.stat())
+                    ):
+                        duplicate = os.dup(fd)
+                        cleanup.callback(os.close, duplicate)
+                        observed.append(duplicate)
+                        _set_darwin_acl(member, "everyone deny writeextattr")
+                    return fd
+
+                with mock.patch.object(os, "open", side_effect=deny_private_copy):
+                    failed, code = apply_cleanup_legacy(plan_path, confirm_cleanup=plan_id, environ=environ)
+                self.assertEqual((code, failed["status"]), (3, "failed"), failed)
+                self.assertIn("no cleanup execution started", failed["reason"])
+                (rejected,) = observed
+                self.assertEqual(os.fstat(rejected).st_size, 0)
+                self.assertFalse(member.exists())
+                self.assertEqual(snapshot(target), before)
+                self.assertEqual(original.read_bytes(), content)
+
     def test_cleanup_refuses_relative_omp_agent_in_preview_and_apply(self):
         cwd = self.project.parent
         override = "selected-agent"
@@ -567,6 +624,59 @@ class DarwinVendorBackupPrivacyTests(unittest.TestCase):
             self.assertEqual(snapshot(primary), tree)
             self.assertEqual(snapshot(fixture.project), before)
             self.assertEqual(vendor.uninstall_calls(), [])
+
+    def test_legacy_vendor_rechecks_selected_registration_at_launch(self):
+        fixture = AdapterFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        (fixture.project / "AGENTS.md").write_bytes(b"# synthetic project rules\n")
+        skills = fixture.home / "skills"
+        skills.mkdir()
+        tree = fixture.project / ".trellis"
+        launcher = tree / "workspace/sbtd_graft_entry.py"
+        launcher.write_bytes(b"# inert fixture; never executed\n")
+        config = fixture.home / "selected-codex/config.toml"
+        config.parent.mkdir()
+        fixture.environ["CODEX_HOME"] = str(config.parent)
+        registration = (
+            f"[mcp_servers.fixture]\ncommand = {json.dumps(sys.executable)}\n"
+            f"args = {json.dumps([str(launcher), 'mcp'])}\n"
+        ).encode()
+        plan = _plan_payload(deletions=[], modifications=[], pruned_dirs=[])
+        vendor = FakeRunner(plan)
+        replays = 0
+
+        def runner(command, **kwargs):
+            nonlocal replays
+            result = vendor(command, **kwargs)
+            if command[1] == "--input-type=module":
+                replays += 1
+                if replays == 2:
+                    config.write_bytes(registration)
+            return result
+
+        before = snapshot(tree)
+        with (
+            mock.patch.object(vendor_adapter, "prepare_trellis_uninstall", partial(
+                vendor_adapter.prepare_trellis_uninstall, runner=vendor, which=fixture.which,
+            )),
+            mock.patch.object(vendor_adapter, "execute_trellis_uninstall", partial(
+                vendor_adapter.execute_trellis_uninstall, runner=runner,
+            )),
+        ):
+            preview, code = plan_cleanup_legacy(
+                [fixture.project], fixture.vault, skills_root=skills, environ=fixture.environ,
+            )
+            self.assertEqual((code, preview["status"]), (0, "planned"), preview)
+            refused, code = apply_cleanup_legacy(
+                Path(preview["cleanup_legacy"]["plan_path"]),
+                confirm_cleanup=preview["plan_id"], environ=fixture.environ,
+            )
+        self.assertEqual((code, refused["status"]), (3, "failed"), refused)
+        row, = refused["cleanup_legacy"]["receipt"]["payload"]["results"]
+        self.assertEqual((row["kind"], row["error"]), ("trellis-uninstall", "preserved-launcher-overlap"))
+        self.assertEqual(config.read_bytes(), registration)
+        self.assertEqual(snapshot(tree), before)
+        self.assertEqual(snapshot(Path(row["backup_ref"]["path"])), before)
+        self.assertEqual(vendor.uninstall_calls(), [])
 
     def test_legacy_cleanup_proves_primary_before_vendor_adapter(self):
         fixture = AdapterFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))

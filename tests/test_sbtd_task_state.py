@@ -66,7 +66,7 @@ class TaskStoreTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX symlink path resolution")
     def test_operator_git_preserves_parent_after_symlink_in_relative_path(self) -> None:
-        from onboard import native_git_argv
+        from onboard import native_git_argv, project_git_environment
 
         caller = self.root.parent / "caller"
         physical = self.root.parent / "operator"
@@ -75,19 +75,22 @@ class TaskStoreTests(unittest.TestCase):
         caller.mkdir()
         (caller / "link").symlink_to(physical / "child", target_is_directory=True)
         ignore = self.root / ".gitignore"
-        ignore.write_bytes(b"# Operator supplies local protection.\n")
-        excludes = physical / "ignore"
-        excludes.write_bytes(b"/.sbtd/\n")
-        native = native_git_argv(self.root)[0]
+        rule = b"/.SBTD/\n"
+        ignore.write_bytes(rule)
+        config = native_git_argv(self.root, "config", "--local", "core.ignoreCase", "false")
+        subprocess.run(
+            config,
+            env=project_git_environment(self.env, smoke=True), check=True, capture_output=True, timeout=10,
+        )
         git = physical / "bin/git"
-        git.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_GIT" -c "core.excludesFile=$FIXTURE_EXCLUDES" "$@"\n')
+        git.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_GIT" -c core.ignoreCase=true "$@"\n')
         git.chmod(0o700)
         previous = Path.cwd()
         try:
             os.chdir(caller)
             with mock.patch.dict(os.environ, {
-                "PATH": os.pathsep.join(("link/../bin", str(Path(native).parent))),
-                "FIXTURE_GIT": native, "FIXTURE_EXCLUDES": str(excludes),
+                "PATH": os.pathsep.join(("link/../bin", str(Path(config[0]).parent))),
+                "FIXTURE_GIT": config[0],
             }):
                 created = TaskStore(self.root).create(
                     "operator-git", body="Local task.\n", confirmed=True,
@@ -96,29 +99,61 @@ class TaskStoreTests(unittest.TestCase):
             os.chdir(previous)
         self.assertEqual(created.task_path, ".sbtd/tasks/operator-git/task.md")
         self.assertEqual(TaskStore(self.root).inspect().task_path, created.task_path)
-        self.assertEqual(ignore.read_bytes(), b"# Operator supplies local protection.\n")
+        self.assertEqual(ignore.read_bytes(), rule)
 
     def test_operator_ignore_check_uses_the_selected_git(self) -> None:
-        from onboard import native_git_argv
+        from onboard import native_git_argv, project_git_environment
 
-        # Only the selected operator command supplies this ignore rule.
-        native = native_git_argv(self.root)[0]
+        config = native_git_argv(self.root, "config", "--local", "core.ignoreCase", "false")
+        subprocess.run(
+            config,
+            env=project_git_environment(self.env, smoke=True), check=True, capture_output=True, timeout=10,
+        )
         excludes = self.root.parent / "operator ignores"
         excludes.write_bytes(b"/.sbtd/\n")
         ignore = self.root / ".gitignore"
         ignore.write_bytes(b"# No local protection.\n")
         if os.name == "nt":
             selected = self.root.parent / "selected-git.cmd"
-            selected.write_bytes(b'@"%FIXTURE_GIT%" -c "core.excludesFile=%FIXTURE_EXCLUDES%" %*\r\n')
+            selected.write_bytes(
+                b'@"%FIXTURE_GIT%" -c core.ignoreCase=true -c "core.excludesFile=%FIXTURE_EXCLUDES%" %*\r\n',
+            )
         else:
             selected = self.root.parent / "selected-git"
-            selected.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_GIT" -c "core.excludesFile=$FIXTURE_EXCLUDES" "$@"\n')
+            selected.write_bytes(
+                b'#!/bin/sh\nexec "$FIXTURE_GIT" -c core.ignoreCase=true -c "core.excludesFile=$FIXTURE_EXCLUDES" "$@"\n',
+            )
             selected.chmod(0o700)
-        with mock.patch.dict(os.environ, {"FIXTURE_GIT": native, "FIXTURE_EXCLUDES": str(excludes)}):
+        with mock.patch.dict(os.environ, {"FIXTURE_GIT": config[0], "FIXTURE_EXCLUDES": str(excludes)}):
             store = TaskStore(self.root)
             with mock.patch.object(store, "_operator_git", return_value=str(selected)):
-                created = store.create("protected-task", body="Operator-protected.\n", confirmed=True)
+                with self.assertRaises(TaskStateError):
+                    store.create("protected-task", body="Local task.\n", confirmed=True)
+                self.assertFalse((self.root / ".sbtd").exists())
+                self.assertEqual(ignore.read_bytes(), b"# No local protection.\n")
+                ignore.write_bytes(b"/.SBTD/\n")
+                created = store.create("protected-task", body="Local task.\n", confirmed=True)
         self.assertEqual(created.task_path, ".sbtd/tasks/protected-task/task.md")
+        self.assertEqual(ignore.read_bytes(), b"/.SBTD/\n")
+
+    def test_default_user_excludes_do_not_authorize_local_state(self) -> None:
+        ignore = self.root / ".gitignore"
+        ignore.write_bytes(b"# No local protection.\n")
+        user_config = self.root.parent / "operator-config"
+        (user_config / "git").mkdir(parents=True)
+        (user_config / "git/ignore").write_bytes(b"/.sbtd/\n")
+        with mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(user_config)):
+            for policy in ("operator", "bounded"):
+                with self.subTest(policy=policy):
+                    store = TaskStore(self.root, git_policy=policy)
+                    with self.assertRaises(TaskStateError):
+                        store.create("local-task", body="Local task.\n", confirmed=True)
+                    self.assertFalse((self.root / ".sbtd").exists())
+            repo_exclude = self.root / ".git/info/exclude"
+            repo_exclude.parent.mkdir(exist_ok=True)
+            repo_exclude.write_bytes(b"/.sbtd/\n")
+            created = TaskStore(self.root).create("local-task", body="Local task.\n", confirmed=True)
+        self.assertEqual(created.task_path, ".sbtd/tasks/local-task/task.md")
         self.assertEqual(ignore.read_bytes(), b"# No local protection.\n")
 
     def test_partial_ignore_protection_never_authorizes_local_writes(self) -> None:

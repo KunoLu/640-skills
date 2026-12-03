@@ -4128,16 +4128,37 @@ def apply_candidate(
             native_options.update(posix_owner=tuple(binding["posix_owner"]), on_commit=on_commit)
         if metadata_options:
             native_options.update(metadata_options)
-        if metadata_options or os.name == "nt" or sys.platform == "darwin":
-            def recheck_retirement() -> None:
+        durable_cutover = os.name == "nt" or sys.platform.startswith("linux")
+        if durable_cutover or sys.platform == "darwin":
+            backup = Path(binding["backup_ref"]["path"]) if durable_cutover else None
+            proof_paths: tuple[Path, ...] = ()
+            if backup is not None:
+                proof_paths = (_intent_path(receipt), backup)
+                if os.name == "nt":
+                    proof_paths += (backup.with_name(backup.name + ".windows-acl"),)
+
+            def recheck_backup() -> None:
                 _verified_backup(binding, vault, target)
-                if sys.platform == "darwin":
-                    current, completion, _ = _journal(receipt, vault)
-                    if completion is not None or not _same_value(current, intent):
-                        _fail("binding-violation", "the retirement journal changed before publication")
+
+            def recheck_retirement() -> None:
+                if backup is not None and os.name == "posix":
+                    files["require_private_directory"](vault)
+                    _private_parents(backup, vault)
+                identities = tuple(_file_identity(path) for path in proof_paths)
+                recheck_backup()
+                current, completion, _ = _journal(receipt, vault)
+                expected_completion = (
+                    measured["completion_body"] if measured is not None and measured["receipt_path"] is not None else None
+                )
+                if not _same_value(current, intent) or not _same_value(completion, expected_completion):
+                    _fail("binding-violation", "the retirement journal changed before publication or original disposal")
+                if any(identity is None or _file_identity(path) != identity for path, identity in zip(proof_paths, identities)):
+                    _fail("state-conflict", "retirement intent or backup changed during final proof")
 
             guard = "before_withdrawal" if action == "remove-file" else "before_publish"
-            native_options[guard] = recheck_retirement
+            native_options[guard] = recheck_backup if durable_cutover else recheck_retirement
+            if durable_cutover:
+                native_options["before_cutover"] = recheck_retirement
         if action == "remove-file":
             files["remove_reference"](target, state, scope=scope, on_commit=on_withdrawal, **native_options)
         else:

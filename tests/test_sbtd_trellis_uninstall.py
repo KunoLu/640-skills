@@ -621,7 +621,7 @@ class ExecuteTests(unittest.TestCase):
                 def batch_guard():
                     nonlocal guards
                     guards += 1
-                    if guards != (2 if sys.platform == "darwin" else 1):
+                    if guards != 1:
                         return
                     if change == "new-footprint":
                         added.mkdir()

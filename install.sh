@@ -18,6 +18,7 @@ GLOBAL_SKILLS_DIR=""
 CHECK_JSON=""
 AGENT_CLI_JSON=""
 PROJECTS_JSON=""
+OMP_WRITER=""
 OMP_RULES_PLAN=""
 
 usage() {
@@ -802,6 +803,10 @@ resolve_interactive_inputs() {
     ACTION="init-projects"
     PROJECTS_ROOT="$INIT_PROJECTS"
   else
+    if [[ "$PLATFORM" == oh-my-pi && "$NO_MCP" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+      OMP_WRITER="$SOURCE_ROOT/scripts/sbtd_installer_omp.py"
+      assert_source_compatibility omp-mcp "$OMP_WRITER"
+    fi
     refresh_agent_cli_json
     if [[ -n "$ACTION" ]]; then
       case "$ACTION" in
@@ -1004,6 +1009,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 2:
+    raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
 name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
@@ -1118,7 +1125,7 @@ configure_omp_stdio() {
     die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
   fi
 
-  if ! "$PYTHON_BIN" -B "$SOURCE_ROOT/scripts/sbtd_installer_omp.py" \
+  if ! "$PYTHON_BIN" -B "$OMP_WRITER" \
       "$target" "$checked" "$name" "$command" "$args_json" "$env_json"; then
     die "Oh My Pi MCP setup did not complete."
   fi

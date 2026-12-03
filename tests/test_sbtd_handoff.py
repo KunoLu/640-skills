@@ -302,6 +302,10 @@ class HandoffTests(unittest.TestCase):
 
     def test_missing_protection_blocks_save_until_narrow_protect(self) -> None:
         (self.root / ".gitignore").write_text("/.sbtd/\n", encoding="utf-8")
+        user_config = self.root.parent / "operator-config"
+        (user_config / "git").mkdir(parents=True)
+        (user_config / "git/ignore").write_bytes(b"/docs/handoffs/\n")
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(user_config)))
         tasks = self._make_task(self.root)
         handoffs = HandoffStore(tasks)
         blocked = self._save(handoffs)

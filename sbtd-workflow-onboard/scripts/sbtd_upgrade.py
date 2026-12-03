@@ -2306,22 +2306,24 @@ def _apply_upgrade_local(
                 _require_retirement_original_metadata(destination, resource["before"], permissions)
                 if sys.platform.startswith("linux"):
                     original = _bound_retirement_original(resource, backup_ref, vault, plan_id)
+                    preserved = _lstat(_canonical(destination))
+                    if preserved is None:
+                        _fail("preservation-failed", "retirement original disappeared before it could be bound", exit_code=3)
                     action["preserve_linux_original"] = partial(
-                        _check_linux_retirement_original, original, vault, permissions["mode_before"],
-                        _lstat(_canonical(destination)),
+                        _check_linux_retirement_original, original, vault, permissions["mode_before"], preserved,
                     )
             if _WINDOWS_ACL in permissions:
                 from sbtd_migration_files import preflight_windows_permissions
                 from sbtd_retirement import retain_windows_permissions
-                from sbtd_retirement_permissions import capture, digest
+                from sbtd_retirement_permissions import capture, digest, file_identity
 
                 raw = capture(target)
                 if digest(raw) != permissions[_WINDOWS_ACL] or snapshot(target) != action["mechanical_before"]:
                     _fail("state-conflict", "retirement bytes or permissions changed before preservation")
                 _assert_private_upgrade_original(destination)
-                retain_windows_permissions(
-                    _acl_sidecar(destination), raw, permissions[_WINDOWS_ACL], private_root=vault,
-                )
+                sidecar = _acl_sidecar(destination)
+                retain_windows_permissions(sidecar, raw, permissions[_WINDOWS_ACL], private_root=vault)
+                action["windows_original_ids"] = file_identity(destination), file_identity(sidecar)
                 try:
                     preflight_windows_permissions(target, raw)
                 except RetainedObjectError as error:
@@ -3067,7 +3069,7 @@ def _check_retirement_original(
 
 
 def _check_linux_retirement_original(
-    backup: Mapping[str, Any], vault: Path, mode: str, preserved: os.stat_result | None,
+    backup: Mapping[str, Any], vault: Path, mode: str, preserved: os.stat_result,
 ) -> None:
     path = Path(backup["path"])
     private_chain = (vault, path.parent.parent, path.parent)
@@ -3080,6 +3082,40 @@ def _check_linux_retirement_original(
         require_private_directory(directory)
     # The private copy need not have the live file's owner or group.
     _require_same_observation(preserved, _lstat(_canonical(path)))
+
+
+def _check_windows_retirement_original(
+    path: Path, vault: Path, checksum: str, mode: int,
+    identities: tuple[str, str], sidecar_checksum: str,
+) -> None:
+    import sbtd_retirement_permissions as native
+    from sbtd_migration_files import (
+        _FILE_SHARE_READ, _open_private_windows_file, _private_windows_file_acl_proven,
+        _windows_handle_checksum,
+    )
+
+    sidecar = _acl_sidecar(path)
+    private_chain = (vault, path.parent.parent, path.parent)
+    for directory in private_chain:
+        require_private_directory(directory)
+    # Bind the two files together while checking their bytes. The read sharing
+    # mode denies data writes and deletion, not metadata-only ACL changes.
+    with (
+        _open_private_windows_file(path, native._READ_DATA, share=_FILE_SHARE_READ) as (original, fd),
+        _open_private_windows_file(sidecar, native._READ_DATA, share=_FILE_SHARE_READ) as (acl, acl_fd),
+    ):
+        if (native._file_identity(original), native._file_identity(acl)) != identities:
+            _fail("state-conflict", "the retained Windows original or ACL sidecar was replaced")
+        if _windows_handle_checksum(fd) != checksum:
+            _fail("preservation-failed", "retirement original bytes changed", exit_code=3)
+        if _windows_handle_checksum(acl_fd) != sidecar_checksum:
+            _fail("backup-conflict", "the Windows ACL sidecar changed before retirement")
+        for directory in reversed(private_chain):
+            require_private_directory(directory)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+            _fail("preservation-failed", "retirement original mode changed", exit_code=3)
+        if not (_private_windows_file_acl_proven(original) and _private_windows_file_acl_proven(acl)):
+            _fail("privacy-unproven", "the retained Windows original or ACL sidecar is no longer private")
 
 
 def _removed_graft_operation(resource: Mapping[str, Any]) -> bool:
@@ -3162,21 +3198,25 @@ def _write_resource(
                 _fail("windows-acl-unrecorded", "Windows retirement requires a sealed native ACL")
             if backup_ref is None or snapshot(Path(backup_ref["path"])) != expected:
                 _fail("preservation-failed", "retirement original changed before its write", exit_code=3)
+            vault = mutation["windows_vault"]
+            mode = int(mode_before, 8)
+            raw = _read_upgrade_acl(backup_ref, vault, permissions[_WINDOWS_ACL])
             guard = {
                 "expected_windows_digest": permissions[_WINDOWS_ACL],
                 "expected_windows_identity": identity,
-                "expected_windows_mode": int(mode_before, 8),
+                "expected_windows_mode": mode,
+                "before_cutover": partial(
+                    _check_windows_retirement_original, Path(backup_ref["path"]), vault,
+                    expected["checksum"], mode, mutation["windows_original_ids"], _bytes_digest(raw),
+                ),
             }
-            replay = {
-                "windows_permissions": _read_upgrade_acl(backup_ref, mutation["windows_vault"], permissions[_WINDOWS_ACL]),
-                "windows_mode": int(mode_before, 8),
-            }
+            replay = {"windows_permissions": raw, "windows_mode": mode}
         else:
             replay = {"posix_mode": int(mode_before, 8), "posix_owner": tuple(permissions[_POSIX_OWNER])}
             guard.update(_retirement_posix_options(permissions))
         preserve = None
         if sys.platform.startswith("linux"):
-            preserve = mutation["preserve_linux_original"]
+            guard["before_cutover"] = mutation["preserve_linux_original"]
         elif _DARWIN_PROVENANCE in permissions:
             if backup_ref is None:
                 _fail("preservation-failed", "retirement requires its private original", exit_code=3)

@@ -74,7 +74,7 @@ from sbtd_migration_legacy import (
     validate_projection_graph,
     validate_task_projection,
 )
-from sbtd_task_state import TERMINAL_STATUSES
+from sbtd_task_state import TERMINAL_STATUSES, TaskStateError, TaskStore
 
 __all__ = ["plan_migration", "validate_legacy_inputs"]
 
@@ -5023,7 +5023,6 @@ def _check_context_handoffs(
     Nothing here selects an active task or manufactures a summary.
     """
     from sbtd_handoff import _REDACTION_DECLARATION, HandoffStore
-    from sbtd_task_state import TaskStateError, TaskStore
 
     context: dict[str, Mapping[str, Any]] = {}
     active_folders: set[tuple[str, ...]] = set()
@@ -5232,14 +5231,12 @@ def _check_context_handoffs(
     if listed:
         _fail("private-scope", "handoff storage must not be tracked")
     _check_handoff_ignore(
-        root, [Path(item["target_path"]) for item in handoff_items],
+        store.tasks, [Path(item["target_path"]) for item in handoff_items],
         git_image=git, scratch_exclusions=scratch_exclusions,
     )
 
 
 def _handoff_git_exclusions(roots: Sequence[Path], *, git: Path | None) -> tuple[Path, ...]:
-    from sbtd_task_state import TaskStateError, TaskStore
-
     excluded = list(roots)
     for project in roots:
         if _lstat(project / ".git") is None:
@@ -5259,12 +5256,25 @@ def _handoff_git_exclusions(roots: Sequence[Path], *, git: Path | None) -> tuple
 
 
 def _check_handoff_ignore(
-    root: Path, targets: Sequence[Path], *, git_image: Path | None, scratch_exclusions: tuple[Path, ...],
+    checkout: TaskStore, targets: Sequence[Path], *, git_image: Path | None, scratch_exclusions: tuple[Path, ...],
 ) -> None:
     """Evaluate planned ignore bytes without changing the selected project."""
 
     from sbtd_migration import _append_blocks
-    from sbtd_task_state import TaskStore
+
+    root = checkout.root
+    # Git's unset default is case-sensitive; only initialization probes the volume.
+    ignore_case = False
+    if _lstat(root / ".git") is not None:
+        try:
+            result = checkout._git("config", "--type=bool", "--get", "core.ignoreCase")
+        except TaskStateError:
+            _fail("private-scope", "checkout ignore case behavior cannot be verified")
+        case = result.stdout.rstrip("\r\n")
+        if result.returncode == 0 and case in {"true", "false"}:
+            ignore_case = case == "true"
+        elif result.returncode != 1 or case:
+            _fail("private-scope", "checkout ignore case behavior cannot be verified")
 
     ignore_path = root / ".gitignore"
     state = snapshot(ignore_path)
@@ -5277,8 +5287,7 @@ def _check_handoff_ignore(
         for directory in (admin, admin / "objects", admin / "refs"):
             make_directory(directory)
         write_file(admin / "HEAD", b"ref: refs/heads/ignore-replay\n")
-        if (admin / "head").exists():
-            # Match git init's case folding without asking Git to write.
+        if ignore_case:
             write_file(admin / "config", b"[core]\n\tignorecase = true\n")
         write_file(sandbox / ".gitignore", planned)
         docs = sandbox / "docs"
@@ -5298,7 +5307,7 @@ def _check_handoff_ignore(
             "docs/handoffs/",
             *(path.relative_to(root).as_posix() for path in targets),
         )
-        git = TaskStore(sandbox, read_only=True, git_policy="bounded" if git_image is not None else "operator", git=git_image)
+        git = TaskStore(sandbox, read_only=True, git_policy=checkout.git_policy, git=git_image)
         verdicts = git._ignore_verdicts(probes)
         if isinstance(verdicts, str) or not all(
             verdict.ignored for verdict in verdicts.values()

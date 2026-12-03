@@ -2128,6 +2128,8 @@ def _cleanup_vendor_legacy_tree(
     before_mutation: Callable[[], None] | None = None,
     vendor_digest: str | None = None,
     transition: Mapping[str, Any] | None = None,
+    *,
+    before_vendor_launch: Callable[[], None] | None = None,
 ) -> Mapping[str, Any]:
     """Retire the legacy project tree through the vendor CLI, never manually.
 
@@ -2167,17 +2169,21 @@ def _cleanup_vendor_legacy_tree(
         assert backup_ref is not None
         native_original = _WindowsTransitionOriginal(manifest, transition, backup_ref)
 
-    def before_vendor() -> _DarwinCutoverObservation | None:
+    def verify_darwin_footprint() -> _DarwinCutoverObservation | None:
         original = _bind_darwin_vendor_backup(
             backup_ref, vault, message="the private cleanup original changed before vendor execution",
         ) if backup_ref is not None else None
-        if before_mutation is not None:
+        if transition is not None and before_mutation is not None:
             before_mutation()
         return original
 
     outcome = execute_trellis_uninstall(
-        root, prepared, backup_base, before_execute=before_vendor if darwin_vendor else before_mutation,
-        **({"darwin_private_root": vault} if darwin_vendor else {}),
+        root, prepared, backup_base,
+        before_execute=before_vendor_launch if darwin_vendor or native_original is not None else before_mutation,
+        **({
+            "darwin_private_root": vault,
+            "verify_darwin_footprint": verify_darwin_footprint,
+        } if darwin_vendor else {}),
         **({"windows_transition": native_original} if native_original is not None else {}),
     )
     results = outcome["results"]
@@ -2251,6 +2257,7 @@ def _cleanup_resource(
     before_mutation: Callable[[], None] | None = None,
     transition_effect: Mapping[str, Any] | None = None,
     transition: Mapping[str, Any] | None = None,
+    before_vendor_launch: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     first = operations[0]
     target = Path(first["target"])
@@ -2291,6 +2298,7 @@ def _cleanup_resource(
                     manifest, first, target, backup_ref, before_mutation=before_mutation,
                     vendor_digest=None if transition_effect is None else transition_effect["vendor_digest"],
                     transition=transition,
+                    before_vendor_launch=before_vendor_launch,
                 )
                 result["backup_ref"] = backup_ref
                 _check_reference(backup_ref, 3)
@@ -2948,7 +2956,7 @@ def _cleanup_migration(
                 if rid in transition_originals:
                     check_cleanup_original(transition_originals[rid], proof, private_root=vault)
 
-    def last_cleanup_gate(*, for_publication: bool = False) -> None:
+    def check_cleanup_authority(*, for_publication: bool = False) -> None:
         nonlocal deployment_only_inputs
         _require_reconciliation_provenance(
             manifest, deployment, previous_package=previous_package
@@ -2982,6 +2990,9 @@ def _cleanup_migration(
         from sbtd_migration_plan import _refresh_followup_retirement
 
         _refresh_followup_retirement(manifest)
+
+    def last_cleanup_gate(*, for_publication: bool = False) -> None:
+        check_cleanup_authority(for_publication=for_publication)
         if transition_effects:
             check_transition_tree_states(for_publication=for_publication)
 
@@ -3117,6 +3128,7 @@ def _cleanup_migration(
                 manifest, group, candidates[rid], backup_ref,
                 before_mutation=last_cleanup_gate, transition=transition,
                 transition_effect=None if transition is None else transition_effects[rid],
+                before_vendor_launch=check_cleanup_authority,
             )
             if results[rid]["status"] != "succeeded":
                 global_error = (

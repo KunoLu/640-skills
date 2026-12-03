@@ -29,7 +29,9 @@ import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from functools import partial
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -390,6 +392,108 @@ def _link_outcome(entry: Mapping[str, Any], status: str) -> dict[str, Any]:
     }
 
 
+def _copy_windows_probe_reference(
+    source_ref: Mapping[str, Any], destination: Path, *, private_root: Path, fixture: Path,
+) -> dict[str, Any]:
+    """Keep Windows OMP projection bytes inside proven native destinations."""
+    import sbtd_migration_files as files
+    import sbtd_retirement_permissions as windows
+
+    source_path, state = files._reference(source_ref)
+    source = _canonical(source_path)
+    target = _canonical(destination)
+    if not target.parent.is_relative_to(private_root) or not private_root.is_relative_to(fixture):
+        _fail("scope-violation", "probe copy destination is outside its private fixture")
+    if target.is_relative_to(source):
+        _fail("invalid-argument", "probe copy destination overlaps its source")
+    if snapshot(source) != state:
+        _fail("state-conflict", "a selected probe copy source changed")
+
+    try:
+        with ExitStack() as stack:
+            attributes, user = stack.enter_context(files._windows_private_creation(inheritable=False))
+            trusted = stack.enter_context(files._win32_well_known_sids())
+            directories: list[int] = []
+
+            def prove(handle: int) -> None:
+                try:
+                    if files._win32_acl_private(handle, user, trusted, protected=True):
+                        return
+                except files._WIN32_FAILURES:
+                    pass
+                _fail("privacy-unproven", "a Windows probe copy destination is not proven private")
+
+            def prove_directories() -> None:
+                for handle in directories:
+                    prove(handle)
+
+            # Open with list access and omit delete sharing to hold the path.
+            for parent in reversed(target.parents):
+                handle, _ = stack.enter_context(windows._file(parent, windows._READ_DATA, share=3, directory=True))
+                if parent.is_relative_to(fixture):
+                    prove(handle)
+                    directories.append(handle)
+
+            def copy_member(entry: Path, output: Path, kind: str) -> None:
+                if kind == "directory":
+                    prove_directories()
+                    files._windows_create_private_directory(output, attributes)
+                    with windows._file(output, windows._READ_DATA, share=3, directory=True) as (handle, _):
+                        prove(handle)
+                        directories.append(handle)
+                        try:
+                            for name, member_kind in _root_entries(entry):
+                                copy_member(entry / name, output / name, member_kind)
+                            prove_directories()
+                            files._apply_metadata(entry, output)
+                        finally:
+                            directories.pop()
+                    return
+                info = _lstat(entry)
+                if kind != "file" or info is None or not stat.S_ISREG(info.st_mode) or _is_reparse(info):
+                    _fail("unsafe-path", "a probe copy source contains an unsafe entry")
+                with (
+                    files._open_windows_observed(entry, info, read_bytes=True) as (incoming, _),
+                    files._create_private_windows_file(output) as (handle, fd),
+                ):
+                    while chunk := os.read(incoming, files._CHUNK):
+                        prove_directories()
+                        prove(handle)
+                        if os.write(fd, chunk) != len(chunk):
+                            _fail("write-failed", "the private Windows probe write was incomplete")
+                    os.fsync(fd)
+                    written = os.fstat(fd)
+                with windows._file(output, windows._READ_DATA, share=3) as (handle, fd):
+                    files._require_same_observation(written, os.fstat(fd), identity_only=True)
+                    prove(handle)
+                    files._apply_metadata(entry, output)
+
+            fresh = _lstat(target) is None
+            if fresh:
+                copy_member(source, target, state["type"])
+            elif snapshot(target) != state:
+                _fail("state-conflict", "probe copy destination already holds different content")
+            else:
+                with windows._file(
+                    target, windows._READ_DATA, share=3, directory=state["type"] == "directory",
+                ) as (handle, _):
+                    prove(handle)
+                    if state["type"] == "directory":
+                        for _, kind, entry in files._tree_entries(target):
+                            with windows._file(
+                                entry, windows._READ_DATA, share=3, directory=kind == "directory",
+                            ) as (member, _):
+                                prove(member)
+            if fresh and snapshot(target) != state:
+                _fail("preservation-failed", "probe copy differs from its source state")
+            prove_directories()
+            return {"path": str(target), "state": state}
+    except FileExistsError:
+        _fail("state-conflict", "probe copy destination is occupied")
+    except OSError:
+        _fail("write-failed", "the private Windows probe copy could not be completed")
+
+
 def _copy_mixed_root(
     source: Path,
     target: Path,
@@ -397,6 +501,7 @@ def _copy_mixed_root(
     authorized: Mapping[str, Mapping[str, Any]],
     destinations: Path,
     outcomes: list[dict[str, Any]] | None,
+    copy_reference: Callable[..., dict[str, Any]] | None,
 ) -> None:
     from sbtd_probe_links import _validate_live, materialize_authorized_skill
 
@@ -413,21 +518,28 @@ def _copy_mixed_root(
         else:
             plain[name] = snapshot(child)
     try:
-        os.mkdir(target, 0o700)
+        if copy_reference is None:
+            os.mkdir(target, 0o700)
+        else:
+            from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+
+            with _windows_private_creation(inheritable=False) as (attributes, _):
+                _windows_create_private_directory(target, attributes)
     except OSError:
         _fail("write-failed", "directory copy target cannot be created")
     for name, kind in pre:
         child = source / name
         if kind == "link":
             materialize_authorized_skill(
-                payloads[name], destination=target / name, private_root=destinations
+                payloads[name], destination=target / name, private_root=destinations,
+                copy_reference=copy_reference,
             )
             if outcomes is not None:
                 outcomes.append(
                     _link_outcome(authorized[os.path.normpath(str(child))], "materialized")
                 )
         else:
-            backup_reference(
+            (copy_reference or backup_reference)(
                 {"path": str(child), "state": plain[name]},
                 target / name,
                 private_root=destinations,
@@ -447,6 +559,7 @@ def _copy_skill_roots(
     *,
     link_authorizations: Sequence[Mapping[str, Any]] | None = None,
     outcomes: list[dict[str, Any]] | None = None,
+    copy_reference: Callable[..., dict[str, Any]] | None = None,
 ) -> list[str]:
     destinations = require_private_directory(destinations, create=True)
     authorized: dict[str, Mapping[str, Any]] = {}
@@ -477,13 +590,13 @@ def _copy_skill_roots(
                 _fail("state-conflict", "a selected Skills root disappeared during the probe copy")
             if state["type"] != "directory":
                 _fail("unsafe-path", "a selected Skills root is not a safe directory")
-            backup_reference(
+            (copy_reference or backup_reference)(
                 {"path": str(source), "state": state}, target, private_root=destinations
             )
         else:
             if any(os.path.normpath(str(source / name)) not in authorized for name in linked):
                 _fail("unsafe-path", "a selected Skills root contains an unauthorized link")
-            _copy_mixed_root(source, target, entries, authorized, destinations, outcomes)
+            _copy_mixed_root(source, target, entries, authorized, destinations, outcomes, copy_reference)
         copies.append(str(target))
     return copies
 
@@ -2084,11 +2197,16 @@ def _probe_selected_host(
         require_private_directory(fixture / "home", create=True)
         outcomes: list[dict[str, Any]] = []
         selected_links = _host_links(host["id"], authorizations)
+        copy_reference = (
+            partial(_copy_windows_probe_reference, fixture=fixture)
+            if os.name == "nt" and platform == "omp" else None
+        )
         copies = _copy_skill_roots(
             host["skills_roots"],
             fixture / "skills-roots",
             link_authorizations=selected_links,
             outcomes=outcomes,
+            copy_reference=copy_reference,
         )
         if sorted(row["authorization_id"] for row in outcomes if row["status"] == "materialized") != sorted(
             item["authorization_id"] for item in selected_links
@@ -2126,10 +2244,10 @@ def _probe_selected_host(
                     if kind != "directory" or snapshot(source / "SKILL.md")["type"] != "file":
                         continue
                     target = active_skills / name
-                    backup_reference(
+                    (copy_reference or backup_reference)(
                         {"path": str(source), "state": snapshot(source)},
                         target,
-                        private_root=fixture,
+                        private_root=active_skills if copy_reference is not None else fixture,
                     )
             env = _probe_env(fixture, {
                 "PI_CODING_AGENT_DIR": str(agent),

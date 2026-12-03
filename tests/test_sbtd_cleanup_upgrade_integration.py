@@ -321,6 +321,12 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_windows_v2_vendor_refuses_unbound_original_and_preserves_partial_outcome(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, windows_vendor="partial")
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows NTFS originals")
+    def test_windows_v2_vendor_refuses_stale_launch_proofs(self) -> None:
+        for mode in ("late-live", "late-sidecar"):
+            with self.subTest(mode=mode):
+                self._released_batch_cleanup_after_native_hop(retained_package=True, windows_vendor=mode)
+
     @unittest.skipIf(sys.platform.startswith("linux"), "Linux v2 cleanup cannot yet prove complete original metadata")
     def test_cleanup_journal_disposal_failure_requires_reconciliation(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, journal_disposal="cleanup")
@@ -531,6 +537,91 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             self.assertEqual(snapshot(foreign), foreign_ref["state"])
             self.assertEqual(set(vault.iterdir()), {journal, foreign})
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows checkpoint handles")
+    def test_windows_transition_journal_refuses_late_candidate_proof_failure(self) -> None:
+        from contextlib import contextmanager
+
+        import sbtd_migration_files as files
+        import sbtd_retirement_permissions as permissions
+        from sbtd_cleanup_upgrade import cleanup_transition_gate, cleanup_transition_state, set_cleanup_transition_state
+
+        manifest_id = "1" * 64
+        pending = {"manifest_id": manifest_id, "status": "pending", "transition_id": "2" * 64}
+        ready = {"status": "ready", "cleanup_hash": "3" * 64}
+        create_stage, open_entry = files._create_private_windows_file, files._win32_open_entry
+        rename = permissions._rename_handle
+        api = files._win32()
+        read_acl = api.GetSecurityInfo
+        for failure in ("staged-acl", "published-acl", "published-name"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as raw:
+                vault = self._windows_transition_vault(retirement_fixture_root(raw))
+                other = vault / "independent.json"
+                if failure == "published-name":
+                    other_ref = save_document(other, {"manifest_id": manifest_id, **ready}, private_root=vault)
+                    other_id = permissions.file_identity(other)
+                stage = None
+                published = False
+                with cleanup_transition_gate(vault, manifest_id):
+                    journal, absent, _ = cleanup_transition_state(vault, manifest_id)
+                    pinned = set_cleanup_transition_state(
+                        journal, absent, manifest_id, status="pending", transition_id=pending["transition_id"],
+                    )
+                    original_id = permissions.file_identity(journal)
+
+                    @contextmanager
+                    def remember_stage(path):
+                        nonlocal stage
+                        with create_stage(path) as stage:
+                            yield stage
+
+                    def refuse_candidate_acl(handle, *args):
+                        if failure == ("published-acl" if published else "staged-acl"):
+                            if stage is not None and handle == stage[0] and os.fstat(stage[1]).st_size:
+                                return 5  # ERROR_ACCESS_DENIED; no ACL or content is changed.
+                        return read_acl(handle, *args)
+
+                    def record_publication(handle, destination):
+                        nonlocal published
+                        rename(handle, destination)
+                        if stage is not None and handle == stage[0] and destination == journal:
+                            published = True
+
+                    def observe_name(path, access, *, directory):
+                        if failure == "published-name" and published and path.name == journal.name:
+                            # Return a real, different fixture handle with the same bytes, without swapping names.
+                            path = other
+                        return open_entry(path, access, directory=directory)
+
+                    with (
+                        mock.patch.object(files, "_create_private_windows_file", side_effect=remember_stage),
+                        mock.patch.object(api, "GetSecurityInfo", side_effect=refuse_candidate_acl),
+                        mock.patch.object(permissions, "_rename_handle", side_effect=record_publication),
+                        mock.patch.object(files, "_win32_open_entry", side_effect=observe_name),
+                        self.assertRaises(ContractError) as refusal,
+                    ):
+                        set_cleanup_transition_state(journal, pinned, manifest_id, **ready)
+
+                if failure == "staged-acl":
+                    self.assertFalse(published)
+                    self.assertEqual(refusal.exception.code, "privacy-unproven")
+                    self.assertEqual(cleanup_transition_state(vault, manifest_id)[1:], (pinned, pending))
+                    self.assertEqual(permissions.file_identity(journal), original_id)
+                    self.assertEqual(list(vault.iterdir()), [journal])
+                    continue
+
+                self.assertTrue(published)
+                held = journal.with_name(journal.name + ".original")
+                self.assertIsInstance(refusal.exception, files.RetainedObjectError)
+                self.assertEqual(refusal.exception.retained_refs, [{"path": str(held), "state": pinned}])
+                self.assertEqual(held.read_bytes(), canonical_json_bytes(pending))
+                self.assertEqual(permissions.file_identity(held), original_id)
+                assert_private_file(held)
+                with self.assertRaises(files.RetainedObjectError):
+                    cleanup_transition_state(vault, manifest_id)
+                if failure == "published-name":
+                    self.assertEqual(snapshot(other), other_ref["state"])
+                    self.assertEqual(permissions.file_identity(other), other_id)
+
     def _windows_v2_vendor_cleanup(
         self, mode, base, built, manifest, checked_path, confirmation, plan_path, receipt_path,
     ):
@@ -539,6 +630,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         from subprocess import CompletedProcess
 
         import sbtd_trellis_uninstall as vendor
+        import sbtd_windows_cleanup_tree as native_tree
         from sbtd_cleanup_upgrade import check_cleanup_original
         from sbtd_recovery import apply_recovery, plan_recovery
         from tests.test_sbtd_retirement import native_file_acl
@@ -572,6 +664,9 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             "platforms": [], "pruned_dirs": [], "remove_trellis_dir": True,
         })
         launched = []
+        late = first / "workspace/dev01/saved-draft.md"
+        draft = b"synthetic operator draft\n"
+        edited_sidecar = b'{"fixture":"later private metadata"}\n'
         retrying = False
 
         def run(command, *, cwd, **_):
@@ -583,6 +678,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             if command[1:] == ["uninstall", "--dry-run"]:
                 return CompletedProcess(command, 0, "Will be deleted (1 entries):\n  - .trellis/\n", "")
             self.assertEqual(command[1:], ["uninstall", "-y"])
+            self.assertNotIn(mode, ("late-live", "late-sidecar"), "stale proof must not reach vendor launch")
             tree = root / ".trellis"
             launched.append(tree)
             if tree == second and not retrying:
@@ -597,6 +693,44 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
         def execute(root, prepared, backup_root, **kwargs):
             runner = run
+            if mode == "late-live":
+                original = Path(kwargs["windows_transition"].backup_ref["path"])
+                collect = native_tree._collect
+                authority = kwargs["before_execute"]
+                checking_authority = False
+
+                def check_authority():
+                    nonlocal checking_authority
+                    checking_authority = True
+                    try:
+                        authority()
+                    finally:
+                        checking_authority = False
+
+                def save_during_original_read(path, **options):
+                    members = collect(path, **options)
+                    if path == original and not checking_authority:
+                        late.write_bytes(draft)
+                    return members
+
+                kwargs["before_execute"] = check_authority
+                with mock.patch.object(native_tree, "_collect", side_effect=save_during_original_read):
+                    return execute_vendor(root, prepared, backup_root, runner=run, **kwargs)
+            if mode == "late-sidecar":
+                ref = Path(kwargs["windows_transition"].backup_ref["path"])
+                sidecar = ref.with_name(ref.name + ".windows-tree.json")
+                replays = 0
+
+                def edit_after_replay(command, **options):
+                    nonlocal replays
+                    result = run(command, **options)
+                    if command[0] == str(node):
+                        replays += 1
+                        if replays == 2:
+                            sidecar.write_bytes(edited_sidecar)
+                    return result
+
+                runner = edit_after_replay
             if Path(root) == second.parent and mode == "partial" and not retrying:
                 selected = kwargs["windows_transition"]
                 old = migration._source_backup_paths(manifest)[str(second)]
@@ -639,6 +773,22 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             initial = preview["migration"]["cleanup_transition"]
             result, code = cleanup(transition=initial)
             self.assertEqual((code, result["status"]), (5, "failed"), result)
+            if mode in ("late-live", "late-sidecar"):
+                self.assertEqual(launched, [])
+                receipt, _ = receipt_path_for(result)
+                row = migration._result_index(receipt)[scopes[first].name]
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual(row["error"].split(";", 1)[0], "state-conflict")
+                self.assertEqual(snapshot(second), observed[second])
+                if mode == "late-live":
+                    self.assertEqual(late.read_bytes(), draft)
+                    original(first, initial)
+                else:
+                    self.assertEqual(snapshot(first), observed[first])
+                    backup = scopes[first] / f"transition-{initial['transition_id']}" / "original"
+                    self.assertEqual(snapshot(backup), observed[first])
+                    self.assertEqual(backup.with_name("original.windows-tree.json").read_bytes(), edited_sidecar)
+                return
             self.assertEqual(launched, [first, second] if mode == "retry" else [first])
             self.assertEqual(snapshot(second), observed[second])
             prior, prior_path = receipt_path_for(result)
