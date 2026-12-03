@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-03T10:10:09.167783+08:00"
+updated_at: "2026-12-03T12:11:15.738891+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -381,3 +381,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-03T09:41:18.426387+08:00 | in-progress | checking | OMP：完成 febf259 两项 macOS P1 的写前 ACL 修正与本机定点验收；冻结新候选。 | D7 ignore 重放使用选定 checkout 之外的受保护临时区，核对目录链和打开的文件后才写入。Darwin 厂商原件复制覆盖主备份及适配器备份、新建和复用目录、目标 fd 和调用方实际 vault。首轮本机发现缺少 sys 导入和两个旧测试拦截器未转发 darwin_acl，保留失败原件；修正后同范围 77 passed、1 Windows-only skipped、65 subtests passed，新增 Darwin 12/12 均实跑。Ruff、双语记录与 3 平台发现通过。reports/unit-t3-macos-privacy-final-20261203T093920.xml/md。CI 13/13 后完整内审；仅当两项关闭且无新 P1 时提供可复制 agy 外审提示词，不自动发起外审。 |
 | 2026-12-03T10:08:42.352074+08:00 | checking | in-progress | OMP：4e476f9 原生 CI 发现共享备份原语的既有回归夹具未命中目标，开始核对其注入契约。 | CI 47013653743，12/13；新增 Darwin 12/12 均通过。既有用例按绝对路径匹配 os.open，现为 dir_fd + 子名，未注入拒绝条件。只调整夹具按打开的文件身份识别；保留原生 ACL 与所有原件/零写入断言。未启动内审。 |
 | 2026-12-03T10:10:09.167783+08:00 | in-progress | checking | OMP：完成共享复制原语既有测试的 fd 身份匹配修正；冻结最终候选。 | 只修改一个夹具判定，未更改 P1 生产实现或超时。原生 ACL 在创建时加入，验证写入前拒绝、零字节、原件与合法重试。macOS 定点 79 passed、1 Windows-only skipped、67 subtests passed；Ruff 通过。reports/unit-t3-macos-privacy-ci-fixture-20261203T100812.xml/md，上一候选失败保留。最终同 SHA 全绿前不内审。 |
+| 2026-12-03T11:22:35.623448+08:00 | checking | blocked | OMP：bb0cd24 两项原 Darwin P1 已关闭，完整内审仍有 8 项开放 P1（7 项新发现、1 项重开），未达到外审提示词交付条件。 | CI 47017547538 首次 13/13，本轮 12 项 macOS 用例均实际通过，四读十写匹配。16 组覆盖全部 145 路径，CHANGES_REQUESTED。重开为 vendor 最后一次现场校验后的并发数据丢失；原 vendor 写前隐私与 D7 重放均关闭。另有 34 项既有及 18 项新增 P2。详见 reports/omp-review-bb0cd24.txt/md。未自动追加修复、外审或合入。 |
+| 2026-12-03T11:29:26.798603+08:00 | blocked | checking | 用户确认只修 bb0cd24 完整内审列出的 8 项 P1。 | reports/omp-review-bb0cd24.txt:32–59。新候选 CI 13/13 后完整内审，无开放 P1 后提供可复制外审提示词；不代发 agy 或合入。 |
+| 2026-12-03T11:29:41.770685+08:00 | checking | in-progress | OMP：开始八项 P1 的限定修正。 | 覆盖 vendor 最后现场门禁、v2 非 vendor 原件、Darwin 恢复暂存与 handoff、OMP 重定向、未决执行别名、直接 bound smoke 和 Linux 退役最终备份。不附带 P2 修复。 |
+| 2026-12-03T12:11:15.738891+08:00 | in-progress | checking | OMP：仅本轮 8 项 P1 修正已就绪，等待新候选的三平台 CI 与完整内审。 | unit-t3-eight-p1-20261203T120340.xml：macOS 148 passed、8 skipped、170 subtests passed；保留首轮失败记录，未豁免原生权限或回执检查；精确 SHA CI 和复审尚未完成。 |

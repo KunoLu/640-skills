@@ -301,6 +301,10 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
     def test_versioned_cleanup_recovers_proven_shared_skill_without_touching_partial_sibling(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True, partial_shared=True)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin v2 original privacy")
+    def test_darwin_versioned_direct_skill_removal_proves_original_fd_before_bytes(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, darwin_direct_backup=True)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux native xattr visibility gate")
     def test_versioned_cleanup_refuses_unproven_linux_metadata(self) -> None:
         self._released_batch_cleanup_after_native_hop(retained_package=True)
@@ -708,10 +712,66 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         if mode == "partial":
             self.assertFalse(second.exists())
 
+    def _darwin_direct_skill_backup(self, cleanup, options, confirmation, preview, vault, evidence) -> None:
+        from sbtd_cleanup_upgrade import check_cleanup_original
+        from tests.test_sbtd_native_cleanup_privacy import _set_darwin_acl
+
+        effects = preview["payload"]["effects"]
+        before = {Path(row["target"]): row["before"] for row in effects}
+        direct = next(row for row in effects if row["action"] == "remove")
+        live = Path(direct["target"])
+        original_dir = (
+            vault / preview["payload"]["manifest_id"] / "cleanup" / direct["resource_id"]
+            / f"transition-{preview['transition_id']}" / "original"
+        )
+        destination = original_dir / "later.md"
+        open_file = os.open
+        opened = []
+
+        def create_with_unproved_acl(path, flags, mode=0o777, *, dir_fd=None):
+            fd = open_file(path, flags, mode, dir_fd=dir_fd)
+            if flags & os.O_EXCL and (
+                path in (destination, str(destination)) or (
+                    path == destination.name and dir_fd is not None
+                    and os.path.samestat(os.fstat(dir_fd), original_dir.stat())
+                )
+            ):
+                duplicate = os.dup(fd)
+                self.addCleanup(os.close, duplicate)
+                opened.append(duplicate)
+                _set_darwin_acl(destination, "everyone deny writeextattr")
+            return fd
+
+        with mock.patch.object(os, "open", side_effect=create_with_unproved_acl):
+            code, refused = cleanup(confirmation, *options, "--confirm-cleanup-transition", preview["transition_id"])
+        rejected, = opened
+        self.assertEqual(os.fstat(rejected).st_size, 0)
+        self.assertFalse(destination.exists())
+        self.assertEqual((code, refused["status"]), (2, "blocked"), refused)
+        failed = refused["migration"]["cleanup_receipt"]
+        self.assertEqual(failed["payload"]["shared_results"], [])
+        self.assertTrue(all(not row["private_results"] for row in failed["payload"]["projects"]))
+        self.assertEqual({path: snapshot(path) for path in before}, before)
+
+        failed_path = evidence / f"cleanup-{failed['cleanup_id']}.json"
+        resume = [*options, "--cleanup-receipt", str(failed_path)]
+        code, checked = cleanup(None, *resume)
+        self.assertEqual((code, checked["status"]), (2, "blocked"), checked)
+        next_preview = checked["migration"]["cleanup_transition"]
+        code, cleaned = cleanup(confirmation, *resume, "--confirm-cleanup-transition", next_preview["transition_id"])
+        self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
+        results = cleaned["migration"]["cleanup_receipt"]["payload"]["shared_results"]
+        result = next(row for row in results if row["resource_id"] == direct["resource_id"])
+        self.assertEqual(result["status"], "succeeded")
+        self.assertFalse(live.exists())
+        check_cleanup_original(result["backup_ref"], direct["permissions_before"], private_root=vault)
+        retained = Path(result["backup_ref"]["path"]) / destination.name
+        self.assertEqual(retained.read_bytes(), b"preserve this original\n")
+
     def _released_batch_cleanup_after_native_hop(
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
         check_no_touch: bool = False, check_windows_privacy: bool = False,
-        journal_disposal: str | None = None, windows_vendor: str | None = None,
+        journal_disposal: str | None = None, windows_vendor: str | None = None, darwin_direct_backup: bool = False,
     ) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
@@ -748,14 +808,17 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             built = build_completed_historical(
                 base, predecessor=prior["onboard"], drift=False,
                 codex_registration=retained_package, omp_inherited_package=installed if retained_package else None,
-                retained_legacy_skills=partial_shared,
+                retained_legacy_skills=partial_shared or darwin_direct_backup,
                 untouched_template=(installed / "templates/agents/AGENTS.project.md").read_bytes() if check_no_touch else False,
             )
             if retained_package:
                 installed = built["installed"]
                 skills = installed.parent
             cleanup_targets = {root / ".trellis" for root in built["roots"]}
-            shared_skills = tuple(skills / name for name in ("trellis-channel", "trellis-workflow")) if partial_shared else ()
+            shared_skills = (
+                tuple(skills / name for name in ("trellis-channel", "trellis-workflow"))
+                if partial_shared or darwin_direct_backup else ()
+            )
             cleanup_targets.update(shared_skills)
             manifest = load_document(built["manifest_path"].read_bytes(), "manifest")
             apply = load_document(built["apply_path"].read_bytes(), "apply_receipt")
@@ -1000,6 +1063,12 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     if os.name == "nt":
                         self.assertEqual({row["permissions_before"]["kind"] for row in declared["effects"]}, {"windows-dacl"})
                     self.assertEqual(snapshot(base), before)
+                    if darwin_direct_backup:
+                        self._darwin_direct_skill_backup(
+                            lambda confirmation, *extra: cleanup(checked_path, confirmation, *extra),
+                            hop, historical["verification_id"], proof, transition_vault, built["evidence"],
+                        )
+                        return
                     if journal_disposal is not None:
                         journal, _, _ = cleanup_transition_state(transition_vault, manifest["manifest_id"])
                         held = journal.with_name(journal.name + ".original")

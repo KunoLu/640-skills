@@ -13,6 +13,9 @@ from textwrap import dedent
 import test_install_sh_agent_cli_flow as installer_flow
 
 
+OMP_MENU_INPUT = "4\nfixture-menu\nfixture-command\n\n\n"
+
+
 class InstallerBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.fixture = installer_flow.BashInstallerAgentCliFlowTests()
@@ -86,9 +89,9 @@ class InstallerBoundaryTests(unittest.TestCase):
 
         return run, home, env
 
-    def configured_source(self, code):
+    def configured_source(self, code, *, script_name="onboard.py"):
         source = self.fixture.copy_onboard_source()
-        script = source / "scripts/onboard.py"
+        script = source / "scripts" / script_name
         original = script.read_text(encoding="utf-8")
         body, entrypoint = original.rsplit('\nif __name__ == "__main__":', 1)
         script.write_text(
@@ -191,6 +194,101 @@ class InstallerBoundaryTests(unittest.TestCase):
 
     def test_powershell_omp_menu_refuses_replaced_destination_with_same_state(self):
         self.omp_destination_drift(powershell=True)
+
+    def omp_config_redirect(self, *, powershell):
+        run, home, env = self.wrapper(powershell=powershell)
+        # Keep setup's rules target separate from the menu's legacy path.
+        env["PI_CONFIG_DIR"] = "separate-rules"
+        alias = home / ".omp/agent"
+        config = self.fixture.root / "redirect-destination/agent/mcp.json"
+        config.parent.mkdir(parents=True)
+        alias.parent.mkdir()
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(alias), str(config.parent)],
+                env=env, check=True, capture_output=True, timeout=10,
+            )
+        else:
+            alias.mkdir()
+            alias = alias / config.name
+            alias.symlink_to(config)
+        return run, alias, config
+
+    def omp_menu_preserves_bound_redirect(self, *, powershell):
+        run, alias, config = self.omp_config_redirect(powershell=powershell)
+        original = {"mcpServers": {"operator": {"command": "keep"}}, "operatorSetting": True}
+        config.write_text(json.dumps(original), encoding="utf-8")
+        bound = alias.readlink()
+
+        completed = run("oh-my-pi", user_input=OMP_MENU_INPUT)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        merged = json.loads(config.read_text(encoding="utf-8-sig"))
+        self.assertEqual(merged["mcpServers"]["fixture-menu"]["command"], "fixture-command")
+        self.assertEqual(merged["mcpServers"]["operator"], original["mcpServers"]["operator"])
+        self.assertEqual(merged["operatorSetting"], original["operatorSetting"])
+        self.assertEqual(alias.readlink(), bound)
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_preserves_bound_redirect(self):
+        self.omp_menu_preserves_bound_redirect(powershell=False)
+
+    def test_powershell_omp_menu_preserves_bound_redirect(self):
+        self.omp_menu_preserves_bound_redirect(powershell=True)
+
+    def omp_menu_refuses_dangling_redirect(self, *, powershell):
+        run, alias, config = self.omp_config_redirect(powershell=powershell)
+        bound = alias.readlink()
+        config.parent.rmdir()
+        config.parent.parent.rmdir()
+
+        refused = run("oh-my-pi", user_input=OMP_MENU_INPUT)
+
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("The MCP destination cannot be resolved safely.", refused.stderr)
+        self.assertNotIn("Available MCP options:", refused.stdout)
+        self.assertEqual(alias.readlink(), bound)
+        self.assertFalse(config.parent.parent.exists())
+        self.assertFalse((self.skills / "sbtd-task").exists())
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_refuses_dangling_redirect(self):
+        self.omp_menu_refuses_dangling_redirect(powershell=False)
+
+    def test_powershell_omp_menu_refuses_dangling_redirect(self):
+        self.omp_menu_refuses_dangling_redirect(powershell=True)
+
+    def omp_menu_rechecks_redirect_at_publication(self, *, powershell):
+        run, alias, config = self.omp_config_redirect(powershell=powershell)
+        original = b'{"mcpServers":{"operator":{"command":"keep"}}}\n'
+        config.write_bytes(original)
+        bound = alias.readlink()
+        source = self.configured_source("""
+            def detach_after_render(render, *args, **kwargs):
+                payload = render(*args, **kwargs)
+                target = Path(sys.argv[1])
+                alias = target.parent if os.name == "nt" else target
+                alias.rename(alias.with_name("detached-" + alias.name))
+                return payload
+
+            _render = partial(detach_after_render, _render)
+            _powershell_payload = partial(detach_after_render, _powershell_payload)
+        """, script_name="sbtd_installer_omp.py")
+
+        refused = run("oh-my-pi", source, user_input=OMP_MENU_INPUT)
+
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("configuration changed after preflight", refused.stderr)
+        self.assertFalse(alias.exists())
+        self.assertEqual(alias.with_name("detached-" + alias.name).readlink(), bound)
+        self.assertEqual(config.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_rechecks_redirect_at_publication(self):
+        self.omp_menu_rechecks_redirect_at_publication(powershell=False)
+
+    def test_powershell_omp_menu_rechecks_redirect_at_publication(self):
+        self.omp_menu_rechecks_redirect_at_publication(powershell=True)
 
     def preflight_import_paths(self, *, powershell):
         run, home, env = self.wrapper(powershell=powershell)

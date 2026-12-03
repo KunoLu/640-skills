@@ -616,8 +616,13 @@ class ExecuteTests(unittest.TestCase):
                     replay = {**plan, "pruned_dirs": [*plan["pruned_dirs"], ".cursor"]}
                     expected_error = "scope-conflict"
                 runner = FakeRunner([plan, replay])
+                guards = 0
 
                 def batch_guard():
+                    nonlocal guards
+                    guards += 1
+                    if guards != (2 if sys.platform == "darwin" else 1):
+                        return
                     if change == "new-footprint":
                         added.mkdir()
                     else:

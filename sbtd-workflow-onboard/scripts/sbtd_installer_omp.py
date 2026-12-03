@@ -43,6 +43,26 @@ def _identity(info: os.stat_result | None, *, directory: bool) -> list[int] | No
     return [info.st_dev, info.st_ino]
 
 
+def resolve_destination(target: Path) -> Path:
+    """Bind the nearest existing entry before appending an absent suffix."""
+    target = target.absolute()
+    prefix = target
+    while (info := _lstat(prefix)) is None:
+        if prefix.name in {"", ".."}:
+            raise DestinationChanged
+        prefix = prefix.parent
+    try:
+        physical = prefix.resolve(strict=True)
+        if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+            info = prefix.stat()
+        measured = physical.lstat()
+    except (OSError, RuntimeError):
+        raise DestinationChanged from None
+    if not os.path.samestat(info, measured):
+        raise DestinationChanged
+    return physical / target.relative_to(prefix)
+
+
 def destination_identity(path: Path) -> list[list[int] | None]:
     """Seal the physical directory chain, including where absence starts."""
     return [
@@ -87,7 +107,10 @@ class RulesMirrorPlan:
 
     def require_current(self) -> None:
         target = Path(self.target)
-        physical = target.resolve()
+        try:
+            physical = resolve_destination(target)
+        except DestinationChanged as error:
+            raise RulesScopeChanged from error
         self.require_destination(target, physical, destination_identity(physical))
 
     def prepare_setup_parent(self, directory: Path) -> None:
@@ -176,25 +199,28 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
     path = Path(physical)
 
     def require_current(expected):
-        if str(target.resolve()) != physical or destination_identity(path) != expected:
+        if str(resolve_destination(target)) != physical or destination_identity(path) != expected:
             raise DestinationChanged
 
     require_current(identities)
+    expected_file = identities[-1]
     rules = path.with_name("AGENTS.md") if rules_source is not None else None
     if rules is not None:
-        if identities[-1] is not None or _lstat(rules) is not None:
+        if expected_file is not None or _lstat(rules) is not None:
             raise DestinationChanged
         with open_regular_file(Path(rules_source), "OMP global rules template") as source:
             rules_bytes = source.read()
             rules_mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode) & 0o777
+    if expected_file is None:
+        # Recheck after rendering; the PowerShell payload can wait on stdin.
+        payload = render(None)
+        require_current(identities)
     with ExitStack() as stack:
         parent_fd, pinned = _pin_parent(path, identities[:-1], stack)
         entry = path.name if parent_fd is not None else path
-        expected_file = identities[-1]
         # Never truncate before checking both the object and the bytes.
         flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         if expected_file is None:
-            payload = render(None)
             require_current([*pinned, None])
             if rules is not None and _lstat(rules) is not None:
                 raise DestinationChanged
@@ -216,7 +242,10 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
         if rules is not None:
             # Keep the same pinned parent, and never replace a concurrent rules file.
             try:
-                if str(target.parent.resolve()) != str(rules.parent) or destination_identity(rules) != [*pinned, None]:
+                if (
+                    str(resolve_destination(target.parent)) != str(rules.parent)
+                    or destination_identity(rules) != [*pinned, None]
+                ):
                     raise DestinationChanged
                 entry = rules.name if parent_fd is not None else rules
                 fd = os.open(entry, flags | os.O_CREAT | os.O_EXCL, rules_mode, dir_fd=parent_fd)

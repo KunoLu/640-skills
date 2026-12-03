@@ -317,6 +317,10 @@ def _bound_smoke_context(
     )
     contracts._bind_success_gate(applied, {"applied", "already-complete"})
     payload = manifest["payload"]
+    projects = [project for project in payload["projects"] if project["root"] == str(selected)]
+    if len(projects) != 1:
+        _fail("scope-conflict", "the manifest does not bind this exact project root")
+    project = projects[0]
     declaration = payload["deployment"]
     if (
         declaration is None
@@ -339,10 +343,6 @@ def _bound_smoke_context(
     require_private_directory(Path(payload["backup_root"]))
     migration._check_source_backups(manifest)
     migration._check_stage_backups({"apply": migration._result_index(applied)})
-    projects = [project for project in payload["projects"] if project["root"] == str(selected)]
-    if len(projects) != 1:
-        _fail("scope-conflict", "the manifest does not bind this exact project root")
-    project = projects[0]
     roots = tuple(_safe_directory(Path(item["root"]), "project root") for item in payload["projects"])
     git = _select_batch_git(roots, git=git)
     _require_project_git_scope(selected, git=git)

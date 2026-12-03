@@ -4481,7 +4481,7 @@ def _legacy_index(
 
 
 @contextmanager
-def _open_retained_ignore(path: Path, private_root: Path) -> Iterator[BinaryIO]:
+def _open_git_ignore_file(path: Path, private_root: Path) -> Iterator[BinaryIO]:
     if sys.platform == "darwin":
         with (
             _create_private_darwin_file(path, private_root) as (fd, recheck),
@@ -4496,7 +4496,7 @@ def _open_retained_ignore(path: Path, private_root: Path) -> Iterator[BinaryIO]:
             yield target
 
 
-def _remove_retained_ignore_entry(path: Path, created: os.stat_result) -> None:
+def _remove_git_ignore_entry(path: Path, created: os.stat_result, purpose: str) -> None:
     directory = stat.S_ISDIR(created.st_mode)
     try:
         _require_same_observation(
@@ -4505,7 +4505,51 @@ def _remove_retained_ignore_entry(path: Path, created: os.stat_result) -> None:
         # Never recursively remove an occupied scratch directory.
         (path.rmdir if directory else path.unlink)()
     except (ContractError, OSError):
-        _fail("privacy-unproven", "retained Git ignore scratch could not be removed safely")
+        _fail("privacy-unproven", f"{purpose} Git ignore scratch could not be removed safely")
+
+
+@contextmanager
+def _private_git_ignore_scratch(
+    excluded: tuple[Path, ...], purpose: str,
+) -> Iterator[tuple[Path, Callable[[Path], None], Callable[[Path, bytes], None]]]:
+    from onboard import _git_scratch_parent
+
+    try:
+        parent = _git_scratch_parent(excluded)
+        if parent is None:
+            _fail("privacy-unproven", f"{purpose} Git ignore replay requires scratch outside the selected checkouts")
+        sandbox = _private_sibling(parent, f"sbtd-{purpose}-ignore-", darwin_acl=True)
+        scratch_identity = sandbox.lstat()
+    except (OSError, RuntimeError):
+        _fail("privacy-unproven", f"private {purpose} Git ignore scratch could not be created")
+    with ExitStack() as cleanup:
+        cleanup.callback(_remove_git_ignore_entry, sandbox, scratch_identity, purpose)
+
+        def make_directory(path: Path) -> None:
+            try:
+                if sys.platform == "darwin":
+                    identity = _mkdir_private_darwin(path, sandbox)
+                else:
+                    path.mkdir(mode=0o700)
+                    identity = require_private_directory(path).lstat()
+            except FileExistsError:
+                _fail("ownership-conflict", f"{purpose} directory aliases cannot be reproduced")
+            except OSError:
+                _fail("privacy-unproven", f"private {purpose} Git ignore directories could not be created")
+            cleanup.callback(_remove_git_ignore_entry, path, identity, purpose)
+
+        def write_file(path: Path, content: bytes) -> None:
+            try:
+                with _open_git_ignore_file(path, sandbox) as target:
+                    if target.write(content) != len(content):
+                        _fail("write-failed", f"the {purpose} Git ignore copy was incomplete")
+                    target.flush()
+                    identity = os.fstat(target.fileno())
+            except OSError:
+                _fail("privacy-unproven", f"a private {purpose} Git ignore file could not be created")
+            cleanup.callback(_remove_git_ignore_entry, path, identity, purpose)
+
+        yield sandbox, make_directory, write_file
 
 
 def _retained_legacy_ignored(
@@ -4523,8 +4567,6 @@ def _retained_legacy_ignored(
     Only ignore files enter a private temporary tree. No payload, repository,
     index or worktree registration is copied or changed.
     """
-    from onboard import _git_scratch_parent
-
     git_dir = _git_bytes(root, ["rev-parse", "--absolute-git-dir"], git=git)
     git_top = _git_bytes(root, ["rev-parse", "--show-toplevel"], git=git)
     git_common = _git_bytes(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], git=git)
@@ -4556,41 +4598,9 @@ def _retained_legacy_ignored(
         f"{_LEGACY_DIR}/{relative}" + ("/" if relative in directories else ""): relative
         for relative in relative_paths
     }
-    try:
-        parent = _git_scratch_parent((top, directory, common, *selected_roots))
-        if parent is None:
-            _fail("privacy-unproven", "retained Git ignore replay requires scratch outside the selected checkouts")
-        sandbox = _private_sibling(parent, "sbtd-retained-ignore-", darwin_acl=True)
-        scratch_identity = sandbox.lstat()
-    except (OSError, RuntimeError):
-        _fail("privacy-unproven", "private retained Git ignore scratch could not be created")
-    with ExitStack() as cleanup:
-        cleanup.callback(_remove_retained_ignore_entry, sandbox, scratch_identity)
-
-        def make_directory(path: Path) -> None:
-            try:
-                if sys.platform == "darwin":
-                    identity = _mkdir_private_darwin(path, sandbox)
-                else:
-                    path.mkdir(mode=0o700)
-                    identity = require_private_directory(path).lstat()
-            except FileExistsError:
-                _fail("ownership-conflict", "retained directory aliases cannot be reproduced")
-            except OSError:
-                _fail("privacy-unproven", "private retained Git ignore directories could not be created")
-            cleanup.callback(_remove_retained_ignore_entry, path, identity)
-
-        def write_ignore(path: Path, content: bytes) -> None:
-            try:
-                with _open_retained_ignore(path, sandbox) as target:
-                    if target.write(content) != len(content):
-                        _fail("write-failed", "the retained Git ignore copy was incomplete")
-                    target.flush()
-                    identity = os.fstat(target.fileno())
-            except OSError:
-                _fail("privacy-unproven", "a private retained Git ignore file could not be created")
-            cleanup.callback(_remove_retained_ignore_entry, path, identity)
-
+    with _private_git_ignore_scratch((top, directory, common, *selected_roots), "retained") as (
+        sandbox, make_directory, write_ignore,
+    ):
         project = sandbox
         for name in project_relative.parts:
             project /= name
@@ -4982,7 +4992,7 @@ def _check_context_handoffs(
     head: str | None,
     *,
     git: Path | None = None,
-    selected_roots: Sequence[Path] = (),
+    selected_roots: Sequence[Path],
 ) -> None:
     """Bind private continuation summaries to the entire original context.
 
@@ -5190,21 +5200,47 @@ def _check_context_handoffs(
             "approval-required",
             "unfinished workspace context requires approved handoffs",
         )
+    scratch_exclusions = _handoff_git_exclusions(selected_roots, git=git)
     if git is None:
         tracked = store.tasks._git("ls-files", "-z", "--", "docs/handoffs")
         listed = tracked.stdout if tracked.returncode == 0 else None
     else:
-        listed = _bound_inventory_tracked(root, "docs/handoffs", git=git, selected_roots=selected_roots)
+        listed = _bound_inventory_tracked(root, "docs/handoffs", git=git, selected_roots=scratch_exclusions)
     if head is not None and listed is None:
         _fail("private-scope", "handoff tracked state cannot be verified")
     if listed:
         _fail("private-scope", "handoff storage must not be tracked")
-    _check_handoff_ignore(root, [Path(item["target_path"]) for item in handoff_items], git_image=git)
+    _check_handoff_ignore(
+        root, [Path(item["target_path"]) for item in handoff_items],
+        git_image=git, scratch_exclusions=scratch_exclusions,
+    )
 
 
-def _check_handoff_ignore(root: Path, targets: Sequence[Path], *, git_image: Path | None) -> None:
+def _handoff_git_exclusions(roots: Sequence[Path], *, git: Path | None) -> tuple[Path, ...]:
+    from sbtd_task_state import TaskStateError, TaskStore
+
+    excluded = list(roots)
+    for project in roots:
+        if _lstat(project / ".git") is None:
+            continue
+        try:
+            store = TaskStore(project, read_only=True, git_policy="bounded" if git is not None else "operator", git=git)
+            if not DeveloperStore._git_path(store, "--show-toplevel").samefile(project):
+                _fail("privacy-unproven", "handoff Git scratch exclusions do not match the selected checkout")
+            # Query each location separately; a Git path can contain a newline.
+            excluded.extend((
+                DeveloperStore._git_path(store, "--absolute-git-dir"),
+                DeveloperStore._git_path(store, "--path-format=absolute", "--git-common-dir"),
+            ))
+        except (TaskStateError, OSError, RuntimeError):
+            _fail("privacy-unproven", "handoff Git scratch exclusions cannot be verified")
+    return tuple(excluded)
+
+
+def _check_handoff_ignore(
+    root: Path, targets: Sequence[Path], *, git_image: Path | None, scratch_exclusions: tuple[Path, ...],
+) -> None:
     """Evaluate planned ignore bytes without changing the selected project."""
-    import tempfile
 
     from sbtd_migration import _append_blocks
     from sbtd_task_state import TaskStore
@@ -5214,26 +5250,34 @@ def _check_handoff_ignore(root: Path, targets: Sequence[Path], *, git_image: Pat
     current = b"" if state["type"] == "absent" else read_file(ignore_path, state)
     operation = _ignore_operation(root)
     planned = _append_blocks(current, [operation]) if operation is not None else current
-    with tempfile.TemporaryDirectory(prefix="sbtd-handoff-ignore-") as directory:
-        sandbox = Path(directory)
-        git = TaskStore(sandbox, git_policy="bounded" if git_image is not None else "operator", git=git_image)
-        initialized = git._git("init", "--quiet")
-        if initialized.returncode:
-            _fail("private-scope", "handoff ignore protection cannot be verified")
-        (sandbox / ".gitignore").write_bytes(planned)
-        for relative in ("docs/.gitignore", "docs/handoffs/.gitignore"):
-            source = root / relative
+    with _private_git_ignore_scratch(scratch_exclusions, "handoff") as (sandbox, make_directory, write_file):
+        # Make only the metadata Git needs for a read-only, index-free query.
+        admin = sandbox / ".git"
+        for directory in (admin, admin / "objects", admin / "refs"):
+            make_directory(directory)
+        write_file(admin / "HEAD", b"ref: refs/heads/ignore-replay\n")
+        if (admin / "head").exists():
+            # Match git init's case folding without asking Git to write.
+            write_file(admin / "config", b"[core]\n\tignorecase = true\n")
+        write_file(sandbox / ".gitignore", planned)
+        docs = sandbox / "docs"
+        made_docs = False
+        for directory in (docs, docs / "handoffs"):
+            source = root / directory.relative_to(sandbox) / ".gitignore"
             source_state = snapshot(source)
             if source_state["type"] == "absent":
                 continue
-            content = read_file(source, source_state)
-            target = sandbox / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+            if not made_docs:
+                make_directory(docs)
+                made_docs = True
+            if directory != docs:
+                make_directory(directory)
+            write_file(directory / ".gitignore", read_file(source, source_state))
         probes = (
             "docs/handoffs/",
             *(path.relative_to(root).as_posix() for path in targets),
         )
+        git = TaskStore(sandbox, read_only=True, git_policy="bounded" if git_image is not None else "operator", git=git_image)
         verdicts = git._ignore_verdicts(probes)
         if isinstance(verdicts, str) or not all(
             verdict.ignored for verdict in verdicts.values()
@@ -5844,6 +5888,7 @@ def plan_migration(
             read_current,
             source_ref,
             head,
+            selected_roots=roots,
         )
         identity_op = _identity_operation(root)
         publication_ops = [

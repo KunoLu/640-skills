@@ -73,6 +73,7 @@ from typing import Any, NoReturn
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_migration_files import (
     _canonical,
+    _open_private_darwin_directory,
     _preflight_posix_tree_permissions,
     _read_private_windows_file,
     _replay_posix_tree_permissions,
@@ -646,9 +647,17 @@ def check_cleanup_tree(
         _fail("state-conflict", "cleanup directory identity, owner, mode or native metadata changed after preview")
 
 
-def _private_posix_original_path(path: Path, private_root: Path) -> Path:
+@contextmanager
+def _private_posix_original_path(
+    path: Path, private_root: Path,
+) -> Iterator[tuple[Path, Callable[[], None] | None]]:
     root = require_private_directory(private_root, darwin_acl=True)
     path = _target_in_scope(path, root)
+    if sys.platform == "darwin":
+        with _open_private_darwin_directory(path.parent, root) as (fd, recheck):
+            _require_plain_posix_permissions(fd, os.fstat(fd))
+            yield path, recheck
+        return
     parent = require_private_directory(path.parent)
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -658,7 +667,7 @@ def _private_posix_original_path(path: Path, private_root: Path) -> Path:
             _fail("privacy-unproven", "the pre-cleanup original's private directory changed")
     finally:
         os.close(fd)
-    return path
+    yield path, None
 
 
 def check_cleanup_original(
@@ -669,17 +678,18 @@ def check_cleanup_original(
 
         check_original(backup_ref, proof["entries"], private_root=private_root)
     elif os.name == "posix" and proof["kind"] == "posix-mode-owner":
-        path = _private_posix_original_path(Path(backup_ref["path"]), private_root)
-        # Original filesystem identities bind withdrawal, not a private copy or a restore.
-        if _snapshot_posix_tree_permissions(path) != (backup_ref["state"], proof["entries"], proof["provenance"]):
-            _fail("preservation-failed", "the private pre-cleanup original bytes or permissions changed", exit_code=3)
+        with _private_posix_original_path(Path(backup_ref["path"]), private_root) as (path, recheck):
+            # Original filesystem identities bind withdrawal, not a private copy or a restore.
+            if _snapshot_posix_tree_permissions(path) != (backup_ref["state"], proof["entries"], proof["provenance"]):
+                _fail("preservation-failed", "the private pre-cleanup original bytes or permissions changed", exit_code=3)
+            if recheck is not None:
+                recheck()
     else:
         _fail("tree-permissions-unproven", "the pre-cleanup permission evidence is not native to this platform")
 
 
 def create_cleanup_original(
     target: Path, destination: Path, state: Mapping[str, Any], proof: Mapping[str, Any], *, private_root: Path,
-    darwin_acl: bool = False,
 ) -> dict[str, Any]:
     check_cleanup_tree(target, state, proof)
     if os.name == "nt":
@@ -687,13 +697,13 @@ def create_cleanup_original(
 
         original = create_original(target, destination, state, proof["entries"], private_root=private_root)
     else:
-        destination = _private_posix_original_path(destination, private_root)
-        _preflight_posix_tree_permissions(target, proof["entries"], provenance=proof["provenance"])
-        original = backup_reference(
-            {"path": str(target), "state": state}, destination, private_root=private_root, require_absent=True,
-            darwin_acl=darwin_acl,
-        )
-        _replay_posix_tree_permissions(destination, proof["entries"])
+        with _private_posix_original_path(destination, private_root) as (destination, recheck):
+            _preflight_posix_tree_permissions(target, proof["entries"], provenance=proof["provenance"])
+            original = backup_reference(
+                {"path": str(target), "state": state}, destination, private_root=private_root, require_absent=True,
+                darwin_acl=sys.platform == "darwin",
+            )
+            _replay_posix_tree_permissions(destination, proof["entries"], before_mode=recheck)
     check_cleanup_original(original, proof, private_root=private_root)
     check_cleanup_tree(target, state, proof)
     return original
@@ -734,7 +744,7 @@ def restore_cleanup_tree(
     else:
         _restore_posix_directory(
             backup_ref, target, proof["entries"], before_publish=before_publish, on_commit=on_commit,
-            provenance=proof["provenance"],
+            provenance=proof["provenance"], darwin_private_root=private_root,
         )
 
 

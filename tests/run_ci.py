@@ -24,7 +24,33 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_onboard_external_skills",
     "test_rc3_installer_boundaries",
 )
+BOUND_SCOPE_CASES = (
+    "test_sbtd_migration_history_regressions.HandoffIgnoreReplayTests.test_bound_handoff_replay_keeps_nested_ignore_precedence_with_git_overrides",
+    "test_sbtd_migration_history_regressions.HandoffIgnoreReplayTests.test_operator_handoff_replay_skips_misplaced_scratch_before_creation",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_direct_bound_smoke_rejects_home_project",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_direct_bound_smoke_refuses_before_optional_project_reads",
+    "test_rc3_launcher_cutover.LauncherCutoverRepairTests.test_bound_withdrawal_rechecks_relative_execution_operands",
+    "test_sbtd_retirement.RetirementProofTests.test_relative_execution_operands_need_a_proven_cwd",
+    "test_sbtd_retirement.RetirementProofTests.test_rootless_omp_observes_only_launcher_operands_without_authority",
+)
+POSIX_CUTOVER_CASES = (
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_preserves_bound_redirect",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_refuses_dangling_redirect",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_rechecks_redirect_at_publication",
+    "test_sbtd_trellis_uninstall.ExecuteTests.test_vendor_launch_rechecks_footprint_and_paths_after_batch_guard",
+    "test_sbtd_trellis_uninstall.ExecuteTests.test_vendor_launch_rechecks_binding_after_final_guard",
+)
+
 MACOS_CASES = (
+    *BOUND_SCOPE_CASES,
+    *POSIX_CUTOVER_CASES,
+    "test_sbtd_migration_history_regressions.HandoffIgnoreReplayTests.test_darwin_handoff_replay_refuses_rule_and_placeholder_acls_before_bytes",
+    "test_sbtd_cleanup_boundaries.DarwinVendorBackupPrivacyTests.test_vendor_preserves_live_changes_during_recursive_backup_proof",
+    "test_sbtd_cleanup_boundaries.DarwinVendorBackupPrivacyTests.test_vendor_rechecks_backup_after_final_planner_replay",
+    "test_sbtd_cleanup_boundaries.DarwinVendorBackupPrivacyTests.test_legacy_vendor_rechecks_primary_after_final_planner_replay",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_darwin_versioned_direct_skill_removal_proves_original_fd_before_bytes",
+    "test_sbtd_migration_files.MigrationFileTests.test_darwin_fresh_and_replacement_restore_refuse_staging_holder_drift",
+    "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_restore_rechecks_holder_before_mode_replay_and_publication",
     "test_sbtd_cleanup_boundaries.DarwinVendorBackupPrivacyTests.test_private_vendor_files_and_trees_are_copied_and_reused",
     "test_sbtd_cleanup_boundaries.DarwinVendorBackupPrivacyTests.test_vendor_refuses_acl_on_reused_holders_and_nested_originals",
     "test_sbtd_cleanup_boundaries.DarwinVendorBackupPrivacyTests.test_vendor_proves_new_directories_before_populating",
@@ -95,6 +121,10 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    *BOUND_SCOPE_CASES,
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_preserves_bound_redirect",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_refuses_dangling_redirect",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_rechecks_redirect_at_publication",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_v2_vendor_reuses_original_on_retry_and_recovery",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_v2_vendor_refuses_unbound_original_and_preserves_partial_outcome",
     "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
@@ -371,6 +401,9 @@ def required_native_cases(target, identities):
     elif target == "linux":
         required.update((
             case_sensitive,
+            *BOUND_SCOPE_CASES,
+            *POSIX_CUTOVER_CASES,
+            "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_upgrade_retirement_rechecks_private_original_at_mutation",
             "test_sbtd_migration_plan.MigrationAgentsNoTouchTests.test_project_only_ignore_write_is_refused_when_history_moves",
             "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
             "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_checks_no_touch_dependencies_of_successes",

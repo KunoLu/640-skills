@@ -283,6 +283,205 @@ class OperatorHandoffPolicyTests(unittest.TestCase):
                             self.assertEqual(list(shared_temp.iterdir()), [])
 
 
+def _at_ignore_destination_creation(scratch, relative, probe):
+    real_open = os.open
+
+    def observe_open(name, flags, mode=0o777, *, dir_fd=None):
+        def create():
+            return real_open(name, flags, mode, dir_fd=dir_fd)
+
+        path = Path(os.fsdecode(name))
+        if flags & os.O_CREAT and path.name == relative.name:
+            for tree in scratch.iterdir():
+                target = tree / relative
+                if path == target or (
+                    dir_fd is not None and not path.is_absolute() and target.parent.is_dir()
+                    and os.path.samestat(os.fstat(dir_fd), target.parent.stat())
+                ):
+                    return probe(target, create)
+        return create()
+
+    return mock.patch.object(os, "open", side_effect=observe_open)
+
+
+class HandoffIgnoreReplayTests(unittest.TestCase):
+    def setUp(self):
+        from tests.retirement_fixture import retirement_fixture_root
+
+        self.base = retirement_fixture_root(self.enterContext(tempfile.TemporaryDirectory()))
+        self.scratch = _private_sibling(self.base, "scratch-")
+        environment = {
+            key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "PATHEXT") if key in os.environ
+        }
+        environment.update(
+            HOME=str(self.base), USERPROFILE=str(self.base),
+            TMPDIR=str(self.scratch), TEMP=str(self.scratch), TMP=str(self.scratch),
+        )
+        self.enterContext(mock.patch.dict(os.environ, project_git_environment(environment, smoke=True), clear=True))
+        fixture = plan_fixture.MigrationHistoricBranchHandoffTests()
+        self.project, self.vault, home, items, sources, head = fixture.fixture(self.base / "réplay, inputs")
+        self.target, _ = fixture.approve(self.project, self.vault, items, sources, head)
+        self.decisions = plan_fixture._decisions(self.vault, items)
+        self.enterContext(plan_fixture._home_env(home))
+        self.rules = {
+            Path(".gitignore"): b"# Synthetic root policy\n",
+            Path("docs/.gitignore"): b"/fixture-doc.note\n",
+            Path("docs/handoffs/.gitignore"): b"/fixture-handoff.note\n",
+        }
+        for relative, content in self.rules.items():
+            plan_fixture._write(self.project / relative, content)
+
+    def plan(self, *other_roots):
+        return plan_migration(
+            [self.project, *other_roots], self.vault, "fixture", self.decisions, tool_versions=runtime_versions(),
+        )
+
+    def test_bound_handoff_replay_keeps_nested_ignore_precedence_with_git_overrides(self):
+        from sbtd_deployment_smoke import require_project_git_scopes
+        from sbtd_migration_plan import validate_legacy_inputs
+
+        manifest = self.plan()
+        image = require_project_git_scopes((self.project,))
+        metadata = self.project / ".git"
+        overrides = dict(
+            GIT_DIR=str(metadata), GIT_COMMON_DIR=str(metadata),
+            GIT_WORK_TREE=str(self.project), GIT_INDEX_FILE=str(metadata / "index"),
+        )
+        docs_ignore = self.project / "docs/.gitignore"
+        # A deeper rule can override the planned directory exclusion. Protecting
+        # only the approved file does not protect the directory.
+        (self.project / "docs/handoffs/.gitignore").write_bytes(f"/{self.target.name}\n".encode())
+        folded = self.scratch.with_name(self.scratch.name.upper()).exists()
+        cases = ((self.rules[Path("docs/.gitignore")], False), (b"!/HANDOFFS/\n", folded), (b"!/handoffs/\n", True))
+        for rule, blocked in cases:
+            with self.subTest(rule=rule):
+                docs_ignore.write_bytes(rule)
+                before = snapshot(self.base)
+                with mock.patch.dict(os.environ, overrides):
+                    if blocked:
+                        with self.assertRaises(contracts.ContractError) as error:
+                            validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                        self.assertEqual(error.exception.code, "private-scope")
+                    else:
+                        validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                self.assertFalse(self.target.exists())
+                self.assertEqual(snapshot(self.base), before)
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_operator_handoff_replay_skips_misplaced_scratch_before_creation(self):
+        from onboard import _git_scratch_parent
+        from sbtd_migration_files import _windows_create_private_directory
+
+        repository = self.base / ("main repository\nmetadata" if os.name == "posix" else "main repository")
+        repository.mkdir()
+        other_base = self.base / "second checkout"
+        other_base.mkdir()
+        other = other_base / "project"
+        for args in (
+            ("init", "--quiet", "--template="),
+            (
+                "-c", "user.name=fixture", "-c", "user.email=fixture@test", "-c", "commit.gpgsign=false",
+                "commit", "--quiet", "--allow-empty", "-m", "synthetic fixture",
+            ),
+            ("worktree", "add", "--quiet", "-b", "selected", str(other)),
+        ):
+            subprocess.run(native_git_argv(repository, *args), check=True, capture_output=True, timeout=10)
+        plan_fixture._base_tree(other_base)
+        common = repository / ".git"
+        admin = common / "worktrees" / other.name
+        self.assertTrue(admin.is_dir())
+        before = snapshot(self.base)
+
+        def observe_creation(create):
+            def checked(name, *args, **kwargs):
+                destination = Path(os.fsdecode(name))
+                self.assertFalse(destination.is_absolute() and any(
+                    destination.is_relative_to(path) for path in (self.project, other, common)
+                ))
+                return create(name, *args, **kwargs)
+
+            return checked
+
+        for first, second in ((other, common), (self.project, admin)):
+            with (
+                self.subTest(first=first.name, second=second.name),
+                mock.patch.dict(os.environ, TMPDIR=str(first), TEMP=str(second)),
+                mock.patch.object(tempfile, "tempdir", str(first)),
+                mock.patch.object(os, "mkdir", side_effect=observe_creation(os.mkdir)),
+                mock.patch(
+                    "sbtd_migration_files._windows_create_private_directory",
+                    side_effect=observe_creation(_windows_create_private_directory),
+                ),
+            ):
+                manifest = self.plan(other)
+                self.assertIn(str(self.target), {
+                    op["target"] for project in manifest["payload"]["projects"] for op in project["private_operations"]
+                })
+                self.assertEqual(snapshot(self.base), before)
+
+        # No eligible alternative to the misplaced candidate.
+        with (
+            mock.patch("onboard._git_scratch_parent", side_effect=lambda excluded: _git_scratch_parent(excluded, common)),
+            mock.patch.object(os, "mkdir", side_effect=AssertionError("scratch created before scope proof")),
+            mock.patch(
+                "sbtd_migration_files._windows_create_private_directory",
+                side_effect=AssertionError("scratch created before scope proof"),
+            ),
+            self.assertRaises(contracts.ContractError) as error,
+        ):
+            self.plan(other)
+        self.assertEqual(error.exception.code, "privacy-unproven")
+        self.assertFalse(self.target.exists())
+        self.assertEqual(snapshot(self.base), before)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_darwin_handoff_replay_refuses_rule_and_placeholder_acls_before_bytes(self):
+        from sbtd_deployment_smoke import require_project_git_scopes
+        from sbtd_migration_plan import validate_legacy_inputs
+        from tests.test_sbtd_native_cleanup_privacy import _darwin_acl, _set_darwin_acl
+
+        manifest = self.plan()
+        image = require_project_git_scopes((self.project,))
+        before = snapshot(self.base)
+        # A non-inherited ACL above the holder does not taint a private child.
+        with _darwin_acl(self.scratch, "everyone allow readattr"):
+            validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+        self.assertEqual(snapshot(self.base), before)
+        placements = [*self.rules, Path(".git/HEAD")]
+        if self.scratch.with_name(self.scratch.name.upper()).exists():
+            placements.append(Path(".git/config"))
+        for relative in placements:
+            with self.subTest(destination=relative):
+                observed = []
+
+                def deny(target, create):
+                    fd = create()
+                    try:
+                        _set_darwin_acl(target, "everyone deny execute")
+                        observed.append(os.dup(fd))
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    return fd
+
+                try:
+                    with (
+                        _at_ignore_destination_creation(self.scratch, relative, deny),
+                        self.assertRaises(contracts.ContractError) as error,
+                    ):
+                        validate_legacy_inputs(manifest, plan_fixture._reader, git=image)
+                    self.assertEqual(error.exception.code, "privacy-unproven")
+                    (destination,) = observed
+                    self.assertEqual(os.fstat(destination).st_size, 0)
+                    self.assertFalse(self.target.exists())
+                    self.assertEqual(snapshot(self.base), before)
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+                finally:
+                    for fd in observed:
+                        os.close(fd)
+
+
 @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
 class RetainedIgnorePrivacyTests(unittest.TestCase):
     _ancestor = Path(".gitignore")
@@ -378,24 +577,7 @@ class RetainedIgnorePrivacyTests(unittest.TestCase):
                 self.assertEqual(snapshot(self.base), before)
 
     def _at_destination_creation(self, relative, probe):
-        real_open = os.open
-
-        def observe_open(name, flags, mode=0o777, *, dir_fd=None):
-            def create():
-                return real_open(name, flags, mode, dir_fd=dir_fd)
-
-            path = Path(os.fsdecode(name))
-            if flags & os.O_CREAT and path.name == ".gitignore":
-                for tree in self.scratch.iterdir():
-                    target = tree / relative
-                    if path == target or (
-                        dir_fd is not None and not path.is_absolute() and target.parent.is_dir()
-                        and os.path.samestat(os.fstat(dir_fd), target.parent.stat())
-                    ):
-                        return probe(target, create)
-            return create()
-
-        return mock.patch.object(os, "open", side_effect=observe_open)
+        return _at_ignore_destination_creation(self.scratch, relative, probe)
 
     def test_darwin_retained_ignore_refuses_both_destination_acls_before_bytes(self):
         before = snapshot(self.base)

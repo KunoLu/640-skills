@@ -1644,6 +1644,8 @@ Set-Acl -LiteralPath $path -AclObject $acl
         target = self.launcher.parent.parent
         launch = shlex.join(["python", str(self.launcher)])
         literal = shlex.join(["echo", str(self.launcher)])
+        ordinary = self.home / "ordinary.py"
+        ordinary.write_bytes(b"# Inert fixture; never executed\n")
         with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
             for options, body, blocked in (
                 (["-O", "extglob", "-c"], launch, True),
@@ -1653,7 +1655,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 (["-ec"], "python -c 0", True),
                 (["--unknown-mode"], "opaque-input", True),
                 (["-euc"], literal, False),
-                (["-e", "-u", "-c"], shlex.join(["python", "ordinary.py", str(self.launcher)]), False),
+                (["-e", "-u", "-c"], shlex.join(["python", str(ordinary), str(self.launcher)]), False),
             ):
                 with self.subTest(options=options, blocked=blocked):
                     command = shlex.join(["bash", *options, body])
@@ -1681,6 +1683,8 @@ Set-Acl -LiteralPath $path -AclObject $acl
         relative = "~/" + self.launcher.relative_to(self.home).as_posix()
         hooks = self.home / "hooks.json"
         config = self.home / "config.toml"
+        ordinary = self.home / "ordinary.py"
+        ordinary.write_bytes(b"# Inert fixture; never executed\n")
         home_ref = "%USERPROFILE%" if os.name == "nt" else "$HOME"
         separator = "&" if os.name == "nt" else ";"
         launcher_data = f'{home_ref}/{self.launcher.relative_to(self.home).as_posix()}'
@@ -1688,11 +1692,11 @@ Set-Acl -LiteralPath $path -AclObject $acl
             {"command": f'echo "{relative}"'},
             {"command": f'echo "{launcher_data}" {separator} echo ready'},
             {"command": f'echo "{self.launcher}" > out'},
-            {"command": f'python ordinary.py "{relative}"'},
+            {"command": f'python "{ordinary}" "{relative}"'},
         ]}]}})
         config.write_bytes((
             '[mcp_servers.ordinary]\ncommand = "python"\n'
-            f'args = {json.dumps(["ordinary.py", relative, "${OPTION}"])}\n'
+            f'args = {json.dumps([str(ordinary), relative, "${OPTION}"])}\n'
         ).encode())
         selections = {"host": "codex", "projects": [], "configs": [
             {"role": "codex-hooks", "path": str(hooks)}, {"role": "codex-mcp", "path": str(config)},
@@ -2739,6 +2743,53 @@ Set-Acl -LiteralPath $path -AclObject $acl
         self.assertTrue(render_candidates(report, purpose="reset")["stop"])
         self.assertEqual(config.read_bytes(), raw)
 
+    def test_relative_execution_operands_need_a_proven_cwd(self):
+        session = self.home / "session"
+        (session / "bin").mkdir(parents=True)
+        (session / "bin/fixture-tool").write_bytes(b"inert executable fixture\n")
+        (session / "fixture-worker.py").write_bytes(b"# Inert fixture; never executed\n")
+        executable = ["bin/fixture-tool"]
+        python = str(self.home / "python")
+        scripts = [[python, "-W", "ignore", "fixture-worker.py", "data.txt"]]
+        if os.name == "nt":
+            _, drive_less = os.path.splitdrive(session / "fixture-worker.py")
+            scripts.append([python, drive_less])
+        join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("inspection must not spawn")):
+            for role, name, cwd_key, commands in (
+                ("codex-hooks", "hooks.json", "codex_cwds", (executable, *scripts)),
+                ("codex-mcp", "config.toml", "codex_cwds", (executable, *scripts)),
+                ("omp-mcp", "mcp.json", "omp_cwds", (executable, *scripts)),
+                ("codex-mcp", "config.toml", "omp_cwds", scripts),
+            ):
+                config = self.home / name
+                for argv in commands:
+                    with self.subTest(role=role, cwd_key=cwd_key, argv=argv):
+                        command, *args = argv
+                        if role == "codex-hooks":
+                            raw = self._write(config, {"hooks": {"SessionStart": [{"hooks": [{"command": join(argv)}]}]}})
+                        elif role == "codex-mcp":
+                            raw = (
+                                f'[mcp_servers.fixture]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n'
+                            ).encode()
+                            config.write_bytes(raw)
+                        else:
+                            raw = self._write(config, {"mcpServers": {"fixture": {"command": command, "args": args}}})
+                        row = {"role": role, "path": str(config), cwd_key: []}
+                        selections = {"configs": [row], "retiring_launchers": [str(self.launcher)]}
+                        if cwd_key == "omp_cwds":
+                            selections["omp_environ"] = {"HOME": str(self.home)}
+                        report = inspect_retirement(selections=selections)
+                        (item,) = report["items"]
+                        self.assertIsNone(item["launcher"])
+                        self.assertTrue(item["at_risk"])
+                        self.assertFalse(item["write_authority"])
+                        self.assertTrue(render_candidates(report, purpose="reset")["stop"])
+
+                        row[cwd_key] = [str(session)]
+                        self.assertEqual(inspect_retirement(selections=selections)["items"], [])
+                        self.assertEqual(config.read_bytes(), raw)
+
     def test_custom_mcp_entry_with_relative_launcher_and_explicit_cwd_is_watched(self):
         config = self.home / "mcp.json"
         path = self.launcher
@@ -2895,12 +2946,17 @@ Set-Acl -LiteralPath $path -AclObject $acl
         switch = ["/d", "/s", "/c"] if os.name == "nt" else ["-c"]
         invocation = f'python -E -s "{self.launcher}"'
         relative = f"./scripts/{self.launcher.name}"
+        ordinary = self.home / "ordinary.py"
+        ordinary.write_bytes(b"# Inert fixture; never executed\n")
         selections = {**self._select(config), "omp_environ": {"HOME": str(self.home)}}
         for entry, blocked, expected in (
             ({"command": "python", "args": [relative]}, True, None),
             ({"command": shell, "args": [*switch, invocation]}, True, self.launcher),
             ({"command": shell, "args": [*switch, f'echo "{self.launcher}"']}, False, None),
-            ({"command": "python", "args": ["ordinary.py", relative]}, False, None),
+            ({"command": "python", "args": ["-W", "ignore", str(ordinary), relative]}, False, None),
+            ({"command": str(self.home / "node"), "args": ["--inspect-port", "9229", str(ordinary), relative]},
+             False, None),
+            ({"command": str(self.home / "fixture-tool"), "args": ["--config=./settings.json", "data.txt"]}, False, None),
         ):
             with self.subTest(entry=entry):
                 raw = self._write(config, {"mcpServers": {"unowned": entry}})

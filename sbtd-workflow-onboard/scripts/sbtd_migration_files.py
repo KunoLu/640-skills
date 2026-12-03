@@ -49,7 +49,7 @@ import tempfile
 import types
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NamedTuple, NoReturn
 
 from onboard_contracts import ContractError, canonical_json_bytes
 import sbtd_retirement_permissions as _retirement_permissions
@@ -1123,12 +1123,21 @@ def _prove_private_darwin_directory(fd: int) -> os.stat_result:
     return info
 
 
+class _HeldDarwinPath(NamedTuple):
+    path: Path
+    fd: int
+    recheck: Callable[[], None]
+
+
 @contextlib.contextmanager
 def _open_private_darwin_directory(
-    directory: Path, private_root: Path,
+    directory: Path, private_root: Path | _HeldDarwinPath,
 ) -> Iterator[tuple[int, Callable[[], None]]]:
     """Hold the nofollow chain from the exact vault to the operation's parent."""
-    root = _canonical(private_root)
+    if isinstance(private_root, _HeldDarwinPath):
+        held, root = private_root, private_root.path
+    else:
+        held, root = None, _canonical(private_root)
     if not directory.is_relative_to(root) or ".." in directory.parts:
         _fail("scope-violation", "the private directory must be inside its Darwin vault")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -1144,7 +1153,7 @@ def _open_private_darwin_directory(
             chain.append((name, parent, fd))
             return fd
 
-        fd = open_directory(root, None)
+        fd = held.fd if held is not None else open_directory(root, None)
         for name in directory.relative_to(root).parts:
             fd = open_directory(name, fd)
 
@@ -1153,6 +1162,8 @@ def _open_private_darwin_directory(
                 observations = [_prove_private_darwin_directory(member) for _, _, member in chain]
                 for (name, parent, _), info in zip(chain, observations):
                     _require_same_observation(info, os.stat(name, dir_fd=parent, follow_symlinks=False))
+                if held is not None:
+                    held.recheck()
             except OSError:
                 _fail("privacy-unproven", "the Darwin vault directory chain could not be rechecked")
 
@@ -1160,12 +1171,23 @@ def _open_private_darwin_directory(
         yield fd, recheck
 
 
+@contextlib.contextmanager
+def _hold_private_darwin_directory(
+    directory: Path, identity: os.stat_result, private_root: Path | _HeldDarwinPath,
+) -> Iterator[_HeldDarwinPath]:
+    with _open_private_darwin_directory(directory, private_root) as (fd, recheck):
+        _require_same_observation(identity, os.fstat(fd), identity_only=True)
+        yield _HeldDarwinPath(directory, fd, recheck)
+
+
 def _require_private_darwin_parents(path: Path, private_root: Path) -> None:
     with _open_private_darwin_directory(path.parent, private_root):
         pass
 
 
-def _mkdir_private_darwin(path: Path, private_root: Path, *, exist_ok: bool = False) -> os.stat_result:
+def _mkdir_private_darwin(
+    path: Path, private_root: Path | _HeldDarwinPath, *, exist_ok: bool = False,
+) -> os.stat_result:
     with _open_private_darwin_directory(path.parent, private_root) as (parent, recheck):
         try:
             os.mkdir(path.name, 0o700, dir_fd=parent)
@@ -1192,7 +1214,9 @@ def _prove_private_darwin_member(fd: int, info: os.stat_result) -> None:
 
 
 @contextlib.contextmanager
-def _create_private_darwin_file(path: Path, private_root: Path) -> Iterator[tuple[int, Callable[[], None]]]:
+def _create_private_darwin_file(
+    path: Path, private_root: Path | _HeldDarwinPath,
+) -> Iterator[tuple[int, Callable[[], None]]]:
     """Create without overwrite; prove the chain and the fd that receives bytes."""
     with _open_private_darwin_directory(path.parent, private_root) as (parent, recheck_parent):
         fd = os.open(
@@ -1246,24 +1270,109 @@ def _snapshot_private_darwin_file(path: Path, private_root: Path) -> dict[str, A
         return {"type": "file", "checksum": _hash_stream(handle)}
 
 
-def _snapshot_private_darwin_backup(path: Path, private_root: Path) -> dict[str, Any]:
+@contextlib.contextmanager
+def _open_darwin_observation_parent(
+    path: Path, private_root: Path | None,
+) -> Iterator[tuple[int, Callable[[], None] | None]]:
+    if private_root is not None:
+        with _open_private_darwin_directory(path.parent, private_root) as bound:
+            yield bound
+        return
+
+    with contextlib.ExitStack() as stack:
+        parent = os.open(path.anchor, _search_directory_flags())
+        stack.callback(os.close, parent)
+        for name in path.parts[1:-1]:
+            info = _entry_at(parent, name)
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                _fail("unsafe-path", "a vendor resource parent is not a real directory")
+            parent = stack.enter_context(_open_observed_at(parent, name, info, ancestor=True))
+        yield parent, None
+
+
+class _DarwinCutoverObservation(NamedTuple):
+    path: Path
+    private_root: Path | None
+    root: os.stat_result
+    children: dict[str, list[tuple[str, str, os.stat_result]]]
+
+    def recheck(self) -> None:
+        """Recheck only the known names, not the bytes or a new directory listing."""
+        def check(parent: int, name: str, relative: str, expected: os.stat_result) -> None:
+            current = _entry_at(parent, name)
+            if current is None or not os.path.samestat(expected, current):
+                _fail("state-conflict", "the resource changed during its read-only observation")
+            if self.private_root is None and not stat.S_ISDIR(current.st_mode):
+                _require_same_observation(expected, current)
+                return
+            with _open_observed_at(parent, name, current) as fd:
+                if self.private_root is not None:
+                    _prove_private_darwin_member(fd, current)
+                # A directory's own stamp detects new names; each known member
+                # is also checked because leaf writes do not update ancestors.
+                _require_same_observation(expected, current)
+                for child_name, child_relative, child_info in self.children.get(relative, ()):
+                    check(fd, child_name, child_relative, child_info)
+
+        try:
+            with _open_darwin_observation_parent(self.path, self.private_root) as (parent, recheck):
+                check(parent, self.path.name, "", self.root)
+                if recheck is not None:
+                    recheck()
+        except OSError:
+            if self.private_root is not None:
+                _fail("privacy-unproven", "the private Darwin backup could not be rechecked safely")
+            _fail("read-failed", "the Darwin vendor resource could not be rechecked safely")
+
+
+def _snapshot_darwin_observed(
+    path: Path, *, private_root: Path | None = None,
+    observations: list[_DarwinCutoverObservation] | None = None,
+) -> dict[str, Any]:
     target = _canonical(path)
-    info = _lstat(target)
-    if info is not None and stat.S_ISREG(info.st_mode):
-        return _snapshot_private_darwin_file(target, private_root)
-    if info is None or not stat.S_ISDIR(info.st_mode):
-        _fail("privacy-unproven", "the private Darwin backup is not a regular file or directory")
+    children: dict[str, list[tuple[str, str, os.stat_result]]] | None = {} if observations is not None else None
+
+    def record(fd: int, relative: str, info: os.stat_result) -> None:
+        if private_root is not None:
+            _prove_private_darwin_member(fd, info)
+        if children is not None:
+            container, _, name = relative.rpartition("/")
+            children.setdefault(container, []).append((name, relative, info))
+
     try:
-        with _open_private_darwin_directory(target.parent, private_root) as (parent, recheck):
+        with _open_darwin_observation_parent(target, private_root) as (parent, recheck):
+            info = _entry_at(parent, target.name)
+            if info is None and private_root is None:
+                return dict(_ABSENT)
+            if info is None or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                if private_root is not None:
+                    _fail("privacy-unproven", "the private Darwin backup is not a regular file or directory")
+                _fail("unsafe-path", "path is a link or special file, not absent")
             with _open_observed_at(parent, target.name, info) as fd:
-                # Backup members keep the original modes behind the private chain.
-                _prove_private_darwin_member(fd, info)
-                recheck()
-                checksum, _ = _scan_directory(fd, member=lambda fd, _, info: _prove_private_darwin_member(fd, info))
-                recheck()
+                # Original modes are allowed only behind the proven private chain.
+                if recheck is not None:
+                    _prove_private_darwin_member(fd, info)
+                    recheck()
+                if stat.S_ISDIR(info.st_mode):
+                    kind = "directory"
+                    checksum, _ = _scan_directory(fd, member=record)
+                else:
+                    kind = "file"
+                    with os.fdopen(fd, "rb", closefd=False) as handle:
+                        checksum = _hash_stream(handle)
+                if recheck is not None:
+                    recheck()
     except OSError:
-        _fail("privacy-unproven", "the private Darwin backup tree could not be observed safely")
-    return {"type": "directory", "checksum": checksum}
+        if private_root is not None:
+            _fail("privacy-unproven", "the private Darwin backup could not be observed safely")
+        _fail("read-failed", "the Darwin vendor resource could not be observed safely")
+    if observations is not None and children is not None:
+        observations.append(_DarwinCutoverObservation(target, private_root, info, children))
+    return {"type": kind, "checksum": checksum}
+
+
+def _snapshot_private_darwin_backup(path: Path, private_root: Path) -> dict[str, Any]:
+    return _snapshot_darwin_observed(path, private_root=private_root)
 
 
 def _scope_root(scope: Path) -> Path:
@@ -1296,21 +1405,22 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
-def _apply_metadata(source: Path, target: Path | int) -> None:
+def _apply_metadata(source: Path, target: Path | int, *, preserve_mode: bool = True) -> None:
     info = source.lstat()
     try:
-        if isinstance(target, int):
-            os.fchmod(target, stat.S_IMODE(info.st_mode))
-        else:
-            os.chmod(target, stat.S_IMODE(info.st_mode))
+        if preserve_mode:
+            if isinstance(target, int):
+                os.fchmod(target, stat.S_IMODE(info.st_mode))
+            else:
+                os.chmod(target, stat.S_IMODE(info.st_mode))
         os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
     except OSError:
         _fail("write-failed", "original file metadata cannot be preserved")
 
 
 def _copy_file_fresh(
-    source: Path, target: Path, *, darwin_acl: bool = False, windows_private: bool = False,
-    darwin_private_root: Path | None = None,
+    source: Path, target: Path, *, windows_private: bool = False,
+    darwin_private_root: Path | _HeldDarwinPath | None = None, preserve_mode: bool = True,
 ) -> str:
     """Create a streamed copy and return the checksum of bytes we wrote."""
     created = False
@@ -1331,8 +1441,6 @@ def _copy_file_fresh(
                 descriptor, "wb", buffering=-1 if recheck is None else 0,
                 closefd=not windows_private and recheck is None,
             ) as target_handle:
-                if darwin_acl:
-                    _require_darwin_acl_absent(target_handle.fileno())
                 while chunk := source_handle.read(_CHUNK):
                     if recheck is not None:
                         recheck()
@@ -1346,7 +1454,7 @@ def _copy_file_fresh(
                 _apply_metadata(source, target)
             else:
                 recheck()
-                _apply_metadata(source, descriptor)
+                _apply_metadata(source, descriptor, preserve_mode=preserve_mode)
         return digest.hexdigest()
     except (TaskDataError, ContractError, OSError) as error:
         if created:
@@ -1705,8 +1813,8 @@ def _populate_tree(
     created: list[CreatedEntry] | None,
     *,
     preserve_root_metadata: bool = True,
-    darwin_acl: bool = False,
-    darwin_private_root: Path | None = None,
+    preserve_mode: bool = True,
+    darwin_private_root: Path | _HeldDarwinPath | None = None,
     darwin_root_identity: os.stat_result | None = None,
 ) -> None:
     """Populate an existing empty target with the complete source tree."""
@@ -1725,12 +1833,10 @@ def _populate_tree(
                 _fail("write-failed", "directory copy target cannot be created")
             if created is not None:
                 created.append((destination, "directory", None))
-            if darwin_acl:
-                require_private_directory(destination, darwin_acl=True)
             directories.append((entry, destination, identity))
         else:
             checksum = _copy_file_fresh(
-                entry, destination, darwin_acl=darwin_acl, darwin_private_root=darwin_private_root,
+                entry, destination, darwin_private_root=darwin_private_root, preserve_mode=preserve_mode,
             )
             if created is not None:
                 created.append((destination, "file", checksum))
@@ -1744,7 +1850,7 @@ def _populate_tree(
         else:
             with _open_private_darwin_directory(target_dir, darwin_private_root) as (fd, _):
                 _require_same_observation(identity, os.fstat(fd), identity_only=True)
-                _apply_metadata(source_dir, fd)
+                _apply_metadata(source_dir, fd, preserve_mode=preserve_mode)
 
 
 def _remove_created(created: list[CreatedEntry]) -> bool:
@@ -1888,7 +1994,9 @@ def discard_withdrawn_directory(
         )
 
 
-def _remove_staging(staging: Path, created: list[CreatedEntry]) -> None:
+def _remove_staging(
+    staging: Path, created: list[CreatedEntry], *, expected_identity: os.stat_result | None = None,
+) -> None:
     entries: list[dict[str, Any]] = [
         {"path": path.relative_to(staging).as_posix(), "type": kind, "checksum": checksum}
         for path, kind, checksum in created
@@ -1896,7 +2004,9 @@ def _remove_staging(staging: Path, created: list[CreatedEntry]) -> None:
     entries.sort(key=lambda entry: entry["path"])
     expected = {"type": "directory", "checksum": hashlib.sha256(canonical_json_bytes(entries)).hexdigest()}
     try:
-        discard_withdrawn_directory(staging, expected, scope=staging.parent)
+        info = _lstat(staging) if expected_identity is not None else None
+        _require_same_observation(expected_identity, info, identity_only=True)
+        discard_withdrawn_directory(staging, expected, scope=staging.parent, expected_live=info)
         return
     except (ContractError, OSError):
         pass
@@ -1964,12 +2074,18 @@ def _private_sibling(parent: Path, prefix: str, *, darwin_acl: bool = False) -> 
 
 
 def _stage_tree(
-    source: Path, expected: dict[str, Any], parent: Path, *, darwin_acl: bool = False,
+    source: Path, expected: dict[str, Any], parent: Path, *, darwin_stage: _HeldDarwinPath | None = None,
 ) -> tuple[Path, list[CreatedEntry]]:
-    staging = _private_sibling(parent, ".sbtd-migration-stage-", darwin_acl=darwin_acl)
+    staging = _private_sibling(parent, ".sbtd-migration-stage-") if darwin_stage is None else darwin_stage.path
+    identity = None if darwin_stage is None else os.fstat(darwin_stage.fd)
     created: list[CreatedEntry] = []
     try:
-        _populate_tree(source, staging, created, preserve_root_metadata=False, darwin_acl=darwin_acl)
+        _populate_tree(
+            source, staging, created, preserve_root_metadata=False, preserve_mode=darwin_stage is None,
+            darwin_private_root=darwin_stage,
+        )
+        if darwin_stage is not None:
+            darwin_stage.recheck()
         if snapshot(staging) != expected:
             _fail(
                 "preservation-failed",
@@ -1977,7 +2093,7 @@ def _stage_tree(
                 exit_code=3,
             )
     except ContractError:
-        _remove_staging(staging, created)
+        _remove_staging(staging, created, expected_identity=identity)
         raise
     return staging, created
 
@@ -2564,11 +2680,18 @@ def _replay_posix_owner(fd: int, uid: int, gid: int) -> None:
             _fail("posix-ownership-unproven", "the original group cannot be replayed")
 
 
-def _replay_posix_metadata(fd: int, expected: list[int]) -> None:
+def _replay_posix_metadata(
+    fd: int, expected: list[int], *, before_mode: Callable[[], None] | None = None,
+) -> None:
     uid, gid, mode = expected
-    if stat.S_IFMT(os.fstat(fd).st_mode) != stat.S_IFMT(mode):
+    info = os.fstat(fd)
+    if stat.S_IFMT(info.st_mode) != stat.S_IFMT(mode):
         _fail("state-conflict", "a staged directory member has the wrong type")
+    if before_mode is not None and info.st_gid != gid:
+        before_mode()
     _replay_posix_owner(fd, uid, gid)
+    if before_mode is not None:
+        before_mode()
     os.fchmod(fd, stat.S_IMODE(mode))
     if _posix_metadata(os.fstat(fd)) != expected:
         _fail("posix-ownership-unproven", "staged directory permissions differ from the approved permissions")
@@ -2576,8 +2699,22 @@ def _replay_posix_metadata(fd: int, expected: list[int]) -> None:
 
 def _stage(
     parent: Path, content: bytes, *, mode: int | None = None, posix_owner: tuple[int, int] | None = None,
-    darwin_acl: bool = False,
+    darwin_acl: bool = False, darwin_stage: _HeldDarwinPath | None = None,
 ) -> str:
+    if darwin_stage is not None:
+        # Keep the file at its creation mode through the caller's publication gate.
+        remaining = memoryview(content)
+        while remaining:
+            darwin_stage.recheck()
+            try:
+                written = os.write(darwin_stage.fd, remaining[:_CHUNK])
+            except OSError:
+                _fail("write-failed", "staged write cannot be prepared")
+            if not written:
+                _fail("write-failed", "staged write made no progress")
+            remaining = remaining[written:]
+        darwin_stage.recheck()
+        return str(darwin_stage.path)
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".sbtd-migration-", dir=parent)
     except OSError:
@@ -3012,20 +3149,43 @@ def _preflight_posix_tree_permissions(
         _release_removal_holder(holder, identity)
 
 
-def _replay_posix_tree_permissions(target: Path, expected: Mapping[str, list[int]]) -> None:
+def _replay_posix_tree_permissions(
+    target: Path, expected: Mapping[str, list[int]], *,
+    before_mode: Callable[[], None] | None = None, darwin_stage: _HeldDarwinPath | None = None,
+) -> None:
     entries = [(".", "directory", target), *_tree_entries(target)]
     if {relative for relative, _, _ in entries} != expected.keys():
         _fail("state-conflict", "directory permission evidence differs from the staged footprint")
     # Children before parents; a restored root may permit less traversal.
     for relative, kind, member in reversed(entries):
+        if darwin_stage is not None and relative == ".":
+            # Keep the root private until the descendants have been verified.
+            continue
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         if kind == "directory":
             flags |= os.O_DIRECTORY
-        fd = os.open(member, flags)
-        try:
-            _replay_posix_metadata(fd, expected[relative])
-        finally:
-            os.close(fd)
+        if darwin_stage is None:
+            fd = os.open(member, flags)
+            try:
+                _replay_posix_metadata(fd, expected[relative], before_mode=before_mode)
+            finally:
+                os.close(fd)
+            continue
+        with _open_private_darwin_directory(member.parent, darwin_stage) as (parent, recheck):
+            fd = os.open(member.name, flags, dir_fd=parent)
+            try:
+
+                def guard() -> None:
+                    info = os.fstat(fd)
+                    _prove_private_darwin_member(fd, info)
+                    if info.st_mode & 0o077:
+                        _fail("privacy-unproven", "a staged Darwin tree member lost its private mode")
+                    recheck()
+                    _require_same_observation(info, _entry_at(parent, member.name))
+
+                _replay_posix_metadata(fd, expected[relative], before_mode=guard)
+            finally:
+                os.close(fd)
 
 
 def _restore_posix_directory(
@@ -3033,6 +3193,7 @@ def _restore_posix_directory(
     *, before_publish: Callable[[], None] | None = None, on_commit: Callable[[str], None] | None = None,
     provenance: Mapping[str, str] | None = None,
     require_plain_linux_acl: bool = False,
+    darwin_private_root: Path | None = None,
 ) -> None:
     """Publish an absent cleanup directory only after private replay and readback."""
     source_path, state = _reference(backup_ref)
@@ -3042,7 +3203,8 @@ def _restore_posix_directory(
     else:
         _require_absent_cleanup_destination(target)
     darwin_acl = sys.platform == "darwin" and provenance is not None
-    require_private_directory(source.parent, darwin_acl=darwin_acl)
+    if not darwin_acl:
+        require_private_directory(source.parent)
     occupied = _lstat(target) is not None
     if before_publish is not None and occupied:
         raise FileExistsError("the cleanup recovery destination is occupied")
@@ -3053,42 +3215,82 @@ def _restore_posix_directory(
     identity = holder.lstat()
     retained = False
     try:
-        staged, created = _stage_tree(source, state, holder, darwin_acl=darwin_acl)
-        try:
-            _apply_metadata(source, staged)
-            _replay_posix_tree_permissions(staged, expected)
-            if before_publish is not None:
-                before_publish()
-            if before_publish is not None or require_plain_linux_acl:
-                staged_info = staged.lstat()
-                staged_identity = _posix_directory_identity(staged_info)
-                if _snapshot_posix_tree_permissions(
-                    staged, expected_identity=staged_identity, require_plain_linux_acl=require_plain_linux_acl,
-                ) != (state, expected, replay_provenance):
-                    _fail("preservation-failed", "staged directory bytes or permissions differ from the pre-cleanup original", exit_code=3)
-                _require_same_observation(staged_info, _lstat(staged))
-            rename_directory_exclusive(staged, target)
-        except BaseException as error:
+        with contextlib.ExitStack() as stack:
+            held = candidate = recheck_source = stage_identity = None
+            if darwin_acl:
+                _, recheck_source = stack.enter_context(
+                    _open_private_darwin_directory(source.parent, darwin_private_root or source.parent)
+                )
+                held = stack.enter_context(_hold_private_darwin_directory(holder, identity, holder))
+                stage_path = holder / (".sbtd-migration-stage-" + secrets.token_hex(8))
+                stage_identity = _mkdir_private_darwin(stage_path, held)
+                candidate = stack.enter_context(_hold_private_darwin_directory(stage_path, stage_identity, held))
+                staged, created = _stage_tree(source, state, holder, darwin_stage=candidate)
+            else:
+                staged, created = _stage_tree(source, state, holder)
             try:
-                _remove_staging(staged, created)
-            except RetainedObjectError as leftover:
-                if before_publish is None or not isinstance(error, FileExistsError):
-                    raise
-                retained = True
-                error.retained_refs = leftover.retained_refs
-            raise
-        if before_publish is not None or require_plain_linux_acl:
-            try:
-                published = target.lstat()
-                if _snapshot_posix_tree_permissions(
-                    target, expected_identity=staged_identity, require_plain_linux_acl=require_plain_linux_acl,
-                ) != (state, expected, replay_provenance):
-                    _fail("state-conflict", "published directory differs from the verified stage")
-                _require_same_observation(published, _lstat(target))
-                if on_commit is not None:
-                    on_commit(_posix_directory_identity(published))
-            except (ContractError, OSError, RuntimeError) as error:
-                raise RetainedObjectError(target, holder) from error
+                if candidate is not None:
+                    if before_publish is not None:
+                        before_publish()
+                    assert recheck_source is not None
+                    recheck_source()
+                    candidate.recheck()
+                    _apply_metadata(source, candidate.fd, preserve_mode=False)
+                    _replay_posix_tree_permissions(staged, expected, darwin_stage=candidate)
+                    candidate.recheck()
+                else:
+                    _apply_metadata(source, staged)
+                    _replay_posix_tree_permissions(staged, expected)
+                    if before_publish is not None:
+                        before_publish()
+                verify_publication = darwin_acl or before_publish is not None or require_plain_linux_acl
+                if verify_publication:
+                    staged_info = staged.lstat()
+                    if held is not None:
+                        _require_same_observation(stage_identity, staged_info, identity_only=True)
+                    staged_identity = _posix_directory_identity(staged_info)
+                    staged_state, staged_modes, staged_marks = _snapshot_posix_tree_permissions(
+                        staged, expected_identity=staged_identity, require_plain_linux_acl=require_plain_linux_acl,
+                    )
+                    if candidate is None:
+                        modes_match = staged_modes == expected
+                    else:
+                        modes_match = staged_modes.keys() == expected.keys() and all(
+                            staged_modes[name] == mode for name, mode in expected.items() if name != "."
+                        )
+                    if staged_state != state or not modes_match or staged_marks != replay_provenance:
+                        _fail("preservation-failed", "staged directory bytes or permissions differ from the pre-cleanup original", exit_code=3)
+                    _require_same_observation(staged_info, _lstat(staged))
+                if held is not None:
+                    assert candidate is not None and recheck_source is not None
+                    recheck_source()
+                    _require_same_observation(staged_info, os.fstat(candidate.fd))
+                    _replay_posix_metadata(candidate.fd, expected["."], before_mode=candidate.recheck)
+                    _require_darwin_acl_absent(candidate.fd)
+                    _require_same_observation(os.fstat(candidate.fd), _entry_at(held.fd, staged.name))
+                    held.recheck()
+                rename_directory_exclusive(staged, target)
+            except BaseException as error:
+                try:
+                    _remove_staging(staged, created, expected_identity=stage_identity)
+                except RetainedObjectError as leftover:
+                    if before_publish is None or not isinstance(error, FileExistsError):
+                        raise
+                    retained = True
+                    error.retained_refs = leftover.retained_refs
+                raise
+            if verify_publication:
+                try:
+                    published = target.lstat()
+                    if _snapshot_posix_tree_permissions(
+                        target, expected_identity=staged_identity, require_plain_linux_acl=require_plain_linux_acl,
+                    ) != (state, expected, replay_provenance):
+                        _fail("state-conflict", "published directory differs from the verified stage")
+                    _require_same_observation(published, _lstat(target))
+                    if on_commit is not None:
+                        on_commit(_posix_directory_identity(published))
+                except (ContractError, OSError, RuntimeError) as error:
+                    raise RetainedObjectError(target, holder) from error
     except RetainedObjectError:
         retained = True
         raise
@@ -3145,6 +3347,7 @@ def _commit_staged(
     require_plain_linux_acl: bool = False,
     before_publish: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
+    darwin_stage: tuple[_HeldDarwinPath, _HeldDarwinPath] | None = None,
 ) -> None:
     """Atomic commit of a staged file against an expected before-state.
 
@@ -3153,7 +3356,10 @@ def _commit_staged(
     Read the committed bytes back against ``expected_checksum``.
     """
     pending: str | None = temporary
+    darwin_holder, darwin_file = darwin_stage if darwin_stage is not None else (None, None)
     try:
+        if darwin_file is not None:
+            darwin_file.recheck()
         if expected_darwin_provenance is None and _hash_file(Path(pending)) != expected_checksum:
             _fail(
                 "preservation-failed",
@@ -3162,26 +3368,29 @@ def _commit_staged(
             )
         if snapshot(target) != before:
             _fail("state-conflict", "target changed while the write was staged")
-        mode_info = None
-        if staged_owner is not None:
-            assert staged_mode is not None
-            _verify_posix_permissions(_lstat(Path(pending)), staged_owner, staged_mode)
-        elif mode_source is not None:
-            mode_info = _lstat(mode_source)
-        elif before["type"] == "file":
-            mode_info = _lstat(target)
-        if mode_info is not None:
-            try:
-                os.chmod(pending, stat.S_IMODE(mode_info.st_mode))
-            except OSError:
-                _fail(
-                    "write-failed",
-                    "file mode cannot be carried onto the staged write",
-                )
+        if darwin_file is None:
+            mode_info = None
+            if staged_owner is not None:
+                assert staged_mode is not None
+                _verify_posix_permissions(_lstat(Path(pending)), staged_owner, staged_mode)
+            elif mode_source is not None:
+                mode_info = _lstat(mode_source)
+            elif before["type"] == "file":
+                mode_info = _lstat(target)
+            if mode_info is not None:
+                try:
+                    os.chmod(pending, stat.S_IMODE(mode_info.st_mode))
+                except OSError:
+                    _fail(
+                        "write-failed",
+                        "file mode cannot be carried onto the staged write",
+                    )
         if before_publish is not None:
             before_publish()
             if snapshot(target) != before:
                 _fail("state-conflict", "target changed before file publication")
+        if darwin_file is not None:
+            darwin_file.recheck()
         staged_identity = (
             _lstat(Path(pending))
             if on_commit is not None or expected_darwin_provenance is not None or require_plain_linux_acl
@@ -3191,7 +3400,7 @@ def _commit_staged(
             mark, = expected_darwin_provenance
             if staged_identity is None or staged_identity.st_nlink != 1:
                 _fail("state-conflict", "the staged Darwin file is not a fresh file")
-            if staged_owner is not None:
+            if staged_owner is not None and darwin_file is None:
                 assert staged_mode is not None
                 _verify_posix_permissions(staged_identity, staged_owner, staged_mode)
             if _darwin_member_provenance(Path(pending), staged_identity, checksum=expected_checksum) != mark:
@@ -3201,9 +3410,8 @@ def _commit_staged(
                 _fail("state-conflict", "the staged Linux file is not a fresh file")
             _require_plain_linux_file_acl(Path(pending), staged_identity)
         try:
-            if before["type"] == "absent":
-                os.link(pending, target)
-            else:
+            absent = before["type"] == "absent"
+            if not absent:
                 # Check after staging, at the last possible point before rename.
                 # POSIX replace does not provide a compare-and-swap syscall.
                 if expected_posix_identity is not None:
@@ -3217,6 +3425,27 @@ def _commit_staged(
                     _require_same_observation(expected_posix_identity, _lstat(_canonical(target)))
                 if expected_live is not None:
                     _require_same_observation(expected_live, _lstat(_canonical(target)))
+            if darwin_file is not None:
+                assert darwin_holder is not None
+                darwin_file.recheck()
+                fd = darwin_file.fd
+                if staged_identity is not None:
+                    _require_same_observation(staged_identity, os.fstat(fd))
+                if staged_owner is not None:
+                    assert staged_mode is not None
+                    _replay_posix_metadata(
+                        fd, [*staged_owner, stat.S_IFREG | staged_mode], before_mode=darwin_file.recheck,
+                    )
+                staged_identity = os.fstat(fd)
+                os.fsync(fd)
+                _prove_private_darwin_member(fd, os.fstat(fd))
+                _require_same_observation(staged_identity, _entry_at(darwin_holder.fd, darwin_file.path.name))
+                if expected_posix_identity is not None:
+                    _require_same_observation(expected_posix_identity, _lstat(target))
+                darwin_holder.recheck()
+            if absent:
+                os.link(pending, target)
+            else:
                 os.replace(pending, target)
                 pending = None
         except FileExistsError:
@@ -3228,7 +3457,18 @@ def _commit_staged(
             )
     finally:
         if pending is not None:
-            _unlink_quiet(Path(pending))
+            if darwin_file is None:
+                _unlink_quiet(Path(pending))
+            else:
+                assert darwin_holder is not None
+                name = darwin_file.path.name
+                try:
+                    _require_same_observation(
+                        os.fstat(darwin_file.fd), _entry_at(darwin_holder.fd, name), identity_only=True,
+                    )
+                    os.unlink(name, dir_fd=darwin_holder.fd)
+                except (ContractError, OSError) as error:
+                    raise RetainedObjectError(darwin_file.path) from error
     if expected_darwin_provenance is not None:
         try:
             published = _lstat(_canonical(target))
@@ -3447,14 +3687,27 @@ def write_file(
         holder = _private_sibling(target.parent, ".sbtd-retirement-stage-", darwin_acl=darwin_acl)
         identity = holder.lstat()
         try:
-            temporary = _stage(holder, payload, mode=mode, posix_owner=posix_owner, darwin_acl=darwin_acl)
-            _commit_staged(
-                target, temporary, before, None, _bytes_checksum(payload),
-                expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
-                expected_darwin_provenance=expected_darwin_provenance,
-                require_plain_linux_acl=require_plain_linux_acl,
-                before_publish=before_publish, on_commit=on_commit,
-            )
+            with contextlib.ExitStack() as stack:
+                darwin_stage = None
+                if darwin_acl:
+                    held = stack.enter_context(_hold_private_darwin_directory(holder, identity, holder))
+                    candidate = holder / (".sbtd-migration-" + secrets.token_hex(8))
+                    try:
+                        fd, recheck = stack.enter_context(_create_private_darwin_file(candidate, held))
+                    except OSError:
+                        _fail("write-failed", "staged write cannot be prepared")
+                    staged = _HeldDarwinPath(candidate, fd, recheck)
+                    darwin_stage = held, staged
+                    temporary = _stage(holder, payload, darwin_stage=staged)
+                else:
+                    temporary = _stage(holder, payload, mode=mode, posix_owner=posix_owner)
+                _commit_staged(
+                    target, temporary, before, None, _bytes_checksum(payload),
+                    expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
+                    expected_darwin_provenance=expected_darwin_provenance,
+                    require_plain_linux_acl=require_plain_linux_acl, darwin_stage=darwin_stage,
+                    before_publish=before_publish, on_commit=on_commit,
+                )
         finally:
             _release_removal_holder(holder, identity)
         return

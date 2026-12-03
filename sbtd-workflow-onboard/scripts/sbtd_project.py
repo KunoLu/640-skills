@@ -723,6 +723,20 @@ def _inspect_project_state(
         return _result(
             "blocked", exc.reason, exc.next_step, legacy_present=None
         ), git
+    bound = None
+    if migration_context is not None:
+        from onboard_contracts import ContractError
+        from sbtd_deployment_smoke import _bound_smoke_context
+
+        try:
+            bound = _bound_smoke_context(root_real, *migration_context, git=git)
+        except (ContractError, OSError, ValueError, RuntimeError):
+            return _result(
+                "blocked", "migration evidence does not prove this project's retained state",
+                "preserve originals and recheck the manifest, apply receipt and project",
+                legacy_present=None,
+            ), git
+        git = bound.git
     try:
         (root_real / _LEGACY_PATH).lstat()
     except FileNotFoundError:
@@ -736,23 +750,11 @@ def _inspect_project_state(
         ), git
     else:
         legacy_present = True
-    if migration_context is not None:
-        from onboard_contracts import ContractError
-        from sbtd_deployment_smoke import _bound_smoke_context
-
-        try:
-            bound = _bound_smoke_context(root_real, *migration_context, git=git)
-        except (ContractError, OSError, ValueError, RuntimeError):
-            return _result(
-                "blocked", "migration evidence does not prove this project's retained state",
-                "preserve originals and recheck the manifest, apply receipt and project",
-                legacy_present=legacy_present,
-            ), git
-        git = bound.git
+    if bound is not None:
         if legacy_present != (bound.retained_state is not None):
             return _result(
                 "blocked", "migration legacy state changed during inspection",
-                _REPAIR_NEXT, legacy_present=legacy_present,
+                _REPAIR_NEXT, legacy_present=None,
             ), git
     elif legacy_present:
         return _result(

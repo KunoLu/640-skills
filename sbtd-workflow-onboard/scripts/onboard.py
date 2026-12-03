@@ -1623,6 +1623,12 @@ def check_react_bits_project(project_root: Path, *, contained: bool = False) -> 
 def build_project_check(
     project_root: Path, skip_agents: bool = False, *, migration_context: tuple[Path, Path] | None = None
 ) -> dict[str, object]:
+    sbtd = None
+    if migration_context is not None:
+        sbtd = inspect_project_setup(project_root, skip_agents, migration_context=migration_context)
+        if sbtd["status"] != "success":
+            return {"projectRoot": str(project_root), "sbtd": sbtd}
+
     from sbtd_language_tooling import detect_project_languages
     contained = migration_context is not None or os.environ.get("SBTD_PROJECT_SMOKE") == "1"
 
@@ -1630,7 +1636,7 @@ def build_project_check(
         "projectRoot": str(project_root),
         "playwright": check_playwright_project(project_root, contained=contained),
         "reactBits": check_react_bits_project(project_root, contained=contained),
-        "sbtd": inspect_project_setup(project_root, skip_agents, migration_context=migration_context),
+        "sbtd": sbtd if sbtd is not None else inspect_project_setup(project_root, skip_agents),
         "languages": detect_project_languages(project_root, contained=contained),
     }
 
@@ -1667,34 +1673,32 @@ def print_projects_check_results(results: dict[str, object], as_json: bool) -> N
     print("Project checks:")
     for item in results["projects"]:
         print(f"- project root: {item['projectRoot']}")
-        playwright = item["playwright"]
-        print(
-            "  Playwright CLI: "
-            + (
-                "installed"
-                if playwright["installed"]
-                else "missing"
-                if playwright["applicable"]
-                else "not-needed"
+        if "playwright" in item:
+            playwright = item["playwright"]
+            print(
+                "  Playwright CLI: "
+                + (
+                    "installed"
+                    if playwright["installed"]
+                    else "missing"
+                    if playwright["applicable"]
+                    else "not-needed"
+                )
             )
-        )
-        react_bits = item["reactBits"]
-        print(
-            "  React Bits tier selection: "
-            + ("required" if react_bits["applicable"] else "not-needed")
-        )
+            react_bits = item["reactBits"]
+            print(
+                "  React Bits tier selection: "
+                + ("required" if react_bits["applicable"] else "not-needed")
+            )
         sbtd = item["sbtd"]
         print(f"  SBTD state: {sbtd['status']}")
         print(f"  Reason: {sbtd['reason']}")
         if sbtd["nextStep"]:
             print(f"  Next step: {sbtd['nextStep']}")
-        languages = item.get("languages") or []
-        names = (
-            ", ".join(str(entry["display"]) for entry in languages)
-            if languages
-            else "none detected"
-        )
-        print(f"  Languages: {names}")
+        if "languages" in item:
+            languages = item["languages"]
+            names = ", ".join(str(entry["display"]) for entry in languages) if languages else "none detected"
+            print(f"  Languages: {names}")
 
 
 def check_skill(
@@ -7948,7 +7952,8 @@ def _installer_mcp_preflight(
 ) -> int:
     from onboard_contracts import ContractError
     from sbtd_installer_omp import (
-        RulesMirrorPlan, RulesScopeChanged, destination_identity, print_destination_preflight, verify_file,
+        RulesMirrorPlan, RulesScopeChanged, destination_identity, print_destination_preflight,
+        resolve_destination, verify_file,
     )
     from sbtd_migration_files import _lstat
     from sbtd_upgrade_paths import path_contains, paths_overlap
@@ -7983,9 +7988,10 @@ def _installer_mcp_preflight(
         target = (Path(override).absolute() if override else user_home()) / ".claude.json"
     else:
         target = Path(menu_target).absolute()
-    direct_write = args.platform == "oh-my-pi" and not scope_only
+    omp = args.platform == "oh-my-pi"
+    direct_write = omp and not scope_only
     try:
-        physical_target = target.resolve()
+        physical_target = resolve_destination(target) if omp else target.resolve()
         omp_identity = destination_identity(physical_target) if direct_write else None
     except (ContractError, OSError, RuntimeError, ValueError):
         print("The MCP destination cannot be resolved safely. No configuration was written.", file=sys.stderr)
@@ -8009,7 +8015,7 @@ def _installer_mcp_preflight(
     mirror = None
     approved = None
     try:
-        if args.platform == "oh-my-pi" and scope_only and _lstat(target.parent.parent) is None:
+        if omp and scope_only and _lstat(target.parent.parent) is None:
             sibling = _installer_mirror_target(physical_target)
             if sibling is not None:
                 agents = _installer_global_agents(operations).resolve()

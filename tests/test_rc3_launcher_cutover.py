@@ -19,7 +19,7 @@ from tests import compare_rc3_write_captures as write_capture
 import onboard
 import sbtd_cleanup_legacy as cleanup
 import sbtd_upgrade_hosts as hosts
-from onboard_contracts import canonical_json_bytes
+from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_migration_files import require_private_directory, snapshot
 from tests.test_sbtd_upgrade_inventory import skill_names
 
@@ -428,8 +428,10 @@ class LauncherCutoverRepairTests(unittest.TestCase):
         hooks = fixture.codex / "hooks.json"
         selector = "%SBTD_TOOLS%" if os.name == "nt" else "$SBTD_TOOLS"
         operand = str(fixture.root / selector / "scripts/sbtd_graft_entry.py")
+        ordinary = fixture.root / "ordinary.py"
+        ordinary.write_bytes(b"# Inert fixture; never executed\n")
         flags = self.bindings(receipts)
-        for command, blocked in ((f'python ordinary.py "{operand}"', False), (f'python "{operand}"', True)):
+        for command, blocked in ((f'python "{ordinary}" "{operand}"', False), (f'python "{operand}"', True)):
             with self.subTest(blocked=blocked):
                 raw = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{"command": command}]}]}})
                 hooks.write_bytes(raw)
@@ -443,6 +445,48 @@ class LauncherCutoverRepairTests(unittest.TestCase):
                     self.assertIsNotNone(report["confirmationId"])
                 self.assertTrue(fixture.launcher.is_file())
                 self.assertEqual(hooks.read_bytes(), raw)
+
+    def test_bound_withdrawal_rechecks_relative_execution_operands(self):
+        from sbtd_launcher_retirement import bind_launcher_retirements, require_launcher_retirements
+
+        fixture = self.fixture()
+        target = fixture.launcher.parent.parent
+        hooks = fixture.codex / "hooks.json"
+        omp = fixture.home / ".omp/agent/mcp.json"
+        domains = [
+            {"host": "codex", "projects": [], "configs": [
+                {"role": "codex-mcp", "path": str(fixture.config)}, {"role": "codex-hooks", "path": str(hooks)},
+            ]},
+            {"host": "omp", "projects": [], "configs": [{"role": "omp-mcp", "path": str(omp)}]},
+        ]
+        interpreter, script = fixture.root / "python", fixture.root / "worker.py"
+        interpreter.write_bytes(b"inert interpreter fixture\n")
+        script.write_bytes(b"# Inert fixture; never executed\n")
+        launcher = fixture.launcher.read_bytes()
+
+        def register(command):
+            raw = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{"command": command}]}]}})
+            hooks.write_bytes(raw)
+            return raw
+
+        def bind():
+            return bind_launcher_retirements((), targets=[target], environ=fixture.env, selected=domains)
+
+        register(f'"{interpreter}" "{script}" "notes/data.txt"')
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("withdrawal guard must not spawn")):
+            bindings = bind()
+            self.assertEqual([row["target"] for row in bindings], [str(target)])
+            for command in ('"./bin/fixture-tool"', f'"{interpreter}" "worker.py"'):
+                with self.subTest(command=command):
+                    raw = register(command)
+                    with self.assertRaises(ContractError) as preview:
+                        bind()
+                    self.assertEqual(preview.exception.code, "launcher-scope-unproven")
+                    with self.assertRaises(ContractError) as cutover:
+                        require_launcher_retirements(bindings, target=target, environ=fixture.env)
+                    self.assertEqual(cutover.exception.code, "launcher-scope-unproven")
+                    self.assertEqual(hooks.read_bytes(), raw)
+                    self.assertEqual(fixture.launcher.read_bytes(), launcher)
 
     def test_proven_registration_with_unproven_launcher_cannot_be_retired(self):
         fixture = self.fixture()

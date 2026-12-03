@@ -2304,6 +2304,12 @@ def _apply_upgrade_local(
                 ):
                     _fail("state-conflict", "retirement bytes or permissions changed before preservation")
                 _require_retirement_original_metadata(destination, resource["before"], permissions)
+                if sys.platform.startswith("linux"):
+                    original = _bound_retirement_original(resource, backup_ref, vault, plan_id)
+                    action["preserve_linux_original"] = partial(
+                        _check_linux_retirement_original, original, vault, permissions["mode_before"],
+                        _lstat(_canonical(destination)),
+                    )
             if _WINDOWS_ACL in permissions:
                 from sbtd_migration_files import preflight_windows_permissions
                 from sbtd_retirement import retain_windows_permissions
@@ -3060,6 +3066,22 @@ def _check_retirement_original(
     _require_retirement_original_metadata(path, before, binding)
 
 
+def _check_linux_retirement_original(
+    backup: Mapping[str, Any], vault: Path, mode: str, preserved: os.stat_result | None,
+) -> None:
+    path = Path(backup["path"])
+    private_chain = (vault, path.parent.parent, path.parent)
+    for directory in private_chain:
+        require_private_directory(directory)
+    state, access, _identity = _observe_retirement_file(path)
+    if state != backup["state"] or access["mode_after"] != mode:
+        _fail("preservation-failed", "retirement original bytes or mode changed", exit_code=3)
+    for directory in reversed(private_chain):
+        require_private_directory(directory)
+    # The private copy need not have the live file's owner or group.
+    _require_same_observation(preserved, _lstat(_canonical(path)))
+
+
 def _removed_graft_operation(resource: Mapping[str, Any]) -> bool:
     if resource.get("kind") not in {"mcp", "shell"}:
         return False
@@ -3153,7 +3175,9 @@ def _write_resource(
             replay = {"posix_mode": int(mode_before, 8), "posix_owner": tuple(permissions[_POSIX_OWNER])}
             guard.update(_retirement_posix_options(permissions))
         preserve = None
-        if _DARWIN_PROVENANCE in permissions:
+        if sys.platform.startswith("linux"):
+            preserve = mutation["preserve_linux_original"]
+        elif _DARWIN_PROVENANCE in permissions:
             if backup_ref is None:
                 _fail("preservation-failed", "retirement requires its private original", exit_code=3)
             preserve = partial(

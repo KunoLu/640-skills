@@ -1423,6 +1423,84 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(snapshot(config), before)
                 self.assertEqual(list(config.parent.glob(".sbtd-retirement-stage-*")), [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native Linux upgrade retirement backup")
+    def test_linux_upgrade_retirement_rechecks_private_original_at_mutation(self) -> None:
+        from contextlib import ExitStack
+
+        from tests.test_sbtd_cleanup_legacy import _linux_named_access_acl
+
+        faults = {
+            "missing": "preservation-failed",
+            "bytes": "preservation-failed",
+            "mode": "preservation-failed",
+            "acl": "linux-file-acl-unproven",
+            "privacy": "privacy-unproven",
+            "identity": "state-conflict",
+        }
+        for remove_file in (False, True):
+            for fault, reason in faults.items():
+                with (
+                    self.subTest(remove_file=remove_file, fault=fault),
+                    tempfile.TemporaryDirectory() as directory,
+                    ExitStack() as cleanup,
+                ):
+                    scope, vault, config, _, installed = _codex_retirement_fixture(
+                        retirement_fixture_root(directory), remove_file=remove_file,
+                    )
+                    config.chmod(0o640)
+                    live = config.lstat()
+                    plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                    (resource,) = plan["payload"]["resources"]
+                    backup = sbtd_upgrade._upgrade_original_path(vault, plan["plan_id"], resource["id"])
+                    if remove_file:
+                        mutate = sbtd_upgrade.remove_reference
+                        callback = "before_withdrawal"
+                    else:
+                        mutate = sbtd_upgrade.write_file
+                        callback = "before_publish"
+
+                    def with_backup_fault(*args, **options):
+                        check = options[callback]
+
+                        def at_cutover():
+                            self.assertEqual(backup.read_bytes(), installed)
+                            if fault == "missing":
+                                backup.unlink()
+                            elif fault == "bytes":
+                                backup.write_bytes(b"# Changed fixture original\n")
+                            elif fault == "mode":
+                                backup.chmod(0o600)
+                            elif fault == "acl":
+                                cleanup.enter_context(_linux_named_access_acl(backup))
+                            elif fault == "privacy":
+                                backup.parent.chmod(0o750)
+                            else:
+                                copy = backup.with_suffix(".fixture-copy")
+                                copy.write_bytes(installed)
+                                copy.chmod(0o640)
+                                copy.replace(backup)
+                            if check is not None:
+                                check()
+
+                        options[callback] = at_cutover
+                        return mutate(*args, **options)
+
+                    with mock.patch.object(sbtd_upgrade, mutate.__name__, with_backup_fault):
+                        refused = sbtd_upgrade._apply_upgrade_local(
+                            plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                        )
+                    self.assertEqual(refused["status"], "failed")
+                    (row,) = refused["payload"]["resources"]
+                    self.assertEqual((row["result"], row["reason"]), ("failed", reason))
+                    self.assertIs(row["mutated"], False)
+                    self.assertNotIn("commit_identity", row)
+                    self.assertEqual(list((vault / "intents").glob("commit-intent-*.json")), [])
+                    self.assertTrue(os.path.samestat(live, config.lstat()))
+                    self.assertEqual(stat.S_IMODE(config.lstat().st_mode), 0o640)
+                    self.assertEqual(config.read_bytes(), installed)
+                    recovery = sbtd_upgrade.plan_recovery(plan, refused)
+                    self.assertEqual(recovery["payload"]["steps"], [])
+
     @unittest.skipUnless(sys.platform == "darwin", "native Darwin extended file ACLs")
     def test_darwin_upgrade_retirement_blocks_extended_file_acl_without_dropping_it(self) -> None:
         from contextlib import contextmanager

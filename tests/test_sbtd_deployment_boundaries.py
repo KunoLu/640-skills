@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
 import os
 import stat
@@ -32,6 +33,15 @@ from sbtd_migration_files import _private_sibling, snapshot
 from sbtd_migration_plan import plan_migration
 from sbtd_migration_verify import onboard_cli_smoke_command, verify_migration
 from sbtd_reconciliation import reconcile_deployment
+
+
+_SMOKE_SCRIPT = "playwright test --grep=SBTD_BOUND_OPTIONAL_METADATA_FIXTURE"
+
+
+def _write_smoke_package(root):
+    (root / "package.json").write_text(
+        json.dumps({"scripts": {"e2e": _SMOKE_SCRIPT}}), encoding="utf-8",
+    )
 
 
 def _environment(**overrides):
@@ -635,17 +645,126 @@ class DeploymentBoundaryTests(unittest.TestCase):
                         self.assertEqual(batch.agents.read_bytes(), PROJECT_AGENTS_TEMPLATE.read_bytes())
                         self.assertEqual(stat.S_IMODE(batch.agents.stat().st_mode), 0o600)
 
+    def _assert_direct_bound_smoke_refusal(self, root, code, stdout, stderr):
+        self.assertEqual(code, 2, stdout or stderr)
+        self.assertEqual(stderr, "")
+        self.assertNotIn(_SMOKE_SCRIPT, stdout)
+        report = json.loads(stdout)
+        self.assertEqual(set(report), {"mode", "projects"})
+        self.assertEqual(report["mode"], "check-projects")
+        project, = report["projects"]
+        self.assertEqual(set(project), {"projectRoot", "sbtd"})
+        self.assertEqual(project["projectRoot"], str(root))
+        state = project["sbtd"]
+        self.assertEqual(
+            (state["status"], state["legacyPresent"], state["activeTask"], state["bootstrapTask"]),
+            ("blocked", None, None, None),
+        )
+
     def test_direct_bound_smoke_rejects_home_project(self):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
+            base = retirement_fixture_root(directory)
             root, _, manifest, applied = _applied_retained_project(base)
             args = _migration_arguments(manifest, applied)
+            _write_smoke_package(root)
             before = snapshot(base)
-            accepted = _run_cli(root, base / "home", args)
-            self.assertEqual(accepted.returncode, 0, accepted.stdout)
+            for binding, expected in ((args, (0, "success")), ([], (2, "needs-user"))):
+                checked = _run_cli(root, base / "home", binding)
+                self.assertEqual(checked.returncode, expected[0], checked.stdout or checked.stderr)
+                project, = json.loads(checked.stdout)["projects"]
+                self.assertEqual(project["projectRoot"], str(root))
+                self.assertEqual(project["sbtd"]["status"], expected[1])
+                self.assertTrue(project["sbtd"]["legacyPresent"])
+                self.assertEqual(project["playwright"]["scripts"], {"e2e": _SMOKE_SCRIPT})
             rejected = _run_cli(root, root, args)
-            self.assertEqual(rejected.returncode, 2, rejected.stdout)
-            self.assertEqual(json.loads(rejected.stdout)["projects"][0]["sbtd"]["status"], "blocked")
+            self._assert_direct_bound_smoke_refusal(root, rejected.returncode, rejected.stdout, rejected.stderr)
+            self.assertEqual(snapshot(base), before)
+
+    def test_direct_bound_smoke_refuses_before_optional_project_reads(self):
+        import onboard
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = retirement_fixture_root(directory)
+            root, _, manifest, applied = _applied_retained_project(base / "selected")
+            foreign, _, _, foreign_apply = _applied_retained_project(base / "other")
+            home = base / "selected" / "home"
+            context = _migration_arguments(manifest, applied)
+            for project in (root, foreign):
+                _write_smoke_package(project)
+            optional_paths = {
+                project / marker
+                for project in (root, foreign)
+                for marker in (
+                    ".trellis", "package.json", "playwright.config.ts", "tests/e2e",
+                    "components.json", "pyproject.toml",
+                )
+            }
+            attempted = []
+
+            # A sealed .trellis target is canonicalized while the manifest's
+            # ownership is validated. Opening it or probing legacy presence
+            # for diagnostics is different and must still be detected.
+            def guard(access, *, canonicalize=False):
+                def open_or_probe(path, *args, **kwargs):
+                    candidate = Path(os.fsdecode(path))
+                    if candidate in optional_paths and not (canonicalize and candidate.name == ".trellis"):
+                        attempted.append(path)
+                        raise OSError("refused smoke must not inspect fixture metadata")
+                    return access(path, *args, **kwargs)
+                return open_or_probe
+
+            def cli(arguments, *, caller=home, as_json=True):
+                argv = ["onboard", "check-projects", *arguments]
+                if as_json:
+                    argv.append("--json")
+                with (
+                    mock.patch.dict(os.environ, _environment(HOME=str(caller), USERPROFILE=str(caller)), clear=True),
+                    mock.patch.object(sys, "argv", argv),
+                    contextlib.redirect_stdout(io.StringIO()) as stdout,
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    try:
+                        code = onboard.main()
+                    except SystemExit as exc:
+                        code = exc.code
+                return code, stdout.getvalue(), stderr.getvalue()
+
+            before = snapshot(base)
+            with (
+                mock.patch.object(Path, "resolve", guard(Path.resolve, canonicalize=True)),
+                mock.patch.object(Path, "lstat", guard(Path.lstat)),
+                mock.patch.object(os, "open", guard(os.open)),
+            ):
+                selection = ["--projects-root", str(root)]
+                for label, selected, caller, binding in (
+                    ("protected home", root, root, context),
+                    ("unbound root", foreign, home, context),
+                    ("wrong apply", root, home, _migration_arguments(manifest, foreign_apply)),
+                ):
+                    with self.subTest(refusal=label):
+                        self._assert_direct_bound_smoke_refusal(
+                            selected, *cli(["--projects-root", str(selected), *binding], caller=caller),
+                        )
+                code, stdout, stderr = cli([*selection, *context], caller=root, as_json=False)
+                self.assertEqual((code, stderr), (2, ""))
+                self.assertIn("SBTD state: blocked", stdout)
+                for omitted in ("Playwright", "React Bits", "Languages:", _SMOKE_SCRIPT):
+                    self.assertNotIn(omitted, stdout)
+
+                for label, arguments in (
+                    ("omitted root", context),
+                    ("empty root", ["--projects-root", "", *context]),
+                    ("empty root list", ["--projects-root", ",", *context]),
+                    ("multiple roots", ["--projects-root", f"{root},{foreign}", *context]),
+                    ("duplicate roots", ["--projects-root", f"{root},{root}", *context]),
+                    ("one evidence path", [*selection, *context[:2]]),
+                    ("skip rules", [*selection, *context, "--skip-project-agents"]),
+                ):
+                    with self.subTest(refusal=label):
+                        code, stdout, stderr = cli(arguments)
+                        self.assertEqual((code, stdout), (2, ""))
+                        self.assertIn("invalid arguments; use --help for supported syntax", stderr)
+            self.assertEqual(attempted, [])
             self.assertEqual(snapshot(base), before)
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows USERPROFILE resolution")
@@ -654,12 +773,12 @@ class DeploymentBoundaryTests(unittest.TestCase):
             base = retirement_fixture_root(directory)
             root, _, manifest, applied = _applied_retained_project(base)
             home = base / "home"
+            _write_smoke_package(root)
             before = snapshot(base)
             rejected = subprocess.run(
                 onboard_cli_smoke_command(root) + _migration_arguments(manifest, applied), cwd=home,
                 env=_environment(HOME=str(home), USERPROFILE=str(root), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1"),
                 check=False, capture_output=True, text=True, encoding="utf-8", timeout=30,
             )
-            self.assertEqual(rejected.returncode, 2, rejected.stdout)
-            self.assertEqual(json.loads(rejected.stdout)["projects"][0]["sbtd"]["status"], "blocked")
+            self._assert_direct_bound_smoke_refusal(root, rejected.returncode, rejected.stdout, rejected.stderr)
             self.assertEqual(snapshot(base), before)

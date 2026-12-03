@@ -37,6 +37,7 @@ from sbtd_cleanup_targets import (
 )
 from sbtd_launcher_retirement import require_fixed_omp_agent_directory
 from sbtd_migration_files import (
+    _DarwinCutoverObservation,
     _canonical,
     _is_reparse,
     _lstat,
@@ -45,7 +46,6 @@ from sbtd_migration_files import (
     _require_plain_linux_file_acl,
     _restore_posix_directory,
     _snapshot_darwin_file_provenance,
-    _snapshot_private_darwin_backup,
     _snapshot_posix_tree_permissions,
     _tree_entries,
     assert_private_file,
@@ -3531,7 +3531,7 @@ def _apply_cleanup_locked(
                     break
                 continue
             if item["kind"] == "trellis-uninstall":
-                from sbtd_trellis_uninstall import execute_trellis_uninstall
+                from sbtd_trellis_uninstall import _bind_darwin_vendor_backup, execute_trellis_uninstall
 
                 row["vendor_descendant_modes_before"] = vendor_descendant_modes[str(path)]
                 vendor_paths = _vendor_resources(item)
@@ -3540,17 +3540,18 @@ def _apply_cleanup_locked(
                     if "graft" in other and other["path"] in vendor_paths
                 }
 
-                def before_vendor() -> None:
+                def before_vendor() -> _DarwinCutoverObservation | None:
                     recheck_write_scope(item)
-                    if sys.platform == "darwin":
-                        original = row["backup_ref"]
-                        if _snapshot_private_darwin_backup(Path(original["path"]), vault) != original["state"]:
-                            _fail("backup-conflict", "the private cleanup original changed before vendor execution")
+                    original = _bind_darwin_vendor_backup(
+                        row["backup_ref"], vault, code="backup-conflict",
+                        message="the private cleanup original changed before vendor execution",
+                    ) if sys.platform == "darwin" else None
                     _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
                         descendant_modes=row["vendor_descendant_modes_before"], composed=composed,
                         darwin_metadata=darwin_metadata,
                     )
+                    return original
 
                 outcome = execute_trellis_uninstall(
                     Path(item["root"]), item["trellis"], vault, environ=environ,
@@ -4232,6 +4233,7 @@ def _restore_retired(
     if row["before"]["type"] == "directory":
         options = {} if darwin_metadata is None else {
             "provenance": darwin_metadata[str(path)]["provenance"], "before_publish": verify_backup,
+            "darwin_private_root": vault,
         }
         if sys.platform.startswith("linux"):
             options.update(require_plain_linux_acl=True, before_publish=verify_backup)

@@ -390,6 +390,72 @@ class MigrationFileTests(unittest.TestCase):
                     self.assertEqual(other.read_bytes(), b"edited")
                     self.assertEqual(stat.S_IMODE(other.lstat().st_mode), 0o600)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin staging ACLs")
+    def test_darwin_fresh_and_replacement_restore_refuse_staging_holder_drift(self):
+        from tests.test_sbtd_native_cleanup_privacy import _set_darwin_acl
+
+        for existing in (False, True):
+            for phase in ("before-mode", "cutover"):
+                with self.subTest(existing=existing, phase=phase), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory).resolve()
+                    target = root / "rules"
+                    before = ABSENT
+                    identity = None
+                    if existing:
+                        target.write_bytes(b"current")
+                        target.chmod(0o600)
+                        before = file_state(b"current")
+                        identity = target.stat()
+                    owner = (os.geteuid(), (identity or root.stat()).st_gid)
+                    published = []
+                    seen = []
+                    fsync = os.fsync
+
+                    def stage():
+                        holder, = root.glob(".sbtd-retirement-stage-*")
+                        candidate, = holder.iterdir()
+                        return holder, candidate
+
+                    def check_before_mode():
+                        holder, candidate = stage()
+                        fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW)
+                        self.addCleanup(os.close, fd)
+                        seen.append(fd)
+                        self.assertEqual(candidate.read_bytes(), b"isolated original")
+                        self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode) & 0o077, 0)
+                        if phase == "before-mode":
+                            _set_darwin_acl(holder, "everyone deny writeextattr")
+
+                    def sync_before_cutover(fd):
+                        fsync(fd)
+                        holder, candidate = stage()
+                        if phase == "cutover" and os.path.samestat(os.fstat(fd), candidate.stat()):
+                            self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), 0o640)
+                            _set_darwin_acl(holder, "everyone deny writeextattr")
+
+                    options = {
+                        "scope": root, "expected_posix_identity": identity, "posix_mode": 0o640,
+                        "posix_owner": owner, "on_commit": published.append,
+                    }
+                    with mock.patch.object(os, "fsync", side_effect=sync_before_cutover), self.assertRaises(ContractError) as refused:
+                        write_file(target, b"isolated original", before, before_publish=check_before_mode, **options)
+                    self.assertEqual(refused.exception.code, "privacy-unproven")
+                    self.assertEqual(snapshot(target), before)
+                    if identity is not None:
+                        self.assertTrue(os.path.samestat(identity, target.stat()))
+                    self.assertFalse(published)
+                    self.assertEqual(list(root.glob(".sbtd-retirement-stage-*")), [])
+                    if phase == "before-mode":
+                        self.assertEqual(stat.S_IMODE(os.fstat(seen[0]).st_mode) & 0o077, 0)
+
+                    write_file(target, b"isolated original", before, **options)
+                    self.assertEqual(target.read_bytes(), b"isolated original")
+                    info = target.stat()
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o640)
+                    self.assertEqual((info.st_uid, info.st_gid), owner)
+                    committed, = published
+                    self.assertTrue(os.path.samestat(committed, info))
+
     @unittest.skipUnless(os.name == "posix", "POSIX file ownership")
     def test_posix_restore_refuses_unrecorded_or_unreplayable_owner(self):
         with tempfile.TemporaryDirectory() as directory:

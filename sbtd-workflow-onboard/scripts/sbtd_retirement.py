@@ -2161,9 +2161,14 @@ def _matches_proof_chain(
     return matches(original, live)
 
 
+def _absolute_launch_path(path: str) -> bool:
+    # Older Windows Python treats drive-less rooted paths as absolute in isabs().
+    return Path(path).is_absolute() if os.name == "nt" else os.path.isabs(path)
+
+
 def _launcher_paths(launcher: str) -> set[str]:
     """Alternate spellings for dependency reporting only; never a file authority."""
-    if not _abs(launcher) or "\x00" in launcher:
+    if not _absolute_launch_path(launcher) or "\x00" in launcher:
         return set()
     try:
         return {os.path.realpath(launcher)}
@@ -2214,9 +2219,11 @@ def _launcher_token(
     for value in values:
         if not isinstance(value, str) or not value or "\x00" in value:
             continue
-        candidates = (value,) if _abs(value) else (os.path.join(cwd, value) for cwd in cwds)
+        candidates = (value,) if _absolute_launch_path(value) else (os.path.join(cwd, value) for cwd in cwds)
         for path in candidates:
             paths = _launcher_paths(path)
+            if not paths:
+                continue
             if _matching_launcher_path(paths, retiring) or _in_replacement(path, paths, replacement_roots):
                 return path
             if any(Path(Path(p).name) == Path(_LAUNCHER_NAME) for p in paths) or (
@@ -2370,11 +2377,26 @@ def _executable_name(command: str) -> str:
     return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", re.split(r"[/\\]", command)[-1].casefold())
 
 
+@dataclass(frozen=True, slots=True)
+class _CwdRelativeOperand:
+    """An execution path, not merely a candidate wrapper argument."""
+
+    path: str
+
+
+_LaunchOperand = str | _CwdRelativeOperand | None
+
+
+def _operand_path(operand: _LaunchOperand) -> str | None:
+    return operand.path if isinstance(operand, _CwdRelativeOperand) else operand
+
+
+
 def _shell_operands(
     command: str, *, cmd: bool, powershell: bool = False, wrapper_args: bool = False, depth: int = 0,
     uncertain_cwd: bool = False,
     shell_environ: Mapping[str, str] | None = None,
-) -> Iterator[str | None]:
+) -> Iterator[_LaunchOperand]:
     """Recognize simple shell invocations; opaque syntax is not negative evidence."""
     words = _CMD_SHELL_WORD if cmd else _POWERSHELL_WORD if powershell else _POSIX_SHELL_WORD
     separators = "();|&\n\r" if not cmd else "()|&\n\r"
@@ -2383,7 +2405,7 @@ def _shell_operands(
     redirect = False
     offset = 0
 
-    def operands() -> Iterator[str | None]:
+    def operands() -> Iterator[_LaunchOperand]:
         nonlocal uncertain_cwd, shell_environ
         if not argv:
             return
@@ -2398,12 +2420,13 @@ def _shell_operands(
         ):
             uncertain_cwd = True
             return
-        for path in _launch_operands(
+        for operand in _launch_operands(
             argv, wrapper_args=wrapper_args, depth=depth, uncertain_cwd=uncertain_cwd,
             shell_environ=shell_environ,
         ):
             # Never treat a remaining expansion as part of a literal path.
-            yield None if path is not None and any(mark in path for mark in expansion) else path
+            path = _operand_path(operand)
+            yield None if path is not None and any(mark in path for mark in expansion) else operand
         if command in _SHELL_DYNAMIC_CONTEXT or (cmd and command == "call"):
             uncertain_cwd = True
             shell_environ = {} if shell_environ is not None else None
@@ -2484,8 +2507,8 @@ def _shell_operands(
 
 def _shell_invocation_operands(
     name: str, args: list[str], *, wrapper_args: bool, depth: int, uncertain_cwd: bool,
-    shell_environ: Mapping[str, str] | None, resolve_script: Callable[[str], str | None],
-) -> Iterator[str | None]:
+    shell_environ: Mapping[str, str] | None, resolve_script: Callable[[str], _LaunchOperand],
+) -> Iterator[_LaunchOperand]:
     # Support only an unambiguous invocation prefix. In particular, a
     # non-flag word after an unknown flag might be that flag's value, not a script.
     cmd = name == "cmd"
@@ -2642,20 +2665,21 @@ def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | No
 def _launch_operands(
     argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0, uncertain_cwd: bool = False,
     shell_environ: Mapping[str, str] | None = None,
-) -> Iterator[str | None]:
+) -> Iterator[_LaunchOperand]:
     if not argv or not isinstance(command := argv[0], str) or not command:
         return
 
-    def at_cwd(value: str, *, file_operand: bool = False) -> str | None:
+    def at_cwd(value: str, *, file_operand: bool = False, wrapper_argument: bool = False) -> _LaunchOperand:
         if shell_environ is not None:
             if (resolved := _codex_path(value, shell_environ)) is None:
                 return None
             value = resolved
-        if (
-            uncertain_cwd and value and not Path(value).is_absolute()
-            and (file_operand or Path(value).name != value or value.casefold() == _LAUNCHER_NAME)
-        ):
-            return None
+        track_relative = wrapper_args and not wrapper_argument
+        if (uncertain_cwd or track_relative) and value and not _absolute_launch_path(value):
+            if uncertain_cwd and (file_operand or Path(value).name != value or value.casefold() == _LAUNCHER_NAME):
+                return None
+            if track_relative and (file_operand or os.path.basename(value) != value):
+                return _CwdRelativeOperand(value)
         return value
 
     yield at_cwd(command)
@@ -2718,7 +2742,7 @@ def _launch_operands(
         return
     if name not in _JS_INTERPRETER:
         if wrapper_args:
-            yield from (at_cwd(arg) for arg in _omp_launch_args(tuple(args)))
+            yield from (at_cwd(arg, wrapper_argument=True) for arg in _omp_launch_args(tuple(args)))
         return
     for arg in args:
         if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
@@ -2744,43 +2768,56 @@ def _launch_operands(
 def _omp_launch_operands(
     argv: Sequence[Any], environ: Mapping[str, str], *, wrapper_args: bool = False,
     shell_environ: Mapping[str, str] | None = None,
-) -> Iterator[str | None]:
+) -> Iterator[_LaunchOperand]:
     # Substitute only selected home paths. Unbound placeholders in data
     # arguments do not matter, but an indeterminate executable operand does.
     expanded = [value if (path := _omp_path(value, environ)) is None else path for value in argv]
     for operand in _launch_operands(expanded, wrapper_args=wrapper_args, shell_environ=shell_environ):
-        yield _omp_path(operand, environ)
+        path = _operand_path(operand)
+        expanded_path = _omp_path(path, environ)
+        if expanded_path == path:
+            yield operand
+        elif expanded_path is not None and isinstance(operand, _CwdRelativeOperand):
+            yield _CwdRelativeOperand(expanded_path)
+        else:
+            yield expanded_path
 
 
-def _codex_hook_operands(command: str, environ: Mapping[str, str]) -> Iterator[str | None]:
+def _codex_hook_operands(command: str, environ: Mapping[str, str]) -> Iterator[_LaunchOperand]:
     yield from _shell_operands(command, cmd=os.name == "nt", wrapper_args=True, shell_environ=environ)
 
 
 def _codex_dependency(
-    operands: Iterator[str | None], retiring: set[str], context: Mapping[str, str], *,
+    operands: Iterator[_LaunchOperand], retiring: set[str], context: Mapping[str, str], *,
     cwds: Sequence[str], replacement_roots: Sequence[Path], cwd: Any = None,
     observe_named: bool = False,
 ) -> tuple[str | None, bool]:
     if isinstance(cwd, str) and cwd:
         directory = _codex_path(cwd, context)
-        cwds = () if directory is None else (directory,) if _abs(directory) else tuple(
+        cwds = () if directory is None else (directory,) if _absolute_launch_path(directory) else tuple(
             os.path.join(root, directory) for root in cwds
         )
     values = []
     unresolved = False
+    withdrawing = bool(retiring or replacement_roots)
     for operand in operands:
-        if operand is None:
+        spelling = _operand_path(operand)
+        if spelling is None:
             unresolved = True
             continue
-        if "\x00" in operand:
+        if "\x00" in spelling:
             continue
-        path = _codex_path(operand, context)
-        # An arbitrary variable or argument is not evidence of a dependency.
-        # With no selected base, only a plausible launcher path is unresolved.
-        if (path is None or not (_abs(path) or cwds)) and (
-            Path(operand).name.casefold() == _LAUNCHER_NAME.casefold()
+        path = _codex_path(spelling, context)
+        unbased = path is None or (not _absolute_launch_path(path) and (
+            not cwds or (os.name == "nt" and any(not _absolute_launch_path(os.path.join(root, path)) for root in cwds))
+        ))
+        # Only execution paths need a proved base regardless of basename.
+        # Tentative wrapper arguments retain the narrower legacy-name check.
+        if unbased and (
+            (withdrawing and isinstance(operand, _CwdRelativeOperand))
+            or ((withdrawing or observe_named) and Path(spelling).name.casefold() == _LAUNCHER_NAME.casefold())
         ):
-            unresolved = unresolved or bool(retiring or replacement_roots or observe_named)
+            unresolved = True
         if path is not None:
             values.append(path)
     return _launcher_token(

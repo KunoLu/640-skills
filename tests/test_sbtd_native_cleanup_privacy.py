@@ -96,6 +96,109 @@ class DarwinCleanupPrivacyTests(unittest.TestCase):
             self.assertEqual(files.snapshot(target), state)
             self.assertEqual((target / "member").read_bytes(), content)
 
+    def test_restore_rechecks_holder_before_mode_replay_and_publication(self):
+        for phase in ("before-copy", "before-mode", "after-readback", "after-root-mode"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+                root = Path(directory).resolve()
+                vault = files.require_private_directory(root / "vault", create=True)
+                parent = root / "project"
+                parent.mkdir()
+                live = parent / "live"
+                live.mkdir()
+                live.chmod(0o750)
+                member = live / "nested" / "member"
+                member.parent.mkdir()
+                member.parent.chmod(0o750)
+                member.write_bytes(b"isolated original")
+                member.chmod(0o640)
+                state = files.snapshot(live)
+                proof = observe_cleanup_tree(live, state)
+                original = create_cleanup_original(live, vault / "original", state, proof, private_root=vault)
+                target = parent / "restored"
+                published = []
+                staged = []
+                observe = files._snapshot_posix_tree_permissions
+                open_file = os.open
+                chmod_fd = os.fchmod
+
+                def stage_holder():
+                    holder, = parent.glob(".sbtd-retirement-stage-*")
+                    return holder
+
+                def add_unproved_acl(holder):
+                    # An ACL that grants no access still invalidates the native proof.
+                    _set_darwin_acl(holder, "everyone deny writeextattr")
+
+                def open_staged_member(path, flags, mode=0o777, *, dir_fd=None):
+                    fd = open_file(path, flags, mode, dir_fd=dir_fd)
+                    if phase == "before-copy" and flags & os.O_EXCL and Path(path).name == member.name:
+                        duplicate = os.dup(fd)
+                        cleanup.callback(os.close, duplicate)
+                        staged.append(duplicate)
+                        add_unproved_acl(stage_holder())
+                    return fd
+
+                def before_publish():
+                    holder = stage_holder()
+                    tree, = holder.iterdir()
+                    self.assertEqual(stat.S_IMODE(tree.stat().st_mode) & 0o077, 0)
+                    self.assertEqual(stat.S_IMODE((tree / "nested").stat().st_mode) & 0o077, 0)
+                    stage_member = tree / member.relative_to(live)
+                    fd = os.open(stage_member, os.O_RDONLY | os.O_NOFOLLOW)
+                    cleanup.callback(os.close, fd)
+                    staged.append(fd)
+                    self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode) & 0o077, 0)
+                    if phase == "before-mode":
+                        add_unproved_acl(holder)
+
+                def observe_before_cutover(path, **options):
+                    result = observe(path, **options)
+                    if phase == "after-readback" and path.parent.name.startswith(".sbtd-retirement-stage-"):
+                        self.assertEqual(stat.S_IMODE(os.fstat(staged[0]).st_mode), 0o640)
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0)
+                        add_unproved_acl(path.parent)
+                    return result
+
+                def chmod_before_cutover(fd, mode):
+                    chmod_fd(fd, mode)
+                    if phase == "after-root-mode":
+                        holder = stage_holder()
+                        tree, = holder.iterdir()
+                        if os.path.samestat(os.fstat(fd), tree.stat()):
+                            self.assertEqual(mode, 0o750)
+                            add_unproved_acl(holder)
+
+                with (
+                    mock.patch.object(os, "open", side_effect=open_staged_member),
+                    mock.patch.object(os, "fchmod", side_effect=chmod_before_cutover),
+                    mock.patch.object(files, "_snapshot_posix_tree_permissions", side_effect=observe_before_cutover),
+                    self.assertRaises(ContractError) as refused,
+                ):
+                    restore_cleanup_tree(
+                        original, target, proof, scope=parent, private_root=vault,
+                        before_publish=before_publish, on_commit=published.append,
+                    )
+                self.assertEqual(refused.exception.code, "privacy-unproven")
+                self.assertFalse(target.exists())
+                self.assertEqual(published, [])
+                if phase == "before-copy":
+                    self.assertEqual(os.fstat(staged[0]).st_size, 0)
+                elif phase == "before-mode":
+                    self.assertEqual(stat.S_IMODE(os.fstat(staged[0]).st_mode) & 0o077, 0)
+                self.assertEqual(list(parent.iterdir()), [live])
+                self.assertEqual(files.snapshot(Path(original["path"])), state)
+
+                restore_cleanup_tree(
+                    original, target, proof, scope=parent, private_root=vault,
+                    before_publish=lambda: None, on_commit=published.append,
+                )
+                self.assertEqual(files.snapshot(target), state)
+                restored = observe_cleanup_tree(target, state)
+                self.assertEqual(restored["entries"], proof["entries"])
+                self.assertEqual(restored["provenance"], proof["provenance"])
+                info = target.stat()
+                self.assertEqual(published, [f"{info.st_dev:x}:{info.st_ino:x}"])
+
     def test_checkpoint_requires_native_vault_privacy(self):
         with tempfile.TemporaryDirectory() as directory:
             vault = files.require_private_directory(Path(directory).resolve() / "vault", create=True)

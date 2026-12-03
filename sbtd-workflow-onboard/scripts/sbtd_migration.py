@@ -19,13 +19,13 @@ import onboard_contracts as contracts
 from onboard import missing_file_lines
 from sbtd_identity import DeveloperStore
 from sbtd_migration_files import (
+    _DarwinCutoverObservation,
     RetainedObjectError,
     _RetainedWindowsJournalError,
     _canonical,
     _lstat,
     _mkdir_private_darwin,
     _require_same_observation,
-    _snapshot_private_darwin_backup,
     backup_reference,
     directory_snapshot,
     install_reference,
@@ -2138,6 +2138,7 @@ def _cleanup_vendor_legacy_tree(
     """
     from sbtd_trellis_uninstall import (
         _WindowsTransitionOriginal,
+        _bind_darwin_vendor_backup,
         execute_trellis_uninstall,
         prepare_trellis_uninstall,
     )
@@ -2166,12 +2167,13 @@ def _cleanup_vendor_legacy_tree(
         assert backup_ref is not None
         native_original = _WindowsTransitionOriginal(manifest, transition, backup_ref)
 
-    def before_vendor() -> None:
+    def before_vendor() -> _DarwinCutoverObservation | None:
+        original = _bind_darwin_vendor_backup(
+            backup_ref, vault, message="the private cleanup original changed before vendor execution",
+        ) if backup_ref is not None else None
         if before_mutation is not None:
             before_mutation()
-        if darwin_vendor and backup_ref is not None:
-            if _snapshot_private_darwin_backup(Path(backup_ref["path"]), vault) != backup_ref["state"]:
-                _fail("state-conflict", "the private cleanup original changed before vendor execution")
+        return original
 
     outcome = execute_trellis_uninstall(
         root, prepared, backup_base, before_execute=before_vendor if darwin_vendor else before_mutation,
@@ -3079,20 +3081,19 @@ def _cleanup_migration(
                 if proof is None or effect["action"] == "already-complete":
                     continue
                 parent = vault / manifest_id / "cleanup" / rid / f"transition-{transition['transition_id']}"
-                darwin_vendor = sys.platform == "darwin" and effect["action"] == "vendor-uninstall"
-                _prepare_backup_parent(parent, vault, darwin_acl=darwin_vendor)
+                darwin_acl = sys.platform == "darwin"
+                _prepare_backup_parent(parent, vault, darwin_acl=darwin_acl)
                 if os.name == "nt":
                     from sbtd_windows_cleanup_tree import create_private_original_parent
 
                     create_private_original_parent(parent, private_root=vault)
-                elif darwin_vendor:
+                elif darwin_acl:
                     _mkdir_private_darwin(parent, vault)
                 else:
                     parent.mkdir(mode=0o700)
                     require_private_directory(parent)
                 transition_originals[rid] = create_cleanup_original(
                     Path(effect["target"]), parent / "original", effect["before"], proof, private_root=vault,
-                    darwin_acl=darwin_vendor,
                 )
         for group in groups:
             first = group[0]

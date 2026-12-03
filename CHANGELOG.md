@@ -44,6 +44,9 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Project-only migration rejects `.gitignore` writes when no protection is needed. Partial deployment receipts no longer depend on a no-touch template used only by a failed project. A refused upgrade probe still returns independent disk results, and an unrelated unreadable default OMP directory does not block a valid explicit domain.
 - On macOS, bound Git inspection checks native ACLs on its scratch directories and open output files before copying Git metadata. On Windows, v2 vendor cleanup no longer writes `.trellis` contents to a second tree of unverified privacy; v1 behavior is unchanged.
 - On macOS, historical verification checks native ACLs before writing retained ignore rules to scratch outside the selected checkouts. Legacy vendor cleanup verifies backup directories and open files before copying original contents; an earlier vault check is not enough.
+- macOS cleanup rechecks the live vendor footprint after the backup scan. Version 2 protects non-vendor originals before copying, and recovery checks its private staging area before restoring access permissions and publishing. Handoff ignore replay checks scratch privacy before writing rules.
+- OMP setup refuses unbound MCP redirections. Launcher withdrawal stops if a relative executable or script cannot be resolved in the session’s scope. Direct bound smoke rejects an out-of-scope project before inspecting optional project metadata.
+- Linux upgrade retirement rechecks the bound original immediately before removing or replacing the live registration.
 
 ## v2.2.0-rc.2 (2026-11-25)
 

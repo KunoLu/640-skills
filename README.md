@@ -396,6 +396,8 @@ If a macOS migration check cannot prove its temporary Git index private, it stop
 
 The same rule applies when historical verification replays retained `.gitignore` rules and when legacy vendor cleanup backs up originals. A private vault alone does not prove a reused backup directory or a newly opened file is private.
 
+On macOS, a cleanup also stops if the live vendor tree changes during backup verification or its restoration staging area no longer provides privacy. On Linux, upgrade retirement requires the confirmed backup to remain intact at the final removal or replacement. Preserve the live files and the original; do not work around a refusal by deleting either one.
+
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>
