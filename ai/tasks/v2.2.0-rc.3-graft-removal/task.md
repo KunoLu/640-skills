@@ -4,10 +4,10 @@ id: v2.2.0-rc.3-graft-removal
 workflow_mode: strict
 mode_source: user
 mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
-status: "checking"
+status: "in-progress"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-04T15:38:45.544332+08:00"
+updated_at: "2026-12-04T18:19:50.726781+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -439,3 +439,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-04T14:54:10.133366+08:00 | in-progress | checking | OMP：完成 829d4a5 内审 17 项阻断的返修与定点验证，冻结新候选；等待同 SHA 原生 CI、跨版对照及独立复审。不自行判定关闭。 | unit-t3-review-repair-20261204T144926.xml/md：44 passed、13 skipped、171 subtests passed；首次失败保留。Ruff、双安装器语法、双版本源门及三平台清单通过。 |
 | 2026-12-04T15:00:57.750261+08:00 | checking | in-progress | OMP：c0d27de 原生 Windows 分片 4 已失败；转回排查，不启动本候选独立复审。 | CI 47284975535。组合清理成功路径与原生升级前置退役均未得到预期完成回执。保留 Windows 原始报告，先核对实际保存及原件保全逻辑。 |
 | 2026-12-04T15:38:45.544332+08:00 | in-progress | checking | OMP：完成 c0d27de 原生失败的定点返修，冻结新候选等待完整原生门禁。 | unit-t3-native-closure-20261204T153647.xml/md：11 passed、3 skipped、24 subtests passed；Ruff 通过。单独检查 Windows 累计回执与私有恢复副本；旧 SHA 4/13 不触发复审。 |
+| 2026-12-04T16:54:52.066999+08:00 | checking | blocked | OMP：同 SHA 的内置 /review 未产出报告。另发出的九个 reviewer 全部返回同一服务不可用，不能算审查覆盖。停止调度；外审提示词仍未放行。 | 05c9ddcace12050ce2b83d84730c822585b7e057 / CI 47290910348 首次 13/13；有效复审报告 0。PRD §8 D13 要求 OMP 内置 /review。待合法可用的内置审查通道对同一提交重新执行，不修改账号、模型路由或项目代码。 |
+| 2026-12-04T18:19:20.843329+08:00 | blocked | blocked | OMP：发现未记录的改动 | 记录分支 task 内容与工作区不同；交人工判断，不自动改变状态或 reopen。 |
+| 2026-12-04T18:19:36.416319+08:00 | blocked | checking | OMP：本会话 /review 重试完成，16 个 reviewer 覆盖 147/147，0 P0、19 个阻断发现；恢复至 checking。 | 05c9ddcace12050ce2b83d84730c822585b7e057；CI 47290910348 13/13，正式内审 CHANGES_REQUESTED；不是此前账号拒绝的无效尝试。 |
+| 2026-12-04T18:19:50.726781+08:00 | checking | in-progress | OMP：用户确认修复本次 19 个 P1，按真实调用链返修后重新内审，不扩做 P2。 | 六组范围：安装与配置4、Git作用域3、退役处置回滚4、vendor与Windows树3、包保全发布3、最终核验与调和2。 |

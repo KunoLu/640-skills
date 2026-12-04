@@ -2084,24 +2084,26 @@ def rename_entry_exclusive(source: Path, target: Path) -> None:
 
 
 def _rename_posix_entry(
-    source: Path, target: Path, *, from_fd: int | None = None, to_fd: int | None = None,
+    source: Path, target: Path, *, from_fd: int | None = None, to_fd: int | None = None, exchange: bool = False,
 ) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     args = (os.fsencode(source), os.fsencode(target))
     if sys.platform == "darwin" and (from_fd is not None or to_fd is not None) and hasattr(libc, "renameatx_np"):
         rename = libc.renameatx_np
         rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        result = rename(-2 if from_fd is None else from_fd, args[0], -2 if to_fd is None else to_fd, args[1], 0x4)
+        result = rename(-2 if from_fd is None else from_fd, args[0], -2 if to_fd is None else to_fd, args[1],
+                        0x2 if exchange else 0x4)  # RENAME_SWAP / RENAME_EXCL
     elif sys.platform == "darwin" and from_fd is None and to_fd is None and hasattr(libc, "renamex_np"):
         rename = libc.renamex_np
         rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-        result = rename(*args, 0x4)  # RENAME_EXCL
+        result = rename(*args, 0x2 if exchange else 0x4)
     elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
         rename = libc.renameat2
         rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        result = rename(-100 if from_fd is None else from_fd, args[0], -100 if to_fd is None else to_fd, args[1], 1)
+        result = rename(-100 if from_fd is None else from_fd, args[0], -100 if to_fd is None else to_fd, args[1],
+                        2 if exchange else 1)  # RENAME_EXCHANGE / RENAME_NOREPLACE
     else:
-        raise OSError(errno.ENOTSUP, "exclusive rename is unavailable")
+        raise OSError(errno.ENOTSUP, "required native rename operation is unavailable")
     if result:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
@@ -4125,6 +4127,7 @@ def _commit_staged(
     before_publish: Callable[[], None] | None = None,
     before_cutover: Callable[[], None] | None = None,
     on_commit: Callable[[os.stat_result], None] | None = None,
+    swap_original: Callable[[], None] | None = None,
     darwin_stage: tuple[_HeldDarwinPath, _HeldDarwinPath] | None = None,
 ) -> None:
     """Atomic commit of a staged file against an expected before-state.
@@ -4237,7 +4240,12 @@ def _commit_staged(
                 # final names to the observations whose bytes we just proved.
                 _require_same_observation(staged_identity, _lstat(_canonical(Path(pending))))
                 _require_same_observation(expected_posix_identity, _lstat(_canonical(target)))
-            if mode_only_darwin:
+            if swap_original is not None:
+                # The slot must not be unlinked by the ordinary candidate cleanup,
+                # even if execution is interrupted just after the kernel exchanges the names.
+                pending = None
+                swap_original()
+            elif mode_only_darwin:
                 assert darwin_file is not None and darwin_holder is not None
                 if absent:
                     os.link(darwin_file.path.name, target, src_dir_fd=darwin_holder.fd, follow_symlinks=False)
@@ -4270,6 +4278,11 @@ def _commit_staged(
                     os.unlink(name, dir_fd=darwin_holder.fd)
                 except (ContractError, OSError) as error:
                     raise RetainedObjectError(darwin_file.path) from error
+    # Exchange changes ctime. Bind the published name before reading its bytes
+    # and permissions, and forward that observation rather than taking a new baseline.
+    readback = _lstat(_canonical(target)) if swap_original is not None else None
+    if swap_original is not None:
+        _require_same_observation(staged_identity, readback, identity_only=True)
     if expected_darwin_provenance is not None:
         try:
             published = _lstat(_canonical(target))
@@ -4308,7 +4321,11 @@ def _commit_staged(
         assert staged_mode is not None
         _verify_posix_permissions(_lstat(target), staged_owner, staged_mode)
     if on_commit is not None:
-        _report_publication(target, staged_identity, on_commit)
+        if readback is None:
+            _report_publication(target, staged_identity, on_commit)
+        else:
+            _require_same_observation(readback, _lstat(_canonical(target)))
+            on_commit(readback)
 
 
 # ---------------------------------------------------------------------------
@@ -4558,6 +4575,7 @@ def write_file(
         darwin_acl = sys.platform == "darwin"
         holder = _private_sibling(target.parent, ".sbtd-retirement-stage-", darwin_acl=darwin_acl)
         identity = holder.lstat()
+        retained_original: Path | None = None
         try:
             with contextlib.ExitStack() as stack:
                 darwin_stage = None
@@ -4573,15 +4591,94 @@ def write_file(
                     temporary = _stage(holder, payload, darwin_stage=staged)
                 else:
                     temporary = _stage(holder, payload, mode=mode, posix_owner=posix_owner)
+                swap = None
+                witness = on_commit
+                if before_dispose is not None:
+                    assert expected_posix_identity is not None and on_commit is not None
+                    stage = Path(temporary)
+                    if darwin_stage is None:
+                        holder_fd = os.open(holder, os.O_DIRECTORY | os.O_NOFOLLOW)
+                        stack.callback(os.close, holder_fd)
+                    else:
+                        holder_fd = darwin_stage[0].fd
+                    _require_same_observation(identity, os.fstat(holder_fd), identity_only=True)
+
+                    def report_retained() -> None:
+                        if retained_original is None:
+                            return
+                        try:
+                            _require_same_observation(identity, _lstat(_canonical(holder)), identity_only=True)
+                            entry = _entry_at(holder_fd, stage.name)
+                            _require_same_observation(expected_posix_identity, entry, identity_only=True)
+                            _require_same_observation(entry, _lstat(_canonical(stage)))
+                            retained = RetainedObjectError(stage)
+                            _require_same_observation(entry, _lstat(_canonical(stage)))
+                            _require_same_observation(identity, _lstat(_canonical(holder)), identity_only=True)
+                        except (ContractError, OSError):
+                            _fail("foreign-content-conflict", "the original was not disposed; its location is unproved",
+                                  exit_code=5)
+                        raise retained
+
+                    # Runs before the holder fd closes, even if the commit or disposal guard raises.
+                    stack.callback(report_retained)
+
+                    def swap() -> None:
+                        nonlocal retained_original
+                        retained_original = stage
+                        _require_same_observation(identity, _lstat(holder), identity_only=True)
+                        staged_info = _entry_at(holder_fd, stage.name)
+                        try:
+                            _rename_posix_entry(Path(stage.name), target, from_fd=holder_fd, exchange=True)
+                        except OSError:
+                            # A refused exchange leaves the candidate in its private slot.
+                            _require_same_observation(staged_info, _entry_at(holder_fd, stage.name))
+                            os.unlink(stage.name, dir_fd=holder_fd)
+                            retained_original = None
+                            raise
+
+                    def witness(published: os.stat_result) -> None:
+                        nonlocal retained_original
+                        captured = _entry_at(holder_fd, stage.name)
+                        _require_same_observation(expected_posix_identity, captured, identity_only=True)
+                        assert captured is not None
+                        # An exchange changes ctime; re-prove original metadata and bytes at the held name.
+                        if (
+                            captured.st_mode, captured.st_uid, captured.st_gid, captured.st_nlink, captured.st_mtime_ns
+                        ) != (
+                            expected_posix_identity.st_mode, expected_posix_identity.st_uid,
+                            expected_posix_identity.st_gid, 1, expected_posix_identity.st_mtime_ns,
+                        ):
+                            _fail("state-conflict", "the captured retirement original changed")
+                        with _open_observed_at(holder_fd, stage.name, captured) as fd:
+                            with os.fdopen(fd, "rb", closefd=False) as stream:
+                                if _hash_stream(stream) != before["checksum"]:
+                                    _fail("state-conflict", "the captured retirement bytes changed")
+                            if require_plain_linux_acl:
+                                _require_plain_linux_acl(fd, directory=False)
+                            if expected_darwin_provenance is not None and (
+                                _require_plain_posix_permissions(fd, captured) != expected_darwin_provenance[0]
+                            ):
+                                _fail("state-conflict", "the captured retirement provenance changed")
+                        _require_same_observation(published, _lstat(_canonical(target)))
+                        on_commit(published)
+                        with before_dispose() as recheck:
+                            recheck()
+                            _require_same_observation(published, _lstat(target))
+                            _require_same_observation(identity, _lstat(holder), identity_only=True)
+                            _require_same_observation(captured, _entry_at(holder_fd, stage.name))
+                            os.unlink(stage.name, dir_fd=holder_fd)
+                            retained_original = None
+
                 _commit_staged(
                     target, temporary, before, None, _bytes_checksum(payload),
                     expected_posix_identity=expected_posix_identity, staged_mode=mode, staged_owner=posix_owner,
                     expected_darwin_provenance=expected_darwin_provenance,
                     require_plain_linux_acl=require_plain_linux_acl, darwin_stage=darwin_stage,
-                    before_publish=before_publish, before_cutover=before_cutover, on_commit=on_commit,
+                    before_publish=before_publish, before_cutover=before_cutover, on_commit=witness, swap_original=swap,
                 )
         finally:
-            _release_removal_holder(holder, identity)
+            if retained_original is None:
+                _release_removal_holder(holder, identity)
         return
     temporary = _stage(target.parent, payload)
     _commit_staged(

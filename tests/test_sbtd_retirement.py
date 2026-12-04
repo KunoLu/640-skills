@@ -755,9 +755,146 @@ class RetirementProofTests(unittest.TestCase):
         for path, raw in retained:
             self.assertEqual(path.read_bytes(), raw)
 
+    def _retirement_edit_fixture(self):
+        config = self.home / "mcp.json"
+        previous = self.vault / "previous.json"
+        desired = self._write(previous, {"theme": "dark"}, omp_output=True)
+        raw = self._write(config, {
+            "theme": "dark", "mcpServers": {"sbtd-graft": self._server(self._global())},
+        }, omp_output=True)
+        original = config.stat()
+        state = snapshot(previous)
+        evidence = self._evidence(_result(str(config), "json", "graft-omp-mcp", state, snapshot(config),
+                                          {"path": str(previous), "state": state}))
+        report = inspect_retirement(selections=self._select(config), evidence=evidence)
+        candidate, = render_candidates(report, purpose="reset")["candidates"]
+        execution = self._execution(candidate, "edit")
+        backup_candidate(candidate, destination=execution["backup_path"], vault=self.vault)
+        return config, original, raw, desired, candidate, execution
+
+    @unittest.skipUnless(os.name == "posix", "POSIX original custody")
+    def test_edit_keeps_exact_original_if_saved_completion_cannot_be_rechecked(self):
+        import sbtd_retirement as retirement
+
+        config, original, raw, desired, candidate, execution = self._retirement_edit_fixture()
+        journal = retirement._journal
+
+        def unavailable_after_save(path, *args):
+            if path == execution["receipt_path"] and path.is_file():
+                raise OSError("isolated journal unavailable during disposal")
+            return journal(path, *args)
+
+        with patch.object(retirement, "_journal", side_effect=unavailable_after_save), self.assertRaises(ContractError) as refused:
+            apply_candidate(candidate, **execution)
+        self.assertTrue(execution["receipt_path"].is_file())
+        self.assertEqual(config.read_bytes(), desired)
+        retained, = refused.exception.retained_refs
+        held = Path(retained["path"])
+        self.assertTrue(os.path.samestat(original, held.stat()))
+        self.assertEqual(held.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX original custody")
+    def test_edit_never_reports_an_unverified_retained_location(self):
+        import sbtd_migration_files as files
+        import sbtd_retirement as retirement
+
+        config, original, raw, desired, candidate, execution = self._retirement_edit_fixture()
+        journal, lstat = retirement._journal, files._lstat
+        unlocatable = False
+
+        def unavailable(path, *args):
+            nonlocal unlocatable
+            if path == execution["receipt_path"] and path.is_file():
+                unlocatable = True
+                raise OSError("isolated journal read unavailable")
+            return journal(path, *args)
+
+        def locate(path):
+            if unlocatable and path.name.startswith(".sbtd-retirement-stage-"):
+                return None
+            return lstat(path)
+
+        with (
+            patch.object(retirement, "_journal", side_effect=unavailable),
+            patch.object(files, "_lstat", side_effect=locate),
+            self.assertRaises(ContractError) as refused,
+        ):
+            apply_candidate(candidate, **execution)
+        self.assertTrue(unlocatable)
+        self.assertEqual(refused.exception.code, "foreign-content-conflict")
+        self.assertFalse(getattr(refused.exception, "retained_refs", []))
+        self.assertEqual(config.read_bytes(), desired)
+        held, = config.parent.glob(".sbtd-retirement-stage-*/*")
+        self.assertTrue(os.path.samestat(original, held.stat()))
+        self.assertEqual(held.read_bytes(), raw)
+
+    @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "native ACL proof")
+    def test_edit_refuses_unproved_metadata_on_the_captured_original(self):
+        import sbtd_migration_files as files
+
+        config, original, raw, desired, candidate, execution = self._retirement_edit_fixture()
+        if sys.platform == "darwin":
+            execution["expected"]["darwin_provenance"] = files._snapshot_darwin_file_provenance(
+                config, candidate["before"],
+            )
+        check = "_require_plain_linux_acl" if sys.platform.startswith("linux") else "_require_plain_posix_permissions"
+        native = getattr(files, check)
+        declined = False
+
+        def inspect(fd, *args, **kwargs):
+            nonlocal declined
+            if os.path.samestat(original, os.fstat(fd)) and not os.path.samestat(original, config.stat()):
+                declined = True
+                raise ContractError("privacy-unproven", "fixture cannot prove native metadata", exit_code=3)
+            return native(fd, *args, **kwargs)
+
+        with patch.object(files, check, side_effect=inspect), self.assertRaises(ContractError) as refused:
+            apply_candidate(candidate, **execution)
+        self.assertTrue(declined)
+        self.assertFalse(execution["receipt_path"].exists())
+        self.assertEqual(config.read_bytes(), desired)
+        retained, = refused.exception.retained_refs
+        held = Path(retained["path"])
+        self.assertTrue(os.path.samestat(original, held.stat()))
+        self.assertEqual(held.read_bytes(), raw)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX readback identity")
+    def test_edit_does_not_persist_a_witness_for_a_changed_readback(self):
+        import sbtd_migration_files as files
+
+        config, original, raw, _, candidate, execution = self._retirement_edit_fixture()
+        verify, lstat = files._verify_posix_permissions, files._lstat
+        readback_finished = False
+
+        def verified(info, *args):
+            nonlocal readback_finished
+            verify(info, *args)
+            if info and os.path.samestat(config.stat(), info) and not os.path.samestat(original, info):
+                readback_finished = True
+
+        def observe(path):
+            info = lstat(path)
+            if readback_finished and path == config and info is not None:
+                fields = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+                fields["st_mtime_ns"] += 1  # A different observation, without modifying the file.
+                return os.stat_result(tuple(info), fields)
+            return info
+
+        with (
+            patch.object(files, "_verify_posix_permissions", side_effect=verified),
+            patch.object(files, "_lstat", side_effect=observe),
+            self.assertRaises(ContractError) as refused,
+        ):
+            apply_candidate(candidate, **execution)
+        self.assertTrue(readback_finished)
+        self.assertFalse(execution["receipt_path"].exists())
+        retained, = refused.exception.retained_refs
+        held = Path(retained["path"])
+        self.assertTrue(os.path.samestat(original, held.stat()))
+        self.assertEqual(held.read_bytes(), raw)
+
     def test_receipt_save_failure_retains_a_measured_completion_for_rollback(self):
-        actions = ("remove-file", "edit") if os.name == "nt" else ("remove-file",)
-        for action in actions:
+        for action in ("remove-file", "edit"):
             with self.subTest(action=action):
                 self._assert_receipt_save_failure_keeps_original(action)
 
@@ -815,7 +952,7 @@ class RetirementProofTests(unittest.TestCase):
             )
         elif os.name == "posix":
             self.assertEqual(intended["posix_owner"], [original.st_uid, original.st_gid])
-            self.assertIsNone(intended["posix_owner_after"])
+            self.assertEqual(intended["posix_owner_after"], [original.st_uid, original.st_gid] if action == "edit" else None)
         self.assertFalse(receipt.exists())
 
         with self.assertRaises(ContractError) as interrupted:
@@ -828,7 +965,7 @@ class RetirementProofTests(unittest.TestCase):
             "scope": config.parent, "vault": self.vault, "target": config, "backup_path": execution["backup_path"],
             "expected": {
                 **candidate["desired"], "mode": candidate["mode"] if action == "edit" else None,
-                **({"windows_acl_digest": candidate["windows_acl_digest"]} if action == "edit" else {}),
+                **({"windows_acl_digest": candidate["windows_acl_digest"]} if action == "edit" and os.name == "nt" else {}),
             },
             "retirement_completion": completion,
         }
