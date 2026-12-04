@@ -839,6 +839,9 @@ class UpgradeCliTests(unittest.TestCase):
             source = root / "bootstrap"
             shutil.copytree(CLI.parents[1], source, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             skills = root / "skills"
+            if os.name == "nt":
+                # Packages inherit a current-user ACE, not the temp directory's OWNER RIGHTS ACE.
+                require_private_directory(skills, create=True)
             old = skills / "sbtd-workflow-onboard"
             old.mkdir(parents=True)
             original = b"---\nname: sbtd-workflow-onboard\n---\nold installed payload\n"
