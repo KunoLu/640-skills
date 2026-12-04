@@ -483,6 +483,7 @@ def required_native_cases(target, identities):
             "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_probe_refuses_case_distinct_profile_hardlink",
             "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_omp_receipt_checks_only_successful_projects_and_their_dependencies",
             "test_sbtd_reconciliation_followup.ReconciledPredecessorFollowupTests.test_followup_reconcile_rechecks_report_and_provenance_after_final_scan",
+            "test_sbtd_reconciliation_followup.ReconciledPredecessorFollowupTests.test_verify_rechecks_current_evidence_after_final_host_scan",
             "test_onboard_contracts.PathAliasContainmentTests.test_public_contract_keeps_distinct_case_sensitive_targets_separate",
             "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_cleanup_refuses_unproven_linux_metadata",
             "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_linux_standalone_retirement_refuses_named_access_acl_without_writes",

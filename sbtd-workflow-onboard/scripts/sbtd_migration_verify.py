@@ -1750,12 +1750,6 @@ def verify_migration(
         migration._check_stage_backups(stage_results)
         for target, state in observed_states.items():
             migration._check_reference({"path": target, "state": state})
-        for project in deployment["payload"]["projects"]:
-            for reference in project["report_refs"]:
-                migration._check_reference(reference)
-    for reference in provenance:
-        migration._check_reference(reference)
-    if status == "verified" and track_freshness:
         _require_published_followup_profile_clear(payload, stage_results["deploy"])
         _require_followup_retirement_open(payload)
         if producer_versions is not None:
@@ -1768,4 +1762,9 @@ def verify_migration(
             )
         for reference in predecessor_refs:
             migration._check_reference(reference)
+        for project in deployment["payload"]["projects"]:
+            for reference in project["report_refs"]:
+                migration._check_reference(reference)
+    for reference in provenance:
+        migration._check_reference(reference)
     return envelope, _VERIFY_EXIT[status]

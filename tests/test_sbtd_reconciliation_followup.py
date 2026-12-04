@@ -350,6 +350,58 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
             self.assertEqual(observed_path.read_bytes(), saved)
             self.assertEqual(snapshot(ancestor_missing), ABSENT)
 
+    def test_verify_rechecks_current_evidence_after_final_host_scan(self):
+        import sbtd_deployment as deployment
+        from sbtd_migration_verify import verify_migration
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            fixture.environment.update(
+                PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"),
+                XDG_DATA_HOME=str(fixture.base / "xdg-data"),
+            )
+            fixture.build()
+            followup = fixture.plan_followup()
+            manifest, applied = _apply_followup_at(fixture, followup, fixture.followup_evidence)
+            result, code, executed = fixture.deploy_followup(manifest, applied)
+            self.assertEqual(code, 0, result)
+            check = deployment._require_followup_retirement_open
+            with mock.patch.dict(os.environ, fixture.environment):
+                for origin in ("executed", "reconciled"):
+                    evidence = executed
+                    if origin == "reconciled":
+                        executed.unlink()
+                        evidence = fixture.followup_evidence / "observed.json"
+                        reconcile_deployment(manifest, applied, executed, evidence, confirmed=True)
+                    payload = json.loads(evidence.read_bytes())["payload"]
+                    reports = [Path(ref["path"]) for ref in payload["projects"][0]["report_refs"]]
+                    self.assertCountEqual([p.suffix for p in reports], [".json", ".md"])
+                    paths = reports if origin == "executed" else [*reports, manifest, applied, executed]
+                    for path in paths:
+                        with self.subTest(origin=origin, artifact=path.name):
+                            original = path.read_bytes() if path.exists() else None
+                            changed = (original or b"") + b"\n"
+
+                            def update_during_scan(scope):
+                                check(scope)
+                                path.write_bytes(changed)
+
+                            with (
+                                mock.patch.object(deployment, "_require_followup_retirement_open", update_during_scan),
+                                self.assertRaises(ContractError) as refused,
+                            ):
+                                verify_migration(manifest, applied, evidence)
+                            self.assertEqual(refused.exception.code, "state-conflict")
+                            self.assertEqual(path.read_bytes(), changed)
+                            if original is None:
+                                path.unlink()
+                            else:
+                                path.write_bytes(original)
+                    verified, code = verify_migration(manifest, applied, evidence)
+                    self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+
     def test_followup_planning_fails_closed_when_missing_history_reappears(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())
