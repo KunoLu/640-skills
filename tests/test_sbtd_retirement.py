@@ -772,6 +772,41 @@ class RetirementProofTests(unittest.TestCase):
         backup_candidate(candidate, destination=execution["backup_path"], vault=self.vault)
         return config, original, raw, desired, candidate, execution
 
+    def test_restore_rechecks_intent_and_completion_after_the_publish_callback(self):
+        import sbtd_retirement as retirement
+
+        config, _, original, desired, candidate, execution = self._retirement_edit_fixture()
+        outcome = apply_candidate(candidate, **execution)
+        receipt = execution["receipt_path"]
+        intent = receipt.with_name(receipt.name + ".intent")
+        options = {
+            **execution, "target": config,
+            "expected": {**outcome["after"], "mode": candidate["mode"],
+                         **({"windows_acl_digest": candidate["windows_acl_digest"]} if os.name == "nt" else {})},
+        }
+        published = config.stat()
+        read = retirement._optional_document
+        for unavailable in (intent, receipt):
+            with self.subTest(evidence=unavailable.name):
+                at_publish = False
+
+                def external_check():
+                    nonlocal at_publish
+                    at_publish = True
+
+                def observe(path, vault):
+                    return None if at_publish and path == unavailable else read(path, vault)
+
+                with patch.object(retirement, "_optional_document", side_effect=observe):
+                    with self.assertRaises(ContractError) as refused:
+                        restore_candidate(**options, before_publish=external_check)
+                self.assertTrue(at_publish)
+                self.assertEqual(refused.exception.code, "binding-violation")
+                self.assertEqual(config.read_bytes(), desired)
+                self.assertTrue(os.path.samestat(published, config.stat()))
+        restore_candidate(**options)
+        self.assertEqual(config.read_bytes(), original)
+
     @unittest.skipUnless(os.name == "posix", "POSIX original custody")
     def test_edit_keeps_exact_original_if_saved_completion_cannot_be_rechecked(self):
         import sbtd_retirement as retirement

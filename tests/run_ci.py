@@ -25,6 +25,7 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_rc3_installer_boundaries",
 )
 BOUND_SCOPE_CASES = (
+    "test_sbtd_retirement.RetirementProofTests.test_restore_rechecks_intent_and_completion_after_the_publish_callback",
     "test_sbtd_retirement.RetirementProofTests.test_disposal_refuses_a_changed_original_after_final_evidence_check",
     "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_followup_refuses_unavailable_predecessor_after_registration_discovery",
     "test_sbtd_upgrade_engine.UpgradeEngineTests.test_launcher_upgrade_rechecks_selected_configs_after_withdrawal",

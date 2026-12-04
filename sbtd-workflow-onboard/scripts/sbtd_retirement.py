@@ -4403,21 +4403,16 @@ def restore_candidate(
     metadata_options = _native_file_write_options(payload)
     native_options.update(metadata_options)
     original = files["read_file"](Path(payload["backup_ref"]["path"]), payload["before"], darwin_private_root=vault)
-    if metadata_options or os.name == "nt" or sys.platform == "darwin":
-        def recheck_original() -> None:
-            if sys.platform != "darwin":
-                _verified_backup(payload, vault, allowed)
-            if before_publish is not None:
-                before_publish()
-            if sys.platform == "darwin":
-                _verified_backup(payload, vault, allowed)
-                current, completed, saved = _journal(receipt, vault, retirement_completion)
-                if not _same_value(current, intent) or not _same_value(completed, payload) or saved != _saved:
-                    _fail("binding-violation", "the retirement journal changed before rollback")
 
-        native_options["before_publish"] = recheck_original
-    elif before_publish is not None:
-        native_options["before_publish"] = before_publish
+    def recheck_rollback_authority() -> None:
+        if before_publish is not None:
+            before_publish()
+        _verified_backup(payload, vault, allowed)
+        current, completed, saved = _journal(receipt, vault, retirement_completion)
+        if not _same_value(current, intent) or not _same_value(completed, payload) or saved != _saved:
+            _fail("binding-violation", "the retirement journal changed before rollback")
+
+    native_options["before_publish"] = recheck_rollback_authority
     files["write_file"](allowed, original, after, scope=scope, **native_options)
     if os.name == "nt":
         capture_windows_permissions(allowed, payload["windows_acl_digest"])
