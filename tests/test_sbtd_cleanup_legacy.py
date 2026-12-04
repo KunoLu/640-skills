@@ -4159,11 +4159,14 @@ class RetirementArtifactTests(unittest.TestCase):
         options = self._reset_options(result)
         preview = plan_reset_retirement(**options)
 
-        def lost_outcome(*args, **kwargs):
-            # Fail before any durable withdrawal witness reaches the caller.
-            kwargs.pop("on_commit", None)
-            remove_reference(*args, **kwargs)
+        def lose_acknowledgment():
+            self.assertFalse(config.exists())
             raise OSError("the primitive did not report an outcome")
+
+        def lost_outcome(*args, **kwargs):
+            self.assertIsNotNone(kwargs["on_commit"])
+            kwargs["on_commit"] = lose_acknowledgment
+            return remove_reference(*args, **kwargs)
 
         with mock.patch("sbtd_migration_files.remove_reference", side_effect=lost_outcome):
             failed = plan_reset_retirement(**options, confirm=preview["plan_id"])

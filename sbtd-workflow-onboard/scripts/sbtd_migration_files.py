@@ -673,6 +673,7 @@ _WRITE_DAC = 0x00040000
 _WRITE_OWNER = 0x00080000
 _WRITE_ATTRIBUTES = 0x00000100
 _FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
 _FILE_SHARE_ALL = 0x00000007
 _CREATE_NEW = 1
 _OPEN_EXISTING = 3
@@ -963,7 +964,9 @@ def assert_private_file(path: Path) -> None:
 
 
 @contextlib.contextmanager
-def _hold_private_windows_evidence(vault: Path, paths: tuple[Path, ...]) -> Iterator[Callable[[], None]]:
+def _hold_private_windows_evidence(
+    vault: Path, paths: tuple[Path, ...], *, publishing_receipt: bool = False,
+) -> Iterator[Callable[[], None]]:
     """Bind private evidence names and native metadata through a guarded operation."""
     vault = _canonical(vault)
     if any(path == vault or not path.is_relative_to(vault) for path in paths):
@@ -979,7 +982,12 @@ def _hold_private_windows_evidence(vault: Path, paths: tuple[Path, ...]) -> Iter
         for path in chain(parents, paths):
             directory = path in parents
             named = _canonical(path)
-            handle, fd = held.enter_context(native._file(named, native._READ_DATA, share=_FILE_SHARE_READ, directory=directory))
+            # Publishing a new sibling needs FILE_ADD_FILE on the vault. Keep the
+            # vault name pinned; evidence files and all other parents stay read-shared only.
+            share = _FILE_SHARE_READ
+            if publishing_receipt and path == vault:
+                share |= _FILE_SHARE_WRITE
+            handle, fd = held.enter_context(native._file(named, native._READ_DATA, share=share, directory=directory))
             info = os.fstat(fd)
             _require_same_observation(info, _lstat(named), identity_only=True)
             stamp = native._basic_information(handle).ChangeTime

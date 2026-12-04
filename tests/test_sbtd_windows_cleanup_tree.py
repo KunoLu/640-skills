@@ -214,6 +214,24 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         self._remove(state, permissions, before_withdrawal=lambda: None)
         sidecar, = self.vault.glob("*.windows-tree.json")
         original_proof = sidecar.read_bytes()
+        expected_entries = {self.vault}
+        no_witness = mock.Mock()
+
+        def retained_stage(error):
+            reference, = error.retained_refs
+            stage = Path(reference["path"])
+            holder = stage.parent
+            self.assertEqual(reference["state"], state)
+            self.assertEqual(holder.parent, self.base)
+            self.assertNotIn(holder, expected_entries)
+            expected_entries.add(holder)
+            self.assertEqual(set(self.base.iterdir()), expected_entries)
+            self.assertEqual(list(holder.iterdir()), [stage])
+            self.assertEqual(snapshot(stage), state)
+            self.assertEqual(native_file_acl(stage / self.member.relative_to(self.target)), self.protected)
+            self.assertEqual(require_private_directory(holder), holder)
+            self.assertIn("D:P", native_file_acl(holder))
+            return stage
 
         def tamper():
             document = json.loads(original_proof)
@@ -221,21 +239,25 @@ class WindowsCleanupTreeTests(unittest.TestCase):
             sidecar.write_text(json.dumps(document))
 
         with self.assertRaises(ContractError) as caught:
-            restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=tamper)
+            restore_tree(
+                backup, self.target, permissions, private_root=self.vault,
+                before_publish=tamper, on_commit=no_witness,
+            )
         self.assertEqual(caught.exception.code, "binding-violation")
         self.assertFalse(self.target.exists())
         self.assertEqual(snapshot(self.original), state)
-        reference, = caught.exception.retained_refs
-        stage = Path(reference["path"])
-        self.assertEqual(snapshot(stage), state)
-        self.assertEqual(native_file_acl(stage / self.member.relative_to(self.target)), self.protected)
-        self.assertEqual(require_private_directory(stage.parent), stage.parent)
+        proof_stage = retained_stage(caught.exception)
         # The retained stage cannot substitute for the canonical original proof.
         with self.assertRaises(ContractError) as retry:
-            restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=self._guard)
+            restore_tree(
+                backup, self.target, permissions, private_root=self.vault,
+                before_publish=self._guard, on_commit=no_witness,
+            )
         self.assertEqual(retry.exception.code, "binding-violation")
+        self.assertFalse(getattr(retry.exception, "retained_refs", ()))
         self.assertFalse(self.target.exists())
-        self.assertEqual(snapshot(stage), state)
+        self.assertEqual(snapshot(proof_stage), state)
+        self.assertEqual(set(self.base.iterdir()), expected_entries)
         sidecar.write_bytes(original_proof)
 
         # The last stage observation must still match the proved ACLs after
@@ -244,7 +266,6 @@ class WindowsCleanupTreeTests(unittest.TestCase):
 
         collect = native_tree._collect
         guarded = False
-        no_witness = mock.Mock()
 
         def arm():
             nonlocal guarded
@@ -265,21 +286,26 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "state-conflict")
         no_witness.assert_not_called()
         self.assertFalse(self.target.exists())
-        self.assertEqual(set(self.base.iterdir()), {self.vault})
+        drift_stage = retained_stage(caught.exception)
 
         def occupy():
             self.target.mkdir()
             (self.target / "foreign.txt").write_bytes(b"leave concurrent work intact")
 
         with self.assertRaises(FileExistsError) as collision:
-            restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=occupy)
+            restore_tree(
+                backup, self.target, permissions, private_root=self.vault,
+                before_publish=occupy, on_commit=no_witness,
+            )
         self.assertEqual(list(self.target.iterdir()), [self.target / "foreign.txt"])
         self.assertEqual((self.target / "foreign.txt").read_bytes(), b"leave concurrent work intact")
-        reference, = collision.exception.retained_refs
-        retained = Path(reference["path"])
-        self.assertNotEqual(retained, self.target)
-        self.assertEqual(snapshot(retained), state)
-        check_original(backup, permissions, private_root=self.vault)
+        expected_entries.add(self.target)
+        collision_stage = retained_stage(collision.exception)
+        no_witness.assert_not_called()
+        for stage in (proof_stage, drift_stage, collision_stage):
+            check_restored(stage, backup, permissions, private_root=self.vault)
+        held = self.original.with_name(self.original.name + "-held")
+        self.assertEqual(observe_tree(held), (state, permissions))
 
     def test_windows_recovery_keeps_failed_copy_outside_checkout(self):
         state, permissions = observe_tree(self.target)

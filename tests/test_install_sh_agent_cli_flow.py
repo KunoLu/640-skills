@@ -1766,9 +1766,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         active.mkdir(parents=True, exist_ok=True)
         for name in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_FILES"):
             environment.pop(name, None)
+        # OMP joins PI_CONFIG_DIR under HOME, even when it starts with a drive letter.
         environment.update(
             HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(self.root / "codex"),
-            PI_CONFIG_DIR=str(active.parent), PI_CODING_AGENT_DIR=str(active),
+            PI_CONFIG_DIR=os.path.relpath(active.parent, home), PI_CODING_AGENT_DIR=str(active),
             FAKE_RESET_REAL_PLAN="1",
         )
         for state in ("npm", "agent"):
@@ -1802,7 +1803,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         selected = self.root / "selected-omp"
         selected.mkdir()
         self.env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"),
-                        PI_CONFIG_DIR=str(selected), OMP_PROFILE="work", FAKE_RESET_REAL_PLAN="1")
+                        PI_CONFIG_DIR=os.path.relpath(selected, home), OMP_PROFILE="work", FAKE_RESET_REAL_PLAN="1")
         for state in ("npm", "agent"):
             (self.state_dir / state).touch()
         result = self.run_installer(action="reset", platform="oh-my-pi", global_skills_dir=self.root / "skills",
@@ -1838,7 +1839,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     completed = run(skills, rootless)
                     if not valid:
                         self.assertNotEqual(completed.returncode, 0, completed.stdout)
-                        self.assertIn("overlaps installation target", completed.stderr)
+                        self.assertIn("overlaps installation target", completed.stderr, completed.stdout)
                         self.assertIn(repr(str(config)), completed.stderr)
                         self.assertFalse(config.parent.exists())
                         self.assertNotIn("init", self.modes())

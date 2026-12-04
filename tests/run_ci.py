@@ -159,6 +159,7 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_migration_files.MigrationFileTests.test_private_receipt_can_be_published_while_its_evidence_is_held",
     "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_composed_retirement_keeps_original_without_durable_completion",
     "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_followup_requires_private_custody_at_acceptance",

@@ -389,6 +389,14 @@ class LauncherCutoverRepairTests(unittest.TestCase):
         config.parent.mkdir()
         original = b'{"mcpServers": {"ordinary": {"command": "fixture-tool"}}}\n'
         config.write_bytes(original)
+        before = snapshot(fixture.root)
+        code, denied = fixture.cli("reset", "--platform", "omp", "--yes")
+        self.assertEqual(code, 2, denied)
+        self.assertEqual(denied["graftRetirement"]["reason"], "launcher-scope-unproven")
+        self.assertEqual(snapshot(fixture.root), before)
+
+        # Re-preview the same selected domain with a fixed location before replacing the Skill.
+        fixture.env["PI_CODING_AGENT_DIR"] = str(config.parent)
         code, applied = fixture.cli("reset", "--platform", "omp", "--yes")
         self.assertEqual(code, 0, applied)
         self.assertIsNone(applied["graftRetirement"]["confirmationId"])

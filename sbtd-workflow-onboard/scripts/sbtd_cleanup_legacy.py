@@ -3740,7 +3740,9 @@ def _cleanup_publication_rows(
                 continue
             journal, live = Path(row["retirement_receipt"]), Path(target)
             saved = {"receipt_path": str(journal), "completion_body": completed}
-            guard = module._retirement_guards(intent, journal, vault, lambda saved=saved: saved)["before_dispose"]
+            guard = module._retirement_guards(
+                intent, journal, vault, lambda saved=saved: saved, publishing_receipt=True,
+            )["before_dispose"]
             recheck = proofs.enter_context(guard())
             observed = _lstat(live)
             if module._matches_after(live, completed):

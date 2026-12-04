@@ -3993,6 +3993,7 @@ def _retirement_guards(
     intent: Mapping[str, Any], receipt: Path, vault: Path,
     get_measured: Callable[[], Mapping[str, Any] | None],
     *, backup_identities: tuple[list[int] | None, ...] | None = None,
+    publishing_receipt: bool = False,
 ) -> dict[str, Any]:
     """Bind the rollback evidence before commit and through held original disposal."""
     from sbtd_migration_files import _hold_private_windows_evidence, require_private_directory
@@ -4014,7 +4015,10 @@ def _retirement_guards(
                 _fail("retirement-interrupted", "the original cannot be disposed without a durable completion")
             paths += (receipt,)
             identities += (observed,)
-        native = _hold_private_windows_evidence(vault, paths) if os.name == "nt" else nullcontext()
+        native = (
+            _hold_private_windows_evidence(vault, paths, publishing_receipt=publishing_receipt)
+            if os.name == "nt" else nullcontext()
+        )
         with native as recheck_native:
             require_private_directory(vault, darwin_acl=True)
             _private_parents(backup_paths[0], vault)

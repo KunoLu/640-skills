@@ -92,15 +92,13 @@ def main() -> int:
             if names & {"--upgrade-plan", "--upgrade-recovery-plan"}
             else (*_MIGRATION_WRITERS, "sbtd_recovery.py")
         )
-    try:
-        compatible = _has_write_contract(script) and all(
-            _has_write_contract(script.with_name(name))
-            for name in validators
-        )
-    except (OSError, SyntaxError, ValueError):
-        compatible = False
-    if not compatible:
-        print("The selected Onboard does not provide the current installer write contract.", file=sys.stderr)
+    for name in (script.name, *validators):
+        try:
+            if _has_write_contract(script.with_name(name)):
+                continue
+        except (OSError, SyntaxError, ValueError):
+            pass
+        print(f"The selected Onboard does not provide the current installer write contract: {name}.", file=sys.stderr)
         return 1
     return 0
 

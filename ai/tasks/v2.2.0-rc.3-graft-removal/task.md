@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-04T14:54:10.133366+08:00"
+updated_at: "2026-12-04T15:38:45.544332+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -437,3 +437,5 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-04T12:08:52.421235+08:00 | in-progress | checking | OMP：完成跨平台已证实原因的返修及本机联合验证，冻结候选等待原生门禁。 | unit-t3-ci-repair-20261204T120605.xml/md：36 passed，1 skipped，31 subtests passed；Ruff 通过。生产只调整新复制目录的原生私有创建；未改权限白名单或放宽负例。完整内审须同 SHA 13/13 后。 |
 | 2026-12-04T14:11:50.022541+08:00 | checking | in-progress | OMP：完成 829d4a5 全 PR 独立内审：CHANGES_REQUESTED，0 P0、17 P1；按用户既有授权开始返修，禁止提前给出外审提示词。 | reports/omp-review-829d4a5.txt：147/147 个改动路径，7 项延续、10 项新增或重开。CI 47267788991 首次 13/13；CI 不代替内审。 |
 | 2026-12-04T14:54:10.133366+08:00 | in-progress | checking | OMP：完成 829d4a5 内审 17 项阻断的返修与定点验证，冻结新候选；等待同 SHA 原生 CI、跨版对照及独立复审。不自行判定关闭。 | unit-t3-review-repair-20261204T144926.xml/md：44 passed、13 skipped、171 subtests passed；首次失败保留。Ruff、双安装器语法、双版本源门及三平台清单通过。 |
+| 2026-12-04T15:00:57.750261+08:00 | checking | in-progress | OMP：c0d27de 原生 Windows 分片 4 已失败；转回排查，不启动本候选独立复审。 | CI 47284975535。组合清理成功路径与原生升级前置退役均未得到预期完成回执。保留 Windows 原始报告，先核对实际保存及原件保全逻辑。 |
+| 2026-12-04T15:38:45.544332+08:00 | in-progress | checking | OMP：完成 c0d27de 原生失败的定点返修，冻结新候选等待完整原生门禁。 | unit-t3-native-closure-20261204T153647.xml/md：11 passed、3 skipped、24 subtests passed；Ruff 通过。单独检查 Windows 累计回执与私有恢复副本；旧 SHA 4/13 不触发复审。 |

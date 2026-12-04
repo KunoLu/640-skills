@@ -46,6 +46,24 @@ def file_state(content: bytes) -> dict:
 
 
 class MigrationFileTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires native Windows sharing and DACLs")
+    def test_private_receipt_can_be_published_while_its_evidence_is_held(self):
+        with tempfile.TemporaryDirectory() as directory:
+            vault = require_private_directory(Path(directory).resolve() / "vault", create=True)
+            journals = require_private_directory(vault / "journals", create=True)
+            completion = journals / "complete.json"
+            saved = save_document(completion, {"completed": True}, private_root=vault)
+            receipt = vault / "receipt.json"
+            with sbtd_migration_files._hold_private_windows_evidence(
+                vault, (completion,), publishing_receipt=True,
+            ) as recheck:
+                recheck()
+                save_document(receipt, {"completion": saved}, private_root=vault)
+            self.assertEqual(json.loads(receipt.read_bytes()), {"completion": saved})
+            self.assertEqual(snapshot(completion), saved["state"])
+            assert_private_file(receipt)
+            assert_private_file(completion)
+
     def test_directory_cutover_does_not_replace_new_empty_occupant(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
