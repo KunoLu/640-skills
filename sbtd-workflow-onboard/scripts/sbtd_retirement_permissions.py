@@ -27,6 +27,7 @@ _WRITE_DAC = 0x00040000
 _WRITE_OWNER = 0x00080000
 _DELETE = 0x00010000
 _READ_DATA = 0x0001
+_FILE_TRAVERSE = 0x0020
 _GENERIC_WRITE = 0x40000000
 _READ_ATTRIBUTES = 0x0080
 _READ_EA = 0x0008
@@ -296,6 +297,7 @@ def _native_path(path: Path) -> str:
 @contextlib.contextmanager
 def _file(
     path: Path, access: int = 0, *, share: int = _SHARE_ALL, directory: bool = False,
+    read_ea: bool = True,
 ) -> Iterator[tuple[int, int]]:
     if os.name != "nt":
         _unproved("native Windows permissions are unavailable on this platform")
@@ -308,8 +310,10 @@ def _file(
         _unproved("Windows file permissions cannot be inspected without following links")
     api = _win32()
     flags = _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0)
-    handle = api.CreateFile(native, _READ_CONTROL | _READ_ATTRIBUTES | _READ_EA | access, share,
-                            None, _OPEN_EXISTING, flags, None)
+    desired = _READ_CONTROL | _READ_ATTRIBUTES | access
+    if read_ea:
+        desired |= _READ_EA
+    handle = api.CreateFile(native, desired, share, None, _OPEN_EXISTING, flags, None)
     if handle in (None, _INVALID_HANDLE):
         _unproved("Windows file access could not be opened for permission proof")
     try:

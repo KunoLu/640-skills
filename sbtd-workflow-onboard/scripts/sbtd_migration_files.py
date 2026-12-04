@@ -966,6 +966,7 @@ def assert_private_file(path: Path) -> None:
 @contextlib.contextmanager
 def _hold_private_windows_evidence(
     vault: Path, paths: tuple[Path, ...], *, publishing_receipt: bool = False,
+    protected_files: bool = False,
 ) -> Iterator[Callable[[], None]]:
     """Bind private evidence names and native metadata through a guarded operation."""
     vault = _canonical(vault)
@@ -979,6 +980,12 @@ def _hold_private_windows_evidence(
         user = held.enter_context(native._current_user_sid())
         trusted = held.enter_context(_win32_well_known_sids())
         observations = []
+
+        def private(handle: int, directory: bool) -> bool:
+            if protected_files and not directory:
+                return _win32_acl_private(handle, user, [], owner_full_control=True)
+            return _win32_acl_private(handle, user, trusted)
+
         for path in chain(parents, paths):
             directory = path in parents
             named = _canonical(path)
@@ -987,17 +994,22 @@ def _hold_private_windows_evidence(
             share = _FILE_SHARE_READ
             if publishing_receipt and path == vault:
                 share |= _FILE_SHARE_WRITE
-            handle, fd = held.enter_context(native._file(named, native._READ_DATA, share=share, directory=directory))
+            if protected_files and directory:
+                # Pin a known directory name without enumerating it or reading extended attributes.
+                entry = native._file(named, native._FILE_TRAVERSE, share=share, directory=True, read_ea=False)
+            else:
+                entry = native._file(named, native._READ_DATA, share=share, directory=directory)
+            handle, fd = held.enter_context(entry)
             info = os.fstat(fd)
             _require_same_observation(info, _lstat(named), identity_only=True)
             stamp = native._basic_information(handle).ChangeTime
-            if not stamp or not _win32_acl_private(handle, user, trusted):
+            if not stamp or not private(handle, directory):
                 _fail("privacy-unproven", "Windows evidence access is not proven private")
             observations.append((named, handle, info, stamp))
 
         def recheck() -> None:
             for path, handle, info, _ in observations:
-                if not _win32_acl_private(handle, user, trusted):
+                if not private(handle, path in parents):
                     _fail("privacy-unproven", "Windows evidence access is no longer proven private")
                 _require_same_observation(info, _lstat(_canonical(path)), identity_only=True)
             # Sharing denies data writes and deletion, not metadata changes.
@@ -3452,6 +3464,7 @@ def _require_windows_checkpoint_candidate(handle: int, fd: int) -> None:
 
 def _save_private_windows_file(
     target: Path, payload: bytes, *, expected: Mapping[str, Any] | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Publish verified bytes on a protected handle; immutable by default.
 
@@ -3494,6 +3507,8 @@ def _save_private_windows_file(
                     os.fsync(fd)
                 if _windows_handle_checksum(fd) != checksum:
                     _fail("preservation-failed", "the private Windows file differs on readback", exit_code=3)
+                if before_publish is not None:
+                    before_publish()
                 if expected is not None:
                     require_private_directory(destination.parent)
                     _require_empty_windows_original_slot(destination)
@@ -4924,12 +4939,14 @@ def install_reference(
 
 def save_document(
     path: Path, document: Mapping[str, Any], *, private_root: Path, darwin_acl: bool = False,
+    before_publish: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Canonical-JSON atomic save of a new document inside a private root.
 
     Existing content is never overwritten: receipts stay immutable. The file
     is staged with fsync and read back, then committed without overwrite.
     Windows stages prove their own protected DACL before accepting bytes.
+    An optional read-only guard runs after staging and before publication.
     """
     if not isinstance(document, Mapping):
         _fail("invalid-argument", "document must be a mapping")
@@ -4945,6 +4962,8 @@ def save_document(
     if _lstat(target) is not None:
         _fail("state-conflict", "document already exists and was preserved")
     if os.name == "nt":
+        if before_publish is not None:
+            return _save_private_windows_file(target, payload, before_publish=before_publish)
         return _save_private_windows_file(target, payload)
     if darwin_acl:
         _require_private_darwin_parents(target, private)
@@ -4953,10 +4972,12 @@ def save_document(
     def check_private_stage() -> None:
         with _open_private_darwin_file(Path(temporary), private):
             pass
+        if before_publish is not None:
+            before_publish()
 
     _commit_staged(
         target, temporary, dict(_ABSENT), None, _bytes_checksum(payload),
-        before_publish=check_private_stage if darwin_acl else None,
+        before_publish=check_private_stage if darwin_acl else before_publish,
     )
     return {
         "path": str(target),

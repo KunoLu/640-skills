@@ -161,6 +161,7 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_reconciliation_refuses_report_privacy_drift_with_unchanged_bytes",
     "test_sbtd_retirement.RetirementProofTests.test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp",
     "test_sbtd_migration_files.MigrationFileTests.test_private_receipt_can_be_published_while_its_evidence_is_held",
     "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",

@@ -37,7 +37,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
+import sys
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -45,6 +48,11 @@ from typing import Any, NoReturn
 import onboard_contracts as contracts
 import sbtd_deployment as deployment
 from sbtd_migration_files import (
+    _canonical,
+    _hold_private_windows_evidence,
+    _lstat,
+    _require_same_observation,
+    _snapshot_private_darwin_file,
     read_file,
     require_private_directory,
     save_document,
@@ -175,6 +183,54 @@ def _observe_resource(
     }
 
 
+def _publish_reconciliation(
+    context: deployment.DeploymentContext, evidence: Mapping[str, Any], provenance: Sequence[Mapping[str, Any]],
+) -> None:
+    """Recheck this observation's fresh reports at the receipt publication boundary."""
+    from sbtd_migration import _check_reference
+
+    private = context.manifest_path.parent
+    smoke_root = private / "deployment-smoke"
+    reports = {}
+    for project in evidence["payload"]["projects"]:
+        for reference in project["report_refs"]:
+            path = _canonical(Path(reference["path"]))
+            if path.parent != context.smoke_dirs[project["root"]]:
+                _fail("private-scope", "a fresh report is outside its project evidence directory")
+            info = _lstat(path)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                _fail("state-conflict", "a fresh report is no longer a regular file")
+            reports[path] = reference["state"]
+
+    with (
+        _hold_private_windows_evidence(smoke_root, tuple(reports), protected_files=True)
+        if os.name == "nt" else nullcontext()
+    ) as recheck_windows:
+        def check_reports() -> None:
+            require_private_directory(private)
+            require_private_directory(smoke_root)
+            for directory in context.smoke_dirs.values():
+                require_private_directory(directory, darwin_acl=True)
+            for path, expected in reports.items():
+                info = _lstat(_canonical(path))
+                if info is None or not stat.S_ISREG(info.st_mode):
+                    _fail("state-conflict", "a fresh report is no longer a regular file")
+                if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                    _fail("privacy-unproven", "a fresh report is no longer private")
+                state = (
+                    _snapshot_private_darwin_file(path, path.parent) if sys.platform == "darwin" else snapshot(path)
+                )
+                if state != expected:
+                    _fail("state-conflict", "a fresh report changed before evidence publication")
+                _require_same_observation(info, _lstat(_canonical(path)))
+            for reference in provenance:
+                _check_reference(reference)
+            if recheck_windows is not None:
+                recheck_windows()
+
+        save_document(context.output_path, evidence, private_root=private, before_publish=check_reports)
+
+
 def reconcile_deployment(
     manifest_path: Path,
     apply_path: Path,
@@ -194,7 +250,6 @@ def reconcile_deployment(
     a sanitized ContractError before any accepted evidence exists.
     """
     from sbtd_migration import (
-        _check_reference,
         _check_source_backups,
         _check_stage_backups,
         _private_document,
@@ -435,16 +490,6 @@ def reconcile_deployment(
         deployment._require_followup_retirement_open(payload)
         deployment._require_published_followup_profile_clear(payload, results)
         _refresh_followup_retirement(manifest)
-        for project in evidence["payload"]["projects"]:
-            for reference in project["report_refs"]:
-                if snapshot(Path(reference["path"])) != reference["state"]:
-                    _fail(
-                        "state-conflict",
-                        "a fresh report changed before evidence publication",
-                    )
-        # The provenance set includes the cited absence of historical evidence.
-        for reference in (*provenance, *no_touch_refs):
-            _check_reference(reference)
         if snapshot(output_path) != _ABSENT:
             _fail(
                 "state-conflict",
@@ -454,5 +499,5 @@ def reconcile_deployment(
         deployment._require_windows_deployment_custody(
             manifest, results, current_producer=payload["tool_versions"] == reconciliation["runtime_versions"],
         )
-        save_document(output_path, evidence, private_root=manifest_path.parent)
+        _publish_reconciliation(context, evidence, (*provenance, *no_touch_refs))
     return result

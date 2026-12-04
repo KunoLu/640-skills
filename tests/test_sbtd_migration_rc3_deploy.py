@@ -137,7 +137,111 @@ def _align_existing_agents(root: Path, template: bytes) -> None:
     target.write_bytes(template)
 
 
+@contextlib.contextmanager
+def _private_smoke_root_without_listing(path):
+    """Restrict only the fixture's generated directory, retaining named-child traversal."""
+    from tests.test_sbtd_migration_files import _POWERSHELL_PRIVATIZE, _powershell
+
+    try:
+        _powershell("""
+$ErrorActionPreference = 'Stop'
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl.SetOwner($me)
+$acl.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'Traverse,ReadAttributes,ReadPermissions,Synchronize', 'Allow')))
+Set-Acl -LiteralPath $env:SBTD_PRIVATE_PATH -AclObject $acl
+[Console]::Out.Write('ok')
+""", path)
+        yield
+    finally:
+        _powershell(_POWERSHELL_PRIVATIZE, path)
+
+
 class Rc3DeployCutoverTests(unittest.TestCase):
+    def test_reconciliation_refuses_report_privacy_drift_with_unchanged_bytes(self):
+        import sbtd_reconciliation as reconciliation
+        from tests.retirement_fixture import retirement_fixture_root
+
+        for changed in ("json", "markdown", "report-directory", "smoke-root", "file-type", "healthy"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as raw:
+                batch = _Batch(retirement_fixture_root(raw))
+                batch.agents.unlink()
+                with mock.patch.dict(os.environ, batch.environment):
+                    manifest = batch.plan(deployment_mode="init-projects")
+                    manifest_path, applied = batch.apply(manifest, "manifest")
+                    missing = batch.evidence / "lost.json"
+                    deployed, code = execute_migration_deployment(
+                        batch.load(manifest_path, applied, missing, mode="init-projects")
+                    )
+                    self.assertEqual(code, 0, deployed)
+                    missing.unlink()
+                    output = batch.evidence / "observed.json"
+                    if changed == "healthy":
+                        smoke_root = batch.evidence / "deployment-smoke"
+                        with _private_smoke_root_without_listing(smoke_root) if os.name == "nt" else contextlib.nullcontext():
+                            if os.name == "nt":
+                                with self.assertRaises(PermissionError):
+                                    list(smoke_root.iterdir())
+                            observed = reconcile_deployment(manifest_path, applied, missing, output, confirmed=True)
+                        self.assertEqual(observed["evidence"]["payload"]["status"], "succeeded")
+                        self.assertEqual(json.loads(output.read_bytes()), observed["evidence"])
+                        self.assertFalse(missing.exists())
+                        continue
+                    if changed == "file-type":
+                        publish = reconciliation._publish_reconciliation
+                        def substitute_directory(context, evidence, provenance):
+                            report = Path(evidence["payload"]["projects"][0]["report_refs"][0]["path"])
+                            report.rename(report.with_suffix(".retained"))
+                            report.mkdir()
+                            return publish(context, evidence, provenance)
+                        with (
+                            mock.patch.object(reconciliation, "_publish_reconciliation", substitute_directory),
+                            self.assertRaises(ContractError) as refused,
+                        ):
+                            reconcile_deployment(manifest_path, applied, missing, output, confirmed=True)
+                        self.assertEqual((refused.exception.code, refused.exception.exit_code), ("state-conflict", 2))
+                        self.assertFalse(output.exists())
+                        self.assertFalse(missing.exists())
+                        continue
+
+                    save = reconciliation.save_document
+                    preserved = {}
+
+                    def change_permissions_then_save(path, document, **kwargs):
+                        reports = [Path(ref["path"]) for ref in document["payload"]["projects"][0]["report_refs"]]
+                        preserved.update((p, p.read_bytes()) for p in reports)
+                        json_report, = (p for p in reports if p.suffix == ".json")
+                        markdown, = (p for p in reports if p.suffix == ".md")
+                        member = {
+                            "json": json_report, "markdown": markdown,
+                            "report-directory": json_report.parent, "smoke-root": json_report.parent.parent,
+                        }[changed]
+                        if os.name == "nt":
+                            if member.is_file():
+                                # Keep the same private owner; only remove protection from inheritance.
+                                subprocess.run(
+                                    ["icacls.exe", str(member), "/inheritance:e"], check=True,
+                                    capture_output=True, timeout=10,
+                                )
+                            else:
+                                from tests.test_sbtd_retirement import _native_acl_witness_api, _set_native_fixture_dacl
+                                _set_native_fixture_dacl(str(member), "ReadAttributes", *_native_acl_witness_api())
+                        else:
+                            member.chmod(0o750 if member.is_dir() else 0o640)
+                        return save(path, document, **kwargs)
+
+                    with (
+                        mock.patch.object(reconciliation, "save_document", side_effect=change_permissions_then_save),
+                        self.assertRaises(ContractError) as refused,
+                    ):
+                        reconcile_deployment(manifest_path, applied, missing, output, confirmed=True)
+                    self.assertEqual(refused.exception.code, "privacy-unproven")
+                    self.assertEqual(len(preserved), 2)
+                    self.assertEqual({p: p.read_bytes() for p in preserved}, preserved)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(missing.exists())
+
     def test_deleted_graft_launchers_are_absent(self):
         import sbtd_deployment
 
