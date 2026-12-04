@@ -863,9 +863,8 @@ class UpgradeCliTests(unittest.TestCase):
                 "shell_profiles": [{"path": str(profile), "shell": "bash", "bin": str(root / "bin")}],
             }), encoding="utf-8")
             plan_path = vault / "plan.json"
-            # Tag the original False return in the fixture copy. Do not re-read
-            # the descriptor: a second observation need not match the first.
-            diagnostic = root / "acl-branch.txt"
+            # Observe the rejected ACE while its original descriptor is still alive.
+            diagnostic = root / "acl-flags.txt"
             if os.name == "nt":
                 import ast
                 from textwrap import dedent
@@ -891,21 +890,31 @@ class UpgradeCliTests(unittest.TestCase):
                     reject, = node.body
                     self.assertIsInstance(reject, ast.Return)
                     self.assertIs(reject.value.value, False)
-                    index = reject.lineno - 1
-                    lines[index] = " " * reject.col_offset + f"_fixture_acl_branch({label!r})\n" + lines[index]
+                    if label == "ace-trustee":
+                        index = reject.lineno - 1
+                        probe = "_fixture_acl_flags(api, sid, header.AceFlags)"
+                        lines[index] = " " * reject.col_offset + probe + "\n" + lines[index]
                     matched.append(label)
                 self.assertCountEqual(matched, labels.values())
                 recorder = dedent(f"""
-                    def _fixture_acl_branch(label):
+                    def _fixture_acl_flags(api, sid, flags):
                         caller = sys._getframe(2)
                         if caller.f_code is not _bind_replacement_tree.__code__:
                             return
                         values = caller.f_locals
                         if values["path"] == Path({str(old)!r}) and values["relative"] == "." and values["created"] is None:
+                            ow = ctypes.c_void_p()
+                            if not api.ConvertStringSidToSidW("S-1-3-4", ctypes.byref(ow)):
+                                return
                             try:
-                                Path({str(diagnostic)!r}).write_text(label, encoding="ascii")
+                                is_ow = bool(api.EqualSid(sid, ow))
+                                inherited = bool(flags & 0x10)  # INHERITED_ACE, not propagation flags.
+                                Path({str(diagnostic)!r}).write_text(
+                                    f"ow={{is_ow}} inherited={{inherited}}", encoding="ascii")
                             except OSError:
-                                pass  # Preserve the False return even if the tag cannot be saved.
+                                pass  # A missing observation must not change the refusal.
+                            finally:
+                                api.LocalFree(ow)
                 """)
                 module.write_text("".join(lines) + recorder, encoding="utf-8")
 
@@ -915,11 +924,13 @@ class UpgradeCliTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=900, check=False,
                 )
                 if os.name == "nt":
-                    detail = "acl-branch=unobserved"
+                    detail = "ACL observation unavailable"
                     if result.returncode and package == source and arguments[:3] == ("upgrade", "--phase", "apply"):
-                        label = diagnostic.read_text(encoding="ascii") if diagnostic.is_file() else None
-                        if label in labels.values():
-                            detail = f"acl-branch={label}"
+                        pair = diagnostic.read_bytes() if diagnostic.is_file() else None
+                        allowed = {f"ow={ow} inherited={inh}".encode("ascii")
+                                   for ow in (False, True) for inh in (False, True)}
+                        if pair in allowed:
+                            detail = pair.decode("ascii")
                 else:
                     detail = result.stderr + result.stdout
                 self.assertEqual(result.returncode, 0, detail)

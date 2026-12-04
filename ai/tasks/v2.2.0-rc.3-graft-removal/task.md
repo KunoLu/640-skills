@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-04T08:52:44.159845+08:00"
+updated_at: "2026-12-04T11:43:53.491327+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -423,3 +423,8 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-04T08:51:38.708985+08:00 | blocked | checking | 用户仅授权在原 Windows 用例临时副本中记录实际返回 False 的权限分支标签。 | ci-47227667906/validation.md：live/root；不输出 SID、路径或 ACL 内容，不放宽权限或失败断言。 |
 | 2026-12-04T08:51:52.506894+08:00 | checking | in-progress | OMP：在判定返回前仅写入白名单分支名，保留原判定及退出码断言。 | 仅 UpgradeCliTests.test_installed_copy_retries_and_recovers_without_original_source 的测试副本，未改生产。 |
 | 2026-12-04T08:52:44.159845+08:00 | in-progress | checking | OMP：限定诊断只输出实际拒绝分支白名单标签；本机对照完成，等待 Windows 原生。 | reports/unit-t3-win-acl-branch-20261204T085219.xml；原用例 1 passed，Ruff 和临时副本 AST 等价核对通过。合成作用域确认，非原生 ACL 证明。 |
+| 2026-12-04T09:50:23.567084+08:00 | checking | blocked | 指定 Windows 测试副本诊断完成：现场旧包根目录返回 False 的分支为 ace-trustee；未改权限和断言，完整 CI 未达门禁。 | b1994a7d4893430604ee9ee80753373179d98262 / CI 47240402037 Windows 分片 2，4/13；诊断仅记录白名单标签。 |
+| 2026-12-04T11:40:59.392386+08:00 | blocked | blocked | OMP：发现未记录的改动 | 记录分支 task 内容与工作区不同；交人工判断，不自动改变状态或 reopen。 |
+| 2026-12-04T11:41:13.087267+08:00 | blocked | checking | OMP：用户授权同一 Windows 用例原生核验被拒 ACE 的 OW 与继承位。 | 只记录两项布尔值，不记录 SID、路径、掩码或 ACL。 |
+| 2026-12-04T11:41:26.790589+08:00 | checking | in-progress | OMP：开始在原夹具副本的同一次拒绝处读取两项标志。 | 保留原权限判定、返回值与测试断言；不改生产模块。 |
+| 2026-12-04T11:43:53.491327+08:00 | in-progress | checking | OMP：完成受限 OW／继承标志诊断与本机验证，提交同一 PR 取得原生观测。 | 原用例在声明依赖隔离环境下 1 passed；临时副本去除探针后 AST 与原件一致，四种布尔组合、作用域和缺失观测通过合成核对。首次本机默认解释器因隔离依赖缺失失败。生产文件及失败断言未改。 |
