@@ -233,18 +233,28 @@ class LauncherCutoverRepairTests(unittest.TestCase):
         flags = ("--projects-root", f"{first},{second}", "--skip-project-agents")
         before = snapshot(fixture.root)
 
-        for action, host in (("init", "omp"), ("reset", "codex")):
-            with self.subTest(action=action, host=host):
+        for action, host, agent_dir in (
+            ("init", "omp", str(first / "standalone-agent")),
+            ("reset", "codex", str(override)),
+        ):
+            with self.subTest(action=action, host=host), patch.dict(
+                fixture.env, {"PI_CODING_AGENT_DIR": agent_dir},
+            ):
                 code, plan = fixture.cli("plan", "--action", action, "--platform", host, *flags)
                 self.assertEqual((code, plan["graftRetirement"]["blocked"]), (0, False), plan)
                 self.assertEqual(snapshot(fixture.root), before)
 
-        for command in (("plan", "--action", "reset"), ("reset", "--yes")):
-            with self.subTest(command=command[0]):
+        for command in (("plan", "--action", "init"), ("init", "--yes"),
+                        ("plan", "--action", "reset"), ("reset", "--yes")):
+            with self.subTest(command=command):
                 code, denied = fixture.cli(*command, "--platform", "omp", *flags)
-                view = denied["graftRetirement"]
-                self.assertEqual((code, view["blocked"], view["reason"], view.get("confirmationId")),
-                                 (2, True, "launcher-scope-unproven", None), denied)
+                if command[0] == "init":
+                    self.assertEqual(code, 2, denied)
+                    self.assertNotIn("retirementResult", denied)
+                else:
+                    view = denied["graftRetirement"]
+                    self.assertEqual((code, view["blocked"], view["reason"], view.get("confirmationId")),
+                                     (2, True, "launcher-scope-unproven", None), denied)
                 self.assertEqual(snapshot(fixture.root), before)
 
     def test_dangling_omp_reset_refuses_project_dotenv_with_zero_writes(self):

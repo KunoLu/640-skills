@@ -54,7 +54,11 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cleanup-upgrade-integration-") as raw:
             base = Path(raw).resolve()
             skills = base / "skills"
-            skills.mkdir()
+            if os.name == "nt":
+                # Give the test-owned install scope a private inheritable DACL before copying.
+                require_private_directory(skills, create=True)
+            else:
+                skills.mkdir()
             installed = skills / "sbtd-workflow-onboard"
             shutil.copytree(
                 PACKAGE, installed,
@@ -151,7 +155,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                         shutil.copytree(resource["source"]["path"], resource["target"])
                 plan = plan_upgrade(scope, upgrade_vault, package_root=PACKAGE)
                 receipt = apply_upgrade(plan, confirmed=plan["plan_id"])
-                self.assertEqual(receipt["payload"]["status"], "complete")
+                self.assertEqual(receipt["payload"]["status"], "complete", receipt["payload"]["failure"])
                 current_versions = migration.runtime_versions()
                 sealed_versions = fixture.manifest["payload"]["tool_versions"]
                 plan_path = upgrade_vault / f"upgrade-plan-{plan['plan_id']}.json"

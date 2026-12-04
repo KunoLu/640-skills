@@ -1888,19 +1888,25 @@ def _copy_private_windows_tree(source: Path, target: Path, volume: int) -> dict[
     return created
 
 
+def _mkdir_copy_directory(path: Path, darwin_root: Path | _HeldDarwinPath | None) -> os.stat_result | None:
+    try:
+        if darwin_root is not None:
+            return _mkdir_private_darwin(path, darwin_root)
+        if os.name == "nt":
+            # Python's 0o700 uses OWNER RIGHTS, not the user SID required for later custody.
+            return _create_private_windows_tree_directory(path)
+        os.mkdir(path, 0o700)
+    except OSError:
+        _fail("write-failed", "directory copy target cannot be created")
+    return None
+
+
 def _copy_tree_fresh(
     source: Path, target: Path, created: list[CreatedEntry] | None, *, observe_root: bool = False,
     darwin_private_root: Path | None = None,
 ) -> os.stat_result | None:
     """Entry-by-entry tree copy into a fresh target; not atomic and never so claimed."""
-    identity = None
-    try:
-        if darwin_private_root is None:
-            os.mkdir(target, 0o700)
-        else:
-            identity = _mkdir_private_darwin(target, darwin_private_root)
-    except OSError:
-        _fail("write-failed", "directory copy target cannot be created")
+    identity = _mkdir_copy_directory(target, darwin_private_root)
     if created is not None:
         created.append((target, "directory", None))
     if observe_root and identity is None:
@@ -1926,14 +1932,7 @@ def _populate_tree(
     for relative, kind, entry in entries:
         destination = target / relative
         if kind == "directory":
-            identity = None
-            try:
-                if darwin_private_root is None:
-                    os.mkdir(destination, 0o700)
-                else:
-                    identity = _mkdir_private_darwin(destination, darwin_private_root)
-            except OSError:
-                _fail("write-failed", "directory copy target cannot be created")
+            identity = _mkdir_copy_directory(destination, darwin_private_root)
             if created is not None:
                 created.append((destination, "directory", None))
             directories.append((entry, destination, identity))
@@ -2363,20 +2362,25 @@ def _hold_replacement_custody(
         yield holder_fd, recheck
 
 
+def _create_private_windows_tree_directory(path: Path) -> os.stat_result:
+    with _windows_private_creation() as (attributes, user):
+        _windows_create_private_directory(path, attributes)
+        identity = path.lstat()
+        try:
+            with _win32_directory(path, _READ_CONTROL) as handle:
+                if not _win32_acl_private(handle, user, [], protected=True):
+                    _fail("privacy-unproven", "the new Windows directory is not private")
+        except (ContractError,) + _WIN32_FAILURES:
+            _release_removal_holder(path, identity)
+            raise
+    return identity
+
+
 def _private_sibling(parent: Path, prefix: str, *, darwin_acl: bool = False) -> Path:
     if os.name == "nt":
         holder = parent / (prefix + secrets.token_hex(8))
         try:
-            with _windows_private_creation() as (attributes, user):
-                _windows_create_private_directory(holder, attributes)
-                identity = holder.lstat()
-                try:
-                    with _win32_directory(holder, _READ_CONTROL) as handle:
-                        if not _win32_acl_private(handle, user, [], protected=True):
-                            _fail("privacy-unproven", "the Windows staging directory is not private")
-                except (ContractError,) + _WIN32_FAILURES:
-                    _release_removal_holder(holder, identity)
-                    raise
+            _create_private_windows_tree_directory(holder)
         except _WIN32_FAILURES:
             _fail("privacy-unproven", "a private Windows staging directory could not be proved")
         return holder

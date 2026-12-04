@@ -1579,8 +1579,8 @@ class UpgradeEngineTests(unittest.TestCase):
                             boundary = "_stage_copy"
                             native_stage = native._stage_copy
 
-                            def at_cutover(src, parent):
-                                candidate = native_stage(src, parent)
+                            def at_cutover(src, parent, **kwargs):
+                                candidate = native_stage(src, parent, **kwargs)
                                 if parent == target.parent:
                                     substitute()
                                 return candidate
@@ -1588,8 +1588,8 @@ class UpgradeEngineTests(unittest.TestCase):
                             boundary = "_private_sibling"
                             native_holder = native._private_sibling
 
-                            def at_cutover(parent, prefix):
-                                holder = native_holder(parent, prefix)
+                            def at_cutover(parent, prefix, **kwargs):
+                                holder = native_holder(parent, prefix, **kwargs)
                                 if parent == target.parent and prefix == ".sbtd-migration-held-":
                                     substitute()
                                 return holder

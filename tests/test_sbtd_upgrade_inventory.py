@@ -554,7 +554,11 @@ class PhysicalTargetPlanTests(InventoryTests):
 
         parent = self._case_sensitive_parent()
         lower, upper = parent / "installs", parent / "INSTALLS"
-        lower.mkdir()
+        if os.name == "nt":
+            # The selected package must inherit a private ACL before it can be withdrawn.
+            require_private_directory(lower, create=True)
+        else:
+            lower.mkdir()
         try:
             upper.mkdir()
         except FileExistsError:

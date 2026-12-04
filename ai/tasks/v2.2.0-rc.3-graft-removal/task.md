@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-04T11:57:59.772955+08:00"
+updated_at: "2026-12-04T12:08:52.421235+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -433,3 +433,5 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-04T11:57:09.710328+08:00 | blocked | checking | OMP：用户授权修复已定位的 Windows 旧包夹具权限问题。 | 47261367111 的现场旧包根目录：ow=True inherited=True；不改生产权限或测试断言。 |
 | 2026-12-04T11:57:23.736955+08:00 | checking | in-progress | OMP：开始修正 Windows 成功用例旧包的创建前提。 | 安全网为同一真实安装、重试、回退与保留行为用例；不预制执行结果。 |
 | 2026-12-04T11:57:59.772955+08:00 | in-progress | checking | OMP：完成 Windows 成功夹具的私有 skills 根设置；等待同一候选的原生用例。 | 仅测试私有临时目录，原生产代码、升级与恢复断言不变。macOS 隔离 Python 3.12 原用例 1 passed，Ruff F821/F822/F823 通过；不是 Windows 证据。 |
+| 2026-12-04T12:02:13.841095+08:00 | checking | in-progress | OMP：开始用户授权的持续返修，按证据自行选择保守方案；同一候选 13/13 后独立内审，无 P0/P1 再给外审提示词。 | 原生报告 47145702212、47261367111；6700f5d 的新原生结果另核，不把旧报告当通过。不改真实宿主、不发布、不代做外审。 |
+| 2026-12-04T12:08:52.421235+08:00 | in-progress | checking | OMP：完成跨平台已证实原因的返修及本机联合验证，冻结候选等待原生门禁。 | unit-t3-ci-repair-20261204T120605.xml/md：36 passed，1 skipped，31 subtests passed；Ruff 通过。生产只调整新复制目录的原生私有创建；未改权限白名单或放宽负例。完整内审须同 SHA 13/13 后。 |

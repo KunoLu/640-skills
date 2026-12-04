@@ -234,6 +234,9 @@ class CleanupUpgradeTests(unittest.TestCase):
 
     def _skills_root(self, name: str) -> Path:
         root = self.base / name
+        if os.name == "nt":
+            # Keep fixture packages from inheriting TEMP's OWNER RIGHTS ACE.
+            return require_private_directory(root, create=True)
         root.mkdir(exist_ok=True)
         return root
 
@@ -293,6 +296,7 @@ class CleanupUpgradeTests(unittest.TestCase):
             receipt = sbtd_upgrade._apply_upgrade_local(
                 plan, confirmed=plan["plan_id"], receipt=None, package_root=package
             )
+        self.assertEqual(receipt["payload"]["status"], "complete", receipt["payload"]["failure"])
         return types.SimpleNamespace(
             skills=skills,
             target=target,
@@ -476,7 +480,7 @@ class CleanupUpgradeTests(unittest.TestCase):
             sum(1 for decision in decisions_set.values() if decision == "keep"), 3
         )
         receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
-        self.assertEqual(receipt["payload"]["status"], "complete")
+        self.assertEqual(receipt["payload"]["status"], "complete", receipt["payload"]["failure"])
         context = sbtd_cleanup_upgrade.validate_cleanup_upgrade(
             vault / f"upgrade-plan-{plan['plan_id']}.json",
             vault / f"upgrade-receipt-{receipt['receipt_id']}.json",
@@ -619,8 +623,8 @@ class CleanupUpgradeTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "upgrade-hop-binding")
 
     def test_rejects_inert_result_that_contradicts_sealed_decision(self):
-        neighbor = self.base / "skills-flip" / "skill-0"
-        neighbor.mkdir(parents=True)
+        neighbor = self._skills_root("skills-flip") / "skill-0"
+        neighbor.mkdir()
         (neighbor / "SKILL.md").write_text("current 0\n", encoding="utf-8")
         hop = self._hop(
             label="flip",
