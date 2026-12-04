@@ -2342,6 +2342,26 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     backup = fixture.vault / manifest["manifest_id"] / "deploy" / resource
                     unavailable = backup.with_name("fixture-unavailable")
                     held = backup.with_name(f"{backup.name}.withdrawn") / "original"
+                    if cutoff == "healthy":
+                        # A manifest may live in either private root. Preview the
+                        # collisions before any holder exists; never prebuild the backup.
+                        for root, slot in (
+                            (fixture.vault, held.parent),
+                            (fixture.home, native.replacement_custody_path(backup, local_target=target).parent),
+                        ):
+                            relocated = root / "fixture-followup.json"
+                            native.save_document(relocated, manifest, private_root=root)
+                            with mock.patch.dict(os.environ, fixture.environment):
+                                for output in (slot, slot / "original", slot / "binding.json"):
+                                    with self.subTest(output=output), self.assertRaises(ContractError) as refused:
+                                        deployment.load_deployment_context(
+                                            relocated, apply_path, output, previous_path=None, mode="init",
+                                            roots=fixture.roots, hooks_authorized=False,
+                                        )
+                                    self.assertEqual(refused.exception.code, "private-scope")
+                            self.assertFalse(slot.exists())
+                        self.assertEqual(snapshot(target), original)
+                        self.assertTrue(os.path.samestat(identity, target.stat()))
 
                     def check_then_withdraw(payload, roots, **options):
                         result = check_dependencies(payload, roots, **options)

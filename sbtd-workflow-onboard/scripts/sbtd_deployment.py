@@ -31,6 +31,7 @@ from sbtd_migration_files import (
     bind_replacement_backup,
     install_reference,
     read_file,
+    replacement_custody_path,
     require_private_directory,
     save_document,
     snapshot,
@@ -1556,8 +1557,14 @@ def _deployment_protected_paths(
     protected.update(_source_backup_paths(manifest).values())
     stage_root = Path(payload["backup_root"]) / manifest["manifest_id"]
     for operation in contracts._manifest_operations(payload):
-        protected.add(Path(operation["target"]))
-        protected.add(stage_root / operation["phase"] / operation["resource_id"])
+        target = Path(operation["target"])
+        backup = stage_root / operation["phase"] / operation["resource_id"]
+        protected.update((target, backup))
+        if payload.get("followup") is not None and _package_copy_target(operation) is not None:
+            # Both layouts own the whole holder (original, binding.json and future members).
+            # Reserve the names before probing volumes or creating any backup.
+            protected.add(replacement_custody_path(backup).parent)
+            protected.add(replacement_custody_path(backup, local_target=target).parent)
     results = [*_result_index(applied).values(), *_result_index(previous).values()]
     successor = payload.get("successor")
     if successor is not None:
@@ -2503,14 +2510,18 @@ def _replacement_launcher_may_be_live(root: Path) -> bool:
     return _walk(root / LEGACY_LAUNCHER_RELATIVE) != "absent"
 
 
-def _replacement_package_target(operation: Mapping[str, Any], before: Mapping[str, Any]) -> Path | None:
-    if (
-        operation["phase"] == "deploy" and operation["change"]["kind"] == "copy-directory"
-        and before["type"] == "directory" and before != operation["change"]["source_ref"]["state"]
-    ):
+def _package_copy_target(operation: Mapping[str, Any]) -> Path | None:
+    if operation["phase"] == "deploy" and operation["change"]["kind"] == "copy-directory":
         target = Path(operation["target"])
         if target.name == "sbtd-workflow-onboard":
             return target
+    return None
+
+
+def _replacement_package_target(operation: Mapping[str, Any], before: Mapping[str, Any]) -> Path | None:
+    target = _package_copy_target(operation)
+    if target is not None and before["type"] == "directory" and before != operation["change"]["source_ref"]["state"]:
+        return target
     return None
 
 
@@ -2530,7 +2541,7 @@ def _require_windows_deployment_custody(
     payload = manifest["payload"]
     if os.name != "nt" or payload.get("followup") is None or legacy_graft_operations(payload):
         return
-    from sbtd_migration_files import replacement_custody_path, require_windows_replacement_custody
+    from sbtd_migration_files import require_windows_replacement_custody
 
     vault = Path(payload["backup_root"])
     for target, row in _completed_package_replacements(payload, results):
