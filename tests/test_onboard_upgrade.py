@@ -863,67 +863,66 @@ class UpgradeCliTests(unittest.TestCase):
                 "shell_profiles": [{"path": str(profile), "shell": "bash", "bin": str(root / "bin")}],
             }), encoding="utf-8")
             plan_path = vault / "plan.json"
-            # The isolated executor converts the exception into a receipt. Observe
-            # it there, in the test-owned copy, before planning seals that copy.
-            diagnostic = root / "windows-apply-stage.txt"
+            # Tag the original False return in the fixture copy. Do not re-read
+            # the descriptor: a second observation need not match the first.
+            diagnostic = root / "acl-branch.txt"
             if os.name == "nt":
-                from textwrap import dedent, indent
+                import ast
+                from textwrap import dedent
 
-                engine = source / "scripts/sbtd_upgrade.py"
-                code = engine.read_text(encoding="utf-8")
-                marker = '                failure = {"resource_id": resource["id"], "code": error.code}'
-                self.assertEqual(code.count(marker), 1, "upgrade failure observer is not bound")
-                observer = dedent(f"""\
-                    def record_fixture_stage():
-                        from traceback import walk_tb
-                        stages = []
-                        category = "unclassified"
-                        bound = action.get("replacement_backup")
-                        for frame, _ in walk_tb(error.__traceback__):
-                            if frame.f_globals.get("__name__") != "sbtd_migration_files":
-                                continue
-                            name = frame.f_code.co_name
-                            stages.append(name)
-                            if name == "_bind_replacement_tree" and bound is not None:
-                                values = frame.f_locals
-                                role = {{bound.target: "live", bound.path: "backup", bound.custody: "withdrawn"}}.get(values["path"])
-                                if role is not None:
-                                    relative = values.get("relative")
-                                    if relative is None:
-                                        member = "tree"
-                                    elif relative == ".":
-                                        member = "root"
-                                    else:
-                                        import stat
-                                        member = "directory-member" if stat.S_ISDIR(values["expected"].st_mode) else "file-member"
-                                    category = role + "/" + member
-                            elif name == "_hold_replacement_custody":
-                                category = "custody-holder"
-                            elif name == "_read_private_windows_file" and category == "custody-holder":
-                                category = "custody-record"
-                            elif name == "_stage_tree":
-                                category = "staging-tree"
-                        Path({str(diagnostic)!r}).write_text(
-                            "stage=" + " > ".join(stages) + "; object=" + category, encoding="utf-8",
-                        )
-                    if Path(resource["target"]) == Path({str(old)!r}):
-                        try:
-                            record_fixture_stage()
-                        except OSError:
-                            pass  # Diagnostics must not replace the real failure or prevent its receipt.
+                module = source / "scripts/sbtd_migration_files.py"
+                code = module.read_text(encoding="utf-8")
+                check = next(node for node in ast.parse(code).body
+                             if isinstance(node, ast.FunctionDef) and node.name == "_win32_acl_private")
+                labels = {
+                    "status != 0": "descriptor-read-failed",
+                    "not owner.value or not api.IsValidSid(owner) or not api.EqualSid(owner, me)": "owner-check",
+                    "not dacl.value or not api.IsValidAcl(dacl)": "dacl-validity",
+                    "header.AceType != _ACCESS_ALLOWED_ACE_TYPE": "ace-type",
+                    "not api.IsValidSid(sid)": "ace-sid-validity",
+                    "not any((api.EqualSid(sid, candidate) for candidate in (me, *trusted)))": "ace-trustee",
+                }
+                conditions = {ast.dump(ast.parse(expr, mode="eval").body): label for expr, label in labels.items()}
+                lines = code.splitlines(keepends=True)
+                matched = []
+                for node in ast.walk(check):
+                    if not isinstance(node, ast.If) or (label := conditions.get(ast.dump(node.test))) is None:
+                        continue
+                    reject, = node.body
+                    self.assertIsInstance(reject, ast.Return)
+                    self.assertIs(reject.value.value, False)
+                    index = reject.lineno - 1
+                    lines[index] = " " * reject.col_offset + f"_fixture_acl_branch({label!r})\n" + lines[index]
+                    matched.append(label)
+                self.assertCountEqual(matched, labels.values())
+                recorder = dedent(f"""
+                    def _fixture_acl_branch(label):
+                        caller = sys._getframe(2)
+                        if caller.f_code is not _bind_replacement_tree.__code__:
+                            return
+                        values = caller.f_locals
+                        if values["path"] == Path({str(old)!r}) and values["relative"] == "." and values["created"] is None:
+                            try:
+                                Path({str(diagnostic)!r}).write_text(label, encoding="ascii")
+                            except OSError:
+                                pass  # Preserve the False return even if the tag cannot be saved.
                 """)
-                engine.write_text(code.replace(marker, indent(observer, " " * 16) + marker), encoding="utf-8")
+                module.write_text("".join(lines) + recorder, encoding="utf-8")
 
             def invoke(package, *arguments):
                 result = subprocess.run(
                     [sys.executable, "-B", str(package / "scripts/onboard.py"), *arguments, "--json"],
                     capture_output=True, text=True, timeout=900, check=False,
                 )
-                detail = ""
-                if result.returncode and os.name == "nt" and package == source and arguments[:3] == ("upgrade", "--phase", "apply"):
-                    detail = (diagnostic.read_text(encoding="utf-8") if diagnostic.is_file()
-                              else "stage=unobserved; object=unclassified") + "\n"
-                self.assertEqual(result.returncode, 0, detail + result.stderr + result.stdout)
+                if os.name == "nt":
+                    detail = "acl-branch=unobserved"
+                    if result.returncode and package == source and arguments[:3] == ("upgrade", "--phase", "apply"):
+                        label = diagnostic.read_text(encoding="ascii") if diagnostic.is_file() else None
+                        if label in labels.values():
+                            detail = f"acl-branch={label}"
+                else:
+                    detail = result.stderr + result.stdout
+                self.assertEqual(result.returncode, 0, detail)
                 return json.loads(result.stdout)
 
             plan = invoke(source, "upgrade", "--phase", "plan", "--scope", str(scope),

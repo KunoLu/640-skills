@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-04T07:28:25.919320+08:00"
+updated_at: "2026-12-04T08:52:44.159845+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -419,3 +419,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-04T07:27:08.324833+08:00 | blocked | checking | 用户仅授权第一个 Windows 升级用例记录真实失败阶段与对象类别。 | ci-47145702212/validation.md：upgrade --phase apply 报 partial/privacy-unproven；禁止修改权限和失败断言。 |
 | 2026-12-04T07:27:21.896815+08:00 | checking | in-progress | OMP：仅在测试自有包的隔离执行器里观察已有异常，记录阶段/类别，不写生产、权限或回执。 | 测试：UpgradeCliTests.test_installed_copy_retries_and_recovers_without_original_source；不重现漏洞，不碰实际宿主。 |
 | 2026-12-04T07:28:25.919320+08:00 | in-progress | checking | OMP：第一个 Windows 升级用例已增加阶段与对象分类诊断；原错误、返回码与成功断言均保留。 | reports/unit-t3-win-upgrade-stage-local-20261204T072748.xml：本机 1 passed，Ruff 通过，临时诊断副本编译通过。生产文件、权限与回执无变更，等待精确候选 Windows 原生报告。 |
+| 2026-12-04T08:11:47.753053+08:00 | checking | blocked | OMP：5efbbd1 限定 Windows 诊断完成，原生 CI 4/13；首个升级用例在撤回前对现场旧包根目录的权限证明失败。 | reports/ci-47227667906/validation.md 及 Windows 分片 2：_replace_directory → _bind_replacement_tree，live/root，privacy-unproven，3/partial。未改生产，不推断所有者或具体 ACE。 |
+| 2026-12-04T08:51:38.708985+08:00 | blocked | checking | 用户仅授权在原 Windows 用例临时副本中记录实际返回 False 的权限分支标签。 | ci-47227667906/validation.md：live/root；不输出 SID、路径或 ACL 内容，不放宽权限或失败断言。 |
+| 2026-12-04T08:51:52.506894+08:00 | checking | in-progress | OMP：在判定返回前仅写入白名单分支名，保留原判定及退出码断言。 | 仅 UpgradeCliTests.test_installed_copy_retries_and_recovers_without_original_source 的测试副本，未改生产。 |
+| 2026-12-04T08:52:44.159845+08:00 | in-progress | checking | OMP：限定诊断只输出实际拒绝分支白名单标签；本机对照完成，等待 Windows 原生。 | reports/unit-t3-win-acl-branch-20261204T085219.xml；原用例 1 passed，Ruff 和临时副本 AST 等价核对通过。合成作用域确认，非原生 ACL 证明。 |
