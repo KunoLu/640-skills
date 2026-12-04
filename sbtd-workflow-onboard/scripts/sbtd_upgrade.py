@@ -2437,7 +2437,9 @@ def _apply_upgrade_local(
                 )
             else:
                 _save_once(intent_path, intent_document, vault)
-            if resource["kind"] == "retirement" and (os.name == "nt" or resource["details"]["action"] == "remove-file"):
+            if resource["kind"] == "retirement" and (
+                os.name == "nt" or sys.platform.startswith("linux") or resource["details"]["action"] == "remove-file"
+            ):
                 action["retirement_intent"] = (intent_document, intent_path, vault)
             try:
                 created_parents = _ensure_parent_directories(Path(resource["target"]))
@@ -3214,9 +3216,12 @@ def _hold_upgrade_retirement_publication(
     intent_document, intent_path, vault = mutation["retirement_intent"]
     intent = intent_document["payload"]
     path = _upgrade_pre_disposal_path(intent_path)
+    published = mutation["published"]
+    # Match the durable retirement identity consumed by retry and recovery.
+    identity = [published.st_dev, published.st_ino] if isinstance(published, os.stat_result) else published
     proof = {
         "schema_version": 1, "intent_id": _digest(intent),
-        "identity": _digest(mutation["published"]), "created_parents": mutation["created_parents"],
+        "identity": _digest(identity), "created_parents": mutation["created_parents"],
     }
     save_document(path, proof, private_root=vault, darwin_acl=True)
     original = Path(mutation["backup_ref"]["path"])

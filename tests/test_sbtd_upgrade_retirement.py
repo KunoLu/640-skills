@@ -1423,6 +1423,73 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(snapshot(config), before)
                 self.assertEqual(list(config.parent.glob(".sbtd-retirement-stage-*")), [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux retirement edit")
+    def test_linux_edit_recovers_from_pre_disposal_witness_without_final_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scope, vault, config, _, original = _codex_retirement_fixture(
+                retirement_fixture_root(directory), remove_file=False,
+            )
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            save = sbtd_upgrade.save_document
+
+            def no_final_commit(path, document, **options):
+                if path.name.startswith("commit-intent-"):
+                    raise OSError("fixture final commit storage unavailable")
+                return save(path, document, **options)
+
+            with mock.patch.object(sbtd_upgrade, "save_document", side_effect=no_final_commit):
+                with self.assertRaises(ContractError):
+                    sbtd_upgrade._apply_upgrade_local(
+                        plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                    )
+            self.assertNotEqual(config.read_bytes(), original)
+            checkpoint, = vault.glob("upgrade-receipt-*.json")
+            recovery = sbtd_upgrade.plan_recovery(plan, json.loads(checkpoint.read_bytes()))
+            step, = recovery["payload"]["steps"]
+            self.assertEqual((step["target"], step["status"]), (str(config), "actionable"))
+            restored = sbtd_upgrade._apply_recovery_local(
+                recovery, confirmed=recovery["recovery_id"], receipt=None, package_root=None,
+            )
+            self.assertEqual(restored["status"], "complete", restored)
+            self.assertEqual(config.read_bytes(), original)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux retirement edit")
+    def test_linux_retirement_edit_binds_the_saved_attempt_at_publication(self):
+        for available in (False, True):
+            with self.subTest(available=available), tempfile.TemporaryDirectory() as directory:
+                scope, vault, config, _, original = _codex_retirement_fixture(
+                    retirement_fixture_root(directory), remove_file=False,
+                )
+                previous = config.stat()
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                load = sbtd_upgrade._load_document_file
+                observed = []
+
+                def read_attempt(path):
+                    document = load(path)
+                    if path.name.startswith("intent-") and any(config.parent.glob(".sbtd-retirement-stage-*")):
+                        observed.append(path)
+                        if not available:
+                            return {**document, "payload": {**document["payload"], "attempt_id": "0" * 64}}
+                    return document
+
+                with mock.patch.object(sbtd_upgrade, "_load_document_file", side_effect=read_attempt):
+                    receipt = sbtd_upgrade._apply_upgrade_local(
+                        plan, confirmed=plan["plan_id"], receipt=None, package_root=SCRIPTS.parent,
+                    )
+                self.assertTrue(observed)
+                row, = receipt["payload"]["resources"]
+                witness = sbtd_upgrade._upgrade_pre_disposal_path(observed[0])
+                if available:
+                    self.assertEqual((receipt["status"], row["mutated"]), ("complete", True), receipt)
+                    self.assertEqual(json.loads(witness.read_bytes())["identity"], row["commit_identity"])
+                    self.assertNotEqual(config.read_bytes(), original)
+                else:
+                    self.assertEqual((row["reason"], row["mutated"]), ("evidence-mismatch", False), receipt)
+                    self.assertFalse(witness.exists())
+                    self.assertEqual(config.read_bytes(), original)
+                    self.assertTrue(os.path.samestat(config.stat(), previous))
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "native Linux upgrade retirement backup")
     def test_linux_upgrade_retirement_rechecks_private_original_at_mutation(self) -> None:
         from contextlib import ExitStack
@@ -2506,6 +2573,12 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             scope, vault, config, _, installed = _codex_retirement_fixture(retirement_fixture_root(directory))
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
             save = sbtd_upgrade._save_once
+            save_document = sbtd_upgrade.save_document
+
+            def refuse_pre_disposal(path, document, **kwargs):
+                if path.name.startswith("pre-disposal-intent-"):
+                    raise OSError("fixture pre-disposal witness storage unavailable")
+                return save_document(path, document, **kwargs)
 
             def interrupt_after_write(path, document, root):
                 if path.name.startswith("commit-intent-") or (
@@ -2516,6 +2589,7 @@ class RealRetirementUpgradeTests(unittest.TestCase):
 
             with (
                 mock.patch.object(sbtd_upgrade, "_save_once", side_effect=interrupt_after_write),
+                mock.patch.object(sbtd_upgrade, "save_document", side_effect=refuse_pre_disposal),
                 self.assertRaises(ContractError) as interrupted,
             ):
                 sbtd_upgrade._apply_upgrade_local(
@@ -2526,6 +2600,8 @@ class RealRetirementUpgradeTests(unittest.TestCase):
             pending = json.loads(checkpoint.read_text(encoding="utf-8"))
             self.assertEqual(pending["payload"]["resources"][0]["result"], "pending")
             (intent_path,) = (vault / "intents").glob("intent-*.json")
+            self.assertFalse(sbtd_upgrade._upgrade_commit_path(intent_path).exists())
+            self.assertFalse(sbtd_upgrade._upgrade_pre_disposal_path(intent_path).exists())
             intent = json.loads(intent_path.read_text(encoding="utf-8"))["payload"]
             self.assertEqual((intent["mode_before"], intent["mode_after"]), ("0600", "0600"))
             retired = config.read_bytes()

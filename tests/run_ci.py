@@ -473,6 +473,8 @@ def required_native_cases(target, identities):
             "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
             "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_upgrade_retirement_refuses_named_acl_on_staged_file",
             "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_upgrade_retirement_rechecks_private_original_at_mutation",
+            "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_retirement_edit_binds_the_saved_attempt_at_publication",
+            "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_linux_edit_recovers_from_pre_disposal_witness_without_final_commit",
             "test_sbtd_migration_plan.MigrationAgentsNoTouchTests.test_project_only_ignore_write_is_refused_when_history_moves",
             "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",
             "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_partial_receipt_checks_no_touch_dependencies_of_successes",
