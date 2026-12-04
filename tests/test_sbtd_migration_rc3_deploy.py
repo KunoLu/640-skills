@@ -140,22 +140,62 @@ def _align_existing_agents(root: Path, template: bytes) -> None:
 @contextlib.contextmanager
 def _private_smoke_root_without_listing(path):
     """Restrict only the fixture's generated directory, retaining named-child traversal."""
-    from tests.test_sbtd_migration_files import _POWERSHELL_PRIVATIZE, _powershell
+    import ctypes
+    from sbtd_migration_files import _win32, _win32_directory
+    from sbtd_retirement_permissions import _current_user_sid
 
-    try:
-        _powershell("""
-$ErrorActionPreference = 'Stop'
-$acl = New-Object System.Security.AccessControl.DirectorySecurity
-$acl.SetAccessRuleProtection($true, $false)
-$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl.SetOwner($me)
-$acl.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'Traverse,ReadAttributes,ReadPermissions,Synchronize', 'Allow')))
-Set-Acl -LiteralPath $env:SBTD_PRIVATE_PATH -AclObject $acl
-[Console]::Out.Write('ok')
-""", path)
-        yield
-    finally:
-        _powershell(_POWERSHELL_PRIVATIZE, path)
+    api = _win32()
+    mask = 0x001200A0  # SYNCHRONIZE | READ_CONTROL | READ_ATTRIBUTES | FILE_TRAVERSE
+
+    @contextlib.contextmanager
+    def owner_and_dacl(handle):
+        owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        error = api.GetSecurityInfo(handle, 1, 5, ctypes.byref(owner), None,
+                                    ctypes.byref(dacl), None, ctypes.byref(descriptor))
+        if error:
+            raise ctypes.WinError(error)
+        try:
+            control, revision = ctypes.c_ushort(), ctypes.c_ulong()
+            if not api.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            yield owner, dacl, bool(control.value & 0x1000)
+        finally:
+            api.LocalFree(descriptor)
+
+    def set_dacl(handle, acl, protected):
+        flags = 4 | (0x80000000 if protected else 0x20000000)
+        error = api.SetSecurityInfo(handle, 1, flags, None, None, acl, None)
+        if error:
+            raise ctypes.WinError(error)
+
+    # Keep the original descriptor alive and restore only its DACL, even if a check fails.
+    with (
+        _win32_directory(path, 0x00060000) as handle,  # READ_CONTROL | WRITE_DAC
+        _current_user_sid() as user,
+        owner_and_dacl(handle) as (owner, original, was_protected),
+    ):
+        if not api.EqualSid(owner, user):
+            raise AssertionError("fixture directory owner differs from the test user")
+        acl = ctypes.create_string_buffer(16 + api.GetLengthSid(user))
+        if not api.InitializeAcl(acl, len(acl), 2) or not api.AddAccessAllowedAceEx(acl, 2, 0, mask, user):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            set_dacl(handle, acl, True)
+            with owner_and_dacl(handle) as (current_owner, current_acl, protected):
+                size, ace = api.AclSizeInformation(), ctypes.c_void_p()
+                if not current_acl or not api.GetAclInformation(current_acl, ctypes.byref(size), ctypes.sizeof(size), 2):
+                    raise AssertionError("fixture directory ACL could not be read back")
+                if not (protected and api.EqualSid(current_owner, user) and size.AceCount == 1):
+                    raise AssertionError("fixture directory lacks a protected single-owner ACL")
+                if not api.GetAce(current_acl, 0, ctypes.byref(ace)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                header = api.AceHeader.from_address(ace.value)
+                if not (header.AceType == header.AceFlags == 0 and api.EqualSid(ace.value + 8, user)
+                        and ctypes.c_uint32.from_address(ace.value + 4).value == mask):
+                    raise AssertionError("fixture ACE does not grant exactly owner traversal and metadata access")
+            yield
+        finally:
+            set_dacl(handle, original, was_protected)
 
 
 class Rc3DeployCutoverTests(unittest.TestCase):
@@ -179,10 +219,14 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     output = batch.evidence / "observed.json"
                     if changed == "healthy":
                         smoke_root = batch.evidence / "deployment-smoke"
+                        known = set(smoke_root.iterdir()) if os.name == "nt" else set()
                         with _private_smoke_root_without_listing(smoke_root) if os.name == "nt" else contextlib.nullcontext():
                             if os.name == "nt":
+                                self.assertTrue(known, "fixture must contain the known project directory")
                                 with self.assertRaises(PermissionError):
-                                    list(smoke_root.iterdir())
+                                    listed = set(smoke_root.iterdir())
+                                    outcome = "empty" if not listed else "known child" if known & listed else "other child"
+                                    self.fail(f"private root enumeration returned {outcome} instead of denying access")
                             observed = reconcile_deployment(manifest_path, applied, missing, output, confirmed=True)
                         self.assertEqual(observed["evidence"]["payload"]["status"], "succeeded")
                         self.assertEqual(json.loads(output.read_bytes()), observed["evidence"])
