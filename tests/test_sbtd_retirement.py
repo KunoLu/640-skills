@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from codecs import BOM_UTF8
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from ctypes import wintypes as w
 from functools import cache
 from pathlib import Path
@@ -1165,6 +1165,95 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 self.assertTrue(dacl.startswith("P") and dacl[dacl.index("("):] == owner_ace,
                                 "artifact was not protected with only the fixture owner's ACE")
         self.assertEqual(apply_candidate(candidate, **execution)["result"], "skipped-complete")
+
+    def test_disposal_refuses_a_changed_original_after_final_evidence_check(self):
+        self._check_disposal_after_final_evidence_check("stat")
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows original and published handles")
+    def test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp(self):
+        self._check_disposal_after_final_evidence_check("permissions")
+
+    def _check_disposal_after_final_evidence_check(self, signal):
+        import sbtd_migration_files as files
+        import sbtd_retirement as retirement
+        import sbtd_retirement_permissions as windows
+
+        for action in (("remove-file", "edit") if os.name == "nt" else ("remove-file",)):
+            with self.subTest(action=action):
+                if action == "edit":
+                    config, original, raw, desired, candidate, execution = self._retirement_edit_fixture()
+                else:
+                    config = self.home / "cutoff-remove.json"
+                    raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
+                    evidence = self._evidence(_result(
+                        str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+                    ))
+                    report = inspect_retirement(selections=self._select(config), evidence=evidence)
+                    candidate, = render_candidates(report, purpose="reset")["candidates"]
+                    execution = self._execution(candidate, "cutoff-remove")
+                    original = config.stat()
+                    backup_candidate(candidate, destination=execution["backup_path"], vault=self.vault)
+                guards = retirement._retirement_guards
+                checked = False
+                observed_change = False
+
+                def instrument(*args, **kwargs):
+                    result = guards(*args, **kwargs)
+                    dispose = result["before_dispose"]
+
+                    @contextmanager
+                    def final_guard():
+                        with dispose() as recheck:
+                            def finish():
+                                nonlocal checked
+                                recheck()
+                                checked = True
+                            yield finish
+
+                    return {**result, "before_dispose": final_guard}
+
+                if os.name == "nt":
+                    identity = windows.file_identity(config)
+                    reader = "_capture_file_permissions" if signal == "permissions" else "_basic_information"
+                    read = getattr(windows, reader)
+
+                    def observe(handle):
+                        nonlocal observed_change
+                        info = read(handle)
+                        if checked and windows._file_identity(handle) == identity:
+                            observed_change = True
+                            if signal == "permissions":
+                                return info + b"changed"  # Simulate a mismatch, never change an ACL.
+                            info.ChangeTime += 1
+                        return info
+
+                    observation = patch.object(windows, reader, side_effect=observe)
+                else:
+                    read = files._lstat
+
+                    def observe(path):
+                        nonlocal observed_change
+                        info = read(path)
+                        if checked and info and os.path.samestat(info, original):
+                            observed_change = True
+                            return os.stat_result(tuple(info), {"st_mtime_ns": info.st_mtime_ns + 1})
+                        return info
+
+                    observation = patch.object(files, "_lstat", side_effect=observe)
+
+                with patch.object(retirement, "_retirement_guards", side_effect=instrument), observation:
+                    with self.assertRaises(ContractError) as refusal:
+                        apply_candidate(candidate, **execution)
+                self.assertTrue(observed_change)
+                retained, = refusal.exception.retained_refs
+                held = Path(retained["path"])
+                self.assertTrue(os.path.samestat(original, held.stat()))
+                self.assertEqual(held.read_bytes(), raw)
+                self.assertTrue(execution["receipt_path"].is_file())
+                if action == "edit":
+                    self.assertEqual(config.read_bytes(), desired)
+                else:
+                    self.assertFalse(config.exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows native evidence handles")
     def test_windows_retirement_keeps_original_when_disposal_evidence_changes(self):

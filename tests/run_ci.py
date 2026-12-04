@@ -25,6 +25,7 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_rc3_installer_boundaries",
 )
 BOUND_SCOPE_CASES = (
+    "test_sbtd_retirement.RetirementProofTests.test_disposal_refuses_a_changed_original_after_final_evidence_check",
     "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_followup_refuses_unavailable_predecessor_after_registration_discovery",
     "test_sbtd_upgrade_engine.UpgradeEngineTests.test_launcher_upgrade_rechecks_selected_configs_after_withdrawal",
     "test_sbtd_upgrade_engine.UpgradeEngineTests.test_upgrade_retirement_persists_publication_before_disposing_original",
@@ -159,6 +160,7 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_retirement.RetirementProofTests.test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp",
     "test_sbtd_migration_files.MigrationFileTests.test_private_receipt_can_be_published_while_its_evidence_is_held",
     "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_composed_retirement_keeps_original_without_durable_completion",

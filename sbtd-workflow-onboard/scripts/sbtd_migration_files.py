@@ -2749,13 +2749,13 @@ def _capture_and_remove_file(
             if before_cutover is not None and before_dispose is None:
                 before_cutover()
         with before_dispose() if before_dispose is not None else _NO_DISPOSAL_GUARD as recheck:
+            if recheck is not None:
+                recheck()
             if before_cutover is not None:
                 _require_same_observation(None, _lstat(_canonical(target)))
                 _require_same_observation(held_info, _lstat(_canonical(held)))
             elif expected_live is not None:
                 _require_same_observation(held_info, _lstat(held))
-            if recheck is not None:
-                recheck()
             held.unlink()
             if own_holder and holder_identity is None:
                 holder.rmdir()
@@ -3580,6 +3580,33 @@ def _require_windows_original(handle: int, fd: int, identity: str, mode: int, ra
         _fail("state-conflict", "live Windows file identity, mode or permissions changed")
 
 
+def _windows_disposal_cutoff(
+    recheck: Callable[[], None] | None, held: Path, original: int, target: Path, candidate: int | None,
+    verify_files: Callable[[], None],
+) -> None:
+    """Keep the observations used for permission proof across the final evidence callback."""
+    if recheck is None:
+        verify_files()
+        return
+    native = _retirement_permissions
+    entries = ((held, original),) if candidate is None else ((held, original), (target, candidate))
+    stamps = [native._basic_information(handle).ChangeTime for _, handle in entries]
+    if not all(stamps):
+        _fail("read-failed", "Windows disposal requires observable change times")
+    verify_files()
+    recheck()
+    # ChangeTime detects drift but cannot substitute for the actual native descriptor.
+    verify_files()
+    for (path, handle), stamp in zip(entries, stamps, strict=True):
+        with _win32_open_entry(_canonical(path), 0, directory=False) as (named, _):
+            if native._file_identity(named) != native._file_identity(handle):
+                _fail("state-conflict", "a Windows disposal name no longer identifies its verified object")
+        if native._basic_information(handle).ChangeTime != stamp:
+            _fail("state-conflict", "Windows disposal metadata changed during the final evidence check")
+    if candidate is None:
+        _require_same_observation(None, _lstat(_canonical(target)))
+
+
 @contextlib.contextmanager
 def _hold_windows_original(
     target: Path, held: Path, checksum: str, raw: bytes, mode: int, identity: str,
@@ -3720,12 +3747,11 @@ def _windows_replay_stage(
                             if before_cutover is not None and before_dispose is None:
                                 before_cutover()
                             with before_dispose() if before_dispose is not None else _NO_DISPOSAL_GUARD as recheck:
-                                if before_cutover is not None and permissions._capture_file_permissions(handle) != raw:
-                                    _fail("state-conflict", "published Windows file permissions changed before original disposal")
-                                # Share modes do not block metadata-only access.
-                                _require_windows_original(live, live_fd, expected_identity, expected_mode, raw)
-                                if recheck is not None:
-                                    recheck()
+                                def verify_files() -> None:
+                                    if before_cutover is not None and permissions._capture_file_permissions(handle) != raw:
+                                        _fail("state-conflict", "published Windows file permissions changed before original disposal")
+                                    _require_windows_original(live, live_fd, expected_identity, expected_mode, raw)
+                                _windows_disposal_cutoff(recheck, held, live, destination, handle, verify_files)
                                 permissions._delete_handle(live, read_only=not expected_mode & stat.S_IWUSR)
                             retained.remove(held)
                 finally:
@@ -4072,15 +4098,15 @@ def _remove_windows_file(
                 if before_cutover is not None and before_dispose is None:
                     before_cutover()
                 with before_dispose() if before_dispose is not None else _NO_DISPOSAL_GUARD as recheck:
-                    if not _private_windows_file_acl_proven(holder_handle):
-                        _fail("privacy-unproven", "the Windows removal holder is no longer private")
-                    with _win32_open_entry(_canonical(held), 0, directory=False) as (named, _):
-                        if permissions._file_identity(named) != expected_identity:
-                            _fail("state-conflict", "the Windows removal holder no longer names the original")
-                    _require_same_observation(None, _lstat(_canonical(target)))
-                    _require_windows_original(handle, fd, expected_identity, expected_mode, raw)
-                    if recheck is not None:
-                        recheck()
+                    def verify_files() -> None:
+                        if not _private_windows_file_acl_proven(holder_handle):
+                            _fail("privacy-unproven", "the Windows removal holder is no longer private")
+                        with _win32_open_entry(_canonical(held), 0, directory=False) as (named, _):
+                            if permissions._file_identity(named) != expected_identity:
+                                _fail("state-conflict", "the Windows removal holder no longer names the original")
+                        _require_same_observation(None, _lstat(_canonical(target)))
+                        _require_windows_original(handle, fd, expected_identity, expected_mode, raw)
+                    _windows_disposal_cutoff(recheck, held, handle, target, None, verify_files)
                     permissions._delete_handle(handle, read_only=not expected_mode & stat.S_IWUSR)
                 withdrawn = False
             else:
