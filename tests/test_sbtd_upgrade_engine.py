@@ -782,9 +782,9 @@ class UpgradeEngineTests(unittest.TestCase):
                         vault_device = -1
                     return select_original_slot(path, destination, live_device, vault_device)
 
-                def check_then_withdraw(*args):
-                    require_withdrawal(*args)
-                    if cutoff == "withdrawal" and args[1]["target"] == str(target):
+                def check_then_withdraw(*args, **kwargs):
+                    require_withdrawal(*args, **kwargs)
+                    if cutoff == "withdrawal" and args[1]["target"] == str(target) and not kwargs.get("after_withdrawal"):
                         backup.rename(unavailable)
 
                 def publish_then_lose_copy(destination, *args):
@@ -873,6 +873,140 @@ class UpgradeEngineTests(unittest.TestCase):
                 self.assertEqual(snapshot(target), original)
                 self.assertTrue(os.path.samestat(identity, held.stat()))
                 self.assertEqual(snapshot(held), original)
+
+    def test_launcher_upgrade_rechecks_selected_configs_after_withdrawal(self):
+        from sbtd_migration_files import replacement_custody_path
+        from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
+        from tests.retirement_fixture import observe_package_cutover, retirement_fixture_root
+
+        self.base = retirement_fixture_root(self.base)
+        for fault in ("none", "unresolved-registration", "occupied"):
+            with self.subTest(fault=fault):
+                home = self.base / f"home-{fault}"
+                codex, omp = home / ".codex", home / ".omp"
+                codex.mkdir(parents=True)
+                (omp / "agent").mkdir(parents=True)
+                config = codex / "config.toml"
+                skills = self._skills_root(f"skills-{fault}")
+                target = skills / "sbtd-workflow-onboard"
+                launcher = target / LEGACY_LAUNCHER_RELATIVE
+                launcher.parent.mkdir(parents=True)
+                launcher.write_bytes(b"retained launcher fixture\n")
+                (target / "SKILL.md").write_bytes(b"original package\n")
+                original, identity = snapshot(target), target.stat()
+                package = self._package(
+                    name=f"package-{fault}", with_scripts=False,
+                    fixture={"baseline_id": fault, "resources": [self._skill_fixture(target, "payload/onboard")]},
+                    files={"payload/onboard/SKILL.md": "replacement package\n"},
+                )
+                self._register(package)
+                sys.modules["sbtd_upgrade_hosts"] = self._real_module("sbtd_upgrade_hosts")
+                vault = self._vault(f"vault-{fault}")
+                scope = {
+                    "schema_version": 1, "skills_roots": [str(skills)], "decisions": {str(target): "replace"},
+                    "hosts": [
+                        {"id": name, "platform": name, "config_home": str(config_home), "config": str(path),
+                         "runtime": {"python": None, "node": None, "cli": None}, "onboard_root": str(target)}
+                        for name, config_home, path in (
+                            ("codex", codex, config), ("omp", omp, omp / "agent" / "mcp.json"),
+                        )
+                    ],
+                }
+                environment = {
+                    key: os.environ[key] for key in ("SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP")
+                    if key in os.environ
+                }
+                environment.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(codex))
+                user_config = b'[mcp_servers.user_tool]\ncommand = "python"\nargs = ["./sbtd_graft_entry.py"]\n'
+                incoming = b"new occupant stays intact\n"
+
+                def save_after_withdrawal():
+                    if fault != "none":
+                        config.write_bytes(user_config)
+                    if fault == "occupied":
+                        target.mkdir()
+                        (target / "SKILL.md").write_bytes(incoming)
+
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    plan = self._plan(scope, vault, package)
+                    self.assertEqual(plan["payload"]["status"], "planned")
+                    with observe_package_cutover(self, target, after_withdrawal=save_after_withdrawal):
+                        receipt = self._apply_local(plan)
+
+                row, = receipt["payload"]["resources"]
+                held = replacement_custody_path(Path(row["backup_ref"]["path"]))
+                if fault == "none":
+                    self.assertEqual(receipt["status"], "complete")
+                    self.assertTrue(os.path.samestat(identity, held.stat()))
+                    self.assertEqual(snapshot(held), original)
+                    self.assertEqual((target / "SKILL.md").read_bytes(), b"replacement package\n")
+                    continue
+                self.assertEqual(receipt["status"], "failed")
+                self.assertNotIn("commit_identity", row)
+                self.assertEqual(config.read_bytes(), user_config)
+                if fault == "occupied":
+                    self.assertEqual((target / "SKILL.md").read_bytes(), incoming)
+                    self.assertTrue(os.path.samestat(identity, held.stat()))
+                    self.assertEqual(snapshot(held), original)
+                else:
+                    self.assertTrue(os.path.samestat(identity, target.stat()))
+                    self.assertEqual(snapshot(target), original)
+                    self.assertFalse(held.exists())
+
+    def test_upgrade_retirement_persists_publication_before_disposing_original(self):
+        from tests.retirement_fixture import retirement_fixture_root
+        from tests.test_sbtd_upgrade_retirement import _codex_retirement_fixture
+
+        self.base = retirement_fixture_root(self.base)
+        for fault in ("before-disposal", "after-disposal"):
+            with self.subTest(fault=fault):
+                base = self.base / fault
+                scope, vault, config, _, original = _codex_retirement_fixture(base, remove_file=True)
+                identity = config.stat()
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                self.assertEqual(plan["payload"]["status"], "planned")
+                save = sbtd_upgrade.save_document
+                refusals = []
+
+                def refuse_save(path, document, **options):
+                    name = path.name
+                    if fault == "before-disposal" and name.startswith("pre-disposal-intent-"):
+                        self.assertFalse(config.exists())
+                        refusals.append(path)
+                        raise OSError("fixture cannot persist pre-disposal publication")
+                    if fault == "after-disposal" and name.startswith("commit-intent-"):
+                        self.assertFalse(config.exists())
+                        refusals.append(path)
+                        raise OSError("fixture cannot persist the final upgrade outcome")
+                    return save(path, document, **options)
+
+                with mock.patch.object(sbtd_upgrade, "save_document", side_effect=refuse_save):
+                    if fault == "before-disposal":
+                        receipt = self._apply_local(plan)
+                    else:
+                        with self.assertRaises(ContractError):
+                            self._apply_local(plan)
+                self.assertEqual(len(refusals), 1)
+                self.assertFalse(config.exists())
+                if fault == "before-disposal":
+                    self.assertEqual(receipt["status"], "failed")
+                    row, = receipt["payload"]["resources"]
+                    self.assertIs(row["mutated"], True)
+                    retained, = receipt["payload"]["failure"]["retained_refs"]
+                    held = Path(retained["path"])
+                    self.assertTrue(os.path.samestat(identity, held.stat()))
+                    self.assertEqual(held.read_bytes(), original)
+                else:
+                    self.assertFalse(list(config.parent.glob(".sbtd-migration-held-*")))
+                    checkpoint, = vault.glob("upgrade-receipt-*.json")
+                    receipt = json.loads(checkpoint.read_bytes())
+                    with self.assertRaises(ContractError):
+                        self._apply_local(plan, receipt)
+                recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                step, = recovery["payload"]["steps"]
+                self.assertEqual((step["target"], step["status"]), (str(config), "actionable"))
+                self.assertEqual(self._apply_recovery_local(recovery)["status"], "complete")
+                self.assertEqual(config.read_bytes(), original)
 
     def test_apply_requires_matching_confirmation(self):
         skills = self._skills_root()

@@ -769,6 +769,8 @@ The root installers check the selected source before `init`, `reset` and any for
 
 Run the root installers from their complete checkout: `installer_source_check.py` belongs to the installer, not to an alternate package chosen with `--source-root`.
 
+If a write is refused because the package is mixed or obsolete, select a complete compatible source rather than copying a newer entrypoint into an old installation. Setup, standalone cleanup, migration (including reconcile), upgrade, and recovery require the components used by that route. `upgrade --phase verify --probe` may write and is not a disk-only check. `--no-mcp` does not waive setup's write checks.
+
 Before optional CLI or MCP writes, the installers validate the required Skill payloads and check for overlapping Caveman targets. A Codex MCP menu write needs a supported TOML reader; an empty menu with no configuration to read does not. `--no-mcp` only skips that menu. Source compatibility does not authenticate the source or grant retirement consent.
 
 Standalone cleanup:

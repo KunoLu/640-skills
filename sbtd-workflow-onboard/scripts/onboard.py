@@ -2909,19 +2909,119 @@ def copy_operation(
         _require_reset_skill_state(operation.target, sealed_states)
     exists = detach_link or (expected[0]["type"] != "absent" if expected is not None else operation.target.exists())
     if exists:
-        with _skill_withdrawal(operation.target, reset=reset):
-            if detach_link:
-                operation.target.unlink()  # Replace the link entry, never its referent.
-            else:
-                remove_existing_target(operation.target)
-        action = "overwritten-without-backup"
-    else:
-        action = "copied"
-        if reset is not None:
-            reset.require_observation_clear(operation.target)
+        _replace_bundled_skill(operation, reset=reset, detach_link=detach_link)
+        return "overwritten-without-backup"
+    if reset is not None:
+        reset.require_observation_clear(operation.target)
     shutil.copytree(operation.source, operation.target)
-    return action
+    return "copied"
 
+
+
+def _replace_bundled_skill(
+    operation: Operation, *, reset: _ResetSkillCommit | None, detach_link: bool,
+) -> None:
+    """Hold the exact original until the tested candidate is live at its bound name."""
+    from uuid import uuid4
+
+    from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import require_launcher_retirements
+    from sbtd_migration_files import (
+        _lstat, _rename_posix_entry, _require_same_observation, _search_directory_flags, rename_entry_exclusive,
+    )
+    from sbtd_onboard_retirement import confirmed_skill_state
+
+    target = operation.target
+    parent = target.parent.resolve()
+    live = parent / target.name
+    staged = parent / f".sbtd-bundled-stage-{uuid4().hex}"
+    held = parent / f".sbtd-bundled-held-{uuid4().hex}"
+    if reset is not None:
+        reset.require_observation_clear(target)
+    original = None if detach_link else confirmed_skill_state(live, relocating=True)
+    link = live.readlink() if detach_link else None
+    before = live.lstat()
+    if not before.st_ino:
+        raise _ResetSkillStateChanged(f"Bundled Skill identity is unproved: {target}")
+
+    def require_original(path: Path) -> None:
+        _require_same_observation(before, _lstat(path), identity_only=True)
+        if (path.readlink() != link if detach_link else confirmed_skill_state(path, relocating=True) != original):
+            raise _ResetSkillStateChanged(f"Bundled Skill original changed: {path}")
+
+    def move(source: Path, destination: Path) -> None:
+        if os.name == "nt":
+            rename_entry_exclusive(source, destination)
+        else:
+            _rename_posix_entry(Path(source.name), Path(destination.name), from_fd=parent_fd, to_fd=parent_fd)
+
+    with ExitStack() as stack:
+        if os.name == "nt":
+            from sbtd_retirement_permissions import _file
+
+            _, parent_fd = stack.enter_context(_file(parent, 0, share=3, directory=True))
+        else:
+            parent_fd = os.open(parent, _search_directory_flags())
+            stack.callback(os.close, parent_fd)
+        parent_identity = os.fstat(parent_fd)
+
+        def require_parent() -> None:
+            _require_same_observation(parent_identity, _lstat(target.parent.resolve()), identity_only=True)
+
+        require_parent()
+        candidate = None
+        staged_identity = None
+        try:
+            shutil.copytree(operation.source, staged)
+            staged_identity = staged.lstat()
+            candidate = confirmed_skill_state(staged, relocating=True)
+            failures = compare_tree(operation.source, staged)
+            if failures:
+                raise _ResetSkillStateChanged("Bundled Skill staging did not verify: " + ", ".join(failures[:20]))
+            with _skill_withdrawal(target, reset=reset):
+                require_parent()
+                _require_same_observation(before, _lstat(live))
+                move(live, held)
+                published = False
+                try:
+                    require_parent()
+                    require_original(held)
+                    if reset is not None:
+                        reset.require_observation_clear(target, destructive_setup=True)
+                        if reset.launcher_bindings:
+                            require_launcher_retirements(
+                                reset.launcher_bindings, target=target, environ=os.environ, after_withdrawal=True,
+                            )
+                    require_parent()
+                    _require_same_observation(staged_identity, _lstat(staged))
+                    move(staged, live)
+                    published = True
+                    if confirmed_skill_state(live, relocating=True) != candidate:
+                        raise _ResetSkillStateChanged(f"Bundled Skill publication did not verify: {target}")
+                    require_parent()
+                    require_original(held)
+                except (ContractError, OSError, RuntimeError, ValueError) as error:
+                    try:
+                        require_parent()
+                        require_original(held)
+                        if published:
+                            if confirmed_skill_state(live, relocating=True) != candidate:
+                                raise _ResetSkillStateChanged("the published Skill changed and was left in place")
+                            require_parent()
+                            move(live, staged)
+                        move(held, live)
+                    except (ContractError, OSError, RuntimeError, ValueError) as restore_error:
+                        raise _ResetSkillStateChanged(f"{error}; original retained at {held}: {restore_error}") from error
+                    raise
+                if detach_link:
+                    held.unlink()
+                elif original is not None and not _cleanup_external_path(held, original[0], parent, before):
+                    raise _ResetSkillStateChanged(f"Bundled Skill updated; original retained at {held}")
+        finally:
+            if not _external_path_absent(staged) and (
+                candidate is None or not _cleanup_external_path(staged, candidate[0], parent, staged_identity)
+            ):
+                print(f"Bundled Skill staging retained at {staged}", file=sys.stderr)
 
 
 GITIGNORE_MUST_TRACK_PROBES = (
@@ -4208,13 +4308,13 @@ class _ResetSkillCommit:
     launcher_bindings: tuple[dict[str, object], ...] = ()
     check_observation_overlap: Callable[..., None] | None = None
 
-    def require_observation_clear(self, *targets: Path) -> None:
+    def require_observation_clear(self, *targets: Path, destructive_setup: bool = False) -> None:
         if self.check_observation_overlap is None:
             return
         from onboard_contracts import ContractError
 
         try:
-            self.check_observation_overlap(*targets)
+            self.check_observation_overlap(*targets, destructive_setup=destructive_setup)
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(reason) from exc
@@ -4222,14 +4322,15 @@ class _ResetSkillCommit:
     def require_clear(self, target: Path) -> None:
         from onboard_contracts import ContractError
 
+        if self.sealed_states is not None:
+            _require_reset_skill_state(target, self.sealed_states)
+        self.require_observation_clear(target)
+        # Dependency reads are last: an overlap scan cannot veto a new reference outside this tree.
         try:
             self.check_registrations(target)
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
-        if self.sealed_states is not None:
-            _require_reset_skill_state(target, self.sealed_states)
-        self.require_observation_clear(target)
 
 
 def _require_project_agents_clear(target: Path, project_rules: tuple[Path, ...]) -> bool:
@@ -6123,6 +6224,7 @@ def _require_reset_caveman_states(
 
 def install_caveman_payload(
     global_skills_dir: Path, *, reset: _ResetSkillCommit | None = None,
+    first_run: Callable[[list[Path]], None] | None = None,
 ) -> dict[str, object]:
     result = caveman_maintenance_plan(global_skills_dir)
     result["status"] = "pending"
@@ -6148,7 +6250,8 @@ def install_caveman_payload(
         )
         return result
 
-
+    if first_run is not None and result["state"] != "missing":
+        return {**result, "status": "failed", "error": "First-run Caveman approval cannot replace a Skill."}
     try:
         target_family = caveman_family_dirs(global_skills_dir)
         sealed_states = reset.sealed_states if reset is not None else None
@@ -6158,7 +6261,7 @@ def install_caveman_payload(
         if reset is None:
             for target in target_family:
                 _require_skill_withdrawal_clear(target)
-        return _install_caveman_payload_staged(global_skills_dir, result, reset)
+        return _install_caveman_payload_staged(global_skills_dir, result, reset, first_run)
     except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
         # Staging-directory creation/cleanup, staged reads and the source scan
         # sit outside the transactional backup/replace block; keep the
@@ -6170,6 +6273,7 @@ def install_caveman_payload(
 
 def _install_caveman_payload_staged(
     global_skills_dir: Path, result: dict[str, object], reset: _ResetSkillCommit | None,
+    first_run: Callable[[list[Path]], None] | None,
 ) -> dict[str, object]:
     sealed_states = reset.sealed_states if reset is not None else None
     with tempfile.TemporaryDirectory(prefix="sbtd-caveman-stage-") as temp_dir:
@@ -6211,6 +6315,10 @@ def _install_caveman_payload_staged(
                 "Pinned caveman family does not match the reviewed payload"
             )
             return result
+        if first_run is not None:
+            first_run(source_family)
+            return {**result, "status": "success", "afterState": "current",
+                    "familySkills": [source.name for source in source_family]}
 
         try:
             global_skills_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -6387,7 +6495,9 @@ def print_caveman_maintenance_details(maintenance: dict[str, object]) -> None:
             print(f"- {label}: {value}")
 
 
-def install_caveman(args: argparse.Namespace) -> int:
+def install_caveman(
+    args: argparse.Namespace, *, first_run: Callable[[list[Path]], None] | None = None,
+) -> int:
     try:
         global_skills_dir = resolve_global_skills_dir(args.global_skills_dir)[0]
     except (OSError, RuntimeError) as exc:
@@ -6448,7 +6558,7 @@ def install_caveman(args: argparse.Namespace) -> int:
         )
         return 2
     try:
-        result = install_caveman_payload(global_skills_dir)
+        result = install_caveman_payload(global_skills_dir, first_run=first_run)
     except Exception as exc:  # noqa: BLE001 - preserve the install JSON/text failure contract.
         result = {
             **maintenance,
@@ -7925,8 +8035,8 @@ def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> 
 
 
 # Advertise the current mutation guards to the root installers, not to old plans.
-INSTALLER_WRITE_CONTRACT = 1
-INSTALLER_OMP_WRITE_CONTRACT = 3
+INSTALLER_WRITE_CONTRACT = 3
+INSTALLER_OMP_WRITE_CONTRACT = 4
 
 
 def installer_setup_preflight(action: str, argv: list[str]) -> int:
@@ -7947,8 +8057,11 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
             modules["sbtd_retirement"] = "inspect_retirement"
         for name, required in modules.items():
             source = SKILL_DIR / "scripts" / f"{name}.py"
-            if not source.is_file() or not callable(getattr(import_module(name), required, None)):
+            module = import_module(name) if source.is_file() else None
+            if not callable(getattr(module, required, None)):
                 raise RuntimeError(f"the selected package lacks a usable {source.name}")
+            if name == "sbtd_onboard_retirement" and getattr(module, "INSTALLER_WRITE_CONTRACT", None) != INSTALLER_WRITE_CONTRACT:
+                raise RuntimeError("the selected package lacks the current setup observation contract")
         operations = build_operations(action, args)
         if action != "reset":
             # The wrapper's reset plan checks the write set after retirement suppression.
@@ -8012,11 +8125,76 @@ def installer_omp_setup(menu_target: str, argv: list[str]) -> int:
     if code == 0:
         try:
             approved.require_current()
+            approved.bind_setup_skills()
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             print(f"OMP rules mirror setup: {error}. MCP configuration was not started.", file=sys.stderr)
             return 2
         print(f"omp-rules:{approved.token()}")
     return code
+
+
+def installer_omp_caveman(menu_target: str, argv: list[str]) -> int:
+    """Continue the same first-run scope after the separately confirmed MCP decision."""
+    from onboard_contracts import ContractError
+    from sbtd_installer_omp import RulesMirrorPlan, RulesScopeChanged
+    from sbtd_onboard_retirement import require_setup_observation_domains_clear
+
+    action, token, *options = argv
+    args = build_parser().parse_args([action, *options])
+    skills_root = scoped_skills_root(args)
+    try:
+        approved = RulesMirrorPlan.from_token(token)
+        if args.platform != "oh-my-pi" or action not in {"init", "reset"} or not args.yes:
+            raise RulesScopeChanged
+        if approved.target != str(Path(menu_target).absolute()):
+            raise RulesScopeChanged
+        approved.require_scope(action, _installer_global_agents(build_operations(action, args)), skills_root)
+        bound = approved.covers_setup_target(skills_root)
+        if bound:
+            approved.require_skills_root(skills_root)
+    except (ContractError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"OMP optional Caveman setup: {error}. No Caveman changes were started.", file=sys.stderr)
+        return 2
+
+    args.agent = args.platform
+    # Keep the same selection throughout the optional action, including the
+    # path resolver run by install-caveman itself.
+    args.global_skills_dir = str(skills_root)
+    if not bound:
+        return install_caveman(args)
+    projects = list(map(str, resolve_project_roots(args)))
+    home = user_home()
+
+    def publish(sources: list[Path]) -> None:
+        expected: dict[str, _CavemanEntry] = {}
+
+        def prepare(directory: Path) -> None:
+            for source in sources:
+                staged = directory / source.name
+                copy_caveman_entry(source, staged)
+                expected[source.name] = _caveman_entry_state(staged)
+            verify_family(directory)
+            approved.require_skills_root(skills_root)
+            if classify_caveman_state(skills_root) != "missing":
+                raise _ResetSkillStateChanged("First-run Caveman approval cannot replace a Skill.")
+
+        def authorize(target: Path) -> None:
+            try:
+                require_setup_observation_domains_clear(target, args=args, projects=projects, home=home, environ=os.environ)
+            except ContractError as error:
+                raise _ResetSkillStateChanged(error.message) from error
+
+        def verify(target: Path) -> None:
+            _require_caveman_entry_state(target, expected[target.name])
+
+        def verify_family(directory: Path) -> None:
+            if classify_caveman_state(directory) != "current":
+                raise _ResetSkillStateChanged("Caveman workflow Skill payload did not verify")
+
+        approved.publish_optional_skills(skills_root, [source.name for source in sources], prepare,
+                                         authorize, verify, verify_family)
+
+    return install_caveman(args, first_run=publish)
 
 
 def _installer_mirror_target(physical_target: Path) -> Path | None:
@@ -8774,7 +8952,7 @@ def _run_setup(
                 action = copy_operation(op, reset=reset, omp_rules=omp_rules)
             else:
                 action = copy_operation(op, reset=reset)
-            failures = verify_operation(op)
+            failures = [] if action == "overwritten-without-backup" else verify_operation(op)
             if failures:
                 operation_results.append(
                     operation_result(

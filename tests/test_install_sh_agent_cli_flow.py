@@ -390,13 +390,13 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     self.assertFalse(self.log_path.exists())
 
         # An updated entrypoint alone must not make an older cleanup writer eligible.
-        (source / "scripts/onboard.py").write_bytes((SOURCE_ROOT / "scripts/onboard.py").read_bytes())
+        source = self.copy_onboard_source()
         for mode, module, args in (
             ("migration", "sbtd_migration.py", ("--phase", "cleanup", *verify, "--verification", document)),
             ("cleanup-legacy", "sbtd_cleanup_legacy.py", ("--phase=apply", *upgrade, "--confirm-cleanup", "fixture")),
         ):
             with self.subTest(mixed=mode):
-                (source / "scripts" / module).write_text("def old_writer(): pass\n", encoding="utf-8")
+                (source / "scripts" / module).write_text("INSTALLER_WRITE_CONTRACT = 1\n", encoding="utf-8")
                 self.log_path.unlink(missing_ok=True)
                 completed = self.run_workflow_mode(mode, *args, source_root=source, powershell=powershell)
                 self.assertNotEqual(completed.returncode, 0)
@@ -418,10 +418,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         *, handler: bytes = b"def reconcile_deployment(): pass\n",
     ) -> None:
         # The package has the current dispatcher but an older delegate.
-        source = self.make_legacy_plan_action_source()
+        source = self.copy_onboard_source()
         scripts = source / "scripts"
-        for name in ("onboard.py", "sbtd_migration.py"):
-            shutil.copyfile(SOURCE_ROOT / "scripts" / name, scripts / name)
         reconcile = scripts / "sbtd_reconciliation.py"
         reconcile.write_bytes(handler)
         args = (
@@ -474,8 +472,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def assert_upgrade_probe_requires_current_engine_and_adapter(
         self, powershell: tuple[str, dict[str, str]] | None = None,
     ) -> None:
-        modules = ("sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_upgrade_hosts.py")
-        source = self.make_legacy_plan_action_source()
+        modules = ("sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_upgrade_hosts.py", "sbtd_probe_links.py")
+        source = self.copy_onboard_source()
         scripts = source / "scripts"
         fallback = self.root / "fallback-scripts"
         fallback.mkdir()
@@ -490,7 +488,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             with self.subTest(old_module=name):
                 path = scripts / name
                 original = path.read_bytes()
-                path.write_text("raise AssertionError('historical probe must not start')\n", encoding="utf-8")
+                path.write_text("INSTALLER_WRITE_CONTRACT = 1\n", encoding="utf-8")
                 try:
                     self.log_path.unlink(missing_ok=True)
                     blocked = self.run_workflow_mode(
@@ -537,10 +535,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
 
 
     def assert_upgrade_refuses_v1_engine(self, powershell=None) -> None:
-        source = self.make_legacy_plan_action_source()
+        source = self.copy_onboard_source()
         scripts = source / "scripts"
-        for name in ("onboard.py", "sbtd_upgrade_cli.py", "sbtd_upgrade_hosts.py"):
-            shutil.copyfile(SOURCE_ROOT / "scripts" / name, scripts / name)
         engine = scripts / "sbtd_upgrade.py"
         # 95a6880 advertised v1 despite lacking the current native guards.
         # Exercise the admission boundary without running the historical writer.
@@ -588,7 +584,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def assert_recovery_requires_current_writer(
         self, powershell: tuple[str, dict[str, str]] | None = None,
     ) -> None:
-        source = self.make_legacy_plan_action_source()
+        source = self.copy_onboard_source()
         scripts = source / "scripts"
         fallback = self.root / "fallback-scripts"
         fallback.mkdir()
@@ -970,6 +966,15 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("installer_mcp_preflight()", completed.stderr)
         self.assertNotIn("mcp add", completed.stdout)
+
+        # Skipping the menu does not make a stale setup writer safe to run.
+        self.log_path.unlink(missing_ok=True)
+        observer = source / "scripts/sbtd_onboard_retirement.py"
+        observer.write_text("INSTALLER_WRITE_CONTRACT = 1\n", encoding="utf-8")
+        refused = run(source_root=source, no_mcp=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("not compatible with this action", refused.stderr)
+        self.assertFalse(self.log_path.exists())
 
     def test_bash_menu_preflight_is_conditional(self) -> None:
         self.assert_menu_preflight_is_conditional(self.run_installer)

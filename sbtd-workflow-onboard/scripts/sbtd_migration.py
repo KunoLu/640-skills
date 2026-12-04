@@ -41,7 +41,7 @@ from sbtd_migration_legacy import (
 )
 from sbtd_project import TaskDataError
 
-INSTALLER_WRITE_CONTRACT = 1
+INSTALLER_WRITE_CONTRACT = 3
 
 _PACKAGE = Path(__file__).resolve().parents[1]
 _ABSENT = {"type": "absent", "checksum": None}
@@ -2129,7 +2129,7 @@ def _cleanup_vendor_legacy_tree(
     vendor_digest: str | None = None,
     transition: Mapping[str, Any] | None = None,
     *,
-    before_vendor_launch: Callable[[], None] | None = None,
+    before_vendor_launch: Callable[[bool], Callable[[], None] | None] | None = None,
 ) -> Mapping[str, Any]:
     """Retire the legacy project tree through the vendor CLI, never manually.
 
@@ -2168,7 +2168,7 @@ def _cleanup_vendor_legacy_tree(
     _prepare_backup_parent(backup_base / "vendor", vault, darwin_acl=darwin_vendor)
     native_original = None
     if os.name == "nt" and transition is not None:
-        assert backup_ref is not None
+        assert backup_ref is not None and before_vendor_launch is not None
         native_original = _WindowsTransitionOriginal(manifest, transition, backup_ref)
 
     def verify_darwin_footprint() -> _DarwinCutoverObservation | None:
@@ -2179,14 +2179,32 @@ def _cleanup_vendor_legacy_tree(
             before_mutation()
         return original
 
+    recheck_retained: Callable[[], None] | None = None
+
+    def refresh_vendor_authority() -> None:
+        nonlocal recheck_retained
+        assert before_vendor_launch is not None
+        recheck_retained = before_vendor_launch(native_original is not None)
+
+    def require_vendor_launch() -> None:
+        assert recheck_retained is not None
+        recheck_retained()
+
     outcome = execute_trellis_uninstall(
         root, prepared, backup_base,
-        before_execute=before_vendor_launch if darwin_vendor or native_original is not None else before_mutation,
+        before_execute=(
+            refresh_vendor_authority
+            if before_vendor_launch is not None and (darwin_vendor or native_original is not None)
+            else before_mutation
+        ),
         **({
             "darwin_private_root": vault,
             "verify_darwin_footprint": verify_darwin_footprint,
         } if darwin_vendor else {}),
-        **({"windows_transition": native_original} if native_original is not None else {}),
+        **({
+            "windows_transition": native_original,
+            "before_launch": require_vendor_launch,
+        } if native_original is not None else {}),
     )
     results = outcome["results"]
 
@@ -2259,7 +2277,7 @@ def _cleanup_resource(
     before_mutation: Callable[[], None] | None = None,
     transition_effect: Mapping[str, Any] | None = None,
     transition: Mapping[str, Any] | None = None,
-    before_vendor_launch: Callable[[], None] | None = None,
+    before_vendor_launch: Callable[[bool], Callable[[], None] | None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     first = operations[0]
     target = Path(first["target"])
@@ -2539,11 +2557,25 @@ def _cleanup_package_transition(
 
 
 def _check_cleanup_retained_assets(
-    verification: Mapping[str, Any], transition_after: Mapping[str, Any] | None,
-) -> None:
-    for path, state in contracts._retained_states(verification["payload"]).items():
-        expected = transition_after["state"] if transition_after is not None and path == transition_after["path"] else state
-        _check_reference({"path": path, "state": expected})
+    verification: Mapping[str, Any], transition_after: Mapping[str, Any] | None, *, bind_windows: bool = False,
+) -> Callable[[], None] | None:
+    states = contracts._retained_states(verification["payload"])
+    if transition_after is not None:
+        states[transition_after["path"]] = transition_after["state"]
+    if not bind_windows:
+        for path, state in states.items():
+            _check_reference({"path": path, "state": state})
+        return None
+
+    from sbtd_migration_files import _bind_windows_reference
+
+    bound = [_bind_windows_reference(Path(path), state) for path, state in states.items()]
+
+    def recheck() -> None:
+        for check in bound:
+            check()
+
+    return recheck
 
 
 def _cleanup_transition_effects(
@@ -2879,9 +2911,10 @@ def _cleanup_migration(
         for operation in _operations(manifest)
     }
 
-    def check_retained_project_state() -> None:
+    def check_retained_project_state(*, bind_windows: bool = False) -> Callable[[], None] | None:
+        recheck = None
         if package_transition is not None:
-            _check_cleanup_retained_assets(verification, transition_after)
+            recheck = _check_cleanup_retained_assets(verification, transition_after, bind_windows=bind_windows)
         else:
             for project in verification["payload"]["projects"]:
                 for asset in project["retained_assets"]:
@@ -2893,6 +2926,7 @@ def _cleanup_migration(
                 project["source_ref"], project["head"]
             ):
                 _fail("revision-conflict", "a project revision changed after planning")
+        return recheck
 
     check_retained_project_state()
     groups = _groups(manifest, "cleanup")
@@ -2960,7 +2994,9 @@ def _cleanup_migration(
                 if rid in transition_originals:
                     check_cleanup_original(transition_originals[rid], proof, private_root=vault)
 
-    def check_cleanup_authority(*, for_publication: bool = False) -> None:
+    def check_cleanup_authority(
+        bind_windows: bool = False, *, for_publication: bool = False,
+    ) -> Callable[[], None] | None:
         nonlocal deployment_only_inputs
         _require_reconciliation_provenance(
             manifest, deployment, previous_package=previous_package
@@ -2990,10 +3026,11 @@ def _cleanup_migration(
             if (outcome := results.get(rid)) is not None and contracts._unresolved_cleanup_result(outcome)
         ) if for_publication else ()
         deployment_only_inputs = check_deployment_inputs(results, excluded_cleanup_targets=excluded)
-        check_retained_project_state()
+        recheck = check_retained_project_state(bind_windows=bind_windows)
         from sbtd_migration_plan import _refresh_followup_retirement
 
         _refresh_followup_retirement(manifest)
+        return recheck
 
     def last_cleanup_gate(*, for_publication: bool = False) -> None:
         check_cleanup_authority(for_publication=for_publication)

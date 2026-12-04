@@ -99,6 +99,7 @@ def _fake_vendor_execute(
     root, prepared, backup_root, *, environ=None, before_execute=None, partial=False,
     identity_paths=frozenset(),
     verify_darwin_footprint=None,
+    before_launch=None,
     scrubbed=None,
 ):
     """Run test-double vendor effects with real private backups and measures."""
@@ -118,6 +119,8 @@ def _fake_vendor_execute(
         verify_darwin_footprint()
     if before_execute is not None:
         before_execute()
+    if before_launch is not None:
+        before_launch()
     for resource in resources:
         path = Path(resource["path"])
         if resource["kind"] == "vendor-scrub":
@@ -1747,6 +1750,50 @@ class CleanupLegacyTests(unittest.TestCase):
                 acl = "system.posix_acl_default" if protected.is_dir() else "system.posix_acl_access"
                 self.assertTrue(os.getxattr(protected, acl))
                 self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux file observations")
+    def test_linux_vendor_refuses_saved_content_during_final_mode_check(self):
+        from sbtd_cleanup_legacy import _descendant_modes_digest
+
+        fixture = self.fixture
+        trellis = fixture.project / ".trellis"
+        state = trellis / "workspace/settings.json"
+        state.parent.mkdir(parents=True)
+        original = b'{"setting":"original"}'
+        saved = b'{"setting":"saved in the editor"}'
+        state.write_bytes(original)
+        mode = state.stat().st_mode
+
+        def execute(*args, before_execute, before_launch=None, **kwargs):
+            def observe_modes(path):
+                digest = _descendant_modes_digest(path)
+                if path == trellis:
+                    state.write_bytes(saved)
+                return digest
+
+            def finish_preflight():
+                with mock.patch("sbtd_cleanup_legacy._descendant_modes_digest", side_effect=observe_modes):
+                    before_execute()
+
+            def refuse_test_launch():
+                if before_launch is not None:
+                    before_launch()
+                self.fail("vendor launch accepted an unsaved original")
+
+            return _fake_vendor_execute(
+                *args, before_execute=finish_preflight, before_launch=refuse_test_launch, **kwargs,
+            )
+
+        with _fake_vendor(execute=execute):
+            plan, plan_id = fixture.prepare()
+            refused, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, refused["status"]), (3, "failed"), refused)
+        self.assertEqual(state.read_bytes(), saved)
+        self.assertEqual(state.stat().st_mode, mode)
+        self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
+        (row,) = refused["cleanup_legacy"]["receipt"]["payload"]["results"]
+        self.assertEqual(row["error"], "state-conflict")
+        self.assertEqual((Path(row["backup_ref"]["path"]) / state.relative_to(trellis)).read_bytes(), original)
 
     @unittest.skipUnless(os.name == "posix", "POSIX mode fixture")
     def test_retry_rejects_mode_drift_in_completed_backup_before_next_write(self):
@@ -3881,6 +3928,59 @@ class RetirementArtifactTests(unittest.TestCase):
         self.assertEqual(held.read_bytes(), original)
         self.assertFalse(config.exists())
 
+    def test_cumulative_retirement_carries_earlier_witness_during_retry(self):
+        from sbtd_cleanup_legacy import plan_reset_retirement, rollback_cleanup_legacy
+        from sbtd_migration_files import save_document
+
+        fixture = self.fixture
+        config, result = self._created_codex_config()
+        agents = fixture.project / "AGENTS.md"
+        originals = config.read_bytes(), agents.read_bytes()
+        options = self._reset_options(result, self._fence_result(), with_project=True)
+        preview = plan_reset_retirement(**options)
+        plan_id = preview["plan_id"]
+        with mock.patch("sbtd_migration_files.write_file", side_effect=OSError("fixture write unavailable")):
+            partial = plan_reset_retirement(**options, confirm=plan_id)
+        self.assertEqual((partial["status"], partial["writes"]), ("failed", True), partial)
+        plan, previous = Path(partial["plan_path"]), Path(partial["receipt_path"])
+        previous_bytes = previous.read_bytes()
+        first = json.loads(previous_bytes)["payload"]["results"][0]
+        journal = Path(first["retirement_receipt"])
+        completion = json.loads(journal.read_bytes())
+        parked = journal.with_suffix(".unavailable")
+
+        def save_later_completion(path, document, **kwargs):
+            saved = save_document(path, document, **kwargs)
+            if path.parent == journal.parent and path != journal and path.suffix == ".json":
+                journal.rename(parked)
+            return saved
+
+        with mock.patch("sbtd_migration_files.save_document", side_effect=save_later_completion):
+            interrupted, code = fixture.apply(plan, plan_id, previous)
+        self.assertEqual((code, interrupted["status"], interrupted["writes"]), (3, "failed", True), interrupted)
+        latest = Path(interrupted["receipt_path"])
+        rows = json.loads(latest.read_bytes())["payload"]["results"]
+        self.assertEqual({row["path"] for row in rows if row["status"] == "succeeded"}, {str(config), str(agents)})
+        self.assertEqual(rows[0]["retirement_completion"], completion)
+        self.assertNotIn("retirement_completion", rows[1])
+        self.assertEqual(previous.read_bytes(), previous_bytes)
+        self.assertFalse(config.exists())
+        self.assertEqual(agents.read_bytes(), AGENTS_BEFORE_GRAFT)
+
+        with (
+            mock.patch("sbtd_migration_files.remove_reference", side_effect=AssertionError("no removal replay")),
+            mock.patch("sbtd_migration_files.write_file", side_effect=AssertionError("no edit replay")),
+        ):
+            resumed, code = fixture.apply(plan, plan_id, latest)
+        self.assertEqual((code, resumed["status"], resumed["writes"]), (0, "cleaned", False), resumed)
+        self.assertEqual(json.loads(journal.read_bytes()), completion)
+        restored, code = rollback_cleanup_legacy(
+            plan, confirm_cleanup=plan_id, cleanup_receipt_path=Path(resumed["receipt_path"]),
+            environ=fixture.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual((config.read_bytes(), agents.read_bytes()), originals)
+
     def test_same_reset_plan_serializes_apply_and_rollback_through_publication(self):
         import sbtd_cleanup_legacy as cleanup
         from sbtd_migration_files import save_document
@@ -4256,6 +4356,36 @@ class RetirementArtifactTests(unittest.TestCase):
             self.assertEqual(row["status"], "failed")
             self.assertNotIn("retirement_completion", row)
             self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), original)
+
+    def test_composed_retirement_refuses_publication_without_saved_intent(self):
+        from sbtd_migration_files import write_file
+
+        fixture = self.fixture
+        agents = fixture.project / "AGENTS.md"
+        original = agents.read_bytes()
+        plan, plan_id = self._prepare_fence_cleanup()
+        journal = fixture.vault / plan_id / "retirement" / "000.json"
+        intent = journal.with_suffix(".json.intent")
+        parked = intent.with_suffix(".unavailable")
+
+        def write_without_intent(*args, **kwargs):
+            intent.rename(parked)
+            return write_file(*args, **kwargs)
+
+        with mock.patch("sbtd_cleanup_legacy.write_file", side_effect=write_without_intent):
+            refused, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, refused["status"]), (3, "failed"), refused)
+        self.assertEqual(agents.read_bytes(), original)
+        self.assertFalse(journal.exists())
+        (row,) = refused["cleanup_legacy"]["receipt"]["payload"]["results"]
+        self.assertIs(row["writes"], False)
+        self.assertNotIn("retirement_completion", row)
+        self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), original)
+
+        parked.rename(intent)
+        resumed, code = fixture.apply(plan, plan_id, Path(refused["cleanup_legacy"]["receipt_path"]))
+        self.assertEqual((code, resumed["status"]), (0, "cleaned"), resumed)
+        self.assertEqual(agents.read_bytes(), b"\n\n# own rules\n\n")
 
 
     def _prepare_fence_cleanup(self, *, only_fence=True):
@@ -4829,6 +4959,36 @@ class RetirementArtifactTests(unittest.TestCase):
                 self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
                 self.assertEqual(config.read_bytes(), original)
                 self.assertEqual(held.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows native original custody")
+    def test_windows_composed_retirement_keeps_original_without_durable_completion(self):
+        from sbtd_migration_files import save_document
+        from sbtd_retirement_permissions import file_identity
+
+        fixture = self.fixture
+        agents = fixture.project / "AGENTS.md"
+        original, identity = agents.read_bytes(), file_identity(agents)
+        plan, plan_id = self._prepare_fence_cleanup()
+        journal = fixture.vault / plan_id / "retirement" / "000.json"
+
+        def refuse_completion(path, document, **kwargs):
+            if path == journal:
+                raise OSError("fixture journal unavailable")
+            return save_document(path, document, **kwargs)
+
+        with mock.patch("sbtd_cleanup_legacy.save_document", side_effect=refuse_completion):
+            partial, code = fixture.apply(plan, plan_id)
+        self.assertEqual((code, partial["status"], partial["writes"]), (3, "failed", True), partial)
+        result = partial["cleanup_legacy"]
+        (row,) = result["receipt"]["payload"]["results"]
+        self.assertEqual(row["status"], "succeeded")
+        self.assertEqual(row["retirement_completion"]["payload"]["after"], snapshot(agents))
+        (retained,) = row["retained_refs"]
+        held = Path(retained["path"])
+        self.assertEqual(file_identity(held), identity)
+        self.assertEqual(held.read_bytes(), original)
+        self.assertEqual(Path(row["backup_ref"]["path"]).read_bytes(), original)
+        self.assertFalse(journal.exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_reset_retry_refuses_acl_only_drift(self):

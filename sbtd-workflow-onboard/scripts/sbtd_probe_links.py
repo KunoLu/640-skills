@@ -57,6 +57,8 @@ __all__ = [
     "validate_link_authorization",
 ]
 
+INSTALLER_WRITE_CONTRACT = 3
+
 AUTHORIZATION_SCHEMA = "upgrade-probe-link-authorization"
 
 _HEX = frozenset("0123456789abcdef")

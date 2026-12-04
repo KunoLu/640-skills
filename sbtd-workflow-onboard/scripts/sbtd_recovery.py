@@ -47,7 +47,7 @@ from sbtd_migration_files import (
 from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement
 from sbtd_project import TaskDataError
 
-INSTALLER_WRITE_CONTRACT = 1
+INSTALLER_WRITE_CONTRACT = 3
 
 _STAGE_PHASES = ("apply", "deploy", "cleanup")
 _INVERSE_PHASES = ("cleanup", "deploy", "apply")

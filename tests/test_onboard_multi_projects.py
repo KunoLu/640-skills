@@ -28,7 +28,10 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.project_one.mkdir()
         self.project_two.mkdir()
         self.projects_csv = f"{self.project_one},{self.project_two}"
-        self.env = os.environ.copy()
+        runtime_keys = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
+        self.env = {key: value for key, value in os.environ.items() if key.upper() in runtime_keys}
+        self.env.update(TMPDIR=str(self.root), TEMP=str(self.root), TMP=str(self.root),
+                        PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         self.env["HOME"] = str(self.home)
         self.env["USERPROFILE"] = str(self.home)
         self.env["CODEX_HOME"] = str(self.codex_home)
@@ -443,6 +446,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         subprocess.run(
             ("git", "init", "--quiet"),
             cwd=self.project_one,
+            env=self.env,
             check=True,
             capture_output=True,
             text=True,
@@ -831,6 +835,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         subprocess.run(
             ["git", "init", "--quiet"],
             cwd=self.project_one,
+            env=self.env,
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -852,6 +857,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                     str(control_file.relative_to(self.project_one)),
                 ],
                 cwd=self.project_one,
+                env=self.env,
             )
             self.assertEqual(ignored.returncode, 0, control_file)
 
@@ -1185,30 +1191,27 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         linked_project.symlink_to(self.project_one, target_is_directory=True)
         skills = self.root / "global-skills"
         agents = self.root / "global-AGENTS.md"
-        for command in (("plan", "--action", "reset"), ("reset", "--yes")):
-            with self.subTest(mode=command[0]):
-                completed = self.run_onboard(
-                    *command,
-                    "--projects-root",
-                    str(linked_project),
-                    "--global-skills-dir",
-                    str(skills),
-                    "--global-agents-path",
-                    str(agents),
-                    "--json",
-                )
-                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
-                self.assertTrue(linked_project.is_symlink())
-                self.assertEqual(linked_project.resolve(), self.project_one.resolve())
-                if command[0] == "plan":
-                    self.assertEqual(json.loads(completed.stdout)["graftRetirement"]["targetsToRetire"], [])
-                    self.assertEqual(list(self.project_one.iterdir()), [])
-                    self.assertFalse(skills.exists())
-                    self.assertFalse(agents.exists())
-                else:
-                    self.assertTrue((self.project_one / ".gitignore").is_file())
-                    self.assertTrue(skills.is_dir())
-                    self.assertTrue(agents.is_file())
+        scope = ("--projects-root", str(linked_project), "--global-skills-dir", str(skills),
+                 "--global-agents-path", str(agents), "--json")
+        planned = self.run_onboard("plan", "--action", "reset", *scope)
+        self.assertEqual(planned.returncode, 0, planned.stderr or planned.stdout)
+        plan = json.loads(planned.stdout)
+        for row in plan["operations"]:
+            self.assertTrue(Path(row["target"]).resolve().is_relative_to(self.root), row)
+        self.assertEqual(plan["graftRetirement"]["targetsToRetire"], [])
+        self.assertTrue(linked_project.is_symlink())
+        self.assertEqual(linked_project.resolve(), self.project_one.resolve())
+        self.assertEqual(list(self.project_one.iterdir()), [])
+        self.assertFalse(skills.exists())
+        self.assertFalse(agents.exists())
+
+        completed = self.run_onboard("reset", "--yes", *scope)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertTrue(linked_project.is_symlink())
+        self.assertEqual(linked_project.resolve(), self.project_one.resolve())
+        self.assertTrue((self.project_one / ".gitignore").is_file())
+        self.assertTrue(skills.is_dir())
+        self.assertTrue(agents.is_file())
 
     def test_new_ignore_protection_does_not_hide_existing_reserved_data(self) -> None:
         private = self.project_one / "graft" / "user-content.txt"
@@ -1227,14 +1230,14 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
 
     def test_ignore_protection_honors_alternate_git_index(self) -> None:
         project = self.project_one
-        subprocess.run(["git", "init", "--quiet", str(project)], check=True)
+        subprocess.run(["git", "init", "--quiet", str(project)], env=self.env, check=True)
         (project / ".git/info/exclude").write_text("graft/\n", encoding="utf-8")
         data = project / "graft" / "retained"
         data.parent.mkdir()
         data.write_bytes(b"private\n")
         self.env["GIT_INDEX_FILE"] = str(self.root / "selected-index")
         subprocess.run(["git", "-C", str(project), "add", "-f", "--", "graft/retained"],
-                       env={**os.environ, "GIT_INDEX_FILE": self.env["GIT_INDEX_FILE"]}, check=True)
+                       env=self.env, check=True)
         result = self.run_onboard("init-projects", "--projects-root", str(project), "--yes", "--json")
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertEqual(json.loads(result.stdout)["sbtdProjectSetup"]["status"], "needs-user")
@@ -1243,7 +1246,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
 
     def test_ignore_protection_honors_command_scoped_git_config(self) -> None:
         project = self.project_one
-        subprocess.run(["git", "init", "--quiet", str(project)], check=True)
+        subprocess.run(["git", "init", "--quiet", str(project)], env=self.env, check=True)
         data = project / "graft" / "retained"
         data.parent.mkdir()
         data.write_text("user-owned\n", encoding="utf-8")

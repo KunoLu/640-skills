@@ -59,7 +59,7 @@ __all__ = [
     "verify_hosts",
 ]
 
-INSTALLER_WRITE_CONTRACT = 1
+INSTALLER_WRITE_CONTRACT = 3
 
 _SUPPORTED = frozenset({"codex", "omp"})
 _SHELLS = frozenset({"bash", "zsh", "powershell"})

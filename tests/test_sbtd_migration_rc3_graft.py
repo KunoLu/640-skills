@@ -1619,10 +1619,11 @@ class HistoricalFollowupTests(unittest.TestCase):
 
                     def after_reports(*args, **kwargs):
                         nonlocal post_report_state
-                        validate_deployment_reports(*args, **kwargs)
+                        producer = validate_deployment_reports(*args, **kwargs)
                         if error_code == "followup-conflict":
                             ignore.write_bytes(original)
                         post_report_state = snapshot(fixture.base)
+                        return producer
 
                     def late_lstat(path):
                         if error_code == "read-failed" and post_report_state is not None and path == ignore:

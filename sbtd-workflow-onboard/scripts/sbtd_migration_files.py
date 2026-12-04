@@ -41,6 +41,7 @@ import ctypes
 import errno
 import functools
 import hashlib
+import json
 import os
 import secrets
 import stat
@@ -73,6 +74,7 @@ __all__ = [
     "replacement_custody_path",
     "require_custody_outside_checkout",
     "require_private_directory",
+    "require_windows_replacement_custody",
     "restore_directory_reference",
     "save_document",
     "snapshot",
@@ -81,6 +83,8 @@ __all__ = [
     "write_file",
 ]
 
+INSTALLER_WRITE_CONTRACT = 3
+
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CHUNK = 1024 * 1024
 _STATE_KEYS = {"type", "checksum"}
@@ -88,6 +92,8 @@ _REFERENCE_KEYS = {"path", "state"}
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _ABSENT = {"type": "absent", "checksum": None}
 CreatedEntry = tuple[Path, str, str | None]
+_DisposalGuard = Callable[[], contextlib.AbstractContextManager[Callable[[], None]]]
+_NO_DISPOSAL_GUARD = contextlib.nullcontext()
 
 
 class RetainedObjectError(ContractError):
@@ -617,6 +623,41 @@ def read_file(
     return content
 
 
+def _bind_windows_reference(path: Path, expected: Mapping[str, Any]) -> Callable[[], None]:
+    """Verify retained Windows bytes once, then recheck names and native stamps."""
+    target, state = _canonical(path), _expect_state(expected)
+    info = _lstat(target)
+    if info is None:
+        if state != _ABSENT:
+            _fail("state-conflict", "a retained Windows resource is unavailable")
+
+        def recheck_absence() -> None:
+            _require_same_observation(None, _lstat(_canonical(target)))
+
+        return recheck_absence
+    directory = stat.S_ISDIR(info.st_mode)
+    if state["type"] != ("directory" if directory else "file") or not (directory or stat.S_ISREG(info.st_mode)):
+        _fail("state-conflict", "a retained Windows resource has a different type")
+    observations = {} if directory else None
+    with _open_windows_observed(target, info, read_bytes=not directory) as (fd, stamp):
+        if directory:
+            checksum, _ = _scan_directory(target, observations=observations)
+        else:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                checksum = _hash_stream(stream)
+        if checksum != state["checksum"]:
+            _fail("state-conflict", "a retained Windows resource differs from its expected bytes")
+
+    def recheck() -> None:
+        with _open_windows_observed(target, info, read_bytes=False) as (_, current_stamp):
+            if current_stamp != stamp:
+                _fail("state-conflict", "a retained Windows resource changed after validation")
+            if observations is not None:
+                _recheck_directory_members(target, observations)
+
+    return recheck
+
+
 # ---------------------------------------------------------------------------
 # Private storage and scopes
 # ---------------------------------------------------------------------------
@@ -919,6 +960,44 @@ def assert_private_file(path: Path) -> None:
     """Prove private Windows evidence on the file itself, not only its parent."""
     with _open_private_windows_file(path):
         pass
+
+
+@contextlib.contextmanager
+def _hold_private_windows_evidence(vault: Path, paths: tuple[Path, ...]) -> Iterator[Callable[[], None]]:
+    """Bind private evidence names and native metadata through a guarded operation."""
+    vault = _canonical(vault)
+    if any(path == vault or not path.is_relative_to(vault) for path in paths):
+        _fail("scope-violation", "Windows evidence must be inside its private vault")
+    parents = dict.fromkeys(
+        parent for path in paths for parent in reversed(path.parents) if parent.is_relative_to(vault)
+    )
+    native = _retirement_permissions
+    with contextlib.ExitStack() as held:
+        user = held.enter_context(native._current_user_sid())
+        trusted = held.enter_context(_win32_well_known_sids())
+        observations = []
+        for path in chain(parents, paths):
+            directory = path in parents
+            named = _canonical(path)
+            handle, fd = held.enter_context(native._file(named, native._READ_DATA, share=_FILE_SHARE_READ, directory=directory))
+            info = os.fstat(fd)
+            _require_same_observation(info, _lstat(named), identity_only=True)
+            stamp = native._basic_information(handle).ChangeTime
+            if not stamp or not _win32_acl_private(handle, user, trusted):
+                _fail("privacy-unproven", "Windows evidence access is not proven private")
+            observations.append((named, handle, info, stamp))
+
+        def recheck() -> None:
+            for path, handle, info, _ in observations:
+                if not _win32_acl_private(handle, user, trusted):
+                    _fail("privacy-unproven", "Windows evidence access is no longer proven private")
+                _require_same_observation(info, _lstat(_canonical(path)), identity_only=True)
+            # Sharing denies data writes and deletion, not metadata changes.
+            for _, handle, _, stamp in observations:
+                if native._basic_information(handle).ChangeTime != stamp:
+                    _fail("state-conflict", "Windows evidence metadata changed during validation")
+
+        yield recheck
 
 
 class _RetainedWindowsJournalError(RetainedObjectError):
@@ -2232,17 +2311,22 @@ class _BoundReplacementBackup(NamedTuple):
         self.recheck_tree()
 
 
+def _require_replacement_backup_scope(path: Path, private_root: Path, target: Path) -> Path:
+    if path == private_root or not path.is_relative_to(private_root):
+        _fail("scope-violation", "the package backup must be inside its private vault")
+    locator_holder = replacement_custody_path(path).parent
+    if any(candidate.is_relative_to(target) or target.is_relative_to(candidate) for candidate in (path, locator_holder)):
+        _fail("invalid-argument", "the package backup and its custody must be disjoint from the target")
+    return locator_holder
+
+
 def bind_replacement_backup(
     backup_ref: Mapping[str, Any], *, private_root: Path, target: Path, expected_live: os.stat_result,
 ) -> _BoundReplacementBackup:
     """Bind a complete copy and all its members before guarded package replacement."""
     path, state = _reference(backup_ref)
     path, private_root, target = _canonical(path), _canonical(private_root), _canonical(target)
-    if path == private_root or not path.is_relative_to(private_root):
-        _fail("scope-violation", "the package backup must be inside its private vault")
-    locator_holder = replacement_custody_path(path).parent
-    if any(candidate.is_relative_to(target) or target.is_relative_to(candidate) for candidate in (path, locator_holder)):
-        _fail("invalid-argument", "the package backup and its custody must be disjoint from the target")
+    _require_replacement_backup_scope(path, private_root, target)
     if not expected_live.st_ino or not stat.S_ISDIR(expected_live.st_mode):
         _fail("preservation-failed", "the live package has no stable directory identity", exit_code=3)
     parents = tuple(
@@ -2263,6 +2347,46 @@ def replacement_custody_path(backup: Path, *, local_target: Path | None = None) 
         return backup.with_name(f"{backup.name}.withdrawn") / "original"
     key = _bytes_checksum(canonical_json_bytes([str(backup), str(local_target)]))
     return local_target.parent / f".sbtd-package-withdrawn-{key[:32]}" / "original"
+
+
+def require_windows_replacement_custody(
+    backup_ref: Mapping[str, Any], *, private_root: Path, target: Path,
+) -> None:
+    """Read back a guarded replacement's private copy and exact withdrawn Windows tree."""
+    if os.name != "nt":
+        _fail("invalid-argument", "Windows package custody requires native Windows observations")
+    path, state = _reference(backup_ref)
+    path, private_root, target = _canonical(path), _canonical(private_root), _canonical(target)
+    locator = _require_replacement_backup_scope(path, private_root, target) / "binding.json"
+    slots = {str(slot): slot for slot in (replacement_custody_path(path), replacement_custody_path(path, local_target=target))}
+    with _hold_private_windows_evidence(private_root, (locator,)) as recheck_locator:
+        raw = _read_private_windows_file(locator)
+        try:
+            name = json.loads(raw)["held_ref"]["path"] if raw is not None else None
+        except (ValueError, TypeError, KeyError, RecursionError):
+            _fail("binding-violation", "the private package custody locator is invalid")
+        if not isinstance(name, str) or name not in slots:
+            _fail("binding-violation", "the private package custody locator names an unapproved original")
+        original = slots[name]
+        if original.parent != locator.parent:
+            require_custody_outside_checkout(target.parent)
+        holder = require_private_directory(original.parent).lstat()
+        measured, recheck_held = _bind_replacement_tree(original, state)
+        if not holder.st_ino or measured.st_dev != holder.st_dev:
+            _fail("state-conflict", "the private package custody holder no longer binds the original")
+        if raw != canonical_json_bytes({
+            "schema_version": 1, "target": str(target),
+            "backup_ref": {"path": str(path), "state": state},
+            "held_ref": {"path": name, "state": state},
+            "identity": [measured.st_dev, measured.st_ino],
+            "holder_identity": [holder.st_dev, holder.st_ino],
+        }):
+            _fail("binding-violation", "the private package custody locator no longer matches the original")
+        _, recheck_backup = _bind_replacement_tree(path, state)
+        recheck_held()
+        recheck_backup()
+        _require_same_observation(holder, require_private_directory(original.parent).lstat())
+        recheck_locator()
 
 
 def require_custody_outside_checkout(parent: Path) -> None:
@@ -2504,6 +2628,7 @@ def _capture_and_remove_file(
     expected_live: os.stat_result | None = None,
     check_captured: Callable[[Path, os.stat_result], bool] | None = None,
     before_cutover: Callable[[], None] | None = None,
+    before_dispose: _DisposalGuard | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
     """Capture the name before verification so a public-name swap is retained."""
@@ -2611,16 +2736,19 @@ def _capture_and_remove_file(
             on_commit()
             # Saving the witness can itself take time. On a late refusal, keep
             # the captured file and do not retract a witnessed withdrawal.
-            if before_cutover is not None:
+            if before_cutover is not None and before_dispose is None:
                 before_cutover()
-        if before_cutover is not None:
-            _require_same_observation(None, _lstat(_canonical(target)))
-            _require_same_observation(held_info, _lstat(_canonical(held)))
-        elif expected_live is not None:
-            _require_same_observation(held_info, _lstat(held))
-        held.unlink()
-        if own_holder and holder_identity is None:
-            holder.rmdir()
+        with before_dispose() if before_dispose is not None else _NO_DISPOSAL_GUARD as recheck:
+            if before_cutover is not None:
+                _require_same_observation(None, _lstat(_canonical(target)))
+                _require_same_observation(held_info, _lstat(_canonical(held)))
+            elif expected_live is not None:
+                _require_same_observation(held_info, _lstat(held))
+            if recheck is not None:
+                recheck()
+            held.unlink()
+            if own_holder and holder_identity is None:
+                holder.rmdir()
     except (ContractError, OSError) as error:
         if before_cutover is not None:
             raise RetainedObjectError(held) from error
@@ -2655,6 +2783,7 @@ def _release_removal_holder(holder: Path, identity: os.stat_result) -> None:
 def _capture_and_remove_plain_linux_file(
     target: Path, before: Mapping[str, Any], info: os.stat_result, *,
     holder: Path | None = None, before_cutover: Callable[[], None] | None = None,
+    before_dispose: _DisposalGuard | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
     _require_plain_linux_file_acl(target, info)
@@ -2665,7 +2794,7 @@ def _capture_and_remove_plain_linux_file(
 
     _capture_and_remove_file(
         target, before, holder=holder, expected_live=info, check_captured=check_captured,
-        before_cutover=before_cutover, on_commit=on_commit,
+        before_cutover=before_cutover, before_dispose=before_dispose, on_commit=on_commit,
     )
 
 
@@ -2796,6 +2925,7 @@ def remove_reference(
     require_plain_linux_acl: bool = False,
     before_withdrawal: Callable[[], None] | None = None,
     before_cutover: Callable[[], None] | None = None,
+    before_dispose: _DisposalGuard | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
     """Remove only the captured entries; concurrent additions are retained.
@@ -2803,9 +2933,10 @@ def remove_reference(
     Callers preserve the original first. The read-only ``before_withdrawal``
     guard runs after validation and before withdrawal.
     For an identity-bound file, ``before_cutover`` rechecks durable evidence
-    after the final bytes check and before disposal. A file's ``on_commit``
-    runs after verified withdrawal while the original is still held. The
-    guard runs before the witness and again before disposing of that original.
+    after the final bytes check. A file's ``on_commit`` runs after verified
+    withdrawal while the original is still held. Before disposal, hold and
+    recheck the supplied completion proof. Without that proof callback the
+    cutover guard, if supplied, runs again after the witness.
     This is a single-controller operation, not a cross-process transaction:
     partial removal is reported, never hidden.
     """
@@ -2817,6 +2948,8 @@ def remove_reference(
         _fail("invalid-argument", "a durable cutover guard requires an identity-bound file")
     if on_commit is not None and before["type"] != "file":
         _fail("invalid-argument", "a removal witness requires an existing file")
+    if before_dispose is not None and (before_cutover is None or on_commit is None):
+        _fail("invalid-argument", "a disposal proof requires an identity-bound removal witness")
     _check_posix_identity(expected_posix_identity, before, single_link=True)
     if expected_live is not None and (
         before["type"] != "file" or not isinstance(expected_live, os.stat_result)
@@ -2854,7 +2987,8 @@ def remove_reference(
         _check_windows_mode(expected_windows_mode)
         _remove_windows_file(
             target, before["checksum"], expected_windows_digest, expected_windows_mode, expected_windows_identity,
-            before_withdrawal=before_withdrawal, before_cutover=before_cutover, on_commit=on_commit,
+            before_withdrawal=before_withdrawal, before_cutover=before_cutover, before_dispose=before_dispose,
+            on_commit=on_commit,
         )
         return
     if before["type"] == "directory":
@@ -2893,7 +3027,8 @@ def remove_reference(
                 if expected_live is not None:
                     _require_same_observation(expected_live, expected_posix_identity)
                 _capture_and_remove_plain_linux_file(
-                    target, before, expected_posix_identity, before_cutover=before_cutover, on_commit=on_commit,
+                    target, before, expected_posix_identity, before_cutover=before_cutover,
+                    before_dispose=before_dispose, on_commit=on_commit,
                 )
             elif expected_darwin_provenance is not None:
                 assert expected_posix_identity is not None
@@ -2904,12 +3039,13 @@ def remove_reference(
                     target, before, expected_posix_identity=expected_posix_identity,
                     expected_live=expected_live,
                     check_captured=lambda held, info: _darwin_member_provenance(held, info, checksum=before["checksum"]) == mark,
-                    before_cutover=before_cutover, on_commit=on_commit,
+                    before_cutover=before_cutover, before_dispose=before_dispose, on_commit=on_commit,
                 )
             else:
                 _capture_and_remove_file(
                     target, before, expected_posix_identity=expected_posix_identity,
-                    expected_live=expected_live, before_cutover=before_cutover, on_commit=on_commit,
+                    expected_live=expected_live, before_cutover=before_cutover, before_dispose=before_dispose,
+                    on_commit=on_commit,
                 )
             return
         if expected_posix_tree_identities is not None:
@@ -3459,6 +3595,7 @@ def _windows_replay_stage(
     expected_mode: int | None = None,
     before_publish: Callable[[], None] | None = None,
     before_cutover: Callable[[], None] | None = None,
+    before_dispose: _DisposalGuard | None = None,
     on_commit: Callable[[str], None] | None = None,
 ) -> None:
     if before is None and content:
@@ -3570,13 +3707,16 @@ def _windows_replay_stage(
                             retained.remove(destination)
                         if original is not None:
                             live, live_fd = original
-                            if before_cutover is not None:
+                            if before_cutover is not None and before_dispose is None:
                                 before_cutover()
-                                if permissions._capture_file_permissions(handle) != raw:
+                            with before_dispose() if before_dispose is not None else _NO_DISPOSAL_GUARD as recheck:
+                                if before_cutover is not None and permissions._capture_file_permissions(handle) != raw:
                                     _fail("state-conflict", "published Windows file permissions changed before original disposal")
-                            # Share modes do not block metadata-only access.
-                            _require_windows_original(live, live_fd, expected_identity, expected_mode, raw)
-                            permissions._delete_handle(live, read_only=not expected_mode & stat.S_IWUSR)
+                                # Share modes do not block metadata-only access.
+                                _require_windows_original(live, live_fd, expected_identity, expected_mode, raw)
+                                if recheck is not None:
+                                    recheck()
+                                permissions._delete_handle(live, read_only=not expected_mode & stat.S_IWUSR)
                             retained.remove(held)
                 finally:
                     if not published:
@@ -3876,6 +4016,7 @@ def _remove_windows_file(
     target: Path, checksum: str, expected_digest: str, expected_mode: int, expected_identity: str,
     *, before_withdrawal: Callable[[], None] | None = None,
     before_cutover: Callable[[], None] | None = None,
+    before_dispose: _DisposalGuard | None = None,
     on_commit: Callable[[], None] | None = None,
 ) -> None:
     permissions = _retirement_permissions
@@ -3918,17 +4059,22 @@ def _remove_windows_file(
                     withdrawn = False
                     raise
                 on_commit()
-                if before_cutover is not None:
+                if before_cutover is not None and before_dispose is None:
                     before_cutover()
-                if not _private_windows_file_acl_proven(holder_handle):
-                    _fail("privacy-unproven", "the Windows removal holder is no longer private")
-                with _win32_open_entry(_canonical(held), 0, directory=False) as (named, _):
-                    if permissions._file_identity(named) != expected_identity:
-                        _fail("state-conflict", "the Windows removal holder no longer names the original")
-                _require_same_observation(None, _lstat(_canonical(target)))
-                _require_windows_original(handle, fd, expected_identity, expected_mode, raw)
-            permissions._delete_handle(handle, read_only=not expected_mode & stat.S_IWUSR)
-            withdrawn = False
+                with before_dispose() if before_dispose is not None else _NO_DISPOSAL_GUARD as recheck:
+                    if not _private_windows_file_acl_proven(holder_handle):
+                        _fail("privacy-unproven", "the Windows removal holder is no longer private")
+                    with _win32_open_entry(_canonical(held), 0, directory=False) as (named, _):
+                        if permissions._file_identity(named) != expected_identity:
+                            _fail("state-conflict", "the Windows removal holder no longer names the original")
+                    _require_same_observation(None, _lstat(_canonical(target)))
+                    _require_windows_original(handle, fd, expected_identity, expected_mode, raw)
+                    if recheck is not None:
+                        recheck()
+                    permissions._delete_handle(handle, read_only=not expected_mode & stat.S_IWUSR)
+                withdrawn = False
+            else:
+                permissions._delete_handle(handle, read_only=not expected_mode & stat.S_IWUSR)
     except (ContractError, OSError) as error:
         if withdrawn:
             assert held is not None
@@ -4315,6 +4461,7 @@ def write_file(
     windows_mode: int | None = None,
     before_publish: Callable[[], None] | None = None,
     before_cutover: Callable[[], None] | None = None,
+    before_dispose: _DisposalGuard | None = None,
     on_commit: Callable[[os.stat_result | str], None] | None = None,
 ) -> None:
     """Write one file inside ``scope`` against its expected before-state.
@@ -4327,8 +4474,8 @@ def write_file(
     A read-only ``before_publish`` guard runs after staging and before the
     final target checks and publication.
     For an identity-bound file, ``before_cutover`` rechecks durable evidence
-    after final byte verification. Windows also calls it after readback and
-    the witness, before disposing of the held original.
+    after final byte verification. A held original needs its optional
+    ``before_dispose`` proof rechecked at disposal, after the native witness.
     ``on_commit`` receives the verified published object's stat, or its
     native file ID for Windows permission replay, before original disposal.
     """
@@ -4342,6 +4489,8 @@ def write_file(
         before["type"] != "file" or expected_posix_identity is None and expected_windows_identity is None
     ):
         _fail("invalid-argument", "a durable cutover guard requires an identity-bound file")
+    if before_dispose is not None and (before_cutover is None or on_commit is None):
+        _fail("invalid-argument", "a disposal proof requires an identity-bound publication witness")
     _check_posix_identity(expected_posix_identity, before)
     if expected_darwin_provenance is not None and (
         sys.platform != "darwin" or before["type"] == "file" and expected_posix_identity is None
@@ -4372,7 +4521,8 @@ def write_file(
         _windows_replay_stage(
             target, payload, windows_permissions, windows_mode, before=before,
             expected_identity=expected_windows_identity, expected_mode=expected_windows_mode,
-            before_publish=before_publish, before_cutover=before_cutover, on_commit=on_commit,
+            before_publish=before_publish, before_cutover=before_cutover, before_dispose=before_dispose,
+            on_commit=on_commit,
         )
         return
     mode = None

@@ -882,6 +882,11 @@ install_missing_caveman() {
   # Existing payload repairs belong to guarded init/reset, not the wrapper.
   if [[ "$(json_python skill-maintenance-state caveman)" == "missing" ]] &&
     prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
+    if [[ -n "$OMP_RULES_PLAN" && "$DRY_RUN" -eq 0 ]]; then
+      run_installer_step omp_caveman "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_RULES_PLAN" --yes ||
+        die "Optional Caveman setup did not complete."
+      return
+    fi
     local args=(--yes)
     if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
       args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
@@ -1009,9 +1014,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 3:
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 4:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
-name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
+name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")

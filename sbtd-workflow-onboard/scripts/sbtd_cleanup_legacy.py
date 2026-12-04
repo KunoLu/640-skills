@@ -42,10 +42,12 @@ from sbtd_migration_files import (
     _is_reparse,
     _lstat,
     _posix_tree_permissions,
+    _require_same_observation,
     _preflight_posix_tree_permissions,
     _require_plain_linux_file_acl,
     _require_private_darwin_parents,
     _restore_posix_directory,
+    _snapshot_darwin_observed,
     _snapshot_darwin_file_provenance,
     _snapshot_posix_tree_permissions,
     _tree_entries,
@@ -64,7 +66,7 @@ from sbtd_project import TaskDataError
 from sbtd_retirement_permissions import WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON
 from sbtd_upgrade_paths import _directory_case_sensitive, path_contains, paths_overlap, same_directory
 
-INSTALLER_WRITE_CONTRACT = 1
+INSTALLER_WRITE_CONTRACT = 3
 
 
 def _fail(code: str, message: str) -> NoReturn:
@@ -2281,6 +2283,7 @@ def _preflight_vendor(
     composed: Mapping[str, Mapping[str, Any]] | None = None,
     darwin_metadata: Mapping[str, Any] | None = None,
     before_live: Callable[[], None] | None = None,
+    live_observations: list[_DarwinCutoverObservation] | None = None,
 ) -> None:
     resources = _vendor_resources(candidate)
     mode_bound = not (legacy_retry and "vendor_modes_before" not in candidate)
@@ -2304,7 +2307,12 @@ def _preflight_vendor(
         before_live()
     for path, resource in resources.items():
         target = Path(path)
-        if snapshot(target) != resource["before"] or (mode_bound and _mode_text(target) != modes[path]):
+        # The live descriptor walk is POSIX; only its private-vault checks are Darwin-specific.
+        observed = (
+            snapshot(target) if live_observations is None else
+            _snapshot_darwin_observed(target, observations=live_observations)
+        )
+        if observed != resource["before"] or (mode_bound and _mode_text(target) != modes[path]):
             _fail("state-conflict", "a vendor target changed after its pre-state was recorded")
         if path in tree_permissions:
             _check_tree_permissions(target, tree_permissions[path])
@@ -2542,15 +2550,9 @@ def _composed_retirement(
             guard.update(windows_permissions=retained, windows_mode=int(mode, 8), on_commit=on_commit)
         elif os.name == "posix":
             guard.update(posix_owner=_posix_owner(publication["posix_owner"]), on_commit=on_commit)
-        metadata_options = module._native_file_write_options(binding)
-        if metadata_options or os.name == "nt":
-            def recheck_preservation() -> None:
-                if before_write is not None:
-                    before_write()
-                module._verified_backup(binding, vault, target)
-
-            guard.update(metadata_options, before_publish=recheck_preservation)
-        elif before_write is not None:
+        guard.update(module._native_file_write_options(binding))
+        guard.update(module._retirement_guards(intent, receipt, vault, lambda: measured))
+        if before_write is not None:
             guard["before_publish"] = before_write
         write_file(target, content, publication["before"], scope=options["scope"], **guard)
         if measured is None:
@@ -2822,6 +2824,7 @@ def _previous_receipt(
     path: Path | None, plan: Mapping[str, Any], vault: Path, environ: Mapping[str, str],
     *, legacy_retry: bool = False, require_receipt_scope: bool = False,
     darwin_metadata: Mapping[str, Any] | None = None,
+    witnesses: dict[str, Mapping[str, Any]] | None = None,
 ):
     candidates = _all_candidates(plan)
     by_path = {item["path"]: item for item in candidates}
@@ -2881,6 +2884,10 @@ def _previous_receipt(
                     # Reconciliation already matched the embedded copy to any
                     # durable receipt. Preserve the original receipt row.
                     measured["retirement_completion"] = row["retirement_completion"]
+                if witnesses is not None:
+                    witnesses[target] = measured.get("retirement_completion") or _retirement()._record(
+                        outcome["completion_body"], "receipt_id",
+                    )
                 if row is not None and "publication_error" in row:
                     # A verified withdrawal publishes absence, not a new inode.
                     removed = standalone and graft["action"] == "remove-file" and measured["after"]["type"] == "absent"
@@ -2998,6 +3005,18 @@ def _previous_receipt(
     return results, done, progressed, vendor_rows, previous
 
 
+def _bound_measured_retirement(
+    row: Mapping[str, Any], document: Mapping[str, Any], vault: Path, plan_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    intent, completed, durable = _retirement()._journal(Path(row["retirement_receipt"]), vault, document)
+    if (
+        intent is None or completed is None or completed["plan_id"] != plan_id
+        or completed["target"] != row["path"]
+    ):
+        _fail("binding-violation", "embedded retirement completion no longer matches its intent and effect")
+    return intent, completed, durable
+
+
 def _persist_measured_retirements(
     receipt_path: Path | None, previous: Mapping[str, Any] | None, done: Mapping[str, Any],
     vault: Path, *, explicit: bool,
@@ -3015,14 +3034,9 @@ def _persist_measured_retirements(
 
     def verify_completion(row: Mapping[str, Any]) -> bool:
         target = Path(row["path"])
-        path = Path(row["retirement_receipt"])
-        document = row["retirement_completion"]
-        intent, completed, durable = module._journal(path, vault, document)
-        if (
-            intent is None or completed is None or completed["plan_id"] != previous["payload"]["plan_id"]
-            or completed["target"] != row["path"]
-        ):
-            _fail("binding-violation", "embedded retirement completion no longer matches its intent and effect")
+        _, completed, durable = _bound_measured_retirement(
+            row, row["retirement_completion"], vault, previous["payload"]["plan_id"],
+        )
         module._verified_backup(completed, vault, target)
         if not module._matches_after(target, completed):
             _fail("binding-violation", "the measured retirement effect changed before journal publication")
@@ -3249,6 +3263,7 @@ def _apply_cleanup_locked(
     environ: Mapping[str, str],
 ) -> tuple[dict[str, Any], int]:
     preflighted_files: dict[str, tuple[str, list[int]]] = {}
+    witnesses: dict[str, Mapping[str, Any]] = {}
     explicit_receipt = cleanup_receipt_path is not None
     try:
         _require_open_execution(vault, _rollback_key(plan))
@@ -3261,6 +3276,7 @@ def _apply_cleanup_locked(
         sealed_metadata = _bound_cleanup_darwin_metadata(plan, candidates, legacy_retry=legacy_retry)
         results, done, progressed, _vendor_rows, previous = _previous_receipt(
             cleanup_receipt_path, plan, vault, environ, legacy_retry=legacy_retry, darwin_metadata=sealed_metadata,
+            witnesses=witnesses,
         )
         if previous is not None:
             if explicit_receipt:
@@ -3293,7 +3309,7 @@ def _apply_cleanup_locked(
                 ):
                     return _cleanup_apply_result(plan, saved, cleanup_receipt_path)
                 return _publish_cleanup_result(
-                    plan, vault, _now(), "cleaned", _durable_cleanup_rows(results),
+                    plan, vault, _now(), "cleaned", results, witnesses=witnesses, reconciled=done,
                     previous_receipt_id=previous["receipt_id"],
                 )
         darwin_metadata, retry_tree_proofs = _preflight_darwin_apply(
@@ -3338,8 +3354,6 @@ def _apply_cleanup_locked(
                         require_plain_linux_acl=sys.platform.startswith("linux"),
                     )
         _persist_measured_retirements(cleanup_receipt_path, previous, done, vault, explicit=explicit_receipt)
-        if any("retirement_completion" in row or "publication_error" in row for row in done.values()):
-            results = _durable_cleanup_rows(results)
     except _CLEANUP_PREFLIGHT_ERRORS as error:
         if getattr(error, "code", None) == "retirement-journal-pending":
             envelope, code = _rejection("apply", _RETIREMENT_JOURNAL_PENDING)
@@ -3529,6 +3543,9 @@ def _apply_cleanup_locked(
                         item, options, advance, publish=True, before_write=lambda: recheck_write_scope(item),
                     )
                 results[str(path)] = _completed_retirement(item, outcome, options, index)
+                witnesses[str(path)] = outcome.get("retirement_completion") or _retirement()._record(
+                    outcome["completion_body"], "receipt_id",
+                )
                 if outcome.get("retirement_completion") is not None:
                     status = "failed"
                     break
@@ -3544,32 +3561,40 @@ def _apply_cleanup_locked(
                 }
 
                 darwin_vendor = sys.platform == "darwin"
-                linux_vendor = sys.platform.startswith("linux")
+                live_observations: list[_DarwinCutoverObservation] | None = [] if sys.platform.startswith("linux") else None
 
                 def verify_vendor_footprint() -> _DarwinCutoverObservation | None:
                     original = _bind_darwin_vendor_backup(
                         row["backup_ref"], vault, code="backup-conflict",
                         message="the private cleanup original changed before vendor execution",
                     ) if darwin_vendor else None
-                    if linux_vendor:
+                    if live_observations is not None:
+                        live_observations.clear()
                         _preflight_backup(row, vault, path, darwin_metadata=darwin_metadata)
                     _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
                         descendant_modes=row["vendor_descendant_modes_before"], composed=composed,
                         darwin_metadata=darwin_metadata,
-                        before_live=(lambda: recheck_write_scope(item)) if linux_vendor else None,
+                        before_live=(lambda: recheck_write_scope(item)) if live_observations is not None else None,
+                        live_observations=live_observations,
                     )
                     return original
 
                 def before_vendor() -> None:
-                    if not linux_vendor:
+                    if live_observations is None:
                         recheck_write_scope(item)
                     if not darwin_vendor:
                         verify_vendor_footprint()
 
+                def before_vendor_launch() -> None:
+                    assert live_observations is not None
+                    for observation in live_observations:
+                        observation.recheck()
+
                 outcome = execute_trellis_uninstall(
                     Path(item["root"]), item["trellis"], vault, environ=environ,
                     before_execute=before_vendor,
+                    **({"before_launch": before_vendor_launch} if live_observations is not None else {}),
                     **({"verify_darwin_footprint": verify_vendor_footprint} if darwin_vendor else {}),
                     **({"identity_paths": frozenset(composed)} if composed else {}),
                 )
@@ -3662,11 +3687,13 @@ def _apply_cleanup_locked(
                 row["retained_refs"] = retained
             details = getattr(error, "details", None) or {}
             if graft is not None and (measured := details.get("retirement_outcome")) is not None:
+                document = _retirement()._record(measured["completion_body"], "receipt_id")
+                witnesses[str(path)] = document
                 row = {
                     **_completed_retirement(item, measured, options, index),
                     # This measurement survives a lost per-target receipt, but
                     # never supplies the intent or authority needed for rollback.
-                    "retirement_completion": _retirement()._record(measured["completion_body"], "receipt_id"),
+                    "retirement_completion": document,
                     "publication_error": row["error"],
                     **({"retained_refs": retained} if retained else {}),
                 }
@@ -3689,43 +3716,81 @@ def _apply_cleanup_locked(
         if status == "failed":
             break
     return _publish_cleanup_result(
-        plan, vault, started, status, results,
+        plan, vault, started, status, results, witnesses=witnesses, reconciled=done,
         previous_receipt_id=previous["receipt_id"] if previous is not None else None,
         writes=_retirement_writes(results), retained=retained,
     )
 
 
-def _durable_cleanup_rows(results: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {
-        target: {
-            key: value for key, value in row.items()
-            if key != "retirement_completion" and not (
-                "publication_error" in row and key in {"publication_error", "retained_refs"}
-            )
-        }
-        for target, row in results.items()
-    }
+def _cleanup_publication_rows(
+    results: Mapping[str, Mapping[str, Any]], witnesses: Mapping[str, Mapping[str, Any]],
+    reconciled: Collection[str], vault: Path, plan_id: str, proofs: ExitStack,
+) -> list[Mapping[str, Any]]:
+    if not witnesses:
+        return list(results.values())
+    module = _retirement()
+    checks = {}
+    for target, document in witnesses.items():
+        row = results[target]
+        if target not in reconciled and row.get("retirement_completion") is not None:
+            continue  # Keep the witness and diagnostics for a new publication error.
+        try:
+            intent, completed, durable = _bound_measured_retirement(row, document, vault, plan_id)
+            if not durable:
+                continue
+            journal, live = Path(row["retirement_receipt"]), Path(target)
+            saved = {"receipt_path": str(journal), "completion_body": completed}
+            guard = module._retirement_guards(intent, journal, vault, lambda saved=saved: saved)["before_dispose"]
+            recheck = proofs.enter_context(guard())
+            observed = _lstat(live)
+            if module._matches_after(live, completed):
+                checks[target] = recheck, observed
+        except (contracts.ContractError, TaskDataError, OSError):
+            continue  # The measured copy remains evidence, not authority to write.
+
+    rows = []
+    for target, row in results.items():
+        if target in checks:
+            recheck, observed = checks[target]
+            try:
+                recheck()
+                _require_same_observation(observed, _lstat(Path(target)))
+            except (contracts.ContractError, OSError):
+                pass
+            else:
+                if target in reconciled and ("retirement_completion" in row or "publication_error" in row):
+                    row = {key: value for key, value in row.items()
+                           if key not in {"retirement_completion", "publication_error", "retained_refs"}}
+                rows.append(row)
+                continue
+        if target in witnesses and "retirement_completion" not in row:
+            row = {**row, "retirement_completion": witnesses[target]}
+        rows.append(row)
+    return rows
 
 
 def _publish_cleanup_result(
     plan: Mapping[str, Any], vault: Path, started: str, status: str,
-    results: Mapping[str, Mapping[str, Any]], *, previous_receipt_id: str | None,
-    writes: bool | None = False, retained: Any = None,
+    results: Mapping[str, Mapping[str, Any]], *, witnesses: Mapping[str, Mapping[str, Any]],
+    reconciled: Collection[str], previous_receipt_id: str | None, writes: bool | None = False,
+    retained: Any = None,
 ) -> tuple[dict[str, Any], int]:
-    if any(row.get("retirement_completion") is not None for row in results.values()):
-        status = "failed"
-    payload = {
-        "plan_id": plan["plan_id"],
-        "previous_receipt_id": previous_receipt_id,
-        "started_at": started,
-        "finished_at": _now(),
-        "status": status,
-        "results": list(results.values()),
-    }
-    receipt = {"schema_version": 1, "receipt_id": _digest(payload), "payload": payload}
-    destination = vault / f"cleanup-legacy-receipt-{receipt['receipt_id']}.json"
     try:
-        save_document(destination, receipt, private_root=vault, darwin_acl="graftRetirement" in plan["payload"])
+        with ExitStack() as proofs:
+            rows = _cleanup_publication_rows(results, witnesses, reconciled, vault, plan["plan_id"], proofs)
+            if any(row.get("retirement_completion") is not None for row in rows):
+                status = "failed"
+            payload = {
+                "plan_id": plan["plan_id"],
+                "previous_receipt_id": previous_receipt_id,
+                "started_at": started,
+                "finished_at": _now(),
+                "status": status,
+                "results": rows,
+            }
+            receipt = {"schema_version": 1, "receipt_id": _digest(payload), "payload": payload}
+            destination = vault / f"cleanup-legacy-receipt-{receipt['receipt_id']}.json"
+            save_document(destination, receipt, private_root=vault, darwin_acl="graftRetirement" in plan["payload"])
     except (contracts.ContractError, TaskDataError, OSError):
         envelope, code = _rejection(
             "apply",

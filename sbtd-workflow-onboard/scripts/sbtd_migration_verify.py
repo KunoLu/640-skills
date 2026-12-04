@@ -59,6 +59,8 @@ __all__ = [
     "verify_migration",
 ]
 
+INSTALLER_WRITE_CONTRACT = 3
+
 _PACKAGE = Path(__file__).resolve().parents[1]
 _EVIDENCE_VALIDATOR = (
     _PACKAGE
@@ -981,7 +983,7 @@ def validate_deployment_reports(
     context_paths: tuple[Path, Path] | None = None,
     context_bytes: tuple[bytes, bytes] | None = None,
     verified_manifest: Mapping[str, Any] | None = None,
-) -> None:
+) -> str | None:
     """Re-validate one project's bound deployment reports against the attempt.
 
     ``deployment_payload`` supplies the current attempt window; ``project_record``
@@ -1006,7 +1008,8 @@ def validate_deployment_reports(
     Fresh acceptance requires the installed runtime, which must also match
     the reconciliation observer when present. Pass ``verified_manifest`` only
     after checking the completed evidence's bindings, runtime and provenance.
-    Sanitized ContractError only.
+    Return the accepted Onboard CLI producer version, or None for native-only
+    evidence. Refusals raise a sanitized ContractError.
     """
     if not isinstance(deployment_payload, Mapping) or not isinstance(
         project_record, Mapping
@@ -1123,6 +1126,8 @@ def validate_deployment_reports(
             "no genuine API smoke report is bound to this project",
             3,
         )
+    return cli_smoke[0][1]["onboardVersion"] if cli_smoke else None
+
 
 def _check_approved_routing(
     manifest: Mapping[str, Any], *, collect: bool = False,
@@ -1425,6 +1430,9 @@ def verify_migration(
     proofs: dict[str, Mapping[str, Any]] = {}
     mode_limit = None
     reconciled = deployment["payload"].get("reconciliation") is not None
+    producer_versions: set[str] | None = (
+        set() if os.name == "nt" and payload.get("followup") is not None and not legacy_ops else None
+    )
     if legacy_ops:
         proofs, mode_limit = _load_post_write_attestation(
             post_write_attestation, deployment, manifest, apply_document, previous_deployment_evidence,
@@ -1432,7 +1440,7 @@ def verify_migration(
         archive_limits.extend(contracts.archived_installation_omissions(payload))
     for project in deployment["payload"]["projects"]:
         try:
-            validate_deployment_reports(
+            producer = validate_deployment_reports(
                 deployment["payload"],
                 project,
                 epoch_started=epoch_started,
@@ -1440,6 +1448,8 @@ def verify_migration(
                 context_bytes=(manifest_raw, apply_raw),
                 verified_manifest=manifest,
             )
+            if producer_versions is not None and producer is not None:
+                producer_versions.add(producer)
         except contracts.ContractError as error:
             if error.code == "validator-unavailable":
                 raise
@@ -1726,9 +1736,13 @@ def verify_migration(
     provenance = migration._require_reconciliation_provenance(manifest, deployment)
     if status == "verified" and track_freshness:
         from sbtd_migration_plan import _refresh_followup_retirement
-        from sbtd_deployment import _require_followup_retirement_open, _require_published_followup_profile_clear
+        from sbtd_deployment import (
+            _require_followup_retirement_open,
+            _require_published_followup_profile_clear,
+            _require_windows_deployment_custody,
+        )
 
-        _refresh_followup_retirement(manifest)
+        predecessor_refs = _refresh_followup_retirement(manifest)
         provenance += no_touch_refs
         # Refresh the same observed states, including absent resources, after
         # all semantic/lineage work. Previously failed outcomes stay unchanged.
@@ -1744,4 +1758,14 @@ def verify_migration(
     if status == "verified" and track_freshness:
         _require_published_followup_profile_clear(payload, stage_results["deploy"])
         _require_followup_retirement_open(payload)
+        if producer_versions is not None:
+            current = migration.runtime_versions()
+            _require_windows_deployment_custody(
+                manifest, stage_results["deploy"],
+                current_producer=(
+                    payload["tool_versions"] == current if reconciled else current["onboard"] in producer_versions
+                ),
+            )
+        for reference in predecessor_refs:
+            migration._check_reference(reference)
     return envelope, _VERIFY_EXIT[status]

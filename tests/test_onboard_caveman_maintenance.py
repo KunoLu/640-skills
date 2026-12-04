@@ -304,6 +304,56 @@ class CavemanMaintenanceTests(unittest.TestCase):
         self.assertFalse(self.skill_path("caveman").exists())
         self.assertEqual(list(self.root.glob("skills.caveman.bak-*")), [])
 
+    def test_first_run_omp_optional_caveman_uses_only_the_bound_skills_root(self) -> None:
+        from sbtd_installer_omp import RulesMirrorPlan
+
+        module = self.load_onboard_module()
+        source_repo = self.root / "upstream"
+        self.write_skill_in(source_repo, "caveman", CURRENT_SKILL)
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                home = self.root / ("replacement-home" if replaced else "original-home")
+                home.mkdir()
+                root = home / ".omp/skills"
+                menu = home / ".omp/agent/mcp.json"
+                environment = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP") if key in os.environ}
+                environment.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"))
+                common = ["--platform", "oh-my-pi", "--global-skills-dir", str(root)]
+                with self.baseline_context(module), mock.patch.dict(os.environ, environment, clear=True):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        code = module.installer_mcp_scope_preflight(str(menu), ["--action", "init", *common])
+                    self.assertEqual(code, 0, output.getvalue())
+                    approved = RulesMirrorPlan.from_token(output.getvalue().strip())
+                    approved.publish_setup(root, Path.mkdir, lambda: None, directory=True)
+                    approved.bind_setup_skills()
+                    # The menu may already have completed before optional installation.
+                    menu.parent.mkdir()
+                    menu.write_bytes(b'{"mcpServers":{}}\n')
+                    original = root
+                    if replaced:
+                        original = root.with_name("operator-moved-skills")
+                        root.rename(original)
+                        root.mkdir()
+                    note = root / "operator.txt"
+                    note.write_bytes(b"keep this directory entry\n")
+                    with (
+                        mock.patch.object(module, "clone_repo_at_revision", side_effect=self.fake_clone_from(source_repo)),
+                        contextlib.redirect_stdout(io.StringIO()) as result,
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        code = module.installer_omp_caveman(
+                            str(menu), ["init", approved.token(), "--yes", "--json", *common],
+                        )
+                self.assertEqual(note.read_bytes(), b"keep this directory entry\n")
+                self.assertEqual(menu.read_bytes(), b'{"mcpServers":{}}\n')
+                if replaced:
+                    self.assertEqual(code, 2, result.getvalue())
+                    self.assertFalse((root / "caveman").exists())
+                    self.assertFalse((original / "caveman").exists())
+                else:
+                    self.assertEqual(code, 0, result.getvalue())
+                    self.assertEqual((root / "caveman/SKILL.md").read_bytes(), CURRENT_SKILL)
+
     def test_regular_file_caveman_is_repaired(self) -> None:
         module = self.load_onboard_module()
         self.skills_dir.mkdir(parents=True)

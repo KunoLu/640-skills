@@ -20,6 +20,9 @@ import sbtd_retirement_permissions as win
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_project import _reject_json_duplicates
 
+INSTALLER_WRITE_CONTRACT = 3
+
+
 # Ordinary NTFS attributes that FileBasicInfo can faithfully replay. DIRECTORY
 # is determined by the created object, not assigned as a mutable attribute.
 _SUPPORTED_ATTRIBUTES = 0x000020B7  # NOT_CONTENT_INDEXED, NORMAL, ARCHIVE, DIRECTORY, SYSTEM, HIDDEN, READONLY
@@ -196,19 +199,26 @@ def _collect(
 
 def _recheck_cutover(
     root: Path, entries: _CutoverEntries, *, private_root: Path | None = None,
+    opened_root: tuple[int, int] | None = None,
 ) -> None:
     if private_root is not None:
         _private_backup_path(root, private_root)
-    with _parents(root), contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as stack:
+        if opened_root is None:
+            stack.enter_context(_parents(root))
         user = stack.enter_context(win._current_user_sid()) if private_root is not None else None
         trusted = stack.enter_context(files._win32_well_known_sids()) if private_root is not None else []
         # NTFS ChangeTime and directory stamps bind bytes and membership without
         # another content scan. Reprove streams and permissions on each handle.
         for path, (stamp, identity, descriptor) in entries.items():
             directory = stat.S_ISDIR(stamp[0])
-            with win._file(path, win._READ_DATA, share=1, directory=directory) as (handle, fd):
+            entry = (
+                contextlib.nullcontext(opened_root) if opened_root is not None and path == root
+                else win._file(path, win._READ_DATA, share=1, directory=directory)
+            )
+            with entry as (handle, fd):
                 if private_root is not None and not files._win32_acl_private(handle, user, trusted):
-                    _fail("the private original changed privacy before vendor launch", code="privacy-unproven")
+                    _fail("the private original changed privacy before cutover", code="privacy-unproven")
                 if directory:
                     _ordinary_directory(path, handle)
                 else:
@@ -218,7 +228,7 @@ def _recheck_cutover(
                     or win._read_handle(handle).hex() != descriptor
                     or _stamp(handle, fd) != stamp
                 ):
-                    _fail("a bound Windows cleanup entry changed before vendor launch", code="state-conflict")
+                    _fail("a bound Windows cleanup entry changed before cutover", code="state-conflict")
 
 
 def _require_private_replay(members: Mapping[str, Any]) -> None:
@@ -378,15 +388,13 @@ def remove_tree(
         if custody_volume != volume:
             _fail("Windows cleanup custody must be on the live NTFS volume")
         before_withdrawal()
-        _recheck_cutover(target, live_entries)
         moved = False
         try:
             with win._file(target, win._DELETE | win._READ_DATA, share=1, directory=True) as (handle, fd):
-                if _member(target, handle, fd, volume) != members[_ROOT]:
-                    _fail("the Windows cleanup root changed before withdrawal", code="state-conflict")
                 check_original_at_cutover()
                 files.require_private_directory(held.parent)
                 recheck_custody()
+                _recheck_cutover(target, live_entries, opened_root=(handle, fd))
                 # A late proof failure must leave a whole original, not a partially disposed tree.
                 win._rename_handle(handle, held)
                 moved = True
@@ -522,22 +530,47 @@ def _replay(staged: Path, initial: Mapping[str, Any], expected: Mapping[str, Any
                     _fail("Windows tree attributes could not be replayed")
 
 
+@contextlib.contextmanager
+def _staging_parent(target: Path, private_root: Path, volume: str) -> Iterator[Path]:
+    # Inspect only Git markers on the selected path's ancestors, not other trees.
+    checkout = next((path for path in reversed(target.parents) if files._lstat(path / ".git") is not None), None)
+    if checkout is not None and not private_root.is_relative_to(checkout):
+        try:
+            files.require_custody_outside_checkout(private_root)
+        except ContractError as error:
+            if error.code != "private-scope":
+                raise
+        else:
+            with _parents(private_root / "tree") as vault_volume:
+                if vault_volume == volume:
+                    yield private_root
+                    return
+    parent = target.parent if checkout is None else checkout.parent
+    files.require_custody_outside_checkout(parent)
+    yield parent
+
+
 def _stage_and_publish(
-    target: Path, expected: Mapping[str, Any], *, source: Path | None,
+    target: Path, expected: Mapping[str, Any], *, source: Path | None, private_root: Path,
     before_publish: Callable[[], None] | None = None, on_commit: Callable[[str], None] | None = None,
 ) -> None:
     _require_private_replay(expected)
-    with _parents(target) as volume, contextlib.ExitStack() as held:
-        holder = files._private_sibling(target.parent, ".sbtd-cleanup-windows-")
+    with (
+        _parents(target) as volume,
+        _staging_parent(target, private_root, volume) as parent,
+        contextlib.ExitStack() as held,
+    ):
+        holder = files._private_sibling(parent, ".sbtd-cleanup-windows-")
         holder_identity = holder.lstat()
         stage = holder / "tree"
         destination = target
         published = False
         owned: dict[str, Any] | None = None
         try:
-            _, holder_fd = held.enter_context(win._file(holder, share=3, directory=True))
-            if not os.path.samestat(holder_identity, os.fstat(holder_fd)):
+            holder_handle, holder_fd = held.enter_context(win._file(holder, share=3, directory=True))
+            if not os.path.samestat(holder_identity, os.fstat(holder_fd)) or win._file_identity(holder_handle)[:16] != volume:
                 raise files.RetainedObjectError(holder)
+            user = held.enter_context(win._current_user_sid())
             if source is None:
                 # Rehearse the real cross-parent move and permissioned disposal
                 # without publishing any original file contents under a trial name.
@@ -546,6 +579,8 @@ def _stage_and_publish(
                     for relative, item in expected.items()
                 }
                 destination = files._fresh_sibling(target.parent, ".sbtd-cleanup-proof-")
+            files.require_custody_outside_checkout(parent)
+            _prove_private_creation(holder_handle, user)
             _populate_private_tree(source, stage, expected)
             # Capture operation-owned content before touching its permissions.
             initial = _collect(stage, private=True)
@@ -563,6 +598,8 @@ def _stage_and_publish(
                 before_publish()
                 if _collect(stage) != owned:
                     _fail("staged Windows tree changed before publication", code="state-conflict")
+                files.require_custody_outside_checkout(parent)
+                _prove_private_creation(holder_handle, user)
             if files._lstat(destination) is not None:
                 raise FileExistsError("the Windows tree publication name is occupied")
             with win._file(stage, win._DELETE | win._READ_DATA, share=1, directory=True) as (handle, fd):
@@ -588,6 +625,12 @@ def _stage_and_publish(
         except (ContractError, OSError, RuntimeError) as error:
             if published:
                 raise files.RetainedObjectError(destination) from error
+            if source is not None and owned is not None:
+                # Verified bytes may be the last complete copy. Keep the error
+                # and public no-write outcome; this path is only for reconciliation.
+                retained = files.RetainedObjectError(stage).retained_refs
+                error.retained_refs = [*getattr(error, "retained_refs", ()), *retained]
+                raise
             try:
                 if owned is not None:
                     _delete_members(stage, owned)
@@ -625,7 +668,7 @@ def create_original(
         _fail("the live Windows tree differs from the sealed preview", code="state-conflict")
     if files._lstat(destination) is not None or files._lstat(files._canonical(_sidecar(destination))) is not None:
         _fail("the native cleanup original must use a fresh private path", code="state-conflict")
-    _stage_and_publish(target, members, source=None)
+    _stage_and_publish(target, members, source=None, private_root=private_root)
     with _parents(destination):
         _populate_private_tree(target, destination, members)
         _save_private_proof(_sidecar(destination), {"state": state, "members": members})
@@ -658,4 +701,6 @@ def restore_tree(
         before_publish()
         check_original(backup_ref, expected_permissions, private_root=private_root)
 
-    _stage_and_publish(target, members, source=source, before_publish=check, on_commit=on_commit)
+    _stage_and_publish(
+        target, members, source=source, private_root=private_root, before_publish=check, on_commit=on_commit,
+    )

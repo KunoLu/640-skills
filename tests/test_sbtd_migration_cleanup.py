@@ -103,13 +103,15 @@ def _fake_execute_trellis_uninstall(
 @contextmanager
 def _fake_vendor_adapter(*, prepare=None, execute=None):
     def guarded_execute(
-        root, prepared, backup_root, *, before_execute=None, verify_darwin_footprint=None,
+        root, prepared, backup_root, *, before_execute=None, before_launch=None, verify_darwin_footprint=None,
         windows_transition=None, darwin_private_root=None,
     ):
         if verify_darwin_footprint is not None:
             verify_darwin_footprint()
         if before_execute is not None:
             before_execute()
+        if before_launch is not None:
+            before_launch()
         return (execute or _fake_execute_trellis_uninstall)(
             root, prepared, backup_root,
             **({"windows_transition": windows_transition} if windows_transition is not None else {}),

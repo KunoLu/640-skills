@@ -739,15 +739,14 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
 
                 runner = edit_after_replay
             if mode == "late-retained":
-                collect = native_tree._collect
+                recheck = native_tree._recheck_cutover
 
-                def save_during_live_observation(path, **options):
-                    members = collect(path, **options)
-                    if path == first and options.get("cutover") is not None:
+                def observe_operator_save(path, *args, **options):
+                    recheck(path, *args, **options)
+                    if path == first:
                         retained_asset.write_bytes(retained_edit)
-                    return members
 
-                with mock.patch.object(native_tree, "_collect", side_effect=save_during_live_observation):
+                with mock.patch.object(native_tree, "_recheck_cutover", side_effect=observe_operator_save):
                     return execute_vendor(root, prepared, backup_root, runner=run, **kwargs)
             if Path(root) == second.parent and mode == "partial" and not retrying:
                 selected = kwargs["windows_transition"]
@@ -876,7 +875,52 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         )
         inverse_path = built["evidence"] / "vendor-recovery.json"
         save_document(inverse_path, inverse, private_root=built["evidence"])
-        restored, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+        recovery_options = {}
+        if mode == "retry":
+            first_step = inverse["payload"]["steps"][0]
+            original_path = Path(first_step["backup_ref"]["path"])
+            restore_tree = native_tree.restore_tree
+            open_entry = native_tree.win._file
+
+            def fail_final_original_read(backup, target, permissions, *, before_publish, **options):
+                checking_original = False
+                sidecar = original_path.with_name(original_path.name + ".windows-tree.json")
+
+                def guard():
+                    nonlocal checking_original
+                    before_publish()
+                    checking_original = True
+
+                def try_read(path, *args, **kwargs):
+                    if checking_original and path == sidecar:
+                        raise OSError("fixture could not reread the original proof")
+                    return open_entry(path, *args, **kwargs)
+
+                with mock.patch.object(native_tree.win, "_file", side_effect=try_read):
+                    restore_tree(backup, target, permissions, before_publish=guard, **options)
+
+            with mock.patch.object(native_tree, "restore_tree", side_effect=fail_final_original_read):
+                refused, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"])
+            self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+            failure = refused["recovery"]["receipt"]
+            row, = failure["payload"]["results"]
+            self.assertEqual(row["step_id"], first_step["step_id"])
+            self.assertIsNone(row["publication"])
+            self.assertEqual(failure["payload"]["completed_step_ids"], [])
+            self.assertEqual(list(built["evidence"].glob("recovery-publication-*.json")), [])
+            self.assertFalse(any(tree.exists() for tree in trees))
+            error, _, retained = row["error"].partition("; retained=")
+            self.assertEqual(error, "operation-io-failed")
+            reference, = json.loads(retained)
+            stage = Path(reference["path"])
+            self.assertEqual(snapshot(stage), first_step["restore_to"])
+            self.assertEqual(require_private_directory(stage.parent), stage.parent)
+            failed_tree = first if first_step["backup_ref"] == first_ref else second
+            self.assertEqual(native_file_acl(stage / member), descriptors[failed_tree])
+            self.assertEqual(snapshot(original_path), first_step["restore_to"])
+            recovery_options["previous_receipt_path"] = built["evidence"] / f"recovery-{failure['receipt_id']}.json"
+
+        restored, code = apply_recovery(inverse_path, confirm_recovery=inverse["plan_id"], **recovery_options)
         self.assertEqual((code, restored["status"]), (2, "blocked") if mode == "partial" else (0, "restored"), restored)
         for tree in restored_trees:
             self.assertEqual(snapshot(tree), observed[tree])
@@ -1819,7 +1863,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertEqual((code, refused["status"]), (5, "failed"), refused)
                     unwritten = refused["recovery"]["receipt"]
                     no_touch_row, = unwritten["payload"]["results"]
-                    self.assertEqual(no_touch_row["error"], "state-conflict")
+                    self.assertEqual(no_touch_row["error"].partition("; retained=")[0], "state-conflict")
                     self.assertIsNone(no_touch_row["publication"])
                     self.assertFalse(target.exists())
                     self.assertFalse(occupied.exists())
@@ -1835,7 +1879,8 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertFalse(target.exists())
                 failure = refused["recovery"]["receipt"]
                 row, = failure["payload"]["results"]
-                self.assertEqual((row["step_id"], row["error"], row["before"], row["after"]), (
+                error = row["error"].partition("; retained=")[0]
+                self.assertEqual((row["step_id"], error, row["before"], row["after"]), (
                     first["step_id"], "evidence-mismatch", first["expected_current"], first["expected_current"],
                 ))
                 receipt_path.write_bytes(hop_raw)

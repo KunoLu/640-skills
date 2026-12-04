@@ -225,7 +225,17 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "binding-violation")
         self.assertFalse(self.target.exists())
         self.assertEqual(snapshot(self.original), state)
-        self.assertEqual(set(self.base.iterdir()), {self.vault})
+        reference, = caught.exception.retained_refs
+        stage = Path(reference["path"])
+        self.assertEqual(snapshot(stage), state)
+        self.assertEqual(native_file_acl(stage / self.member.relative_to(self.target)), self.protected)
+        self.assertEqual(require_private_directory(stage.parent), stage.parent)
+        # The retained stage cannot substitute for the canonical original proof.
+        with self.assertRaises(ContractError) as retry:
+            restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=self._guard)
+        self.assertEqual(retry.exception.code, "binding-violation")
+        self.assertFalse(self.target.exists())
+        self.assertEqual(snapshot(stage), state)
         sidecar.write_bytes(original_proof)
 
         # The last stage observation must still match the proved ACLs after
@@ -261,23 +271,71 @@ class WindowsCleanupTreeTests(unittest.TestCase):
             self.target.mkdir()
             (self.target / "foreign.txt").write_bytes(b"leave concurrent work intact")
 
-        release = files._release_removal_holder
-
-        def retain_staging(holder, identity):
-            (holder / "unclaimed.txt").write_bytes(b"retain private stage residue")
-            release(holder, identity)
-
-        with (
-            mock.patch.object(files, "_release_removal_holder", side_effect=retain_staging),
-            self.assertRaises(FileExistsError) as collision,
-        ):
+        with self.assertRaises(FileExistsError) as collision:
             restore_tree(backup, self.target, permissions, private_root=self.vault, before_publish=occupy)
         self.assertEqual(list(self.target.iterdir()), [self.target / "foreign.txt"])
         self.assertEqual((self.target / "foreign.txt").read_bytes(), b"leave concurrent work intact")
         reference, = collision.exception.retained_refs
+        retained = Path(reference["path"])
+        self.assertNotEqual(retained, self.target)
+        self.assertEqual(snapshot(retained), state)
+        check_original(backup, permissions, private_root=self.vault)
+
+    def test_windows_recovery_keeps_failed_copy_outside_checkout(self):
+        state, permissions = observe_tree(self.target)
+        backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)
+        checkout = self.base / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        project = checkout / "nested-project"
+        project.mkdir()
+        target = project / ".trellis"
+
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(os, "fsync", side_effect=OSError("fixture interrupted the staged file flush")),
+            self.assertRaises(files.RetainedObjectError) as failure,
+        ):
+            os.environ.pop("GIT_DIR", None)
+            os.environ.pop("GIT_WORK_TREE", None)
+            restore_tree(backup, target, permissions, private_root=self.vault, before_publish=self._guard)
+
+        reference, = failure.exception.retained_refs
         holder = Path(reference["path"])
-        self.assertNotEqual(holder, self.target)
-        self.assertEqual((holder / "unclaimed.txt").read_bytes(), b"retain private stage residue")
+        self.assertFalse(holder.is_relative_to(checkout))
+        self.assertEqual(holder.stat().st_dev, project.stat().st_dev)
+        self.assertEqual(require_private_directory(holder), holder)
+        self.assertIn("D:P", native_file_acl(holder))
+        copied = holder / "tree" / self.member.relative_to(self.target)
+        self.assertEqual(copied.read_bytes(), self.content)
+        assert_private_file(copied)
+        self.assertEqual(list(project.iterdir()), [])
+        check_original(backup, permissions, private_root=self.vault)
+
+    def test_windows_direct_cleanup_rechecks_bound_descendants_at_withdrawal(self):
+        import sbtd_retirement_permissions as win
+
+        state, permissions = observe_tree(self.target, for_withdrawal=True)
+        backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)
+        sidecar = self.original.with_name(self.original.name + ".windows-tree.json")
+        open_entry = win._file
+        at_cutover = checked_original = False
+
+        def before_withdrawal():
+            nonlocal at_cutover
+            at_cutover = True
+
+        def try_read(path, *args, **kwargs):
+            nonlocal checked_original
+            if at_cutover and path == sidecar:
+                checked_original = True
+            if checked_original and path == self.member:
+                raise OSError("fixture could not reread the approved live member")
+            return open_entry(path, *args, **kwargs)
+
+        with mock.patch.object(win, "_file", side_effect=try_read), self.assertRaises(OSError):
+            self._remove(state, permissions, before_withdrawal=before_withdrawal)
+        self.assertEqual(observe_tree(self.target), (state, permissions))
+        self.assertEqual(self.member.read_bytes(), self.content)
         check_original(backup, permissions, private_root=self.vault)
 
     def test_windows_direct_cleanup_keeps_intact_tree_when_original_evidence_is_lost(self):

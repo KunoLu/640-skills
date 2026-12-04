@@ -29,7 +29,7 @@ from onboard import PROJECT_AGENTS_TEMPLATE, native_git_argv
 from sbtd_cleanup_legacy import apply_cleanup_legacy, plan_cleanup_legacy
 from sbtd_deployment_smoke import run_project_smoke
 from sbtd_migration import _cleanup_projects, _now, apply_migration, runtime_versions
-from sbtd_migration_files import _private_sibling, snapshot
+from sbtd_migration_files import _private_sibling, require_private_directory, snapshot
 from sbtd_migration_plan import plan_migration
 from sbtd_migration_verify import onboard_cli_smoke_command, verify_migration
 from sbtd_reconciliation import reconcile_deployment
@@ -136,8 +136,7 @@ def _signed_followup(base):
             followup_cleanup_receipt=cleaned, followup_retirement_plan=retirement_path,
             followup_retirement_receipt=Path(result["cleanup_legacy"]["receipt_path"]),
         )
-        evidence = base / "followup"
-        evidence.mkdir(mode=0o700)
+        evidence = require_private_directory(base / "followup", create=True)
         manifest_path = evidence / "manifest.json"
         manifest_path.write_bytes(contracts.canonical_json_bytes(plan))
         applied, code = apply_migration(manifest_path, confirmed=True, no_routing_approvals=True)
@@ -148,6 +147,48 @@ def _signed_followup(base):
 
 
 class DeploymentBoundaryTests(unittest.TestCase):
+    def test_followup_refuses_unavailable_predecessor_after_registration_discovery(self):
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            with _signed_followup(retirement_fixture_root(directory)) as (built, manifest, applied):
+                target = built["launcher"].parents[1]
+                output = manifest.with_name("deployment.json")
+                context = deployment.load_deployment_context(
+                    manifest, applied, output, previous_path=None, mode="init",
+                    roots=built["roots"], hooks_authorized=False,
+                )
+                before, original = snapshot(target), target.lstat()
+                predecessor = Path(context.manifest["payload"]["followup"]["verification_ref"]["path"])
+                predecessor_raw = predecessor.read_bytes()
+                scan = deployment._require_followup_launcher_dependencies_clear
+                lstat = Path.lstat
+                proof_unavailable = False
+
+                def discover(*args, **kwargs):
+                    nonlocal proof_unavailable
+                    result = scan(*args, **kwargs)
+                    if kwargs.get("after_withdrawal"):
+                        proof_unavailable = True
+                    return result
+
+                def observe(path):
+                    if proof_unavailable and path == predecessor:
+                        raise FileNotFoundError("isolated predecessor storage unavailable")
+                    return lstat(path)
+
+                with (
+                    mock.patch.object(deployment, "_require_followup_launcher_dependencies_clear", new=discover),
+                    mock.patch.object(Path, "lstat", new=observe),
+                ):
+                    refused, code = deployment.execute_migration_deployment(context)
+                self.assertTrue(proof_unavailable)
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertIsNone(refused["deploymentEvidence"])
+                self.assertFalse(output.exists())
+                self.assertEqual(snapshot(target), before)
+                self.assertTrue(os.path.samestat(original, target.lstat()))
+                self.assertEqual(predecessor.read_bytes(), predecessor_raw)
+
     def test_followup_rechecks_recorded_omp_profile_and_selected_codex_hooks(self):
         _focused_installation_templates(self)
         with tempfile.TemporaryDirectory() as directory:
@@ -445,6 +486,50 @@ class DeploymentBoundaryTests(unittest.TestCase):
             self.assertEqual(snapshot(held), before)
             for relative, copied in copy_identities.items():
                 self.assertTrue(os.path.samestat((backup / relative).stat(), copied))
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows package backup ACLs")
+    def test_windows_followup_requires_private_custody_at_acceptance(self):
+        from sbtd_migration_files import replacement_custody_path
+        from tests.test_sbtd_retirement import native_file_acl
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            with _signed_followup(retirement_fixture_root(directory)) as (built, manifest, applied):
+                output = manifest.with_name("deployment.json")
+                retry_path = output.with_name("retry.json")
+                options = {"mode": "init", "roots": built["roots"], "hooks_authorized": False}
+                context = deployment.load_deployment_context(manifest, applied, output, previous_path=None, **options)
+                deployed, code = deployment.execute_migration_deployment(context)
+                self.assertEqual((code, deployed["status"]), (0, "succeeded"), deployed)
+                verified, code = verify_migration(manifest, applied, output)
+                self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+                retry = deployment.load_deployment_context(manifest, applied, retry_path, previous_path=output, **options)
+
+                target = built["launcher"].parents[1]
+                operation = next(op for op in context.manifest["payload"]["shared_operations"] if op["target"] == str(target))
+                row, = (row for row in deployed["operationResults"] if row["resource_id"] == operation["resource_id"])
+                backup = Path(row["backup_ref"]["path"])
+                held = replacement_custody_path(backup)
+                member = backup / built["launcher"].relative_to(target)
+                locator = held.parent / "binding.json"
+                receipt_raw, binding_raw = output.read_bytes(), locator.read_bytes()
+                original_acl = native_file_acl(member)
+                widened_acl = native_file_acl(member, world_rights="ReadAttributes")
+                self.assertNotEqual(widened_acl, original_acl)
+
+                with self.assertRaises(contracts.ContractError) as refused:
+                    verify_migration(manifest, applied, output)
+                self.assertEqual(refused.exception.code, "privacy-unproven")
+                refused, code = deployment.execute_migration_deployment(retry)
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertIsNone(refused["deploymentEvidence"])
+                self.assertFalse(retry_path.exists())
+                self.assertEqual(output.read_bytes(), receipt_raw)
+                self.assertEqual(locator.read_bytes(), binding_raw)
+                self.assertEqual(snapshot(backup), row["before"])
+                self.assertEqual(snapshot(held), row["before"])
+                self.assertEqual(snapshot(target), row["after"])
+                self.assertEqual(native_file_acl(member), widened_acl)
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows package backup ACLs")
     def test_windows_bound_deployment_refuses_unproven_package_backup(self):

@@ -85,7 +85,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
@@ -134,7 +134,7 @@ __all__ = [
 ]
 
 # Upgrade and upgrade recovery require the final native original/backup guards.
-INSTALLER_WRITE_CONTRACT = 2
+INSTALLER_WRITE_CONTRACT = 3
 
 PLAN_SCHEMA = "upgrade-plan"
 RECEIPT_SCHEMA = "upgrade-receipt"
@@ -184,6 +184,7 @@ _STEP_RESULT_TOKENS = (
     "pending",
 )
 _COMPLETED_TOKENS = ("succeeded", "reconciled", "skipped-complete")
+_DISPOSAL_UNVERIFIED = "retirement-disposal-unverified"
 
 
 def _fail(code: str, message: str, *, exit_code: int = 2) -> NoReturn:
@@ -1207,6 +1208,7 @@ def _rederive_upgrade(
 def _require_upgrade_withdrawal_clear(
     payload: Mapping[str, Any], resource: Mapping[str, Any], vault: Path,
     results: Sequence[Mapping[str, Any]],
+    *, after_withdrawal: bool = False,
 ) -> None:
     scope = payload["scope"]
     # Completed retirements may have removed the only observation binding a
@@ -1217,13 +1219,13 @@ def _require_upgrade_withdrawal_clear(
     }
     _, disclosure, config_paths = _derive_retirement(scope, (resource,), vault, originals)
     if not _same_retirement(payload, disclosure, completed_paths=set(originals)):
-        _fail("plan-stale", "retirement disclosure changed before withdrawing the Skill")
+        _fail("plan-stale", "retirement disclosure changed before withdrawing or publishing the Skill")
     _preflight_read_only_targets((resource,), scope, config_paths, disclosure, payload.get("graftRetirement", {}))
     from sbtd_launcher_retirement import require_launcher_retirements
 
     require_launcher_retirements(
         payload.get("graftRetirement", {}).get("launcher_bindings", []),
-        target=Path(resource["target"]), environ=os.environ,
+        target=Path(resource["target"]), environ=os.environ, after_withdrawal=after_withdrawal,
     )
 
 
@@ -1419,6 +1421,10 @@ def _upgrade_commit_path(intent_path: Path) -> Path:
     return intent_path.with_name(f"commit-{intent_path.name}")
 
 
+def _upgrade_pre_disposal_path(intent_path: Path) -> Path:
+    return intent_path.with_name(f"pre-disposal-{intent_path.name}")
+
+
 def _upgrade_object_identity(info: os.stat_result | None) -> str | None:
     return _digest([info.st_dev, info.st_ino, info.st_ctime_ns]) if info is not None and info.st_ino else None
 
@@ -1429,13 +1435,24 @@ def _read_upgrade_commit(
 ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     if "attempt_id" not in row:
         return None
-    path = _upgrade_commit_path(_upgrade_intent_path(vault, plan_id, row))
-    if _lstat(path) is None:
-        return None
+    intent_path = _upgrade_intent_path(vault, plan_id, row)
+    path = _upgrade_commit_path(intent_path)
+    final = _lstat(path) is not None
+    if not final:
+        if row["kind"] != "retirement" or not (
+            row["result"] == "pending" or row["result"] == "failed" and row.get("reason") == _DISPOSAL_UNVERIFIED
+        ):
+            return None
+        path = _upgrade_pre_disposal_path(intent_path)
+        if _lstat(path) is None:
+            return None
     require_private_directory(path.parent)
-    if os.name == "nt":
-        _assert_private_upgrade_original(path)
-    proof = _load_document_file(path)
+    if not final and sys.platform == "darwin":
+        proof = _strict_loads(read_file(path, darwin_private_root=vault))
+    else:
+        if os.name == "nt":
+            _assert_private_upgrade_original(path)
+        proof = _load_document_file(path)
     if (
         set(proof) - {"schema_version", "intent_id", "identity", "created_parents", "disposal_failure"}
         or type(proof.get("schema_version")) is not int or proof["schema_version"] != 1
@@ -1464,7 +1481,11 @@ def _read_upgrade_commit(
     ):
         _fail("intent-mismatch", "an upgrade publication has invalid created parents")
     failure = proof.get("disposal_failure")
-    if failure is not None:
+    if not final:
+        if failure is not None:
+            _fail("intent-mismatch", "a pre-disposal publication cannot prove final disposal")
+        failure = {"resource_id": row["id"], "code": _DISPOSAL_UNVERIFIED}
+    elif failure is not None:
         failure = _expect_mapping(failure, "upgrade disposal failure")
         if (
             failure.get("resource_id") != row["id"] or not isinstance(failure.get("code"), str)
@@ -2416,6 +2437,8 @@ def _apply_upgrade_local(
                 )
             else:
                 _save_once(intent_path, intent_document, vault)
+            if resource["kind"] == "retirement" and (os.name == "nt" or resource["details"]["action"] == "remove-file"):
+                action["retirement_intent"] = (intent_document, intent_path, vault)
             try:
                 created_parents = _ensure_parent_directories(Path(resource["target"]))
                 action["created_parents"] = created_parents
@@ -2423,6 +2446,8 @@ def _apply_upgrade_local(
                 before_withdrawal = None
                 if resource["kind"] == "skill" and action["mechanical_before"]["type"] == "directory":
                     before_withdrawal = partial(_require_upgrade_withdrawal_clear, payload, fresh, vault, results)
+                    if "replacement_backup" in action:
+                        action["before_package_publish"] = partial(before_withdrawal, after_withdrawal=True)
                 _write_resource(
                     resource,
                     fresh,
@@ -3179,6 +3204,45 @@ def _check_windows_retirement_original(
             _fail("privacy-unproven", "the retained Windows original or ACL sidecar is no longer private")
 
 
+@contextmanager
+def _hold_upgrade_retirement_publication(
+    mutation: Mapping[str, Any], check_original: Callable[[], None],
+) -> Iterator[Callable[[], None]]:
+    """Persist the native write witness before any guarded retirement disposal."""
+    from sbtd_migration_files import _hold_private_windows_evidence
+
+    intent_document, intent_path, vault = mutation["retirement_intent"]
+    intent = intent_document["payload"]
+    path = _upgrade_pre_disposal_path(intent_path)
+    proof = {
+        "schema_version": 1, "intent_id": _digest(intent),
+        "identity": _digest(mutation["published"]), "created_parents": mutation["created_parents"],
+    }
+    save_document(path, proof, private_root=vault, darwin_acl=True)
+    original = Path(mutation["backup_ref"]["path"])
+    evidence = (intent_path, path, original)
+    native = nullcontext()
+    if os.name == "nt":
+        evidence += (_acl_sidecar(original),)
+        native = _hold_private_windows_evidence(vault, evidence)
+    identities = tuple(_lstat(_canonical(member)) for member in evidence)
+    if any(observed is None for observed in identities):
+        _fail("preservation-failed", "upgrade retirement evidence disappeared before disposal", exit_code=3)
+    with native as native_recheck:
+        check_original()
+        for journal, document in ((intent_path, intent_document), (path, proof)):
+            if read_file(journal, darwin_private_root=vault) != canonical_json_bytes(document):
+                _fail("intent-mismatch", "upgrade retirement publication or intent changed before disposal")
+
+        def recheck() -> None:
+            for member, observed in zip(evidence, identities):
+                _require_same_observation(observed, _lstat(_canonical(member)))
+            if native_recheck is not None:
+                native_recheck()
+
+        yield recheck
+
+
 def _removed_graft_operation(resource: Mapping[str, Any]) -> bool:
     if resource.get("kind") not in {"mcp", "shell"}:
         return False
@@ -3279,6 +3343,18 @@ def _write_resource(
             guard["before_cutover"] = mutation["preserve_linux_original"]
         elif _DARWIN_PROVENANCE in permissions:
             guard["before_cutover"] = mutation["preserve_darwin_retirement"]
+        if "retirement_intent" in mutation:
+            intent_document, intent_path, vault = mutation["retirement_intent"]
+            check_original = guard.get("before_cutover") or partial(_check_retirement_original, backup_ref, vault, permissions)
+
+            def check_cutover() -> None:
+                check_original()
+                _require_saved(intent_path, intent_document)
+
+            guard.update(
+                before_cutover=check_cutover,
+                before_dispose=partial(_hold_upgrade_retirement_publication, mutation, check_original),
+            )
         if sealed["details"].get("action") == "remove-file":
             mutation["mutation_started"] = True
             remove_reference(
@@ -3350,6 +3426,7 @@ def _install_verified_payload(
         backup_ref=backup_ref,
         replacement_backup=mutation.get("replacement_backup"),
         before_withdrawal=before_withdrawal,
+        before_publish=mutation.get("before_package_publish"),
         on_commit=lambda observation: mutation.update(published=observation),
     )
 

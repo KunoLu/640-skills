@@ -756,14 +756,29 @@ class RetirementProofTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), raw)
 
     def test_receipt_save_failure_retains_a_measured_completion_for_rollback(self):
+        actions = ("remove-file", "edit") if os.name == "nt" else ("remove-file",)
+        for action in actions:
+            with self.subTest(action=action):
+                self._assert_receipt_save_failure_keeps_original(action)
+
+    def _assert_receipt_save_failure_keeps_original(self, action):
         config = self.home / "mcp.json"
-        raw = self._write(config, {"mcpServers": {"sbtd-graft": self._server(self._global())}}, omp_output=True)
+        previous = self.vault / "previous.json"
+        if action == "edit":
+            self._write(previous, {"theme": "dark"}, omp_output=True)
+        before = snapshot(previous)
+        raw = self._write(config, {
+            **({"theme": "dark"} if action == "edit" else {}),
+            "mcpServers": {"sbtd-graft": self._server(self._global())},
+        }, omp_output=True)
         evidence = self._evidence(_result(
-            str(config), "json", "graft-omp-mcp", {"type": "absent", "checksum": None}, snapshot(config),
+            str(config), "json", "graft-omp-mcp", before, snapshot(config),
+            {"path": str(previous), "state": before} if action == "edit" else None,
         ))
         report = inspect_retirement(selections=self._select(config), evidence=evidence)
         (candidate,) = render_candidates(report, purpose="reset")["candidates"]
-        execution = self._execution(candidate, "retirement")
+        self.assertEqual(candidate["action"], action)
+        execution = self._execution(candidate, action)
         backup = backup_candidate(candidate, destination=execution["backup_path"], vault=self.vault)
         original = config.lstat()
         receipt = execution["receipt_path"]
@@ -771,34 +786,33 @@ class RetirementProofTests(unittest.TestCase):
 
         def persist(path, document, **kwargs):
             if path == receipt:
-                self.assertFalse(config.exists())
+                self.assertEqual(config.exists(), action == "edit")
                 raise OSError("injected receipt write failure")
             if path == intent:
                 self.assertEqual(config.read_bytes(), raw)
             return save_document(path, document, **kwargs)
 
         with patch("sbtd_migration_files.save_document", side_effect=persist):
-            if os.name == "nt":
-                with self.assertRaises(ContractError) as refused:
-                    apply_candidate(candidate, **execution)
-                outcome = refused.exception.details["retirement_outcome"]
-                retained, = refused.exception.retained_refs
-                held = Path(retained["path"])
-                self.assertEqual(held.read_bytes(), raw)
-                self.assertTrue(os.path.samestat(original, held.lstat()))
-            else:
-                outcome = apply_candidate(candidate, **execution)
+            with self.assertRaises(ContractError) as refused:
+                apply_candidate(candidate, **execution)
+        outcome = refused.exception.details["retirement_outcome"]
+        retained, = refused.exception.retained_refs
+        held = Path(retained["path"])
+        self.assertEqual(held.read_bytes(), raw)
+        self.assertTrue(os.path.samestat(original, held.lstat()))
         self.assertEqual((outcome["writes"], outcome["receipt_path"]), (1, None))
         self.assertEqual(outcome["backup_ref"], backup)
-        self.assertFalse(config.exists())
+        self.assertEqual(snapshot(config), candidate["desired"])
         intended = json.loads(intent.read_bytes())["payload"]["transition"]
         self.assertEqual(intended["plan_id"], execution["plan_id"])
         self.assertEqual(intended["backup_ref"], backup)
         self.assertEqual(intended["mode_before"], candidate["mode"])
-        self.assertEqual(intended["after"], {"type": "absent", "checksum": None})
+        self.assertEqual(intended["after"], candidate["desired"])
         if os.name == "nt":
             self.assertEqual(intended["windows_acl_digest"], candidate["windows_acl_digest"])
-            self.assertIsNone(intended["windows_acl_digest_after"])
+            self.assertEqual(
+                intended["windows_acl_digest_after"], candidate["windows_acl_digest"] if action == "edit" else None,
+            )
         elif os.name == "posix":
             self.assertEqual(intended["posix_owner"], [original.st_uid, original.st_gid])
             self.assertIsNone(intended["posix_owner_after"])
@@ -812,13 +826,16 @@ class RetirementProofTests(unittest.TestCase):
         self.assertEqual((skipped["result"], skipped["writes"]), ("skipped-complete", 0))
         restore = {
             "scope": config.parent, "vault": self.vault, "target": config, "backup_path": execution["backup_path"],
-            "expected": {"type": "absent", "checksum": None, "mode": None},
+            "expected": {
+                **candidate["desired"], "mode": candidate["mode"] if action == "edit" else None,
+                **({"windows_acl_digest": candidate["windows_acl_digest"]} if action == "edit" else {}),
+            },
             "retirement_completion": completion,
         }
         with self.assertRaises(ContractError) as wrong_plan:
             restore_candidate(receipt, **restore, plan_id=_sha(b"different plan"))
         self.assertEqual(wrong_plan.exception.code, "binding-violation")
-        self.assertFalse(config.exists())
+        self.assertEqual(snapshot(config), candidate["desired"])
         restore_candidate(receipt, **restore, plan_id=execution["plan_id"])
         self.assertEqual(config.read_bytes(), raw)
         self.assertEqual(_mode(config), candidate["mode"])
@@ -1011,6 +1028,54 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 self.assertTrue(dacl.startswith("P") and dacl[dacl.index("("):] == owner_ace,
                                 "artifact was not protected with only the fixture owner's ACE")
         self.assertEqual(apply_candidate(candidate, **execution)["result"], "skipped-complete")
+
+    @unittest.skipUnless(os.name == "nt", "Windows native evidence handles")
+    def test_windows_retirement_keeps_original_when_disposal_evidence_changes(self):
+        import sbtd_migration_files as files
+        import sbtd_retirement_permissions as native
+
+        read_original = files._require_windows_original
+        read_stamp = native._basic_information
+        for artifact in ("backup", "sidecar", "intent", "completion"):
+            with self.subTest(artifact=artifact):
+                config, raw, candidate, execution, _ = self._windows_private_artifact_fixture(f"late-{artifact}")
+                backup, receipt = execution["backup_path"], execution["receipt_path"]
+                backup_candidate(candidate, destination=backup, vault=self.vault)
+                original = config.lstat()
+                artifact_path = {
+                    "backup": backup, "sidecar": backup.with_suffix(".windows-acl"),
+                    "intent": receipt.with_suffix(".json.intent"), "completion": receipt,
+                }[artifact]
+                late = False
+                changed = []
+
+                def measure_live(*args):
+                    nonlocal late
+                    read_original(*args)
+                    late = receipt.is_file()
+
+                def observe_stamp(handle):
+                    info = read_stamp(handle)
+                    if late and native._file_identity(handle) == native.file_identity(artifact_path):
+                        # Simulate a change signal without modifying the fixture DACL or bytes.
+                        info.ChangeTime += 1
+                        changed.append(True)
+                    return info
+
+                with (
+                    patch.object(files, "_require_windows_original", side_effect=measure_live),
+                    patch.object(native, "_basic_information", side_effect=observe_stamp),
+                    self.assertRaises(ContractError) as refused,
+                ):
+                    apply_candidate(candidate, **execution)
+                self.assertTrue(changed)
+                outcome = refused.exception.details["retirement_outcome"]
+                self.assertEqual((outcome["writes"], outcome["receipt_path"]), (1, str(receipt)))
+                self.assertFalse(config.exists())
+                retained, = refused.exception.retained_refs
+                held = Path(retained["path"])
+                self.assertTrue(os.path.samestat(original, held.lstat()))
+                self.assertEqual((held.read_bytes(), backup.read_bytes()), (raw, raw))
 
     @unittest.skipUnless(os.name == "nt", "Windows ACL semantics")
     def test_windows_retirement_refuses_unproved_artifact_without_writing_bytes(self):

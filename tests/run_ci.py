@@ -25,6 +25,14 @@ MACOS_MODULES = UPGRADE_MODULES + (
     "test_rc3_installer_boundaries",
 )
 BOUND_SCOPE_CASES = (
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_followup_refuses_unavailable_predecessor_after_registration_discovery",
+    "test_sbtd_upgrade_engine.UpgradeEngineTests.test_launcher_upgrade_rechecks_selected_configs_after_withdrawal",
+    "test_sbtd_upgrade_engine.UpgradeEngineTests.test_upgrade_retirement_persists_publication_before_disposing_original",
+    "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_cumulative_retirement_carries_earlier_witness_during_retry",
+    "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_retirement_refuses_publication_without_saved_intent",
+    "test_global_mcp_installation.GlobalRetirementTests.test_init_refuses_skill_repair_with_unproved_omp_startup_scope",
+    "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_restores_exact_original_on_publication_read_failure",
+    "test_onboard_caveman_maintenance.CavemanMaintenanceTests.test_first_run_omp_optional_caveman_uses_only_the_bound_skills_root",
     "test_sbtd_migration_history_regressions.HandoffIgnoreReplayTests.test_inherited_ignore_case_requires_protection_in_both_modes",
     "test_sbtd_handoff.HandoffTests.test_ambiguous_ignore_case_never_authorizes_a_private_handoff",
     "test_sbtd_upgrade_engine.UpgradeEngineTests.test_launcher_replacement_keeps_recoverable_native_original",
@@ -151,6 +159,11 @@ MACOS_CASES = (
 )
 
 WINDOWS_CASES = (
+    "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",
+    "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_composed_retirement_keeps_original_without_durable_completion",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_followup_requires_private_custody_at_acceptance",
+    "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_recovery_keeps_failed_copy_outside_checkout",
+    "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_direct_cleanup_rechecks_bound_descendants_at_withdrawal",
     "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_bound_deployment_creates_private_package_backup",
     "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_bound_deployment_refuses_unproven_package_backup",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_direct_cleanup_keeps_intact_tree_when_original_evidence_is_lost",
@@ -448,6 +461,7 @@ def required_native_cases(target, identities):
             case_sensitive,
             *BOUND_SCOPE_CASES,
             *POSIX_CUTOVER_CASES,
+            "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_linux_vendor_refuses_saved_content_during_final_mode_check",
             "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_followup_rechecks_recorded_omp_profile_and_selected_codex_hooks",
             "test_global_mcp_installation.GlobalRetirementTests.test_upgrade_holds_exact_retirement_locks_through_withdrawal_and_receipt",
             "test_sbtd_migration_rc3_graft.HistoricalFollowupTests.test_signed_followup_rechecks_the_bound_omp_profile_not_only_active_omp",

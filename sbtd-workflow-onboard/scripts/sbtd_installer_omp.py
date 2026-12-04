@@ -10,7 +10,7 @@ import os
 import secrets
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import cache, partial
@@ -24,7 +24,7 @@ from sbtd_migration_files import _entry_at, _is_reparse, _lstat, _search_directo
 from sbtd_project import TaskDataError, open_regular_file
 
 
-INSTALLER_OMP_WRITE_CONTRACT = 3
+INSTALLER_OMP_WRITE_CONTRACT = 4
 _WINDOWS_TRAVERSE = 0x0020
 
 
@@ -72,11 +72,11 @@ def resolve_destination(target: Path) -> Path:
     return physical / target.relative_to(prefix)
 
 
-def destination_identity(path: Path) -> list[list[int] | None]:
-    """Seal the physical directory chain, including where absence starts."""
+def destination_identity(path: Path, *, directory: bool = False) -> list[list[int] | None]:
+    """Seal the physical chain, including where absence starts."""
     return [
         *(_identity(_lstat(parent), directory=True) for parent in reversed(path.parents)),
-        _identity(_lstat(path), directory=False),
+        _identity(_lstat(path), directory=directory),
     ]
 
 
@@ -90,6 +90,7 @@ class RulesMirrorPlan:
     action: str
     agents_target: str
     skills_root: str
+    skills_identities: list[list[int] | None] | None = None
     _setup_directories: dict[Path, list[int]] = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
@@ -99,6 +100,7 @@ class RulesMirrorPlan:
     def token(self) -> str:
         return _encode_binding([
             self.target, self.physical, self.identities, self.action, self.agents_target, self.skills_root,
+            self.skills_identities,
         ])
 
     def require_scope(self, action: str, agents_target: Path, skills_root: Path) -> None:
@@ -139,6 +141,26 @@ class RulesMirrorPlan:
             if len(parent.parts) == len(path.parts) and _identity(_lstat(parent), directory=True) == identity:
                 self.identities[len(parent.parts) - 1] = identity
                 break
+
+    def bind_setup_skills(self) -> None:
+        root = Path(self.skills_root)
+        if not self.covers_setup_target(root):
+            return
+        # The setup writer can attest only directories it already pinned.
+        approved = dict(zip(reversed(Path(self.physical).parents), self.identities[:-1], strict=True))
+        approved.update(self._setup_directories)
+        identities = [approved.get(path) for path in (*reversed(root.parents), root)]
+        if any(identity is None for identity in identities):
+            raise RulesScopeChanged
+        self.skills_identities = identities
+        self.require_skills_root(root)
+
+    def require_skills_root(self, root: Path) -> None:
+        if (
+            str(root) != self.skills_root or self.skills_identities is None
+            or destination_identity(root, directory=True) != self.skills_identities
+        ):
+            raise RulesScopeChanged
 
     def publish_setup(
         self, target: Path, prepare: Callable[[Path], None], authorize: Callable[[], None], *, directory: bool,
@@ -203,6 +225,45 @@ class RulesMirrorPlan:
             if published:
                 raise RulesScopeChanged(published=True) from error
             raise
+
+    def publish_optional_skills(
+        self, root: Path, names: Sequence[str], prepare: Callable[[Path], None],
+        authorize: Callable[[Path], None], verify: Callable[[Path], None], verify_family: Callable[[Path], None],
+    ) -> None:
+        """Only create missing Skill names in the original first-run Skills root."""
+        self.require_skills_root(root)
+        assert self.skills_identities is not None
+        with ExitStack() as stack:
+            descriptors, _ = _pin_parent(root / names[0], self.skills_identities, stack)
+            parent = descriptors[-1]
+            anchor = root if os.name == "nt" else self._setup_root.parent
+            workspace = _setup_workspace(anchor, descriptors[len(anchor.parts) - 1], stack)
+            prepare(workspace.path)
+            published: dict[Path, list[int]] = {}
+            try:
+                for name in names:
+                    target = root / name
+                    authorize(target)
+                    self.require_skills_root(root)
+                    workspace.require_current()
+                    published[target] = workspace.publish(workspace.path / name, target, parent, directory=True)
+                    self.require_skills_root(root)
+                    verify(target)
+                verify_family(root)
+                self.require_skills_root(root)
+            except (ContractError, OSError, RuntimeError, ValueError) as error:
+                try:
+                    for target, identity in reversed(published.items()):
+                        self.require_skills_root(root)
+                        verify(target)
+                        self.require_skills_root(root)
+                        workspace.require_current()
+                        workspace.retract_directory(target, parent, identity)
+                except (ContractError, OSError, RuntimeError, ValueError) as restore_error:
+                    raise RulesScopeChanged(published=True) from restore_error
+                if isinstance(error, (DestinationChanged, FileExistsError)):
+                    raise RulesScopeChanged from error
+                raise
 
 
 def verify_file(fd: int, expected: list[int] | None) -> None:
@@ -417,6 +478,19 @@ class _SetupWorkspace:
             raise DestinationChanged
         _rename_posix_parent(self.descriptor, parent, target.name)
         return identity
+
+    def retract_directory(self, target: Path, parent: int, identity: list[int]) -> None:
+        if os.name == "nt":
+            from sbtd_retirement_permissions import _DELETE, _file, _rename_handle
+
+            with _file(target, _DELETE, share=3, directory=True) as (handle, descriptor):
+                if _identity(os.fstat(descriptor), directory=True) != identity:
+                    raise DestinationChanged
+                _rename_handle(handle, self.path / target.name)
+        else:
+            if _identity(_entry_at(parent, target.name), directory=True) != identity:
+                raise DestinationChanged
+            _rename_posix_parent(parent, self.descriptor, target.name)
 
 
 def _setup_workspace(anchor: Path, parent: int, stack: ExitStack) -> _SetupWorkspace:

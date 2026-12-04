@@ -65,6 +65,8 @@ from sbtd_migration_files import (
     snapshot,
 )
 
+INSTALLER_WRITE_CONTRACT = 3
+
 TRELLIS_PACKAGE_NAME = "@mindfoldhq/trellis"
 SUPPORTED_TRELLIS_VERSIONS = ("0.6.17",)
 TRELLIS_DIR = ".trellis"
@@ -1078,6 +1080,7 @@ def execute_trellis_uninstall(
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     before_execute: Callable[[], None] | None = None,
+    before_launch: Callable[[], None] | None = None,
     verify_darwin_footprint: Callable[[], _DarwinCutoverObservation | None] | None = None,
     identity_paths: frozenset[str] = frozenset(),
     windows_transition: _WindowsTransitionOriginal | None = None,
@@ -1096,8 +1099,9 @@ def execute_trellis_uninstall(
     original with ``verify_darwin_footprint``. The caller's read-only authority
     guard runs before and after the final planner replay and its footprint scan.
     Native paths then recheck their bound live and backup observations.
-    None of these checks make the vendor process atomic
-    with respect to other project writers.
+    ``before_launch`` refreshes bound caller observations after these checks
+    and skipped-path validation. Refusal propagates without starting the vendor.
+    None of these checks make the vendor process atomic with other project writers.
     Darwin callers with a nested ``backup_root`` bind it to their actual
     vault with ``darwin_private_root``. The backup layout is unchanged.
     Failures after launch are measured (``failed`` when nothing changed,
@@ -1120,7 +1124,7 @@ def execute_trellis_uninstall(
     resource_paths = [_bound_resource_path(checked, resource) for resource in resources]
     native_original = None
     if windows_transition is not None:
-        if os.name != "nt" or before_execute is None or payload["status"] != "ready":
+        if os.name != "nt" or before_execute is None or before_launch is None or payload["status"] != "ready":
             _fail("scope-conflict", "native original reuse requires a guarded Windows vendor cleanup")
         native_original = _bound_windows_transition_original(windows_transition, checked, Path(backup_root), payload)
     if identity_paths and (os.name != "posix" or not identity_paths <= {
@@ -1259,6 +1263,8 @@ def execute_trellis_uninstall(
         recheck_native_original()
         recheck_native_live()
     check_skipped_paths()
+    if before_launch is not None:
+        before_launch()
     outcome["command"] = command
     outcome["backups"] = {"root": str(backup_dir if native_original is None else base), "refs": backup_refs}
     exit_code: int | None = None

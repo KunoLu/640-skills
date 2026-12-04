@@ -28,6 +28,9 @@ from sbtd_migration_files import (
 from sbtd_upgrade_paths import path_contains, paths_overlap
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
 
+INSTALLER_WRITE_CONTRACT = 3
+
+
 def _skill_seal(value: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
@@ -148,7 +151,7 @@ def _windows_skill_observation(path: Path, before: os.stat_result) -> tuple[dict
     return state, security
 
 
-def confirmed_skill_state(path: Path) -> tuple[dict[str, Any], str | None]:
+def confirmed_skill_state(path: Path, *, relocating: bool = False) -> tuple[dict[str, Any], str | None]:
     """Observe native identity and access, without claiming backup or replay eligibility."""
     path = _canonical(path)
     before = _lstat(path)
@@ -160,6 +163,9 @@ def confirmed_skill_state(path: Path) -> tuple[dict[str, Any], str | None]:
         _windows_skill_observation(path, before) if os.name == "nt" else _posix_skill_observation(path, before)
     )
     _require_same_observation(before, _lstat(_canonical(path)))
+    if relocating:
+        # A same-parent rename can change the root ctime, not its access policy or descendants.
+        security["."][1 if os.name == "nt" else 5] = None
     return state, _skill_seal(security)
 
 
@@ -197,6 +203,7 @@ def _private_path(value: str | None) -> Path | None:
 def _observe_registrations(
     selections, *, home, environ, replacing_launcher, observation_roots=None,
     mutating_directories=False, allow_unknown_omp_settings=False, watch_missing=False,
+    destructive_setup=False,
 ):
     from sbtd_upgrade_hosts import _merge_registration_contexts, _registration_observations, _same_file_entry
 
@@ -211,12 +218,22 @@ def _observe_registrations(
         require_fixed_omp_agent_directory(environ)
     primary = next((Path(row["path"]) for row in selections["configs"]
                     if row["role"] == "omp-mcp"), None)
+    projects = [Path(root) for root in roots]
+    static_omp = host == "omp" and destructive_setup and not replacing_launcher
+    if static_omp:
+        from sbtd_upgrade_hosts import _require_static_omp_session
+
+        if home is None or primary is None:
+            raise ContractError("scope-conflict", "the selected OMP startup scope is not proven")
+        _require_static_omp_session(primary, projects, home, environ)
     configs, paths = _registration_observations(
-        host, primary, [Path(root) for root in roots], home=home, environ=environ,
+        host, primary, projects, home=home, environ=environ,
         replacing_launcher=replacing_launcher,
         allow_unknown_omp_settings=allow_unknown_omp_settings,
         watch_missing=watch_missing,
     )
+    if static_omp:
+        _require_static_omp_session(primary, projects, home, environ)
     explicit = [{f"{host}_cwds": roots, **row} for row in selections["configs"]]
     observed = []
     for row in configs:
@@ -242,16 +259,18 @@ def _configured_names(host, configs):
             yield str(Path(path).with_name(".mcp.json"))
 
 
-def _registration_paths(scope, *, home, environ, replacing_launcher=False) -> set[str]:
+def _registration_paths(scope, *, home, environ, replacing_launcher=False, destructive_setup=False) -> set[str]:
     _, _, watched = _observe_registrations(
         scope, home=home, environ=environ, replacing_launcher=replacing_launcher,
-        mutating_directories=True, watch_missing=True,
+        mutating_directories=True, watch_missing=True, destructive_setup=destructive_setup,
     )
     watched.update(_configured_names(scope["host"], scope["configs"]))
     return watched
 
 
-def _observation_domain_paths(domains, *, projects, home, environ, rootless_codex_init=False) -> set[str]:
+def _observation_domain_paths(
+    domains, *, projects, home, environ, rootless_codex_init=False, destructive_setup=False,
+) -> set[str]:
     from sbtd_cleanup_legacy import _domain_paths
 
     watched: set[str] = set()
@@ -266,6 +285,7 @@ def _observation_domain_paths(domains, *, projects, home, environ, rootless_code
             configs = _domain_paths(host, home, environ)
         watched.update(_registration_paths(
             {"host": host, "configs": configs, "projects": projects}, home=home, environ=environ,
+            destructive_setup=destructive_setup,
         ))
     return watched
 
@@ -297,6 +317,7 @@ def _overlaps_observed(target: Path, physical: Path, observed: Path, observed_ph
 
 def require_setup_observation_domains_clear(
     *targets: Path, args, projects, home: Path, environ, bindings=(), rootless_codex_init=False,
+    destructive_setup=False,
 ) -> None:
     """Refresh only selected observation scopes; a protected name never grants write authority."""
     if not targets:
@@ -308,6 +329,7 @@ def require_setup_observation_domains_clear(
         projects = sorted(set(projects) | {str(rule.parent) for rule in bound_project_rules(bindings)})
     watched = _observation_domain_paths(
         domains, projects=projects, home=home, environ=environ, rootless_codex_init=rootless_codex_init,
+        destructive_setup=destructive_setup or ("omp" in domains and any(_lstat(target) is not None for target in targets)),
     )
     watched.update(_bound_observation_paths(bindings, environ=environ))
     if not watched:
@@ -335,6 +357,7 @@ def _launch_context(host, home, environ):
 def _onboard_retirement_view(
     selections, evidence, *, environ, home=None, purpose="reset", observation_roots=None,
     allow_unavailable_toml=False, watch_missing=False,
+    destructive_setup=False,
 ):
     from sbtd_cleanup_legacy import _home, _inspect_graft, _retirement
     from sbtd_upgrade_hosts import _has_live_launcher
@@ -352,6 +375,7 @@ def _onboard_retirement_view(
         ),
         mutating_directories=watch_missing or (purpose == "reset" and bool(selections.get("replacement_roots"))),
         watch_missing=watch_missing,
+        destructive_setup=destructive_setup,
     )
     selected = {**selections, "configs": explicit, **context}
     selected.pop("observation_roots", None)  # Inspection's projects remain the writable fence scope.
@@ -574,6 +598,9 @@ def preview(
             selections["observation_roots"] = list(map(str, selected_projects))
         if withdrawing:
             selections["replacement_roots"] = sorted(map(str, directories))
+        destructive_setup = watch_installation and (host == "omp" or "omp" in selected_domains) and any(
+            _lstat(target) is not None for target in (*directories, *(operations[i].target for i in write_targets))
+        )
         evidence = [{"kind": "descriptor", "path": str(descriptor)}] if descriptor else []
         purpose = action if action in {"reset", "check"} else "plan"
         report, render, observed_paths = _onboard_retirement_view(
@@ -581,6 +608,7 @@ def preview(
             observation_roots=list(map(str, selected_projects)),
             allow_unavailable_toml=action in {"check", "init"} and not withdrawing and not evidence,
             watch_missing=watch_installation,
+            destructive_setup=destructive_setup,
         )
         candidates = render["candidates"] if action == "reset" else []
         if candidates and not physical_projects and _physical_project_roots(args) != selected_projects:
@@ -596,6 +624,7 @@ def preview(
             watched.update(_observation_domain_paths(
                 (kind for kind in selected_domains if kind != host),
                 projects=list(map(str, selected_projects)), home=home, environ=environ,
+                destructive_setup=destructive_setup,
             ))
         watched.update(row["path"] for row in linked_configs)
         if menu_target is not None:

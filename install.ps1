@@ -611,6 +611,10 @@ function Install-MissingCaveman {
   # Existing payload repairs belong to guarded init/reset, not the wrapper.
   if ((Skill-ByName "caveman").maintenanceState -eq "missing") {
     if (Prompt-YesNo "caveman skill is missing. Install it as a user-level global skill?" "n") {
+      if ($script:OmpRulesPlan -and -not $DryRun) {
+        Invoke-InstallerStep omp_caveman (Join-Path $HOME ".omp/agent/mcp.json") @($Action, $script:OmpRulesPlan, "--yes")
+        return
+      }
       $args = @("--yes")
       if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
       Invoke-Onboard "install-caveman" $args
@@ -803,9 +807,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 3:
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 4:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
-name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
+name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")
@@ -827,6 +831,9 @@ raise SystemExit(handler(target, args))
     }
     if ($Kind -eq "omp_setup") {
       Stop-WithMessage "Onboard setup did not complete."
+    }
+    if ($Kind -eq "omp_caveman") {
+      Stop-WithMessage "Optional Caveman setup did not complete."
     }
     Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
   }

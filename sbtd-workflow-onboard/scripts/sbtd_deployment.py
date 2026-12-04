@@ -37,6 +37,8 @@ from sbtd_migration_files import (
     write_file,
 )
 
+INSTALLER_WRITE_CONTRACT = 3
+
 _PACKAGE = Path(__file__).resolve().parents[1]
 _ABSENT = {"type": "absent", "checksum": None}
 _LEGACY_KINDS = frozenset({"build-graft", "configure-graft"})
@@ -2175,6 +2177,7 @@ def save_deployment_evidence(
         _check_stage_backups,
         _require_reconciliation_provenance,
         _result_index,
+        runtime_versions,
     )
     from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement
 
@@ -2228,11 +2231,21 @@ def save_deployment_evidence(
     for reference in _no_touch_references_for_projects(context, project_roots):
         _check_reference(reference)
     with _lock_followup_retirement(payload):
-        _refresh_followup_retirement(manifest)
-        _require_deployment_inputs_unchanged(context)
+        predecessor_refs = _refresh_followup_retirement(manifest)
         _require_followup_retirement_open(payload)
         if succeeded:
             _require_published_followup_profile_clear(payload, results)
+            if os.name == "nt" and payload.get("followup") is not None:
+                _require_windows_deployment_custody(
+                    manifest, checked_results,
+                    current_producer=(
+                        evidence["payload"].get("reconciliation") is None
+                        or payload["tool_versions"] == runtime_versions()
+                    ),
+                )
+        _require_deployment_inputs_unchanged(context)
+        for reference in predecessor_refs:
+            _check_reference(reference)
         save_document(
             context.output_path, evidence, private_root=context.manifest_path.parent
         )
@@ -2490,6 +2503,51 @@ def _replacement_launcher_may_be_live(root: Path) -> bool:
     return _walk(root / LEGACY_LAUNCHER_RELATIVE) != "absent"
 
 
+def _replacement_package_target(operation: Mapping[str, Any], before: Mapping[str, Any]) -> Path | None:
+    if (
+        operation["phase"] == "deploy" and operation["change"]["kind"] == "copy-directory"
+        and before["type"] == "directory" and before != operation["change"]["source_ref"]["state"]
+    ):
+        target = Path(operation["target"])
+        if target.name == "sbtd-workflow-onboard":
+            return target
+    return None
+
+
+def _completed_package_replacements(
+    payload: Mapping[str, Any], results: Mapping[str, Mapping[str, Any]],
+) -> Iterator[tuple[Path, Mapping[str, Any]]]:
+    for operation in payload["shared_operations"]:
+        row = results.get(operation["resource_id"])
+        if row is not None and row["status"] == "succeeded":
+            if (target := _replacement_package_target(operation, row["before"])) is not None:
+                yield target, row
+
+
+def _require_windows_deployment_custody(
+    manifest: Mapping[str, Any], results: Mapping[str, Mapping[str, Any]], *, current_producer: bool,
+) -> None:
+    payload = manifest["payload"]
+    if os.name != "nt" or payload.get("followup") is None or legacy_graft_operations(payload):
+        return
+    from sbtd_migration_files import replacement_custody_path, require_windows_replacement_custody
+
+    vault = Path(payload["backup_root"])
+    for target, row in _completed_package_replacements(payload, results):
+        backup = row["backup_ref"]
+        path = Path(backup["path"])
+        # Older receipts without native evidence retain their original claim.
+        # If either custody holder exists, it is evidence to prove, not infer.
+        if not current_producer and all(
+            _lstat(_canonical(original.parent)) is None
+            for original in (replacement_custody_path(path), replacement_custody_path(path, local_target=target))
+        ):
+            continue
+        if path != vault / manifest["manifest_id"] / "deploy" / row["resource_id"]:
+            _fail("binding-violation", "the private package original is not this deployment's retained backup", 3)
+        require_windows_replacement_custody(backup, private_root=vault, target=target)
+
+
 def _require_published_followup_profile_clear(
     payload: Mapping[str, Any], results: Mapping[str, Mapping[str, Any]],
 ) -> None:
@@ -2500,15 +2558,7 @@ def _require_published_followup_profile_clear(
 
     replaced = []
     launcher_was_live = False
-    for op in payload["shared_operations"]:
-        target = Path(op["target"])
-        row = results.get(op["resource_id"])
-        if (
-            op["change"]["kind"] != "copy-directory" or target.name != "sbtd-workflow-onboard"
-            or row is None or row["status"] != "succeeded" or row["before"]["type"] != "directory"
-            or row["before"] == row["after"]
-        ):
-            continue
+    for target, row in _completed_package_replacements(payload, results):
         replaced.append(target)
         if not launcher_was_live:
             # A resumed or observed cutover has the exact pre-withdrawal tree.
@@ -2680,18 +2730,17 @@ def execute_migration_deployment(
     ]
     replacements = {
         target for operation in pending
-        if followup and operation["change"]["kind"] == "copy-directory"
-        and (target := Path(operation["target"])).name == "sbtd-workflow-onboard"
-        and context.expected_before[operation["resource_id"]]["type"] == "directory"
-        and context.expected_before[operation["resource_id"]] != operation["change"]["source_ref"]["state"]
+        if followup and (target := _replacement_package_target(
+            operation, context.expected_before[operation["resource_id"]],
+        )) is not None
     }
     _require_followup_launcher_dependencies_clear(payload, sorted(replacements, key=str))
     live_withdrawal = False
 
-    def require_publication_clear(replacement: Path | None = None) -> None:
-        if followup:
-            _refresh_followup_retirement(manifest)
-        else:
+    def require_publication_clear(replacement: Path | None = None, *, withdrawing: bool = False) -> None:
+        nonlocal live_withdrawal
+        predecessor_refs = _refresh_followup_retirement(manifest) if followup else ()
+        if not followup:
             require_retained_batch_trees(payload)
             _check_deployment_ignore_protection(payload)
             _check_source_backups(manifest)
@@ -2700,18 +2749,17 @@ def execute_migration_deployment(
         _require_current_omp_inputs(payload, {"apply": applied_results, "deploy": results})
         for reference in context.no_touch_refs:
             _check_reference(reference)
-        _require_deployment_inputs_unchanged(context)
         _require_followup_retirement_open(payload)
         if replacement is not None:
-            _require_followup_launcher_dependencies_clear(
-                payload, (replacement,), after_withdrawal=True, launcher_was_live=live_withdrawal,
+            observed_launcher = _require_followup_launcher_dependencies_clear(
+                payload, (replacement,), after_withdrawal=not withdrawing,
+                launcher_was_live=not withdrawing and live_withdrawal,
             )
-
-    def require_withdrawal_clear(target: Path) -> None:
-        nonlocal live_withdrawal
-        require_publication_clear()
-        if target in replacements:
-            live_withdrawal = _require_followup_launcher_dependencies_clear(payload, (target,))
+            if withdrawing:
+                live_withdrawal = observed_launcher
+        _require_deployment_inputs_unchanged(context)
+        for reference in predecessor_refs:
+            _check_reference(reference)
 
     applied_results = _result_index(context.applied)
     _check_project_smoke_eligibility(payload, applied_results)
@@ -2736,7 +2784,10 @@ def execute_migration_deployment(
                 private_root=vault,
                 backup_path=vault / manifest["manifest_id"] / "deploy" / resource,
                 before_publish=partial(require_publication_clear, target) if target in replacements else require_publication_clear,
-                before_withdrawal=partial(require_withdrawal_clear, target),
+                before_withdrawal=(
+                    partial(require_publication_clear, target, withdrawing=True)
+                    if target in replacements else require_publication_clear
+                ),
                 guard_replacement_backup=target in replacements,
             )
             if old is not None and old["backup_ref"] is not None:

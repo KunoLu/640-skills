@@ -4,11 +4,21 @@ import ast
 import sys
 from pathlib import Path
 
-# Require the selected writer and, for upgrade, its CLI and host adapters.
+# These are compatibility declarations, not authentication of untrusted code.
+_SHARED_WRITERS = (
+    "sbtd_migration_files.py", "sbtd_launcher_retirement.py", "sbtd_retirement.py", "sbtd_upgrade_hosts.py",
+)
+_CLEANUP_WRITERS = (*_SHARED_WRITERS, "sbtd_cleanup_legacy.py", "sbtd_trellis_uninstall.py")
+_MIGRATION_WRITERS = (
+    *_CLEANUP_WRITERS, "sbtd_migration.py", "sbtd_migration_plan.py", "sbtd_deployment.py",
+    "sbtd_migration_verify.py", "sbtd_windows_cleanup_tree.py",
+)
+_UPGRADE_WRITERS = (*_SHARED_WRITERS, "sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_probe_links.py")
 _WORKFLOW_VALIDATORS = {
-    "cleanup-legacy": ("sbtd_cleanup_legacy.py",),
-    "migration": ("sbtd_migration.py",),
-    "upgrade": ("sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_upgrade_hosts.py"),
+    "setup": (*_CLEANUP_WRITERS, "sbtd_onboard_retirement.py"),
+    "cleanup-legacy": _CLEANUP_WRITERS,
+    "migration": _MIGRATION_WRITERS,
+    "upgrade": _UPGRADE_WRITERS,
 }
 
 
@@ -35,7 +45,7 @@ def _selected_phase(options: list[str]) -> str | None:
     return phases[0] if len(phases) == 1 else None
 
 
-def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", version: int = 1) -> bool:
+def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", version: int = 3) -> bool:
     # Inspect the declaration before importing anything from the selected package.
     tree = ast.parse(script.read_bytes(), filename=str(script))
     return any(
@@ -52,7 +62,7 @@ def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", ve
 
 def _check_omp_contract(script: Path, writer: Path) -> bool:
     return script.parent == writer.parent and all(
-        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 3) for component in (script, writer)
+        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 4) for component in (script, writer)
     )
 
 
@@ -78,13 +88,13 @@ def main() -> int:
     if mode == "recovery":
         names = {option.partition("=")[0] for option in options}
         validators = (
-            ("sbtd_upgrade_cli.py", "sbtd_upgrade.py")
+            _UPGRADE_WRITERS
             if names & {"--upgrade-plan", "--upgrade-recovery-plan"}
-            else ("sbtd_recovery.py",)
+            else (*_MIGRATION_WRITERS, "sbtd_recovery.py")
         )
     try:
         compatible = _has_write_contract(script) and all(
-            _has_write_contract(script.with_name(name), version=2 if name == "sbtd_upgrade.py" else 1)
+            _has_write_contract(script.with_name(name))
             for name in validators
         )
     except (OSError, SyntaxError, ValueError):

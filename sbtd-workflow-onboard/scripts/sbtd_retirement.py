@@ -30,6 +30,7 @@ import stat
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from codecs import BOM_UTF8
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -44,6 +45,8 @@ from onboard_contracts import (
 )
 import sbtd_retirement_permissions as windows_permissions
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
+
+INSTALLER_WRITE_CONTRACT = 3
 
 REPORT_SCHEMA = "sbtd-retirement/1"
 RECEIPT_SCHEMA = "sbtd-retirement-receipt/1"
@@ -3981,6 +3984,70 @@ def _journal(
     return intent, completed, saved is not None
 
 
+def _retirement_backup_paths(binding: Mapping[str, Any]) -> tuple[Path, ...]:
+    backup = Path(binding["backup_ref"]["path"])
+    return (backup, backup.with_name(backup.name + ".windows-acl")) if os.name == "nt" else (backup,)
+
+
+def _retirement_guards(
+    intent: Mapping[str, Any], receipt: Path, vault: Path,
+    get_measured: Callable[[], Mapping[str, Any] | None],
+    *, backup_identities: tuple[list[int] | None, ...] | None = None,
+) -> dict[str, Any]:
+    """Bind the rollback evidence before commit and through held original disposal."""
+    from sbtd_migration_files import _hold_private_windows_evidence, require_private_directory
+
+    binding = intent["transition"]
+    target = Path(binding["target"])
+    backup_paths = _retirement_backup_paths(binding)
+    proof_paths = (_intent_path(receipt), *backup_paths)
+    if backup_identities is None:
+        backup_identities = tuple(_file_identity(path) for path in backup_paths)
+    proof_identities = (_file_identity(proof_paths[0]), *backup_identities)
+
+    @contextmanager
+    def hold(completion: Mapping[str, Any] | None) -> Iterator[Callable[[], None]]:
+        paths, identities = proof_paths, proof_identities
+        if completion is not None:
+            observed = _file_identity(receipt)
+            if observed is None:
+                _fail("retirement-interrupted", "the original cannot be disposed without a durable completion")
+            paths += (receipt,)
+            identities += (observed,)
+        native = _hold_private_windows_evidence(vault, paths) if os.name == "nt" else nullcontext()
+        with native as recheck_native:
+            require_private_directory(vault, darwin_acl=True)
+            _private_parents(backup_paths[0], vault)
+            _verified_backup(binding, vault, target)
+            current, completed, _saved = _journal(receipt, vault)
+            if not _same_value(current, intent) or not _same_value(completed, completion):
+                _fail("binding-violation", "the retirement journal changed before publication or original disposal")
+
+            def recheck() -> None:
+                if recheck_native is None:
+                    require_private_directory(vault, darwin_acl=True)
+                    _private_parents(backup_paths[0], vault)
+                    _private_parents(proof_paths[0], vault)
+                if any(value is None for value in identities) or tuple(_file_identity(path) for path in paths) != identities:
+                    _fail("state-conflict", "retirement intent, backup or completion changed during final proof")
+                if recheck_native is not None:
+                    recheck_native()
+
+            yield recheck
+
+    def before_cutover() -> None:
+        with hold(None) as recheck:
+            recheck()
+
+    def before_dispose():
+        measured = get_measured()
+        if measured is None:
+            _fail("retirement-interrupted", "the original cannot be disposed without a measured completion")
+        return hold(measured["completion_body"])
+
+    return {"before_cutover": before_cutover, "before_dispose": before_dispose}
+
+
 def _original_matches(target: Path, binding: Mapping[str, Any], identity: list[int] | None) -> bool:
     try:
         observed = _file_stat(target)
@@ -4095,12 +4162,8 @@ def apply_candidate(
         files["preflight_posix_permissions"](
             target, tuple(binding["posix_owner"]), int(binding["mode_before"], 8), **metadata_options,
         )
-    backup = Path(binding["backup_ref"]["path"])
+    original_proof = tuple(_file_identity(path) for path in _retirement_backup_paths(binding))
     intent_path = _intent_path(receipt)
-    proof_paths = (intent_path, backup)
-    if os.name == "nt":
-        proof_paths += (backup.with_name(backup.name + ".windows-acl"),)
-    original_proof = tuple(_file_identity(path) for path in proof_paths[1:])
     retained = _verified_backup(binding, vault, target)
     action, state, mode = (binding[key] for key in ("action", "before", "mode_before"))
     rendered = None if action == "remove-file" else render_candidate_bytes(files["read_file"](target, state), candidate, vault=vault)
@@ -4110,7 +4173,6 @@ def apply_candidate(
         files["save_document"](intent_path, intent_document, private_root=vault, darwin_acl=True)
         if not _same_value(_evidence_document(intent_path, vault), intent_document):
             _fail("binding-violation", "saved retirement intent differs from the sealed transition")
-    proof_identities = (_file_identity(intent_path), *original_proof)
 
     measured = None
 
@@ -4123,6 +4185,7 @@ def apply_candidate(
         measured = _save_retirement_completion(_completion_body(intent), receipt, vault, files["save_document"])
 
     try:
+        retirement_guards = _retirement_guards(intent, receipt, vault, lambda: measured, backup_identities=original_proof)
         if not _original_matches(target, binding, identity):
             _interrupted(receipt)
         native_options = _publication_guard(target, observed, mode, binding.get("windows_acl_digest"))
@@ -4134,28 +4197,7 @@ def apply_candidate(
             native_options.update(posix_owner=tuple(binding["posix_owner"]), on_commit=on_commit)
         if metadata_options:
             native_options.update(metadata_options)
-        if os.name == "nt" or sys.platform == "darwin" or sys.platform.startswith("linux"):
-            def recheck_retirement() -> None:
-                files["require_private_directory"](vault, darwin_acl=True)
-                if os.name != "nt":
-                    _private_parents(backup, vault)
-                _verified_backup(binding, vault, target)
-                expected_completion = (
-                    measured["completion_body"] if measured is not None and measured["receipt_path"] is not None else None
-                )
-                completion_identity = _file_identity(receipt) if expected_completion is not None else None
-                current, completion, saved = _journal(receipt, vault)
-                if not _same_value(current, intent) or not _same_value(completion, expected_completion):
-                    _fail("binding-violation", "the retirement journal changed before publication or original disposal")
-                if action == "remove-file" and os.name == "nt" and measured is not None and not saved:
-                    _fail("retirement-interrupted", "the Windows original cannot be disposed without a durable completion")
-                _private_parents(backup, vault)
-                if any(value is None for value in proof_identities) or tuple(
-                    _file_identity(path) for path in proof_paths
-                ) != proof_identities or (saved and (completion_identity is None or _file_identity(receipt) != completion_identity)):
-                    _fail("state-conflict", "retirement intent, backup or completion changed during final proof")
-
-            native_options["before_cutover"] = recheck_retirement
+        native_options.update(retirement_guards)
         if action == "remove-file":
             files["remove_reference"](target, state, scope=scope, on_commit=on_withdrawal, **native_options)
         else:

@@ -2068,6 +2068,75 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual((provider / "mcp.json").read_bytes(), raw)
         self.assertEqual(unselected.read_bytes(), b"inert unselected fixture\n")
 
+    def test_init_refuses_skill_repair_with_unproved_omp_startup_scope(self):
+        self.launcher.unlink()
+        target = self.launcher.parent.parent
+        config = target / "operator/mcp.json"
+        config.parent.mkdir()
+        original = b'{"mcpServers":{"keep":{"command":"fixture-tool"}}}\n'
+        config.write_bytes(original)
+        identity = target.lstat()
+        before = snapshot(target)
+        project = self.root / "selected"
+        project.mkdir()
+        dotenv = project / ".env.production.local"
+        marker = b"inert startup input; do not parse\n"
+        dotenv.write_bytes(marker)
+        rule = self.root / "global-AGENTS.md"
+        for domain in (("--platform", "omp"), ("--platform", "codex", "--retirement-domain", "omp")):
+            with self.subTest(domain=domain):
+                flags = (*domain, "--projects-root", str(project), "--global-agents-path", str(rule))
+                self.assertEqual(self.cli("plan", "--action", "init", *flags)[0], 2)
+                code, result = self.cli("init", "--yes", *flags)
+                self.assertEqual(code, 2, result)
+                self.assertEqual(snapshot(target), before)
+                self.assertTrue(os.path.samestat(identity, target.lstat()))
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual(dotenv.read_bytes(), marker)
+                self.assertFalse(rule.exists())
+                self.assertFalse((project / "AGENTS.md").exists())
+                self.assertFalse((self.skills / "diagnosing-bugs").exists())
+
+    def test_bundled_skill_restores_exact_original_on_publication_read_failure(self):
+        import onboard
+        import sbtd_onboard_retirement
+
+        self.launcher.unlink()
+        target = self.launcher.parent.parent
+        note = target / "operator-note.txt"
+        note.write_bytes(b"operator's original package data\n")
+        identity = target.lstat()
+        note_identity = note.lstat()
+        before = snapshot(target)
+        observe = sbtd_onboard_retirement.confirmed_skill_state
+        read_failed = False
+
+        def readback(path, **options):
+            nonlocal read_failed
+            if path == target and not read_failed and not os.path.samestat(identity, target.lstat()):
+                read_failed = True
+                raise OSError("fixture publication read failed")
+            return observe(path, **options)
+
+        argv = ["onboard.py", "init", "--yes", "--json", "--global-skills-dir", str(self.skills), "--platform", "codex"]
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", argv),
+            patch.object(sbtd_onboard_retirement, "confirmed_skill_state", side_effect=readback),
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(code, 3, result)
+        (failure,) = [row for row in result["operationResults"] if row["status"] == "failed"]
+        self.assertEqual(failure["target"], str(target))
+        self.assertIn("fixture publication read failed", failure["reason"])
+        self.assertTrue(os.path.samestat(identity, target.lstat()))
+        self.assertTrue(os.path.samestat(note_identity, note.lstat()))
+        self.assertEqual(note.lstat().st_mode, note_identity.st_mode)
+        self.assertEqual(snapshot(target), before)
+
     def test_init_rechecks_selected_observation_overlap_at_skill_withdrawal(self):
         import onboard
 
@@ -2303,7 +2372,7 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(config.read_bytes(), original)
         self.assertFalse((project / ".gitignore").exists())
 
-    def test_omp_reset_blocks_dynamic_sources_only_when_replacing_a_live_launcher(self):
+    def test_omp_reset_requires_static_startup_scope_for_skill_replacement(self):
         self.env.update(PI_CONFIG_DIR="nested/omp", OMP_PROFILE="work")
         config_root = self.home / "nested/omp"
         active = config_root / "profiles/work"
@@ -2327,10 +2396,21 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertFalse((agent / "mcp.json").exists())
                 self.assertFalse((project / ".gitignore").exists())
                 source.unlink()
+        # Without a live launcher, replacing an existing package still needs
+        # proven startup scope. A pure create has no original to withdraw.
         self.launcher.unlink()
+        target = self.launcher.parent.parent
+        before = snapshot(target)
+        identity = target.lstat()
         (self.home / ".env").touch()
         registry = active / "plugins/installed_plugins.json"
         registry.touch()
+        code, document = self.cli("plan", *plan_args)
+        self.assertEqual((code, document["graftRetirement"]["reason"]), (2, "invalid-config"))
+        self.assertEqual(snapshot(target), before)
+        self.assertTrue(os.path.samestat(identity, target.lstat()))
+        self.assertFalse((project / ".gitignore").exists())
+        shutil.rmtree(target)
         code, document = self.cli("plan", *plan_args)
         self.assertEqual(code, 0, document)
         self.assertFalse(document["graftRetirement"]["blocked"])

@@ -181,7 +181,7 @@ class InstallerBoundaryTests(unittest.TestCase):
         # v2 before setup itself carried native parent bindings to publication.
         for outdated, old_declaration in (
             (scripts, b""), (scripts[:1], b""), (scripts[1:], b""),
-            (scripts, b"INSTALLER_OMP_WRITE_CONTRACT = 2\n"),
+            (scripts, b"INSTALLER_OMP_WRITE_CONTRACT = 3\n"),
         ):
             with self.subTest(outdated=[script.name for script in outdated], declared=bool(old_declaration)):
                 for script, raw in current.items():
@@ -446,7 +446,7 @@ class InstallerBoundaryTests(unittest.TestCase):
             SBTD_FORBIDDEN_IMPORT_DIR=str(alternate),
             SBTD_FIXTURE_USER_SITE=str(user_site),
         )
-        source = self.fixture.make_legacy_plan_action_source()
+        source = self.fixture.copy_onboard_source()
         (source / "scripts/onboard.py").write_text(dedent("""\
             import argparse
             import importlib.metadata
@@ -455,7 +455,7 @@ class InstallerBoundaryTests(unittest.TestCase):
             import sysconfig
             from pathlib import Path
 
-            INSTALLER_WRITE_CONTRACT = 1
+            INSTALLER_WRITE_CONTRACT = 3
 
             def installer_setup_preflight(action, argv):
                 paths = {Path(entry).resolve() for entry in sys.path}

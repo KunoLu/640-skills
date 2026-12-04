@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
 from onboard_contracts import ContractError
-from sbtd_migration_files import _canonical, _is_reparse, read_file, require_private_directory, snapshot_with_mode
+from sbtd_migration_files import _canonical, _is_reparse, _lstat, read_file, require_private_directory, snapshot_with_mode
 from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
 from sbtd_upgrade_paths import path_contains, paths_overlap, relative_to_directory, same_directory, same_file_entry
+
+INSTALLER_WRITE_CONTRACT = 3
 
 _HOSTS = frozenset({"codex", "omp"})
 _HOME_SELECTORS = ("HOME", "USERPROFILE")
@@ -290,6 +292,7 @@ def bound_retirement_domains(
 def _observe_domain(
     scope: Mapping[str, Any], environ: Mapping[str, str], *,
     launchers: Sequence[str], replacement_roots: Sequence[str],
+    launcher_was_live: bool = False,
 ) -> tuple[dict[str, Any], set[str], Path]:
     from sbtd_onboard_retirement import _launch_context, _observe_registrations
     from sbtd_retirement import inspect_retirement
@@ -305,7 +308,7 @@ def _observe_domain(
     report = inspect_retirement(selections={
         "configs": [*explicit, *observed], "retiring_launchers": list(launchers),
         "replacement_roots": list(replacement_roots), **_launch_context(scope["host"], home, context),
-    })
+    }, launcher_was_live=launcher_was_live)
     return report, watched, home
 
 
@@ -335,12 +338,14 @@ def observe_launcher_domain(
 
 def _inspect_scope(
     scope: Mapping[str, Any], target: Path, paths: tuple[Path, ...], environ: Mapping[str, str],
-    *, allowed_paths: Collection[str] = (),
+    *, allowed_paths: Collection[str] = (), launcher_was_live: bool = False,
 ) -> tuple[set[str], list[str], str]:
     from sbtd_retirement import _points_at_retiring, _retiring_paths
 
     launchers = list(map(str, paths))
-    report, watched, home = _observe_domain(scope, environ, launchers=launchers, replacement_roots=(str(target),))
+    report, watched, home = _observe_domain(
+        scope, environ, launchers=launchers, replacement_roots=(str(target),), launcher_was_live=launcher_was_live,
+    )
     if any(path_contains(Path(name), target) for name in watched):
         raise ContractError("scope-conflict", "the Skill contains a bound host configuration")
     if report["status"] == "blocked":
@@ -470,15 +475,24 @@ def lock_launcher_retirements(
 
 def require_launcher_retirements(
     bindings: Sequence[Mapping[str, Any]], *, target: Path, environ: Mapping[str, str],
+    after_withdrawal: bool = False,
 ) -> None:
-    """Recheck the exact covered launcher and live scopes at actual withdrawal."""
+    """Refresh exact domains, including after verified native custody withdrew the tree."""
     expected = next((row for row in bindings if row["target"] == str(target)), None)
-    paths = live_launchers(target)
+    if after_withdrawal:
+        if _lstat(_canonical(target)) is not None:
+            raise ContractError("state-conflict", "the withdrawn Skill's public name is occupied")
+        if expected is None:
+            return
+        # Only the cutover holding the verified original may use this branch.
+        paths = tuple(Path(row["path"]) for row in expected["launchers"])
+    else:
+        paths = live_launchers(target)
     if expected is None:
         if paths:
             raise ContractError("launcher-scope-unproven", _HINT)
         return
-    if _stamps(paths) != expected["launchers"]:
+    if not after_withdrawal and _stamps(paths) != expected["launchers"]:
         raise ContractError("state-conflict", "the selected launcher differs from the confirmed withdrawal")
     for domain in expected["domains"]:
         if (retirement := domain["retirement"]) is not None:
@@ -489,6 +503,9 @@ def require_launcher_retirements(
                 for path in retirement["launchers"]
             ):
                 raise ContractError("binding-violation", "the approved launcher retirement no longer matches its scope")
-        _inspect_scope(domain, target, paths, environ)
-    if _stamps(live_launchers(target)) != expected["launchers"]:
+        _inspect_scope(domain, target, paths, environ, launcher_was_live=after_withdrawal)
+    if after_withdrawal:
+        if _lstat(_canonical(target)) is not None:
+            raise ContractError("state-conflict", "the withdrawn Skill's public name is occupied")
+    elif _stamps(live_launchers(target)) != expected["launchers"]:
         raise ContractError("state-conflict", "a selected launcher changed before withdrawal")

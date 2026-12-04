@@ -78,6 +78,8 @@ from sbtd_task_state import TERMINAL_STATUSES, TaskStateError, TaskStore
 
 __all__ = ["plan_migration", "validate_legacy_inputs"]
 
+INSTALLER_WRITE_CONTRACT = 3
+
 _PACKAGE = Path(__file__).resolve().parents[1]
 _IGNORE_ASSET = _PACKAGE / "assets" / "migration-local-ignore.txt"
 _PAUSE_ASSET = _PACKAGE / "assets" / "migration-paused-agents.txt"
@@ -1249,6 +1251,15 @@ def _bind_followup_predecessor(
     return ancestors
 
 
+_FOLLOWUP_DOCUMENT_SLOTS = (
+    ("manifest", "manifest_ref", "manifest_id"),
+    ("apply_receipt", "apply_receipt_ref", "apply_id"),
+    ("deployment_evidence", "deployment_evidence_ref", "deployment_id"),
+    ("verification", "verification_ref", "verification_id"),
+    ("cleanup_receipt", "cleanup_receipt_ref", "cleanup_id"),
+)
+
+
 def _verify_followup_predecessor(
     manifest: Mapping[str, Any],
     *,
@@ -1270,20 +1281,10 @@ def _verify_followup_predecessor(
     from sbtd_migration import _private_document
 
     followup = manifest["payload"]["followup"]
-    slots = (
-        ("manifest", followup["manifest_ref"], "manifest_id"),
-        ("apply_receipt", followup["apply_receipt_ref"], "apply_id"),
-        (
-            "deployment_evidence",
-            followup["deployment_evidence_ref"],
-            "deployment_id",
-        ),
-        ("verification", followup["verification_ref"], "verification_id"),
-        ("cleanup_receipt", followup["cleanup_receipt_ref"], "cleanup_id"),
-    )
     documents: dict[str, Any] = {}
     raw_documents: dict[str, Any] = {}
-    for kind, reference, id_key in slots:
+    for kind, key, id_key in _FOLLOWUP_DOCUMENT_SLOTS:
+        reference = followup[key]
         document, raw = _private_document(Path(reference["path"]), kind, state=reference["state"])
         if document[id_key] != followup[id_key]:
             _fail(
@@ -1579,11 +1580,12 @@ def _require_followup_self_installation(
         _fail("followup-conflict", "historical Onboard self-installation must bind the exact replacement target")
 
 
-def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> None:
-    """Re-prove live predecessors, bound retirement and ignore protection at the gate."""
+def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    """Re-prove predecessor authority, returning the bound documents for a final recheck."""
     payload = manifest["payload"]
-    if payload.get("followup") is None:
-        return
+    followup = payload.get("followup")
+    if followup is None:
+        return ()
     predecessor, applied, deployment, _, cleanup, ancestors = _verify_followup_predecessor(manifest)
     retired = _bound_followup_retirement(manifest, predecessor, deployment, cleanup)
     _require_followup_self_installation(payload, predecessor, retired)
@@ -1593,6 +1595,17 @@ def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> None:
         retired=retired,
     )
     _require_followup_ignore_protection(Path(project["root"]) for project in payload["projects"])
+    references = [followup[key] for _, key, _ in _FOLLOWUP_DOCUMENT_SLOTS]
+    for member in (predecessor, *(ancestor for ancestor, _ in ancestors)):
+        if successor := member["payload"].get("successor"):
+            references.extend((successor["manifest_ref"], successor["apply_receipt_ref"]))
+    if retirement := followup.get("retirement"):
+        references.extend((retirement["plan_ref"], retirement["receipt_ref"]))
+    if reconciliation := deployment["payload"].get("reconciliation"):
+        references.extend(reconciliation[key] for key in (
+            "manifest_ref", "apply_receipt_ref", "missing_deployment_evidence",
+        ))
+    return tuple(references)
 
 
 def _require_retirement_read_only(
