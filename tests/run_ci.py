@@ -58,6 +58,8 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_retirement.RetirementProofTests.test_rootless_omp_observes_only_launcher_operands_without_authority",
 )
 POSIX_CUTOVER_CASES = (
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_optional_caveman_after_mcp_uses_setup_binding",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_optional_caveman_after_mcp_refuses_changed_skills_root",
     "test_install_sh_agent_cli_flow.BashInstallerAgentCliFlowTests.test_bash_upgrade_refuses_v1_engine_before_writes",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_external_staging_keeps_parent_binding",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_bundled_staging_keeps_parent_binding",
@@ -166,6 +168,8 @@ WINDOWS_STANDARD_USER_CASES = (
 
 WINDOWS_CASES = (
     *WINDOWS_STANDARD_USER_CASES,
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_uses_setup_binding",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_refuses_changed_skills_root",
     "test_sbtd_retirement.RetirementProofTests.test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp",
     "test_sbtd_migration_files.MigrationFileTests.test_private_receipt_can_be_published_while_its_evidence_is_held",
     "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",

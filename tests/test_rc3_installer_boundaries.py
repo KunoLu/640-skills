@@ -530,6 +530,63 @@ class InstallerBoundaryTests(unittest.TestCase):
     def test_powershell_omp_menu_creates_first_run_rules(self):
         self.omp_first_run_rules(powershell=True)
 
+    def omp_first_run_optional_skills_after_mcp(self, *, powershell, change_root):
+        run, home, _ = self.wrapper(powershell=powershell)
+        root = home / ".omp/skills"
+        moved = root.with_name("previous-skills")
+        upstream = self.fixture.root / "offline-caveman"
+        payload = b"---\nname: caveman\n---\nFixture release.\n"
+        core = upstream / "skills/caveman/SKILL.md"
+        core.parent.mkdir(parents=True)
+        core.write_bytes(payload)
+        source = self.configured_source(f"""
+            upstream = Path({str(upstream)!r})
+            CAVEMAN_CORE_SKILL_SHA256 = hashlib.sha256({payload!r}).hexdigest()
+            CAVEMAN_KNOWN_CORE_SKILL_SHA256 = {{CAVEMAN_PINNED_REF: CAVEMAN_CORE_SKILL_SHA256}}
+            CAVEMAN_KNOWN_FAMILY_SHA256 = {{CAVEMAN_PINNED_REF: {{"caveman": external_tree_sha256(upstream / "skills/caveman")}}}}
+
+            def clone_repo_at_revision(repo, revision, destination):
+                assert (repo, revision) == (CAVEMAN_SOURCE_REPO, CAVEMAN_PINNED_REVISION)
+                shutil.copytree(upstream, destination)
+                return True, ""
+
+            preflight = installer_mcp_preflight
+            def installer_mcp_preflight(menu_target, argv, *, server_name, **options):
+                result = preflight(menu_target, argv, server_name=server_name, **options)
+                if result == 0 and server_name == "playwright" and {change_root!r}:
+                    root = Path({str(root)!r})
+                    root.rename(Path({str(moved)!r}))
+                    root.mkdir()
+                    (root / "operator.txt").write_bytes(b"keep")
+                return result
+        """)
+        result = run("oh-my-pi", source, global_skills_dir=root, user_input="1,2\n")
+        diagnostics = result.stdout + result.stderr
+        config = home / ".omp/agent/mcp.json"
+        self.assertEqual(set(json.loads(config.read_bytes())["mcpServers"]), {"chrome-devtools", "playwright"})
+        if change_root:
+            self.assertNotEqual(result.returncode, 0, diagnostics)
+            self.assertIn("the approved first-run OMP destination changed", diagnostics)
+            self.assertEqual([(p.name, p.read_bytes()) for p in root.iterdir()], [("operator.txt", b"keep")])
+            self.assertFalse((moved / "caveman").exists())
+        else:
+            self.assertEqual(result.returncode, 0, diagnostics)
+            self.assertEqual((root / "caveman/SKILL.md").read_bytes(), payload)
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_optional_caveman_after_mcp_uses_setup_binding(self):
+        self.omp_first_run_optional_skills_after_mcp(powershell=False, change_root=False)
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_optional_caveman_after_mcp_refuses_changed_skills_root(self):
+        self.omp_first_run_optional_skills_after_mcp(powershell=False, change_root=True)
+
+    def test_powershell_optional_caveman_after_mcp_uses_setup_binding(self):
+        self.omp_first_run_optional_skills_after_mcp(powershell=True, change_root=False)
+
+    def test_powershell_optional_caveman_after_mcp_refuses_changed_skills_root(self):
+        self.omp_first_run_optional_skills_after_mcp(powershell=True, change_root=True)
+
     def omp_setup_creates_root(self, *, powershell, skills):
         run, home, _ = self.wrapper(powershell=powershell)
         root = home / ".omp"

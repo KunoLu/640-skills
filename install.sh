@@ -20,6 +20,7 @@ AGENT_CLI_JSON=""
 PROJECTS_JSON=""
 OMP_WRITER=""
 OMP_RULES_PLAN=""
+OMP_CAVEMAN_PLAN=""
 
 usage() {
   cat <<'EOF'
@@ -882,8 +883,8 @@ install_missing_caveman() {
   # Existing payload repairs belong to guarded init/reset, not the wrapper.
   if [[ "$(json_python skill-maintenance-state caveman)" == "missing" ]] &&
     prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
-    if [[ -n "$OMP_RULES_PLAN" && "$DRY_RUN" -eq 0 ]]; then
-      run_installer_step omp_caveman "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_RULES_PLAN" --yes ||
+    if [[ -n "$OMP_CAVEMAN_PLAN" && "$DRY_RUN" -eq 0 ]]; then
+      run_installer_step omp_caveman "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_CAVEMAN_PLAN" --yes ||
         die "Optional Caveman setup did not complete."
       return
     fi
@@ -1238,6 +1239,8 @@ show_plan_and_execute() {
     fi
     printf '%s\n' "${report%$'\n'*}"
     OMP_RULES_PLAN="${proof#omp-rules:}"
+    # The MCP menu consumes its first-write proof; optional Skills still need the setup binding.
+    OMP_CAVEMAN_PLAN="$OMP_RULES_PLAN"
   else
     run_onboard "$ACTION" ${common[@]+"${common[@]}"} --yes
   fi

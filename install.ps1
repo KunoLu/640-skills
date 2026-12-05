@@ -25,6 +25,7 @@ $script:ProjectRoots = @()
 $script:ProjectsOnly = -not [string]::IsNullOrWhiteSpace($InitProjects)
 $script:OmpWriter = $null
 $script:OmpRulesPlan = $null
+$script:OmpCavemanPlan = $null
 
 if ($ProjectsRoot -and $InitProjects) {
   throw "Use either -ProjectsRoot or -InitProjects, not both."
@@ -611,8 +612,8 @@ function Install-MissingCaveman {
   # Existing payload repairs belong to guarded init/reset, not the wrapper.
   if ((Skill-ByName "caveman").maintenanceState -eq "missing") {
     if (Prompt-YesNo "caveman skill is missing. Install it as a user-level global skill?" "n") {
-      if ($script:OmpRulesPlan -and -not $DryRun) {
-        Invoke-InstallerStep omp_caveman (Join-Path $HOME ".omp/agent/mcp.json") @($Action, $script:OmpRulesPlan, "--yes")
+      if ($script:OmpCavemanPlan -and -not $DryRun) {
+        Invoke-InstallerStep omp_caveman (Join-Path $HOME ".omp/agent/mcp.json") @($Action, $script:OmpCavemanPlan, "--yes")
         return
       }
       $args = @("--yes")
@@ -1047,6 +1048,8 @@ function Show-PlanAndExecute {
     }
     for ($i = 0; $i -lt $report.Count - 1; $i++) { Write-Output $report[$i] }
     $script:OmpRulesPlan = $proof.Substring("omp-rules:".Length)
+    # The MCP menu consumes its first-write proof; optional Skills still need the setup binding.
+    $script:OmpCavemanPlan = $script:OmpRulesPlan
   }
   else {
     Invoke-Onboard $onboardMode ($common + @("--yes"))
