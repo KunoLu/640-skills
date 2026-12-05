@@ -124,6 +124,116 @@ class DeveloperIdentityTests(unittest.TestCase):
         self.assertEqual(identity.read_bytes(), b"name=main01\n")
         self.assertFalse((linked / ".sbtd").exists())
 
+    def test_bounded_inheritance_does_not_run_git_in_main_checkout(self) -> None:
+        from sbtd_task_state import TaskStore
+
+        linked = self.linked_checkout()
+        identity = self.root / ".sbtd/developer"
+        identity.parent.mkdir()
+        identity.write_bytes(b"name=main01\n")
+        store = DeveloperStore(linked, read_only=True, git_policy="bounded")
+        run = TaskStore._git
+
+        def selected_only(tasks, *args):
+            self.assertEqual(tasks.root, linked)
+            return run(tasks, *args)
+
+        with mock.patch.object(TaskStore, "_git", new=selected_only):
+            inherited = store.resolve()
+            self.assertEqual((inherited.name, inherited.source), ("main01", "main-worktree"))
+            settings = self.root / ".git/config.worktree"
+            settings.write_bytes(b"[core]\nworktree = ../other\n")
+            self.assertEqual(store.resolve().name, "main01", "inactive worktree config must not override main")
+            # The linked checkout keeps its own work tree. Its main config can independently redirect.
+            subprocess.run(["git", "-C", str(linked), "config", "extensions.worktreeConfig", "true"],
+                           env=self.env, check=True)
+            self.assertEqual(settings.read_bytes(), b"[core]\nworktree = ../other\n")
+            result = store.resolve()
+        self.assertEqual(result.status, "blocked", result)
+        self.assertFalse(result.first_write_eligible)
+        self.assertFalse((linked / ".sbtd").exists())
+
+    def test_bounded_inheritance_pins_main_metadata_until_identity_is_read(self) -> None:
+        linked = self.linked_checkout()
+        identity = self.root / ".sbtd/developer"
+        identity.parent.mkdir()
+        identity.write_bytes(b"name=original\n")
+        store = DeveloperStore(linked, read_only=True, git_policy="bounded")
+        parse = store._require_main_config
+        marker = self.root / ".git"
+        retained = marker.with_name("held-metadata")
+        renamed = []
+
+        def observe(tasks, root, fd):
+            if not renamed:
+                try:
+                    marker.rename(retained)
+                except PermissionError:
+                    self.assertEqual(os.name, "nt")
+                    renamed.append(False)
+                else:
+                    renamed.append(True)
+                    marker.mkdir()
+            return parse(tasks, root, fd)
+
+        with (mock.patch.object(DeveloperStore, "_require_main_config", side_effect=observe),
+              mock.patch.object(DeveloperStore, "_parse_name", wraps=DeveloperStore._parse_name) as read_name):
+            result = store.resolve()
+        self.assertEqual(len(renamed), 1)
+        if renamed[0]:
+            self.assertEqual((result.status, result.name), ("blocked", None))
+            read_name.assert_not_called()
+        else:
+            self.assertEqual((result.status, result.name), ("ready", "original"))
+            read_name.assert_called_once_with(b"name=original\n")
+        self.assertFalse(result.first_write_eligible)
+        self.assertFalse((linked / ".sbtd").exists())
+
+    def test_bounded_identity_refuses_checkout_supplied_git_before_launch(self) -> None:
+        import shutil
+
+        linked = self.linked_checkout()
+        real = DeveloperStore(linked, git_policy="bounded").tasks._ensure_git()
+        tools = self.root / "bin"
+        tools.mkdir()
+        image = tools / real.name
+        shutil.copy(real, image)  # Preserve executability, not the system binary's platform flags.
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected Git launch")):
+            result = DeveloperStore(linked, read_only=True, git_policy="bounded", git=image).resolve()
+        self.assertEqual((result.status, result.first_write_eligible), ("blocked", False))
+        self.assertFalse((linked / ".sbtd").exists())
+
+    def test_bounded_identity_checks_main_head_before_authorizing_first_write(self) -> None:
+        from sbtd_task_state import TaskStore
+
+        linked = self.linked_checkout()
+        head = self.root / ".git/HEAD"
+        original = head.read_bytes()
+        oid = subprocess.check_output(["git", "-C", str(linked), "rev-parse", "HEAD"], env=self.env)
+        long_reference = b"ref: refs/heads/" + b"/".join([b"segment" * 8] * 5) + b"\n"
+        run = TaskStore._git
+        for after, expected in (
+            (None, "blocked"), (b"not a ref\n", "blocked"), (b"ref: refs/heads/invalid..name\n", "blocked"),
+            (b"ref: refs/heads/unborn\n", "needs-name"), (long_reference, "needs-name"), (oid, "needs-name"),
+        ):
+            with self.subTest(after=after):
+                head.write_bytes(original)
+
+                def changed(tasks, *args, after=after):
+                    result = run(tasks, *args)
+                    if args[:2] == ("worktree", "list"):
+                        if after is None:
+                            head.unlink()
+                        else:
+                            head.write_bytes(after)
+                    return result
+
+                with mock.patch.object(TaskStore, "_git", new=changed):
+                    result = DeveloperStore(linked, read_only=True, git_policy="bounded").resolve()
+                self.assertEqual(result.status, expected, result)
+                self.assertEqual(result.first_write_eligible, expected == "needs-name")
+        self.assertFalse((linked / ".sbtd").exists())
+
     def test_invalid_local_identity_never_falls_through_to_valid_main(self) -> None:
         linked = self.linked_checkout()
         main = self.root / ".sbtd/developer"

@@ -477,6 +477,7 @@ Strict gates are triggered by facts: domain ambiguity, persistent/shared data, u
 - Handoffs live under protected `docs/handoffs/` on a real pause/switch or explicit request; they never override the task. Pure Q&A/read-only work creates no task, identity or handoff files.
 - A private handoff needs agreement between the operator and native Git views. If a redirected repository or separately named index prevents verification, leave the handoff in the conversation; do not delete the index or change ignore rules to force a save.
 - Developer identity is needed for a durable lesson write, not ordinary work. A valid local `.sbtd/developer` wins; only genuine absence in a verified linked worktree allows reading the main checkout's identity. Never guess names or replace a malformed identity.
+  Bounded checks require a native Git installation outside a checkout. If the main checkout or its active configuration cannot be verified, the check neither inherits an identity nor authorizes a local replacement.
 
 [Task state](sbtd-workflow-onboard/templates/skills/sbtd-task/references/state.md) · [Handoffs](sbtd-workflow-onboard/templates/skills/sbtd-task/references/handoff.md) · [Lessons](sbtd-workflow-onboard/templates/skills/lessons-record/SKILL.md)
 
