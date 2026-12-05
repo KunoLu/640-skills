@@ -357,10 +357,12 @@ class PhysicalTargetPlanTests(InventoryTests):
         }
         vault = self.base / "vault"
         require_private_directory(vault, create=True)
-        plan = sbtd_upgrade.plan_upgrade(self.scope(hosts=[host]), vault, package_root=self.pkg)
-        resource = plan["payload"]["resources"][0]
-        self.assertEqual(resource["target"], str(home / "config.toml"))
-        self.assertEqual(resource["decision"], "install")
+        plan = sbtd_upgrade.plan_upgrade(self.scope(
+            hosts=[host], agents_targets=[str(self.base / "AGENTS.md")],
+        ), vault, package_root=self.pkg)
+        self.assertFalse(any(row["kind"] == "mcp" for row in plan["payload"]["resources"]))
+        host_domain = next(row for row in plan["payload"]["domains"] if row["kind"] == "host")
+        self.assertEqual(host_domain["config"], str(home / "config.toml"))
         agents = alias / "AGENTS.md"
         mixed = sbtd_upgrade.plan_upgrade(self.scope(
             hosts=[host], agents_targets=[str(agents)],
@@ -370,6 +372,117 @@ class PhysicalTargetPlanTests(InventoryTests):
         self.assertEqual(preserved["target"], str(agents))
         self.assertEqual(preserved["decision"], "preserve")
         self.assertFalse(agents.exists())
+
+    def test_skill_replacement_cannot_overwrite_a_selected_host_config(self):
+        import sbtd_upgrade
+        from sbtd_migration_files import require_private_directory
+
+        install_all(self.pkg, self.skills_root)
+        skill = self.skills_root / "alpha-skill"
+        marker = skill / "SKILL.md"
+        old_skill = skill_md(skill.name, "custom Skill").encode()
+        marker.write_bytes(old_skill)
+        home = skill / "codex-home"
+        home.mkdir()
+        config = home / "config.toml"
+        custom_config = b'model = "custom"\n'
+        config.write_bytes(custom_config)
+        host = {
+            "id": "codex", "platform": "codex", "config_home": str(home),
+            "config": str(config), "skills_roots": [], "project_roots": [],
+            "runtime": {"python": None, "node": None, "cli": None},
+        }
+        decisions = {str(skill): "replace"}
+        scope = self.scope(skills_roots=[str(self.skills_root)], hosts=[host], decisions=decisions)
+        vault = require_private_directory(self.base / "vault", create=True)
+        for preserve in (False, True):
+            if preserve:
+                decisions[str(config)] = "preserve"
+            with self.subTest(preserve=preserve), self.assertRaises(ContractError) as caught:
+                sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+            self.assertEqual(caught.exception.code, "resource-overlap")
+            self.assertEqual(config.read_bytes(), custom_config)
+            self.assertEqual(marker.read_bytes(), old_skill)
+            self.assertEqual(list(vault.iterdir()), [])
+
+        # A disjoint preserve does not prevent the Skill replacement.
+        outside = home.rename(self.base / home.name)
+        del decisions[str(config)]
+        config = outside / config.name
+        host.update(config_home=str(outside), config=str(config))
+        decisions[str(config)] = "preserve"
+        plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+        receipt = sbtd_upgrade._apply_upgrade_local(
+            plan, confirmed=plan["plan_id"], receipt=None, package_root=self.pkg,
+        )
+        self.assertEqual(receipt["status"], "complete")
+        self.assertEqual(marker.read_bytes(), skill_md(skill.name).encode())
+        self.assertEqual(config.read_bytes(), custom_config)
+        verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
+        self.assertEqual(verified["status"], "exceptions")
+        self.assertEqual(verified["payload"]["exceptions"], [str(config)])
+
+    def test_apply_rechecks_observed_project_config_before_staging(self):
+        import sbtd_upgrade
+        from sbtd_migration_files import require_private_directory
+
+        install_all(self.pkg, self.skills_root)
+        skill = self.skills_root / "alpha-skill"
+        marker = skill / "SKILL.md"
+        old_skill = skill_md(skill.name, "custom Skill").encode()
+        marker.write_bytes(old_skill)
+        project = skill / "project"
+        project.mkdir()
+        home = self.base / "codex-home"
+        host = {
+            "id": "codex", "platform": "codex", "config_home": str(home),
+            "config": str(home / "config.toml"), "skills_roots": [], "project_roots": [str(project)],
+            "runtime": {"python": None, "node": None, "cli": None},
+        }
+        scope = self.scope(
+            skills_roots=[str(self.skills_root)], hosts=[host], decisions={str(skill): "replace"},
+        )
+        vault = require_private_directory(self.base / "vault", create=True)
+        plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+        config = project / ".codex" / "config.toml"
+        config.parent.mkdir()
+        custom_config = b'model = "project-only"\n'
+        config.write_bytes(custom_config)
+        with (
+            mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=self.pkg),
+            self.assertRaises(ContractError) as caught,
+        ):
+            sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+        self.assertEqual(caught.exception.code, "resource-overlap")
+        self.assertEqual(config.read_bytes(), custom_config)
+        self.assertEqual(marker.read_bytes(), old_skill)
+        self.assertEqual(list(vault.iterdir()), [])
+
+    def test_completed_omp_config_keeps_canonical_decision_through_parent_alias(self):
+        from sbtd_upgrade_hosts import _canonical_host_scope
+
+        home = self.base / ".omp"
+        agent = home / "agent"
+        agent.mkdir(parents=True)
+        alias = case_variant(home)
+        if alias is None:
+            self.skipTest("requires a case-insensitive directory")
+        declared = alias / "agent" / "MCP.JSON"
+        canonical = declared.with_name("mcp.json")
+        declared.write_bytes(b"{}\n")
+        host = {
+            "id": "omp", "platform": "omp", "config_home": str(home), "config": str(declared),
+            "skills_roots": [], "project_roots": [], "runtime": {"python": None, "node": None, "cli": None},
+        }
+        scope = _canonical_host_scope(inventory.normalize_scope(self.scope(
+            hosts=[host], decisions={str(declared): "replace"},
+        )))
+        self.assertEqual(scope["decisions"], {str(canonical): "replace"})
+        declared.unlink()
+        self.assert_code("decision-conflict", scope)
+        rebuilt = self.build(scope, completed_targets=(str(canonical),))
+        self.assertEqual(rebuilt["resources"], [])
+        self.assertFalse(canonical.exists())
 
     def test_absent_normalization_alias_preserve_is_never_installed(self):
         """U27: NFC/NFD equivalents cannot become two independently writable files."""
@@ -441,7 +554,11 @@ class PhysicalTargetPlanTests(InventoryTests):
 
         parent = self._case_sensitive_parent()
         lower, upper = parent / "installs", parent / "INSTALLS"
-        lower.mkdir()
+        if os.name == "nt":
+            # The selected package must inherit a private ACL before it can be withdrawn.
+            require_private_directory(lower, create=True)
+        else:
+            lower.mkdir()
         try:
             upper.mkdir()
         except FileExistsError:
@@ -500,11 +617,7 @@ print(json.dumps(receipt))
             (installed / "SKILL.md").read_bytes(), (package / "SKILL.md").read_bytes()
         )
         self.assertEqual((sibling / "SKILL.md").read_bytes(), sibling_original)
-        self.assertTrue((sibling / "scripts" / "sbtd_graft_entry.py").is_file())
-        parsed = tomllib.loads(config.read_text(encoding="utf-8"))
-        args = parsed["mcp_servers"]["sbtd-graft"]["args"]
-        self.assertIn(str(installed / "scripts" / "sbtd_graft_entry.py"), args)
-        self.assertNotIn(str(sibling / "scripts" / "sbtd_graft_entry.py"), args)
+        self.assertFalse(config.exists())
 
     def test_conflicting_agents_aliases_refuse_without_mutation(self):
         """U20: real inventory cannot authorize replace through a preserved alias."""
@@ -566,6 +679,41 @@ print(json.dumps(receipt))
         }
         with mock.patch.object(inventory.os.path, "normcase", side_effect=str.lower):
             self.assert_code("unsafe-path", self.scope(hosts=[host]))
+
+    def test_unicode_config_home_alias_requires_same_directory(self):
+        import sbtd_upgrade
+        from sbtd_migration_files import require_private_directory
+
+        composed = self.base / "Caf\u00e9"
+        decomposed = self.base / "Cafe\u0301"
+        composed.mkdir()
+        equivalent = decomposed.is_dir() and decomposed.samefile(composed)
+        if not equivalent:
+            decomposed.mkdir()
+        declared = decomposed / "config.toml"
+        declared.write_bytes(b'model = "selected"\n')
+        canonical = composed / declared.name
+        if not equivalent:
+            canonical.write_bytes(b'model = "distinct"\n')
+        host = {
+            "id": "unicode", "platform": "codex", "config_home": str(composed), "config": str(declared),
+            "skills_roots": [], "project_roots": [],
+            "runtime": {"python": None, "node": None, "cli": None},
+        }
+        scope = self.scope(hosts=[host], decisions={str(declared): "preserve"})
+        vault = require_private_directory(self.base / "vault", create=True)
+        if equivalent:
+            plan = sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+            self.assertEqual(plan["payload"]["scope"]["hosts"][0]["config"], str(declared))
+            self.assertEqual(plan["payload"]["scope"]["decisions"], {str(canonical): "preserve"})
+            self.assertFalse(plan["payload"]["graftRetirement"]["stop"])
+        else:
+            with self.assertRaises(ContractError) as denied:
+                sbtd_upgrade.plan_upgrade(scope, vault, package_root=self.pkg)
+            self.assertEqual(denied.exception.code, "unsafe-path")
+            self.assertEqual(canonical.read_bytes(), b'model = "distinct"\n')
+        self.assertEqual(declared.read_bytes(), b'model = "selected"\n')
+        self.assertEqual(list(vault.iterdir()), [])
 
     def test_selected_profile_alias_decision_seals_selected_spelling(self):
         """U21: non-Skill aliases bind without Skill-name normalization."""
@@ -1012,6 +1160,29 @@ class ScopeValidationTests(InventoryTests):
             "invalid-config", self.scope(skills_roots=[root], decisions={root: "overwrite"})
         )
 
+    def test_retirement_evidence_rejects_null_but_defaults_when_omitted(self):
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        self.assertEqual(inventory.normalize_scope(scope)["retirement_evidence"], [])
+        self.assert_code("invalid-config", {**scope, "retirement_evidence": None})
+
+    def test_retirement_evidence_deduplicates_bindings_not_shared_plan_paths(self):
+        vault = self.base / "vault"
+        vault.mkdir()
+        plan, first, second = [vault / f"{name}.json" for name in ("plan", "first", "second")]
+        for path in (plan, first, second):
+            path.write_bytes(b"{}")
+        original = self.base / "unselected" / "AGENTS.original"
+        copy = vault / "private.original"
+        one = {"kind": "upgrade-plan-apply", "plan": str(plan), "receipt": str(first)}
+        two = {
+            **one, "receipt": str(second), "backup_copies": {str(original): str(copy)},
+        }
+        sealed = inventory.normalize_scope(self.scope(
+            skills_roots=[str(self.skills_root)], retirement_evidence=[one, two, one],
+        ))
+        self.assertEqual(sealed["retirement_evidence"], [one, two])
+        self.assertFalse(original.exists())
+
     def test_empty_selection_is_rejected(self):
         self.assert_code("invalid-config", self.scope())
         self.assert_code("invalid-config", self.scope(skills_roots=[], hosts=[]))
@@ -1083,7 +1254,8 @@ class ScopeValidationTests(InventoryTests):
 
     def test_host_only_binding_is_explicit_but_unsupported_platform_needs_none(self):
         host = self.host_entry(skills_roots=[])
-        self.assert_code("scope-conflict", self.scope(hosts=[host]))
+        document = self.build(self.scope(hosts=[host]))
+        self.assertIsNone(document["domains"][0]["onboard_root"])
         host["onboard_root"] = str(self.pkg)
         document = self.build(self.scope(hosts=[host]))
         (host_domain,) = document["domains"]

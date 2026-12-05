@@ -17,13 +17,14 @@ task state and no second fact source.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
-from onboard import gitignore_verdicts
 from sbtd_project import (
     TaskDataError,
     open_regular_file,
@@ -315,19 +316,57 @@ class HandoffStore:
     # -- protection --------------------------------------------------------
 
     def _protected(self, binding: str | None) -> bool:
+        # The task Git policy strips redirection; that sanitized view cannot
+        # establish protection for another repository or an alternate index.
+        if any(key in os.environ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+            raise TaskStateError("handoff protection cannot verify a redirected Git repository")
+        selected_index = os.environ.get("GIT_INDEX_FILE")
         if binding is not None:
-            tracked = self.tasks._git("ls-files", "-z", "--", HANDOFFS_DIR)
-            if tracked.returncode or tracked.stdout:
-                raise TaskStateError(
-                    "handoff directory is tracked or its tracked status is unknown"
-                )
+            modes = self.tasks._ignore_case_modes(live=True)
             probes = (HANDOFFS_DIR + "/", HANDOFFS_DIR + "/handoff.md")
-            verdicts = gitignore_verdicts(
-                self.tasks.root, probes, env=self.tasks._git_environment()
-            )
-            if isinstance(verdicts, str):
-                raise TaskStateError("handoff protection cannot be verified by Git")
-            return all(verdicts[relative].ignored for relative in probes)
+            if self.tasks.git_policy == "operator":
+                native = TaskStore(self.tasks.root, read_only=True, git_policy="bounded", git=self.tasks._ensure_git())
+                # Test the actual operator view as well as both possible modes when its case policy is uncertain.
+                operator_modes = (None, *modes) if len(modes) > 1 else (None,)
+                views = ((self.tasks, operator_modes), (native, modes))
+            else:
+                # A bounded caller must never execute a different PATH wrapper to obtain permission to write.
+                if not self.tasks._operator_uses_native_git():
+                    raise TaskStateError("bounded Git cannot verify the operator's handoff view")
+                views = ((self.tasks, modes),)
+
+            if selected_index is not None:
+                index_path = Path(selected_index)
+                if not selected_index or (not index_path.is_absolute() and (index_path.drive or index_path.root)):
+                    raise TaskStateError("handoff protection cannot verify the operator-selected Git index")
+                # Git runs with -C root. Retain literal '..' components, which may cross a symlink.
+                index_path = self.tasks.root / index_path
+                for view, _ in views:
+                    index = view._git("rev-parse", "--path-format=absolute", "--git-path", "index")
+                    if index.returncode or index_path.parts != Path(index.stdout.removesuffix("\n")).parts:
+                        raise TaskStateError("handoff protection cannot verify the operator-selected Git index")
+            # Only query indexes after both views have verified the selected name.
+            protected = True
+            for view, case_modes in views:
+                tracked = view._git("ls-files", "-z", "--", HANDOFFS_DIR)
+                if tracked.returncode or tracked.stdout:
+                    raise TaskStateError("handoff directory is tracked or its tracked status is unknown")
+                for mode in case_modes:
+                    verdicts = view._ignore_verdicts(probes, ignore_case=mode)
+                    if isinstance(verdicts, str):
+                        raise TaskStateError("handoff protection cannot be verified by Git")
+                    if not all(verdicts[relative].ignored for relative in probes):
+                        protected = False
+            return protected
+        from onboard_contracts import ContractError
+        from sbtd_migration_files import require_custody_outside_checkout
+
+        try:
+            require_custody_outside_checkout(self.tasks.root)
+        except ContractError as exc:
+            raise TaskStateError("handoff Git binding disagrees with checkout metadata") from exc
+        if selected_index is not None:
+            raise TaskStateError("handoff protection cannot verify the operator-selected Git index")
         # Without Git, only an exact root-anchored rule counts; the last
         # matching positive or negation decides whether it is still effective.
         target = self.tasks._path(".gitignore")

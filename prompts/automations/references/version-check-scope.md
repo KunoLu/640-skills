@@ -13,7 +13,7 @@
 | Lessons | `docs/lessons.md`、`docs/lessons/index.md`；只按入口/索引命中读取 `docs/lessons/topics/*.md`、`docs/lessons/archive/*.md` |
 | 现行使用说明 | `docs/assets/onboard-skill-init.md`、`docs/assets/onboard-skill-reset.md`、`docs/assets/onboard-init-projects.md`、`docs/assets/sbtd-workflow-paths.md`、`docs/assets/codex-omp-host-mode-smoke.md` |
 | 历史问题与当前安全规格 | `docs/archive/sbtd-workflow-v2-findings.md`、`docs/prd/sbtd-cleanup-expansion-design.md`；`docs/prd/`仅可列路径确认已退役候选不存在，不因此读取其他历史PRD全文 |
-| 安装入口与目录 | `install.sh`、`install.ps1`、`sbtd-workflow-onboard/catalog.json`、`sbtd-workflow-onboard/catalog.schema.json`、`sbtd-workflow-onboard/SKILL.md`、`sbtd-workflow-onboard/REFERENCE.md`、`sbtd-workflow-onboard/requirements.txt` |
+| 安装入口与目录 | `install.sh`、`install.ps1`、`installer_source_check.py`、`sbtd-workflow-onboard/catalog.json`、`sbtd-workflow-onboard/catalog.schema.json`、`sbtd-workflow-onboard/SKILL.md`、`sbtd-workflow-onboard/REFERENCE.md`、`sbtd-workflow-onboard/requirements.txt` |
 | 入口/状态运行模块 | 下表“运行模块”中列出的文件 |
 | 迁移资产 | `sbtd-workflow-onboard/assets/migration-local-ignore.txt`、`migration-paused-agents.txt`、`migration-legacy-ownership.json`（后两项在同一assets目录） |
 | 交换schema | `sbtd-workflow-onboard/onboard-contracts.schema.json`、`sbtd-workflow-onboard/upgrade.schema.json` |
@@ -27,10 +27,11 @@
 
 - `onboard.py`、`onboard_arguments.py`、`onboard_contracts.py`、`sbtd_project.py`。
 - `sbtd_task_document.py`、`sbtd_task_state.py`、`sbtd_task_routing.py`、`sbtd_handoff.py`、`sbtd_identity.py`。
-- `sbtd_migration.py`、`sbtd_migration_files.py`、`sbtd_migration_legacy.py`、`sbtd_migration_plan.py`、`sbtd_migration_verify.py`、`sbtd_reconciliation.py`。
-- `sbtd_cleanup_targets.py`、`sbtd_cleanup_legacy.py`、`sbtd_trellis_uninstall.py`、`sbtd_cleanup_upgrade.py`。
+- `sbtd_migration.py`、`sbtd_migration_files.py`、`sbtd_migration_legacy.py`、`sbtd_migration_plan.py`、`sbtd_migration_verify.py`、`sbtd_reconciliation.py`、`sbtd_recovery.py`、`sbtd_language_tooling.py`。
+- `sbtd_cleanup_targets.py`、`sbtd_cleanup_legacy.py`、`sbtd_trellis_uninstall.py`、`sbtd_cleanup_upgrade.py`、`sbtd_windows_cleanup_tree.py`。
 - `sbtd_upgrade.py`、`sbtd_upgrade_inventory.py`、`sbtd_upgrade_hosts.py`、`sbtd_upgrade_cli.py`、`sbtd_upgrade_paths.py`、`sbtd_probe_links.py`。
-- `sbtd_omp_sources.py`、`sbtd_codex_wiring.py`、`sbtd_omp_wiring.py`。后两项仅供静态核对宿主兼容性：rc.2 的来源发现、升级或迁移模块仍导入它们。T3 删除或拆分模块时，按剩余消费者同步调整清单。
+- `sbtd_omp_sources.py`、`sbtd_deployment.py`、`sbtd_deployment_smoke.py`、`sbtd_retirement.py`、`sbtd_onboard_retirement.py`、`sbtd_launcher_retirement.py`、`sbtd_retirement_paths.py`、`sbtd_retirement_permissions.py`。按实际导入只读核对配置来源、部署验证、逐域退役回执与权限保真，不执行接线或探针。
+- `sbtd_installer_omp.py`：只读核对 Bash 和 PowerShell 安装器对已预览 OMP 配置目标的写入契约，不运行安装器或接线。
 
 命中未列出的新消费者，只报告所缺影响扫描范围；不得顺着引用自动扩展到本机HOME、其他项目、其他账户或未批准私有材料。仓库内文件缺失时报告具体缺失，不以本机安装副本替代基线。
 

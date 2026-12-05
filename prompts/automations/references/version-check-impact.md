@@ -53,29 +53,34 @@
 
 - 升级对齐与 init/reset/migration 分开：核对 `upgrade --phase plan|apply|verify` 和 `recovery --upgrade-*` 的实际CLI、两安装器转发、完整catalog载荷比较、未知漂移显式决定及身份冲突拒绝。plan/verify默认只读；保存计划、应用、恢复、host probe各有显式范围与确认。只读成功不等于真实宿主已加载，保留例外不等于完全对齐；逐配置域报告磁盘、协议、宿主和清理。自升级必须从独立校验副本执行；部分失败保留实测后态和原件；备份不自动销毁。九个 GitNexus Skills 只按闭集身份由现有 cleanup 独立处置，不得扩大为前缀删除。
 
-- 升级修复边界：Codex 目标绑定实际 `config_home/config.toml`；UTF-16 profile 与不可表达的 PATH 项写前拒绝；Skills 物理别名与决定键一致，父目录只做逐组件 no-follow 检查、不扫描无关兄弟。Shell 以真实交互条件／优先级检查命令，npm shim 仅证明受限字面相对 CLI 指向，不执行未知包装器或伪称 Node 证明；OMP 以成功 RPC 响应的结构化工具注册表为据，prompt URI 不是工具证据。RPC 写入／读取共用期限并验证自有子进程收尾。
+- Codex 只读核对所选 `config_home/config.toml`；OMP 按实际选择的 agent、profile 与项目核对有效注册文件。退役检查不赋予接线权限，upgrade 不新建 MCP、PATH 或 profile。Skills 物理别名与决定键一致，父目录只做逐组件 no-follow 检查、不扫描无关兄弟。不得执行未知包装器。OMP 用 `get_available_commands` 的成功 RPC 响应核实实际发现的 Skills，不将工具注册或模型调用视为已经验证。RPC 写入／读取共用期限并验证自有子进程收尾。
 
-- 复核写后失败是否返回 failed／exit 3 与绑定本批的 checkpoint、备份及实测／unknown 状态，不因证据再次读取失败而冒称零写入；blocked 优先于 drift，合法无关 MCP 不误报非法配置。保留选中缺失 host 的安装语义、受支持的分阶段嵌套安装／规范已安装副本续作、restore intent 后 absent 窗口和 OMP user-wide probe 范围，不把这些既有契约改成额外禁令或新部署能力。
+- 宿主版本变更若影响共享启动器的退役，核对各已知依赖域分别确认的计划、完成回执与当前状态。选中一个域不授权发现其他域。范围无法证明时保留启动器，不把某一宿主的只读检测当作另一域的退役凭据。
 
-- 升级物理身份不可用平台字符串折叠代替：核对冲突目标别名与继承输入重叠在目标写入前拒绝，大小写敏感目录的选择、摘要缓存和包含关系保持独立，既有非 Skill／Onboard 子目录别名绑定规范选择。封存 blocked 优先于 host 语义比较。首行 UTF-8 BOM 识别与重写保留；新建空 PowerShell profile 兼容旧宿主 Unicode 解码；登录 profile 与 rc 的探测模式分开。method 回复不可消费 OMP 式 data 替代 result，MCP 初始化版本须在明确支持集合内，异常／强制关闭不报 verified；method-not-found 脱敏归为 unsupported。CLI 早期拒绝满足 failureDocument，home 展开错误由输入边界收口。仅静态评估或隔离验证，不扩大部署授权。
+- 复核写后失败是否返回 failed／exit 3 与绑定本批的 checkpoint、备份及实测／unknown 状态，不因证据再次读取失败而冒称零写入；blocked 优先于 drift，合法无关 MCP 不误报非法配置。选中缺失 host 不授权安装宿主或补建接线。保留已批准的 Skills／Onboard 分阶段安装、规范已安装副本续作、restore intent 后 absent 窗口和 OMP user-wide probe 范围。
+
+- 升级物理身份不可用平台字符串折叠代替：核对冲突目标别名与继承输入重叠在目标写入前拒绝，大小写敏感目录的选择、摘要缓存和包含关系保持独立，既有非 Skill／Onboard 子目录别名绑定规范选择。封存 blocked 优先于 host 语义比较。已有 profile 原字节保留（含 BOM 与非 ASCII 内容），缺失 profile 不创建，probe 不加载 profile。method 回复不可消费 OMP 式 data 替代 result，异常／强制关闭不报 verified；method-not-found 脱敏归为 unsupported。CLI 早期拒绝满足 failureDocument，home 展开错误由输入边界收口。仅静态评估或隔离验证，不扩大部署授权。
 
 - 升级恢复的历史权威为操作人选定且独占管理的私有 vault；hash 只证明一致性，不宣称防御具备 vault 写权限者整组伪造历史。来源未知时停止自动恢复；仍须验证当前受信包、scope-derived资源、完整恢复资格/status/reason与当前漂移。不同执行包的旧计划安全拒绝，不自动执行历史暂存代码；空父目录保留，缓存不归本批新增所有权。
 
-- 恢复归属复核不能以现场字节匹配覆盖明确的未写入回执，也不能用旧 pending checkpoint 忽略较新的未写入证据；intent 对应的未知现场须阻断，不报空恢复完成。核对缺失 Unicode 规范化别名、Shell 命令依赖与混合域决定键。Codex 隔离探针不得因信任真实项目而加载未选项目配置；只验证受管投影。既有 PowerShell profile 原字节保留、Unicode PATH 编码安全、探针输出编码明确；合法字面 shim 标点和路径 Unicode 分隔符不误拒绝。OMP legacy 只消费有效启用来源，非文件 unknown，unsupported 汇总不丢失。静态评估不等于真实宿主验证。
+- 恢复归属复核不能以现场字节匹配覆盖明确的未写入回执，也不能用旧 pending checkpoint 忽略较新的未写入证据；intent 对应的未知现场须阻断，不报空恢复完成。核对缺失 Unicode 规范化别名与混合域决定键。Codex 隔离探针不得因信任真实项目而加载未选项目配置；只验证受管投影。既有 PowerShell profile 原字节保留，探针输出编码明确。OMP legacy 只消费有效启用来源，非文件 unknown，unsupported 汇总不丢失。静态评估不等于真实宿主验证。
 
-- 核对 POSIX 新 PATH 赋值不携带 CR、原 profile 字节保留、Windows POSIX 别名匹配完整所选目录；非 ASCII PowerShell shim 证明必须考虑实际引擎解码。直接 MCP 要求 JSON-RPC 2.0 envelope，Boolean ID 不等于 Number，Codex 无版本回显与 OMP 独立 envelope 不受误伤。OMP 发现／分析未完成时不能凭空报告 legacy none，也不得为补证扫描未选 provider。
+- 核对 POSIX、Windows 上既有 PATH 与 profile 均不因升级新增写入，所选路径别名不改变读取范围。直接 MCP 协议若适用，要求 JSON-RPC 2.0 envelope 和受支持的初始化版本，Boolean ID 不等于 Number；Codex 无版本回显与 OMP 独立 envelope 不受误伤。OMP 发现／分析未完成时不能凭空报告 legacy none，也不得为补证扫描未选 provider。
 
 <a id="migration"></a>
 ## 迁移、现态调和、清理与保留
 - 上述只读源清单另包含 `sbtd-workflow-onboard/scripts/sbtd_cleanup_targets.py`、`sbtd-workflow-onboard/scripts/sbtd_cleanup_legacy.py`、`sbtd-workflow-onboard/scripts/sbtd_trellis_uninstall.py`：只读评估清理候选检测、身份识别（非固定校验值钉）、标记块精确配对、完整 vendor 足迹封存与备份先于执行、部分失败按实测逐项记录、fail-stop 与确认绑定契约；版本检查不得执行真实 `cleanup-legacy`、`tl uninstall` 或迁移 cleanup，不得触碰真实 HOME/项目配置，也不得把批次证据缺失以外的情况（陈旧/冲突/失败）当作新鲜兜底理由。
 
-- `sbtd-workflow-onboard/scripts/sbtd_cleanup_upgrade.py` 同属只读影响扫描范围。核对 cleanup 成对消费原生 `--upgrade-plan`／`--upgrade-receipt`：只接受一个完整 canonical Onboard 替换、精确规范字节与摘要命名的 vault 文档、当前 after 和旧包 before／完整原件；只读验旧公钥与指纹，不执行旧代码、不补签。清理回执保留 `upgrade_context`，重试不得丢弃或换链，followup／部署／迁移恢复不得借此消费。只对与实际 vendor 足迹及清理依赖无关、且发现路径集合和 profile／工具绑定不变的 file／absent 变化采用 cleanup-only 判定；其他阶段仍严格拒绝。核对最后写前和发布前的保留资产／revision 复验，以及晚期漂移下实测结果仍可保存；无人值守检查不得执行真实清理或升级。
+- `sbtd-workflow-onboard/scripts/sbtd_cleanup_upgrade.py` 同属只读影响扫描范围。核对 cleanup 成对消费原生 `--upgrade-plan`／`--upgrade-receipt`：只接受一次完整 canonical Onboard 替换、精确规范字节与摘要命名的 vault 文档、当前 after 和旧包 before／完整原件；只读验旧公钥与指纹，不执行旧代码、不补签。v1 的保留资产须与 verification 相同。若被替换的包本身是保留资产，v2 须展示转换和完整清理清单、另行确认；恢复仅限该凭证记录为已完成的清理项，不恢复旧部署、接线或包。重试不得换链，followup 和部署不得借此扩权。只对与实际 vendor 足迹及清理依赖无关、且发现路径集合和 profile／工具绑定不变的 file／absent 变化采用 cleanup-only 判定；其他阶段仍严格拒绝。核对最后写前和发布前的保留资产／revision 复验，以及晚期漂移下实测结果仍可保存；无人值守检查不得执行真实清理或升级。
 
-- 评估迁移/部署变更时区分 successor 与 cleanup 闭合后的 OMP followup：后者由五个 `--followup-*` 输入绑定前批 manifest/apply/deployment/verified verification/cleanup，仅允许显式 init/omp、完整部署闭包与本批恢复；不得建议省略证据、放宽旧 successor 门或把计划成功当作 live 接线授权。无人值守自动化仅检查契约，不执行 followup 部署、sync 或备份处置。
+- 对 v2 清理树，核对 `sbtd_windows_cleanup_tree.py` 及对应 POSIX 原语是否绑定清理前的实际权限，并从本次原件恢复；较早的 apply 备份或 vault 自身的权限都不证明清理前状态。只读核对，不执行权限变更或清理。
+
+- 评估迁移／部署变更时区分 successor 与 cleanup 闭合后的 OMP followup：五项 `--followup-*` 原始输入绑定前批 manifest、apply、deployment、已验证记录与迁移 cleanup。若独立退役改变了前驱结果，另须成对提供 `--followup-retirement-plan` 和 `--followup-retirement-receipt`，核对同一范围、精确转换和未回退的完成凭据；二者不取代五项原始输入，不赋予新的写权。仅允许显式 init/omp、完整部署闭包与本批恢复；无人值守自动化只检查契约，不执行 followup 部署、sync 或备份处置。
 
 - 五个`sbtd_migration*.py`运行模块和三份migration资产仅可读取评估，不能在版本检查中执行真实迁移或变更原件；旧格式／所有权pin是兼容性依据，不随latest自动升级。检查plan/apply/verify实际接线、私有候选与原件、累计部分回执、Codex/OMP完整共享依赖和真实报告消费；不把合法fixture当作部署、cleanup或recovery已实现，不改原生报告schema，不写真实HOME/live automation。恢复成功只表示受管数据／配置按绑定回执 reconcile，不等于已退役 Trellis 可执行或可写，旧运行时 `runtime_readiness` 保持未验证；同一运行时部分回执重试不替代签名前驱—后继配对加完整成功回执的前驱接受；live 实际回执与独立隔离故障／恢复测试证据互不替代，不得把任一侧写成另一侧已通过。`sbtd_reconciliation.py` 同属只读评估范围：核对 `migration --phase reconcile` 的显式 `--yes` 同意门先于任何写入／smoke、历史证据路径真实缺失、输出全新不覆盖且二者位于原 manifest 私有目录、`payload.reconciliation` 的 `current-state`／`historical_execution: unknown` 标记、before 由保留原件证明而 after 为新鲜实测、不伪造历史退出码／成功事实／旧时间戳、写入仅限新鲜私有报告与新证据；后续标准 verify 的 `acceptance_basis: current-state` 与证据精确绑定且普通证据无标记仍有效。版本检查不得执行真实 reconcile 或 verify，不写入任何证据文件，不把 typed current-state 证据当作原进程已完成或 live 安装／清理授权。
 
 - 现态来源兼容性复核须区分纯契约的原始字节绑定与实际消费者的文件／血统校验：manifest/apply 引用必须是安全且摘要匹配的真实文件；观察者须属于 manifest 同运行时或精确验签的前驱→后继配对，不能接受反向／无关配对，也不能把历史观察者强制等同当前消费者。仅静态评估或隔离验证，不重封旧证据、不自动生成血统签名或安装运行时。
+- 现态可供验证，不单独授权恢复时删除或覆盖文件。按资源区分观察结果与独立写入凭证；没有凭证的文件保留，其他有凭证的操作不受此项影响。
 
 - 新跨运行时现态证据的 `observer_lineage` 须保留原始已验签授权，历史消费使用已安装受信公钥，不以当前配对文件替代历史授权，也不信任证据内嵌密钥；旧无证明记录不取得无条件放行。核对 verify 返回前及 cleanup 写前／发布前的来源复验，晚期漂移仍保留真实非成功累计结果，不丢失已发生操作。这些仅为兼容性影响检查，不授权重封、重新签名或真实清理。
 
@@ -83,7 +88,7 @@
 
 - 现态接受的最终顺序应为较重语义／来源链验证在先、纯快照复核在后；固定来源引用可再验而无需重读并解析整个祖先链。核对目标、原件、报告、来源及absent观测的末端刷新，不把这种有界检查称作跨进程CAS，也不通过反复交换检查顺序掩盖另一侧的实际漂移回归。
 
-- 清理扩展模块 `sbtd_cleanup_targets.py`、`sbtd_cleanup_legacy.py` 与 vendor 卸载适配器 `sbtd_trellis_uninstall.py` 仅可读取评估：核对 `cleanup-legacy --phase plan|apply` 接线、私有备份根封存/消费 plan 与累计回执、`--confirm-cleanup` 等于当前 plan_id、apply 重检测范围漂移即 blocked、plan 可选 `--global-skills-dir`（仅 plan 阶段）且选定 Skills 根封存进计划、apply 只消费封存根且无根参数/不受环境重定向、migration 批次参数不变、plan/apply 在任何目标写入前拒绝相等或互相嵌套的候选路径、OMP 检测含 `active_omp_paths` 按相对 `PI_CONFIG_DIR` 与 `OMP_PROFILE` 优先于 `PI_PROFILE` 解析的有效配置、同一目录项的路径拼写别名去重而不同硬链接目录项分开处理、计划时封存完整 vendor 足迹且执行前私有备份全部足迹、部分失败按实测逐项记录且调和前阻断重试、fail-stop、重试不重放；不把合法 fixture 当作清理已实现，不执行真实清理，不写真实 HOME/live automation。
+- 清理扩展模块 `sbtd_cleanup_targets.py`、`sbtd_cleanup_legacy.py` 与 vendor 卸载适配器 `sbtd_trellis_uninstall.py` 仅可读取评估：核对 `cleanup-legacy --phase plan|apply|rollback`。私有备份根封存计划与累计回执；apply 与 rollback 的 `--confirm-cleanup` 必须等于当前 plan_id，rollback 另需匹配回执及未漂移的写后态。apply 重检测范围漂移即 blocked；`--global-skills-dir` 仅可用于 plan，后续只消费封存根，不受环境重定向。迁移批次参数不变。写入前拒绝相等或嵌套候选；OMP 检测按 `active_omp_paths`、相对 `PI_CONFIG_DIR`、`OMP_PROFILE` 优先于 `PI_PROFILE` 解析有效配置。目录项的路径拼写别名去重，不同硬链接目录项分开。计划封存完整 vendor 足迹，执行前私有备份全部足迹，部分失败按实测逐项记录；调和前阻断重试，不重放已证实操作。不执行真实清理，不写真实 HOME/live automation。
 
 - 复核清理安全修复时，检查实际 Skills 根的逻辑绑定在物理共享根合并后仍存在、退役目标只允许其直接子目录；检查 vendor 在备份完成后复验 `skipped_missing` 仍为 absent；检查重试只继承已成功且与封存预期相符的 vendor after-state 和原件备份；同一确认流程内，仅减少由绑定回执证明已完成的项且其余目标/效果不变时不重复询问，新增或改变效果仍要确认。以上仅静态评估或隔离验证，不执行真实清理。
 
@@ -91,7 +96,7 @@
 
 - 评估发布前环境保留风险时区分主 PRD P3-05（验证环境与旧受管接线的退役及必要保留交接）和 P3-04（私有备份的独立处置）；TEMP 名称、方案确认或任务 done 均不能证明无运行／恢复依赖。自动化仅只读评估，不执行环境删除、Orca HOME 清理或 MCP 替换，不提前宣称 planned 任务完成。
 
-- 评估旧数据兼容性时，区分受支持数据布局与 vendor 卸载 CLI pin；0.6.15 特定用户内容 hash 声明不得升级为生成文件所有权，也不得豁免发布／私有保全批准，0.6.17 原有拒绝边界保留。无宿主项目的空 platforms 只在宿主根真实缺失时成立；验证阶段仍复核宿主出现／漂移与根 marker 操作完整性，不用空列表或可重算 manifest 摘要掩盖缺失操作。版本和元数据须从封存 inventory／原件解析，不能在原件上改版本号过门。
+- 评估旧数据兼容性时，区分受支持数据布局与 vendor 卸载 CLI pin；0.6.15 特定用户内容 hash 声明不得升级为生成文件所有权，也不得豁免发布／私有保全批准，0.6.17 原有拒绝边界保留。新计划和写入阶段仍复核空 platforms 项目的宿主根与 marker；D7 只读存档观察不要求后来新增的宿主根消失，也不将其纳入旧计划。核对其他封存资源，不用空列表或可重算 manifest 摘要掩盖缺失操作。版本和元数据须从封存 inventory／原件解析，不能在原件上改版本号过门。
 
 - 精确模板兼容只接受受信 ownership 资产记录的路径／发行版本／完整内容摘要及可复核来源；评估旧登记不符时，不改项目 `.template-hashes.json`、不动态获取或跟随 latest 扩大钉。混合 AGENTS 只能由既有验签、实际前态及精确候选批准承接，不加入生成文件钉；复核 plan、apply／重试及 retained-original 消费的一致拒绝边界。官方模板版本、旧数据布局和 vendor 卸载 CLI pin 三者分开报告。
 
@@ -99,13 +104,13 @@
 
 - 已对齐 AGENTS 的 no-touch 仅限执行包项目模板逐字一致并封存独立不变证据，不能把任意规则认领为生成资产或跳过后续漂移复验。仅文档历史按逐文件源路径归档，不伪造 task 元数据，不转移真实 task 附件逃避闭包。历史分支交接须区分计划 HEAD 取证与旧分支事实、明确后续恢复选择，不自动切分支或重绑定；仅静态／隔离验证，真实文件发布和部署仍需审批。
 
-- 复核迁移 apply 到部署时的项目 AGENTS：以已批准、验签的候选正文和实际前态为准。只允许解除精确匹配的维护暂停前缀，以及按已批准的部署计划追加或更新指定受管段；其余正文逐字保留。不能用通用模板覆盖项目约束，也不能仅凭暂停前缀认领未批准的正文。原始批次、后继批次、重试、验证与恢复沿用同一判定；普通 init 和 no-touch 的语义不变。
+- 复核迁移 apply 到部署时的项目 AGENTS：以已批准、验签的候选正文和实际前态为准。新部署只解除精确匹配的维护暂停前缀，其余正文逐字保留，不新增受管围栏。验证已完成的历史部署时，按当时批准的计划判断历史受管段的追加或更新。不能用通用模板覆盖项目约束，也不能仅凭暂停前缀认领未批准的正文。原始批次、后继批次、重试、验证与恢复沿用相应版本的判定；普通 init 和 no-touch 的语义不变。
 
 - 复核 OMP 迁移配置输入的阶段后态：apply 按计划移除旧宿主文件后，部署／重试／验证／恢复只能消费已绑定成功回执、连续前后态和完整原件证明的变化；输入路径集合及无关漂移仍严格核对。不能重封 manifest、恢复旧入口或放宽 runtime-lineage 签名来绕过拒绝；只做静态／隔离验证，不执行真实续部署。
 
 <a id="platform-wiring"></a>
 ## 平台接线、协议与隐私
-- 宿主配置格式变化时，沿实际导入核对 `sbtd-workflow-onboard/scripts/` 下的实现：`sbtd_omp_sources.py` 使用 `sbtd_omp_wiring.py` 解析配置；升级与迁移模块还使用 `sbtd_codex_wiring.py`、`sbtd_omp_wiring.py` 生成或校验候选。只读源码，不修改或执行接线。T3 删除或拆分这些依赖时，随消费者更新读取范围。
+- 宿主配置格式变化时，沿实际导入核对 `sbtd-workflow-onboard/scripts/`：`sbtd_omp_sources.py` 解析 OMP 配置来源，`sbtd_deployment.py` 校验部署声明，`sbtd_retirement.py` 判定旧条目归属，`sbtd_onboard_retirement.py` 将候选纳入显示的计划。只读检查 `sbtd_probe_links.py` 与 `upgrade verify --probe` 的授权边界。根安装器在加载所选实现前，由 `installer_source_check.py` 按操作静态核对入口、写入模块及相关适配器的契约；OMP 首装绑定另有专用契约。精确版本以当前检查器为准。能解析参数不证明支持写入，旧版限定只读操作另行处理。不得执行接线或宿主探针。
 
 - `.gitattributes` 仅作为载荷原始字节边界的只读评估对象：`sbtd-workflow-onboard/** -text` 防止 checkout 改写固定摘要输入；检查目录摘要统一按相对 POSIX 字符串排序，不按平台路径对象排序。不得为消除校验失败而转换 stable 镜像字节、重写 pin 或放宽私有目录 DACL。
 
@@ -121,12 +126,16 @@
 <a id="ci-native"></a>
 ## CI调度、原生平台与文件权限
 - CI 只读影响范围另包含 `.github/workflows/validation.yml`、`.github/test-weights.json`、`tests/run_ci.py`、`tests/test_sbtd_followup_batch.py` 和 `tests/test_sbtd_reconciliation.py`。评估分片的完整发现集合、互斥 test ID、同 SHA 成功回执与聚合门禁；保留平台原生权限／路径／Shell 行为和最低 TOML 编辑器变体。耗时权重只影响分配，不决定是否运行用例；不能以删安全用例、增加 skip 或只核对 shard 数量冒充覆盖保持。缩小边界夹具输入时保留完整清单生命周期与已安装副本锚点，不缓存安全结论、不复用回执、不省略新鲜校验或漂移阶段；区分并行等待与总 runner 成本，以同环境完整样本验证性能。汇总保留原生 skip 与 subTest 明细，不从父例状态推导跳过事件总数。版本检查不触发 CI、不修改上述文件。
+- Windows 四台执行器仍须覆盖完整集合。评估 `tests/run_ci_windows_standard.ps1` 和普通用户专用分片时，区分托管账户与临时非管理员的原生证据；定点诊断、跳过或不同 SHA 不替代完整聚合。
+
+安装器依赖或 Python 启动参数变化时，区分主分片与 Linux 上单独运行的 Python 3.10 安装预检；主解释器通过不能替代该兼容性用例。
 
 ### CI与Win32新增核对点
 
 - fixture单元分片：`tests/run_ci.py`、`tests/test_ci_selection.py`和实际workflow矩阵三者一致；模块/类fixture（包括继承或staticmethod形式）不能被拆散，同片恢复发现顺序。缺权重新例仍被选中并报告估算，不把新例静默遗漏。
 - 权重证据消费：刷新只接受同一非空源码修订、完整互斥范围、各分片最新且唯一的attempt；非规范数字文件名、失败、额外/缺失分片、重复测量和selected/cases不一致均拒绝。检查者与消费计时者必须使用同一集合。这里只读评估 `--refresh-weights` 合同，不执行会改写权重文件的命令。
 - Windows ACL：`sbtd_migration_files.py`的Win32调用绑定缓存不是ACL决定缓存。每次检查新鲜owner/DACL；NULL/无效DACL、非受信主体、Deny/未知ACE、无法读取均拒绝，空有效DACL与NULL区分。继承标志本身不是拒绝条件；新建私有目录仍保护DACL。句柄身份检查不等于原子mkdir＋ACL设置，不宣称消除可信单controller父目录边界之外的换目录竞态。
+- 区分 Windows 私有备份与发布前暂存：核对目标及后代的内容访问权，不能只以父目录私有或可重放原 DACL 证明暂存安全。若不能证明，预览不得给出退役确认。
 - 原生验收不能静默省略属主或ACL夹具；设置失败、skip/xfail不算必需native通过。真实Windows证明、PowerShell差分对照和故障注入分别报告，未知ACE或竞态的静态审查不冒充已实测。
 - 目录holder复用只限本操作/同父目录；每文件仍检查身份、权限、空目录、路径和内容，未知对象保留，不递归删除。失败清理不得覆盖主失败的精准retained引用或把部分结果写成成功。
 - 覆盖重叠不等于行为冗余：逐例行/分支集合只能筛选，仍须比较fixture、输入、消费者断言、状态转移及平台语义。子进程/复制安装包/原生API的覆盖盲区和必需native案例保留；具体减少测试范围需要独立审阅，版本检查本身不删除测试或修改选择器。

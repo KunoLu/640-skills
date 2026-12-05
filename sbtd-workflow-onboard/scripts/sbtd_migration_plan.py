@@ -43,18 +43,27 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Collection, Mapping, Sequence
+import sys
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, NoReturn, cast
+from typing import Any, BinaryIO, NoReturn, cast
 from urllib.parse import unquote, urlsplit
 
 import onboard_contracts as contracts
 from onboard_contracts import ContractError
+import sbtd_retirement_permissions as windows_permissions
 from sbtd_identity import DeveloperStore
 from sbtd_migration_files import (
     _canonical,
+    _create_private_darwin_file,
     _lstat,
+    _mkdir_private_darwin,
+    _private_sibling,
+    _require_same_observation,
+    _win32_acl_private,
+    _windows_private_creation,
     directory_snapshot,
     read_file,
     require_private_directory,
@@ -65,9 +74,11 @@ from sbtd_migration_legacy import (
     validate_projection_graph,
     validate_task_projection,
 )
-from sbtd_task_state import TERMINAL_STATUSES
+from sbtd_task_state import TERMINAL_STATUSES, TaskStateError, TaskStore
 
 __all__ = ["plan_migration", "validate_legacy_inputs"]
+
+INSTALLER_WRITE_CONTRACT = 3
 
 _PACKAGE = Path(__file__).resolve().parents[1]
 _IGNORE_ASSET = _PACKAGE / "assets" / "migration-local-ignore.txt"
@@ -223,6 +234,10 @@ def _physical_root(value: Any) -> Path:
 
 def _reference(path: Path) -> dict[str, Any]:
     return {"path": str(path), "state": snapshot(path)}
+
+
+def _raw_file_reference(path: Path, raw: bytes) -> dict[str, Any]:
+    return {"path": str(path), "state": {"type": "file", "checksum": hashlib.sha256(raw).hexdigest()}}
 
 
 def _present_file_reference(path: Path, label: str) -> dict[str, Any]:
@@ -1040,10 +1055,13 @@ def _assign_items(
 
 
 def _validate_successor_project_operations(
-    root: Path, project: Mapping[str, Any]
-) -> None:
+    root: Path, project: Mapping[str, Any], *, archived_package: Path | None = None,
+    check_live_no_touch: bool = True,
+) -> tuple[Mapping[str, Any], ...]:
     """A successor project carries exactly its pending legacy retirement."""
-    _check_agents_no_touch_untouched(project)
+    no_touch_references = _check_agents_no_touch_untouched(
+        project, archived_package=archived_package, check_live=check_live_no_touch,
+    )
     sources = project["sources"]
     if (
         len(sources) != 1
@@ -1062,6 +1080,7 @@ def _validate_successor_project_operations(
             "a successor project carries exactly its legacy retirement",
         )
     _check_cleanup_operation(root, remaining[0], sources[0])
+    return no_touch_references
 
 
 def _verify_successor_predecessor(
@@ -1074,18 +1093,16 @@ def _verify_successor_predecessor(
     results must equal the real receipt's results, and the predecessor must
     be a deployment-less original batch. Read-only.
     """
-    from sbtd_migration import _check_reference, _private_document, _result_index
+    from sbtd_migration import _private_document, _result_index
 
     successor = manifest["payload"]["successor"]
     manifest_ref = successor["manifest_ref"]
     receipt_ref = successor["apply_receipt_ref"]
-    _check_reference(manifest_ref)
-    _check_reference(receipt_ref)
     prev_manifest, manifest_raw = _private_document(
-        Path(manifest_ref["path"]), "manifest"
+        Path(manifest_ref["path"]), "manifest", state=manifest_ref["state"]
     )
     prev_receipt, apply_raw = _private_document(
-        Path(receipt_ref["path"]), "apply_receipt"
+        Path(receipt_ref["path"]), "apply_receipt", state=receipt_ref["state"]
     )
     if (
         prev_manifest["manifest_id"] != successor["manifest_id"]
@@ -1128,6 +1145,8 @@ def _bind_followup_predecessor(
     prev_verification: Mapping[str, Any],
     prev_cleanup: Mapping[str, Any],
     raw_documents: Mapping[str, Any],
+    *,
+    historical_limits: list[str] | None = None,
 ) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
     """Bind one fully completed Codex predecessor chain. Read-only.
 
@@ -1162,6 +1181,7 @@ def _bind_followup_predecessor(
             "a followup batch cannot consume an upgrade-backed cleanup",
         )
     from sbtd_migration import (
+        _bind_legacy_d7,
         _check_source_backups,
         _check_stage_backups,
         _require_reconciliation_provenance,
@@ -1187,6 +1207,29 @@ def _bind_followup_predecessor(
             "followup-conflict",
             "a followup batch cannot follow another followup batch",
         )
+    from sbtd_deployment import legacy_graft_operations, validate_deployment_declarations
+
+    if "graft" in prev_payload["tool_versions"] or legacy_graft_operations(prev_payload):
+        _bind_legacy_d7(prev_manifest)
+        validate_deployment_declarations(
+            prev_payload, readonly_legacy=True, archived_observation=historical_limits is not None,
+        )
+        reconciled = prev_deployment["payload"].get("reconciliation") is not None
+        omissions = contracts.archived_installation_omissions(
+            prev_payload, allow_self_install=historical_limits is None,
+        )
+        if historical_limits is None:
+            if reconciled:
+                _fail("followup-conflict", "current-state reconciliation is not a historical Graft write receipt")
+            if omissions:
+                _fail("followup-conflict", "historical predecessor has unproven installation omissions")
+        else:
+            historical_limits.extend(omissions)
+            if reconciled:
+                historical_limits.append(
+                    "The predecessor deployment was reconciled from current state; "
+                    "it does not prove historical execution or permissions."
+                )
     _check_source_backups(prev_manifest)
     _check_stage_backups(
         {
@@ -1208,8 +1251,19 @@ def _bind_followup_predecessor(
     return ancestors
 
 
+_FOLLOWUP_DOCUMENT_SLOTS = (
+    ("manifest", "manifest_ref", "manifest_id"),
+    ("apply_receipt", "apply_receipt_ref", "apply_id"),
+    ("deployment_evidence", "deployment_evidence_ref", "deployment_id"),
+    ("verification", "verification_ref", "verification_id"),
+    ("cleanup_receipt", "cleanup_receipt_ref", "cleanup_id"),
+)
+
+
 def _verify_followup_predecessor(
     manifest: Mapping[str, Any],
+    *,
+    historical_limits: list[str] | None = None,
 ) -> tuple[
     Mapping[str, Any],
     Mapping[str, Any],
@@ -1224,25 +1278,14 @@ def _verify_followup_predecessor(
     All five documents are re-loaded and fully re-bound on every consumer.
     Read-only.
     """
-    from sbtd_migration import _check_reference, _private_document
+    from sbtd_migration import _private_document
 
     followup = manifest["payload"]["followup"]
-    slots = (
-        ("manifest", followup["manifest_ref"], "manifest_id"),
-        ("apply_receipt", followup["apply_receipt_ref"], "apply_id"),
-        (
-            "deployment_evidence",
-            followup["deployment_evidence_ref"],
-            "deployment_id",
-        ),
-        ("verification", followup["verification_ref"], "verification_id"),
-        ("cleanup_receipt", followup["cleanup_receipt_ref"], "cleanup_id"),
-    )
     documents: dict[str, Any] = {}
     raw_documents: dict[str, Any] = {}
-    for kind, reference, id_key in slots:
-        _check_reference(reference)
-        document, raw = _private_document(Path(reference["path"]), kind)
+    for kind, key, id_key in _FOLLOWUP_DOCUMENT_SLOTS:
+        reference = followup[key]
+        document, raw = _private_document(Path(reference["path"]), kind, state=reference["state"])
         if document[id_key] != followup[id_key]:
             _fail(
                 "binding-violation",
@@ -1257,6 +1300,7 @@ def _verify_followup_predecessor(
         documents["verification"],
         documents["cleanup_receipt"],
         raw_documents,
+        historical_limits=historical_limits,
     )
     return (
         documents["manifest"],
@@ -1295,56 +1339,312 @@ def _followup_outcome_chain(
     return chain
 
 
-def _check_configure_graft_outcome(
-    operation: Mapping[str, Any], target: Path, anchors: Collection[str]
-) -> dict[str, Any]:
-    """Gate a completed configure-graft outcome by managed-section ownership.
+_FOLLOWUP_RETIREMENT_ROLES = {
+    "graft-mcp": "codex-mcp", "graft-hooks": "codex-hooks", "graft-agents": "agents-fence",
+}
 
-    The host runtime legitimately extends these files outside the
-    graft-owned section, so whole-file equality cannot gate them; the
-    sealed chain never carries launch bindings, so ownership is proven by
-    the managed argv/fence shapes instead of recomputed bytes. A missing
-    or unparseable file, or any drift inside the managed section, fails
-    closed; drift outside it does not block. Returns the live target state
-    so followup before-requirements seal the current bytes. ``anchors``
-    are the chain's deploy-phase directory outcomes still present on disk
-    (retired cleanup targets never anchor); Codex launchers must live
-    inside one.
-    """
-    selector = operation["selector"]
-    roots = operation["dependent_projects"]
-    state = snapshot(target)
-    if state["type"] != "file":
-        _fail(
-            "state-conflict",
-            "a completed batch outcome no longer matches the current state",
-        )
-    raw = read_file(target, state)
-    if selector == "graft-omp-mcp":
-        from sbtd_omp_wiring import verify_owned_omp_mcp_section
+_FollowupTransitions = dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]]
 
-        verify_owned_omp_mcp_section(raw, roots)
-    elif selector == "graft-mcp":
-        from sbtd_codex_wiring import verify_owned_mcp_section
 
-        verify_owned_mcp_section(raw, roots, anchors)
-    elif selector == "graft-hooks":
-        from sbtd_codex_wiring import verify_owned_hooks_section
+def _check_followup_retirement_candidate(
+    predecessor: Mapping[str, Any],
+    operation: Mapping[str, Any],
+    result: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    row: Mapping[str, Any],
+    vault: Path,
+) -> None:
+    """Re-prove what the cleanup journal recorded, not what live bytes suggest."""
+    from sbtd_retirement import (
+        _attribute_hooks,
+        _attribute_mcp,
+        _host_role,
+        _retire_fence,
+        _signed_fence_source,
+        render_candidate_bytes,
+    )
 
-        verify_owned_hooks_section(raw, roots, anchors)
-    elif selector == "graft-agents":
-        from sbtd_codex_wiring import verify_owned_agents_fence
-
-        verify_owned_agents_fence(raw)
+    target = operation["target"]
+    role = _FOLLOWUP_RETIREMENT_ROLES[operation["selector"]]
+    original = result["backup_ref"]
+    copy_ref = candidate.get("backup_ref")
+    copy_binding = candidate.get("backup_copy")
+    if copy_binding is None:
+        backup_matches = copy_ref == original
     else:
-        _fail("state-conflict", "unknown Graft configuration selector")
-    return state
+        backup_matches = (
+            original is not None and isinstance(copy_ref, Mapping)
+            and copy_ref.get("state") == original["state"]
+            and copy_binding == {"source_id": contracts._digest(original["path"]), "vault": str(vault)}
+        )
+    allowed_roles = {role, "fixed-root-mcp"} if role == "codex-mcp" else {role}
+    entries = candidate["entries"]
+    if (
+        _host_role(candidate) != role or not isinstance(entries, list) or not entries
+        or any(
+            not isinstance(entry, Mapping) or set(entry) != {"role", "entry"}
+            or not isinstance(entry["role"], str) or entry["role"] not in allowed_roles
+            or not isinstance(entry["entry"], str)
+            for entry in entries
+        )
+        or result["before"] == result["after"]
+        or candidate["before"] != result["after"] or candidate.get("recorded_after") != result["after"]
+        or row["before"] != result["after"] or row["after"] != candidate["desired"]
+        or not backup_matches or candidate.get("retiring_launchers") or candidate.get("replacement_roots")
+    ):
+        _fail("binding-violation", "retirement does not prove the same historical Graft resource")
+    if (fence_approval := candidate.get("fence_approval")) is not None and (
+        role != "agents-fence" or fence_approval != _signed_fence_source(predecessor, target, result["before"], vault)
+    ):
+        _fail("ownership-conflict", "retirement changed the predecessor's signed fence ownership")
+    retained = row["backup_ref"]
+    raw = read_file(Path(retained["path"]), retained["state"])
+    if candidate["action"] == "edit":
+        rendered = render_candidate_bytes(raw, candidate, vault=vault)
+        if row["after"] != _raw_file_reference(Path(target), rendered)["state"]:
+            _fail("binding-violation", "retirement after-state differs from the attributable edit")
+    elif candidate["action"] == "remove-file" and result["before"] == row["after"] == _ABSENT:
+        if role == "agents-fence":
+            fence = _retire_fence(None, raw)
+            attributable = fence is not None and fence[1] and entries == [{"role": role, "entry": "graft-fence"}]
+        else:
+            attributed = _attribute_hooks(None, raw) if role == "codex-hooks" else _attribute_mcp(
+                None, raw, omp=False, toml=True,
+            )
+            attributable = bool(attributed and attributed[1] and {
+                entry["entry"] for entry in entries
+            } == {entry for entry, _launcher in attributed[0]})
+        if not attributable:
+            _fail("ownership-conflict", "retirement does not prove an exclusively Graft-created file")
+    else:
+        _fail("binding-violation", "retirement action does not match the historical write")
+    if role == "codex-mcp" and (package := contracts.archived_onboard_self_installation(predecessor["payload"])):
+        from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
+
+        before = None if copy_ref is None else read_file(Path(copy_ref["path"]), copy_ref["state"])
+        attributed = _attribute_mcp(before, raw, omp=False, toml=True)
+        expected = str(Path(package["path"]) / LEGACY_LAUNCHER_RELATIVE)
+        retired_entries = {entry["entry"] for entry in entries}
+        if attributed is None or not any(
+            launcher == expected and name in retired_entries
+            for name, launcher in attributed[0]
+        ):
+            _fail("binding-violation", "retirement does not prove the self-installed Onboard launcher")
+
+
+def _load_followup_retirement(
+    predecessor: Mapping[str, Any],
+    deployment: Mapping[str, Any],
+    cleanup: Mapping[str, Any],
+    followup: Mapping[str, Any],
+    paths: tuple[Path, Path],
+    *,
+    created_at: str,
+) -> tuple[dict[str, Any], _FollowupTransitions]:
+    """Load the explicit standalone completion for one already-bound chain."""
+    from sbtd_cleanup_legacy import _rollback_paths, inspect_standalone_retirement
+    from sbtd_migration import _legacy_deploy_operations, _result_index
+
+    payload = predecessor["payload"]
+    vault = Path(payload["backup_root"])
+    evidence_paths = [followup[key]["path"] for key in ("manifest_ref", "deployment_evidence_ref")]
+    operations = {
+        op["target"]: op for op in _legacy_deploy_operations(predecessor)
+        if op["selector"] in _FOLLOWUP_RETIREMENT_ROLES
+    }
+    if not operations or deployment["payload"].get("reconciliation") is not None:
+        _fail("followup-conflict", "standalone retirement needs an exact historical Graft write receipt")
+    if any(not Path(path).is_relative_to(vault) for path in evidence_paths):
+        _fail("private-scope", "use the same private predecessor files supplied to standalone retirement")
+    roots = {project["root"] for project in payload["projects"]}
+    observed = inspect_standalone_retirement(
+        *paths, vault=vault, environ=os.environ, expected_roots=roots, expected_targets=operations.keys(),
+    )
+    if not (
+        contracts._parse_timestamp(cleanup["payload"]["finished_at"])
+        <= contracts._parse_timestamp(observed["created_at"])
+        <= contracts._parse_timestamp(observed["finished_at"])
+        <= contracts._parse_timestamp(created_at)
+    ):
+        _fail("binding-violation", "retirement is outside the completed predecessor and followup window")
+    results = _result_index(deployment)
+    transitions: _FollowupTransitions = {}
+    reserved = set(map(Path, observed["evidence_paths"])) - set(_rollback_paths(vault, observed["plan_id"]))
+    for target, transition in observed["transitions"].items():
+        candidate, row = transition["candidate"], transition["row"]
+        operation = operations[target]
+        result = results[operation["resource_id"]]
+        cwds = candidate.get("codex_cwds", [])
+        if (
+            candidate.get("evidence_kind") != "manifest-deployment"
+            or candidate.get("evidence_paths") != evidence_paths
+            or not isinstance(cwds, list)
+            or any(not isinstance(root, str) or root not in roots for root in cwds)
+        ):
+            _fail("binding-violation", "retirement did not use the selected historical deployment evidence")
+        _check_followup_retirement_candidate(predecessor, operation, result, candidate, row, vault)
+        if (original := candidate.get("backup_ref")) is not None:
+            reserved.add(Path(original["path"]))
+        if (approval := candidate.get("fence_approval")) is not None:
+            reserved.add(Path(approval["approval"]["path"]))
+        transitions[target] = (result, row["after"])
+    if not transitions:
+        _fail("followup-conflict", "cleanup did not complete a separately retired historical resource")
+    proof = {
+        key: observed[key] for key in ("plan_id", "receipt_id", "plan_ref", "receipt_ref")
+    }
+    reserved.difference_update(paths)
+    proof["evidence_refs"] = [
+        _raw_file_reference(path, read_file(path)) for path in sorted(reserved, key=str)
+    ]
+    bound = followup.get("retirement")
+    if bound is not None and proof != bound:
+        _fail("binding-violation", "sealed followup retirement evidence changed")
+    return proof, transitions
+
+
+def _bound_followup_retirement(
+    manifest: Mapping[str, Any],
+    predecessor: Mapping[str, Any],
+    deployment: Mapping[str, Any],
+    cleanup: Mapping[str, Any],
+) -> _FollowupTransitions:
+    payload = manifest["payload"]
+    followup = payload["followup"]
+    retirement = followup.get("retirement")
+    if retirement is None:
+        return {}
+    _, transitions = _load_followup_retirement(
+        predecessor, deployment, cleanup, followup,
+        (Path(retirement["plan_ref"]["path"]), Path(retirement["receipt_ref"]["path"])),
+        created_at=payload["created_at"],
+    )
+    return transitions
+
+
+@contextmanager
+def _lock_followup_retirement(payload: Mapping[str, Any]) -> Iterator[None]:
+    """Serialize a dependent write with rollback of its standalone receipt."""
+    bound = (payload.get("followup") or {}).get("retirement")
+    if bound is None:
+        yield
+        return
+    from sbtd_cleanup_legacy import _cleanup_execution_lock, _require_open_execution
+
+    vault = require_private_directory(Path(payload["backup_root"]))
+    # Followup binds cleanup-legacy, whose rollback key is its exact plan ID.
+    with _cleanup_execution_lock(vault, bound["plan_id"]):
+        _require_open_execution(vault, bound["plan_id"])
+        yield
+
+
+def _followup_installation_prestates(
+    predecessor: Mapping[str, Any], deployment: Mapping[str, Any],
+) -> dict[str, Any]:
+    from sbtd_migration import _result_index
+
+    states = {
+        result["resource_id"]: result["after"]
+        for result in _result_index(deployment).values()
+        if result["status"] == "succeeded" and result["after"] is not None
+    }
+    payload = predecessor["payload"]
+    if "graft" in payload["tool_versions"] and (self_install := contracts.archived_onboard_self_installation(payload)):
+        # A packaged original at this exact target is a before-state, not a
+        # fabricated successful deployment result.
+        states[contracts.resource_id("directory", self_install["path"])] = self_install["state"]
+    return states
+
+
+def _require_followup_self_installation(
+    payload: Mapping[str, Any], predecessor: Mapping[str, Any], retired: _FollowupTransitions,
+) -> None:
+    archived = predecessor["payload"]
+    if "graft" not in archived["tool_versions"]:
+        return
+    reference = contracts.archived_onboard_self_installation(archived)
+    if reference is None:
+        return
+    mcp = Path(contracts.archived_codex_home(archived)) / "config.toml"
+    if str(mcp) not in retired:
+        _fail("retirement-required", "historical Onboard self-installation requires its bound retirement pair")
+    replacements = [
+        op for op in payload["shared_operations"]
+        if op["phase"] == "deploy" and op["change"]["kind"] == "copy-directory"
+        and Path(op["target"]).name == "sbtd-workflow-onboard"
+    ]
+    if len(replacements) != 1 or (
+        replacements[0]["target"] != reference["path"]
+        or replacements[0]["before_requirement"] != {"kind": "state", "state": reference["state"]}
+    ):
+        _fail("followup-conflict", "historical Onboard self-installation must bind the exact replacement target")
+
+
+def _refresh_followup_retirement(manifest: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    """Re-prove predecessor authority, returning the bound documents for a final recheck."""
+    payload = manifest["payload"]
+    followup = payload.get("followup")
+    if followup is None:
+        return ()
+    predecessor, applied, deployment, _, cleanup, ancestors = _verify_followup_predecessor(manifest)
+    retired = _bound_followup_retirement(manifest, predecessor, deployment, cleanup)
+    _require_followup_self_installation(payload, predecessor, retired)
+    _check_followup_predecessor_outcomes(
+        _followup_outcome_chain(predecessor, applied, deployment, cleanup, ancestors),
+        overwritten={operation["target"] for operation in contracts._manifest_operations(payload)},
+        retired=retired,
+    )
+    _require_followup_ignore_protection(Path(project["root"]) for project in payload["projects"])
+    references = [followup[key] for _, key, _ in _FOLLOWUP_DOCUMENT_SLOTS]
+    for member in (predecessor, *(ancestor for ancestor, _ in ancestors)):
+        if successor := member["payload"].get("successor"):
+            references.extend((successor["manifest_ref"], successor["apply_receipt_ref"]))
+    if retirement := followup.get("retirement"):
+        references.extend((retirement["plan_ref"], retirement["receipt_ref"]))
+    if reconciliation := deployment["payload"].get("reconciliation"):
+        references.extend(reconciliation[key] for key in (
+            "manifest_ref", "apply_receipt_ref", "missing_deployment_evidence",
+        ))
+    return tuple(references)
+
+
+def _require_retirement_read_only(
+    retired: Collection[str], targets: Collection[str],
+) -> None:
+    if any(contracts._publication_paths_overlap(path, target) for path in retired for target in targets):
+        _fail("scope-conflict", "followup cannot write a separately retired resource")
+
+
+def _historical_followup_fence_before(
+    result: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    """Prove the old managed section from this followup's actual pre-write backup."""
+    from sbtd_retirement import _pinned_fence_span
+
+    if (
+        result is None or result["status"] != "succeeded"
+        or result["before"]["type"] != "file" or result["backup_ref"] is None
+        or result["backup_ref"]["state"] != result["before"]
+    ):
+        _fail("original-unavailable", "the historical followup lacks its retained AGENTS original", exit_code=3)
+    backup = result["backup_ref"]
+    try:
+        original = read_file(Path(backup["path"]), backup["state"]).decode("utf-8")
+    except UnicodeDecodeError:
+        _fail("ownership-conflict", "the historical followup AGENTS original is not UTF-8")
+    if _pinned_fence_span(original) is not None:
+        return result["before"]
+    _fail("ownership-conflict", "the historical followup AGENTS original lacks its intact managed fence")
 
 
 def _check_followup_predecessor_outcomes(
     chain: Sequence[tuple[Mapping[str, Any], Mapping[str, Mapping[str, Any]]]],
     *,
     overwritten: Collection[str],
+    retired: Mapping[str, tuple[Mapping[str, Any], Mapping[str, Any]]] | None = None,
+    historical_followup: bool = False,
+    historical_deploy: Mapping[str, Any] | None = None,
+    issues: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Require current predecessor outcomes; exempt followup-overwritten targets.
 
@@ -1354,11 +1654,28 @@ def _check_followup_predecessor_outcomes(
     the carried copy then holds the proof. The latest proven after-state
     per target is the live expectation unless the followup batch
     legitimately rewrites that target, in which case the followup's own
-    concrete before-requirement and receipts carry the proof. Directory
-    and other whole-resource targets pin the recorded historical
-    after-state; configure-graft targets prove their managed section and
-    map the current live snapshot.
+    concrete before-requirement and receipts carry the proof. A normal
+    followup does not claim new unsigned project AGENTS bytes outside retired
+    markers. Signed project bodies still require an exact outcome.
+    Historical verification proves an overwritten managed fence
+    in the followup original. A historical read-only verify can collect
+    live observation failures by dependent project without weakening the
+    structural evidence gates or any writer's freshness check.
     """
+    from sbtd_deployment import graft_operation
+    from sbtd_migration import _require_archived_runtime_hop
+
+    def report(operation: Mapping[str, Any], status: str) -> None:
+        assert issues is not None
+        for root in operation["dependent_projects"]:
+            if issues.get(root) != "failed":
+                issues[root] = status
+
+    project_agents = {
+        str(Path(project["root"]) / "AGENTS.md")
+        for manifest, _ in chain
+        for project in manifest["payload"]["projects"]
+    }
     declared: list[tuple[int, Mapping[str, Any], bool]] = []
     latest: dict[
         str, tuple[tuple[int, int], Mapping[str, Any], Mapping[str, Any]]
@@ -1369,6 +1686,10 @@ def _check_followup_predecessor_outcomes(
             for project in manifest["payload"]["projects"]
             for operation in project["private_operations"]
         ] + list(manifest["payload"]["shared_operations"])
+        if any(graft_operation(operation) for operation in operations):
+            # This check also consumes pre-indexed chains. Prove the hop
+            # before interpreting incomplete operations as live drift.
+            _require_archived_runtime_hop(manifest["payload"]["tool_versions"])
         for operation in operations:
             proven = False
             results = stage_results.get(operation["phase"])
@@ -1405,38 +1726,72 @@ def _check_followup_predecessor_outcomes(
                 "the completed batch history cannot prove every declared resource",
             )
     outcomes = {target: item[1]["after"] for target, item in latest.items()}
-    # Anchors prove path containment only, so every live directory
-    # deployment outcome qualifies — including trees the followup
-    # overwrites, whose content stays pinned by the sealed
-    # before-requirement and is re-measured before any write at execute.
-    # Retired trees (cleanup removals, after absent) never anchor: their
-    # paths no longer prove anything about the bytes that were deployed.
-    anchors = [
-        target
-        for target, (_key, result, operation) in latest.items()
-        if operation["phase"] == "deploy"
-        and operation["change"]["kind"] != "remove"
-        and operation["owner_kind"] == "directory"
-        and result["after"]["type"] == "directory"
-    ]
-    configure: list[tuple[str, Mapping[str, Any]]] = []
-    for target, (_key, result, operation) in latest.items():
-        if operation["change"]["kind"] == "configure-graft":
-            configure.append((target, operation))
-            continue
+    _require_retirement_read_only(retired or (), overwritten)
+    if retired is not None:
+        for target, (original, after) in retired.items():
+            if target not in latest or latest[target][1] != original:
+                _fail("binding-violation", "retirement does not follow the latest historical write")
+            outcomes[target] = after
+    for target, (_key, _result, operation) in latest.items():
         if target in overwritten:
+            if historical_followup and operation["selector"] == "graft-agents":
+                original = (historical_deploy or {}).get(operation["resource_id"])
+                outcomes[target] = _historical_followup_fence_before(original)
             continue
-        if snapshot(Path(target)) != result["after"]:
-            _fail(
-                "state-conflict",
-                "a completed batch outcome no longer matches the current state",
-            )
-    for target, operation in configure:
-        # Managed-section outcomes are proven even when the followup batch
-        # rewrites the target, and the mapping carries the live state so the
-        # followup's sealed before-requirement matches the current bytes.
-        outcomes[target] = _check_configure_graft_outcome(
-            operation, Path(target), anchors
+        path = Path(target)
+        try:
+            metadata = _lstat(_canonical(path))
+            if metadata is not None and stat.S_ISREG(metadata.st_mode) and metadata.st_nlink > 1:
+                _fail("physical-alias", "a completed predecessor target has ambiguous ownership")
+            live = snapshot(path)
+        except (ContractError, OSError, RuntimeError):
+            if issues is None:
+                raise
+            report(operation, "blocked")
+            continue
+        if live == outcomes[target]:
+            continue
+        ownership = operation.get("ownership", {})
+        retired_marker = (
+            operation["selector"] == "trellis-block"
+            and operation["change"]["kind"] == "remove"
+            and ownership.get("kind") == "managed-marker"
+            and ownership.get("marker") == _TRELLIS_MARKER
+        )
+        ordinary_project_rules = (
+            operation["phase"] == "deploy"
+            and operation["selector"] == "project-rules"
+            and operation["change"]["kind"] == "copy-file"
+            and ownership.get("kind") == "template-source"
+        )
+        if (
+            target in project_agents and live["type"] == outcomes[target]["type"] == "file"
+            and (retired_marker or ordinary_project_rules)
+        ):
+            from sbtd_cleanup_targets import _marker_events
+
+            try:
+                raw = read_file(path, live)
+            except (ContractError, OSError, RuntimeError):
+                if issues is None:
+                    raise
+                report(operation, "blocked")
+                continue
+            try:
+                has_retired_marker = any(
+                    token.startswith(f"<!-- {_TRELLIS_MARKER}:")
+                    for _, _, token in _marker_events(raw)
+                )
+            except (ValueError, RecursionError):
+                has_retired_marker = True
+            if not has_retired_marker:
+                continue
+        if issues is not None:
+            report(operation, "failed")
+            continue
+        _fail(
+            "state-conflict",
+            "a completed batch outcome no longer matches the current state",
         )
     return outcomes
 
@@ -1448,6 +1803,17 @@ def validate_legacy_inputs(
     resolve_original: ResolveOriginal | None = None,
     stage_results: Mapping[str, Mapping[str, Any]] | None = None,
     cleanup_only: bool = False,
+    readonly_legacy: bool = False,
+    archived_package: Path | None = None,
+    no_touch_references: list[Mapping[str, Any]] | None = None,
+    followup_issues: dict[str, str] | None = None,
+    *,
+    archived_no_touch_package: Path | None = None,
+    historical_limits: list[str] | None = None,
+    historical_ignore_issues: dict[str, str] | None = None,
+    retained_cleanup_targets: Collection[Path] = (),
+    excluded_cleanup_targets: Collection[Path] = (),
+    git: Path | None = None,
 ) -> list[dict[str, Any]] | None:
     """Re-validate the complete legacy closure of a sealed manifest.
 
@@ -1472,10 +1838,25 @@ def validate_legacy_inputs(
     returned (sorted by path, each with its sealed and live state) so the
     cleanup receipt can report truthfully what this phase did not
     re-validate. Every other caller receives the historical None return.
+    ``no_touch_references`` receives only live evidence for later refresh;
+    a frozen template is an identity, not a current filesystem input.
+    Signed apply-only recovery can use that frozen template without enabling
+    the broader read-only archive rules for any other input or operation.
+    Only signed historical verification collects live ignore and inherited
+    identity issues per project; sealed operations and originals still bind.
+    Historical verification compares live AGENTS separately from the no-touch
+    binding. Writers still require exact live no-touch bytes.
     """
+    def record_no_touch(references: tuple[Mapping[str, Any], ...]) -> None:
+        if no_touch_references is not None:
+            no_touch_references.extend(references)
+
+    if archived_package is not None and not readonly_legacy:
+        _fail("ownership-conflict", "archive template identities are read-only")
+    observe_archive = archived_package is not None and not cleanup_only
     payload = manifest["payload"]
     if payload.get("followup") is not None:
-        from sbtd_migration import _result_index
+        from sbtd_migration import _legacy_deploy_operations, _result_index
 
         (
             prev_manifest,
@@ -1484,7 +1865,9 @@ def validate_legacy_inputs(
             _prev_verification,
             prev_cleanup,
             ancestors,
-        ) = _verify_followup_predecessor(manifest)
+        ) = _verify_followup_predecessor(
+            manifest, historical_limits=historical_limits if observe_archive else None,
+        )
         prev_payload = prev_manifest["payload"]
         deployment = payload["deployment"]
         if deployment["mode"] != "init" or deployment["platform"] != "omp":
@@ -1497,13 +1880,10 @@ def validate_legacy_inputs(
             for project in payload["projects"]
             for operation in project["private_operations"]
         ] + list(payload["shared_operations"])
-        if any(
-            operation["selector"] == "graft-hooks" for operation in followup_operations
-        ):
-            _fail(
-                "semantic-violation",
-                "a followup batch does not authorize hooks",
-            )
+        if not readonly_legacy:
+            from sbtd_deployment import reject_legacy_execution
+
+            reject_legacy_execution(payload)
         if any(
             operation["before_requirement"]["kind"] != "state"
             for operation in followup_operations
@@ -1537,8 +1917,8 @@ def validate_legacy_inputs(
                 "semantic-violation",
                 "a followup batch cannot bind routing approvals",
             )
+        no_touch_package = _inherited_agents_package(prev_manifest)
         for project in payload["projects"]:
-            _check_agents_no_touch_untouched(project)
             if (
                 project["sources"]
                 or project["platforms"] != prev_by_root[project["root"]]["platforms"]
@@ -1549,6 +1929,9 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "a followup batch alters an inherited project binding",
                 )
+            record_no_touch(_check_agents_no_touch_untouched(
+                project, archived_package=no_touch_package, check_live=not observe_archive,
+            ))
             if any(
                 operation["phase"] != "deploy"
                 for operation in project["private_operations"]
@@ -1565,11 +1948,18 @@ def validate_legacy_inputs(
                 "a followup batch carries only deployment operations",
             )
         overwritten = {operation["target"] for operation in followup_operations}
+        retired = _bound_followup_retirement(manifest, prev_manifest, prev_deployment, prev_cleanup)
+        if not observe_archive:
+            _require_followup_self_installation(payload, prev_manifest, retired)
         predecessor_states = _check_followup_predecessor_outcomes(
             _followup_outcome_chain(
                 prev_manifest, prev_apply, prev_deployment, prev_cleanup, ancestors
             ),
             overwritten=overwritten,
+            retired=retired,
+            historical_followup=archived_package is not None,
+            historical_deploy=None if stage_results is None else stage_results.get("deploy"),
+            issues=followup_issues if _legacy_deploy_operations(prev_manifest) else None,
         )
         for operation in followup_operations:
             target = operation["target"]
@@ -1581,17 +1971,22 @@ def validate_legacy_inputs(
                     "ownership-conflict",
                     "a followup before-state differs from its proven predecessor outcome",
                 )
-        _validate_shared_operations(payload, followup_roots, resolve_original)
-        from sbtd_graft_deployment import validate_deployment_declarations
+        if archived_package is None:
+            _require_followup_ignore_protection(Path(root) for root in followup_roots)
+        elif observe_archive and historical_ignore_issues is not None:
+            for root in followup_roots:
+                _observe_historical_ignore(Path(root), archived_package, historical_ignore_issues)
+        _validate_shared_operations(
+            payload, followup_roots, resolve_original, archived_package=archived_package
+        )
+        from sbtd_deployment import validate_deployment_declarations
 
         ignored = validate_deployment_declarations(
             payload,
-            followup_deployed={
-                result["resource_id"]: result["after"]
-                for result in _result_index(prev_deployment).values()
-                if result["status"] == "succeeded" and result["after"] is not None
-            },
+            followup_deployed=_followup_installation_prestates(prev_manifest, prev_deployment),
             cleanup_only=cleanup_only,
+            readonly_legacy=readonly_legacy,
+            archived_observation=observe_archive,
         )
         _bind_approved_routing(
             payload, [Path(root) for root in followup_roots], bind_live=False
@@ -1600,6 +1995,7 @@ def validate_legacy_inputs(
     if payload.get("successor") is not None:
         prev_manifest, _prev_receipt = _verify_successor_predecessor(manifest)
         prev_payload = prev_manifest["payload"]
+        no_touch_package = _inherited_agents_package(prev_manifest)
         successor_roots = sorted(project["root"] for project in payload["projects"])
         prev_by_root = {
             project["root"]: project for project in prev_payload["projects"]
@@ -1632,10 +2028,14 @@ def validate_legacy_inputs(
         } | {
             operation["resource_id"] for operation in payload["shared_operations"]
         }
+        if archived_package is None:
+            _require_successor_ignore_protection(payload)
+        elif historical_ignore_issues is not None:
+            for root in successor_roots:
+                _observe_historical_ignore(Path(root), archived_package, historical_ignore_issues)
         prev_operations: dict[str, Mapping[str, Any]] = {}
         for project in payload["projects"]:
             root = Path(project["root"])
-            _validate_successor_project_operations(root, project)
             prev_project = prev_by_root[project["root"]]
             if (
                 project["sources"] != prev_project["sources"]
@@ -1647,6 +2047,9 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "a successor batch alters an inherited project binding",
                 )
+            record_no_touch(_validate_successor_project_operations(
+                root, project, archived_package=no_touch_package, check_live_no_touch=not observe_archive,
+            ))
             carried = [
                 operation
                 for operation in project["private_operations"]
@@ -1664,12 +2067,17 @@ def validate_legacy_inputs(
                 )
             original = project["sources"][0]
             inventory_root = Path(original["path"])
-            if snapshot(inventory_root) != original["state"]:
+            if observe_archive:
+                assert resolve_original is not None
+                inventory_root = Path(resolve_original(original)["path"])
+            elif snapshot(inventory_root) != original["state"]:
                 from sbtd_migration import _source_backup_paths
 
                 require_private_directory(Path(payload["backup_root"]))
                 inventory_root = _source_backup_paths(manifest)[original["path"]]
             if directory_snapshot(inventory_root)[0] != original["state"]:
+                if observe_archive:
+                    _fail("original-unavailable", "the complete historical original inventory is unavailable", exit_code=3)
                 _fail(
                     "state-conflict", "the complete original inventory is unavailable"
                 )
@@ -1708,15 +2116,41 @@ def validate_legacy_inputs(
                     "semantic-violation",
                     "an embedded result owns an unknown predecessor resource",
                 )
+            issues = None
+            if observe_archive:
+                if operation["owner_kind"] == "gitignore":
+                    issues = historical_ignore_issues
+                elif operation["change"]["kind"] == "migrate-developer":
+                    issues = followup_issues
+            if issues is not None:
+                from sbtd_migration import _check_reference
+
+                if (original := result["backup_ref"]) is not None:
+                    _check_reference(original, 3)
+                target = Path(operation["target"])
+                root = operation["dependent_projects"][0]
+                try:
+                    if snapshot(target) != result["after"]:
+                        issues[root] = "failed"
+                except (ContractError, OSError, RuntimeError):
+                    issues.setdefault(root, "blocked")
+                continue
             if snapshot(Path(operation["target"])) != result["after"]:
                 _fail(
                     "state-conflict",
                     "a completed batch outcome no longer matches the current state",
                 )
-        _validate_shared_operations(payload, successor_roots, resolve_original)
-        from sbtd_graft_deployment import validate_deployment_declarations
+        _validate_shared_operations(
+            payload, successor_roots, resolve_original, archived_package=archived_package,
+            retained_cleanup_targets=retained_cleanup_targets,
+        )
+        from sbtd_deployment import validate_deployment_declarations
 
-        ignored = validate_deployment_declarations(payload, cleanup_only=cleanup_only)
+        ignored = validate_deployment_declarations(
+            payload, stage_results=stage_results, cleanup_only=cleanup_only, readonly_legacy=readonly_legacy,
+            archived_observation=observe_archive,
+            archived_no_touch_package=no_touch_package,
+        )
         _bind_approved_routing(
             payload, [Path(root) for root in successor_roots], bind_live=False
         )
@@ -1725,6 +2159,8 @@ def validate_legacy_inputs(
     roots = [Path(project["root"]) for project in payload["projects"]]
     assigned = _assign_items(roots, items)
     private_strings = _private_strings(Path(payload["backup_root"]))
+    deployment_mode = (payload["deployment"] or {}).get("mode") if archived_package is None else None
+    no_touch_package = archived_package or archived_no_touch_package
     for project in payload["projects"]:
         root = Path(project["root"])
         closures, documents, optional = _classify_project_items(root, assigned[root])
@@ -1733,13 +2169,18 @@ def validate_legacy_inputs(
         )
         original = project["sources"][0]
         inventory_root = Path(original["path"])
-        if snapshot(inventory_root) != original["state"]:
+        if observe_archive or inventory_root in retained_cleanup_targets:
+            assert resolve_original is not None
+            inventory_root = Path(resolve_original(original)["path"])
+        elif snapshot(inventory_root) != original["state"]:
             from sbtd_migration import _source_backup_paths
 
             require_private_directory(Path(payload["backup_root"]))
             inventory_root = _source_backup_paths(manifest)[original["path"]]
         state, entries = directory_snapshot(inventory_root)
         if state != original["state"]:
+            if observe_archive:
+                _fail("original-unavailable", "the complete historical original inventory is unavailable", exit_code=3)
             _fail("state-conflict", "the complete original inventory is unavailable")
         # The sealed inventory proves the data version and the metadata bytes
         # for every later closure step, live or from the retained backup.
@@ -1763,7 +2204,10 @@ def validate_legacy_inputs(
             "path": str(root / _LEGACY_DIR / _TEMPLATE_HASHES),
             "state": {"type": "file", "checksum": metadata["checksum"]},
         }
-        _check_generated_legacy_bytes(root, inventory_root, entries, hashes)
+        _check_generated_legacy_bytes(root, inventory_root, entries, hashes, git=git, selected_roots=roots)
+        record_no_touch(_check_agents_no_touch_untouched(
+            project, archived_package=no_touch_package, check_live=not observe_archive,
+        ))
         _validate_project_operations(
             root,
             project,
@@ -1771,6 +2215,11 @@ def validate_legacy_inputs(
             read_original,
             metadata_reference,
             version,
+            archived_package=archived_package,
+            archived_no_touch_package=no_touch_package,
+            deployment_mode=deployment_mode,
+            historical_ignore_issues=historical_ignore_issues,
+            observe_archive=observe_archive,
         )
         _inventory_coverage(
             entries,
@@ -1781,6 +2230,8 @@ def validate_legacy_inputs(
             root,
             hashes,
             inventory_root=inventory_root,
+            git=git,
+            selected_roots=roots,
         )
         _check_context_handoffs(
             root,
@@ -1791,16 +2242,25 @@ def validate_legacy_inputs(
             read_original,
             project["source_ref"],
             project["head"],
+            git=git,
+            selected_roots=roots,
         )
     _validate_shared_operations(
-        payload, sorted(str(root) for root in roots), resolve_original
+        payload, sorted(str(root) for root in roots), resolve_original,
+        archived_package=archived_package,
+        retained_cleanup_targets=retained_cleanup_targets,
     )
-    from sbtd_graft_deployment import validate_deployment_declarations
+    from sbtd_deployment import validate_deployment_declarations
 
     ignored = validate_deployment_declarations(
-        payload, stage_results=stage_results, cleanup_only=cleanup_only
+        payload,
+        stage_results=stage_results,
+        cleanup_only=cleanup_only,
+        readonly_legacy=readonly_legacy,
+        archived_observation=observe_archive,
+        excluded_cleanup_targets=excluded_cleanup_targets,
     )
-    _bind_approved_routing(payload, roots, bind_live=False)
+    _bind_approved_routing(payload, roots, bind_live=False, observe_archive=observe_archive)
     return ignored
 
 
@@ -1855,7 +2315,11 @@ def _check_identity_operation(
 
 
 def _check_ignore_operation(
-    root: Path, operation: Mapping[str, Any], read_original: ReadOriginal
+    root: Path,
+    operation: Mapping[str, Any],
+    read_original: ReadOriginal,
+    *,
+    archived_package: Path | None = None,
 ) -> None:
     if (
         operation["phase"] != "apply"
@@ -1866,7 +2330,11 @@ def _check_ignore_operation(
     _check_operation_common(operation, root)
     if Path(operation["target"]) != root / ".gitignore":
         _fail("semantic-violation", "the ignore protection target was altered")
-    asset = {"path": str(_IGNORE_ASSET), "state": snapshot(_IGNORE_ASSET)}
+    asset = (
+        contracts.archived_file_reference(archived_package, "assets/migration-local-ignore.txt")
+        if archived_package is not None
+        else {"path": str(_IGNORE_ASSET), "state": snapshot(_IGNORE_ASSET)}
+    )
     if operation["change"] != {"kind": "ensure-file-block", "source_ref": asset}:
         _fail("semantic-violation", "the ignore protection content was altered")
     if operation["ownership"] != {"kind": "template-source", "reference": asset}:
@@ -1926,9 +2394,12 @@ def _check_platform_closure(
     metadata_reference: Mapping[str, Any],
     version: str,
     agents_no_touch: Any,
+    *,
+    archived_package: Path | None = None,
+    observe_archive: bool = False,
 ) -> None:
     """The remaining operations must be exactly the recorded platform files."""
-    if not platforms:
+    if not platforms and not observe_archive:
         _require_no_host_roots(root)
     hashes_reference: Mapping[str, Any] | None = None
     file_targets: set[str] = set()
@@ -1995,6 +2466,10 @@ def _check_platform_closure(
         # An approved routing replacement owns the root document; a sealed
         # no-touch proof cannot coexist with it.
         derived_no_touch = None
+    elif observe_archive and agents_no_touch is not None:
+        # The exact frozen template binding was proven separately. Ownership
+        # metadata still has to account for the target in the legacy closure.
+        derived_no_touch = agents_no_touch if "AGENTS.md" in hashes else None
     else:
         agents_before = next(
             (
@@ -2005,7 +2480,8 @@ def _check_platform_closure(
             None,
         )
         derived_no_touch = _agents_no_touch(
-            root, hashes, read_original, target_state=agents_before
+            root, hashes, read_original, target_state=agents_before,
+            archived_package=archived_package,
         )
     if agents_no_touch != derived_no_touch:
         _fail(
@@ -2085,8 +2561,13 @@ def _validate_project_operations(
     read_original: ReadOriginal,
     metadata_reference: Mapping[str, Any],
     version: str,
+    *,
+    archived_package: Path | None = None,
+    archived_no_touch_package: Path | None = None,
+    deployment_mode: str | None = None,
+    historical_ignore_issues: dict[str, str] | None = None,
+    observe_archive: bool = False,
 ) -> None:
-    _check_agents_no_touch_untouched(project)
     sources = project["sources"]
     if (
         len(sources) != 1
@@ -2128,19 +2609,27 @@ def _validate_project_operations(
     if identities:
         remaining.remove(identities[0])
         _check_identity_operation(root, identities[0], read_original)
-    needs_protection = bool(expected_publications or identities or deployment)
+    project_only = deployment_mode == "init-projects"
+    needs_protection = (
+        deployment_mode == "init" or _requires_local_protection(project["private_operations"])
+        or project_only and _retains_historical_graph(root)
+    )
     protection = [
         operation for operation in remaining if operation["owner_kind"] == "gitignore"
     ]
+    if needs_protection and not protection and historical_ignore_issues is not None and archived_package is not None:
+        _observe_historical_ignore(root, archived_package, historical_ignore_issues)
+    elif needs_protection and not protection and _ignore_operation(root, archived_package=archived_package) is not None:
+        _fail("semantic-violation", "the required ignore protection is missing")
     if protection:
-        if not needs_protection or len(protection) != 1:
+        if len(protection) != 1 or not needs_protection:
             _fail("semantic-violation", "the ignore protection scope was altered")
         # Later phases see the applied file. Validate the frozen operation,
         # not whether its pre-apply change is still needed in today's file.
-        _check_ignore_operation(root, protection[0], read_original)
+        _check_ignore_operation(
+            root, protection[0], read_original, archived_package=archived_package
+        )
         remaining.remove(protection[0])
-    elif needs_protection and _ignore_operation(root) is not None:
-        _fail("semantic-violation", "the required ignore protection is missing")
     cleanups = [operation for operation in remaining if operation["phase"] == "cleanup"]
     if len(cleanups) != 1:
         _fail(
@@ -2157,6 +2646,8 @@ def _validate_project_operations(
         metadata_reference,
         version,
         project.get("agents_no_touch"),
+        archived_package=archived_no_touch_package,
+        observe_archive=observe_archive,
     )
 
 
@@ -2312,6 +2803,14 @@ def _load_routing_approvals(path: Any, vault: Path) -> list[dict[str, Any]]:
     return items
 
 
+def _routing_pause(archived: bool) -> bytes:
+    expected = (
+        contracts.archived_file_reference(_PACKAGE, "assets/migration-paused-agents.txt")["state"]
+        if archived else None
+    )
+    return read_file(_PAUSE_ASSET, expected)
+
+
 def _approved_routing_operations(
     items: Sequence[Mapping[str, Any]],
     roots: Sequence[Path],
@@ -2319,11 +2818,13 @@ def _approved_routing_operations(
     approval_path: Path,
     *,
     bind_live: bool = True,
+    archived_roots: Collection[Path] | None = None,
+    live_candidate_roots: Collection[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[Path, list[dict[str, Any]]]]:
-    """Bind each approved candidate to its live target. Mismatch blocks."""
+    """Bind each approved candidate to the exact live or archived target."""
     from onboard import default_codex_home, omp_agents_target
 
-    pause = read_file(_PAUSE_ASSET)
+    pause = _routing_pause(archived_roots is not None) if live_candidate_roots is None else None
     approval_ref = {"path": str(approval_path), "state": snapshot(approval_path)}
     shared: list[dict[str, Any]] = []
     private: dict[Path, list[dict[str, Any]]] = {root: [] for root in roots}
@@ -2339,7 +2840,12 @@ def _approved_routing_operations(
             _fail("approval-conflict", "a routing target is not a live AGENTS.md")
         role = item["role"]
         owner: Path | None = None
-        if role == "codex-global":
+        if archived_roots is not None and role in {"codex-global", "omp-global"}:
+            # rc.2 sealed the role's scope even when another role shared the same root.
+            scope = target.parent if role == "codex-global" else target.parent.parent
+            if scope not in archived_roots:
+                _fail("approval-conflict", "a global routing approval leaves the archived scope")
+        elif role == "codex-global":
             if target != default_codex_home() / "AGENTS.md":
                 _fail(
                     "approval-conflict", "a codex routing approval names another file"
@@ -2377,19 +2883,25 @@ def _approved_routing_operations(
             before = dict(recorded)
         candidate = item["candidate_ref"]
         candidate_path = Path(candidate.get("path", ""))
+        read_candidate = (
+            live_candidate_roots is None or owner is None or str(owner) in live_candidate_roots
+        )
         if (
             not candidate_path.is_absolute()
             or ".." in candidate_path.parts
             or not candidate_path.is_relative_to(vault)
-            or snapshot(candidate_path) != candidate.get("state")
+            or (read_candidate and snapshot(candidate_path) != candidate.get("state"))
         ):
-            _fail("state-conflict", "an approved routing candidate changed")
-        raw = read_file(candidate_path, candidate["state"])
-        if not raw.startswith(pause):
-            _fail(
-                "candidate-conflict",
-                "an approved routing candidate lacks the pause block",
-            )
+            _fail("approved-routing-drift", "an approved routing candidate changed")
+        if read_candidate:
+            if pause is None:
+                pause = _routing_pause(archived_roots is not None)
+            raw = read_file(candidate_path, candidate["state"])
+            if not raw.startswith(pause):
+                _fail(
+                    "candidate-conflict",
+                    "an approved routing candidate lacks the pause block",
+                )
         operation = _operation(
             "apply",
             "markdown",
@@ -2440,7 +2952,8 @@ def _routing_rows(
 
 
 def _bind_approved_routing(
-    payload: Mapping[str, Any], roots: Sequence[Path], *, bind_live: bool
+    payload: Mapping[str, Any], roots: Sequence[Path], *, bind_live: bool, observe_archive: bool = False,
+    live_candidate_roots: Collection[str] | None = None,
 ) -> None:
     """Rebuild the approved set from the sealed approval ref and require a match.
 
@@ -2448,6 +2961,8 @@ def _bind_approved_routing(
     hide it. A missing, extra, or substituted operation is rejected. Role,
     target, and candidate changes fail the same comparison. The approval file
     and every declared candidate must stay inside the vault.
+    A partial evidence check narrows only live candidate reads, never the
+    signed set comparison or the shared candidates.
     """
     declared = _routing_rows(payload)
     approval = payload["routing_approvals"]
@@ -2487,8 +3002,10 @@ def _bind_approved_routing(
     if snapshot(approval_path) != approval["state"]:
         _fail("state-conflict", "the routing approval record changed")
     items = _load_routing_approvals(approval_path, vault)
+    archived_roots = {Path(scope["path"]) for scope in payload["shared_roots"]} if observe_archive else None
     shared, private = _approved_routing_operations(
-        items, roots, vault, approval_path, bind_live=bind_live
+        items, roots, vault, approval_path, bind_live=bind_live, archived_roots=archived_roots,
+        live_candidate_roots=live_candidate_roots,
     )
     expected: list[tuple[str, Path | None, Mapping[str, Any]]] = [
         ("shared", None, operation) for operation in shared
@@ -2519,8 +3036,24 @@ def _routing_key(
     ).decode("utf-8")
 
 
+def project_approved_body(candidate: Mapping[str, Any], *, observe_archive: bool = False) -> bytes:
+    """Pause-stripped body of one signed candidate. Read-only."""
+    raw = read_file(Path(candidate["path"]), candidate["state"])
+    pause = _routing_pause(observe_archive)
+    if not raw.startswith(pause):
+        _fail(
+            "candidate-conflict",
+            "an approved routing candidate lacks the pause block",
+        )
+    body = raw[len(pause) :]
+    if body.startswith(b"\n"):
+        body = body[1:]
+    return body
+
+
 def approved_agents_provenance(
-    manifest: Mapping[str, Any],
+    manifest: Mapping[str, Any], *, observe_archive: bool = False,
+    live_candidate_roots: Collection[str] | None = None,
 ) -> tuple[Mapping[str, Any], dict[str, bytes]]:
     """Re-proved signed AGENTS routing origin and approved project bodies.
 
@@ -2528,14 +3061,16 @@ def approved_agents_provenance(
     predecessor for a successor batch (``_verify_successor_predecessor``).
     The origin's complete signed routing set is rebuilt and bound exactly by
     ``_bind_approved_routing`` with ``bind_live=False``: the approval record,
-    its signature, every target and every candidate state must still match
-    the sealed operations, so preservation is authorized by the signed
-    binding — never by a file name or live-byte prefix. Each returned body
+    its signature, every target and every declared candidate state must
+    match the sealed operations. Partial evidence narrows live project
+    candidate reads to the selected roots, never the shared dependencies.
+    Preservation is authorized by the signed binding — never by a file
+    name or live-byte prefix. Each returned body
     is the exact approved candidate bytes minus the native pause block and
     at most one immediately following formatting blank line, keyed by the
     sealed operation target. Only demo-project replacements carry project
     bodies; followup batches and batches without signed routing return an
-    empty mapping (their deployments keep merging proven live bytes).
+    empty mapping and have no approved project rules to deploy.
     """
     origin = manifest
     payload = manifest["payload"]
@@ -2547,28 +3082,23 @@ def approved_agents_provenance(
     if payload.get("routing_approvals") is None:
         return origin, {}
     roots = [Path(project["root"]) for project in payload["projects"]]
-    _bind_approved_routing(payload, roots, bind_live=False)
-    pause = read_file(_PAUSE_ASSET)
+    _bind_approved_routing(
+        payload, roots, bind_live=False, observe_archive=observe_archive,
+        live_candidate_roots=live_candidate_roots,
+    )
     bodies: dict[str, bytes] = {}
-    for _place, _root, operation in _routing_rows(payload):
+    for _place, root, operation in _routing_rows(payload):
         if operation["ownership"].get("role") != "demo-project":
             continue
+        if live_candidate_roots is not None and str(root) not in live_candidate_roots:
+            continue
         candidate = operation["change"]["source_ref"]
-        raw = read_file(Path(candidate["path"]), candidate["state"])
-        if not raw.startswith(pause):
-            _fail(
-                "candidate-conflict",
-                "an approved routing candidate lacks the pause block",
-            )
-        body = raw[len(pause) :]
-        if body.startswith(b"\n"):
-            body = body[1:]
-        bodies[operation["target"]] = body
+        bodies[operation["target"]] = project_approved_body(candidate, observe_archive=observe_archive)
     return origin, bodies
 
 
 def _check_skill_identity(
-    operation: Mapping[str, Any], resolve_original: ResolveOriginal | None
+    operation: Mapping[str, Any], resolve_original: ResolveOriginal | None, *, use_retained: bool,
 ) -> None:
     """Re-prove a sealed Skill retirement from the actual preserved original.
 
@@ -2581,14 +3111,14 @@ def _check_skill_identity(
     ownership = operation["ownership"]
     reference = ownership["reference"]
     target = Path(reference["path"])
-    live = snapshot(target)
+    live = None if use_retained else snapshot(target)
     resolved: Path | None = None
     if live == reference["state"]:
         resolved = target
     elif resolve_original is not None:
         resolved = Path(resolve_original(reference)["path"])
     if resolved is None:
-        if live["type"] == "absent":
+        if live is not None and live["type"] == "absent":
             return
         _fail(
             "state-conflict",
@@ -2607,9 +3137,16 @@ def _validate_shared_operations(
     payload: Mapping[str, Any],
     all_roots: list[str],
     resolve_original: ResolveOriginal | None = None,
+    *,
+    archived_package: Path | None = None,
+    retained_cleanup_targets: Collection[Path] = (),
 ) -> None:
     pins = _ownership_pins()
-    pause_asset = {"path": str(_PAUSE_ASSET), "state": snapshot(_PAUSE_ASSET)}
+    pause_asset = (
+        contracts.archived_file_reference(archived_package, "assets/migration-paused-agents.txt")
+        if archived_package is not None
+        else {"path": str(_PAUSE_ASSET), "state": snapshot(_PAUSE_ASSET)}
+    )
     shared_roots = payload["shared_roots"]
     for record in shared_roots:
         if record["dependent_projects"] != all_roots:
@@ -2695,7 +3232,9 @@ def _validate_shared_operations(
                 "state": requirement["state"],
             }:
                 _fail("semantic-violation", "a skill retirement ownership was altered")
-            _check_skill_identity(operation, resolve_original)
+            _check_skill_identity(
+                operation, resolve_original, use_retained=target in retained_cleanup_targets,
+            )
         elif (
             change.get("kind") == "copy-file"
             and operation["selector"] == _ROUTING_SELECTOR
@@ -2972,6 +3511,7 @@ def _agents_no_touch(
     read_original: ReadOriginal,
     *,
     target_state: Mapping[str, Any] | None = None,
+    archived_package: Path | None = None,
 ) -> dict[str, Any] | None:
     """Re-derive the sealed proof for an already-aligned root AGENTS.md.
 
@@ -2988,9 +3528,14 @@ def _agents_no_touch(
     state = dict(target_state) if target_state is not None else snapshot(target)
     if state["type"] != "file":
         return None
-    template = _present_file_reference(_PROJECT_AGENTS_TEMPLATE, "the project template")
+    template = _project_template_reference(archived_package)
     raw = read_original({"path": str(target), "state": state})
-    if raw != read_original(template):
+    matches_template = (
+        raw == read_original(template)
+        if archived_package is None
+        else hashlib.sha256(raw).hexdigest() == template["state"]["checksum"]
+    )
+    if not matches_template:
         return None
     try:
         text = raw.decode("utf-8")
@@ -3010,54 +3555,104 @@ def _agents_no_touch(
     }
 
 
-def _check_agents_no_touch_untouched(project: Mapping[str, Any]) -> None:
-    """Re-prove the exact installed template binding and forbid all writes.
+def _project_template_reference(archived_package: Path | None) -> dict[str, Any]:
+    if archived_package is not None:
+        return contracts.archived_file_reference(
+            archived_package, "templates/agents/AGENTS.project.md"
+        )
+    return _present_file_reference(_PROJECT_AGENTS_TEMPLATE, "the project template")
+
+
+def _inherited_agents_package(
+    predecessor: Mapping[str, Any], *, current_onboard: str | None = None
+) -> Path | None:
+    """Return the frozen package identity for a bound predecessor's untouched rules."""
+    from sbtd_migration import _legacy_deploy_operations, _require_archived_runtime_hop
+
+    def proofs(payload: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+        return {
+            project["root"]: project["agents_no_touch"] for project in payload["projects"]
+            if project.get("agents_no_touch") is not None
+        }
+
+    origin = predecessor
+    payload = origin["payload"]
+    inherited = proofs(payload)
+    if not inherited:
+        return None
+    if payload.get("successor") is not None:
+        origin, _ = _verify_successor_predecessor(predecessor)
+        payload = origin["payload"]
+        if proofs(payload) != inherited:
+            _fail("binding-violation", "the predecessor changed its inherited AGENTS proof")
+    versions = payload["tool_versions"]
+    if "graft" not in versions:
+        return None
+    _require_archived_runtime_hop(versions, current_onboard=current_onboard)
+    if _legacy_deploy_operations(origin):
+        policy = contracts.archived_graft_policy_for(payload)
+        return Path(policy["path"]).parent.parent
+    template = Path(next(iter(inherited.values()))["template"]["path"])
+    if len(template.parts) <= 4 or template.parts[-3:] != ("templates", "agents", "AGENTS.project.md"):
+        _fail("semantic-violation", "the untouched AGENTS proof has no archived package root")
+    return template.parents[2]
+
+
+def _check_agents_no_touch_untouched(
+    project: Mapping[str, Any], *, archived_package: Path | None = None, check_live: bool = True,
+) -> tuple[Mapping[str, Any], ...]:
+    """Re-prove the exact current or archived template binding and forbid writes.
 
     Later batches must not trust a predecessor's re-sealed proof merely
     because its two references point to the same custom project document.
     """
     proof = project.get("agents_no_touch")
     if proof is None:
-        return
+        return ()
     target = str(Path(project["root"]) / "AGENTS.md")
+    template = _project_template_reference(archived_package)
     if (
         proof["target"]["path"] != target
-        or proof["template"]["path"] != str(_PROJECT_AGENTS_TEMPLATE)
+        or proof["template"]["path"] != template["path"]
     ):
         _fail(
             "semantic-violation",
-            "the untouched AGENTS proof is not bound to the installed project template",
+            "the untouched AGENTS proof is not bound to its package template",
         )
-    template = _present_file_reference(_PROJECT_AGENTS_TEMPLATE, "the project template")
+    pinned_only = archived_package is not None and not check_live
     if (
         proof["template"] != template
         or proof["target"]["state"] != template["state"]
-        or snapshot(Path(target)) != proof["target"]["state"]
+        or (not pinned_only and snapshot(Path(target)) != proof["target"]["state"])
     ):
         _fail(
             "semantic-violation",
-            "the untouched AGENTS evidence no longer matches the installed template",
+            "the untouched AGENTS evidence no longer matches its package template",
         )
-    raw = _read_current(proof["target"])
-    if raw != _read_current(template):
-        _fail(
-            "semantic-violation",
-            "the untouched AGENTS bytes differ from the installed template",
-        )
-    if (
-        f"<!-- {_TRELLIS_MARKER}:START -->".encode() in raw
-        or f"<!-- {_TRELLIS_MARKER}:END -->".encode() in raw
-    ):
-        _fail(
-            "ownership-conflict",
-            "an aligned root document still carries a legacy marker",
-        )
+    if not pinned_only:
+        raw = _read_current(proof["target"])
+        if archived_package is None and raw != _read_current(template):
+            _fail(
+                "semantic-violation",
+                "the untouched AGENTS bytes differ from the installed template",
+            )
+        if (
+            f"<!-- {_TRELLIS_MARKER}:START -->".encode() in raw
+            or f"<!-- {_TRELLIS_MARKER}:END -->".encode() in raw
+        ):
+            _fail(
+                "ownership-conflict",
+                "an aligned root document still carries a legacy marker",
+            )
     for operation in project["private_operations"]:
         if operation["target"] == target:
             _fail(
                 "semantic-violation",
                 "an operation targets the proven untouched AGENTS",
             )
+    if pinned_only:
+        return ()
+    return (proof["target"], proof["template"]) if archived_package is None else (proof["target"],)
 
 
 def _platform_operations(
@@ -3366,6 +3961,7 @@ def _plan_successor(
         for operation in prev_payload["shared_operations"]
         if operation["phase"] == "apply"
     }
+    no_touch_package = _inherited_agents_package(prev_manifest)
     projects: list[dict[str, Any]] = []
     for prev_project in prev_projects:
         root = Path(prev_project["root"])
@@ -3405,7 +4001,7 @@ def _plan_successor(
                     "state-conflict",
                     "the proven untouched AGENTS drifted from the completed batch",
                 )
-            _check_agents_no_touch_untouched(prev_project)
+            _check_agents_no_touch_untouched(prev_project, archived_package=no_touch_package)
             project_payload["agents_no_touch"] = copy.deepcopy(proof)
         projects.append(project_payload)
     embedded = [
@@ -3413,11 +4009,6 @@ def _plan_successor(
         for project in prev_receipt["payload"]["projects"]
         for result in project["private_results"]
     ] + copy.deepcopy(list(prev_receipt["payload"]["shared_results"]))
-    if not embedded:
-        _fail(
-            "successor-conflict",
-            "the completed receipt records no apply resources",
-        )
     payload = {
         "projects": projects,
         "shared_roots": copy.deepcopy(list(prev_payload["shared_roots"])),
@@ -3444,7 +4035,7 @@ def _plan_successor(
             "apply_results": embedded,
         },
     }
-    from sbtd_graft_deployment import attach_deployment
+    from sbtd_deployment import attach_deployment
 
     attach_deployment(
         payload,
@@ -3453,16 +4044,13 @@ def _plan_successor(
         platform=deployment_platform,
         successor_pauses=successor_pauses,
     )
-    for project in payload["projects"]:
-        if any(
-            operation["phase"] == "apply"
-            for operation in project["private_operations"]
-        ):
-            _fail(
-                "successor-conflict",
-                "the completed batch left required ignore protection unapplied; "
-                "reconcile it before planning a successor batch",
-            )
+    _require_successor_ignore_protection(payload)
+    if any(
+        operation["phase"] == "apply"
+        for project in payload["projects"]
+        for operation in project["private_operations"]
+    ):
+        _fail("successor-conflict", "a successor cannot add an apply operation")
     _check_physical_aliases(
         [
             operation
@@ -3487,6 +4075,7 @@ def _load_followup_predecessor(
     dict[str, Any],
     dict[str, Any],
     list[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    dict[str, Any],
 ]:
     """Load and fully bind the completed Codex predecessor chain. Read-only."""
     from sbtd_migration import _private_document
@@ -3520,19 +4109,20 @@ def _load_followup_predecessor(
         Path(verification_path), "verification"
     )
     prev_cleanup, cleanup_raw = _private_document(Path(cleanup_path), "cleanup_receipt")
+    raw_documents = {
+        "manifest": manifest_raw,
+        "apply_receipt": apply_raw,
+        "deployment_evidence": deployment_raw,
+        "verification": verification_raw,
+        "cleanup_receipt": cleanup_raw,
+    }
     ancestors = _bind_followup_predecessor(
         prev_manifest,
         prev_apply,
         prev_deployment,
         prev_verification,
         prev_cleanup,
-        {
-            "manifest": manifest_raw,
-            "apply_receipt": apply_raw,
-            "deployment_evidence": deployment_raw,
-            "verification": verification_raw,
-            "cleanup_receipt": cleanup_raw,
-        },
+        raw_documents,
     )
     return (
         prev_manifest,
@@ -3541,6 +4131,13 @@ def _load_followup_predecessor(
         prev_verification,
         prev_cleanup,
         ancestors,
+        {
+            "manifest_ref": _raw_file_reference(Path(manifest_path), manifest_raw),
+            "apply_receipt_ref": _raw_file_reference(Path(apply_path), apply_raw),
+            "deployment_evidence_ref": _raw_file_reference(Path(deployment_path), deployment_raw),
+            "verification_ref": _raw_file_reference(Path(verification_path), verification_raw),
+            "cleanup_receipt_ref": _raw_file_reference(Path(cleanup_path), cleanup_raw),
+        },
     )
 
 
@@ -3555,11 +4152,8 @@ def _plan_followup(
     prev_verification: Mapping[str, Any],
     prev_cleanup: Mapping[str, Any],
     ancestors: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
-    followup_manifest_path: Path,
-    followup_apply_path: Path,
-    followup_deployment_path: Path,
-    followup_verification_path: Path,
-    followup_cleanup_path: Path,
+    predecessor_refs: Mapping[str, Any],
+    retirement_paths: tuple[Path, Path] | None,
 ) -> dict[str, Any]:
     """Seal a followup batch bound to one fully completed Codex batch.
 
@@ -3592,17 +4186,31 @@ def _plan_followup(
             "approval-conflict",
             "a followup batch keeps the recorded custodian",
         )
+    created_at = datetime.now().astimezone().isoformat(timespec="microseconds")
+    followup = {
+        "manifest_id": prev_manifest["manifest_id"],
+        "apply_id": prev_apply["apply_id"],
+        "deployment_id": prev_deployment["deployment_id"],
+        "verification_id": prev_verification["verification_id"],
+        "cleanup_id": prev_cleanup["cleanup_id"],
+        **predecessor_refs,
+    }
+    retired = {}
+    if retirement_paths is not None:
+        proof, retired = _load_followup_retirement(
+            prev_manifest, prev_deployment, prev_cleanup, followup, retirement_paths,
+            created_at=created_at,
+        )
+        followup["retirement"] = proof
     _check_followup_predecessor_outcomes(
         _followup_outcome_chain(
             prev_manifest, prev_apply, prev_deployment, prev_cleanup, ancestors
         ),
         overwritten=(),
+        retired=retired,
     )
-    followup_deployed = {
-        result["resource_id"]: result["after"]
-        for result in _result_index(prev_deployment).values()
-        if result["status"] == "succeeded" and result["after"] is not None
-    }
+    followup_deployed = _followup_installation_prestates(prev_manifest, prev_deployment)
+    no_touch_package = _inherited_agents_package(prev_manifest)
     projects: list[dict[str, Any]] = []
     for prev_project in prev_projects:
         root = Path(prev_project["root"])
@@ -3625,7 +4233,7 @@ def _plan_followup(
                     "state-conflict",
                     "the proven untouched AGENTS drifted from the completed batch",
                 )
-            _check_agents_no_touch_untouched(prev_project)
+            _check_agents_no_touch_untouched(prev_project, archived_package=no_touch_package)
             project_payload["agents_no_touch"] = copy.deepcopy(proof)
         projects.append(project_payload)
     payload = {
@@ -3636,39 +4244,14 @@ def _plan_followup(
         "routing_approvals": None,
         "custodian": custodian,
         "backup_root": str(vault),
-        "created_at": datetime.now().astimezone().isoformat(timespec="microseconds"),
+        "created_at": created_at,
         "retention": copy.deepcopy(prev_payload["retention"]),
         "tool_versions": dict(tool_versions),
         "deployment": None,
-        "followup": {
-            "manifest_id": prev_manifest["manifest_id"],
-            "apply_id": prev_apply["apply_id"],
-            "deployment_id": prev_deployment["deployment_id"],
-            "verification_id": prev_verification["verification_id"],
-            "cleanup_id": prev_cleanup["cleanup_id"],
-            "manifest_ref": {
-                "path": str(followup_manifest_path),
-                "state": snapshot(followup_manifest_path),
-            },
-            "apply_receipt_ref": {
-                "path": str(followup_apply_path),
-                "state": snapshot(followup_apply_path),
-            },
-            "deployment_evidence_ref": {
-                "path": str(followup_deployment_path),
-                "state": snapshot(followup_deployment_path),
-            },
-            "verification_ref": {
-                "path": str(followup_verification_path),
-                "state": snapshot(followup_verification_path),
-            },
-            "cleanup_receipt_ref": {
-                "path": str(followup_cleanup_path),
-                "state": snapshot(followup_cleanup_path),
-            },
-        },
+        "followup": followup,
     }
-    from sbtd_graft_deployment import attach_deployment
+    _require_followup_ignore_protection(roots)
+    from sbtd_deployment import attach_deployment
 
     attach_deployment(
         payload,
@@ -3677,16 +4260,8 @@ def _plan_followup(
         platform="omp",
         followup_deployed=followup_deployed,
     )
-    for project in payload["projects"]:
-        if any(
-            operation["phase"] == "apply"
-            for operation in project["private_operations"]
-        ):
-            _fail(
-                "followup-conflict",
-                "the completed batch left required ignore protection unapplied; "
-                "reconcile it before planning a followup batch",
-            )
+    _require_followup_self_installation(payload, prev_manifest, retired)
+    _require_retirement_read_only(retired, {op["target"] for op in contracts._manifest_operations(payload)})
     _check_physical_aliases(
         [
             operation
@@ -3698,6 +4273,8 @@ def _plan_followup(
     _bind_approved_routing(payload, roots, bind_live=True)
     manifest = contracts.seal_document("manifest", payload)
     _require_reconciliation_provenance(prev_manifest, prev_deployment)
+    if retired:
+        _refresh_followup_retirement(manifest)
     return manifest
 
 
@@ -3736,25 +4313,129 @@ def _git_bytes(
     stdin: bytes | None = None,
     *,
     environment: Mapping[str, str] | None = None,
+    git: Path | None = None,
+    excludes: str | None = None,
 ) -> bytes | None:
     try:
+        if git is None:
+            # Ordinary migration retains the operator's Git command and index.
+            argv, cwd, env = ("git", *args), root, environment
+        else:
+            from onboard import native_git_argv, project_git_environment
+
+            env = project_git_environment(smoke=True)
+            if environment is not None:
+                env.update(environment)
+            config = () if excludes is None else ("-c", f"core.excludesFile={excludes}")
+            argv = native_git_argv(root, *config, *args, git=git)
+            cwd = Path(argv[0]).parent
+            env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0", GIT_CEILING_DIRECTORIES=str(root.parent))
         completed = subprocess.run(
-            ["git", *args],
-            cwd=root,
-            input=stdin,
-            capture_output=True,
-            check=False,
-            env=environment,
+            argv, cwd=cwd, input=stdin, capture_output=True, check=False, env=env,
         )
     except OSError:
         return None
-    if completed.returncode == 128:
-        return None
-    if args[0] == "check-ignore" and completed.returncode not in (0, 1):
-        return None
-    if args[0] != "check-ignore" and completed.returncode != 0:
+    acceptable = (0, 1) if args[0] in {"check-ignore", "config"} else (0,)
+    if completed.returncode not in acceptable:
         return None
     return completed.stdout
+
+
+def _bound_inventory_excludes(root: Path, git: Path, selected_roots: Sequence[Path]) -> str:
+    """Keep the repository config bounded; replay only explicit operator ignore data."""
+    from onboard import project_git_environment
+    from sbtd_project import TaskDataError, open_regular_file
+    from sbtd_upgrade_paths import path_contains
+
+    def regular(path: Path, *, operator: bool) -> bool:
+        path = _canonical(path)
+        info = _lstat(path)
+        if info is None:
+            return False
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or (operator and any(path_contains(path, project) for project in selected_roots or (root,)))
+            or (not operator and not path_contains(path, root))
+        ):
+            _fail("unsafe-path", "Git inventory excludes or configuration leaves its selected scope")
+        return True
+
+    query = ["--no-includes", "--null", "--type=path", "--get", "core.excludesfile"]
+
+    def exclude(raw: bytes, *, operator: bool) -> str:
+        if not raw.endswith(b"\0") or b"\0" in raw[:-1]:
+            _fail("invalid-config", "Git inventory excludes could not be determined")
+        value = os.fsdecode(raw[:-1])
+        if not value or value == os.devnull:
+            return os.devnull
+        path = Path(value) if operator else root / value
+        return str(path) if regular(path, operator=operator) else os.devnull
+
+    local = _git_bytes(root, ["config", *query], git=git)
+    if local is None:
+        _fail("invalid-config", "Git inventory configuration could not be inspected")
+    # The isolated smoke still uses repository excludes if the operator overrides them here.
+    local_excludes = exclude(local, operator=False) if local else None
+
+    command_keys = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+    if any(os.environ.get(key) for key in command_keys):
+        # Let Git resolve command-scope precedence and quoting without loading
+        # a repository or includes. Only the checked path reaches inventory.
+        command = {
+            key: value for key, value in os.environ.items()
+            if key in command_keys or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        }
+        command["GIT_DIR"] = os.devnull
+        result = _git_bytes(root, ["config", *query], git=git, environment=command)
+        if result is None:
+            _fail("invalid-config", "operator Git inventory configuration could not be inspected")
+        if result:
+            return exclude(result, operator=True)
+
+    if local_excludes is not None:
+        return local_excludes
+
+    home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or Path.home())
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
+    override = os.environ.get("GIT_CONFIG_GLOBAL")
+    configs = (Path(override),) if override is not None else (home / ".gitconfig", xdg / "config")
+    for path in configs:
+        if str(path) == os.devnull or not regular(path, operator=True):
+            continue
+        # Parse only this already-checked operator file, never its include targets.
+        try:
+            with open_regular_file(path, "operator Git configuration") as source:
+                checked = subprocess.run(
+                    (str(git), "config", "--file", "-", *query), stdin=source,
+                    cwd=git.parent, env={**project_git_environment(smoke=True), "PATH": str(git.parent)},
+                    capture_output=True, check=False, timeout=10,
+                )
+        except (TaskDataError, OSError, subprocess.TimeoutExpired):
+            _fail("invalid-config", "operator Git inventory configuration could not be inspected")
+        if checked.returncode == 0:
+            return exclude(checked.stdout, operator=True)
+        if checked.returncode != 1:
+            _fail("invalid-config", "operator Git inventory configuration could not be inspected")
+    default = xdg / "ignore"
+    return str(default) if regular(default, operator=True) else os.devnull
+
+
+def _bound_inventory_tracked(
+    root: Path, relative: str, *, git: Path, selected_roots: Sequence[Path],
+) -> bytes | None:
+    from onboard import _shadow_git_index
+    from sbtd_project import TaskDataError
+
+    try:
+        with _shadow_git_index(root, git=git, selected_roots=tuple(selected_roots)) as shadow:
+            if shadow is None:
+                return None
+            return _git_bytes(
+                root, ["ls-files", "-z", "--", relative], git=git,
+                environment={"GIT_DIR": str(shadow), "GIT_WORK_TREE": str(root)},
+            )
+    except (TaskDataError, OSError, RuntimeError):
+        _fail("invalid-config", "Git inventory tracked state could not be safely isolated")
 
 
 def _legacy_index(
@@ -3763,14 +4444,20 @@ def _legacy_index(
     *,
     inventory_root: Path | None = None,
     entries: Sequence[Mapping[str, Any]] = (),
+    git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> tuple[set[str], set[str]]:
     """Return (ignored, tracked) paths relative to ``.trellis``.
 
-    Ignored follows index-aware ``git check-ignore``: a tracked file is not
-    ignored. If git cannot answer, nothing is treated as ignored.
+    Tracked paths cannot be ignored. Bounded inspection separates the
+    tracked state in a shadow index from ignore rules in the real checkout.
+    If Git cannot answer, nothing is treated as ignored.
     """
     prefix = f"{_LEGACY_DIR}/"
-    listed = _git_bytes(root, ["ls-files", "-z", "--", _LEGACY_DIR])
+    listed = (
+        _git_bytes(root, ["ls-files", "-z", "--", _LEGACY_DIR]) if git is None
+        else _bound_inventory_tracked(root, _LEGACY_DIR, git=git, selected_roots=selected_roots)
+    )
     if listed is None:
         return set(), set()
     tracked = {
@@ -3781,20 +4468,122 @@ def _legacy_index(
     repo_paths = [f"{prefix}{rel}" for rel in relative_paths]
     if not repo_paths:
         return set(), tracked
+    excludes = _bound_inventory_excludes(root, git, selected_roots) if git is not None else None
     if inventory_root is not None and inventory_root != root / _LEGACY_DIR:
-        ignored = _retained_legacy_ignored(root, inventory_root, entries, relative_paths)
+        ignored = _retained_legacy_ignored(
+            root, inventory_root, entries, relative_paths, git=git, excludes=excludes,
+            selected_roots=selected_roots,
+        )
         return ignored - tracked, tracked
     checked = _git_bytes(
         root,
-        ["check-ignore", "-z", "--stdin"],
+        ["check-ignore", "--no-index", "-z", "--stdin"] if git is not None else ["check-ignore", "-z", "--stdin"],
         b"\0".join(path.encode() for path in repo_paths) + b"\0",
+        git=git,
+        excludes=excludes,
     )
     ignored = {
         path.decode()[len(prefix) :]
         for path in (checked or b"").split(b"\0")
         if path.startswith(prefix.encode())
     }
+    if git is not None and ignored:
+        # Index-aware check-ignore also excludes directories with tracked entries.
+        for relative in tracked:
+            while "/" in relative:
+                relative = relative.rsplit("/", 1)[0]
+                ignored.discard(relative)
     return ignored - tracked, tracked
+
+
+@contextmanager
+def _open_git_ignore_file(path: Path, private_root: Path) -> Iterator[BinaryIO]:
+    if sys.platform == "darwin":
+        with (
+            _create_private_darwin_file(path, private_root) as (fd, recheck),
+            os.fdopen(fd, "wb", buffering=0, closefd=False) as target,
+        ):
+            recheck()
+            yield target
+    else:
+        from onboard import _open_shadow_git_file
+
+        with _open_shadow_git_file(path, private_root=private_root) as target:
+            yield target
+
+
+def _remove_git_ignore_entry(path: Path, created: os.stat_result, purpose: str) -> None:
+    directory = stat.S_ISDIR(created.st_mode)
+    try:
+        if os.name == "nt":
+            with windows_permissions._file(
+                path, windows_permissions._DELETE, share=0, directory=directory,
+            ) as (handle, fd):
+                if not created.st_ino:
+                    raise OSError("Windows scratch identity is unavailable")
+                _require_same_observation(created, os.fstat(fd), identity_only=True)
+                windows_permissions._delete_handle(handle, read_only=False)
+            return
+        _require_same_observation(created, _lstat(_canonical(path)), identity_only=directory)
+        # Never recursively remove an occupied scratch directory.
+        (path.rmdir if directory else path.unlink)()
+    except (ContractError, OSError):
+        _fail("privacy-unproven", f"{purpose} Git ignore scratch could not be removed safely")
+
+
+@contextmanager
+def _private_git_ignore_scratch(
+    excluded: tuple[Path, ...], purpose: str,
+) -> Iterator[tuple[Path, Callable[[Path], None], Callable[[Path, bytes], None]]]:
+    from onboard import _git_scratch_parent
+    from sbtd_migration_files import _windows_create_private_directory
+
+    with ExitStack() as cleanup:
+        try:
+            parent = _git_scratch_parent(excluded)
+            if parent is None:
+                _fail("privacy-unproven", f"{purpose} Git ignore replay requires scratch outside the selected checkouts")
+            sandbox = _private_sibling(parent, f"sbtd-{purpose}-ignore-", darwin_acl=True)
+            cleanup.callback(_remove_git_ignore_entry, sandbox, sandbox.lstat(), purpose)
+            creation = cleanup.enter_context(_windows_private_creation()) if os.name == "nt" else None
+        except (OSError, RuntimeError):
+            _fail("privacy-unproven", f"private {purpose} Git ignore scratch could not be created")
+
+        def make_directory(path: Path) -> None:
+            try:
+                if sys.platform == "darwin":
+                    identity = _mkdir_private_darwin(path, sandbox)
+                elif creation is not None:
+                    attributes, user = creation
+                    _windows_create_private_directory(_canonical(path.parent) / path.name, attributes)
+                    identity = path.lstat()
+                    cleanup.callback(_remove_git_ignore_entry, path, identity, purpose)
+                    with windows_permissions._file(path, directory=True) as (handle, fd):
+                        _require_same_observation(identity, os.fstat(fd), identity_only=True)
+                        if not identity.st_ino or not _win32_acl_private(handle, user, [], protected=True):
+                            _fail("privacy-unproven", f"a new {purpose} Git ignore directory is not proven private")
+                    return
+                else:
+                    path.mkdir(mode=0o700)
+                    identity = require_private_directory(path).lstat()
+            except FileExistsError:
+                _fail("ownership-conflict", f"{purpose} directory aliases cannot be reproduced")
+            except OSError:
+                _fail("privacy-unproven", f"private {purpose} Git ignore directories could not be created")
+            cleanup.callback(_remove_git_ignore_entry, path, identity, purpose)
+
+        def write_file(path: Path, content: bytes) -> None:
+            try:
+                with _open_git_ignore_file(path, sandbox) as target:
+                    if target.write(content) != len(content):
+                        _fail("write-failed", f"the {purpose} Git ignore copy was incomplete")
+                    target.flush()
+                    identity = os.fstat(target.fileno())
+            except OSError:
+                _fail("privacy-unproven", f"a private {purpose} Git ignore file could not be created")
+            cleanup.callback(_remove_git_ignore_entry, path, identity, purpose)
+
+        yield sandbox, make_directory, write_file
 
 
 def _retained_legacy_ignored(
@@ -3802,24 +4591,30 @@ def _retained_legacy_ignored(
     inventory_root: Path,
     entries: Sequence[Mapping[str, Any]],
     relative_paths: Sequence[str],
+    *,
+    git: Path | None = None,
+    excludes: str | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> set[str]:
     """Ask Git about the original rule hierarchy, not a re-rooted approximation.
 
     Only ignore files enter a private temporary tree. No payload, repository,
     index or worktree registration is copied or changed.
     """
-    import tempfile
-
-    git_dir = _git_bytes(root, ["rev-parse", "--absolute-git-dir"])
-    git_top = _git_bytes(root, ["rev-parse", "--show-toplevel"])
-    if git_dir is None or git_top is None:
+    git_dir = _git_bytes(root, ["rev-parse", "--absolute-git-dir"], git=git)
+    git_top = _git_bytes(root, ["rev-parse", "--show-toplevel"], git=git)
+    git_common = _git_bytes(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], git=git)
+    if git_dir is None or git_top is None or git_common is None:
         return set()
     directory = Path(os.fsdecode(git_dir.rstrip(b"\n")))
     top = Path(os.fsdecode(git_top.rstrip(b"\n")))
+    common = Path(os.fsdecode(git_common.rstrip(b"\n")))
     if (
         not directory.is_absolute()
         or not directory.is_dir()
         or not top.is_absolute()
+        or not common.is_absolute()
+        or not common.is_dir()
         or not root.is_relative_to(top)
     ):
         return set()
@@ -3837,22 +4632,17 @@ def _retained_legacy_ignored(
         f"{_LEGACY_DIR}/{relative}" + ("/" if relative in directories else ""): relative
         for relative in relative_paths
     }
-    with tempfile.TemporaryDirectory(prefix="sbtd-retained-ignore-") as temporary:
-        sandbox = require_private_directory(
-            Path(temporary).resolve() / "rules", create=True
-        )
-        project = sandbox / project_relative
+    with _private_git_ignore_scratch((top, directory, common, *selected_roots), "retained") as (
+        sandbox, make_directory, write_ignore,
+    ):
+        project = sandbox
+        for name in project_relative.parts:
+            project /= name
+            make_directory(project)
         legacy = project / _LEGACY_DIR
-        legacy.mkdir(parents=True, exist_ok=True)
-        directory_ids: set[tuple[int, int]] = set()
+        make_directory(legacy)
         for relative in sorted(directories, key=lambda path: (path.count("/"), path)):
-            target = legacy / relative
-            target.mkdir(parents=True, exist_ok=True)
-            info = target.stat()
-            identity = (info.st_dev, info.st_ino)
-            if identity in directory_ids:
-                _fail("ownership-conflict", "retained directory aliases cannot be reproduced")
-            directory_ids.add(identity)
+            make_directory(legacy / relative)
         for entry in entries:
             if entry["type"] == "file" and (legacy / entry["path"]).is_dir():
                 _fail("ownership-conflict", "retained file and directory aliases conflict")
@@ -3863,8 +4653,7 @@ def _retained_legacy_ignored(
                 continue
             content = read_file(source, state)
             target = sandbox / ancestor.relative_to(top) / ".gitignore"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+            write_ignore(target, content)
         for parent, siblings in files_by_directory.items():
             relative = PurePosixPath(parent) / ".gitignore"
             source = inventory_root.joinpath(*relative.parts)
@@ -3890,17 +4679,19 @@ def _retained_legacy_ignored(
                 source, {"type": "file", "checksum": entry["checksum"]}
             )
             target = legacy / relative
-            target.write_bytes(content)
+            write_ignore(target, content)
         checked = _git_bytes(
             project,
             ["check-ignore", "--no-index", "-z", "--stdin"],
             b"\0".join(os.fsencode(path) for path in queries) + b"\0",
             environment={
-                **os.environ,
+                **(os.environ if git is None else {}),
                 "GIT_DIR": str(directory),
                 "GIT_WORK_TREE": str(sandbox),
                 "GIT_OPTIONAL_LOCKS": "0",
             },
+            git=git,
+            excludes=excludes,
         )
     if checked is None:
         return set()
@@ -3911,8 +4702,11 @@ def _retained_legacy_ignored(
     }
 
 
-def _fail_unknown(root: Path, relative_paths: Sequence[str]) -> NoReturn:
-    _ignored, tracked = _legacy_index(root, relative_paths)
+def _fail_unknown(
+    root: Path, relative_paths: Sequence[str], *,
+    git: Path | None = None, selected_roots: Sequence[Path] = (),
+) -> NoReturn:
+    _ignored, tracked = _legacy_index(root, (), git=git, selected_roots=selected_roots)
     _fail(
         "unknown-content",
         "tracked or unignored unknown legacy files need an explicit decision",
@@ -3934,6 +4728,8 @@ def _partition_legacy_entries(
     entries: Sequence[Mapping[str, Any]],
     *,
     inventory_root: Path | None = None,
+    git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> tuple[list[Mapping[str, Any]], list[str]]:
     """Drop only gitignored paths outside the known layout.
 
@@ -3945,6 +4741,8 @@ def _partition_legacy_entries(
         [entry["path"] for entry in entries],
         inventory_root=inventory_root,
         entries=entries,
+        git=git,
+        selected_roots=selected_roots,
     )
     classified: list[Mapping[str, Any]] = []
     unknown: list[str] = []
@@ -3965,6 +4763,9 @@ def _check_generated_legacy_bytes(
     inventory_root: Path,
     entries: Sequence[Mapping[str, Any]],
     hashes: Mapping[str, str],
+    *,
+    git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> None:
     """Re-prove recorded generated legacy payloads from the sealed inventory.
 
@@ -4011,10 +4812,12 @@ def _check_generated_legacy_bytes(
                     ],
                     inventory_root=inventory_root,
                     entries=entries,
+                    git=git,
+                    selected_roots=selected_roots,
                 )
             if legacy_rel in ignored:
                 continue
-            _fail_unknown(root, [legacy_rel])
+            _fail_unknown(root, [legacy_rel], git=git, selected_roots=selected_roots)
         digest = hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
         if digest != hashes[relative] and digest not in _official_alternative_digests(
             official, relative, parts
@@ -4037,16 +4840,19 @@ def _inventory_coverage(
     hashes: Mapping[str, str],
     *,
     inventory_root: Path | None = None,
+    git: Path | None = None,
+    selected_roots: Sequence[Path] = (),
 ) -> None:
     """Exact bijection between classified legacy files and approvals.
 
     Gitignored entries stay in the directory snapshot and are omitted here.
     """
     classified, unknown = _partition_legacy_entries(
-        root, entries, inventory_root=inventory_root
+        root, entries, inventory_root=inventory_root, git=git,
+        selected_roots=selected_roots,
     )
     if unknown:
-        _fail_unknown(root, unknown)
+        _fail_unknown(root, unknown, git=git, selected_roots=selected_roots)
     entries = classified
     empty_task_placeholder = False
     for entry in entries:
@@ -4157,11 +4963,12 @@ def _inventory_coverage(
     ]
     if unowned:
         ignored, _tracked = _legacy_index(
-            root, unowned, inventory_root=inventory_root, entries=entries
+            root, unowned, inventory_root=inventory_root, entries=entries, git=git,
+            selected_roots=selected_roots,
         )
         asked = [name for name in unowned if name not in ignored]
         if asked:
-            _fail_unknown(root, asked)
+            _fail_unknown(root, asked, git=git, selected_roots=selected_roots)
     for name in files:
         top = name.split("/", 1)[0]
         if top in _GENERATED_LEGACY_TOP and (
@@ -4217,6 +5024,9 @@ def _check_context_handoffs(
     read_source: ReadOriginal,
     source_ref: str | None,
     head: str | None,
+    *,
+    git: Path | None = None,
+    selected_roots: Sequence[Path],
 ) -> None:
     """Bind private continuation summaries to the entire original context.
 
@@ -4226,7 +5036,6 @@ def _check_context_handoffs(
     Nothing here selects an active task or manufactures a summary.
     """
     from sbtd_handoff import _REDACTION_DECLARATION, HandoffStore
-    from sbtd_task_state import TaskStateError, TaskStore
 
     context: dict[str, Mapping[str, Any]] = {}
     active_folders: set[tuple[str, ...]] = set()
@@ -4341,7 +5150,7 @@ def _check_context_handoffs(
             "approval-conflict",
             "a handoff requires identified unfinished legacy context",
         )
-    store = HandoffStore(TaskStore(root, read_only=True))
+    store = HandoffStore(TaskStore(root, read_only=True, git_policy="bounded" if git is not None else "operator", git=git))
     covered: set[str] = set()
     for item in handoff_items:
         if item["decision"] != "redact" or not item["required"]:
@@ -4424,55 +5233,95 @@ def _check_context_handoffs(
             "approval-required",
             "unfinished workspace context requires approved handoffs",
         )
-    tracked = store.tasks._git("ls-files", "-z", "--", "docs/handoffs")
-    if head is not None and tracked.returncode:
+    scratch_exclusions = _handoff_git_exclusions(selected_roots, git=git)
+    if git is None:
+        tracked = store.tasks._git("ls-files", "-z", "--", "docs/handoffs")
+        listed = tracked.stdout if tracked.returncode == 0 else None
+    else:
+        listed = _bound_inventory_tracked(root, "docs/handoffs", git=git, selected_roots=scratch_exclusions)
+    if head is not None and listed is None:
         _fail("private-scope", "handoff tracked state cannot be verified")
-    if tracked.returncode == 0 and tracked.stdout:
+    if listed:
         _fail("private-scope", "handoff storage must not be tracked")
-    _check_handoff_ignore(root, [Path(item["target_path"]) for item in handoff_items])
+    _check_handoff_ignore(
+        store.tasks, [Path(item["target_path"]) for item in handoff_items],
+        scratch_exclusions=scratch_exclusions,
+    )
 
 
-def _check_handoff_ignore(root: Path, targets: Sequence[Path]) -> None:
+def _handoff_git_exclusions(roots: Sequence[Path], *, git: Path | None) -> tuple[Path, ...]:
+    excluded = list(roots)
+    for project in roots:
+        if _lstat(project / ".git") is None:
+            continue
+        try:
+            store = TaskStore(project, read_only=True, git_policy="bounded" if git is not None else "operator", git=git)
+            if not DeveloperStore._git_path(store, "--show-toplevel").samefile(project):
+                _fail("privacy-unproven", "handoff Git scratch exclusions do not match the selected checkout")
+            # Query each location separately; a Git path can contain a newline.
+            excluded.extend((
+                DeveloperStore._git_path(store, "--absolute-git-dir"),
+                DeveloperStore._git_path(store, "--path-format=absolute", "--git-common-dir"),
+            ))
+        except (TaskStateError, OSError, RuntimeError):
+            _fail("privacy-unproven", "handoff Git scratch exclusions cannot be verified")
+    return tuple(excluded)
+
+
+def _check_handoff_ignore(
+    checkout: TaskStore, targets: Sequence[Path], *, scratch_exclusions: tuple[Path, ...],
+) -> None:
     """Evaluate planned ignore bytes without changing the selected project."""
-    import tempfile
 
-    from onboard import gitignore_verdicts
     from sbtd_migration import _append_blocks
-    from sbtd_task_state import TaskStore
+
+    root = checkout.root
+    try:
+        git_image = checkout._ensure_git()
+        modes = checkout._ignore_case_modes() if _lstat(root / ".git") is not None else (False, True)
+    except TaskStateError:
+        _fail("private-scope", "checkout ignore case behavior cannot be verified")
 
     ignore_path = root / ".gitignore"
     state = snapshot(ignore_path)
     current = b"" if state["type"] == "absent" else read_file(ignore_path, state)
     operation = _ignore_operation(root)
     planned = _append_blocks(current, [operation]) if operation is not None else current
-    with tempfile.TemporaryDirectory(prefix="sbtd-handoff-ignore-") as directory:
-        sandbox = Path(directory)
-        git = TaskStore(sandbox)
-        initialized = git._git("init", "--quiet")
-        if initialized.returncode:
-            _fail("private-scope", "handoff ignore protection cannot be verified")
-        (sandbox / ".gitignore").write_bytes(planned)
-        for relative in ("docs/.gitignore", "docs/handoffs/.gitignore"):
-            source = root / relative
+    with _private_git_ignore_scratch(scratch_exclusions, "handoff") as (sandbox, make_directory, write_file):
+        # Make only the metadata Git needs for a read-only, index-free query.
+        admin = sandbox / ".git"
+        for directory in (admin, admin / "objects", admin / "refs"):
+            make_directory(directory)
+        write_file(admin / "HEAD", b"ref: refs/heads/ignore-replay\n")
+        write_file(sandbox / ".gitignore", planned)
+        docs = sandbox / "docs"
+        made_docs = False
+        for directory in (docs, docs / "handoffs"):
+            source = root / directory.relative_to(sandbox) / ".gitignore"
             source_state = snapshot(source)
             if source_state["type"] == "absent":
                 continue
-            content = read_file(source, source_state)
-            target = sandbox / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+            if not made_docs:
+                make_directory(docs)
+                made_docs = True
+            if directory != docs:
+                make_directory(directory)
+            write_file(directory / ".gitignore", read_file(source, source_state))
         probes = (
             "docs/handoffs/",
             *(path.relative_to(root).as_posix() for path in targets),
         )
-        verdicts = gitignore_verdicts(sandbox, probes, env=git._git_environment())
-        if isinstance(verdicts, str) or not all(
-            verdict.ignored for verdict in verdicts.values()
-        ):
-            _fail(
-                "private-scope",
-                "planned ignore rules do not protect every private handoff",
-            )
+        git = TaskStore(sandbox, read_only=True, git_policy="bounded", git=git_image)
+        for ignore_case in modes:
+            # When both modes are needed, probe false before adding the only config.
+            if ignore_case:
+                write_file(admin / "config", b"[core]\n\tignorecase = true\n")
+            verdicts = git._ignore_verdicts(probes)
+            if isinstance(verdicts, str) or not all(verdict.ignored for verdict in verdicts.values()):
+                _fail(
+                    "private-scope",
+                    "planned ignore rules do not protect every private handoff",
+                )
 
 
 def _identity_operation(root: Path) -> dict[str, Any] | None:
@@ -4516,17 +5365,58 @@ def _identity_operation(root: Path) -> dict[str, Any] | None:
     )
 
 
-def _ignore_operation(root: Path) -> dict[str, Any] | None:
+def _requires_local_protection(operations: Sequence[Mapping[str, Any]]) -> bool:
+    return any(
+        operation["phase"] == "deploy" or (
+            operation["phase"] == "apply" and (
+                operation["change"]["kind"] == "migrate-developer" or (
+                    operation["selector"] == "whole-resource"
+                    and operation["change"]["kind"] in {"copy-file", "copy-directory"}
+                )
+            )
+        )
+        for operation in operations
+    )
+
+
+def _retains_historical_graph(root: Path) -> bool:
+    from sbtd_retirement_paths import HISTORY_DIRS
+
+    return any(_lstat(root / name) is not None for name in HISTORY_DIRS)
+
+
+def _observe_historical_ignore(root: Path, package: Path, issues: dict[str, str]) -> None:
     from onboard import missing_file_lines
 
-    asset = _present_file_reference(_IGNORE_ASSET, "the local ignore asset")
+    # Failure to prove the frozen rule is structural, not live drift.
+    asset = contracts.archived_file_reference(package, "assets/migration-local-ignore.txt")
+    required = read_file(_IGNORE_ASSET, asset["state"]).decode("utf-8")
+    gitignore = root / ".gitignore"
+    try:
+        state = snapshot(gitignore)
+        if state["type"] != "file" or missing_file_lines(required, read_file(gitignore, state).decode("utf-8")):
+            issues[str(root)] = "failed"
+    except (ContractError, OSError, RuntimeError, UnicodeError):
+        issues.setdefault(str(root), "blocked")
+
+
+def _ignore_operation(
+    root: Path, *, archived_package: Path | None = None
+) -> dict[str, Any] | None:
+    from onboard import missing_file_lines
+
+    asset = (
+        _present_file_reference(_IGNORE_ASSET, "the local ignore asset")
+        if archived_package is None
+        else contracts.archived_file_reference(archived_package, "assets/migration-local-ignore.txt")
+    )
     gitignore = root / ".gitignore"
     before = snapshot(gitignore)
     if before["type"] == "directory":
         _fail("target-conflict", "the ignore path is not a writable file")
     current = b"" if before["type"] == "absent" else read_file(gitignore, before)
     try:
-        asset_text = read_file(Path(asset["path"]), asset["state"]).decode("utf-8")
+        asset_text = read_file(_IGNORE_ASSET, asset["state"]).decode("utf-8")
         current_text = current.decode("utf-8")
     except UnicodeDecodeError:
         _fail("invalid-config", "managed ignore content is not UTF-8 text")
@@ -4544,6 +5434,32 @@ def _ignore_operation(root: Path) -> dict[str, Any] | None:
         _state_requirement(before),
         [str(root)],
     )
+
+
+def _require_followup_ignore_protection(roots: Iterable[Path]) -> None:
+    if any(_ignore_operation(root) is not None for root in roots):
+        _fail(
+            "followup-conflict",
+            "the completed batch left required ignore protection unapplied; "
+            "reconcile it before planning or deploying a followup batch",
+        )
+
+
+def _require_successor_ignore_protection(payload: Mapping[str, Any]) -> None:
+    full = payload["deployment"]["mode"] == "init"
+    for project in payload["projects"]:
+        root = Path(project["root"])
+        if not (
+            full or _requires_local_protection(project["private_operations"]) or _retains_historical_graph(root)
+        ):
+            continue
+        if _ignore_operation(root) is None:
+            continue
+        _fail(
+            "successor-conflict",
+            "the completed batch left required ignore protection unapplied; "
+            "reconcile it before continuing the successor batch",
+        )
 
 
 def _publication_operation(root: Path, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -4769,6 +5685,8 @@ def plan_migration(
     followup_deployment_evidence: Any = None,
     followup_verification: Any = None,
     followup_cleanup_receipt: Any = None,
+    followup_retirement_plan: Any = None,
+    followup_retirement_receipt: Any = None,
 ) -> dict[str, Any]:
     """Verify the authorized preparation and seal a bound migration manifest.
 
@@ -4803,11 +5721,7 @@ def plan_migration(
         _fail("invalid-argument", "a custodian is required")
     if (
         not isinstance(tool_versions, Mapping)
-        or set(tool_versions)
-        != {
-            "onboard",
-            "graft",
-        }
+        or set(tool_versions) != {"onboard"}
         or any(
             not isinstance(value, str) or not value.strip()
             for value in tool_versions.values()
@@ -4815,7 +5729,7 @@ def plan_migration(
     ):
         _fail(
             "invalid-argument",
-            "tool versions must name the actual onboard and graft builds",
+            "new migration plans must identify the installed Onboard build",
         )
     roots = [_physical_root(value) for value in project_roots]
     if len(set(roots)) != len(roots):
@@ -4844,6 +5758,14 @@ def plan_migration(
         followup_verification,
         followup_cleanup_receipt,
     )
+    retirement_values = (followup_retirement_plan, followup_retirement_receipt)
+    retirement_paths = None
+    if any(value is not None for value in retirement_values):
+        if not all(value is not None for value in followup_values) or not all(
+            isinstance(value, (str, os.PathLike)) for value in retirement_values
+        ):
+            _fail("invalid-argument", "followup retirement needs both private paths and all five predecessor inputs")
+        retirement_paths = (Path(followup_retirement_plan), Path(followup_retirement_receipt))
     if any(value is not None for value in followup_values):
         if successor_manifest is not None or successor_apply_receipt is not None:
             _fail(
@@ -4882,6 +5804,7 @@ def plan_migration(
             prev_verification,
             prev_cleanup,
             ancestors,
+            predecessor_refs,
         ) = _load_followup_predecessor(
             followup_manifest,
             followup_apply_receipt,
@@ -4900,11 +5823,8 @@ def plan_migration(
             prev_verification,
             prev_cleanup,
             ancestors,
-            Path(followup_manifest),
-            Path(followup_apply_receipt),
-            Path(followup_deployment_evidence),
-            Path(followup_verification),
-            Path(followup_cleanup_receipt),
+            predecessor_refs,
+            retirement_paths,
         )
     if successor_manifest is not None or successor_apply_receipt is not None:
         if publication_path is not None:
@@ -5004,6 +5924,7 @@ def plan_migration(
             read_current,
             source_ref,
             head,
+            selected_roots=roots,
         )
         identity_op = _identity_operation(root)
         publication_ops = [
@@ -5013,14 +5934,11 @@ def plan_migration(
                 key=lambda item: item["target_path"],
             )
         ]
-        private_ops: list[dict[str, Any]] = []
-        if identity_op is not None or publication_ops:
+        private_ops = ([] if identity_op is None else [identity_op]) + publication_ops
+        if _requires_local_protection(private_ops):
             ignore_op = _ignore_operation(root)
             if ignore_op is not None:
-                private_ops.append(ignore_op)
-        if identity_op is not None:
-            private_ops.append(identity_op)
-        private_ops.extend(publication_ops)
+                private_ops.insert(0, ignore_op)
         private_ops.extend(platform_ops)
         private_ops.extend(private_replacements.get(root, []))
         private_ops.append(_legacy_cleanup_operation(root, legacy_reference))
@@ -5094,7 +6012,7 @@ def plan_migration(
         "deployment": None,
     }
     if deployment_mode is not None:
-        from sbtd_graft_deployment import attach_deployment
+        from sbtd_deployment import attach_deployment
 
         attach_deployment(
             payload,

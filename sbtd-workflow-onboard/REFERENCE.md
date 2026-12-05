@@ -9,9 +9,9 @@
 
 `catalog.json` is the runtime source of truth for these paths, all bundled Skill ids, and every external Skill repository/subpath/alias. `catalog.schema.json` defines its Draft 2020-12 contract; `examples/catalog.minimal.json` is the minimal valid shape. The root installers require both catalog files, and `scripts/onboard.py` rejects duplicate ids, absolute or escaping paths, malformed HTTPS repository URLs, invalid kind/id/target-role combinations, wrong local source types, missing sources, and bundled Skill frontmatter identity mismatches before processing a command.
 
-> **v2 delivery boundaries:** canonical payload is 14 bundled / 19 external Skills. Project setup uses SBTD checks without Trellis initialization. Graft detection/installation, explicit Codex/OMP project wiring, task libraries, developer identity, migration plan/apply/verify/reconcile, cleanup/recovery and root-installer forwarding have separate implementation and acceptance records. Published tags and their evidence establish release and platform status; a source checkout or installed copy alone does not. Existing legacy data is preserved.
+> **v2 delivery boundaries:** canonical payload is 14 bundled / 19 external Skills. Project setup uses SBTD checks without Trellis initialization. Managed host-entry retirement, task libraries, developer identity, migration plan/apply/verify/reconcile, cleanup/recovery and root-installer forwarding have separate records. A source checkout, an installed copy, or this document is not release, deployment, or host-acceptance proof. Published tags and their evidence establish release and platform status. Existing legacy data is preserved. Antigravity CLI support is not claimed here.
 
-The P1-01 argument/codec modules and `onboard-contracts.schema.json` provide the exchange contracts. P1-12 exposes migration plan/apply/verify; P1-04/P1-05 supply Codex/OMP wiring and the migration-context deployment producer below; cleanup and recovery are implemented by their owning tasks. Contract validation checks declared structures and relationships; filesystem safety, authorization and actual operations remain stage-owned.
+The P1-01 argument/codec modules and `onboard-contracts.schema.json` provide the exchange contracts. P1-12 exposes migration plan/apply/verify. Historical Codex/OMP deployment producers no longer emit Graft operations; a sealed plan that still contains them fails closed. Cleanup and recovery are implemented by their owning tasks. Contract validation checks declared structures and relationships; filesystem safety, authorization and actual operations remain stage-owned.
 
 For validation, install the declared dependency with the interpreter that will load the installed Skill: `python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.txt`. A Skill directory copy does not perform this step. Imports remain lazy, missing dependencies fail closed, and availability must be checked from the installed copy rather than inferred from source-tree CI.
 
@@ -115,11 +115,11 @@ Normal onboarding:
 1. Resolves the target Agent platform.
 2. May inspect the target Agent CLI read-only before collecting the remaining inputs.
 3. Resolves all project roots and AGENTS scope, then runs complete `check-projects` before any installation or configuration write.
-4. Repairs the selected Agent/npm only after project preflight passes, then runs the global preflight.
-5. Offers Graft's pinned global installation after showing its plan; refusal does not install npm/Graft or block unrelated safe work.
+4. Runs the setup preflight and displays the selected domain's retirement plan **before** repairing the Agent CLI or npm. The plan grants no removal rights. An unsafe retirement or overlapping target stops setup before those repairs.
+5. Checks the generic MCP write scope and global tools, then repairs the selected CLI or runtime if needed. Project-only setup skips these global operations. Ordinary `init` does not retire registrations.
 6. Preserves the existing optional RTK, caveman, Java, and Maestro decisions.
 7. For `init`, installs only missing or invalid required external Skills globally. For `reset`, force-reinstalls every required external Skill from the current stable snapshot.
-8. Optionally configures selected generic user/global MCP servers. Ordinary `init` does not create, update, or remove the global Graft MCP definition; `reset` and explicit Graft operations retain their separate wiring behavior.
+8. Optionally configures selected generic user/global MCP servers. Ordinary `init` does not retire host entries. `reset` retires a proven entry only when the displayed digest, `--yes`, and an existing private `--retirement-backup-root` are all present. See [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment).
 9. Checks project-only Playwright and React Bits conditions for every root.
 10. Writes global AGENTS with backup-then-overwrite. For `init`, copies missing or invalid bundled Skills and skips valid Skill shells. For `reset`, overwrites every bundled Skill without backup.
 11. Inspects every selected project's minimal SBTD state and scaffold destinations before Python installation writes; conflicts stop the batch.
@@ -133,13 +133,13 @@ Project-only mode:
 
 1. Resolves the selected Agent platform for the existing adapter context.
 2. Skips target Agent CLI detection and installation.
-3. Skips global installation and user configuration. Explicit Python Codex/OMP project setup may detect the already-installed fixed Graft/Node locally; it never installs them or writes HOME telemetry.
+3. Skips global installation and user configuration. It never installs a retired graph runtime or writes HOME telemetry.
 4. Runs complete read-only `check-projects` with the actual `--skip-project-agents` scope before any optional project install.
 5. Offers only applicable project-local Playwright or React Bits decisions.
 6. Writes project AGENTS and `.gitignore`.
 7. Requires no Trellis CLI, developer name or pre-existing task state.
 8. Reports an explicitly present unfinished SBTD bootstrap task without creating one.
-9. For explicit Codex or OMP projects with fixed Graft available, maintains the project fence and graph; otherwise reports not-available and continues unrelated setup. No HOME, user-level MCP or hook writes.
+9. Does not build a project graph, write a managed fence, or inventory historical project trees. It leaves those trees untouched. Use `check` or `plan` to inspect retirement. No HOME, user-level MCP, or hook writes.
 
 The project AGENTS provides the existing minimum routing/safety fallback; project-only mode does not install or claim activation of global Skills. Missing optional tools do not freeze unrelated safe default/lite work, and no missing reviewer may be reported as passed.
 
@@ -156,51 +156,25 @@ Shared commands:
 
 ```bash
 python scripts/onboard.py check-agent-cli --platform codex
+# Run only if the selected init/reset plan and retirement checks allow setup.
 python scripts/onboard.py install-agent-cli --platform codex --yes
 ```
 
-Normal onboarding may probe the target CLI read-only first, but collects the action, project list and AGENTS scope and passes complete project preflight before any CLI installation or repair. Oh My Pi follows the requested npm path and is accepted only when `omp --version` succeeds.
+Normal onboarding may check the CLI version read-only before collecting the remaining inputs. Before any CLI or npm repair, run `check-projects` and then `plan --action init` or `plan --action reset` with the selected platform, roots and AGENTS scope. If the plan cannot prove retirement or directory overlap safe, stop before the install command above. Project-only initialization skips global repair. Oh My Pi is accepted only when `omp --version` succeeds.
 
-## Global Tools and Optional Graft
+## Optional structural search
 
-Graft is an explicitly confirmed auxiliary CLI, pinned to `@nanonets/graft@0.29.0` with Node >=20. Existing local availability is checked independently of npm or latest-version reachability. No automatic upgrade, install loop or offline-mirror product is provided.
+Structural evidence prefers actual source, LSP, and contracts. Use `ast-grep` or `rg` when they are already available. Onboard does not install them and does not treat a missing optional search tool as a failed required check. An empty result or exit 0 does not prove no impact. Read only an authorized single repository root. Do not upload source, diffs, or author data, and do not enable LLM or cloud enrichment.
 
-```bash
-python scripts/onboard.py install-graft --json
-python scripts/onboard.py install-graft --yes --json
-```
+There is no `install-graft` command and no `--graft-*` flag. Managed host-entry retirement is documented in [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment). This section does not claim a completed deployment, host acceptance, or Antigravity CLI support.
 
-Without confirmation the handler only reports its package/prefix/telemetry plan. The confirmed path verifies frozen tarball integrity, enables the required native lifecycle scripts and verifies the installed pinned CLI. Telemetry persistence is create-only: an absent `~/.graft/telemetry.json` is atomically published without replacing a concurrent creator; an existing `enabled=false` file is read-only. Any existing file requiring an update blocks without mutation. Graft does not share a conditional-write protocol, so read/compare/replace cannot safely preserve concurrent updates. Resolve existing enabled state externally under exclusive control before retrying; the installer never invokes Graft's telemetry command or silently overwrites foreign fields.
-
-When only telemetry opt-out is selected, use `install-graft --telemetry-only --yes --json`. The handler rechecks the verified pinned CLI and blocks if it disappeared or changed; it never falls through to npm/package installation under telemetry-only consent. Both root wrappers preserve this action boundary after showing the probe plan.
-
-All managed Graft children receive `DO_NOT_TRACK=1`, an empty dotenv input, `DOTENV_CONFIG_QUIET=true`, and no inherited dotenv-debug or LLM/cloud activation settings. The installation child also uses `CI=1` to avoid this pin's detached postinstall path; runtime DNT is separately exercised without relying on CI. Managed launcher children (MCP, hook, analyze) additionally receive `TRAIL_CLOUD=0`, `GRAFT_NO_BROWSER=1` and `GRAFT_NO_RENAME_NOTICE=1`, which suppress the pinned package's Trail cloud sign-in prompt, browser launch, daily rename notice and weekly upgrade suggestion. These child settings do not edit the user's global environment.
-
-A pin upgrade invalidates previously built graphs: the managed launcher requires the wiring stamp version to equal the pin exactly, and the pinned package keys its extract cache and fingerprint sidecars to its own version, so a graph built by an earlier pin is refused rather than reused. After the pin changes, rebuild each wired project through the managed project setup (`init`/`init-projects` on the selected roots) before relying on MCP or hook answers.
-
-`graft --version` is local-only; `graft version` invokes npm metadata and can return an offline/unreachable message. Check/plan never run the latter. A cached npm answer is not proof of connectivity; offline verification uses a real network control and empty per-case caches.
-
-Managed discovery accepts the package-owned npm entry `dist/bin/graft.js` and the internal `dist/cli.js`; generated MCP/hook bindings retain `dist/cli.js` so existing ownership verification remains compatible. Managed children discard inherited `TRAIL_*` settings, force `TRAIL_INVOKED_AS=graft`, and set `TRAIL_NO_FETCH=1` and `GRAFT_NO_TRAIL_SWITCH=1`; installing Trail elsewhere must not rename managed tools or trigger upstream wiring migration. Note lookup must stay within the selected root: ancestor checkouts outside it are rejected; non-Git roots include the upstream-discovered immediate child checkouts. Each effective checkout's `.trail` and `.claude/skills` trees must have contained real directories and single-link regular files, revalidated before each MCP request.
-
-### Graft pin acceptance scenarios
-
-This source repository keeps scenarios in documentation, not `.feature` files. Chinese scenario text uses English Gherkin keywords; test references describe behavioral coverage, not a separate Gherkin runner.
-
-- **Scenario: 官方 npm 入口可用** — Given 固定版本包的 npm 命令链接到 `dist/bin/graft.js`，When 检查本地可用性，Then 返回该固定版本可用；包外 shim 仍拒绝且不执行。覆盖：`test_check_accepts_official_npm_bin`、`test_check_rejects_package_name_in_unowned_shim_without_execution`。
-- **Scenario: 安装不扩展为接线切换** — Given 已展示目标前缀与遥测计划，When 明确确认安装，Then 校验固定包完整性及可运行版本并保持遥测关闭，And 不修改 MCP、PATH 或项目 stamp。覆盖：`test_install_without_confirmation_makes_zero_writes` 及独立前缀真实安装 smoke。
-- **Scenario: 新包沿用接线合同** — Given 官方 npm 入口已验证可用，When 生成受管 MCP/hook 配置，Then 使用同包 `dist/cli.js` 且通过既有 ownership 校验。覆盖：真实运行时的配置生成／消费 smoke。
-- **Scenario: 宿主环境不能触发 Trail 迁移** — Given 父进程设置 Trail 品牌且 PATH 存在 Trail，And 项目保留 Graft helper，When 受管 MCP 或 hook 启动，Then 工具仍为 `graft_*`，And 不自动迁移或改写项目接线。覆盖：真实固定包的品牌、upkeep、MCP 与 hook smoke。
-- **Scenario: 旧运行时或 stamp 不自动修复** — Given 包版本或 stamp 仍为 `0.21.1`，When 新守门入口启动，Then 拒绝执行且不改现场。覆盖：`test_missing_or_old_stamp_never_repairs_itself` 及旧版真实运行时／stamp smoke。
-- **Scenario: 新增笔记与技能读取不越界** — Given 笔记有效 checkout 位于选定根之外，或其 `.trail`／`.claude/skills` 包含链接、hardlink 或特殊文件，When 构图、hook、分析或 MCP 请求开始，Then 在读取正文前拒绝且保留现场。普通非 Git 根及范围内普通笔记仍可用。覆盖：`test_trail_notes_cannot_read_linked_or_special_files`、`test_regular_project_trail_notes_are_valid_without_a_graph`、`test_ancestor_note_checkout_is_outside_selected_scope`、`test_single_child_note_checkout_is_validated`、`test_session_start_skill_inputs_are_bounded`，以及 MCP 请求间笔记篡改 smoke。
-
-
-GitNexus installation and dedicated MCP suggestions are removed. Existing user GitNexus assets are removed only through the confirmed cleanup path (see [Cleanup runtime](#cleanup-runtime)); the npm package, the GitNexus CLI and `~/.gitnexus` global data always remain untouched. Explicit Codex/OMP graph/MCP wiring is described below.
+GitNexus installation and dedicated MCP suggestions are removed. Existing user GitNexus assets are removed only through the confirmed cleanup path (see [Cleanup runtime](#cleanup-runtime)); the npm package, the GitNexus CLI and `~/.gitnexus` global data always remain untouched.
 
 RTK remains optional and retains its confirmation flow. Onboard verifies the binary with an isolated `gain` probe, because running it in an empty user HOME creates a history database. `verificationScope=isolated-probe` means actual user-history directory permissions and contents were not verified. Do not interpret probe success as a repair of the user's data directory. Double-evidence rule (2026-10-26 Windows migration, M06): when a wrapped command's result conflicts with the direct CLI result, do not install, repair, or remove anything on the wrapper's word; rerun the native command and treat the native result as the evidence.
 
 ## npm and nvm
 
-Installing a missing selected Agent or an explicitly accepted npm-backed tool requires npm. A working local Graft/Agent is not blocked just because npm/latest lookup is absent. On macOS and Linux, prerequisite installation remains explicit:
+Installing a missing selected Agent or an explicitly accepted npm-backed tool requires npm. A working local Agent is not blocked just because npm/latest lookup is absent. On macOS and Linux, prerequisite installation remains explicit:
 
 Plain `check` is an inventory, not a selected npm install. Missing npm/Node/nvm are listed under `installationReport.conditionalRuntime` with `status=conditional`, not under its failure buckets or `missing.runtime`. Actual install handlers still validate their required runtimes and reject missing prerequisites before writes.
 
@@ -418,6 +392,8 @@ React Bits tier selection is shown only when the root is a React project and con
 
 `check` / `check-projects` inspect selected state and scaffold conflicts read-only; `plan` exposes the same result in `sbtdInit`. `check-projects --skip-project-agents` excludes that unselected write target without skipping ignore/state checks. Missing optional state is valid and does not prove installation or create files.
 
+During a fresh migration deployment or reconciliation, the runner also passes `--migration-manifest` and `--migration-apply-receipt` to `check-projects` for **one** canonical project root. Only a complete bound apply receipt and a matching recorded `.trellis` tree distinguish a retained migration original from an unexplained legacy directory. The check still inspects task pointers, bootstrap state, project rules and conflicts. It does not run cleanup. Ordinary `check-projects` without those two inputs still reports `needs-user` for a retained legacy tree.
+
 The inspector validates the current active pointer and its selected task, plus `ai/tasks/00-bootstrap-guidelines/task.md` when explicitly present. It uses the bundled task v1 schema, safe JSON-compatible YAML, duplicate/cycle/nonfinite rejection, real timestamp parsing, filesystem containment and pointer/record logical-ID agreement. It does not scan history, infer a newest task, modify state, validate full parent/event history, or authorize branch recovery.
 
 An unfinished bootstrap record reports `bootstrap-required`; no bootstrap is created by installation. A done record reports recorded completion only. Legacy `.trellis` yields `needs-user` for explicit migration and stays untouched. Malformed state is `blocked`. Every root retains `status`, `reason` and `nextStep`.
@@ -503,7 +479,7 @@ Ordinary resolve/plan/check/global installation never reads `.trellis/.developer
 
 ## Migration Runtime
 
-The installed Onboard script exposes `migration --phase plan`, `apply`, `verify`, `reconcile` and `cleanup`, plus the separate `recovery --phase plan|apply` mode and the fresh-detection `cleanup-legacy --phase plan|apply` mode. This is not a second CLI, and there is no positional `migration plan` alias. Batch cleanup consumes the bound verification record and an explicitly confirmed `verification_id`; recovery consumes the manifest-scoped evidence chain and an explicitly confirmed `plan_id`; `cleanup-legacy` consumes a freshly sealed cleanup plan and an explicitly confirmed `plan_id`. Before a real-project cutover, verify the selected version's integration and applicable native-platform evidence, then obtain the separate exact-scope deployment authorization. A release tag does not grant that authorization.
+Use `migration --phase plan|apply|verify|reconcile|cleanup` for a migration batch, `recovery --phase plan|apply` for batch recovery, or `cleanup-legacy --phase plan|apply|rollback` for standalone cleanup. Batch cleanup requires its verified `verification_id`; recovery and standalone cleanup require their own sealed `plan_id`. A release tag is not deployment or cleanup consent.
 
 ### Authorized preparation and plan
 
@@ -515,12 +491,12 @@ The installed Onboard script exposes `migration --phase plan`, `apply`, `verify`
 - For the characterized 0.6.15 metadata shape only, hash entries under `.trellis/lessons/`, `.trellis/.runtime/` or `.trellis/.DS_Store` are recorded-byte claims, **not generated ownership**. Their original metadata and full inventory remain bound; they neither authorize individual removals nor exempt user content from publication/private-preservation approval. The existing 0.6.17 metadata restrictions, safe-path checks, generated-file drift checks and shared-configuration pins remain unchanged. A revalidation resolves version and metadata from the sealed inventory, including retained originals after legacy retirement.
 - A stale generated-file digest may additionally match a reviewed official-template pin in the installed `assets/migration-legacy-ownership.json`, for that exact relative path and normalized content only. Each pin records its package version, source member/rendering and release integrity; it does not authorize a different path, extra user content or shared-config ownership. Runtime validation is offline, preserves the original `.version` / `.template-hashes.json`, and rechecks the same content policy against sealed/retained originals. Template release versions are distinct from the accepted legacy data layouts and vendor-uninstall CLI pin.
 - Mixed project `AGENTS.md` is never included in that generated-file recognition. Only the existing signature-verified routing replacement, bound to the actual file before-state and exact private candidate, can supersede its stale whole-file template digest. Missing/invalid approval or drift still rejects. Preserve applicable project rules in the reviewed candidate; replacing retired tool routing is not permission to overwrite unrelated rules.
-  Migration deployment must preserve the exact project-rule body from that verified approval. Remove only the exact native maintenance-pause prefix and its separator, then use the existing managed Graft-fence renderer; do not replace the approved body with the generic project template. Provenance, preflight, retries, verification and recovery must agree. Merely starting with the pause text is not approval. Ordinary explicitly template-installing init and projects without an approved replacement retain their existing behavior; no-touch AGENTS remain untouched.
+  Migration deployment must preserve the exact project-rule body from that verified approval. Remove only the exact native maintenance-pause prefix and its separator. Do not render a managed fence and do not replace the approved body with the generic project template. Provenance, preflight, retries, verification and recovery must agree. Merely starting with the pause text is not approval. Ordinary explicitly template-installing init and projects without an approved replacement retain their existing behavior; no-touch AGENTS remain untouched.
 - Retained-original validation also preserves Git's ignore boundary: checksum-bound retained `.gitignore` rules cover recorded binary caches, unrecorded generated caches and ignored incidental paths; tracked files and required task/spec/lesson publication stay protected. An excluded ancestor directory cannot be re-included by a descendant negation, while a genuinely effective negation still rejects unapproved content. Missing Git/rule proof does not authorize a live-only ignore fallback, and coherently re-sealing a manifest does not prove foreign generated bytes.
   To preserve the entire Git hierarchy, retained checks may build an automatically removed owner-private temporary tree containing only ignore rules, using the real repository's Git metadata in read-only mode. They do not copy task payloads, initialize/register a Git repository/worktree, write the real index, or change the project or vault.
 - A project with no proven legacy host may seal `platforms: []` only when the known project host roots are genuinely absent. Presence/type probes do not read an unowned host directory's contents. A newly appearing host root before apply rejects rather than reusing the old absence assumption. Empty platforms do not waive recorded root-marker operations, identity/protection operations or their approval gates; dropping a required marker operation from a re-sealed manifest still rejects. No platform files or registrations are synthesized.
 - An already aligned root `AGENTS.md` may be retained without a replacement or signature only when it is byte-identical to the executing package's project template and is bound as unchanged evidence in the manifest. No AGENTS removal/copy operation is created. Every later phase revalidates that proof; a customized or drifted document is not covered by this exception, and old ownership metadata is never rewritten.
-  This zero-write requirement also applies to declared deployment and successor/followup batches: preserve and re-prove the same target/current-template evidence, omit only the AGENTS configuration operation, and retain the independent graph build. It does not append a Graft fence to that file or exempt a later custom edit.
+  This zero-write requirement also applies to declared deployment and successor/followup batches: preserve and re-prove the same target/current-template evidence and omit only the AGENTS configuration operation. Do not build a graph and do not append a historical fence. It does not exempt a later custom edit.
 - Legacy files below `tasks/` that have no owning ancestor `task.json` are historical documents, not inferred tasks. Explicit file publications map them to `docs/legacy-archive/tasks/<the exact suffix below legacy tasks>`, preserving names as opaque history rather than claiming dates/status/identity. Every file needs exact source/candidate coverage and the existing privacy/link checks; actual task attachments cannot be diverted through this route.
 
 #### Legacy compatibility acceptance
@@ -546,7 +522,7 @@ The installed Onboard script exposes `migration --phase plan`, `apply`, `verify`
 | 已对齐规则保持不动 | Given 项目 AGENTS 与执行包的项目模板逐字相同；When 计划与后续复验；Then 封存并验证 unchanged 证据，不签名、不覆盖；自定义或漂移内容仍拒绝 | Native plan / apply / replay |
 | 仅文档历史不伪造任务 | Given 历史目录只有文档、无所属 task.json；When 明确批准逐文件归档；Then 保留源相对结构及完整内容，不补 task 身份／状态／日期，遗漏、重复或伪装真实任务附件仍拒绝 | Native publication / inventory |
 | 历史分支交接不改现场 | Given 历史任务分支不同于迁移 checkout；When 导入真实交接；Then 保留旧分支、标明当前 HEAD 的迁移取证语义与后续明确恢复要求，不 checkout、不自动 rebind/select | Migration handoff / TaskStore |
-| 批准正文跨部署保真 | Given 已验签的项目规则候选含项目专属约束；When apply后部署、重试或恢复；Then 正文除精确维护前缀外保留，只更新受管Graft段；未批准文字不能借暂停前缀获得此例外 | Native migration deployment / retry / recovery |
+| 批准正文跨部署保真 | Given 已验签的项目规则候选含项目专属约束；When apply后部署、重试或恢复；Then 正文除精确维护前缀外保留，不追加受管围栏；未批准文字不能借暂停前缀获得此例外 | Native migration deployment / retry / recovery |
 
 #### Canonical legacy task candidates
 
@@ -587,7 +563,7 @@ Command shapes below require actual authorized values in place of angle-bracket 
 ```text
 python <installed-onboard.py> migration --phase plan --projects-root <comma-separated-absolute-roots> --backup-root <external-private-vault> --custodian <actual-label> [--publication-decisions <private-file>] [--routing-approvals <private-file>] [--routing-approval-key <private-key-outside-vault>] [--successor-manifest <private-manifest-file> --successor-apply-receipt <complete-private-receipt> --deployment-mode init|init-projects] --json
 python <installed-onboard.py> migration --phase apply --manifest <private-manifest-file> [--apply-receipt <prior-private-receipt>] (--routing-approvals <private-file> | --no-routing-approvals) --yes --json
-python <installed-onboard.py> migration --phase verify --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --deployment-evidence <private-deployment-file> --json
+python <installed-onboard.py> migration --phase verify --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --deployment-evidence <private-deployment-file> [--post-write-attestation <private-file>] [--previous-deployment-evidence <immediate-prior-private-receipt> ...] --json
 python <installed-onboard.py> migration --phase reconcile --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --missing-deployment-evidence <absent-private-path> --deployment-evidence-out <new-private-path> --yes --json
 python <installed-onboard.py> migration --phase cleanup --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --deployment-evidence <private-deployment-file> --verification <private-verification-file> [--cleanup-receipt <prior-private-cleanup-receipt>] --confirm-cleanup <current-verification-id> --json
 python <installed-onboard.py> recovery --phase plan --manifest <private-manifest-file> [--apply-receipt <partial-apply-receipt>] [--deployment-evidence <partial-deployment-evidence>] [--cleanup-receipt <partial-cleanup-receipt>] [--projects-root <comma-separated-absolute-roots>] --json
@@ -595,6 +571,13 @@ python <installed-onboard.py> recovery --phase apply --plan <private-recovery-pl
 python <installed-onboard.py> cleanup-legacy --phase plan --projects-root <comma-separated-absolute-roots> --backup-root <existing-private-directory> [--global-skills-dir <skills-root>] --json
 python <installed-onboard.py> cleanup-legacy --phase apply --plan <private-cleanup-plan-file> [--cleanup-receipt <prior-private-cleanup-receipt>] --confirm-cleanup <current-plan-id> --json
 ```
+
+`--post-write-attestation` is verify-only. The detached private record has `schema_version: 1`, `purpose: post-write-mode`, `deployment_id` and `attestations`. Each `signed-attestation` entry binds the deployment and resource IDs, `after`, four octal mode digits and the issuer's signed `observed_at` within the original execution window. Verify uses the existing trusted issuer; this is not a timestamp service, a signer, a new trust key, or a substitute for the signed runtime hop. Do not mint permissions after the fact. Undated or untrusted observations do not establish the historical mode. Verification never rewrites the original receipt or grants cleanup, deployment or repair authority.
+
+If the final deployment carried an earlier successful write, repeat `--previous-deployment-evidence` once per prior receipt, newest to oldest, back to the **first attempt**. The signed observation must match the actual write attempt; do not reissue it for a retry. Without the verified chain, that resource's mode remains unverified; independent drift and other resources are still reported. A first-attempt write needs no prior receipt.
+
+Historical mode attestations apply only to POSIX mode bits. They do not establish Windows owner, group or DACL history. Native Windows ACL checks during a newly confirmed retirement are a separate contract.
+
 
 Each command returns one envelope. Subsequent file arguments require the corresponding bare subobject: `response.migration.manifest`, `response.migration.apply_receipt`, `response.migration.verification`, `response.migration.cleanup_receipt`, `response.recovery.plan`, `response.recovery.receipt`, or `response.cleanup_legacy.plan` / `response.cleanup_legacy.receipt`; reconcile returns the bare `response.migration.deployment_evidence` document plus its absolute `deployment_evidence_path`; the whole response envelope is not a manifest/receipt/plan. Store output only in the authorized private location. Explicit caller-side saving does not make plan/verify writable.
 
@@ -610,11 +593,17 @@ python <installed-onboard.py> migration --phase plan --projects-root <same-absol
 
 Followup inputs are plan-only, mutually exclusive with successor/publication/routing approval inputs, and reject hooks. The manifest seals five immutable file references and their IDs under `payload.followup`; preserve those files in their private locations for the entire followup lifetime. Every consumer rechecks their bindings, success states, retained backups and non-overwritten outcomes. Project roots, platforms, vault, custodian and retention are inherited; Git revision is observed again. Missing ignore protection blocks instead of adding a data-migration operation.
 
-Review the complete plan before authorizing deployment: it includes project AGENTS/graphs, canonical global rules/Skills and OMP MCP, not just one MCP file. An older managed installation can be replaced only when its target and current state are proven by the predecessor's successful results. Unknown customizations remain conflicts. The new batch uses concrete before-states, empty project sources and no apply/legacy-cleanup operations; it does not relax old successor rules or the current batch's runtime/source checks. Historical predecessor source files need not equal the new release's templates.
+When a separately confirmed standalone retirement changed a registration after the signed predecessor completed, pass **both** `--followup-retirement-plan` and `--followup-retirement-receipt` to the followup plan. These are the private `cleanup-legacy` plan and its completed apply receipt, not the migration-batch `--followup-cleanup-receipt`. Supply the same explicitly selected predecessor manifest and deployment evidence bound by the retirement. Keep the referenced originals, journal and receipts in the selected private vault. The binding explains only the proven transition of that resource; missing, partial, rolled-back, unrelated or drifted evidence does not authorize continuation. It neither changes the historical D7 result nor authorizes a new write. Review and confirm the newly sealed deployment separately.
 
-Predecessor-owned overwrite targets bind differently by ownership: configure-graft section targets (Codex config.toml, hooks.json, OMP mcp.json, project AGENTS.md fences) prove their managed section and seal the current live snapshot, so fence-exterior host or user text carries over; directories and other whole-resource targets still pin the recorded historical after-state, and resealing a followup cannot adopt later user changes. For section targets the interpreter, node and cli paths are checked by argv shape and cross-entry consistency only — a same-shape path swap still passes. Codex launchers must sit inside a live directory deployment target from the same gate run — retired cleanup targets never anchor — and managed hook commands must match the canonical render for their event; OMP launchers stay shape plus cross-entry consistency because that chain has no verified directory containing them. Directory upgrades pass their verified retained backup to the existing replacement primitive so recovery can restore the older installation. Deployment evidence output cannot overlap predecessor/ancestor documents, source or stage backups, publication candidates, report artifacts or other sealed inputs; a new file inside a protected directory is also an overlap. A disjoint sibling evidence directory within the private vault remains allowed.
+Before applying the standalone cleanup, check its saved candidates. Each proposed retirement must be a direct `kind: graft-retire` candidate for a predecessor target. A retirement embedded in an ordinary MCP cleanup candidate is not eligible. Stop before apply in that case: a completed mixed edit cannot later be converted into the direct retirement evidence required by followup.
 
-After saving the bare manifest privately, use the ordinary confirmed apply with `--no-routing-approvals`, then the existing `init` migration deployment context and ordinary verify inputs for this new batch. No new flags are needed by later phases: the manifest carries predecessor references. Empty cleanup does not authorize deletion. Recovery restores only this followup's proven writes to its own before-state; it does not undo predecessor cleanup, reactivate Trellis or remove any predecessor/followup backups. Actual HOME deployment, OMP session restart and `initialize` / `tools/list` / root-bound query proof remain separately authorized operational work.
+Confirmed followup recovery holds that cleanup plan's rollback lock through the inverse writes and receipt save. A competing rollback is refused, not treated as fresh evidence.
+
+Review the followup's declared project rules, global rules and Skills before authorizing deployment. It does not install OMP MCP servers. An older managed installation can be replaced only when its target and current state are proven by successful predecessor results. Foreign project rules remain untouched. The new batch seals concrete before-states, empty project sources and no apply or legacy-cleanup operations. Historical predecessor sources need not equal the new templates.
+
+A sealed followup that still contains `build-graft` or `configure-graft` fails closed as `unsupported-in-rc.3` and must be regenerated. Do not execute it. Directory upgrades pass their verified retained backup to the existing replacement primitive so recovery can restore the older installation. Deployment evidence output cannot overlap predecessor/ancestor documents, source or stage backups, publication candidates, report artifacts or other sealed inputs; a new file inside a protected directory is also an overlap. A disjoint sibling evidence directory within the private vault remains allowed.
+
+Save the manifest privately, explicitly apply it with `--no-routing-approvals`, then use the migration `init` context and verify its evidence. Recovery restores only this followup's proven writes to their before-states. It does not undo predecessor cleanup, reactivate Trellis, delete backups or establish host-session acceptance.
 
 ### Apply, retry and verification
 
@@ -622,13 +611,15 @@ Apply first checks the complete batch and current runtime/input bindings, retain
 
 Successful or handled partial applies atomically save a new `apply-<apply_id>.json` beside the manifest before returning its copy. Retry must explicitly supply that receipt; completed unchanged resources and their original backups are preserved, only legal unfinished work resumes, and unattempted shared operations cannot be reported as observed. There is no implicit receipt discovery, cross-resource transaction, guessed rollback, or deletion of old data. If receipt persistence or preservation fails, stop and retain all private artifacts; do not retry from guessed state.
 
-Verify requires complete successful apply plus bound deployment evidence and actual native report files; it never invokes deployment or smoke. When the bound deployment evidence carries the current-state reconciliation marker produced by `migration --phase reconcile`, a successful verify still returns `verified` and exposes `verification.payload.acceptance_basis = "current-state"`; the marker is bound to that exact evidence, ordinary executed evidence verifies without the field and remains valid, and a fabricated or mismatched marker rejects. It rechecks source/revision/runtime, originals/backups, approved publications, report digests and scope, actual retained resources and future cleanup candidates. A route whose latest bound successful operation proves `after=absent` is not a retained present asset; missing publications or an unproven disappearance still fail.
+Verify requires successful apply, bound deployment evidence, and the private reports that support that deployment. It rechecks their digests, scope and provenance; it never deploys or reruns smoke. For a valid reconciliation, `verification.payload.acceptance_basis` is `current-state`. Ordinary executed evidence has no such marker. The check also revalidates originals, retained resources, approved publications, and cleanup candidates. A proven `after=absent` is not a missing published asset.
 
-Native report schemas remain unchanged. Outer migration `source_ref` stays null for a detached or non-Git project. Native report `sourceRef` is the explicit label `HEAD` for detached Git with the exact OID, or `non-git` with null commit and unknown source revision outside Git; these labels are not invented branch names. Ordinary named refs remain exact. First-deployment report times must lie inside that deployment attempt. A cumulative retry may retain successful report bytes only within the same bound apply epoch, from the supplied apply receipt's `finished_at` through the latest deployment finish. Reports still require exact root/ref/OID, verified environment, non-mock smoke mode, command, captured stdout/stderr and clean exit; an optional `processExitCode`, when present, must also be integer zero.
+Bound rc.3 deployments require a `sbtd-onboard-cli-smoke-2` record and same-stem summary. The record binds the actual invocation, trusted interpreter image, runtime, manifest/apply IDs and raw SHA-256 digests, project revision, successful exit and a digest of its closed projection. Verification never executes or hashes an arbitrary executable path from a report. `sbtd-onboard-cli-smoke-1` is accepted only for unbound CLI checks. This is local deployment evidence, not business API acceptance. Published rc.2 native API envelopes retain their own non-mock runner, captured output, scope and integer exit checks. First-deployment reports must fall inside the attempt window; retry evidence must belong to the same bound apply epoch.
 
-Declared non-API auxiliary reports require native evidence v2 and a supported `junit-xml-v1` or `playwright-json-v1` report, with a uniquely matched passing case carrying the source-locator digest. Every linked locator must match the enclosing repository key, source ref and commit. Unsupported/untyped auxiliary reports fail closed. Auxiliary report mode does not trigger the API genuine-mode gate, and an auxiliary report never replaces the required genuine API smoke. A state-consistent batch report may be referenced by multiple projects; conflicting states or strict ancestor/descendant report paths remain invalid.
+When a producer declares native API or auxiliary reports, verify those reports according to their declared roles. Auxiliary reports use native evidence v2 and a supported `junit-xml-v1` or `playwright-json-v1` report with a uniquely matched passing case carrying the source-locator digest. Source locators must match the enclosing repository, ref and commit; untyped reports fail closed. An auxiliary report cannot substitute for a declared genuine API call. The fresh rc.3 local `check-projects` smoke described above does **not** require a separate native API run. A state-consistent batch report may be shared by several projects; conflicting states or ancestor/descendant report paths remain invalid.
 
-`tool_versions` binds installed migration source/assets, declared dependency versions and Python, plus the selected Graft target pin; it is not proof that Graft or a host was executed. A consumer may accept one predecessor runtime only when its signed pairing verifies with `assets/runtime-lineage.pub`, the current `onboard` hash equals that successor, and the caller supplies the manifest's complete successful apply receipt. After callers validate the full evidence bindings, known deploy and cleanup outcomes supersede apply outcomes in that order; a bound recovery receipt then supplies the latest succeeded inverse state. Current targets must match that latest proven state and retained backups must still match. Unknown forward states are rejected, not replaced by an older apply state. A failed stage can have a known changed outcome: recognizing it does not permit ordinary partial-write retry; explicit recovery still requires its valid before backup and confirmed plan. An ordinary apply retry receives no later-stage evidence and still requires its own apply outcome.
+`tool_versions` binds installed migration source/assets, declared dependency versions and Python. A historical manifest may also record a graft pin. That field is not proof a process ran, and it does not make every rc.2 deployment verifiable without the old evidence. New plans do not select a Graft target. A consumer may accept one predecessor runtime only when its signed pairing verifies with `assets/runtime-lineage.pub`, the current `onboard` hash equals that successor, and the caller supplies the manifest's complete successful apply receipt. After callers validate the full evidence bindings, known deploy and cleanup outcomes supersede apply outcomes in that order; a bound recovery receipt then supplies the latest succeeded inverse state. Current targets must match that latest proven state and retained backups must still match. Unknown forward states are rejected, not replaced by an older apply state. A failed stage can have a known changed outcome: recognizing it does not permit ordinary partial-write retry; explicit recovery still requires its valid before backup and confirmed plan. An ordinary apply retry receives no later-stage evidence and still requires its own apply outcome.
+
+A failed deployment may record the bytes found after an attempted write. That observation alone does not prove the deployment created those bytes. If publication was refused because somebody else created the file, leave it in place. Without positive publication evidence, preserve the failed receipt and originals for manual reconciliation; do not use the receipt to delete or replace the file.
 
 The pairing file stays outside the runtime fingerprint; the public key and verification code stay inside it. An unlisted successor, bad signature, incomplete apply receipt or evidence mismatch remains fail-closed. This exception neither waives fresh-plan checks nor authorizes a new write. Consumer fixtures prove their stated boundaries, not real host deployment; Windows ACL execution and host deployment require their own environment proof. No valid hash or task status waives a missing required check.
 
@@ -640,21 +631,21 @@ Reconcile is the narrow repair for exactly one gap: apply completed successfully
 python <installed-onboard.py> migration --phase reconcile --manifest <private-manifest-file> --apply-receipt <complete-private-receipt> --missing-deployment-evidence <absent-private-path> --deployment-evidence-out <new-private-path> --yes --json
 ```
 
-- Consent is explicit: without `--yes`, reconcile blocks before any write or smoke run. Both evidence paths must be absolute, physical and inside the original manifest's private directory; the missing path must genuinely not exist, and the output path must be new, non-overwriting and distinct from the missing path, the manifest, the apply receipt and every declared or protected resource. The missing historical path is never written.
+- Consent is explicit: without `--yes`, reconcile blocks before any write. Both evidence paths must be absolute, physical and inside the original manifest's private directory; the missing path must genuinely not exist, and the output path must be new, non-overwriting and distinct from the missing path, the manifest, the apply receipt and every declared or protected resource. The missing historical path is never written.
 - New evidence names also reserve case- and Unicode-equivalent spellings conservatively, even on case-sensitive filesystems; this publication guard does not change managed-resource identity. Originally absent backup slots must remain absent through the fresh checks and publication, and retry publication rechecks that the cited historical receipt has not appeared.
-- Reconcile revalidates the exact original manifest and apply bytes (hash-bound), the sealed root/revision and closed declared resources, the installed policy and the signed runtime lineage, then re-derives every sealed deploy operation and re-measures current state. Every non-absent before-state must still match the deterministic original backup in the private vault; drift fails closed. Fresh report files come from real smoke runs inside the new observation window; caller-supplied old reports or resource results are never accepted. Approved project-rule bodies, no-touch AGENTS and all apply/source backups keep their existing protections.
-- Writes are limited to the fresh private report files and the single new evidence document. Reconcile never runs deployment execution, apply, cleanup or recovery paths and never changes task state; sealed manifest bytes, versions and runtime pins are never resealed or rewritten.
+- Reconcile revalidates the exact original manifest and apply bytes (hash-bound), the sealed root/revision and closed declared resources, the installed policy and the signed runtime lineage, then re-derives every sealed deploy operation and re-measures current state. Every non-absent before-state must still match the deterministic original backup in the private vault; drift fails closed. It does not run a Graft CLI and does not accept caller-supplied old reports or resource results. A local deployment check, when the executing code performs one, is a trusted read-only `check-projects` plus a recheck of sealed targets. That check is not business API, host, or model acceptance. This section does not claim the check passed. Approved project-rule bodies, no-touch AGENTS and all apply/source backups keep their existing protections.
+- Writes are limited to the fresh private evidence document at `--deployment-evidence-out`, and to a private local-check report only when that check actually runs and saves one. Reconcile never runs deployment execution, apply, cleanup or recovery paths and never changes task state; sealed manifest bytes, versions and runtime pins are never resealed or rewritten. A drifted or refused reconcile leaves no accepted evidence and does not create `api-report-graft-smoke-*`.
 - The new document is ordinary `deployment_evidence` plus an explicit `payload.reconciliation` marker: `kind: current-state`, `historical_execution: unknown`, hash-bound references to the exact original manifest and apply bytes, the proven-absent missing-evidence path and the actual runtime versions. Its `started_at` / `finished_at` describe this observation window only — no historical exit code, success claim or old timestamp is invented. Each result's `before` is the sealed phase requirement proven by the retained original (or its planned absence); `after` is freshly measured current state. With the marker present, `succeeded` means the current postconditions were accepted, **not** that the original deployment process was observed to exit cleanly and **not** that any new target write occurred: current-state evidence is not prior process completion.
 - Actual consumers recheck both cited source objects as safe files with matching digests; the pure JSON binder still reads no filesystem. The observer must match the manifest runtime or its signature-approved forward successor. New cross-runtime observations preserve the original signed object in `observer_lineage`, verified against the installed trusted public key even after the current pair file rotates. The evidence carries no trust key. Older records without this field retain only same-runtime or matching-current-pair acceptance; missing old authority is never reconstructed.
 - The success envelope reports `phase=reconcile`, `status=reconciled`, a null `verification_id`, per-project reconciled status, and `migration.deployment_evidence` (bare document) with its absolute `deployment_evidence_path`; failure uses the existing sanitized blocked/failed envelope with an empty migration object. Reconciliation provenance is immutable through later cumulative retries — a retry cannot launder it back into executed origin — and later cleanup/recovery planning consumes genuine reconciled evidence coherently without re-demanding the old live after-states.
 - Later verify, deployment retry, cleanup and recovery context checks also require the cited historical-evidence path to remain absent. If that file or any other object reappears there, the current-state proof is ambiguous and the consumer blocks; it never silently switches evidence or overwrites the reappeared object.
 - Accepted plan/evidence outputs recheck direct and followup-ancestor provenance after processing; ordinary current receipts do not bypass a reconciled predecessor's source gate. Cleanup and recovery also recheck after preflight before resource writes. Late cleanup/recovery drift retains measured outcomes, completed recovery steps and protection references in non-success cumulative receipts. Deployment publication refusal retains `operationResults` and explicitly reports no usable receipt. Superseded historical target states are not replayed, and these checks do not promise a cross-process atomic snapshot.
 - Current-state acceptance runs semantic/lineage checks before the final snapshot-only pass. Provenance validation supplies pinned references for a final refresh without re-parsing the ancestor chain; observed targets, originals, reports and source references are refreshed after expensive validation. Verify retains absent observations too and does not change previously failed/blocked outcomes into acceptance.
-- Reconcile grants no installation, deployment-retry, cleanup or live-cutover authorization: the standard `verify` described above consumes the new document next, and every later phase keeps its own gates. The regular deploy, retry and recovery paths with their runtime-lineage, signature and install gates are unchanged.
+- Reconcile grants no installation, deployment-retry, cleanup or live-cutover authorization. Standard `verify` may accept the current state. Recovery cannot delete or overwrite a file solely because an observer found its bytes equal to the template. Without independent proof of the write, preserve the file and report that limit. This does not invalidate an independently proven write or waive any other recovery gate.
 
 ### Cleanup runtime
 
-Cleanup has two entry points over one detection and execution engine. The batch entry `migration --phase cleanup` consumes the bound verified verification record and an explicitly confirmed `verification_id`; its sealed candidate set, cumulative receipt and retry semantics are unchanged, and immutable batch manifests never gain the new target kinds — project `.gitnexus/`, gitnexus MCP entries and AGENTS marker blocks are always handled by a fresh plan, never by hidden batch scope expansion. The fresh entry `cleanup-legacy --phase plan|apply` re-detects every supported target live and binds the confirmation to a freshly sealed plan. Neither id is authentication or ownership proof; each only binds one explicit confirmation to the candidate set that was displayed and sealed.
+Batch `migration --phase cleanup` consumes its bound verification and confirmed `verification_id`. It never adds fresh targets to an immutable manifest. Standalone `cleanup-legacy --phase plan|apply|rollback` seals a fresh candidate set and requires confirmation of its `plan_id`. Rollback additionally requires the matching apply receipt. Neither ID establishes ownership on its own.
 
 Batch cleanup does not redeploy. It may retain changed or absent deployment-discovery inputs only when a closed dependency check proves they do not influence cleanup: project-root identity, actual vendor footprints, all declared operation targets, ownership/source references and the backup scope remain protected. Both observations must be ordinary files or absent; new discovery paths, profile/tool binding changes, symlinks, unknown kinds and unproven dependencies still reject. Receipt-proven input changes keep their existing rules. Accepted unrelated observations are recorded as `deployment_only_inputs`, not as fresh deployment acceptance. Apply, deploy, reconcile, verify and recovery do not inherit this exception. Retained assets and root/branch/HEAD are rechecked at the last mutation gate and before acceptance publication.
 
@@ -664,6 +655,7 @@ Detected candidate kinds:
 
 - `trellis-uninstall` — a project `.trellis` directory. Removal actually runs the vendor `tl uninstall` with the project root as the working directory, driven by a dedicated adapter: plan-time preparation computes the complete vendor footprint, and before execution the footprint — `.trellis` plus the platform configuration and AGENTS entries the vendor uninstall may modify — is privately backed up. A missing CLI or a failed preparation blocks the target without executing; there is no engine direct-delete fallback and no `rm -rf`. An incomplete uninstall fails the resource and the receipt records per-resource measured after-states, so partial mutations are reported as measured evidence and must be reconciled before any retry — never claimed untouched. Batch cleanup removes its sealed `.trellis` targets through the same adapter and full-footprint backup with the existing before/after checks unchanged. A symlinked `.trellis` is blocked, not a candidate.
   Each prepared resource path must exactly match the checked project root joined with its strictly validated relative path, and execution compares the bound paths with the fresh planner replay. Resealing the descriptor does not authorize a decoy path: a mismatch is rejected as `invalid-document` before adapter backups or vendor execution. Backup, state rechecks and outcome measurement consume only bound paths. The persisted scope fingerprint shape and digest algorithm remain unchanged for valid existing plans.
+  After batch guards finish, the adapter replays the vendor footprint and rechecks the exact targets and planned absences before launch. The external process cannot lock out other project writers; keep the project quiescent for the uninstall.
 - `skill-directory` — a global `trellis-workflow` or `trellis-channel` directory under the resolved global Skills root, proven by identity: a non-symlink directory whose regular `SKILL.md` frontmatter `name` exactly matches. Content drift across 1.0.x versions does not matter; there is no fixed checksum pin. A symlink, a missing or unreadable `SKILL.md`, or a mismatched `name` is blocked and preserved.
   A physical shared HOME root does not authorize every same-named directory beneath it. A standalone `shared_root` of kind `skills` binds its own `path`; when that root is absorbed into a broader record, the manifest retains its exact logical directory as `shared_root.skills_root`. Producers preserve this annotation through root merging, and consumers require the retired Skill to be its direct child. Missing logical scope for an absorbed retirement fails closed; it is not reconstructed from the current environment or from the target's basename.
   Fresh `cleanup-legacy` additionally recognizes the nine exact GitNexus Skill identities listed in [Upgrade Alignment](#upgrade-alignment). This does not widen immutable migration manifests or authorize prefix-based removal; the same direct-child, identity, backup and separate-confirmation checks apply.
@@ -678,7 +670,9 @@ Detected candidate kinds:
   | omp | `~/.omp/agent/mcp.json`; `$PI_CODING_AGENT_DIR/mcp.json` when set; each existing `~/.omp/profiles/<profile>/agent/mcp.json`; the effective configuration resolved by the existing `active_omp_paths` resolver — relative `$PI_CONFIG_DIR` override with `OMP_PROFILE` taking precedence over `PI_PROFILE` | JSON |
 
   An entry identifies as gitnexus when its key is `gitnexus` / `gitnexus-mcp`, its command is a gitnexus binary, or its npx/node arguments name the gitnexus package. Removal deletes every detected gitnexus entry from `mcpServers` (JSON) or `[mcp_servers]` (TOML) and nothing else. JSON files are parsed strictly (duplicate keys rejected) and rewritten under the existing MCP write convention (normalized layout, UTF-8, trailing newline); TOML files go through a format-preserving tomlkit round-trip. Neighboring servers and all other content are preserved. An unparseable, symlinked or non-regular configuration is blocked and preserved. Spelling aliases of the same directory entry are probed once; distinct hardlink entries remain separate targets because atomic replacement changes only one entry. These files are shared by every project on the host: the displayed scope discloses that impact and the confirmation covers it.
-- `marker-blocks` — a project `AGENTS.md` containing exactly one ordered pair of `<!-- TRELLIS:START -->` / `<!-- TRELLIS:END -->` (uppercase) and/or one ordered pair of `<!-- gitnexus:start -->` / `<!-- gitnexus:end -->` (lowercase), each recognized only as a top-level HTML comment block — a marker-looking line inside a code fence or inline context is ordinary content, not a marker. Removal deletes the paired blocks with their contents; every byte outside the spans, including `<!-- graft:start -->` / `<!-- graft:end -->` fences and project-owned content, is preserved. Zero pairs is not a candidate; duplicated, interleaved, nested or unmatched markers are blocked and listed for manual resolution — the file is never guess-edited.
+
+  A GitNexus key or host label does not override contrary command evidence. If the registration would invoke a live or dangling legacy Graft launcher and no bound Graft write proves ownership, cleanup preserves it. A different host label for the same file does not change that rule.
+- `marker-blocks` — a project `AGENTS.md` containing exactly one ordered pair of `<!-- TRELLIS:START -->` / `<!-- TRELLIS:END -->` (uppercase) and/or one ordered pair of `<!-- gitnexus:start -->` / `<!-- gitnexus:end -->` (lowercase), each recognized only as a top-level HTML comment block — a marker-looking line inside a code fence or inline context is ordinary content, not a marker. Removal deletes the paired blocks with their contents; every byte outside the spans, including historical `<!-- graft:start -->` / `<!-- graft:end -->` fences and project-owned content, is preserved. Marker cleanup does not retire those fences. Zero pairs is not a candidate; duplicated, interleaved, nested or unmatched markers are blocked and listed for manual resolution — the file is never guess-edited.
 
 Fresh path contract:
 
@@ -689,7 +683,9 @@ python <installed-onboard.py> cleanup-legacy --phase apply --plan <private-clean
 
 `plan` does not mutate cleanup targets: it detects every candidate kind above for the selected roots, the resolved global Skills root and the existing host MCP files, snapshots each before-state, seals the private backup root / home / Skills root and the prepared vendor-uninstall descriptor for each `.trellis` candidate, and saves `cleanup-legacy-plan-<plan_id>.json` inside the verified private backup root; the JSON envelope carries `cleanup_legacy.plan` and its private `plan_path`. The plan-time global Skills root follows the existing resolver precedence — explicit `--global-skills-dir`, then `$AGENT_SKILLS_DIR`, then the trusted installed Onboard parent directory, then the platform default — and is sealed into the plan; `apply` consumes only that sealed root, accepts no Skills-root option of its own, and is not redirected by a changed environment. This override exists only on `cleanup-legacy --phase plan`: migration phase arguments and `cleanup-legacy --phase apply` are unchanged. Both phases reject, before any target write, candidate paths that are equal to or nested inside one another — for example a selected project `.gitnexus` containing a selected retired Skill directory — leaving every original untouched rather than relying on execution order. A target whose vendor preparation fails is recorded as blocked, and any blocked item makes the plan result `blocked` (exit 2); with no candidates the result is `nothing-to-clean` (exit 0). `apply` requires `--confirm-cleanup` equal to the current sealed `plan_id` and the plan file still in its declared private backup root; a plan whose content no longer matches its `plan_id` is a binding violation and stays blocked. Apply refuses while any blocked item remains and re-validates the whole scope before writing: the home and selected Skill root must match the plan and every remaining candidate must retain its authorized identity and intended effect. A first execution requires the sealed before-state; a receipt retry may instead use an exactly matching after-state from a proven successful vendor transition bound to that plan's prepared resources. Original backups are immutable and reused for those transitioned candidates; remaining marker edits are rendered from the original bytes, not from the partly scrubbed file. Unexpected drift or unproven state still blocks. When a successful batch has changed fresh-plan originals, regenerate the fresh plan and use its new plan_id; this token refresh does not itself require a second user yes. Within the same confirmed flow, unchanged targets/effects or a receipt-proven completed-only reduction retain the original consent; added targets or changed effects require renewed consent, and unexplained changes require reconciliation. Every candidate original is privately backed up before execution begins, then each resource executes fail-stop and its after-state is verified against the intended goal: absent for removals, exact rendered bytes for file edits. A cumulative `cleanup-legacy-receipt-<receipt_id>.json` is saved atomically beside the plan; if saving fails after writes, the run reports failure and the private backup directory must be preserved. An explicit retry passes the prior `--cleanup-receipt` of the same plan; proven successes are not replayed. Failed/partial vendor work, forged transition evidence, user edits, or an unsuccessful resource's unexplained after-state block retry until reconciled. Exit codes: plan 0 planned / nothing-to-clean, 2 blocked; apply 0 cleaned, 2 blocked, 3 failed. Non-JSON output prints only the status; detailed references stay private.
 
-The `recovery` CLI consumes migration-batch evidence only; it does not accept cleanup-legacy plans or receipts. Fresh-path backups are retained private files with no automated restore command; restoration from them is a manual custodian operation under the retention and destruction rules below.
+`recovery` consumes migration-batch evidence only. To restore a supported standalone cleanup, use `cleanup-legacy --phase rollback` with that plan and its matching receipt. A loose backup without the required evidence is not automated restore authority; retain it for the custodian.
+
+To restore a directory automatically, its receipt must also bind the original permissions of its descendants. `descendant_modes_digest_before` covers relative paths and modes; a Trellis vendor receipt binds prepared directories in `vendor_descendant_modes_before`. Matching file bytes and the directory's root mode are insufficient. Keep an older backup without this proof for manual reconciliation; do not infer original permissions from the backup as it exists today.
 
 #### Upgrade-backed batch cleanup
 
@@ -703,13 +699,41 @@ python <installed-onboard.py> migration --phase cleanup --manifest <manifest> --
 - The approved, operator-controlled private vault must prove a complete isolated native upgrade with exactly one write: replacing the canonical installed Onboard package. Other resources must remain keep/preserve. The installed payload must still equal the recorded after-state; the original package must match both its full backup and payload before-state.
 - Only the bound original package supplies the historical public key and existing pairing/observer proof. Its known file/interpreter/dependency fingerprint must reproduce the accepted historical runtime; unavailable or different environment evidence blocks. No arbitrary trust-key option, new private key or execution/import of backup code is permitted.
 - The cleanup receipt records immutable `upgrade_context` provenance. Retry requires the same explicit upgrade evidence; new source drift fails before a write, and post-write drift produces a non-success receipt retaining measured outcomes. Sealed provenance validation does not resolve newly changed live aliases; runtime consumers recheck physical paths.
-- This is one direct hop and cleanup-only, not a general migration compatibility mechanism. It cannot continue partial apply/deploy, authorize a successor/followup batch, or be consumed as an ordinary migration recovery authorization. Preserve old and upgraded packages plus all receipts for any separately planned restoration; there is no automatic recovery promise for unsupported consumers.
+- This is one direct hop and cleanup-only. It cannot continue partial apply/deploy, reinstall the old package, or authorize a successor or followup. Version 1 cleanup receipts do not gain recovery authority.
 - Private-vault control is the historical trust assumption, as in upgrade recovery; hashes do not resist a writer who can forge the whole vault. No stale/failed batch fallback, source resealing or signature bypass is introduced.
+
+**If verification listed the installed Onboard package as a retained asset**, do not reuse the verification ID alone. Preview with the four original evidence inputs and both native upgrade inputs, omitting `--confirm-cleanup-transition`. A valid preview returns `migration.cleanup_transition`; it does not delete anything. Review the old package and its private original, the installed replacement, and the complete non-Graft cleanup set. Apply with the same inputs, `--confirm-cleanup VERIFICATION_ID` **and** `--confirm-cleanup-transition TRANSITION_ID`. A retry also takes `--cleanup-receipt` and the ID from its fresh preview. Any unrelated retained-asset drift still blocks cleanup.
+
+The preview returns exit code 2 until confirmed. Inspect it in private storage. The previous package must match the original retained tree, and the installed package must match the exact upgrade outcome. Use `python -B` when invoking the installed CLI so incidental Python caches do not change the measured package. A retry must name the latest private `cleanup-<id>.json`; an interrupted or unverifiable checkpoint is not consent to repeat the write.
+
+On Windows, an interrupted journal update can leave its original beside the journal. If this happens, stop and preserve both the retained original and anything now at the journal path. A missing journal name is not proof of a first run. Reconcile the evidence before attempting another write; do not delete or rename a file to force a retry.
+
+Version 2 can carry separately sealed legacy Skill directory removals and the exact `.trellis` tree removal. A vendor-side effect such as pruning another directory has no independently bound migration resource to restore. If the preview reports such an effect, it supplies no transition ID: preserve the tree and private evidence. This does not change version 1 vendor behavior.
+
+The transition preview binds permissions at cleanup time for the selected tree and its members. A file can have the old bytes but different access permissions since migration apply. Recovery uses the fresh private original from **this cleanup**, not the earlier apply backup. If the current account cannot prove it can restore the recorded permissions without elevation, preserve the live tree. Never grant the original tree's access rights to files in the private evidence store.
+
+On Windows this path is limited to local NTFS trees whose entries and access descriptors can be reproduced by the current account. Case-sensitive directories, reparse points, extra hard links, named streams, extended attributes and unsupported descriptors are not eligible. The check does not elevate privileges or certify audit SACLs or timestamps. On POSIX, matching file modes alone do not establish ownership or the ability to restore an ACL-bearing tree.
+
+For Windows file and tree retirement, a private backup directory alone is not proof of private staging. Preview refuses a target if restoring its original descriptor could make staged contents accessible before publication. This is not a ban on every shared metadata right: examining attributes is distinct from reading file contents. Preserve the original descriptor; do not request elevation or grant temporary rights.
+
+On POSIX, keep a tree with an unmodelled extended attribute or macOS resource fork. A byte-only copy cannot restore it. Before removing any member of a v2 batch, the account must also be able to remove the contents of every selected directory, not just rename its root. A partial vendor removal with no per-member ownership proof is not permission to overwrite the remaining tree during recovery.
+
+On macOS the preview may bind the observed `com.apple.provenance` digest without creating a probe. It does not write that system label or promise it can be reproduced. After confirmation, fresh copies and the target-volume rehearsal must receive the same label from the OS, for every affected member, before the first removal. A mismatch leaves the live trees intact.
+
+**Linux v2 directory cleanup is refused in rc.3.** An empty `listxattr` result can omit attributes the caller cannot see, including `trusted.*`. The supported copy path cannot prove a restorable original. It preserves the directory, returns no transition ID, and does not invoke the vendor remover. Do not elevate privileges or alter mounts to bypass this refusal. Version 1 is unchanged.
+
+Standalone retirement checks a different object: the individual Linux registration file. If its POSIX access ACL is extended, or cannot be checked safely, preserve the file and stop. Do not remove grants or elevate privileges to obtain a confirmation.
+
+Only this transition emits the version 2 cleanup receipt. Its scoped recovery plan takes the original manifest, apply receipt and deployment evidence, the v2 `--cleanup-receipt`, `--verification`, `--cleanup-upgrade-plan` and `--cleanup-upgrade-receipt`. Review the saved recovery plan before `--confirm-recovery`. The inverse restores only proven non-Graft changes made by cleanup, not the old package, deployment, or registrations. Keep every private input. Do not edit an old verification or generate replacement signatures.
+
+If a v2 receipt was saved but the journal did not advance, supply the exact saved receipt to the same command with the original confirmation. The command checks the recorded digest and live results under the same lock. It finishes the journal update without repeating cleanup or restoration. A missing receipt, an unbound older checkpoint, or a changed live result requires reconciliation; do not generate a replacement receipt.
+
+For a partial cleanup receipt, an unknown outcome stays unknown. It makes no claim about the live target and authorizes neither cleanup retry nor restoration of that target. Finalizing the exact saved receipt allows a separately confirmed recovery of independently proven, non-overlapping removals.
 
 
 ### Backup retention and manual destruction
 
-Backups are retained independently of migration cleanup, Graft uninstall, task completion and recovery success. No phase in this Onboard runtime deletes original backups, approved candidates, manifests, stage receipts or registered copies, and no new disposal CLI, lifecycle file, journal, lock, scheduler or evidence index is added. A manifest records the non-sensitive custodian, the explicit external private `backup_root`, the managed backup inventory and the minimum retention requirement; the normal release path keeps backups through the P3 two-week observation and at least 14 days after formal release, whichever ends later, unless the project explicitly extends it or a stricter privacy/legal requirement forces a different preservation plan before migration proceeds.
+Backups are retained independently of migration cleanup, managed host-entry retirement, task completion and recovery success. No phase in this Onboard runtime deletes original backups, approved candidates, manifests, stage receipts or registered copies, and no new disposal CLI, lifecycle file, journal, lock, scheduler or evidence index is added. A manifest records the non-sensitive custodian, the explicit external private `backup_root`, the managed backup inventory and the minimum retention requirement; the normal release path keeps backups through the P3 two-week observation and at least 14 days after formal release, whichever ends later, unless the project explicitly extends it or a stricter privacy/legal requirement forces a different preservation plan before migration proceeds.
 
 Recovery is available only while the bound manifest, stage/recovery receipts, actual backups and registered copies still prove ownership, exact scope and current state. A legal partial apply/deploy/cleanup may be recovered only for the proven writes; missing, incomplete or conflicting evidence, unknown files, symlink escape, changed targets or resources in use are evidence-insufficient and stay blocked with zero deletion and no done claim. Recovery success restores only the bound managed data and configuration comparison state; it never invokes, reinstalls, or resumes the retired Trellis runtime, and restored files never imply that runtime is executable or writable — its `runtime_readiness` stays not-verified and must not be inferred from recovery success. Recovery success never authorizes backup destruction and does not end the maintenance window: maintenance does not end automatically before the bound deployment acceptance. A same-runtime partial receipt retry only resumes that batch's unfinished writes; it is distinct from the predecessor-acceptance path above, which separately requires the signed predecessor-successor pairing and the manifest's complete successful apply receipt. Live receipts prove only the actual live state they observed; fault injection, partial retry, and recovery resume must each be proven by fresh isolated tests, and neither kind of evidence substitutes for the other.
 
@@ -717,63 +741,95 @@ Manual destruction is a custodian operation outside cleanup. Both the normal-rel
 
 Before any deletion, the custodian or an explicitly authorized Agent must save and reread, in an existing private preparation record or migration report outside the deletion scope, the non-sensitive custodian label, candidate ownership, exact destruction scope, this independent authorization and the actual confirmation time. The record location must first be verified private, writable and able to retain the note in its existing format; closed publication-decision schemas are not extended arbitrarily. Any missing item, including confirmation time, or any save/reread failure is blocked, deletes nothing and is not done. Destruction then rechecks each unchanged listed object in the same controlled window, deletes only listed objects, records actual deleted/failed/remaining results in the same record, and leaves unresolved paths privately retained for review. Interruption or failure preserves real results; retry rechecks the remaining list and obtains confirmation again, never treating a later same-name file as the old backup.
 
-## Codex and OMP Wiring and Deployment
+<a id="codex-and-omp-wiring-and-deployment"></a>
 
-Ordinary Python `init` with `--platform codex|omp` no longer selects global Graft host wiring, including global-only setup. Default `check` and `plan` do not propose global Graft MCP creation, update, or removal, regardless of runtime availability. Explicit `--projects-root <absolute-roots>` retains local fence/graph preparation; `init-projects` remains project-only. A project graph does not prove host registration, and the ordinary path preserves existing global Graft MCP/hook configuration. `reset`, explicit `--graft-hooks` / `--graft-retire-legacy`, and sealed migration-context `init` retain their existing wiring contracts and validation. Setup never installs or upgrades Graft/Node implicitly. Missing pinned runtime reports `graftWiring.status=not-available` for optional project setup; explicitly authorized hooks, legacy cutover and sealed migration remain blocked. Ownership/configuration/scope failures are never downgraded. Project templates precede the fence; `--skip-project-agents` preserves surrounding instructions. Global-only `reset` success can mean the definition was installed, not that a project graph was queried; global-only ordinary `init` installs no Graft definition.
+## Host Wiring and Deployment
 
-`graftWiring` in default `check` and `plan` is read-only installation feasibility for the selected project-local scope, not a health certificate for the currently installed project instructions or a global MCP mutation plan. Explicit wiring options retain their own validation. When project AGENTS replacement is selected, pre-render the canonical template that would be backed up/applied by the later confirmed install; `--skip-project-agents` instead validates the current file. `status=planned` never authorizes a write or claims the current bytes were repaired. Root installers use the same preflight before installation.
+rc.3 does not install Graft, write a managed MCP entry, install hooks, build a project graph, or start a Graft process. There is no `install-graft` command and no `--graft-*` flag. Replacing Onboard, including with `npx skills add`, can leave a dangling Codex or OMP entry that still names `scripts/sbtd_graft_entry.py`. This section does not claim that an environment has been upgraded, that a host accepted the change, or that Antigravity CLI support is available. `--deployment-platform` remains `codex|omp`.
 
-For a reset preview, use `plan --action reset` with the same platform, roots and options as the intended `reset`. The command remains read-only (`mode: plan`); `plannedAction` identifies the action. When Graft wiring is planned, the human-readable plan lists each `host resource` path from `graftWiring.sharedOperations`. Both root installers display this plan before asking for reset confirmation. Omitting `--action` previews `init`.
+`check`, `plan`, and `reset` report `graftRetirement` only for the selected domain. `status: dangling` describes a recognized launcher that is absent; `verification` separately records ownership. Never retire an entry by name or by launcher absence. An unproven, drifted or unverified entry stays, and blocks reset or upgrade if its launcher is missing or about to be replaced. A proven entry needs confirmation and a private backup; a global change affects other projects using that host domain.
 
-For full setup, the Bash and PowerShell installers first check that the selected Onboard source supports action-aware previews. This probe starts Python in isolated mode (`-I`) before importing any modules, disables bytecode writes (`-B`), and explicitly adds the selected source's `scripts` directory. The calling project is not an implicit import path. Use a trusted source from the matching installer revision; this check validates parser compatibility, not source authenticity. A plain `plan` is not a substitute for a reset preview. In write-mode JSON, top-level `operationResults` reports the scaffold file/Skill operations actually attempted; it is independent of `graftWiring.operationResults`, which describes host/project wiring.
+**Reset is not cleanup consent.** Preview with `plan --action reset` and the same platform, roots and options. A retirement write requires the displayed digest as `--confirm-retirement`, `--yes`, and an existing private `--retirement-backup-root` outside all installation targets. Supply the `--retirement-evidence` descriptor inside the vault. Select the affected host before replacing an old launcher. A proven project fence gets a selective retirement write instead of a whole-file template overwrite. Other overlapping writes stop the reset; exclude the target and preview again. Omitting `--action` previews `init` and authorizes no write.
 
-OMP plugin MCP manifests are not modeled by this installer. The global-wiring preflight conservatively rejects any discovered installed-plugin registry, including Claude configuration overrides, OMP base/profile/XDG data roots and the nearest selected-project registry. This guard does not depend only on an explicit `claude-plugins` user opt-in: the pinned host can load OMP-origin and project plugin roots by default. No registry is rewritten or plugin executed.
+With `--skip-project-agents`, a preserved rules file is not an install target. When ordinary setup is allowed to replace a selected hard-linked rules file, it replaces that directory entry, not the contents of the separately named hard link. A real legacy fence still requires retirement evidence; quoting marker text in documentation does not establish one.
 
-`reset` and explicitly authorized global wiring merge one stable global `sbtd-graft` server into the effective host configuration domain, with absolute installed runtime/launcher arguments and neither a fixed `cwd` nor a project `--root`. Ordinary `init` and `init-projects` do not add another server or change an existing one. Foreign configuration is preserved and conflicting managed definitions block in contexts that actually wire the host. Project-only setup writes no HOME, global Skill or MCP/hook configuration. Existing AGENTS mirror policy remains separate from OMP MCP wiring; sealed migration lists its shared writes before confirmation.
+**When domains share a live launcher, split retirement from installation.** In each known affected configuration domain, preview `plan --action reset --retirement-only` with that domain's `--platform`, private evidence and backup root. Run `reset --retirement-only` with the identical selection, `--yes`, and `--confirm-retirement` set to that preview's `graftRetirement.confirmationId`. The operation retires the displayed registrations or fences but leaves the Skill and launcher in place. Save `retirementResult.plan_path` and `retirementResult.receipt_path` for each domain.
 
-For `--platform omp`, `reset` and explicit global-wiring operations write only the active OMP user MCP target: default `~/.omp/agent/mcp.json`, named-profile `~/.omp/profiles/<profile>/agent/mcp.json`, or default-profile `PI_CODING_AGENT_DIR`. Default ordinary `init` writes none of these Graft MCP targets; hooks remain separately opted in and are never written for OMP. Plan/execute snapshots every static OMP, Codex and Claude source read by an actual wiring operation; inherited equivalence follows OMP's complete connection identity, not just command shape. Existing enabled equivalent connections leave an absent OMP target absent, while disabled managed entries, conflicting definitions, server/extension denylists, dynamic overlays, agent `.env`, legacy settings and provider-setting project files block rather than infer an effective host state. Migration plan selects this producer with `--deployment-platform omp`; `init-projects` declares only project fence/graph resources and has no shared MCP operation.
+For the final replacement, repeat `--retirement-binding PLAN RECEIPT` once per affected domain on the preview and execution. `--retirement-domain codex|omp` explicitly selects a currently effective domain for observation; it does not approve deleting registrations there. Inspect `graftRetirement.launcherRetirements` and confirm the **new** preview ID. The check does not search other accounts or profiles. Missing proof, a rolled-back receipt, or a still-active dependency means the launcher stays.
 
-After migration apply, a sealed OMP discovery input may legitimately differ because a declared operation changed it. Revalidation accepts that difference only when the caller's bound successful stage results chain from the sealed state to the current state and the retained originals still match. The discovered input-path set remains exact; unrecorded changes, partial results, broken chains and changed backups still block before writes. Plan-time discovery remains strict. A source fix changes the runtime fingerprint: this input-state proof does not replace the separately signed predecessor/successor pairing or installation/deployment authorization.
-Discovery still inspects the current effective provider configuration; receipt proof neither fabricates historical settings nor reintroduces retired inputs into that discovery.
+`--retirement-evidence` points to a private JSON descriptor, not a directory to scan. Its envelope has exactly `schema_version: 1`, `payload`, and `descriptor_id`. The payload is `{"schema":"sbtd-retirement-evidence/1","items":[...]}`. Each item is one of `{"kind":"operation-results","path":"..."}`, `{"kind":"manifest-deployment","manifest":"...","deployment":"..."}`, or `{"kind":"upgrade-plan-apply","plan":"...","receipt":"..."}`. Replace each path with an absolute regular file inside the selected vault. Compute `descriptor_id` as SHA-256 of the payload's canonical UTF-8 JSON bytes (`canonical_json_bytes` in `onboard_contracts.py`). This digest detects changes; it does not prove who wrote a live entry. Never manufacture an old write receipt.
 
-Batch setup rejects nested or mutually containing selected roots before any runtime probe. Each selected root receives its own graph; batch and incremental setup use the same project operation. At MCP startup the launcher finds the nearest real Git repository/worktree from the actual process cwd and locks it for the connection. Root proof uses an external Git executable from absolute PATH entries, excludes project-local/relative entries, scrubs inherited `GIT_*` and disables system/global Git config. HOME, no repository, malformed boundaries, uninitialized nested repositories, missing/old stamps and unsafe graphs fail closed without borrowing a demo, parent or sibling graph. Hook/analyze commands retain their explicit root; MCP rejects `--root`. Changing shell cwd does not retarget an existing connection.
+If an rc.2 receipt names a backup inside the project, do not put the vault there. A custodian may supply a private copy using the optional `backup_copies` object on that evidence item (also supported by upgrade scopes). Its key is the exact `backup_ref.path` spelling in the receipt; its value is the absolute canonical path of a private regular file in the selected vault. Verification reads the selected copy, not the historical project path, and checks its bytes against the receipt. The copy's permissions do not prove the historical target's permissions. This choice does not authorize scanning or moving project backups.
 
-On Windows the root proof selects `git.exe` by its fully qualified path in each external PATH directory and requires its resolved target to remain an `.exe` outside the project. It never searches cwd implicitly or executes `.cmd`/`.bat` wrappers through PATHEXT. Global OMP ownership checks require absolute launcher and CLI paths as well as their managed filenames; matching basenames alone do not certify a record.
+After a confirmed reset, keep `retirementResult.plan_path`, `retirementResult.receipt_path` and `retirementResult.retirement_plan_id` from the JSON result. They are the inputs to `cleanup-legacy --phase rollback`. The `graftRetirement.confirmationId` shown before reset binds installation and retirement together; it is **not** the rollback ID. This rollback restores eligible retired files, not the software installation.
 
-The Windows Git root proof decodes output as UTF-8 independently of Python's default code page, so Unicode checkout paths do not depend on UTF-8 mode. POSIX retains its existing locale decoding. Undecodable proof output is a controlled `root-unsafe` refusal before downstream launch, never a reason to weaken root equality or borrow another graph.
+`retirementResult.writes` is `true` for measured changes, `false` for measured no-write and `null` for unknown outcomes. An unchanged plan may reuse its byte-identical saved copy. After partial execution, use the original private plan and cumulative receipt for explicit `cleanup-legacy --phase apply` or conditional rollback. An intent plus matching current bytes alone does not prove the write happened; preserve the vault and reconcile an unknown result rather than rerunning ordinary reset.
 
-Global MCP/hook installation binds to the canonical installed Onboard Skill, not a disposable bootstrap checkout. That package is installed and verified before dependent host configuration is published. If a global-wiring operation would retain a merely-valid but different older Skill shell, wiring preflight requests an explicitly confirmed reset instead of running the old guard. Project-only uses its existing executing package because it installs no global Skill.
+The root installers check the selected source before `init`, `reset` and any forwarded workflow that can modify a target or save a plan. Use a current Onboard source for `cleanup-legacy`, including its plan phase: rc.2 writes the plan to a vault and its apply path lacks the current ownership checks. Let the current implementation validate compatible old evidence. Help, disk-only verification and a recovery preview that does not save output are not authorization to write. Historical verification is not current D7 evidence.
 
-Hooks are absent from the default write set. `--graft-hooks` is separate consent to install the managed definitions, not host trust or execution proof. The host must support and enable hooks and trust the exact configured hashes; Onboard never edits trust state or bypasses it. Preserve all foreign handlers. Host-event acceptance is a separate real-host check. The root installers do not accept `--graft-hooks` on the `init`/`reset` main flows: `install.sh` dies on any unrecognized option there and the `install.ps1` param block has no such parameter. Both installers forward leftover arguments only on their pass-through workflow modes (`migration`, `recovery`, `cleanup-legacy`, `upgrade`), and of those only `migration` registers `--graft-hooks`. To use it outside a migration plan, pass `--graft-hooks` to the installed `onboard.py` directly.
+Run the root installers from their complete checkout: `installer_source_check.py` belongs to the installer, not to an alternate package chosen with `--source-root`.
 
-The generated Python commands use `-E -s` before the installed script: caller `PYTHONHOME`/`PYTHONPATH` and user-site startup cannot run ahead of the guard, while trusted sibling modules remain importable. The launcher uses pinned native code, an ephemeral HOME, DNT and dotenv/LLM/cloud environment isolation. It validates current graph state before every MCP request; native automatic refresh stays disabled. A graph replaced by Stop or explicit deployment is rechecked before the running MCP receives another request. Invalid state returns a sanitized protocol error and stops that session rather than forwarding the request. Missing/old/incomplete stamps are never automatically reconciled. This is a single-controller adapter, not an OS sandbox or arbitrary concurrent-writer isolation.
+If a write is refused because the package is mixed or obsolete, select a complete compatible source rather than copying a newer entrypoint into an old installation. Setup, standalone cleanup, migration (including reconcile), upgrade, and recovery require the components used by that route. `upgrade --phase verify --probe` may write and is not a disk-only check. `--no-mcp` does not waive setup's write checks.
 
-An unrelated hook event is ignored before requiring the bound repository to exist; a deleted binding therefore does not break other projects. Relevant events still require valid runtime/root/graph state. Existing exact pre-hardening managed hook commands without startup isolation block authorized reconciliation instead of being preserved as foreign beside new commands; ownership conflicts require explicit resolution. Normal hook trust is never bypassed.
+Before optional CLI or MCP writes, the installers validate the required Skill payloads and check for overlapping Caveman targets. A Codex MCP menu write needs a supported TOML reader; an empty menu with no configuration to read does not. `--no-mcp` only skips that menu. Source compatibility does not authenticate the source or grant retirement consent.
 
-Use the backup location recorded by the operation that wrote the configuration:
+Standalone cleanup:
 
-- **Normal wiring:** `backupRoots` in the wiring plan maps each scope to its private `<scope>/.sbtd/installation-originals/<run>/` directory. Installer template backups keep their separate policy.
-- **Migration deployment:** use the migration manifest's external private `backup_root`. Deployment evidence and native reports are saved separately within the manifest's private directory.
-- **Explicit upgrade:** use the upgrade plan's `payload.backup_root`, not `installation-originals`. For a replaced resource, the upgrade receipt's `backup_ref` identifies the original and its recorded state. A newly created resource has no original to restore. Use the matching upgrade plan and receipt to [plan recovery](#upgrade-alignment); applying recovery requires separate confirmation.
-
-Codex MCP tables may be split across unrelated TOML sections, including a managed server's environment subtable. Candidate rendering preserves these valid table fragments, foreign values and comments without requiring a live-file normalization pass. This layout compatibility does not admit a top-level inline `mcp_servers` table or relax legacy runtime/root ownership and explicit-retirement checks. TOMLKit must be at least 0.13.2: [that release fixes incomplete deletion of split table fragments](https://github.com/python-poetry/tomlkit/blob/0.13.2/CHANGELOG.md). Retirement also reparses the serialized candidate and refuses any residual managed legacy entry; update the installed-copy dependencies rather than weakening this check.
-
-Old `sbtd-graft-<root-hash>` entries are migration inputs, never newly generated. Default ordinary `init` leaves them untouched; `reset` and other global-wiring paths refuse implicit cutover. `--graft-retire-legacy` requires exact selected old roots and complete old command/argv/cwd/env/hash ownership. Across different runtime paths, additionally supply `--graft-legacy-bindings <private-json>` with `{"schema_version":1,"bindings":[{"root":"/selected/root","python":"/old/python","node":"/old/node","cli":"/old/dist/cli.js","launcher":"/old/scripts/sbtd_graft_entry.py"}]}`. The operator must inspect actual configuration/retained evidence before approving this contract. Its private parent, closed fields, selected roots, uniqueness, absolute paths and unchanged input snapshot are checked; it must stay outside deployment targets. Preview the plan before confirmed init; preserve its JSON result and original backups for scoped restore. Root wrappers forward these flags (`-GraftRetireLegacy` / `-GraftLegacyBindings` in PowerShell).
-
-Project-only and sealed historical deployment contexts reject cutover options. Inherited old OMP sources cannot be deleted from another configuration domain. Historical receipts remain immutable and their old owned-section shapes are still verifiable; mixed old/new generations conflict. Configuration cutover does not stop existing host processes or delete TEMP runtimes/backups. Live replacement, reload and dependency proof precede P3-05 retirement; P3-04 separately governs backup disposal.
-
-For a migration, include the deployment choice in the original read-only plan:
-
-```text
-python <installed-onboard.py> migration --phase plan --projects-root <absolute-roots> --backup-root <external-private-vault> --custodian <actual-label> --deployment-mode init --deployment-platform codex|omp [--graft-hooks] --json
-python <installed-onboard.py> init --platform codex|omp --projects-root <same-roots> --migration-manifest <manifest-file> --migration-apply-receipt <successful-apply-file> --deployment-evidence-out <new-private-file> [--graft-hooks] --yes --json
+```bash
+python scripts/onboard.py cleanup-legacy --phase plan --projects-root /abs/project \
+  --backup-root /abs/private-vault --retirement-evidence /abs/private-vault/evidence.json --json
+# After review, set PLAN_PATH from cleanup_legacy.plan_path and PLAN_ID from plan_id.
+python scripts/onboard.py cleanup-legacy --phase apply --plan "${PLAN_PATH:?}" \
+  --confirm-cleanup "${PLAN_ID:?}" --json
+# Only for rollback: set RECEIPT_PATH from the preceding apply's cleanup_legacy.receipt_path.
+# Mixed cleanup: this restores all eligible changes in the receipt, not just Graft entries.
+python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}" \
+  --cleanup-receipt "${RECEIPT_PATH:?}" --confirm-cleanup "${PLAN_ID:?}" --json
 ```
 
-Use `--deployment-mode init-projects` and the `init-projects` entry only for a batch without shared-HOME operations; it cannot install global hooks. The plan seals canonical template sources plus narrowly typed `build-graft` / `configure-graft` operations bound to the installed fixed policy. Unrecognized customized global installation targets block; the current lower-severity limitation concerning unrelated existing Skill-root consumers is recorded in the repository findings ledger, not bypassed here.
+Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command. Project `graft/` and `.graft`, the user telemetry file, and the global npm package are not deleted. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`.
 
-Deployment validates the entire manifest/apply/runtime/scope and output path before ordinary installation side effects, then executes only declared resources. It does not run unrelated external installers, migration apply/cleanup or sync. Actual native `graft check` is `smoke-only`, not host-event, full-stack or business-behavior proof.
+Before restoring anything and again before publishing a registration, rollback checks each recorded launcher's availability. A previously present launcher that disappeared blocks restoration. A previously absent launcher must still be absent: restoring a registration must not activate a program that arrived later. A write receipt does not authorize either change of state.
 
-On retry, explicitly pass `--previous-deployment-evidence <previous-file>` and a new `--deployment-evidence-out`; completed resources retain original before/backup references and are not rewritten. Drift or unknown partial writes stop automatic continuation. The single JSON response contains `deploymentEvidence: {path, evidence}` only for this context; an unsaved/invalid result is null and nonzero, with observed writes retained. The bare saved evidence file is the input to migration verify. Ordinary init has no `deploymentEvidence` field.
+POSIX retirement binds the original numeric owner and group as well as the mode. If the invoking user cannot reproduce them on the staged file, the write stops. A private backup's owner or group does not prove the original's. An older retirement receipt lacking this evidence remains readable but does not authorize a new restore. This is not a guarantee about POSIX ACLs or cross-process compare-and-swap.
+For a newly planned POSIX directory removal, the same rule applies to each descendant. The private plan binds the owner, group and mode for the directory and its members. If the restore cannot reproduce that metadata without elevation, preserve the directory instead of deleting it.
+
+Starting rollback closes that execution to further apply. Keep the original apply `receipt_path` and the rollback's `rollback_intent_path`. On successful rollback, keep `rollback_receipt_path` and `rollback_receipt_id` as well. A subsequent identical retirement must use a fresh preview and confirmation bound to the completed rollback; an unfinished rollback does not authorize a new cycle. On Windows, do not automate restore from a legacy row lacking both original and post-state native permission evidence. A backup's inherited ACL or POSIX-style mode is not a substitute.
+
+On Windows, a mixed `cleanup-legacy` batch cannot start when a pending ordinary cleanup would make rollback of the retirement batch unprovable. Nothing in that plan is implicitly skipped. If the project otherwise permits reset, preview `plan --action reset` with the selected domain and private evidence. Accept it only if **all** installation and retirement effects are wanted. A retained `.trellis` tree can itself block reset: do not delete the tree or bypass preflight to retire a registration. Leave the blocked files intact until the host owner has independently reviewed a reversible operation and its private backup. Any later `cleanup-legacy` requires a fresh plan and separate confirmation.
+
+An upgrade plan includes `graftRetirement`. Confirm the displayed upgrade plan; upgrade success is not cleanup consent. Use scoped `retirement_evidence` with one private `backup_root`, not a `--retirement-evidence` flag. Shell profiles are not rewritten to place a removed command on `PATH`. Generic `upgrade verify --probe` stays and does not start Graft.
+
+For a shared launcher, evidence of who wrote a registration does not prove another domain retired its registration. Supply the applicable completed transactions in `scope.retirement_bindings` as `[plan_path, receipt_path]` pairs. Upgrade binds them in `graftRetirement.launcher_bindings` and checks them again before removing the launcher. A receipt from another profile of the same host is not a substitute.
+
+Upgrade holds only the native rollback locks for its bound, pending launcher withdrawals, in stable vault and scope order through withdrawal and receipt save. An unrelated plan's lock does not block it.
+
+If an upgrade preflight returns `retained_evidence_id`, inspect `upgrade-preflight-<id>.json` in the plan's private backup root. Keep any retained original there; the public error does not disclose its path or authorize deletion.
+
+Upgrade apply, retry and recovery share a writer lock for the same private plan through receipt publication. This is not a machine-wide lock. Do not start different plans that change the same targets concurrently. An existing lock is not stale just because it is old; keep the vault and establish which process owns it before attempting repair.
+
+If recovery stops after staging, keep its private receipt and any retained originals. A matching file, matching permissions, or an absent destination is not proof that the interrupted attempt performed the restore or removal. Retry with the same approved plan and `--recovery-receipt`; if that attempt's publication cannot be verified, preserve the evidence for manual reconciliation.
+
+When a replacement or v2 directory cleanup retains a whole withdrawn tree, keep that tree, the backup named in the receipt, and the private record that locates the tree. They serve different purposes. The locator describes intended custody; its existence does not prove the move completed. A retained tree is not a substitute input for automatic recovery. If the named backup or its permission evidence is missing, stop and reconcile the complete tree and its identity against the approved operation. Do not overwrite a new occupant or delete either copy to force a retry.
+
+For a guarded package replacement, look beside the receipt's backup for `<backup-name>.withdrawn/binding.json`. On the same volume, its holder contains `original`; with an external vault, the locator identifies a private holder on the target volume. For direct v2 directory cleanup, check `original-custody.json` beside `original`. If canonical evidence is missing, the custodian must reconcile the locator, native identities, full contents and permission evidence before attempting the existing recovery procedure. An occupied or uncertain path is not permission to overwrite it. Repeated attempts are not a cleanup mechanism; disposition of retained data needs separate approval.
+
+If the backup vault is on another volume, the target-volume holder must not expose the old contents to version control. Where a checkout boundary prevents safe local placement, stop before withdrawal. Do not edit ignore rules or use Git administration directories to force the operation; choose a suitable private vault on the target volume and produce a fresh plan.
+
+Upgrade retirement uses the [upgrade recovery](#upgrade-alignment) plan and its confirmed recovery apply, not a standalone cleanup receipt. To request an initial migration deployment, select `--deployment-mode init` (or `init-projects`) and `--deployment-platform codex` (or `omp`) during `migration --phase plan`. Review and save that manifest, then perform the approved migration apply. Invoke the matching sealed mode with the same project roots, its apply receipt and a new private evidence output:
+
+```bash
+# Set DEPLOYMENT_MODE to the manifest's deployment.mode: init or init-projects.
+python -B scripts/onboard.py "${DEPLOYMENT_MODE:?}" --projects-root "${PROJECT_ROOTS:?}" \
+  --migration-manifest "${MANIFEST_PATH:?}" --migration-apply-receipt "${APPLY_RECEIPT:?}" \
+  --deployment-evidence-out "${NEW_PRIVATE_OUTPUT:?}" --yes --json
+```
+
+New migration plans do not emit `build-graft` or `configure-graft`; a sealed plan containing either must be regenerated (`unsupported-in-rc.3`). `--deployment-platform` stays `codex|omp`. Historical `migration verify` requires an installed signature linking the exact predecessor and successor; missing or mismatched lineage gives `version-conflict`. It does not start Graft, rerun smoke, or authorize writes. For an ordinary file, matching bytes and trusted post-write mode establish `verified`; a proven mismatch establishes `drifted`. Without permission evidence, matching bytes alone yield `not-verified`. An attestation for a graph root covers only that directory: even with a matching tree digest, it cannot verify descendant permissions. Other resource rows are evaluated independently. Fresh deploy and reconcile use read-only `check-projects` and refresh the sealed targets, not business API, real-host or model acceptance.
+
+For OMP configuration inputs changed by an approved migration stage, accept only receipt-bound post-states with intact originals. Do not rewrite the manifest or restore retired inputs to bypass a drift rejection. On retry, pass `--previous-deployment-evidence` and a new `--deployment-evidence-out`. Ordinary init has no `deploymentEvidence` field.
+
+Recorded backups stay private. Migration uses the manifest `backup_root`. Upgrade uses `payload.backup_root` and the receipt `backup_ref`. A newly created resource has no original to restore. Recovery of an authorized upgrade batch is a separate confirmation and is not a retirement undo command.
 
 ## MCP Setup
 
@@ -786,7 +842,7 @@ Built-in choices:
 - Maestro MCP: `maestro mcp` with `JAVA_HOME` and `PATH`
 - Custom stdio MCP: user-provided command/args/env
 
-The generic MCP menu is separate from the Codex Graft producer described above. The producer binds the verified installed launcher and selected root directly; installation alone does not prove host trust or event execution.
+The generic MCP menu does not install or retire managed host entries. Installing a selected generic server does not prove host trust or event execution. Retirement uses the separate confirmed sequence in [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment).
 
 Fixed platform scopes for the generic MCP menu:
 
@@ -878,7 +934,7 @@ Network, permissions, missing dependencies, unsupported platform execution, malf
 
 Windows 工具检测契约（同次迁移 M03/M04/M05 的固化）：`.CMD`/`.BAT` shim 一律经 `subprocess_command()` 转为 `cmd.exe /d /s /c` 执行；检测类子进程文本输出统一 `errors="replace"` 容错解码，但该容错不适用于必须字节精确的协议、签名或机器数据解析；Java 检测经 `java_binary_path()` 同时接受 `bin/java.exe` 与 `bin/java`。跨平台 CLI gate 至少覆盖 `.exe`、`.cmd`、`.bat`、含空格路径与非 UTF-8 输出。
 
-`upgrade` 对显式范围进行内容对齐，不改变 `init` 跳过合法 Skill 壳、`reset` 重装和 `migration` 迁移数据的既有含义。基线来自执行中的完整 Onboard 包：catalog、模板、固定 stable 内容及来源；绝对安装路径或文件时间不是版本。不能证明历史版本时报告 `unknown-drift`，不凭名称或版本字符串猜测。升级 apply 若带来 Graft pin 变化，旧 pin 构建的代码图与 wiring stamp 会被新守门入口拒绝：升级完成后须对每个已接线项目重跑受管项目设置（`init`/`init-projects`）重建图，再使用 MCP 或 hook。
+`upgrade` 对显式范围进行内容对齐，不改变 `init` 跳过合法 Skill 壳、`reset` 重装和 `migration` 迁移数据的既有含义。基线来自执行中的完整 Onboard 包：catalog、模板、固定 stable 内容及来源；绝对安装路径或文件时间不是版本。不能证明历史版本时报告 `unknown-drift`，不凭名称或版本字符串猜测。升级不再安装或接线 Graft。已显示的计划包含 `graftRetirement`；已证明条目随该计划确认，不通过重建图或 hook 完成。升级成功不是清理同意。升级没有 `--retirement-evidence`。退役只写在 scope 的 `retirement_evidence` 回执绑定里，并使用单一私有 `backup_root`。
 
 ### 范围与授权
 
@@ -895,35 +951,31 @@ Windows 工具检测契约（同次迁移 M03/M04/M05 的固化）：`.CMD`/`.BA
 }
 ```
 
-一个宿主域以 `id`、`platform`、`config_home`、`config`、`skills_roots`、`runtime`（绝对 `python`／`node`／`cli`）和 `project_roots` 描述。宿主 Skills 根也必须在顶层选择。普通 Codex 与 Orca 账户使用各自的配置域，不自动扫描账号或认证目录。Codex／OMP 复用现有受管 Graft 候选生成器；其他平台不擅自新增 Graft 接线。选中已有项目用于验证，不等于初始化项目或构建图授权。
+一个宿主域以 `id`、`platform`、`config_home`、`config`、`skills_roots`、`runtime`（绝对 `python`／`node`／`cli`）和 `project_roots` 描述。宿主 Skills 根也必须在顶层选择。普通 Codex 与 Orca 账户使用各自的配置域，不自动扫描账号或认证目录。Codex／OMP 的已显示升级计划包含 `graftRetirement`；其他平台不新增宿主接线。选中已有项目用于验证，不等于初始化项目或退役授权。可选 `retirement_evidence` 是有限的显式回执绑定列表，不是目录扫描，也不是普通 plan 的单个描述符文件。
 
 `oh-my-pi` 在计划封存前统一为 `omp`，后续应用／验证使用同一平台标识。Codex 的 `config` 必须是所选 `config_home` 下的 `config.toml`；不能对宿主不加载的其他 TOML 文件报告对齐。
 
 同一物理 Skills 根的路径拼写别名只产生一个写入集合；目标与决定键同步绑定到选定拼写。不把大小写敏感卷上的真实不同目录合并，也不通过再次跟随 symlink／junction 来归一化用户路径。
 
-可选 `executable` 是实际宿主 CLI 的绝对路径。`onboard_root` 表示宿主要加载的**已安装 Onboard 包目录**，不是 Skills 根：仅有一个宿主 Skills 根时派生为该根的 `sbtd-workflow-onboard`；多个根必须明确选定其中一个包目录。host-only 范围需显式选定已有且受信的包目录。最终 MCP launcher 指向这个安装目标，不能指向仓库源码或升级暂存执行器。OMP 计划同时核对所选项目的有效继承来源；相同继承连接可复用，来源变化或被禁用／冲突的受管连接不能冒充对齐。
+可选 `executable` 是选定宿主 CLI 的绝对路径。`onboard_root` 标识所选安装包，不是新 MCP 接线目标。升级不安装 MCP 启动器，不把继承连接的存在当作受管写入证明。已有配置只有满足退役凭证、范围及单独披露要求时才进入退役候选。
 
-若 OMP 的有效继承来源同时属于本批将改写的 provider 配置，计划／应用以 `inherited-dependency-conflict` 在目标写入前拒绝。先对齐 provider 配置域，再以其实际新状态重新规划 consumer；不把上一份计划中的旧继承快照用作新状态，也不在同一批中先写一半再因自身写入失败。
+`PI_CODING_AGENT_DIR` 使用相对路径时，不同项目的 OMP 会话可能选中不同的注册文件。若不能证明选定会话使用同一目标，reset 不确认退役，升级探针也不启动宿主。请核对会话使用的绝对目录后重新预览；不要以启动 Onboard 的工作目录代替项目目录。
 
-可选 shell profile 以 `path`、`shell`（`bash`／`zsh`／`powershell`）与绝对 `bin` 描述。仅修改该文件中的受管 PATH 块，保留其他内容；MCP 使用固定绝对运行时，不依赖 PATH。执行 profile 会运行其中用户代码，因此只读计划不启动 shell。
-
-带 UTF-16 LE／BE BOM 的 profile 在生成候选前明确拒绝，保持原件字节，不混写 UTF-8，也不自动转码。不能表示为单个 PATH 项的目录同样写前拒绝：POSIX 的 `:`、Windows PowerShell 的 `;`，以及驱动器转换后仍含 `:` 的 Windows POSIX-shell 路径。
-
-Windows Git Bash／zsh 的受管 PATH 使用 `/c/...` 驱动器别名（UNC 使用 `//server/share/...`），避免把 `C:` 的冒号误作 PATH 分隔符。探测只转换路径拼写，仍绑定所选 shell 实际使用的可执行文件；并存的 `graft.ps1`、`graft.exe` 不能仅因同名被判为同一目标。PowerShell 使用原生路径。
-
-显式 shell probe 在隔离 HOME 中以交互条件加载 Bash／zsh profile；PowerShell 检查实际优先级最高的命令，alias／function 遮蔽不能被筛掉后报通过。受支持的 npm shim 按已识别的包装器结构绑定其字面相对 CLI 目标，不能把普通 `.cmd`／`.ps1` 文件的物理路径当作 `cli.js`。这证明命令解析及 CLI 文件指向，不执行包装器，也不证明其 Node 选择或实际运行成功；固定 Node 的协议能力由独立 host/runtime 检查证明。未知或具有动态路径展开的包装器不冒报匹配。
-
-新增 Bash／zsh PATH 块使用 LF，原有 CRLF 内容不转码，避免 CR 附着于原 PATH 最后一项。旧 PATH 检测同时识别所选目录的原生／POSIX 拼写及 zsh 数组项，按完整目录边界匹配，不把同前缀目录或子目录算作已选 bin。BOMless 非 ASCII npm PS1 shim 仅在实际 PowerShell 引擎使用 UTF-8（新版引擎或 UTF-8 默认代码页）时可按 UTF-8 字面目标证明，否则报告编码未证明；不执行 wrapper。
+可选 shell profile 仍校验 `path`、`shell`（`bash`／`zsh`／`powershell`）及绝对 `bin` 的输入。升级不改写其内容，不追加 PATH，也不执行 profile 进行验证。宿主协议与 Skills 探针使用独立的显式授权。
 
 `decisions` 以计划中的绝对目标路径为键，值为 `replace` 或 `preserve`。缺失受管资产进入安装；当前内容跳过；未知内容必须选择后重新计划，先展示额外文件及替换影响。身份不符、不安全路径或候选重叠不能靠 `replace` 放行。保留差异属于例外，不是完全对齐。个人 Skills、Caveman 未知定制、插件、hooks、账号与凭据不在默认升级范围。
 
-对已选但缺失的 host MCP／shell profile，`preserve` 不表示“保持不存在”：仍按缺失资源安装契约处理。不需要安装时应从 scope 移除该目标；对已经存在的差异才使用 `preserve` 保留例外。
+缺失的宿主 MCP 配置或 shell profile 不会因列入 scope 而被创建。已完成退役的缺失配置，只有与原确认计划、写入回执及当前状态均匹配时才可恢复。
 
 ### 计划、应用与分层验收
 
 备份根必须是已有私有目录，与安装包及所有目标互不嵌套。默认计划仅 stdout；`--output` 只创建指定私有 vault 内的新计划，不覆盖现存文件。
 
 POSIX 使用当前用户所有权及私有权限证明；Windows 必须有可验证的私有 DACL，`chmod(0700)` 不等于 Windows 隐私证明。已有 vault 只校验、不自动修权限；执行器仅对本次新建的子目录使用既有跨平台私有目录初始化器。准备根目录时须由操作人确认，不能把 plan 变成隐式 ACL 修复。
+
+Windows 退役另有目标文件的权限门禁，与 vault 的私密性分开：计划只披露访问权限摘要，私有原件保存恢复所需的原生描述符。写入或回退不得只比较 `st_mode`，也不得先公开替换文件再修 ACL。不能在发布前证明能保留原件权限，就停止该次退役；不申请管理员权限。此规则不为旧版回执补造 D7 写后权限证据。
+
+替换既有 Windows 文件时，执行器持有已验证原件的排他句柄，将其暂存，再只向空出的目标名发布候选文件。这不是无间隙替换。若其他写入者已重新创建同名文件，不覆盖新文件，也不以回退为由删除它；保留原件、私有备份和回执，交由操作人核对。
 
 ```bash
 python scripts/onboard.py upgrade --phase plan \
@@ -945,22 +997,19 @@ python scripts/onboard.py upgrade --phase verify \
 
 apply 重新推导范围并校验源、完整前态与私有备份路径，先保存原件，再逐资源写入和测量；写入意图与累计回执供中断后调和。重试必须传入对应 `--receipt`；用户新增或未知后态停止，不通过重新规划丢弃失败事实。Onboard 自身更新由校验后的独立包副本执行，不在被覆盖目录中混合导入新旧模块。跨资源不承诺原子提交；失败报告与原件均保留。
 
-只读 verify 实测当前磁盘，不启动宿主、不构建图、不自动修复。明确批准后可添加 `--probe --yes` 进行运行时与宿主探测。报告分开：
+部分升级重试须显式提交同一计划最近保存的累计 `--receipt`；缺失或落后的回执不授权继续写入。只读核验仍可对照已持久化的较新结果。选中 OMP agent 的 `mcp.json` 与同目录 `.mcp.json` 都要检查；发现后者可能启动旧服务并不赋予改写它的权限。仅用于展示的历史目录提示变化不改变已确认的写入效果。
 
-| 层级 | 通过所需证据 | 不可替代的边界 |
+只读 verify 检查计划内资源；默认不启动宿主，也不自动修复。另行确认 `--probe --yes` 才能检查所选 Codex／OMP 的协议和 Skills。各层证据不可替代：
+
+| 检查 | 证据 | 限制 |
 |---|---|---|
-| disk | 实际完整载荷或受管配置语义匹配固定基线 | 合法 Skill 壳或旧回执不够 |
-| runtime | 实际绑定命令及协议能力 | shell 版本号不代表 GUI 使用相同路径 |
-| host | 真实 Codex／OMP 进程加载所选受管配置的隔离投影，标记 `isolated-host/selected-projection` | 不是原配置域、GUI 或既有会话重载证明；`live_reload` 保持 unverified |
-| legacy | 实际旧入口检测与独立清理结果 | 升级成功不授权删除旧资产 |
+| 资源 | 磁盘实际内容与封存状态匹配 | 不是宿主重载证明 |
+| 宿主 | 在隔离环境通过实际宿主协议读取所选 Skills | 不证明业务 API、模型或已有会话的状态 |
+| 退役 | `graftRetirement` 单独列出归属、当前状态和已确认的处理范围 | 不按名称或升级成功认领旧条目 |
 
 `aligned` 仅表示内容对齐；host 未验证必须继续显示未验证。`preserve` 导致 `exceptions`，必需资源不同导致 `drift`；两者非零退出。缺依赖、身份冲突、缺确认或不安全路径为 blocked，执行失败和部分失败保留实际结果。不能把该阶段退出 0 改写成“整机已经与全新安装完全一致”。
 
-聚合状态保留 `blocked` 高于 `drift` 的优先级，并保留逐域结果。合法配置仅包含无关 MCP 时，legacy 为 `none`；非法配置仍为 `unknown`，不把两者混为一谈。
-
-OMP 的 legacy 还计入已启用继承来源中的 `sbtd-graft-*` 入口，不把未选 provider 或 YAML 设置文件当作 MCP 源。存在但非文件的配置不能证明无旧入口，报告 unknown。host RPC 已证明 unsupported 时，host 与域汇总保持该状态，不降为 unverified。host-home 别名只绑定配置目标，不改写已精确选中的其他决定键。
-
-OMP 来源发现／分析未完成且没有旧入口证据时，legacy 为 `unknown`／`source-discovery-incomplete`，不能由缺失 active 文件推出无继承旧项。直接 MCP 回复必须带 `jsonrpc: "2.0"`；RPC 数字 ID 不接受 Boolean 代替，合法 Number 表示仍匹配，Codex 不回显版本的独立约定保持。
+逐域保留 `blocked`、`drift` 和未验证等状态。缺失主动配置文件不代表所有继承来源均为空；不将宿主探针未检查的运行时或历史入口标成通过。Codex RPC 的数值 ID 不接受 Boolean，合法且等值的 JSON Number 表示仍匹配。OMP 的字符串 ID 必须精确匹配。
 
 写后发生回执持久化或隔离执行器失败时，CLI 返回 `status=failed`、exit 3，并携带绑定本批的 `batch`：计划／恢复 ID、`backup_root`、可取得的最后持久 `checkpoint`（或 `null`）及实测／`unknown` 的 `mutation`。旧 checkpoint 不是本次成功证明；证据再次读取失败也不得把已有写入改报为普通写前 blocked。保留这些恢复入口和原件，先核对实际状态，再按同一批次的续作／恢复规则处理。
 
@@ -968,9 +1017,7 @@ OMP 来源发现／分析未完成且没有旧入口证据时，legacy 为 `unkn
 
 升级／恢复的计划与执行使用当前 `sys.executable -I -B` 和净化环境检查声明 Python 依赖。依赖仅在父进程 user-site 可见时，在目标及 vault 写入前以 `isolated-dependencies-unavailable` 受控拒绝；执行入口先校验封存ID确认，再检查当前解释器，不能沿用计划时另一环境的证明。须由操作人准备隔离可用的解释器依赖，不注入 user-site、取消隔离或自动安装。
 
-OMP 隔离宿主探测保持 **user-wide** 投影边界；它不创建私有项目图，也不证明仅由项目级配置提供的连接已加载。项目级路由没有用户级等价连接时，不得把该探测报告成通过；用户级路由通过也不构成项目级路由已验证的证据。
-
-OMP 加载判据使用 `get_state.dumpTools` 的结构化工具名与参数 schema；prompt 中提到工具 URI 不构成注册或可调用证据。隔离配置显式关闭 xdev 延迟入口，以核对实际注册的目标工具。RPC 请求写入与响应共用期限，宿主不消费 stdin 也不能无限阻塞；探测结束负责回收自有进程及管道。
+OMP 的隔离探针将明确选择且经过授权的 Skills 复制到临时 agent 目录，用 `get_available_commands` 核对实际发现结果；它不查询项目图、加载用户 MCP 或证明模型工具调用。RPC 写入与读取共用期限，探针负责回收自有进程及管道。
 
 <a id="probe-skill-link-authorization"></a>
 #### 隔离 probe 的精确 Skill 链接授权
@@ -1068,30 +1115,87 @@ python scripts/onboard.py recovery --phase apply \
 | U07 重复执行 | Given 上次已完成且后态未变；When 重试或重新计划；Then 不重复改写与制造备份 |
 | U08 故障恢复 | Given 部分失败或写后中断；When 续作或确认恢复；Then 记录真实后态且保护原件和用户新增 |
 | U09 自升级隔离 | Given 当前包属于更新集合；When apply；Then 独立已校验包执行，载荷不混版 |
-| U10 混合配置保护 | Given 其他 MCP 与注释；When 接线；Then 保留无关内容，未知受管所有权拒绝 |
+| U10 混合配置保护 | Given 其他 MCP 与注释；When 退役已确认条目；Then 保留无关内容，未知归属不授权写入 |
 | U11 分层验收 | Given 文件对齐但未有真实宿主证据；When verify；Then disk 与 host 分开，host 不冒报通过 |
 | U12 退役身份 | Given 精确旧名及同名异身份目录；When cleanup；Then 仅获批且身份通过者可退出，冲突保留 |
-| U13 PATH 与 MCP 分离 | Given 所选 profile；When 确认应用；Then 受管块幂等，MCP 不依赖 shell PATH |
+| U13 PATH 与 MCP 分离 | Given 所选 profile；When 确认升级；Then 不插入 PATH 块、不创建 MCP 注册 |
 | U14 路径安全 | Given 中文/空格路径或 symlink/junction/重叠目标；When plan/apply；Then 合法路径正确处理，越界拒绝 |
 | U15 脱敏输出 | Given 配置含私密字段；When 计划、验证或错误；Then 不打印原始配置或凭据 |
-| U16 输入与编码拒绝 | Given UTF-16 profile、不可表达的 PATH 项或非规范 Codex 配置名；When plan／render；Then 写前拒绝，原字节与未选配置不变 |
-| U17 真实探测证据 | Given 交互守卫、命令遮蔽、npm shim 或 OMP 工具文本；When 显式 probe；Then 真实优先级与受限 CLI 指向可验证，只有有效 RPC 注册表可证明 OMP 加载，写入／响应均受期限约束 |
+| U16 输入与编码边界 | Given UTF-16 profile 或非规范宿主配置目标；When plan／apply；Then 保留 profile 原字节，不用未证实目标执行写入 |
+| U17 真实探测证据 | Given 选定的 Skills 与支持的宿主；When 显式 probe；Then 区分实际发现与预期；OMP 使用 `get_available_commands` 返回的结构化项目，RPC 有共同期限 |
 | U18 物理路径边界 | Given 物理路径别名、大小写敏感目录或父目录中的无关链接；When plan／apply；Then 同一资源只绑定一次，不合并不同目录，不递归读取无关兄弟，根路径包含判断正确 |
 | U19 状态与失败入口 | Given 写后证据失败、平台别名或混合域状态；When CLI 返回／verify；Then 保留绑定批次的 checkpoint 与实测／unknown，平台统一，blocked 不被 drift 掩盖，合法无关 MCP 与非法配置区分 |
 | U20 冲突目标别名 | Given 同一既有定制 AGENTS 的不同大小写物理别名分别声明 replace／preserve；When plan／apply；Then 写入前拒绝重叠，原文件及 vault 不变 |
 | U21 决定与依赖别名 | Given 已选配置／profile／Onboard 子目录的真实别名或继承输入别名；When 绑定决定／预检；Then 合法决定绑定封存目标，依赖写入冲突在任意目标修改前拒绝 |
 | U22 协议边界 | Given data-only method 回复、缺失／不支持 MCP 协商版本或异常关闭；When probe；Then 不报告 verified；支持的协商版本可正常使用，缺失宿主方法脱敏报告 unsupported |
-| U23 Profile 兼容性 | Given 首行 UTF-8 BOM、Unicode PowerShell PATH 或登录守卫；When render／probe；Then 保留既有 BOM，新 PowerShell profile 兼容 5.1，登录 profile 在隔离登录模式检验 |
+| U23 Profile 兼容性 | Given BOM、Unicode 路径或登录守卫；When upgrade／probe；Then 不执行、不改写已有 profile，不新建缺失的 profile |
 | U24 受控 CLI 拒绝 | Given 未授权 probe 或无法展开的用户目录；When CLI；Then 返回满足 failureDocument 的脱敏拒绝，前者不读取 plan |
 | U25 写入归属保护 | Given intent 后明确记录未写入且用户内容恰等于 desired；When retry／用旧 checkpoint recovery；Then 不认领或删除用户内容；有 intent 的未知现场阻断恢复，不静默空恢复成功 |
-| U26 宿主配置隔离 | Given 真实项目存在未选 Codex MCP／配置；When 授权隔离 probe；Then 不加载该项目配置，仍验证所选受管连接与 Skills |
+| U26 宿主配置隔离 | Given 真实项目存在未选 Codex MCP／配置；When 授权隔离 probe；Then 不加载项目配置，只验证选定的宿主协议和 Skills |
 | U27 缺失 Unicode 别名 | Given APFS 下缺失目标的 NFC／NFD 等价拼写及 preserve；When plan／apply；Then 目标写入前拒绝重叠，不改变 preserve 现场 |
-| U28 Shell 命令依赖 | Given 受管 shell 命令位于同批被替换的 Skill 内；When apply；Then 先拒绝依赖冲突，目标均不写入 |
-| U29 既有 Profile 与路径编码 | Given 非空 BOMless PowerShell profile、Unicode 路径或 npm shim 字面标点；When render／probe；Then 无关字节保持，5.1正确解释PATH、stdout正确解码、路径内部Unicode分隔符不被截断、动态shim仍拒绝 |
+| U28 配置与安装目录重叠 | Given 宿主配置位于待替换的 Skill 内；When 预检；Then 在替换前拒绝，保留配置 |
+| U29 既有 Profile 与路径编码 | Given 非空 BOMless PowerShell profile 或 Unicode 路径；When verify／probe；Then profile 字节保持，协议按实际编码处理 |
 | U30 有效域与状态汇总 | Given OMP有效继承旧入口、非文件配置或不支持的host RPC；When verify；Then legacy按有效选定来源报告，非文件unknown，unsupported不降为unverified |
 | U31 封存范围稳定 | Given 缺失Skills根与AGENTS路径是大小写／规范化别名；When plan；Then 写前拒绝范围重叠，合法范围在创建目录后仍可重试／恢复 |
 | U32 隔离依赖一致 | Given 仅父解释器user-site可见的依赖或执行解释器不同于计划时；When plan／apply；Then 在目标和vault写入前确认当前隔离解释器可用性，否则受控拒绝并引导准备依赖 |
-| U33 POSIX换行保全 | Given 带CRLF注释的Bash/zsh profile；When加入PATH块并加载；Then 保留原字节，原PATH最后目录仍能解析命令 |
-| U34 原生shim编码证明 | Given PowerShell5.1与BOMless非ASCII npm shim；When probe；Then 按实际解码证明CLI指向或拒绝matched，不执行wrapper |
+| U33 POSIX 换行保全 | Given 带 CRLF 注释的 Bash/zsh profile；When upgrade／probe；Then 不写 PATH，不加载 profile，原字节不变 |
+| U34 Shell 入口边界 | Given 非 ASCII 的 npm shim 或 shell 包装器；When probe；Then 不执行未知包装器，不将文本匹配作为宿主通过 |
 | U35 RPC类型与版本 | Given Boolean ID或MCP缺失／错误jsonrpc版本；When probe；Then 不获得verified，合法Number ID与Codex兼容保持 |
-| U36 未发现不等于不存在 | Given OMP接线前置条件不满足或Windows Bash旧PATH为POSIX拼写；When verify；Then 未完成来源发现为unknown，已选旧PATH仍报告，同前缀或子目录不计 |
+| U36 未发现不等于不存在 | Given OMP 的有效注册来源未能确认；When verify；Then 报告未验证，不把无证据当作没有旧注册，也不通过读取或执行 shell profile 推断 PATH |
+| 启动器状态未证实 | Given 注册归属已证实，但不能确定启动器存在还是缺失；When 预览退役；Then 保留注册，不给出该项的删除确认 |
+| 已完成清理后的历史验证 | Given 有受信的 rc.2 部署沿革和完整私有原件，但现场已无 `.trellis`；When 执行历史 verify；Then 分别报告候选缺失和其他资源的核验结果，不把缺失当作已授权清理的证明 |
+| 组合 reset 与并发回退 | Given 同一次 reset 已退役注册、尚未撤回启动器；When 另一进程请求回退；Then 不允许它在启动器撤回前恢复注册 |
+| 旧失败记录的恢复 | Given rc.2 升级失败记录声称发生写入，但缺少可归属的发布证据；When 恢复时发现同字节文件；Then 保留现场文件，不将其认作本次写入 |
+| 旧调和记录及其重试 | Given rc.2 的 `reconciled` 或 `skipped-complete` 记录只有匹配字节，没有可归属的发布证明；When 请求回退该项；Then 保留现场，不用状态名称代替发布证明 |
+| OMP 会话退役范围 | Given 选定会话的相对 agent 目录或项目 dotenv 使注册目标不明；When reset 将替换目录或退役已缺失的启动器注册；Then 不按启动 Onboard 的目录猜测目标，不改注册或受影响的 Skill |
+| OMP 空白目录覆盖 | Given 独立退役的 agent 目录覆盖值仅含空白；When 根据会话配置确定目标；Then 按未设置该变量处理，其余归属和确认要求不变 |
+| Windows 私有证据 | Given 私有 vault 的访问规则不向文件继承；When 退役创建备份或日志；Then 新文件本身必须先具备可验证的私有权限，否则不写入原件或日志内容 |
+| 目录恢复发布 | Given 前驱已在预检通过后变化；When 恢复准备发布新目录或替换目录；Then 在发布前重新核验，不能证明前驱状态时不发布 |
+| Caveman 原件保全 | Given 安装失败且暂存原目录内的文件已变化；When 回退安装；Then 不把已变目录移回有效路径，报告恢复失败并保留原件 |
+| 安装器只读预检 | Given Python 从项目目录启动；When 根安装器加载预检；Then 只从受信的解释器和包路径导入，在修复 CLI 前展示退役计划 |
+| 首次 OMP 菜单 | Given 正常初始化时尚无 OMP 根；When 操作者确认菜单首次创建该根；Then 在已核对的目标补齐规则镜像，不覆盖其他人已写入的规则 |
+| 独立清理的会话范围 | Given OMP 会话可能将相对覆盖值解析到不同路径；When 预览或消费清理计划；Then 未证明范围前不签发或消费退役确认 |
+| Windows v2 转换日志 | Given 私有父目录的权限不向子项继承；When 创建、更新或消费日志；Then 先证明日志本身私密，不能用父目录权限代替 |
+| 只读 Git 盘点 | Given 选定工作树使用 split index；When 绑定的部署、调和或核验读取跟踪状态；Then 不修改真实索引或共享索引的时间戳，Windows 临时副本写入前须私密 |
+| 部分部署与调和 | Given 一项部署失败但其他项目已写入；When 发布回执；Then 只认领有证据的成功项及共享依赖，不以局部成功替代完整的调和或验证 |
+| 存档观察 | Given 旧项目绑定空平台列表但后来出现新宿主目录；When 只读 D7 核验；Then 不将新目录纳入旧范围，继续独立资源的核验，不授权新部署 |
+| Windows 转换日志的并发修改 | Given 已有私有日志即将更新；When 现场已变化或目标名被其他写入者占用；Then 不覆盖新内容，保留可核对的原件，不宣称更新成功 |
+| 部分部署的批准候选 | Given 批次中有失败项目且其独立批准文件已漂移；When 为成功项目发布回执；Then 仍验证全批结构，仅复核成功项目及其依赖的实时证据；共享或成功项的证据不符仍阻断 |
+| 第 2 版清理结果范围 | Given 回执列出不属于已确认转换的资源；When 校验成功或未解决的结果；Then 以受控契约错误拒绝，不把该资源纳入恢复或排除项 |
+| 确认后的首次 OMP 镜像 | Given 计划绑定了首次镜像且经批准的安装先创建其父目录；When 菜单提交；Then 重新核对已批准目标并保留镜像决定，不覆盖新出现的用户规则 |
+| 显式 OMP 域 | Given 所选自定义域不依赖默认 `.omp`；When 验证继承或探测；Then 只检查所选域及其实际依赖，不因无关默认目录阻断 |
+| 退役的本地输入 | Given 选定 OMP 项目可能从 dotenv 加载不同注册或命令无法识别；When 预览和应用；Then 不使用未证明的输入授权写入，无关清理仍独立判断 |
+| 退役备份的独立核验 | Given 一项退役的原件缺失或漂移；When upgrade 只读核验；Then 将该项报告为阻断，继续观察无关资源，apply 和恢复的原件要求不变 |
+| 最终调和核对 | Given 最终扫描后前驱验证或清理回执已变化；When 调和发布证据；Then 锁内重新核对前驱，不发布成功回执 |
+| 项目保护写入范围 | Given 项目计划不需要新增保护；When 验证仅项目操作；Then 接受合法零写入，拒绝额外的 `.gitignore` 写入 |
+| 免写入模板的部分部署 | Given 只有失败项目依赖的免写入模板发生漂移；When 为独立成功项目发布回执；Then 不回读无关模板，成功项目的目标、模板和共享证据仍须匹配 |
+| 探针与磁盘结果分离 | Given 已绑定的退役备份缺失或漂移；When 请求 `upgrade verify --probe`；Then 不启动探针，报告阻断原因并保留其他独立磁盘结果，不增加恢复权 |
+| Darwin 临时 Git 元数据 | Given 迁移盘点或绑定 smoke 需要独立索引；When 在临时目录打开复制目标；Then 先用原生 ACL 证明目录和打开的目标私密，再写入数据；不能证明则拒绝，不修改真实索引 |
+| Windows v2 厂商清理原件 | Given 本次转换已绑定 `.trellis` 的私有原件；When 准备厂商清理；Then 不向未经逐项权限证明的副本写入原件内容；依据不足时不调用卸载，v1 规则不变 |
+| Darwin 历史 ignore 重放 | Given 历史验证需要用 Git 重放原始规则；When 临时位置位于某个选中 checkout 内，或临时目录链、打开的目标文件不能证明私密；Then 不在那里写入规则内容，不改工作树；只在已证明安全的位置重放 |
+| Darwin 旧版厂商备份 | Given 厂商清理需要备份原件；When 新建或复用备份目录并复制文件；Then 在写入内容前核验 vault 至目标的目录和打开文件的原生 ACL；不能证明私密时保留原件，不启动卸载 |
+| 厂商清理末次现场检查 | Given 已完成备份且仍在验证备份树；When 现场 `.trellis` 增加不属于原件的内容；Then 保留现场，拒绝启动卸载 |
+| Darwin v2 非厂商原件与恢复 | Given 转换包含普通 Skill 树；When 复制原件、恢复权限或发布；Then 在写入前证明目标私密，在放宽暂存内容权限及发布前复核外层目录；不确定时拒绝 |
+| handoff 规则重放 | Given 需重现历史 ignore 规则；When 选择临时区并写入规则；Then 临时区不在选定工作树内，规则写入前核验目录链及目标文件 |
+| Windows handoff 重放 | Given 选定工作树含嵌套 ignore 规则或 split index；When 核验 handoff；Then 仅在选定工作树及 Git 管理目录外的私有临时区重放规则，保留嵌套优先级，不改写现场索引；无法证明子目录私密时，在写入规则前拒绝 |
+| 安装器目标与启动依赖 | Given 配置被重定向到未经确认的路径，或相对启动入口缺少可证明的会话目录；When 写入 MCP 或撤回启动器；Then 分别拒绝未绑定目标、保留未决依赖，不把普通数据参数识别为启动入口 |
+| 直接绑定 smoke 拒绝 | Given 所选根不符合绑定范围；When 运行只读检查；Then 在读取可选项目元数据前拒绝，不在阻断报告中返回脚本文本 |
+| Linux 最终备份复核 | Given 退役计划已确认但所绑定的原件在执行期间丢失或漂移；When 即将移除或替换现场文件；Then 不执行该变更，不报告其成功 |
+| OMP 安装源与目标身份 | Given 菜单将调用旧写入器，或新建父目录的身份无法确认；When 安装器准备写入可选配置；Then 拒绝写入，不接管同名目录；兼容源与已绑定目标仍可使用 |
+| 厂商卸载授权与现场 | Given Windows 正在核验原件，或 macOS 正在重算厂商计划；When 现场或批准范围发生变化；Then 不启动卸载，保留现场及备份 |
+| macOS 独立清理与后续恢复 | Given 需备份非厂商原件或从原件恢复文件、目录；When 私有目录链或目标文件权限无法证明；Then 不写入原件内容，不发布恢复结果 |
+| handoff 的 Git 保护依据 | Given 工作树的大小写设置与暂存卷不同，或仅用户级规则忽略 handoff；When 验证私有交接路径；Then 按目标工作树及其自身规则判断，不将环境级忽略当作发布许可 |
+| Windows checkpoint | Given 候选 checkpoint 的权限或已发布路径发生变化；When 准备替换或释放上一份记录；Then 停止并保全已验证的记录，不把发生漂移的候选作为可信回执 |
+| 后续部署的原包 | Given 旧 Onboard 已绑定到备份；When 撤回原包或处置已保全的原包前备份不再可验证；Then 恢复或保留原包，不声称替换成功 |
+| Windows 部署备份目录 | Given 需要保全现有部署目标；When 创建缺失的备份子目录或复用已有目录；Then 新目录在创建时即设置私有 DACL，已有目录只验证、不改权限；无法证明私密时不写备份或撤回现场 |
+| Windows 原包备份副本 | Given 升级或部署需要保全现有包；When 在 vault 创建目录树副本；Then 备份根、嵌套目录和新文件都在创建时取得私有权限，文件在写入内容前通过校验；不修改现场包、已撤回原件或既有副本的权限来使校验通过 |
+| 原生退役的最后凭据 | Given 独立退役意图、升级原件或所需 Windows 权限副本不再完整；When 操作即将发布或处置最后原件；Then 停止并保全可恢复对象，不为未完成的写入签发成功回执 |
+| 显式观测域与 reset | Given 操作者明确选择一个配置域但没有可撤回的启动器或回执；When reset 的写入覆盖该域；Then 拒绝覆盖，不把观测授权扩大为写授权 |
+| Windows OMP 探测副本 | Given 启动隔离探测需复制 Skill；When 不能证明实际目标目录链和已打开目标文件的 DACL；Then 拒绝复制内容，不启动此次探测 |
+| handoff 与继承的大小写设置 | Given 仓库自身不能确定 Git 的有效大小写设置；When 核验私有 handoff；Then 不依赖用户排除文件，不把只在一种可能设置下成立的规则当作保护 |
+| 部署与升级的原包 | Given 替换 Onboard 或含启动器的 Skill 需要完整原包；When 备份在撤回后或处理后续成员时失去可用性；Then 不得丢失最后一份完整可核验的原包，不凭部分树声明可恢复 |
+| 独立退役与完成见证 | Given 注册即将撤回或替换；When 持久意图、原件或完成记录不能绑定；Then 保全原件以及已经测得的真实见证，不把未完成的操作写成成功 |
+| 主平台域与显式域 | Given `init` 修复或 `reset` 的写入可能覆盖已选域中的有效注册；When 预览或即将写入；Then 重新核验相关域，拒绝覆盖，未选域不获写授权 |
+| 升级源与首次 OMP 安装 | Given 旧流程源仅支持只读检查，或首次安装已绑定的父目录发生变化；When 请求升级写入或继续安装 Skill 与规则；Then 不向旧引擎或替代目录写入，独立的只读检查不因此获得写权限 |
+| 厂商卸载最后一次核验 | Given Windows 正在核验现场，或 Linux 独立清理正在核验备份；When 保留资产的授权或现场文件发生变化；Then 不启动厂商卸载，保留变化后的现场及原件 |
+| Darwin 升级及 v2 目录清理 | Given 即将发布退役编辑或移除文件、目录；When 备份及必要原生权限证明无法覆盖最终变更；Then 不丢弃仍可恢复的原件，不为未完成的变更签发成功回执 |

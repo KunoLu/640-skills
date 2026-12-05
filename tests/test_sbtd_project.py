@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -75,6 +76,40 @@ def tree_snapshot(root: Path) -> dict[str, str]:
             else:
                 snapshot[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     return snapshot
+
+
+class ProjectMetadataTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires native Windows case-sensitive directories")
+    def test_windows_containment_distinguishes_case_sensitive_project_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            subprocess.run(
+                ["fsutil", "file", "setCaseSensitiveInfo", str(parent), "enable"],
+                check=True, capture_output=True, timeout=30,
+            )
+            project, outside = parent / "Project", parent / "project"
+            project.mkdir()
+            outside.mkdir()
+            self.assertFalse(project.samefile(outside))
+            external = outside / "e2e"
+            external.mkdir()
+            local = project / "package.json"
+            local.touch()
+            junction = project / "tests"
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+                check=True, capture_output=True, timeout=30,
+            )
+            try:
+                resolved = (junction / "e2e").resolve(strict=True)
+                self.assertTrue(resolved.samefile(external))
+                self.assertTrue(resolved.is_relative_to(project.resolve()))
+                metadata = sbtd_project.project_metadata_path
+                self.assertIsNone(metadata(project, "tests/e2e", contained=True))
+                self.assertEqual(metadata(project, "tests/e2e", contained=False), resolved)
+                self.assertEqual(metadata(project, "package.json", contained=True), local.resolve())
+            finally:
+                junction.rmdir()
 
 
 class ProjectStateTestCase(unittest.TestCase):

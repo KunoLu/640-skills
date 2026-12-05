@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -85,6 +86,29 @@ class LanguageDetectionTests(unittest.TestCase):
             (nested / "lib.rs").write_text("", encoding="utf-8")
             (root / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
             self.assertEqual(tooling.detect_project_languages(root), [])
+
+    @unittest.skipUnless(os.name == "nt", "requires a native Windows junction")
+    def test_bound_language_detection_skips_windows_junctions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            project, outside = base / "project", base / "outside"
+            project.mkdir()
+            outside.mkdir()
+            (outside / "source.py").touch()
+            (project / "local.jl").touch()
+            junction = project / "src"
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+                check=True, capture_output=True, timeout=30,
+            )
+            try:
+                self.assertTrue((junction / "source.py").samefile(outside / "source.py"))
+                bound = tooling.detect_project_languages(project, contained=True)
+                self.assertEqual([row["language"] for row in bound], ["julia"])
+                ordinary = tooling.detect_project_languages(project)
+                self.assertEqual([row["language"] for row in ordinary], ["python", "julia"])
+            finally:
+                junction.rmdir()
 
     def test_missing_root_detects_nothing(self):
         with tempfile.TemporaryDirectory() as directory:

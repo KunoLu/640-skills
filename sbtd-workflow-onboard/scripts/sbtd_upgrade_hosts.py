@@ -1,1335 +1,106 @@
-r"""Upgrade host-domain resources: Codex/OMP MCP config and shell PATH profiles.
+r"""Upgrade host domains without Graft installation or Graft process launch.
 
-This module owns the host side of the Onboard upgrade alignment (design.md
-§公共接口与模块责任):
+Planning is read-only. Codex uses only ``config_home/config.toml`` and the
+explicit sibling ``hooks.json``. OMP uses the selected agent's ``mcp.json``
+and observes its sibling ``.mcp.json`` without write authority. Effective
+inherited and project registrations are read-only dependencies, not new
+retirement targets. No account scan. Shell profiles are never rewritten.
+The launcher file is not a required asset.
 
-- ``build_host_resources(scope, *, package_root=None)`` returns one resource
-  per selected host config (``kind="mcp"``) and per selected shell profile
-  (``kind="shell"``), in the inventory resource shape plus ``host`` /
-  ``profile`` descriptors. Planning is strictly read-only: it never starts a
-  host, never performs shell command resolution, and never reads ambient
-  configuration. It binds the explicit profile, selected executable identity,
-  and effective OMP source states; no config content or secrets enter output.
-- ``render_resource(resource, *, package_root=None)`` revalidates the live
-  before-state and regenerates the candidate bytes through the existing
-  structured renderers. It needs only the sealed resource dict.
-- ``verify_hosts(scope, *, package_root=None, probe=False)`` reports every
-  domain by disk / runtime / host / legacy dimensions. Without ``probe`` it
-  is read-only and never claims host evidence. With ``probe`` it performs
-  real checks: runtime identity proofs, a direct MCP initialize/tools/list
-  handshake against the managed argv, and real host reload/load through the
-  Codex app-server JSON-RPC protocol (v2, codex-cli 0.159.x) or the OMP RPC
-  protocol (omp 18.x) — always inside private fixtures containing only the
-  selected managed configuration and copied selected skill roots, never the
-  live HOME, never credentials, never a model request.
-  Shell probes parse and source only the explicitly selected profile with
-  isolated HOME and resolve ``graft`` without executing it. Standard npm
-  command symlinks are supported; unselected bin siblings are never scanned.
-
-Managed-content semantics are the existing candidates': unrelated servers,
-comments and profile bytes are preserved; unknown ownership of the managed
-``sbtd-graft`` key, retired hash-keyed generations, malformed configs and
-ambiguous shell markers all refuse (resource ``identity-conflict`` /
-``blocked``). A differing existing global entry is replaced only after it is
-proven to be exactly the owned global shape (Codex additionally requires the
-old launcher inside the selected installed Onboard root). Source package paths
-never become final launcher bindings. One selected Skills root derives the
-installation; multiple roots require explicit ``host.onboard_root`` selection,
-and host-only domains require an existing source-matching trusted installation.
-
-Applicability: only ``codex`` and ``omp`` hosts carry managed MCP wiring.
-Other platforms (e.g. claude/kimi) are reported ``unsupported`` and no
-resource or wiring is invented for them. Legacy retired entries are reported
-in the legacy dimension; retiring them belongs to the cleanup engine, never
-to this module. On native Windows a bash/zsh managed block renders the bin
-in Git Bash POSIX form (``/c/Users/...``): a drive-letter colon is the POSIX
-PATH delimiter, so both ``C:\`` and ``C:/`` entries split and could never
-resolve. Probes run through the real available shell (Git Bash for bash) and
-compare the reported ``/c/...`` resolution with the native ``C:\...``
-selection via path aliases — a pass is real, never fabricated. PowerShell
-profiles keep their native form and probe. Every probe fixture directory is
-created through the migration ``require_private_directory`` primitive, so
-Windows privacy is proven by its ACL helper at creation, never by a chmod.
-
-Probe evidence policy: recorded evidence is limited to fixed status tokens,
-digests, sorted pinned tool names, skill names, and exit/timeout flags. Raw
-subprocess stdout/stderr and configuration bytes are never recorded or
-printed. Host-load runs against an isolated HOME carrying only the selected
-managed projection and is labelled ``isolated-host/selected-projection``; it
-never claims the original GUI, live profile, or existing sessions loaded the
-new state. The original-domain live reload is reported separately as
-``live_reload`` and stays ``unverified`` (never ``unsupported``) until an
-explicit future authorization checks the actual chosen domain. Host-load
-reports ``unavailable`` when the host CLI or a proven project root is
-missing, ``unsupported`` when the actual binary lacks the protocol surface,
-and ``failed`` on real errors or evidence mismatch — a pass is never
-fabricated.
-
-Linked Skills: a selected Skills root containing a direct-child link is
-refused by default (``unsafe-path``) and the link target is never accessed.
-The only exception is a sealed ``sbtd.probe.link.authorization/1`` document
-(see ``sbtd_probe_links``) passed via ``verify_hosts(...,
-link_authorizations=[...])``: it binds the plan id, host id, logical Skill
-path, exact link text, link/target object identities and whole-tree content
-digest. Materialization revalidates every binding before and after the copy
-and places a plain directory in the fixture; there is no follow-all switch.
+``verify_hosts(..., probe=True)`` spawns the selected Codex or OMP CLI in an
+isolated fixture and checks that host's own protocol and Skills. It never
+starts Graft, never puts ``graft`` on PATH, and never loads a retained
+config that still registers the old server. That case is a refusal.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
+import importlib
 import json
 import os
 import queue
 import re
 import shutil
 import stat
+import sys
 import subprocess
 import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
+from functools import partial
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 import onboard_contracts as contracts
-from graft_runtime import GRAFT_PINNED_VERSION
 from onboard_contracts import ContractError
-from sbtd_cleanup_targets import strict_json_object
-from sbtd_graft_deployment import launch_bindings
-from sbtd_graft_entry import validate_project, validate_runtime
 from sbtd_migration_files import (
     _canonical,
     _is_reparse,
     _lstat,
+    _snapshot_darwin_file_provenance,
     backup_reference,
     read_file,
     require_private_directory,
     snapshot,
 )
-from sbtd_project import TaskDataError, open_regular_file
+from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
+from sbtd_upgrade_paths import _directory_identity, alias_spelling, path_contains, relative_to_directory, same_directory
+from sbtd_upgrade_paths import same_file_entry as _same_file_entry
 
-__all__ = ["build_host_resources", "render_resource", "verify_hosts"]
+__all__ = [
+    "build_host_resources",
+    "plan_retirement",
+    "render_resource",
+    "verify_hosts",
+]
 
-_SUPPORTED_MCP_PLATFORMS = frozenset({"codex", "omp"})
+INSTALLER_WRITE_CONTRACT = 3
+
+_SUPPORTED = frozenset({"codex", "omp"})
 _SHELLS = frozenset({"bash", "zsh", "powershell"})
-_OWNER_KIND = "upgrade-host"
-_GLOBAL_SERVER = "sbtd-graft"
-_SERVER_PREFIX = "sbtd-graft-"
-_STARTUP_FLAGS = ("-E", "-s")
-_TELEMETRY_ENV = (("DO_NOT_TRACK", "1"), ("DNT", "1"))
-# Pinned tool catalog of the managed MCP server, bound to GRAFT_PINNED_VERSION
-# (PRD AC-01 evidence for the pinned release): initialize + tools/list must
-# return exactly this set.
-_PINNED_GRAFT_TOOLS = (
-    "graft_check_freshness",
-    "graft_file_api",
-    "graft_find_all",
-    "graft_find_code",
-    "graft_repo_map",
-    "graft_trace_calls",
+_OWNER_KIND = "upgrade-retirement"
+_DISCLOSURE = (
+    "Removing a host configuration entry affects every project that uses "
+    "this host account. The displayed plan is the confirmation for that "
+    "global effect. Entries without write authority are not deleted by name."
 )
-
-_MARKER_START = b"# sbtd-workflow-onboard:path:start"
-_MARKER_END = b"# sbtd-workflow-onboard:path:end"
-_NVM_HINTS = (b"NVM_DIR", b"nvm.sh")
-
-_PROPAGATE_CODES = frozenset({"unsafe-path"})
-
-# Bounded, isolated probe budgets (seconds). Probes never retry.
-_HANDSHAKE_TIMEOUT = 90.0
 _HOST_TIMEOUT = 150.0
 _HOST_SHUTDOWN = 10.0
-# Host-load evidence runs against an isolated HOME carrying only the selected
-# managed projection; it never claims the original GUI, live profile, or
-# existing sessions loaded the new state. The original-domain live reload is
-# a separate dimension kept ``unverified`` (never ``unsupported``) so an
-# explicit future authorization can check the actual chosen domain.
 _HOST_LOAD_EVIDENCE_SCOPE = "isolated-host/selected-projection"
 _LIVE_RELOAD = {"status": "unverified", "reason": "original-domain-not-authorized"}
+_REMOVED_EXECUTABLES = frozenset({"graft", "sbtd-graft", Path(LEGACY_LAUNCHER_RELATIVE).name})
 
 
-def _fail(code: str, message: str) -> NoReturn:
-    raise ContractError(code, message)
+def validate_project(root: Path) -> dict[str, Any]:
+    """Prove a selected project root is a real directory. Does not build a graph."""
+    if _directory_or_absent(str(root)) != "directory":
+        _fail("unsafe-path", "a selected project root does not exist")
+    return {"root": str(root)}
 
 
-# ---------------------------------------------------------------------------
-# Scope extraction (defensive re-validation of the engine-validated scope)
-# ---------------------------------------------------------------------------
-
-
-def _is_abs(value: Any) -> bool:
-    return isinstance(value, str) and os.path.isabs(value)
-
-
-def _string_list(value: Any, label: str) -> list[str]:
-    if not isinstance(value, list) or any(not _is_abs(item) for item in value):
-        _fail("scope-conflict", f"scope {label} must be absolute path strings")
-    return list(value)
-
-
-def _scope_hosts(scope: Mapping[str, Any]) -> list[dict[str, Any]]:
-    from sbtd_upgrade_inventory import normalize_host_platform
-
-    raw = scope.get("hosts") or []
-    if not isinstance(raw, list):
-        _fail("scope-conflict", "scope hosts must be a list")
-    top_roots = {os.path.normpath(item) for item in scope.get("skills_roots") or []}
-    hosts: list[dict[str, Any]] = []
-    ids: set[str] = set()
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            _fail("scope-conflict", "a scope host entry is malformed")
-        host_id = entry.get("id")
-        platform = entry.get("platform")
-        config_home = entry.get("config_home")
-        config = entry.get("config")
-        if (
-            not isinstance(host_id, str)
-            or not host_id
-            or host_id in ids
-            or not isinstance(platform, str)
-            or not platform
-            or not _is_abs(config_home)
-            or not _is_abs(config)
-        ):
-            _fail("scope-conflict", "a scope host identity or config path is invalid")
-        platform = normalize_host_platform(platform)
-        ids.add(host_id)
-        home_path = Path(config_home)
-        config_path = Path(config)
-        if config_path == home_path or not config_path.is_relative_to(home_path):
-            _fail(
-                "scope-conflict",
-                "a scope host config must live inside its config_home",
-            )
-        skills_roots = _string_list(entry.get("skills_roots") or [], "host skills_roots")
-        if any(os.path.normpath(item) not in top_roots for item in skills_roots):
-            _fail(
-                "scope-conflict",
-                "a scope host skills root is not a selected top-level root",
-            )
-        runtime = entry.get("runtime")
-        if not isinstance(runtime, Mapping) or set(runtime) != {"python", "node", "cli"}:
-            _fail("scope-conflict", "a scope host runtime must name python/node/cli")
-        executable = entry.get("executable")
-        if executable is not None and not _is_abs(executable):
-            _fail("scope-conflict", "a scope host executable must be absolute")
-        onboard_root = entry.get("onboard_root")
-        if platform in _SUPPORTED_MCP_PLATFORMS:
-            candidates = [str(Path(root) / "sbtd-workflow-onboard") for root in skills_roots]
-            if onboard_root is None and len(candidates) == 1:
-                onboard_root = candidates[0]
-            if not _is_abs(onboard_root):
-                _fail("scope-conflict", "a supported host needs one canonical installed Onboard root")
-            onboard_root = str(_canonical(Path(onboard_root)))
-            if candidates and onboard_root not in candidates:
-                _fail("unsafe-path", "the Onboard installation is outside selected host Skills roots")
-        hosts.append(
-            {
-                "id": host_id,
-                "platform": platform,
-                "config_home": config_home,
-                "config": config,
-                "skills_roots": skills_roots,
-                "runtime": dict(runtime),
-                "project_roots": _string_list(
-                    entry.get("project_roots") or [], "host project_roots"
-                ),
-                "executable": executable,
-                "onboard_root": onboard_root,
-            }
-        )
-    return hosts
-
-
-def _scope_shell_profiles(scope: Mapping[str, Any]) -> list[dict[str, str]]:
-    raw = scope.get("shell_profiles") or []
-    if not isinstance(raw, list):
-        _fail("scope-conflict", "scope shell_profiles must be a list")
-    profiles: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            _fail("scope-conflict", "a scope shell profile entry is malformed")
-        path, shell, bin_dir = entry.get("path"), entry.get("shell"), entry.get("bin")
-        if not _is_abs(path) or path in seen:
-            _fail("scope-conflict", "scope shell profile paths must be unique absolutes")
-        if shell not in _SHELLS:
-            _fail(
-                "scope-conflict",
-                "scope shell profiles are limited to bash/zsh/powershell",
-            )
-        _validate_bin(bin_dir, shell)
-        seen.add(path)
-        profiles.append({"path": path, "shell": shell, "bin": bin_dir})
-    return profiles
-
-
-def _scope_decisions(scope: Mapping[str, Any]) -> dict[str, str]:
-    raw = scope.get("decisions") or {}
-    if not isinstance(raw, Mapping):
-        _fail("scope-conflict", "scope decisions must be a mapping")
-    decisions: dict[str, str] = {}
-    for target, decision in raw.items():
-        if not _is_abs(target) or decision not in {"replace", "preserve"}:
-            _fail("scope-conflict", "a scope decision entry is malformed")
-        decisions[target] = decision
-    return decisions
-
-
-def _package_root(package_root: Path | str | None) -> Path:
-    root = Path(package_root) if package_root is not None else Path(__file__).resolve().parents[1]
-    if not root.is_absolute():
-        _fail("invalid-argument", "the package root must be absolute")
-    return root
-
-
-def _host_runtime(host: Mapping[str, Any]) -> dict[str, str] | None:
-    runtime = host["runtime"]
-    values = {key: runtime.get(key) for key in ("python", "node", "cli")}
-    if any(not _is_abs(value) for value in values.values()):
-        return None
-    return {key: str(value) for key, value in values.items()}
-
-
-# ---------------------------------------------------------------------------
-# OMP resolver binding (explicit config_home/config, never os.environ)
-# ---------------------------------------------------------------------------
-
-
-def _omp_resolution(host: Mapping[str, Any]) -> tuple[Path, dict[str, str], Path]:
-    """Bind the existing resolver to the explicit domain; never guess a profile."""
-    from sbtd_omp_sources import active_omp_paths
-
-    config_home = Path(host["config_home"])
-    config = Path(host["config"])
-    relative = config.relative_to(config_home)
-    parts = relative.parts
-    environ: dict[str, str] = {"PI_CONFIG_DIR": config_home.name}
-    if parts == ("agent", "mcp.json"):
-        pass
-    elif len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
-        environ["OMP_PROFILE"] = parts[1]
-    else:
-        _fail(
-            "scope-conflict",
-            "an OMP host config must be the agent mcp.json of its config_home",
-        )
-    home = config_home.parent
-    resolved = active_omp_paths(home=home, environ=environ)
-    if resolved["target"] != config:
-        _fail(
-            "scope-conflict",
-            "the OMP resolver does not reproduce the explicit host config",
-        )
-    return home, environ, config
-
-
-# ---------------------------------------------------------------------------
-# Managed record extraction and digests (metadata only, never content output)
-# ---------------------------------------------------------------------------
-
-
-def _digest_json(value: Any) -> str:
-    return hashlib.sha256(contracts.canonical_json_bytes(value)).hexdigest()
-
-
-def _toml():
-    import tomlkit
-
-    return tomlkit
-
-
-def _codex_managed(raw: bytes) -> tuple[dict[str, Any] | None, list[str]]:
-    """(managed record, legacy key names); record None when absent/unreadable."""
-    tomlkit = _toml()
-    try:
-        document = tomlkit.parse(raw.decode("utf-8"))
-        servers = document.unwrap().get("mcp_servers")
-    except (ValueError, RecursionError, UnicodeDecodeError):
-        return None, []
-    if not isinstance(servers, dict):
-        return None, []
-    record = servers.get(_GLOBAL_SERVER)
-    legacy = sorted(key for key in servers if key.startswith(_SERVER_PREFIX))
-    return (dict(record) if isinstance(record, dict) else None), legacy
-
-
-def _omp_managed(raw: bytes) -> tuple[dict[str, Any] | None, list[str]]:
-    try:
-        document = strict_json_object(raw)
-    except (ValueError, TypeError, RecursionError):
-        return None, []
-    servers = document.get("mcpServers")
-    if not isinstance(servers, dict):
-        return None, []
-    record = servers.get(_GLOBAL_SERVER)
-    legacy = sorted(key for key in servers if key.startswith(_SERVER_PREFIX))
-    return (dict(record) if isinstance(record, dict) else None), legacy
-
-
-def _desired_mcp_record(platform: str, bindings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Desired managed record derived through the existing renderers."""
-    if platform == "codex":
-        from sbtd_codex_wiring import codex_mcp_candidate
-
-        candidate = codex_mcp_candidate(b"", bindings)
-        record, _legacy = _codex_managed(candidate)
-        assert record is not None
-        return record
-    from sbtd_omp_wiring import desired_omp_server
-
-    return dict(desired_omp_server(bindings[0]))
-
-
-def _managed_digest(platform: str, raw: bytes) -> str | None:
-    record, _legacy = (
-        _codex_managed(raw) if platform == "codex" else _omp_managed(raw)
-    )
-    return _digest_json(record) if record is not None else None
-
-
-# ---------------------------------------------------------------------------
-# Ownership-proven upgrade claims (replace path for the owned global entry)
-# ---------------------------------------------------------------------------
-
-
-def _codex_claim(
-    before: bytes, bindings: Sequence[Mapping[str, Any]], package_root: Path
-) -> bytes:
-    """Replace a differing global entry proven to be exactly the owned shape."""
-    from sbtd_codex_wiring import _owned_global_server_shape
-
-    def reject() -> NoReturn:
-        _fail(
-            "ownership-conflict",
-            "an existing sbtd-graft MCP entry differs and cannot be claimed",
-        )
-
-    tomlkit = _toml()
-    try:
-        document = tomlkit.parse(before.decode("utf-8"))
-        servers = document.get("mcp_servers")
-        plain = servers.unwrap() if servers is not None else None
-        if not isinstance(plain, dict) or _GLOBAL_SERVER not in plain:
-            reject()
-        if any(key != _GLOBAL_SERVER and key.startswith(_SERVER_PREFIX) for key in plain):
-            reject()
-        _owned_global_server_shape(plain[_GLOBAL_SERVER], {str(package_root)})
-    except ContractError as error:
-        if error.code == "state-conflict":
-            reject()
-        raise
-    except (ValueError, RecursionError, UnicodeDecodeError):
-        reject()
-    desired = _desired_mcp_record("codex", bindings)
-    entry = tomlkit.table()
-    entry["command"] = desired["command"]
-    entry["args"] = desired["args"]
-    env = tomlkit.table()
-    for name, value in desired["env"].items():
-        env[name] = value
-    entry["env"] = env
-    servers[_GLOBAL_SERVER] = entry
-    try:
-        return tomlkit.dumps(document).encode("utf-8")
-    except (ValueError, RecursionError):
-        _fail("invalid-config", "the rendered TOML candidate cannot be serialized")
-
-
-def _omp_claim(
-    before: bytes,
-    bindings: Sequence[Mapping[str, Any]],
-    sources: Sequence[Mapping[str, Any]],
-    disabled_extensions: Sequence[str],
-) -> bytes:
-    """Replace a differing active entry proven owned; inherited gates mirrored."""
-    from sbtd_omp_wiring import (
-        _entry_enabled,
-        _equivalent,
-        _normalized_inherited,
-        _verify_global_omp_entry,
-        desired_omp_server,
-    )
-
-    def reject() -> NoReturn:
-        _fail(
-            "ownership-conflict",
-            "an active sbtd-graft OMP entry differs and cannot be claimed",
-        )
-
-    try:
-        document = strict_json_object(before)
-        servers = document.get("mcpServers")
-        if not isinstance(servers, dict) or _GLOBAL_SERVER not in servers:
-            reject()
-        if any(name != _GLOBAL_SERVER and name.startswith(_SERVER_PREFIX) for name in servers):
-            reject()
-        disabled = document.get("disabledServers") or []
-        forced = document.get("enabledServers") or []
-        if not isinstance(disabled, list) or not isinstance(forced, list):
-            reject()
-        _verify_global_omp_entry(servers[_GLOBAL_SERVER], set(disabled), set(forced))
-        desired = dict(desired_omp_server(bindings[0]))
-        blocked_extensions = set(disabled_extensions)
-        for source in _normalized_inherited(sources):
-            for name, server in source["servers"].items():
-                managed = name == _GLOBAL_SERVER or name.startswith(_SERVER_PREFIX)
-                if not managed:
-                    continue
-                if name in set(disabled) or f"mcp:{name}" in blocked_extensions:
-                    reject()
-                enabled = source["enabled"] and (
-                    _entry_enabled(server) or name in set(forced)
-                )
-                if not enabled or not _equivalent(server, desired):
-                    reject()
-    except ContractError as error:
-        if error.code == "state-conflict":
-            reject()
-        raise
-    except (ValueError, TypeError, RecursionError):
-        reject()
-    servers[_GLOBAL_SERVER] = desired
-    try:
-        return contracts.canonical_json_bytes(document)
-    except (TypeError, ValueError, RecursionError):
-        _fail("invalid-config", "the rendered OMP MCP candidate cannot be serialized")
-
-def _project_paths(roots: Sequence[str]) -> list[Path]:
-    paths = [_canonical(Path(root)) for root in roots]
-    if any(not path.is_dir() for path in paths):
-        _fail("project-root-unavailable", "a selected project configuration root is unavailable")
-    return paths
-
-
-
-# ---------------------------------------------------------------------------
-# MCP render pipeline (shared by build and render_resource)
-# ---------------------------------------------------------------------------
-
-
-def _render_mcp(
-    platform: str,
-    config: Path,
-    before: bytes,
-    bindings: Sequence[Mapping[str, Any]],
-    *,
-    resolution: tuple[Path, dict[str, str], Path] | None,
-    package_root: Path,
-    project_roots: Sequence[str] = (),
-    effective_inputs: list[dict[str, Any]] | None = None,
-    legacy_entries: list[str] | None = None,
-) -> bytes:
-    if platform == "codex":
-        from sbtd_codex_wiring import codex_mcp_candidate
-
-        try:
-            return codex_mcp_candidate(before, bindings, retire_legacy=False)
-        except ContractError as error:
-            if error.code != "ownership-conflict":
-                raise
-            return _codex_claim(before, bindings, package_root)
-    from sbtd_omp_sources import discover_omp_sources
-    from sbtd_omp_wiring import analyze_omp_configuration, omp_mcp_candidate
-
-    assert resolution is not None
-    home, environ, expected = resolution
-    if expected != config:
-        _fail("scope-conflict", "the OMP resolution does not match the host config")
-    discovered = discover_omp_sources(
-        _project_paths(project_roots), home=home, environ=environ
-    )
-    if effective_inputs is not None:
-        effective_inputs.extend(discovered["inputs"])
-    if legacy_entries is not None:
-        legacy_entries.extend(
-            name
-            for source in discovered["sources"] if source["enabled"]
-            for name in source["servers"] if name.startswith(_SERVER_PREFIX)
-        )
-    if discovered["target"] != str(config):
-        _fail("scope-conflict", "the OMP resource leaves the active profile")
-    target = Path(discovered["target"])
-    try:
-        analysis = analyze_omp_configuration(
-            target,
-            bindings,
-            discovered["sources"],
-            disabled_extensions=discovered["disabled_extensions"],
-            retire_legacy=False,
-        )
-    except ContractError as error:
-        if error.code != "ownership-conflict":
-            raise
-        return _omp_claim(
-            before,
-            bindings,
-            discovered["sources"],
-            discovered["disabled_extensions"],
-        )
-    return omp_mcp_candidate(before, analysis)
-
-
-# ---------------------------------------------------------------------------
-# Shell profile PATH candidate (bytes in, bytes out; arbitrary bytes preserved)
-# ---------------------------------------------------------------------------
-
-
-def _validate_bin(value: Any, shell: str = "") -> None:
-    if (
-        not isinstance(value, str)
-        or not os.path.isabs(value)
-        or any(char in value for char in ("\0", "\n", "\r"))
-    ):
-        _fail("invalid-argument", "a managed PATH entry needs a clean absolute bin")
-    # The managed PATH entry must survive its target PATH syntax exactly: a
-    # separator character would silently split into phantom entries.
-    if os.name == "nt":
-        if shell == "powershell" and ";" in value:
-            _fail(
-                "unsafe-path",
-                "the managed PATH entry cannot be represented in a PowerShell PATH",
-            )
-        if shell in {"bash", "zsh"} and ":" in _posix_shell_path(value):
-            _fail(
-                "unsafe-path",
-                "the managed PATH entry cannot be represented in a POSIX shell PATH",
-            )
-    elif ":" in value:
-        _fail(
-            "unsafe-path",
-            "the managed PATH entry cannot be represented in a POSIX PATH",
-        )
-
-
-def _quote_posix(value: str) -> str:
-    return "'" + _posix_shell_path(value).replace("'", "'\\''") + "'"
-
-
-def _posix_shell_path(value: str) -> str:
-    r"""Git Bash POSIX form of a native absolute path; identity elsewhere.
-
-    A drive-letter colon is the POSIX PATH delimiter, so ``C:\`` and ``C:/``
-    entries both split and could never resolve inside a sourced bash/zsh
-    profile. The ``/c/...`` alias Git Bash itself assigns to the drive is the
-    only form that genuinely resolves there.
-    """
-    if value.startswith(("\\\\", "//")):
-        return value.replace("\\", "/")
-    match = re.fullmatch(r"([a-zA-Z]):[\\/](.*)", value)
-    if match is None:
-        return value
-    tail = match.group(2).replace("\\", "/").rstrip("/")
-    drive = match.group(1).lower()
-    return f"/{drive}/{tail}" if tail else f"/{drive}"
-
-
-def _resolution_key(value: str) -> str:
-    r"""Canonical comparison key for one shell-reported resolution path.
-
-    Git Bash reports ``/c/...`` for what the native selection holds as
-    ``C:\...``; both spellings are aliases of the same file, so the key
-    folds the POSIX drive alias back to the native form before the usual
-    case/separator normalization.
-    """
-    text = value
-    if os.name == "nt":
-        match = re.fullmatch(r"/([a-zA-Z])(?:/(.*))?", text)
-        if match is not None:
-            tail = (match.group(2) or "").replace("/", "\\")
-            text = match.group(1).upper() + ":\\" + tail
-    return os.path.normcase(os.path.normpath(text))
-
-
-def _quote_powershell(value: str) -> str:
-    if not value.isascii():
-        encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
-        return f"[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))"
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _shell_block(shell: str, bin_dir: str, terminator: bytes) -> list[bytes]:
-    if shell in {"bash", "zsh"}:
-        body = f"export PATH={_quote_posix(bin_dir)}:$PATH"
-    else:
-        body = (
-            f"$env:PATH = {_quote_powershell(bin_dir)}"
-            " + [IO.Path]::PathSeparator + $env:PATH"
-        )
-    encoded = body.encode("utf-8")
-    return [
-        _MARKER_START + terminator,
-        encoded + terminator,
-        _MARKER_END + terminator,
-    ]
-
-
-def _marker_spans(lines: list[bytes]) -> list[tuple[int, int]]:
-    events: list[tuple[int, str]] = []
-    for index, line in enumerate(lines):
-        stripped = line.rstrip(b"\r")
-        if index == 0:
-            stripped = stripped.removeprefix(b"\xef\xbb\xbf")
-        if stripped == _MARKER_START:
-            events.append((index, "start"))
-        elif stripped == _MARKER_END:
-            events.append((index, "end"))
-    spans: list[tuple[int, int]] = []
-    opened: int | None = None
-    for index, kind in events:
-        if kind == "start":
-            if opened is not None:
-                _fail("ownership-conflict", "the managed PATH markers are ambiguous")
-            opened = index
-            continue
-        if opened is None:
-            _fail("ownership-conflict", "the managed PATH markers are ambiguous")
-        spans.append((opened, index))
-        opened = None
-    if opened is not None or len(spans) > 1:
-        _fail("ownership-conflict", "the managed PATH markers are ambiguous")
-    return spans
-
-
-def _shell_profile_candidate(before: bytes, *, shell: str, bin_dir: str) -> bytes:
-    """Idempotent managed PATH block; placed after NVM init lines on insert."""
-    if shell not in _SHELLS:
-        _fail("invalid-argument", "only bash/zsh/powershell profiles are supported")
-    _validate_bin(bin_dir, shell)
-    if not isinstance(before, (bytes, bytearray)):
-        _fail("invalid-argument", "input document must be bytes")
-    raw = bytes(before)
-    # UTF-16 keeps every ASCII marker interleaved with NUL bytes, so the
-    # byte-exact pipeline could never locate or preserve a managed block
-    # inside it. Reject before any write; the original stays untouched.
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        _fail(
-            "invalid-config",
-            "a UTF-16 shell profile cannot be rewritten byte-exactly",
-        )
-    # Windows PowerShell 5.1 decodes BOM-less scripts as ANSI.
-    bom = b"\xef\xbb\xbf" if (
-        raw.startswith(b"\xef\xbb\xbf") or (not raw and shell == "powershell")
-    ) else b""
-    lines = raw[len(bom):].split(b"\n")
-    spans = _marker_spans(lines)
-    crlf = any(line.endswith(b"\r") for line in lines)
-    terminator = b"\r" if crlf and shell == "powershell" else b""
-    block = _shell_block(shell, bin_dir, terminator)
-    if spans:
-        start, end = spans[0]
-        nvm_after = any(
-            hint in line for line in lines[end + 1 :] for hint in _NVM_HINTS
-        )
-        if lines[start + 1 : end] == [block[1]] and not nvm_after:
-            return raw
-        remaining = lines[:start] + lines[end + 1 :]
-    else:
-        remaining = lines
-    insert_at = len(remaining)
-    if insert_at and remaining[-1] == b"":
-        insert_at -= 1
-    for index, line in enumerate(remaining):
-        if any(hint in line for hint in _NVM_HINTS):
-            insert_at = max(insert_at, index + 1)
-    rendered = b"\n".join(remaining[:insert_at] + block + remaining[insert_at:])
-    if not rendered.endswith(b"\n"):
-        rendered += b"\n"
-    return bom + rendered
-
-
-def _shell_legacy_lines(raw: bytes, bin_dir: str) -> list[int]:
-    needles = {bin_dir.encode("utf-8"), _posix_shell_path(bin_dir).encode("utf-8")}
-    patterns = [
-        re.compile(rb"""(?:^|[\s=:'";(])""" + re.escape(needle)
-                   + rb"""[/\\]?(?=$|[\s:'";)])""")
-        for needle in needles
-    ]
-    lines = raw.split(b"\n")
-    try:
-        spans = _marker_spans(lines)
-    except ContractError:
-        return []
-    inside: set[int] = set()
-    for start, end in spans:
-        inside.update(range(start, end + 1))
-    return sorted(
-        index + 1
-        for index, line in enumerate(lines)
-        if index not in inside and any(pattern.search(line) for pattern in patterns)
-    )
-
-
-# ---------------------------------------------------------------------------
-# Resource construction
-# ---------------------------------------------------------------------------
-
-
-def _payload_digest(root: Path) -> str:
-    from sbtd_upgrade_inventory import _payload_scan
-
-    root = _canonical(root)
-    if not root.is_dir():
-        _fail("runtime-unavailable", "the trusted Onboard payload root is unavailable")
-    return _payload_scan(root)[0]
-
-
-def _launcher_ref(onboard_root: Path, source_root: Path) -> dict[str, Any]:
-    launcher = onboard_root / "scripts" / "sbtd_graft_entry.py"
-    desired = snapshot(source_root / "scripts" / "sbtd_graft_entry.py")
-    return {"path": str(launcher), "state": snapshot(launcher), "desired": desired}
-
-
-def _blocked_resource(
-    base: dict[str, Any], before: dict[str, Any], details: dict[str, Any], code: str
-) -> dict[str, Any]:
-    return {
-        **base,
-        "before": before,
-        "desired": None,
-        "classification": "identity-conflict",
-        "decision": "blocked",
-        "details": {**details, "error_code": code},
-    }
-
-
-def _classify(
-    before: dict[str, Any],
-    before_bytes: bytes,
-    rendered: bytes,
-    target: str,
-    decisions: Mapping[str, str],
-) -> tuple[str, str, dict[str, Any] | None]:
-    desired = {"type": "file", "checksum": hashlib.sha256(rendered).hexdigest()}
-    if rendered == before_bytes:
-        return "current", "keep", desired
-    if before["type"] == "absent":
-        return "missing", "install", desired
-    decision = decisions.get(target)
-    if decision == "replace":
-        return "unknown-drift", "replace", desired
-    if decision == "preserve":
-        return "unknown-drift", "preserve", None
-    return "unknown-drift", "blocked", None
-
-
-def _build_mcp_resource(
-    host: Mapping[str, Any],
-    decisions: Mapping[str, str],
-    package_root: Path,
-) -> dict[str, Any]:
-    platform = host["platform"]
-    target = host["config"]
-    installed_root = Path(host["onboard_root"])
-    launcher = _launcher_ref(installed_root, package_root)
-    base = {
-        "id": contracts.resource_id(_OWNER_KIND, target),
-        "kind": "mcp",
-        "target": target,
-        "source": launcher["path"],
-        "host": {
-            "id": host["id"],
-            "platform": platform,
-            "config_home": host["config_home"],
-            "config": target,
-            "project_roots": list(host["project_roots"]),
-            "onboard_root": str(installed_root),
-        },
-    }
-    before = snapshot(Path(target))
-    details: dict[str, Any] = {
-        "package_root": str(package_root),
-        "launcher": launcher,
-        "launcher_source": {
-            "path": str(package_root / "scripts" / "sbtd_graft_entry.py"),
-            "state": launcher["desired"],
-        },
-        "runtime": host["runtime"],
-        "onboard_payload_digest": _payload_digest(package_root),
-        "managed_digest": None,
-        "before_managed_digest": None,
-        "legacy": [],
-        "legacy_discovered": False,
-        "effective_inputs": [],
-    }
-    # The Codex target is canonical: exactly config_home/config.toml. Any
-    # other file is never read for alignment and never written.
-    if platform == "codex" and Path(target) != Path(host["config_home"]) / "config.toml":
-        return _blocked_resource(base, before, details, "scope-conflict")
-    runtime = _host_runtime(host)
-    if launcher["desired"]["type"] != "file":
-        return _blocked_resource(base, before, details, "launcher-source-unavailable")
-    if not host["skills_roots"] and (
-        launcher["state"] != launcher["desired"]
-        or _payload_digest(installed_root) != details["onboard_payload_digest"]
-    ):
-        return _blocked_resource(base, before, details, "untrusted-onboard-installation")
-    if runtime is None:
-        return _blocked_resource(base, before, details, "runtime-incomplete")
-    if before["type"] not in {"absent", "file"}:
-        return _blocked_resource(base, before, details, "invalid-config")
-    try:
-        before_bytes = b"" if before["type"] == "absent" else read_file(Path(target), before)
-        bindings = launch_bindings([], runtime, package_root=installed_root)
-        resolution = _omp_resolution(host) if platform == "omp" else None
-        desired_record = _desired_mcp_record(platform, bindings)
-        details["managed_digest"] = _digest_json(desired_record)
-        record, legacy = (
-            _codex_managed(before_bytes) if platform == "codex" else _omp_managed(before_bytes)
-        )
-        details["legacy"] = legacy
-        if record is not None:
-            details["before_managed_digest"] = _digest_json(record)
-        rendered = _render_mcp(
-            platform,
-            Path(target),
-            before_bytes,
-            bindings,
-            resolution=resolution,
-            package_root=installed_root,
-            project_roots=host["project_roots"],
-            effective_inputs=details["effective_inputs"],
-            legacy_entries=details["legacy"],
-        )
-        details["legacy_discovered"] = True
-    except ContractError as error:
-        if error.code in _PROPAGATE_CODES:
-            raise
-        return _blocked_resource(base, before, details, error.code)
-    classification, decision, desired = _classify(
-        before, before_bytes, rendered, target, decisions
-    )
-    return {
-        **base,
-        "before": before,
-        "desired": desired,
-        "classification": classification,
-        "decision": decision,
-        "details": details,
-    }
-
-
-# ---------------------------------------------------------------------------
-# npm cmd-shim binding proof (bounded real-generator templates, never executed)
-# ---------------------------------------------------------------------------
-
-# cmd-shim 9.0.2 (bundled with npm via bin-links) emits exactly three wrapper
-# files per bin entry. Only byte-exact instances of these generator templates
-# — with one consistent embedded relative cli path — prove the wrapper's
-# embedded logical cli target only; nothing about command execution or the
-# interpreter is claimed. Anything else (edited, appended, hand-written) is
-# an unknown wrapper: parsed never, trusted never, executed never.
-_NPM_SHIM_MAX_BYTES = 64 * 1024
-_NPM_SHIM_REL_TOKEN = "\x00SBTD_NPM_REL\x00"
-
-_NPM_SHIM_SH = (
-    "#!/bin/sh\n"
-    "basedir=$(dirname \"$(echo \"$0\" | sed -e 's,\\\\,/,g')\")\n"
-    'basedir_win="$basedir"\n'
-    "\n"
-    "case `uname -a` in\n"
-    "  *CYGWIN*|*MINGW*|*MSYS*)\n"
-    "    if command -v cygpath > /dev/null 2>&1; then\n"
-    "      basedir_win=`cygpath -w \"$basedir\"`\n"
-    "    fi\n"
-    "  ;;\n"
-    "  *WSL2*)\n"
-    "    if command -v wslpath > /dev/null 2>&1; then\n"
-    "      basedir_win=\"$(wslpath -w \"$basedir\" 2> /dev/null)\"\n"
-    '      if [ $? -ne 0 ] || [ -z "$basedir_win" ]; then\n'
-    '        echo "Error: wslpath failed to convert path. WSL environment may be misconfigured." >&2\n'
-    "        exit 1\n"
-    "      fi\n"
-    "    fi\n"
-    "  ;;\n"
-    "esac\n"
-    "\n"
-    'PROG_EXE="$basedir/node.exe"\n'
-    'if ! [ -x "$PROG_EXE" ]; then\n'
-    '  PROG_EXE="$basedir/node"\n'
-    '  if ! [ -x "$PROG_EXE" ]; then\n'
-    "    PROG_EXE=node\n"
-    '    if ! [ -x "$PROG_EXE" ]; then\n'
-    "      PROG_EXE=node.exe\n"
-    "    fi\n"
-    "  fi\n"
-    "fi\n"
-    "\n"
-    'exec "$PROG_EXE"  "$basedir_win/' + _NPM_SHIM_REL_TOKEN + '" "$@"\n'
-)
-_NPM_SHIM_CMD = "\r\n".join(
-    [
-        "@ECHO off",
-        "GOTO start",
-        ":find_dp0",
-        "SET dp0=%~dp0",
-        "EXIT /b",
-        ":start",
-        "SETLOCAL",
-        "CALL :find_dp0",
-        "",
-        'IF EXIST "%dp0%\\node.exe" (',
-        '  SET "_prog=%dp0%\\node.exe"',
-        ") ELSE (",
-        '  SET "_prog=node"',
-        ")",
-        "",
-        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & '
-        'set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\\'
-        + _NPM_SHIM_REL_TOKEN
-        + '" %*',
-    ]
-) + "\r\n"
-_NPM_SHIM_PS1 = (
-    "#!/usr/bin/env pwsh\n"
-    "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n"
-    "\n"
-    '$exe=""\n'
-    'if ($PSVersionTable.PSVersion -lt "6.0" -or $IsWindows) {\n'
-    "  # Fix case when both the Windows and Linux builds of Node\n"
-    "  # are installed in the same directory\n"
-    '  $exe=".exe"\n'
-    "}\n"
-    "$ret=0\n"
-    'if (Test-Path "$basedir/node$exe") {\n'
-    "  # Support pipeline input\n"
-    "  if ($MyInvocation.ExpectingInput) {\n"
-    '    $input | & "$basedir/node$exe"  "$basedir/' + _NPM_SHIM_REL_TOKEN + '" $args\n'
-    "  } else {\n"
-    '    & "$basedir/node$exe"  "$basedir/' + _NPM_SHIM_REL_TOKEN + '" $args\n'
-    "  }\n"
-    "  $ret=$LASTEXITCODE\n"
-    "} else {\n"
-    "  # Support pipeline input\n"
-    "  if ($MyInvocation.ExpectingInput) {\n"
-    '    $input | & "node$exe"  "$basedir/' + _NPM_SHIM_REL_TOKEN + '" $args\n'
-    "  } else {\n"
-    '    & "node$exe"  "$basedir/' + _NPM_SHIM_REL_TOKEN + '" $args\n'
-    "  }\n"
-    "  $ret=$LASTEXITCODE\n"
-    "}\n"
-    "exit $ret\n"
-)
-
-
-def _shim_template_pattern(template: str) -> re.Pattern[str]:
-    """Fullmatch pattern: literal template, one consistent relative cli path."""
-    parts = template.split(_NPM_SHIM_REL_TOKEN)
-    pattern = re.escape(parts[0])
-    for index, part in enumerate(parts[1:]):
-        pattern += "(?P<rel>[^\"\r\n]+)" if index == 0 else "(?P=rel)"
-        pattern += re.escape(part)
-    return re.compile(pattern)
-
-
-_NPM_SHIM_TEMPLATES = (
-    ("npm-cmd-shim-sh", _shim_template_pattern(_NPM_SHIM_SH), False),
-    ("npm-cmd-shim-cmd", _shim_template_pattern(_NPM_SHIM_CMD), True),
-    ("npm-cmd-shim-ps1", _shim_template_pattern(_NPM_SHIM_PS1), False),
-)
-
-
-def _shim_relative_literal(relative: str, *, backslashes: bool) -> bool:
-    r"""True when the captured target is a plain relative path the wrapper
-    language concatenates verbatim, so ``Path.parent / relative`` names the
-    file an invocation would actually use:
-
-    - no NUL/control bytes (they must never reach path resolution);
-    - no absolute or rooted form and no drive prefix (``C:``/``C:/`` are
-      drive-relative or absolute in Git Bash and cmd);
-    - no expansion characters (``$``/backtick for sh and pwsh, ``%``/``!``
-      for cmd, where delayed expansion substitutes ``!VAR!`` even quoted);
-    - no backslash in sh/ps1 captures: cmd-shim normalizes those targets to
-      ``/``, so a backslash marks an unknown wrapper whose double-quoted
-      reading diverges from the proof path math. The ``.cmd`` separator
-      backslash is literal in cmd double quotes and stays accepted.
-
-    Genuine same-volume ``../node_modules/...`` captures, including spaces
-    and unicode, stay accepted.
-    """
-    if not relative or relative.startswith(("/", "\\")):
-        return False
-    if len(relative) >= 2 and relative[0].isalpha() and relative[1] == ":":
-        return False
-    if any(ord(char) < 0x20 for char in relative):
-        return False
-    if backslashes:
-        return not any(char in relative for char in ("%", "!"))
-    return not any(char in relative for char in ("\\", "$", "`"))
-
-
-def _shim_binding(path: Path) -> dict[str, str] | None:
-    """Logical cli target of a recognized npm cmd-shim wrapper, else ``None``.
-
-    The wrapper bytes are only compared against the bounded generator
-    templates; an unrecognized or oversized wrapper is not a shim and its
-    content is never executed to discover a target. The size bound is a
-    metadata fast-reject, and the safe nofollow handle never reads more
-    than the bound plus one byte.
-    """
-    # Metadata fast-reject, then a single safe nofollow open reading at most
-    # MAX+1 bytes: a wrapper that grows past the bound mid-read is rejected
-    # without ever allocating its content.
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_size > _NPM_SHIM_MAX_BYTES:
-        return None
-    try:
-        with open_regular_file(path, "shim wrapper") as handle:
-            raw = handle.read(_NPM_SHIM_MAX_BYTES + 1)
-    except (OSError, TaskDataError):
-        return None
-    if len(raw) > _NPM_SHIM_MAX_BYTES:
-        return None
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    for kind, pattern, backslashes in _NPM_SHIM_TEMPLATES:
-        match = pattern.fullmatch(text)
-        if match is None:
-            continue
-        relative = match.group("rel")
-        if not _shim_relative_literal(relative, backslashes=backslashes):
-            # The shell would invoke a different file than
-            # ``Path.parent / relative``: never a provable binding.
-            continue
-        if backslashes:
-            relative = relative.replace("\\", "/")
-        target = (path.parent / relative).resolve()
-        return {"template": kind, "target": str(target), "relative": relative}
-    return None
-
-def _command_identity(bin_dir: Path, shell: str = "powershell") -> dict[str, Any]:
-    """Bind only the selected executable; npm executable symlinks are read-only."""
-    _canonical(bin_dir)
-    names = ("graft",)
-    if os.name == "nt":
-        names = (
-            ("graft", "graft.exe") if shell in {"bash", "zsh"}
-            else ("graft.ps1", "graft.exe", "graft.cmd", "graft")
-        )
-    selected = next(
-        (bin_dir / name for name in names if os.path.lexists(bin_dir / name)),
-        bin_dir / names[0],
-    )
-    if not os.path.lexists(selected):
-        return {"path": str(selected), "resolved": None, "link": None,
-                "state": {"type": "absent", "checksum": None}}
-    try:
-        link = os.readlink(selected) if selected.is_symlink() else None
-        resolved = selected.resolve(strict=True)
-    except (OSError, RuntimeError):
-        _fail("unsafe-path", "the selected command link cannot be safely resolved")
-    state = snapshot(resolved)
-    if state["type"] != "file":
-        _fail("unsafe-path", "the selected command does not resolve to a regular file")
-    identity: dict[str, Any] = {
-        "path": str(selected),
-        "resolved": str(resolved),
-        "link": link,
-        "state": state,
-    }
-    # A recognized wrapper computes its basedir from the INVOKED path
-    # ($0 / %~dp0 / $MyInvocation): through a selected symlink the resolved
-    # wrapper's parent proves the wrong cli location, so the binding is
-    # refused while the physical wrapper identity stays sealed. An ordinary
-    # npm symlink straight to the cli has no shim content and is unaffected.
-    shim = None if link is not None else _shim_binding(resolved)
-    if shim is not None:
-        identity["shim"] = shim
-    return identity
-
-
-def _build_shell_resource(
-    profile: Mapping[str, str],
-    decisions: Mapping[str, str],
-    package_root: Path,
-) -> dict[str, Any]:
-    target = profile["path"]
-    shell = profile["shell"]
-    bin_dir = profile["bin"]
-    base = {
-        "id": contracts.resource_id(_OWNER_KIND, target),
-        "kind": "shell",
-        "target": target,
-        "source": bin_dir,
-        "profile": {"path": target, "shell": shell, "bin": bin_dir},
-    }
-    before = snapshot(Path(target))
-    block = _shell_block(shell, bin_dir, b"")
-    details: dict[str, Any] = {
-        "package_root": str(package_root),
-        "shell": shell,
-        "bin": bin_dir,
-        "managed_digest": hashlib.sha256(b"\n".join(block)).hexdigest(),
-        "before_managed_digest": None,
-        "legacy_lines": [],
-        "command_identity": _command_identity(Path(bin_dir), shell),
-    }
-    if before["type"] not in {"absent", "file"}:
-        return _blocked_resource(base, before, details, "invalid-config")
-    try:
-        before_bytes = b"" if before["type"] == "absent" else read_file(Path(target), before)
-        lines = before_bytes.split(b"\n")
-        spans = _marker_spans(lines)
-        if spans:
-            start, end = spans[0]
-            details["before_managed_digest"] = hashlib.sha256(
-                b"\n".join(lines[start + 1 : end])
-            ).hexdigest()
-        details["legacy_lines"] = _shell_legacy_lines(before_bytes, bin_dir)
-        rendered = _shell_profile_candidate(before_bytes, shell=shell, bin_dir=bin_dir)
-    except ContractError as error:
-        if error.code in _PROPAGATE_CODES:
-            raise
-        return _blocked_resource(base, before, details, error.code)
-    classification, decision, desired = _classify(
-        before, before_bytes, rendered, target, decisions
-    )
-    return {
-        **base,
-        "before": before,
-        "desired": desired,
-        "classification": classification,
-        "decision": decision,
-        "details": details,
-    }
-
-
-def build_host_resources(
-    scope: Mapping[str, Any], *, package_root: Path | str | None = None
-) -> list[dict[str, Any]]:
-    """Read-only host resource plan; one resource per selected mcp/shell target."""
-    if not isinstance(scope, Mapping):
-        _fail("scope-conflict", "the upgrade scope must be a JSON object")
-    root = _package_root(package_root)
-    decisions = _scope_decisions(scope)
-    resources: list[dict[str, Any]] = []
-    seen_targets: set[str] = set()
-
-    def admit(resource: dict[str, Any]) -> None:
-        if resource["target"] in seen_targets:
-            _fail("scope-conflict", "host resource targets must be unique")
-        seen_targets.add(resource["target"])
-        resources.append(resource)
-
-    selected_hosts = _scope_hosts(scope)
-    for host in selected_hosts:
-        if host["platform"] not in _SUPPORTED_MCP_PLATFORMS:
-            continue
-        admit(_build_mcp_resource(host, decisions, root))
-    for profile in _scope_shell_profiles(scope):
-        resource = _build_shell_resource(profile, decisions, root)
-        resource["details"]["runtime_cli_targets"] = [
-            {"host_id": host["id"], "path": host["runtime"]["cli"]}
-            for host in selected_hosts
-            if host["platform"] in _SUPPORTED_MCP_PLATFORMS and _is_abs(host["runtime"]["cli"])
-        ]
-        admit(resource)
-    return resources
-
-
-def render_resource(
-    resource: Mapping[str, Any], *, package_root: Path | str | None = None
-) -> bytes:
-    """Regenerate candidate bytes after revalidating the live before-state."""
-    if not isinstance(resource, Mapping):
-        _fail("invalid-argument", "a host resource must be a mapping")
-    kind = resource.get("kind")
-    details = resource.get("details")
-    if not isinstance(details, Mapping):
-        _fail("invalid-argument", "a host resource is missing its details")
-    sealed_root = details.get("package_root")
-    if package_root is not None and str(_package_root(package_root)) != sealed_root:
-        _fail("invalid-argument", "the package root does not match the sealed resource")
-    root = Path(str(sealed_root))
-    target = Path(str(resource.get("target")))
-    live = snapshot(target)
-    if live != resource.get("before"):
-        _fail("state-conflict", "the host resource changed before execution")
-    before_bytes = b"" if live["type"] == "absent" else read_file(target, live)
-    if kind == "shell":
-        if _command_identity(Path(str(details["bin"])), str(details["shell"])) != details.get("command_identity"):
-            _fail("state-conflict", "the selected shell executable changed")
-        return _shell_profile_candidate(
-            before_bytes, shell=str(details["shell"]), bin_dir=str(details["bin"])
-        )
-    if kind != "mcp":
-        _fail("invalid-argument", "a host resource kind is not supported")
-    launcher = details.get("launcher")
-    launcher_source = details.get("launcher_source")
-    if (
-        not isinstance(launcher_source, Mapping)
-        or snapshot(Path(str(launcher_source["path"]))) != launcher_source["state"]
-        or not isinstance(launcher, Mapping)
-        or snapshot(Path(str(launcher["path"]))) != launcher["desired"]
-    ):
-        _fail(
-            "runtime-unavailable",
-            "the canonical installed launcher is missing or has drifted",
-        )
-    runtime = details.get("runtime")
-    if not isinstance(runtime, Mapping) or any(
-        not _is_abs(runtime.get(key)) for key in ("python", "node", "cli")
-    ):
-        _fail("invalid-argument", "a host resource runtime is malformed")
-    pins = {key: str(runtime[key]) for key in ("python", "node", "cli")}
-    installed_root = Path(str(resource.get("host", {}).get("onboard_root")))
-    if (
-        _payload_digest(root) != details.get("onboard_payload_digest")
-        or _payload_digest(installed_root) != details.get("onboard_payload_digest")
-    ):
-        _fail("runtime-unavailable", "the trusted installed Onboard payload has drifted")
-    bindings = launch_bindings([], pins, package_root=installed_root)
-    host = resource.get("host")
-    if not isinstance(host, Mapping) or host.get("platform") not in _SUPPORTED_MCP_PLATFORMS:
-        _fail("invalid-argument", "a host resource descriptor is malformed")
-    platform = str(host["platform"])
-    config_home = host.get("config_home")
-    if platform == "codex" and (
-        not isinstance(config_home, str) or target != Path(config_home) / "config.toml"
-    ):
-        _fail("scope-conflict", "a codex host config must be config_home/config.toml")
-    resolution = _omp_resolution(host) if platform == "omp" else None
-    observed_inputs: list[dict[str, Any]] = []
-    for dependency in details.get("effective_inputs", []):
-        if snapshot(Path(dependency["path"])) != dependency["state"]:
-            _fail("state-conflict", "an effective host configuration source changed")
-    candidate = _render_mcp(
-        platform,
-        target,
-        before_bytes,
-        bindings,
-        resolution=resolution,
-        package_root=installed_root,
-        project_roots=host.get("project_roots", []),
-        effective_inputs=observed_inputs,
-    )
-    if platform == "omp" and observed_inputs != details.get("effective_inputs", []):
-        _fail("state-conflict", "the effective host source selection changed")
-    return candidate
-
-
-# ---------------------------------------------------------------------------
-# Probe transport (isolated spawns; evidence never carries raw output)
-# ---------------------------------------------------------------------------
+def validate_runtime(node: Path, cli: Path) -> dict[str, Any]:
+    """Probe-double seam. Does not launch a runtime or accept a Graft pin."""
+    for item in (node, cli):
+        if not isinstance(item, (str, Path)) or not os.path.isabs(str(item)):
+            _fail("invalid-argument", "a runtime path must be absolute")
+    return {"node": str(node), "cli": str(cli)}
 
 
 class _ProbeError(Exception):
     def __init__(self, kind: str, reason: str) -> None:
         super().__init__(reason)
-        self.kind = kind  # "unavailable" | "failed"
+        self.kind = kind
         self.reason = reason
 
 
 def _spawn(argv: list[str], *, env: Mapping[str, str], cwd: str) -> subprocess.Popen[bytes]:
+    if _argv_invokes_removed_runtime(argv) or (argv and _removed_executable(str(Path(argv[0]).resolve()))):
+        raise _ProbeError("failed", "unsafe-registered-server")
     return subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -1345,6 +116,37 @@ def _which(name: str) -> str | None:
     return shutil.which(name)
 
 
+def _executable_name(value: str) -> str:
+    return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", re.split(r"[/\\]", value)[-1].casefold())
+
+
+def _removed_executable(value: str) -> bool:
+    if _executable_name(value) in _REMOVED_EXECUTABLES:
+        return True
+    path = "/" + value.replace("\\", "/").casefold().lstrip("/")
+    return path.endswith((
+        "/node_modules/@nanonets/graft/dist/bin/graft.js",
+        "/node_modules/@nanonets/graft/dist/cli.js",
+    ))
+
+
+def _graft_package(value: str) -> bool:
+    return value.casefold().split("@", 2)[:2] == ["", "nanonets/graft"]
+
+
+def _removed_operand(value: str | None) -> bool:
+    return value is None or _removed_executable(value) or _graft_package(value)
+
+
+def _argv_invokes_removed_runtime(argv: Sequence[str], *, omp_environ: Mapping[str, str] | None = None) -> bool:
+    retirement = _retirement()
+    operands = (
+        retirement._launch_operands(argv) if omp_environ is None
+        else retirement._omp_launch_operands(argv, omp_environ)
+    )
+    return any(_removed_operand(value) for value in operands)
+
+
 class _JsonLines:
     """Newline-delimited JSON-RPC client over one spawned process."""
 
@@ -1354,20 +156,10 @@ class _JsonLines:
         self._require_jsonrpc = require_jsonrpc
         self._next = 0
         self._lines: queue.Queue[bytes | None] = queue.Queue()
-        # Writes run on one dedicated thread so a stalled child (full pipe,
-        # no reader) can never block the caller past the shared deadline.
-        self._outbox: queue.Queue[
-            tuple[bytes, threading.Event, list[BaseException]] | None
-        ] = queue.Queue()
-        # Writer-completion event: starts cleared and is set exactly once, as
-        # the writer thread returns on the sentinel, so close() can
-        # distinguish "writer finished" from "writer never ran" (a stale
-        # initial set could deadlock stdin.close behind a blocked flush).
+        self._outbox: queue.Queue[tuple[bytes, threading.Event, list[BaseException]] | None] = queue.Queue()
         self._writer_done = threading.Event()
         assert proc.stdout is not None
-        self._reader = threading.Thread(
-            target=self._pump, args=(proc.stdout,), daemon=True
-        )
+        self._reader = threading.Thread(target=self._pump, args=(proc.stdout,), daemon=True)
         self._reader.start()
         self._writer = threading.Thread(target=self._drain, daemon=True)
         self._writer.start()
@@ -1410,13 +202,10 @@ class _JsonLines:
                 done.set()
 
     def _write(self, payload: Mapping[str, Any], deadline: float) -> None:
-        assert self._proc.stdin is not None
         data = json.dumps(payload, allow_nan=False).encode("utf-8") + b"\n"
         done = threading.Event()
         errors: list[BaseException] = []
         self._outbox.put((data, done, errors))
-        # The stdin write/flush shares the response deadline: a write that
-        # cannot complete in time is a timeout, never an unbounded block.
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not done.wait(remaining):
             raise _ProbeError("failed", "host-response-timeout")
@@ -1438,44 +227,36 @@ class _JsonLines:
             if not line:
                 continue
             try:
-                message = json.loads(line)
-            except ValueError:
+                message = json.loads(line, parse_float=Decimal)
+            except (ValueError, InvalidOperation):
                 continue
+            # JSON Number echoes may use a different spelling, but bool is
+            # not a Number and rounding must not turn a fractional ID into ours.
+            id_types = (int, Decimal) if type(request_id) is int else (str,)
             if (
                 not isinstance(message, dict)
-                or type(message.get("id")) not in ((int, float) if type(request_id) is int else (str,))
+                or type(message.get("id")) not in id_types
                 or message["id"] != request_id
             ):
                 continue
             if self._require_jsonrpc and message.get("jsonrpc") != "2.0":
                 raise _ProbeError("failed", "host-invalid-envelope")
             if key != "method":
-                # OMP envelope (native-proven shape {type:response, command:
-                # <request>, success:true}): only the strict successful
-                # response to THIS request is consumed; events, other
-                # commands and missing/invalid success are never evidence,
-                # and the payload is the authoritative data field only — a
-                # JSON-RPC-style result is never promoted.
-                if (
-                    message.get("type") != "response"
-                    or message.get("command") != method
-                ):
+                if message.get("type") != "response" or message.get("command") != method:
                     continue
                 if message.get("success") is not True:
                     raise _ProbeError("failed", "host-request-refused")
                 return message.get("data")
-            if message.get("error") is not None:
+            if "error" in message:
                 error = message["error"]
-                if (
-                    isinstance(error, Mapping)
-                    and type(error.get("code")) is int and error["code"] == -32601
-                    and "result" not in message
-                ):
+                if "result" in message or not isinstance(error, Mapping):
+                    raise _ProbeError("failed", "protocol-evidence-invalid")
+                if type(error.get("code")) is int and error["code"] == -32601:
                     raise _ProbeError("unsupported", "host-method-unsupported")
                 raise _ProbeError("failed", "host-request-refused")
             if message.get("success") is False:
                 raise _ProbeError("failed", "host-request-refused")
-            if "result" not in message or "error" in message:
+            if "result" not in message:
                 raise _ProbeError("failed", "protocol-evidence-invalid")
             return message["result"]
 
@@ -1486,30 +267,20 @@ class _JsonLines:
         )
 
     @staticmethod
-    def _seal(stream: Any) -> None:
-        # Close one owned handle, tolerating a missing attribute (stderr is
-        # None under DEVNULL) and a pipe already broken by the reaped child.
-        closer = getattr(stream, "close", None)
-        if closer is None:
-            return
-        try:
-            closer()
-        except (OSError, ValueError):
-            pass
+    def _close_pipe(stream: Any) -> None:
+        if stream is not None and not getattr(stream, "closed", False):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
     def close(self) -> int:
         proc = self._proc
         self._outbox.put(None)
-        # ``_writer_done`` starts cleared, is set exactly once as the writer
-        # thread returns, and the outbox is FIFO, so a set event here proves
-        # the writer finished and holds no buffer lock: only then is closing
-        # stdin (graceful EOF) safe from deadlocking behind a blocked flush.
         graceful = self._writer_done.wait(0.5)
         if graceful:
-            self._seal(getattr(proc, "stdin", None))
+            self._close_pipe(proc.stdin)
         else:
-            # A writer still blocked on a full pipe holds the buffer lock:
-            # terminate our own child first so the blocked write unblocks.
             try:
                 proc.terminate()
             except OSError:
@@ -1518,46 +289,30 @@ class _JsonLines:
             code = proc.wait(timeout=_HOST_SHUTDOWN)
         except subprocess.TimeoutExpired:
             graceful = False
-            proc.terminate()
+            try:
+                proc.kill()
+            except OSError:
+                pass
             try:
                 code = proc.wait(timeout=_HOST_SHUTDOWN)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=_HOST_SHUTDOWN)
-                except subprocess.TimeoutExpired:
-                    pass
                 code = proc.returncode if proc.returncode is not None else -1
-        # The child is reaped, so a blocked writer/reader unblocks (broken
-        # pipe / EOF) and each join finishes quickly. A stream is sealed only
-        # once its owner thread is done, so close() never waits on a buffer
-        # lock held by a live thread. Deliberate residual edge: if a
-        # descendant inherited the pipe ends and keeps a thread blocked past
-        # the bounded join, that handle is left to process-exit cleanup
-        # rather than risking a deadlock; close() then warns explicitly
-        # instead of silently claiming a complete teardown.
-        incomplete: list[str] = []
-        self._writer.join(timeout=_HOST_SHUTDOWN)
-        if self._writer.is_alive():
-            incomplete.append("writer")
-        else:
-            self._seal(getattr(proc, "stdin", None))
-        self._reader.join(timeout=_HOST_SHUTDOWN)
-        if self._reader.is_alive():
-            incomplete.append("reader")
-        else:
-            self._seal(getattr(proc, "stdout", None))
-        self._seal(getattr(proc, "stderr", None))
+        # Do not close a buffered stream while its thread holds the I/O lock.
+        incomplete = False
+        for worker, stream in ((self._writer, proc.stdin), (self._reader, proc.stdout)):
+            worker.join(timeout=_HOST_SHUTDOWN)
+            if worker.is_alive():
+                incomplete = True
+            else:
+                self._close_pipe(stream)
         if incomplete:
             warnings.warn(
-                "host probe cleanup incomplete: "
-                + "/".join(incomplete)
-                + " still blocked past the shutdown budget; owned pipe "
-                "handles are left to process-exit cleanup",
+                "host probe cleanup incomplete; I/O workers have not stopped",
                 RuntimeWarning,
                 stacklevel=2,
             )
-        return code if graceful and not incomplete else (code or -1)
+            return code or -1
+        return code if graceful else (code or -1)
 
 
 def _probe_env(base: Path, extra: Mapping[str, str]) -> dict[str, str]:
@@ -1582,93 +337,13 @@ def _probe_env(base: Path, extra: Mapping[str, str]) -> dict[str, str]:
         "NODE_DISABLE_COMPILE_CACHE": "1",
     }
     if os.name == "nt":
-        # Native Windows spawns still need the system roots for process
-        # creation and batch-shim resolution; the stripped probe env carries
-        # exactly these two, never anything else ambient.
         env["SystemRoot"] = os.environ.get("SystemRoot", r"C:\Windows")
-        env["COMSPEC"] = os.environ.get(
-            "COMSPEC", r"C:\Windows\System32\cmd.exe"
-        )
+        env["COMSPEC"] = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
     env.update(extra)
     return env
 
 
-def _mcp_handshake(argv: list[str], *, cwd: Path, fixture: Path) -> dict[str, Any]:
-    """Real MCP initialize + tools/list against the managed launch argv."""
-    try:
-        proc = _spawn(argv, env=_probe_env(fixture, {}), cwd=str(cwd))
-    except OSError:
-        raise _ProbeError("unavailable", "managed-command-unavailable") from None
-    rpc = _JsonLines(proc, _HANDSHAKE_TIMEOUT, require_jsonrpc=True)
-    try:
-        result = rpc.call(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "sbtd-upgrade-verify", "version": "1"},
-            },
-        )
-        if not isinstance(result, Mapping):
-            raise _ProbeError("failed", "protocol-evidence-invalid")
-        # This stdio client implements initialization-based revisions only.
-        if result.get("protocolVersion") not in (
-            "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25",
-        ):
-            raise _ProbeError("failed", "protocol-version-unsupported")
-        server_info = result.get("serverInfo")
-        version = server_info.get("version") if isinstance(server_info, Mapping) else None
-        rpc.notify("notifications/initialized", {})
-        listing = rpc.call("tools/list", {})
-        tools = listing.get("tools") if isinstance(listing, Mapping) else None
-        if not isinstance(tools, list):
-            raise _ProbeError("failed", "protocol-evidence-invalid")
-        if any(
-            not isinstance(tool, Mapping) or not isinstance(tool.get("name"), str)
-            for tool in tools
-        ):
-            raise _ProbeError("failed", "protocol-evidence-invalid")
-        names = sorted(tool["name"] for tool in tools)
-    finally:
-        exit_code = rpc.close()
-    if exit_code != 0:
-        raise _ProbeError("failed", "protocol-shutdown-failed")
-    return {"tools": names, "server_version": version}
-
-
-# ---------------------------------------------------------------------------
-# Codex app-server host-load adapter (protocol v2, codex-cli 0.159.x)
-# ---------------------------------------------------------------------------
-
-_CODEX_FIXTURE_CONFIG = """\
-# Isolated upgrade-probe fixture: no credentials, unreachable loopback model.
-check_for_update_on_startup = false
-model = "probe-model"
-model_provider = "probe-local"
-approval_policy = "never"
-sandbox_mode = "read-only"
-
-[features]
-plugins = false
-daemon_auto_start = false
-
-[model_providers.probe-local]
-name = "probe-local-unreachable"
-base_url = "http://127.0.0.1:9/v1"
-env_key = "CODEX_PROBE_DUMMY_API_KEY"
-wire_api = "responses"
-"""
-
-
 def _probe_fixture(prefix: str) -> tuple[Path, Path]:
-    """(holder, private fixture root) for one isolated probe.
-
-    The holder only reserves a unique name; the fixture root itself is always
-    created through ``require_private_directory(create=True)`` — the same
-    migration primitive that proves the upgrade vault — so Windows privacy is
-    established by its ACL helper at creation, never by a chmod. Descendant
-    directories inherit the proven ACL and stay plain single-level creations.
-    """
     holder = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
     try:
         return holder, require_private_directory(holder / "fixture", create=True)
@@ -1678,12 +353,6 @@ def _probe_fixture(prefix: str) -> tuple[Path, Path]:
 
 
 def _root_entries(source: Path) -> list[tuple[str, str]]:
-    """Sorted (name, kind) inventory of one directory's direct children.
-
-    Only true symlinks classify as ``link``; junctions and other reparse
-    points stay ``other`` so the unchanged nofollow primitives keep refusing
-    them. Identity never comes from DirEntry stat (known-zero inode).
-    """
     try:
         with os.scandir(source) as listing:
             children = list(listing)
@@ -1711,7 +380,6 @@ def _root_entries(source: Path) -> list[tuple[str, str]]:
 
 
 def _link_outcome(entry: Mapping[str, Any], status: str) -> dict[str, Any]:
-    """Evidence for one sealed authorization: full binding, fixed status token."""
     payload = entry["payload"]
     return {
         "authorization_id": entry["authorization_id"],
@@ -1724,29 +392,121 @@ def _link_outcome(entry: Mapping[str, Any], status: str) -> dict[str, Any]:
     }
 
 
+def _copy_windows_probe_reference(
+    source_ref: Mapping[str, Any], destination: Path, *, private_root: Path, fixture: Path,
+) -> dict[str, Any]:
+    """Keep Windows OMP projection bytes inside proven native destinations."""
+    import sbtd_migration_files as files
+    import sbtd_retirement_permissions as windows
+
+    source_path, state = files._reference(source_ref)
+    source = _canonical(source_path)
+    target = _canonical(destination)
+    if not target.parent.is_relative_to(private_root) or not private_root.is_relative_to(fixture):
+        _fail("scope-violation", "probe copy destination is outside its private fixture")
+    if target.is_relative_to(source):
+        _fail("invalid-argument", "probe copy destination overlaps its source")
+    if snapshot(source) != state:
+        _fail("state-conflict", "a selected probe copy source changed")
+
+    try:
+        with ExitStack() as stack:
+            attributes, user = stack.enter_context(files._windows_private_creation(inheritable=False))
+            trusted = stack.enter_context(files._win32_well_known_sids())
+            directories: list[int] = []
+
+            def prove(handle: int) -> None:
+                try:
+                    if files._win32_acl_private(handle, user, trusted, protected=True):
+                        return
+                except files._WIN32_FAILURES:
+                    pass
+                _fail("privacy-unproven", "a Windows probe copy destination is not proven private")
+
+            def prove_directories() -> None:
+                for handle in directories:
+                    prove(handle)
+
+            # Open with list access and omit delete sharing to hold the path.
+            for parent in reversed(target.parents):
+                handle, _ = stack.enter_context(windows._file(parent, windows._READ_DATA, share=3, directory=True))
+                if parent.is_relative_to(fixture):
+                    prove(handle)
+                    directories.append(handle)
+
+            def copy_member(entry: Path, output: Path, kind: str) -> None:
+                if kind == "directory":
+                    prove_directories()
+                    files._windows_create_private_directory(output, attributes)
+                    with windows._file(output, windows._READ_DATA, share=3, directory=True) as (handle, _):
+                        prove(handle)
+                        directories.append(handle)
+                        try:
+                            for name, member_kind in _root_entries(entry):
+                                copy_member(entry / name, output / name, member_kind)
+                            prove_directories()
+                            files._apply_metadata(entry, output)
+                        finally:
+                            directories.pop()
+                    return
+                info = _lstat(entry)
+                if kind != "file" or info is None or not stat.S_ISREG(info.st_mode) or _is_reparse(info):
+                    _fail("unsafe-path", "a probe copy source contains an unsafe entry")
+                with (
+                    files._open_windows_observed(entry, info, read_bytes=True) as (incoming, _),
+                    files._create_private_windows_file(output) as (handle, fd),
+                ):
+                    while chunk := os.read(incoming, files._CHUNK):
+                        prove_directories()
+                        prove(handle)
+                        if os.write(fd, chunk) != len(chunk):
+                            _fail("write-failed", "the private Windows probe write was incomplete")
+                    os.fsync(fd)
+                    written = os.fstat(fd)
+                with windows._file(output, windows._READ_DATA, share=3) as (handle, fd):
+                    files._require_same_observation(written, os.fstat(fd), identity_only=True)
+                    prove(handle)
+                    files._apply_metadata(entry, output)
+
+            fresh = _lstat(target) is None
+            if fresh:
+                copy_member(source, target, state["type"])
+            elif snapshot(target) != state:
+                _fail("state-conflict", "probe copy destination already holds different content")
+            else:
+                with windows._file(
+                    target, windows._READ_DATA, share=3, directory=state["type"] == "directory",
+                ) as (handle, _):
+                    prove(handle)
+                    if state["type"] == "directory":
+                        for _, kind, entry in files._tree_entries(target):
+                            with windows._file(
+                                entry, windows._READ_DATA, share=3, directory=kind == "directory",
+                            ) as (member, _):
+                                prove(member)
+            if fresh and snapshot(target) != state:
+                _fail("preservation-failed", "probe copy differs from its source state")
+            prove_directories()
+            return {"path": str(target), "state": state}
+    except FileExistsError:
+        _fail("state-conflict", "probe copy destination is occupied")
+    except OSError:
+        _fail("write-failed", "the private Windows probe copy could not be completed")
+
+
 def _copy_mixed_root(
     source: Path,
     target: Path,
+    pre: Sequence[tuple[str, str]],
     authorized: Mapping[str, Mapping[str, Any]],
     destinations: Path,
     outcomes: list[dict[str, Any]] | None,
+    copy_reference: Callable[..., dict[str, Any]] | None,
 ) -> None:
-    """Copy a Skills root whose direct-child links are precisely authorized.
-
-    Every plain child keeps the unchanged nofollow copy primitive; each
-    authorized link is materialized as a plain directory from its sealed
-    physical target, revalidated before and after its copy. The root's
-    children set and every plain child's state are re-proven after the copy,
-    so mid-copy drift refuses the fixture before any host process spawns.
-    """
     from sbtd_probe_links import _validate_live, materialize_authorized_skill
 
-    pre = _root_entries(source)
     if any(kind == "other" for _name, kind in pre):
         _fail("unsafe-path", "directory contains a link or special entry")
-    # Full preflight before any fixture byte is written: every plain child's
-    # complete state (nested links refuse here, exactly as the whole-tree
-    # scan did) and every authorized link's live bindings.
     plain: dict[str, dict[str, Any]] = {}
     payloads: dict[str, Mapping[str, Any]] = {}
     for name, kind in pre:
@@ -1758,23 +518,28 @@ def _copy_mixed_root(
         else:
             plain[name] = snapshot(child)
     try:
-        os.mkdir(target, 0o700)
+        if copy_reference is None:
+            os.mkdir(target, 0o700)
+        else:
+            from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+
+            with _windows_private_creation(inheritable=False) as (attributes, _):
+                _windows_create_private_directory(target, attributes)
     except OSError:
         _fail("write-failed", "directory copy target cannot be created")
     for name, kind in pre:
         child = source / name
         if kind == "link":
             materialize_authorized_skill(
-                payloads[name], destination=target / name, private_root=destinations
+                payloads[name], destination=target / name, private_root=destinations,
+                copy_reference=copy_reference,
             )
             if outcomes is not None:
                 outcomes.append(
-                    _link_outcome(
-                        authorized[os.path.normpath(str(child))], "materialized"
-                    )
+                    _link_outcome(authorized[os.path.normpath(str(child))], "materialized")
                 )
         else:
-            backup_reference(
+            (copy_reference or backup_reference)(
                 {"path": str(child), "state": plain[name]},
                 target / name,
                 private_root=destinations,
@@ -1783,9 +548,7 @@ def _copy_mixed_root(
         _fail("state-conflict", "a selected Skills root changed during the probe copy")
     for name, state in plain.items():
         if snapshot(source / name) != state:
-            _fail(
-                "state-conflict", "a selected Skill changed during the probe copy"
-            )
+            _fail("state-conflict", "a selected Skill changed during the probe copy")
     for payload in payloads.values():
         _validate_live(payload)
 
@@ -1796,64 +559,44 @@ def _copy_skill_roots(
     *,
     link_authorizations: Sequence[Mapping[str, Any]] | None = None,
     outcomes: list[dict[str, Any]] | None = None,
+    copy_reference: Callable[..., dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Copy verified no-link trees using the existing nofollow copy primitive.
-
-    ``destinations`` goes through ``require_private_directory(create=True)``:
-    a fresh directory is privatized by the ACL helper at creation, while a
-    pre-existing path is only ever verified and fails closed when its privacy
-    cannot be proven — it is never repaired.
-
-    Roots without direct-child links keep the byte-identical legacy path. A
-    direct-child link without a matching sealed authorization keeps the
-    default refusal (``unsafe-path``); an authorized link is materialized as
-    a plain directory from its revalidated physical target, never followed.
-    """
     destinations = require_private_directory(destinations, create=True)
     authorized: dict[str, Mapping[str, Any]] = {}
     for entry in link_authorizations or []:
         key = os.path.normpath(str(entry["payload"]["skill_path"]))
         if key in authorized:
-            _fail(
-                "authorization-conflict",
-                "duplicate link authorizations for one Skill path",
-            )
+            _fail("authorization-conflict", "duplicate link authorizations for one Skill path")
         authorized[key] = entry
     from sbtd_probe_links import _validate_live
 
     copies: list[str] = []
     for index, root in enumerate(roots):
         source = _canonical(Path(root))
-        # A supplied authorization is a binding, not an optional hint. Prove it
-        # even if its link disappeared or was replaced by a plain directory.
         for entry in authorized.values():
             if Path(entry["payload"]["skill_path"]).parent == source:
                 _validate_live(entry["payload"])
         info = _lstat(source)
         if info is None:
-            continue
+            _fail("skills-root-missing", "a selected Skills root is absent")
         if _is_reparse(info) or not stat.S_ISDIR(info.st_mode):
             _fail("unsafe-path", "a selected Skills root is not a safe directory")
         target = destinations / str(index)
-        linked = [name for name, kind in _root_entries(source) if kind == "link"]
+        entries = _root_entries(source)
+        linked = [name for name, kind in entries if kind == "link"]
         if not linked:
             state = snapshot(source)
             if state["type"] == "absent":
-                continue
+                _fail("state-conflict", "a selected Skills root disappeared during the probe copy")
             if state["type"] != "directory":
                 _fail("unsafe-path", "a selected Skills root is not a safe directory")
-            backup_reference(
+            (copy_reference or backup_reference)(
                 {"path": str(source), "state": state}, target, private_root=destinations
             )
         else:
-            if any(
-                os.path.normpath(str(source / name)) not in authorized for name in linked
-            ):
-                _fail(
-                    "unsafe-path",
-                    "a selected Skills root contains an unauthorized link",
-                )
-            _copy_mixed_root(source, target, authorized, destinations, outcomes)
+            if any(os.path.normpath(str(source / name)) not in authorized for name in linked):
+                _fail("unsafe-path", "a selected Skills root contains an unauthorized link")
+            _copy_mixed_root(source, target, entries, authorized, destinations, outcomes, copy_reference)
         copies.append(str(target))
     return copies
 
@@ -1876,132 +619,1452 @@ def _expected_skill_names(roots: Sequence[str], *, required: Sequence[str] = ())
     return sorted(names)
 
 
-def _link_evidence(
-    entries: Sequence[Mapping[str, Any]] | None,
-    outcomes: list[dict[str, Any]],
-) -> list[dict[str, Any]] | None:
-    """Return only fully consumed authorizations; stale bindings never degrade."""
-    if entries is None:
-        return None
-    used = {outcome["authorization_id"] for outcome in outcomes}
-    if used != {entry["authorization_id"] for entry in entries}:
-        _fail("authorization-mismatch", "a supplied link authorization was not consumed")
-    evidence = list(outcomes)
-    evidence.sort(key=lambda outcome: outcome["skill_path"])
-    return evidence
+
+def _fail(code: str, message: str) -> Any:
+    raise ContractError(code, message)
 
 
-def _probe_codex(
-    executable: str,
-    host: Mapping[str, Any],
-    bindings: Sequence[Mapping[str, Any]],
-    proven_root: Path | None,
-    *,
-    link_authorizations: Sequence[Mapping[str, Any]] | None = None,
-) -> dict[str, Any]:
-    from sbtd_codex_wiring import codex_mcp_candidate
+def _is_abs(value: Any) -> bool:
+    return isinstance(value, str) and os.path.isabs(value) and "\0" not in value
 
-    if proven_root is None:
-        raise _ProbeError("unavailable", "no-proven-project-root")
-    holder, fixture = _probe_fixture("sbtd-upgrade-codex-")
+
+def _string_list(value: Any, label: str) -> list[str]:
+    if not isinstance(value, list) or any(not _is_abs(item) for item in value):
+        _fail("scope-conflict", f"scope {label} must be absolute path strings")
+    return list(value)
+
+
+def _posix_shell_path(value: str) -> str:
+    """Git Bash form of a native path. A drive-letter colon splits POSIX PATH."""
+    if value.startswith(("\\\\", "//")):
+        return value.replace("\\", "/")
+    if len(value) >= 2 and value[0].isalpha() and value[1] == ":":
+        tail = value[2:].replace("\\", "/").lstrip("/").rstrip("/")
+        drive = value[0].lower()
+        return f"/{drive}/{tail}" if tail else f"/{drive}"
+    return value
+
+
+def _validate_bin(value: Any, shell: str = "") -> None:
+    if (
+        not isinstance(value, str)
+        or not os.path.isabs(value)
+        or any(char in value for char in ("\0", "\n", "\r"))
+    ):
+        _fail("invalid-argument", "a managed PATH entry needs a clean absolute bin")
+    if os.name == "nt":
+        if shell == "powershell" and ";" in value:
+            _fail("unsafe-path", "the managed PATH entry cannot be represented in a PowerShell PATH")
+        if shell in {"bash", "zsh"} and ":" in _posix_shell_path(value):
+            _fail("unsafe-path", "the managed PATH entry cannot be represented in a POSIX shell PATH")
+    elif ":" in value:
+        _fail("unsafe-path", "the managed PATH entry cannot be represented in a POSIX PATH")
+
+
+
+def _canonical_host_scope(scope: dict[str, Any]) -> dict[str, Any]:
+    """Normalize decisions but retain the selected spelling for historical receipt IDs."""
+    raw = scope["hosts"]
+    hosts = _scope_hosts(scope)
+    aliases = {
+        declared["config"]: host["config"]
+        for declared, host in zip(raw, hosts, strict=True)
+        if declared["config"] != host["config"]
+    }
+    if not aliases:
+        return scope
+    decisions: dict[str, str] = {}
+    for target, decision in _scope_decisions(scope).items():
+        target = aliases.get(target, target)
+        if decisions.setdefault(target, decision) != decision:
+            _fail("decision-conflict", "different decisions name one selected host config")
+    return {**scope, "decisions": decisions}
+
+
+def _scope_hosts(
+    scope: Mapping[str, Any], *, completed_targets: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    from sbtd_upgrade_inventory import normalize_host_platform
+
+    raw = scope.get("hosts") or []
+    if not isinstance(raw, list):
+        _fail("scope-conflict", "scope hosts must be a list")
+    top_roots = {os.path.normpath(item) for item in scope.get("skills_roots") or []}
+    hosts: list[dict[str, Any]] = []
+    ids: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            _fail("scope-conflict", "a scope host entry is malformed")
+        host_id = entry.get("id")
+        platform = entry.get("platform")
+        config_home = entry.get("config_home")
+        config = entry.get("config")
+        if (
+            not isinstance(host_id, str)
+            or not host_id
+            or host_id in ids
+            or not isinstance(platform, str)
+            or not platform
+            or not _is_abs(config_home)
+            or not _is_abs(config)
+        ):
+            _fail("scope-conflict", "a scope host identity or config path is invalid")
+        platform = normalize_host_platform(platform)
+        ids.add(host_id)
+        home_path = Path(config_home)
+        config_path = Path(config)
+        if platform != "codex" and relative_to_directory(config_path, home_path) is None:
+            _fail("scope-conflict", "a scope host config must live inside its config_home")
+        config_aliases: list[str] = []
+        if platform in _SUPPORTED:
+            canonical_config = (
+                home_path / "config.toml" if platform == "codex" else config_path.with_name("mcp.json")
+            )
+            canonical_text = str(canonical_config)
+            if config != canonical_text:
+                if _same_file_entry(config_path, canonical_config):
+                    config_aliases.append(config)
+                elif not (
+                    (
+                        alias_spelling(config_path) == alias_spelling(canonical_config)
+                        and same_directory(config_path, canonical_config)
+                    )
+                    or (
+                        # The sealed selection proved the basename alias before removal.
+                        canonical_text in completed_targets
+                        and alias_spelling(Path(config_path.name)) == alias_spelling(Path(canonical_config.name))
+                        and same_directory(config_path.parent, canonical_config.parent)
+                        and all(_lstat(_canonical(path)) is None for path in (config_path, canonical_config))
+                    )
+                ):
+                    _fail(
+                        "scope-conflict",
+                        "Codex config must be config_home/config.toml" if platform == "codex"
+                        else "OMP config must be the selected agent's mcp.json",
+                    )
+            config = canonical_text
+        skills_roots = _string_list(entry.get("skills_roots") or [], "host skills_roots")
+        if any(os.path.normpath(item) not in top_roots for item in skills_roots):
+            _fail("scope-conflict", "a scope host skills root is not a selected top-level root")
+        runtime = entry.get("runtime")
+        if not isinstance(runtime, Mapping) or set(runtime) != {"python", "node", "cli"}:
+            _fail("scope-conflict", "a scope host runtime must name python/node/cli")
+        executable = entry.get("executable")
+        if executable is not None and not _is_abs(executable):
+            _fail("scope-conflict", "a scope host executable must be absolute")
+        onboard_root = entry.get("onboard_root")
+        if onboard_root is not None and not _is_abs(onboard_root):
+            _fail("scope-conflict", "a scope host onboard_root must be absolute")
+        hosts.append(
+            {
+                "id": host_id,
+                "platform": platform,
+                "config_home": config_home,
+                "config": config,
+                "config_aliases": config_aliases,
+                "skills_roots": skills_roots,
+                "runtime": {key: runtime.get(key) for key in ("python", "node", "cli")},
+                "project_roots": _string_list(entry.get("project_roots") or [], "host project_roots"),
+                "executable": executable,
+                "onboard_root": onboard_root,
+            }
+        )
+    return hosts
+
+
+def _scope_shell_profiles(scope: Mapping[str, Any]) -> list[dict[str, str]]:
+    raw = scope.get("shell_profiles") or []
+    if not isinstance(raw, list):
+        _fail("scope-conflict", "scope shell_profiles must be a list")
+    profiles: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            _fail("scope-conflict", "a scope shell profile entry is malformed")
+        path, shell, bin_dir = entry.get("path"), entry.get("shell"), entry.get("bin")
+        if not _is_abs(path) or path in seen:
+            _fail("scope-conflict", "scope shell profile paths must be unique absolutes")
+        if shell not in _SHELLS:
+            _fail("scope-conflict", "scope shell profiles are limited to bash/zsh/powershell")
+        _validate_bin(bin_dir, shell)
+        seen.add(path)
+        profiles.append({"path": path, "shell": shell, "bin": bin_dir})
+    return profiles
+
+
+def _scope_decisions(scope: Mapping[str, Any]) -> dict[str, str]:
+    raw = scope.get("decisions") or {}
+    if not isinstance(raw, Mapping):
+        _fail("scope-conflict", "scope decisions must be a mapping")
+    decisions: dict[str, str] = {}
+    for target, decision in raw.items():
+        if not _is_abs(target) or decision not in {"replace", "preserve"}:
+            _fail("scope-conflict", "a scope decision entry is malformed")
+        decisions[target] = decision
+    return decisions
+
+
+def _package_root(package_root: Path | str | None) -> Path:
+    root = Path(package_root) if package_root is not None else Path(__file__).resolve().parents[1]
+    if not root.is_absolute():
+        _fail("invalid-argument", "the package root must be absolute")
+    return root
+
+
+def _retirement():
     try:
-        require_private_directory(fixture / "home", create=True)
-        codex_home = fixture / "codex-home"
-        require_private_directory(codex_home, create=True)
-        config = codex_mcp_candidate(_CODEX_FIXTURE_CONFIG.encode("utf-8"), bindings)
-        quoted = json.dumps(str(proven_root))
-        # Keep the real cwd for Graft, but never load its project-local config.
-        config += f'\n[projects.{quoted}]\ntrust_level = "untrusted"\n'.encode()
-        (codex_home / "config.toml").write_bytes(config)
-        outcomes: list[dict[str, Any]] = []
-        copies = _copy_skill_roots(
-            host["skills_roots"],
-            fixture / "skills-roots",
-            link_authorizations=link_authorizations,
-            outcomes=outcomes,
+        return importlib.import_module("sbtd_retirement")
+    except ImportError as error:
+        raise ContractError(
+            "retirement-unavailable", "the retirement module is not importable"
+        ) from error
+
+
+def _protected_history(path: str, projects: Sequence[str]) -> bool:
+    return any(path_contains(Path(path), Path(root) / name) for root in projects for name in HISTORY_DIRS)
+
+
+def _regular_or_absent(path: str, *, directory_faults: set[str] | None = None) -> str:
+    """Inspect only the path chain; verification can report a wrong-type directory."""
+    info = _lstat(_canonical(Path(path)))
+    if info is None:
+        return "absent"
+    if directory_faults is not None and stat.S_ISDIR(info.st_mode):
+        directory_faults.add(path)
+        return "directory"
+    if not stat.S_ISREG(info.st_mode):
+        _fail("unsafe-path", "a selected path is not a regular file")
+    return "file"
+
+
+def _directory_or_absent(path: str) -> str:
+    info = _lstat(_canonical(Path(path)))
+    if info is None:
+        return "absent"
+    if not stat.S_ISDIR(info.st_mode):
+        _fail("unsafe-path", "a selected project root is not a directory")
+    return "directory"
+
+
+def _omp_settings_file(path: Path, inputs: set[str]) -> dict[str, Any] | None:
+    from sbtd_omp_sources import _strict_json, _yaml_settings
+
+    if _regular_or_absent(str(path)) == "absent":
+        return None
+    raw = read_file(path)
+    inputs.add(str(path))
+    if path.suffix != ".json":
+        return _yaml_settings(raw)
+    settings = _strict_json(raw, "OMP settings")
+    if not isinstance(settings, dict):
+        _fail("invalid-config", "OMP settings must be an object")
+    return settings
+
+
+def _omp_provider_policy(*layers: Mapping[str, Any]) -> tuple[dict[str, set[str]], bool]:
+    enabled_projects = True
+    switches = {"enabled": set(), "disabled": set(), "disabled_extensions": set()}
+    for layer in layers:
+        for name, key in (
+            ("enabledProviders", "enabled"), ("disabledProviders", "disabled"),
+            ("disabledExtensions", "disabled_extensions"),
+        ):
+            if name not in layer:
+                continue
+            values = layer[name]
+            if values is None:
+                values = []
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                _fail("invalid-config", "OMP provider settings cannot be safely analyzed")
+            switches[key] = set(values)
+        mcp = layer.get("mcp", {})
+        if isinstance(mcp, Mapping) and "enableProjectConfig" in mcp:
+            value = mcp["enableProjectConfig"]
+            if value is not None and type(value) is not bool:
+                _fail("invalid-config", "OMP project MCP switch must be a boolean")
+            enabled_projects = value is not False
+    return switches, enabled_projects
+
+
+def _omp_project_policy(
+    base: Mapping[str, Any], project: Path, home: Path | None, inputs: set[str],
+    *, include_cursor_settings: bool = False,
+) -> tuple[dict[str, set[str]], bool]:
+    # The native settings provider skips its project layer at HOME. Project
+    # config.yml overrides the legacy settings.json, not the agent config.yaml.
+    native = [] if home is not None and same_directory(project, home) else [
+        _omp_settings_file(project / ".omp" / name, inputs) or {}
+        for name in ("settings.json", "config.yml")
+    ]
+    claude = _omp_settings_file(project / ".claude" / "settings.json", inputs) or {}
+    # Cursor's settings have lower discovery priority than native and Claude.
+    cursor = (_omp_settings_file(project / ".cursor" / "settings.json", inputs) or {}) if include_cursor_settings else {}
+    switches, enabled_projects = _omp_provider_policy(base, *native, claude, cursor)
+    disabled = switches["disabled"]
+    if disabled & {"native", "claude", "cursor"}:
+        # OMP filters disabled settings providers after resolving their switches.
+        switches, enabled_projects = _omp_provider_policy(
+            base, *([] if "native" in disabled else native),
+            {} if "claude" in disabled else claude,
+            {} if "cursor" in disabled else cursor,
         )
-        link_evidence = _link_evidence(link_authorizations, outcomes)
-        expected = _expected_skill_names(
-            copies, required=[entry["payload"]["skill_name"] for entry in link_authorizations or []]
-        )
-        env = _probe_env(fixture, {"CODEX_HOME": str(codex_home), "CODEX_PROBE_DUMMY_API_KEY": "dummy"})
+        switches["disabled"] = disabled
+    return switches, enabled_projects
+
+
+def _claude_registration_paths(
+    primary: Path, fallback: Path, directory_faults: set[str] | None, *, watched: set[str] | None = None,
+) -> list[Path]:
+    """OMP uses the first Claude file with a nonempty server map."""
+    paths = []
+    for path in (primary, fallback):
+        if watched is not None:
+            watched.add(str(path))
+        kind = _regular_or_absent(str(path), directory_faults=directory_faults)
+        if kind == "absent":
+            continue
+        paths.append(path)
+        if kind == "directory":
+            break
+        raw = read_file(path)
+        retirement = _retirement()
+        if retirement._servers(retirement._json_document(raw, omp=True), omp=True):
+            break
+    return paths
+
+
+def _has_live_launcher(paths: Sequence[str]) -> bool:
+    for path in paths:
         try:
-            proc = _spawn(
-                [executable, "app-server", "--listen", "stdio://"],
-                env=env,
-                cwd=str(fixture),
-            )
+            Path(path).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError:
-            raise _ProbeError("unavailable", "host-cli-unavailable") from None
-        rpc = _JsonLines(proc, _HOST_TIMEOUT)
+            _fail("scope-conflict", "the selected legacy launcher cannot be inspected")
+        return True
+    return False
+
+
+def _omp_scope_context(
+    host: Mapping[str, Any], *, environ: Mapping[str, str] | None = None, for_probe: bool = False,
+) -> tuple[Path | None, Mapping[str, str]]:
+    from sbtd_cleanup_legacy import _home
+    from sbtd_omp_sources import _checked_profile, active_omp_paths, omp_config_root
+    config_home, target = Path(host["config_home"]), Path(host["config"])
+    environ = os.environ if environ is None else environ
+    home = _home(environ)
+    root = omp_config_root(home, environ)
+    raw_override = environ.get("PI_CODING_AGENT_DIR", "")
+    override = Path(os.path.abspath(raw_override)) / "mcp.json" if raw_override.strip() else None
+    target_parts, root_parts = target.parts, root.parts
+    if target_parts[:len(root_parts)] == root_parts:
+        parts = target_parts[len(root_parts):] or None
+    else:
+        parts = None
         try:
-            rpc.call(
-                "initialize",
-                {
-                    "clientInfo": {"name": "sbtd-upgrade-verify", "version": "1.0.0"},
-                    "capabilities": {"experimentalApi": True},
-                },
-            )
-            rpc.notify("initialized", {})
-            thread = rpc.call(
-                "thread/start", {"ephemeral": True, "cwd": str(proven_root)}
-            )
-            thread_id = None
-            if isinstance(thread, Mapping):
-                node = thread.get("thread")
-                if isinstance(node, Mapping):
-                    thread_id = node.get("id")
-                thread_id = thread_id or thread.get("threadId")
-            if not isinstance(thread_id, str):
-                raise _ProbeError("failed", "host-thread-unavailable")
-            rpc.call("config/mcpServer/reload", {})
-            status = rpc.call(
-                "mcpServerStatus/list",
-                {"threadId": thread_id, "serverName": _GLOBAL_SERVER, "detail": "full"},
-            )
-            server = _find_server_status(status)
-            if copies:
-                rpc.call("skills/extraRoots/set", {"extraRoots": copies})
-            skills = rpc.call(
-                "skills/list", {"cwds": [str(proven_root)], "forceReload": True}
-            )
-            found_skills, skill_errors = _parse_skills(skills, copies)
-            skill_evidence: dict[str, Any] = {
-                "expected": expected,
-                "found": found_skills,
-                "errors": skill_errors,
-            }
-            if link_evidence is not None:
-                skill_evidence["link_authorizations"] = link_evidence
-            return {
-                "reload": "ok",
-                "server": server,
-                "skills": skill_evidence,
-                "exit": rpc.close(),
-            }
-        except _ProbeError:
-            rpc.close()
-            raise
-    finally:
-        shutil.rmtree(holder, ignore_errors=True)
+            identity = _directory_identity(root)
+        except ContractError as error:
+            if error.code not in {"unsafe-path", "read-failed"}:
+                raise
+            # The ambient alias candidate is optional, but the selected path is not.
+            _canonical(target)
+            if error.code == "unsafe-path":
+                override = None
+        else:
+            if identity is not None:
+                for parent in target.parents:
+                    if _directory_identity(parent) == identity:
+                        parts = target_parts[len(parent.parts):]
+                        break
+    # An explicit native profile must not consult another profile or an ambient override.
+    if parts is not None and len(parts) == 4 and parts[-1] == "mcp.json":
+        expected_dirs = ("profiles", "agent")
+        actual_dirs = (parts[0].casefold(), parts[2].casefold())
+        if actual_dirs == expected_dirs:
+            try:
+                profile = _checked_profile(parts[1].lower())
+            except ContractError:
+                return None, {}
+            if profile is not None and _same_file_entry(target, root / "profiles" / profile / "agent/mcp.json"):
+                return home, {**environ, "OMP_PROFILE": profile, "PI_CODING_AGENT_DIR": ""}
+            return None, {}
+    if override is not None and alias_spelling(target) == alias_spelling(override):
+        try:
+            active = active_omp_paths(home=home, environ=environ)
+            if _same_file_entry(target, active["target"]):
+                return home, environ
+        except ContractError:
+            return None, {}
+    if parts is not None and len(parts) == 2 and _same_file_entry(target, root / "agent/mcp.json"):
+        return home, {**environ, "OMP_PROFILE": "", "PI_CODING_AGENT_DIR": ""}
+    # Reproduce rc.2's explicit custom domain for the isolated probe only.
+    # Do not carry ambient overrides into this account.
+    if for_probe and config_home.name.casefold() != ".omp":
+        home = config_home.parent
+        explicit = {"PI_CONFIG_DIR": config_home.name}
+        parts = tuple(part.lower() for part in relative_to_directory(target, config_home) or ())
+        if len(parts) == 4 and parts[0] == "profiles" and parts[2:] == ("agent", "mcp.json"):
+            explicit["OMP_PROFILE"] = parts[1]
+        elif parts != ("agent", "mcp.json"):
+            return None, {}
+        _canonical(target)
+        try:
+            selected = active_omp_paths(home=home, environ=explicit)["target"]
+            assert isinstance(selected, Path)
+            if _same_file_entry(target, selected):
+                return home, explicit
+        except ContractError:
+            return None, {}
+        return None, {}
+    # A different explicitly selected account supports the conventional layout
+    # only. Never apply caller overrides to it or guess a custom root's HOME.
+    physical_target = _canonical(target).resolve()
+    parts = relative_to_directory(physical_target, config_home)
+    if config_home.name.casefold() == ".omp" and parts and parts[-1] == "mcp.json":
+        parent = tuple(part.casefold() for part in parts[:-1])
+        if parent == ("agent",) and _same_file_entry(target, config_home / "agent/mcp.json"):
+            return config_home.parent, {}
+        if len(parent) == 3 and parent[0] == "profiles" and parent[2] == "agent":
+            try:
+                profile = _checked_profile(parent[1])
+            except ContractError:
+                return None, {}
+            if profile and _same_file_entry(target, config_home / "profiles" / profile / "agent/mcp.json"):
+                return config_home.parent, {"OMP_PROFILE": profile}
+    return None, {}
 
 
-def _find_server_status(payload: Any) -> dict[str, Any]:
-    entries = payload.get("data") if isinstance(payload, Mapping) else None
-    if not isinstance(entries, list):
-        raise _ProbeError("failed", "protocol-evidence-invalid")
-    for entry in entries:
-        if isinstance(entry, Mapping) and entry.get("name") == _GLOBAL_SERVER:
-            tools = entry.get("tools")
-            names = sorted(tools) if isinstance(tools, Mapping) else []
-            info = entry.get("serverInfo")
-            return {
-                "status": entry.get("runtimeStatus"),
-                "tools": names,
-                "server_version": info.get("version") if isinstance(info, Mapping) else None,
-                "tools_error": entry.get("toolsError") is not None,
+def _omp_observation_context(
+    host: Mapping[str, Any], receipt_domains: Sequence[Mapping[str, Any]], environ: Mapping[str, str],
+    *, replacing_launcher: bool = False,
+) -> tuple[Path | None, Mapping[str, str]]:
+    from sbtd_cleanup_legacy import _home
+    from sbtd_launcher_retirement import launcher_domain_context, retirement_source_context
+
+    target = Path(host["config"])
+    for domain in receipt_domains:
+        if domain["host"] == "omp" and any(
+            row["role"] == "omp-mcp" and _same_file_entry(Path(row["path"]), target) for row in domain["configs"]
+        ):
+            home, sealed = launcher_domain_context(domain, environ)
+            if replacing_launcher:
+                current_home, current = _omp_scope_context(host, environ=environ)
+                # A receipt can supply another account's otherwise unknown context.
+                # It cannot hide a conflicting or now-unproven current selection.
+                if current_home is not None or same_directory(home, _home(environ)):
+                    if current_home is None or retirement_source_context("omp", current_home, current) != sealed:
+                        _fail("launcher-scope-unproven", "the selected upgrade OMP context differs from its retirement receipt")
+            return home, sealed
+    return _omp_scope_context(host, environ=environ)
+
+
+def upgrade_launcher_observation_domains(
+    pairs: Sequence[Sequence[str]], *, environ: Mapping[str, str],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Pin explicit receipt scopes without requiring their retirements to remain live."""
+    from sbtd_launcher_retirement import _read_pair
+
+    domains = {}
+    for pair in pairs:
+        scope, _, _, plan_ref, receipt_ref = _read_pair(pair, environ)
+        domains[pair[0], pair[1]] = {**scope, "plan_ref": plan_ref, "receipt_ref": receipt_ref}
+    return domains
+
+
+def selected_upgrade_launcher_domains(
+    hosts: Sequence[Mapping[str, Any]], receipt_domains: Sequence[Mapping[str, Any]], *, environ: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Project explicitly selected host contexts for withdrawal, never for probing."""
+    from sbtd_launcher_retirement import retirement_source_context
+
+    selected = []
+    for host in hosts:
+        platform = host["platform"]
+        if platform not in _SUPPORTED:
+            continue
+        config = Path(host["config"])
+        domain = {
+            "host": platform, "configs": [{"role": f"{platform}-mcp", "path": str(config)}],
+            "projects": host["project_roots"],
+        }
+        if platform == "codex":
+            domain["configs"].append({"role": "codex-hooks", "path": str(config.with_name("hooks.json"))})
+        else:
+            home, context = _omp_observation_context(host, receipt_domains, environ, replacing_launcher=True)
+            if home is None:
+                _fail("launcher-scope-unproven", "the selected upgrade OMP account is not proven")
+            domain["context"] = retirement_source_context("omp", home, context)
+        selected.append(domain)
+    return selected
+
+
+def _read_only_scope_hosts(
+    scope: Mapping[str, Any], completed_targets: Sequence[str],
+    faults: dict[str, tuple[str, str]],
+) -> list[dict[str, Any]]:
+    result = []
+    ids = set()
+    for entry in scope.get("hosts", []):
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("id"), str) or entry["id"] in ids:
+            _fail("scope-conflict", "a scope host entry is malformed or duplicated")
+        ids.add(entry["id"])
+        config = entry.get("config")
+        if not _is_abs(config):
+            _fail("scope-conflict", "a scope host config path is invalid")
+        try:
+            result.extend(_scope_hosts({**scope, "hosts": [entry]}, completed_targets=completed_targets))
+        except (ContractError, OSError) as error:
+            faults[entry["id"]] = (config, error.code if isinstance(error, ContractError) else "read-failed")
+    return result
+
+
+def _require_static_omp_session(
+    target: Path, projects: Sequence[Path], home: Path, environ: Mapping[str, str],
+) -> tuple[Path, str | None]:
+    """Prove the selected MCP domain without opening dotenv inputs."""
+    from sbtd_launcher_retirement import require_fixed_omp_agent_directory
+    from sbtd_omp_sources import active_omp_paths, omp_config_root
+
+    if environ.get("PI_CONFIG_FILES"):
+        _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
+    require_fixed_omp_agent_directory(environ)
+    active = active_omp_paths(home=home, environ=environ)
+    active_target = active["target"]
+    assert isinstance(active_target, Path)
+    if not _same_file_entry(target, active_target):
+        _fail("scope-conflict", "the effective OMP MCP target is not proven")
+    config_root = active["config_root"]
+    assert isinstance(config_root, Path)
+
+    # OMP refreshes its directories after loading dotenv. Check only entry
+    # presence; neither dotenv contents nor destinations are trusted evidence.
+    mode = environ.get("NODE_ENV") or "development"
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", mode):
+        _fail("invalid-config", "OMP dotenv sources cannot be safely analyzed")
+    global_roots = (home, omp_config_root(home, environ), config_root, target.parent)
+    project_names = (".env", ".env.local", *(
+        f".env.{suffix}{local}"
+        for suffix in dict.fromkeys((mode, "development", "production", "test"))
+        for local in ("", ".local")
+    ))
+    if any(
+        _lstat(_canonical(Path(root)) / ".env") is not None
+        for root in dict.fromkeys(map(str, global_roots))
+    ) or any(
+        _lstat(root / name) is not None for root in map(_canonical, projects) for name in project_names
+    ):
+        _fail("invalid-config", "OMP dotenv sources cannot be safely analyzed")
+    profile = active["profile"]
+    assert profile is None or isinstance(profile, str)
+    return config_root, profile
+
+
+def _omp_plugin_root_for_replacement(
+    target: Path, projects: Sequence[Path], home: Path, environ: Mapping[str, str],
+) -> Path:
+    config_root, profile = _require_static_omp_session(target, projects, home, environ)
+
+    xdg = environ.get("XDG_DATA_HOME")
+    if os.name == "posix" and xdg:
+        if not _is_abs(xdg):
+            _fail("invalid-config", "OMP plugin sources cannot be safely analyzed")
+        xdg_root = Path(xdg) / "omp"
+        if profile is not None:
+            xdg_root /= Path("profiles") / profile
+        if _directory_or_absent(str(xdg_root)) == "directory" and _same_file_entry(
+            target, config_root / "agent" / "mcp.json",
+        ):
+            return xdg_root
+    return config_root
+
+
+def _claude_override_directories(
+    home: Path, override: str, project: Path | None, *, require_cwd: bool,
+) -> tuple[Path, ...]:
+    directory = Path(override)
+    if directory.is_absolute():
+        return (directory,)
+    if directory.anchor:
+        _fail("invalid-config", "a Claude override cannot name a drive-relative path")
+    released = ()
+    if override.startswith("~"):
+        # rc.2 expands ~ under the selected account. Native OMP resolves the
+        # same spelling literally relative to each selected session cwd.
+        relative = Path(*directory.parts[1:])
+        if directory.parts[0] != "~" or relative.anchor or ".." in relative.parts:
+            _fail("invalid-config", "a Claude home override must stay in its selected account")
+        released = (home / relative,)
+    if project is None:
+        if require_cwd:
+            _fail("invalid-config", "a relative Claude config override needs a selected project")
+        return released
+    native = Path(os.path.normpath(project / directory))
+    if native.parts[:len(project.parts)] != project.parts:
+        _fail("invalid-config", "a relative Claude config override leaves its selected project")
+    return (*released, native) if native not in released else released
+
+
+def _guard_omp_plugin_registries(
+    project: Path | None, plugin_root: Path, home: Path, environ: Mapping[str, str],
+    switches: Mapping[str, set[str]], *, enabled_projects: bool,
+) -> None:
+    from sbtd_omp_sources import _user_enabled, _workspace_plugin_anchor, omp_config_root
+
+    disabled = switches["disabled"]
+    legacy = "claude-plugins" not in disabled
+    portable = "agent-plugins" not in disabled
+    if not legacy and not portable:
+        return
+    registry = Path("plugins") / "installed_plugins.json"
+    candidates = {plugin_root / registry}
+    if portable or any(_user_enabled(name, switches, environ) for name in ("claude", "claude-plugins")):
+        override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        directories = (
+            _claude_override_directories(home, override, project, require_cwd=not enabled_projects)
+            if override else (home / ".claude",)
+        )
+        candidates.update(directory / registry for directory in directories)
+    if project is not None and enabled_projects:
+        anchor = _workspace_plugin_anchor(project, environ.get("PI_CONFIG_DIR") or ".omp")
+        if anchor is not None:
+            config_dir = omp_config_root(anchor, environ)
+            if config_dir.is_relative_to(anchor):
+                candidates.add(config_dir / registry)
+    if any(_lstat(_canonical(path.parent) / path.name) is not None for path in sorted(candidates)):
+        _fail("invalid-config", "OMP plugin MCP sources cannot be safely analyzed")
+
+
+def _registration_observations(
+    platform: str,
+    omp_target: Path | None,
+    projects: Sequence[Path],
+    *,
+    home: Path | None,
+    environ: Mapping[str, str],
+    replacing_launcher: bool = False,
+    directory_faults: set[str] | None = None,
+    for_probe: bool = False,
+    allow_unknown_omp_settings: bool = False,
+    watch_missing: bool = False,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Observe selected projects and the selected agent's user-provider scope."""
+    # Setup guards also reserve selected names while an original is held aside.
+    paths: set[str] = set()
+    # Windows Path equality folds case even in case-sensitive directories.
+    registrations: dict[str, dict[str, Any]] = {}
+    disabled_extensions: set[str] = set()
+
+    def add(path: Path, role: str, cwd: Path | None, *, local: bool = False, provider: str = "") -> None:
+        key = str(path)
+        if watch_missing:
+            paths.add(key)
+        row = registrations.setdefault(key, {
+            "role": role, "path": key, **({"project_local": True} if local else {}),
+        })
+        if platform == "omp":
+            if for_probe:
+                # A registration is active if any selected session can use it.
+                row.setdefault("probe_disabled_extensions", disabled_extensions.copy()).intersection_update(disabled_extensions)
+            cwds = row.setdefault(f"omp_{provider}_cwds" if provider else "omp_cwds", [])
+        else:
+            cwds = row.setdefault("codex_cwds", [])
+        if cwd is not None and str(cwd) not in cwds:
+            cwds.append(str(cwd))
+
+    if platform == "codex":
+        for project in projects:
+            add(project / ".codex" / "config.toml", "codex-mcp", project, local=True)
+            add(project / ".codex" / "hooks.json", "codex-hooks", project, local=True)
+    else:
+        from sbtd_omp_sources import _user_enabled
+
+        if omp_target is None:
+            _fail("scope-conflict", "OMP observation requires the selected agent directory")
+        plugin_root = None
+        if replacing_launcher:
+            if home is None or not home.is_absolute():
+                _fail("scope-conflict", "the effective OMP account HOME is not proven")
+            plugin_root = _omp_plugin_root_for_replacement(omp_target, projects, home, environ)
+        base: dict[str, Any] | None = {}
+        try:
+            for name in ("config.yml", "config.yaml", "settings.json"):
+                settings = _omp_settings_file(omp_target.with_name(name), paths)
+                if settings is not None:
+                    base = settings
+                    break
+        except (ContractError, OSError):
+            if not allow_unknown_omp_settings:
+                raise
+            base = None
+        claude_sources: dict[tuple[str, str], list[Path]] = {}
+
+        def add_claude(primary: Path, fallback: Path, cwd: Path | None, *, local: bool = False) -> None:
+            pair = str(primary), str(fallback)
+            if pair not in claude_sources:
+                claude_sources[pair] = _claude_registration_paths(
+                    primary, fallback, directory_faults, watched=paths if watch_missing else None,
+                )
+            for path in claude_sources[pair]:
+                add(path, "omp-mcp", cwd, local=local, provider="claude")
+
+        # Project overrides cannot deactivate the selected agent's global view.
+        for project in (None, *projects):
+            policy = None
+            if base is not None:
+                try:
+                    policy = (
+                        _omp_project_policy(base, project, home, paths, include_cursor_settings=replacing_launcher or for_probe)
+                        if project is not None
+                        else _omp_provider_policy(base)
+                    )
+                except (ContractError, OSError):
+                    if not allow_unknown_omp_settings:
+                        raise
+            if policy is None:
+                # An opaque policy cannot exclude dependencies in known sources.
+                policy = _omp_provider_policy({"enabledProviders": ["*"]})
+            switches, enabled_projects = policy
+            disabled = switches["disabled"]
+            disabled_extensions = switches["disabled_extensions"]
+            if for_probe and home is None and any(
+                _user_enabled(name, switches, environ) for name in ("codex", "claude", "cursor", "gemini")
+            ):
+                _fail("scope-conflict", "the enabled inherited OMP account HOME is not proven")
+            if plugin_root is not None:
+                assert home is not None
+                _guard_omp_plugin_registries(
+                    project, plugin_root, home, environ, switches,
+                    enabled_projects=enabled_projects if project is not None else bool(projects),
+                )
+            if "native" not in disabled:
+                if for_probe:
+                    add(omp_target, "omp-mcp", project)
+                add(omp_target.with_name(".mcp.json"), "omp-mcp", project)
+            if home is not None and _user_enabled("codex", switches, environ):
+                add(home / ".codex" / "config.toml", "codex-mcp", project)
+            if home is not None and _user_enabled("claude", switches, environ):
+                override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
+                if not override:
+                    add_claude(home / ".claude.json", home / ".claude" / "mcp.json", project)
+                else:
+                    for directory in _claude_override_directories(
+                        home, override, project,
+                        require_cwd=not projects and (replacing_launcher or for_probe or not override.startswith("~")),
+                    ):
+                        add_claude(directory / ".claude.json", directory / "mcp.json", project)
+            if home is not None and _user_enabled("cursor", switches, environ):
+                add(home / ".cursor" / "mcp.json", "omp-mcp", project, provider="cursor")
+            if home is not None and _user_enabled("gemini", switches, environ):
+                add(home / ".gemini/settings.json", "omp-mcp", project, provider="gemini")
+            if project is None or not enabled_projects:
+                continue
+            if "native" not in disabled:
+                for name in ("mcp.json", ".mcp.json"):
+                    add(project / ".omp" / name, "omp-mcp", project, local=True)
+            if "mcp-json" not in disabled:
+                for name in ("mcp.json", ".mcp.json"):
+                    add(project / name, "omp-mcp", project, local=True)
+            if "codex" not in disabled:
+                add(project / ".codex" / "config.toml", "codex-mcp", project, local=True)
+            # OMP v19 discovers Cursor's project file at cwd even without user-level opt-in.
+            if "cursor" not in disabled:
+                add(project / ".cursor" / "mcp.json", "omp-mcp", project, local=True, provider="cursor")
+            if "gemini" not in disabled:
+                add(project / ".gemini/settings.json", "omp-mcp", project, local=True, provider="gemini")
+            if "claude" not in disabled:
+                directory = project / ".claude"
+                add_claude(directory / ".mcp.json", directory / "mcp.json", project, local=True)
+    configs = [
+        row for path, row in registrations.items()
+        if _regular_or_absent(path, directory_faults=directory_faults) != "absent"
+    ]
+    paths.update(row["path"] for row in configs)
+    return configs, paths
+
+
+def _merge_registration_contexts(owner: dict[str, Any], observation: Mapping[str, Any]) -> None:
+    for key in ("codex_cwds", "omp_cwds", "omp_claude_cwds", "omp_cursor_cwds", "omp_gemini_cwds"):
+        if key in observation:
+            owner[key] = sorted(set(owner.get(key, ())) | set(observation[key]))
+
+
+def _selections(
+    hosts: Sequence[Mapping[str, Any]],
+    vault: str | None,
+    retiring_launchers: Sequence[str],
+    replacement_roots: Sequence[str],
+    *,
+    include_absent_configs: bool,
+    directory_faults: set[str] | None,
+    domain_faults: dict[str, tuple[str, str]] | None = None,
+    receipt_domains: Sequence[Mapping[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    selected: list[dict[str, Any]] = []
+    observed: list[dict[str, Any]] = []
+    configs_by_context: dict[tuple[tuple[str, str], ...] | None, dict[str, dict[str, Any]]] = {}
+    config_paths: set[str] = set()
+    footprint = {
+        "retiring_launchers": list(retiring_launchers),
+        **({"replacement_roots": list(replacement_roots)} if replacement_roots else {}),
+    }
+    replacing_launcher = any(host["platform"] == "omp" for host in hosts) and _has_live_launcher(retiring_launchers)
+    for host in hosts:
+        platform = host["platform"]
+        home: Path | None = None
+        environ: Mapping[str, str] = {}
+        omp_environ: Mapping[str, str] = {}
+        observed_path = host["config"]
+        projects = []
+        configs: list[dict[str, Any]] = []
+        registrations: list[dict[str, Any]] = []
+        paths: set[str] = set()
+        try:
+            if platform == "omp":
+                from sbtd_cleanup_legacy import _omp_launch_environment
+
+                home, environ = _omp_observation_context(
+                    host, receipt_domains, os.environ, replacing_launcher=replacing_launcher,
+                )
+                if home is not None:
+                    omp_environ = _omp_launch_environment(home, environ)
+            projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
+            role = f"{platform}-mcp"
+            kind = _regular_or_absent(observed_path, directory_faults=directory_faults)
+            if kind != "absent" or include_absent_configs:
+                cwd_key = "omp_cwds" if platform == "omp" else "codex_cwds"
+                config = {"role": role, "path": observed_path, cwd_key: list(projects)}
+                if kind == "file" and host["config_aliases"]:
+                    config["aliases"] = host["config_aliases"]
+                configs.append(config)
+            if platform == "codex":
+                observed_path = str(Path(host["config_home"]) / "hooks.json")
+                if _regular_or_absent(observed_path, directory_faults=directory_faults) != "absent" or include_absent_configs:
+                    configs.append({"role": "codex-hooks", "path": observed_path, "codex_cwds": list(projects)})
+            observed_path = host["config"]
+            registrations, paths = _registration_observations(
+                platform, Path(host["config"]) if platform == "omp" else None,
+                [Path(root) for root in projects], home=home, environ=environ, replacing_launcher=replacing_launcher,
+                directory_faults=directory_faults,
+            )
+        except (ContractError, OSError) as error:
+            if domain_faults is None:
+                raise
+            reason = error.code if isinstance(error, ContractError) else "read-failed"
+            domain_faults[host["id"]] = (observed_path, reason)
+        context = {"omp_environ": omp_environ} if platform == "omp" else {}
+        config_paths.update(paths)
+        key = tuple(sorted(omp_environ.items())) if platform == "omp" else None
+        domain = configs_by_context.setdefault(key, {})
+        for row in registrations:
+            prior = domain.setdefault(row["path"], row)
+            if prior is not row:
+                _merge_registration_contexts(prior, row)
+        if not configs and not projects:
+            continue
+        selected.append(
+            {
+                "host": platform,
+                "configs": configs,
+                "projects": projects,
+                "vault": vault,
+                **footprint,
+                **context,
             }
-    raise _ProbeError("failed", "managed-server-not-loaded")
+        )
+    explicit = [(selection, row) for selection in selected for row in selection["configs"]]
+    for key, domain in configs_by_context.items():
+        context = {} if key is None else {"omp_environ": dict(key)}
+        registrations = []
+        for row in domain.values():
+            for selection, owner in explicit:
+                if row["role"] != owner["role"] or not _same_file_entry(Path(row["path"]), Path(owner["path"])):
+                    continue
+                if key is not None:
+                    # Observe with the OMP session context; authorization still
+                    # belongs only to this explicitly selected config.
+                    if selection.setdefault("omp_environ", context["omp_environ"]) != context["omp_environ"]:
+                        _fail("scope-conflict", "one selected config has conflicting OMP account contexts")
+                _merge_registration_contexts(owner, row)
+                break
+            else:
+                registrations.append(row)
+        if registrations:
+            observed.append({
+                "configs": registrations,
+                "vault": vault,
+                **footprint,
+                **context,
+            })
+    config_paths.update(row["path"] for _, row in explicit)
+    return selected, observed, config_paths
+
+
+def _require_launcher_bindings(
+    hosts: Sequence[Mapping[str, Any]],
+    launchers: Sequence[str],
+    selections: Sequence[Mapping[str, Any]],
+    reports: Sequence[Mapping[str, Any]],
+    completed_originals: Mapping[str, Mapping[str, Any]],
+) -> None:
+    if not launchers:
+        return
+    installations = [Path(host["onboard_root"]) for host in hosts if host["onboard_root"] is not None]
+    unbound: list[str] = []
+    for value in launchers:
+        launcher = Path(value)
+        parent = _lstat(_canonical(launcher.parent))
+        if parent is None or not stat.S_ISDIR(parent.st_mode):
+            continue
+        info = _lstat(_canonical(launcher))
+        if info is None or not stat.S_ISREG(info.st_mode):
+            continue
+        if launcher.parent.name.casefold() == "scripts" and any(
+            same_directory(launcher.parent.parent, installation) for installation in installations
+        ):
+            continue
+        unbound.append(value)
+    if not unbound:
+        return
+    module = _retirement()
+    observed = {
+        launcher["path"] for report in reports for item in report["items"]
+        if isinstance(launcher := item.get("launcher"), Mapping) and _is_abs(launcher.get("path"))
+    }
+    # A completed retirement may have removed the only live observation.
+    # Bind that selected domain from the original retained by this batch.
+    for selection in selections:
+        for config in selection["configs"]:
+            if (original := completed_originals.get(config["path"])) is None:
+                continue
+            recognized, _ = module._watch(
+                read_file(Path(original["path"]), original["state"]), config["role"], set(),
+            )
+            observed.update(launcher for _, launcher in recognized)
+    for launcher in unbound:
+        retiring = module._retiring_paths([launcher]) if observed else set()
+        if not any(module._points_at_retiring(path, retiring) for path in observed):
+            _fail("scope-conflict", "select an affected Codex or OMP host before replacing a live legacy launcher")
+
+
+def _empty_disclosure() -> dict[str, Any]:
+    return {
+        "schema": "sbtd-retirement/1",
+        "purpose": "upgrade",
+        "stop": False,
+        "stop_reason": None,
+        "global_effects": [],
+        "proof_gap": None,
+        "disclosure": _DISCLOSURE,
+        "candidates": [],
+        "blocked": [],
+        "preserved": [],
+        "manual": [],
+    }
+
+
+def _merge_rendered(parts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    disclosure = _empty_disclosure()
+    if not parts:
+        return disclosure
+    disclosure["schema"] = parts[0].get("schema", disclosure["schema"])
+    gaps = [part.get("proof_gap") for part in parts if part.get("proof_gap")]
+    disclosure["proof_gap"] = gaps[0] if gaps else None
+    for key in ("candidates", "blocked", "preserved", "manual", "global_effects"):
+        rows: list[Any] = []
+        for part in parts:
+            value = part.get(key) or []
+            if not isinstance(value, list):
+                _fail("invalid-inventory", f"retirement {key} must be a list")
+            rows.extend(value)
+        disclosure[key] = rows
+    disclosure["stop"] = any(bool(part.get("stop")) for part in parts)
+    reasons = [part.get("stop_reason") for part in parts if part.get("stop_reason")]
+    disclosure["stop_reason"] = reasons[0] if reasons else None
+    if disclosure["stop"] and not disclosure["blocked"]:
+        _fail("blocked-resource", "retirement stop has no blocked items")
+    return disclosure
+
+
+def _item_summary(item: Mapping[str, Any]) -> dict[str, Any]:
+    path = item.get("path", item.get("target"))
+    return {
+        "id": item.get("id"),
+        "role": item.get("role"),
+        "entry": item.get("entry"),
+        "path": path,
+        "classification": item.get("classification"),
+        "verification": item.get("verification"),
+        "write_authority": item.get("write_authority"),
+        "global_effect": item.get("global_effect"),
+        "guidance": item.get("guidance"),
+        "launcher": item.get("launcher"),
+        "mode": item.get("mode"),
+        "historical_mode": "unknown",
+        "reason": item.get("reason"),
+    }
+
+
+def _public_rows(rows: Sequence[Any], *, candidates: bool = False) -> list[dict[str, Any]]:
+    public: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, Mapping):
+            _fail("invalid-inventory", "a retirement row is not an object")
+        summary = _item_summary(item)
+        # Leave reports that selected no retirement writes compatible with older plans.
+        if candidates:
+            summary.update({key: item[key] for key in ("windows_acl_digest", "posix_owner") if key in item})
+        public.append(summary)
+    return public
+
+
+def plan_retirement(
+    scope: Mapping[str, Any],
+    vault: str | Path | None = None,
+    *,
+    evidence: Sequence[Mapping[str, Any]] | None = None,
+    retiring_launchers: Sequence[str] = (),
+    replacement_roots: Sequence[str] = (),
+    completed_originals: Mapping[str, Mapping[str, Any]] | None = None,
+    directory_faults: set[str] | None = None,
+    domain_faults: dict[str, tuple[str, str]] | None = None,
+    observed_hosts: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read-only retirement disclosure and resources for one upgrade scope."""
+    if not isinstance(scope, Mapping):
+        _fail("scope-conflict", "the upgrade scope must be a JSON object")
+    preserved = [Path(path) for path, decision in _scope_decisions(scope).items() if decision == "preserve"]
+    _scope_shell_profiles(scope)
+    bindings = list(evidence or [])
+    if any(not _is_abs(path) for path in (*retiring_launchers, *replacement_roots)):
+        _fail("unsafe-path", "retirement footprints must be explicit absolute paths")
+    completed_originals = completed_originals or {}
+    required_targets = sorted(completed_originals)
+    if observed_hosts is None:
+        observed_hosts = (
+            _scope_hosts(scope, completed_targets=required_targets) if domain_faults is None
+            else _read_only_scope_hosts(scope, required_targets, domain_faults)
+        )
+    hosts = [host for host in observed_hosts if host["platform"] in _SUPPORTED]
+    receipt_domains = ()
+    if hosts and retiring_launchers and scope.get("retirement_bindings"):
+        receipt_domains = tuple(upgrade_launcher_observation_domains(
+            scope["retirement_bindings"], environ=os.environ,
+        ).values())
+    # Keep evidence scoped to the selected domain after an authorized file removal.
+    selections, observations, config_paths = _selections(
+        hosts, vault, retiring_launchers, replacement_roots, include_absent_configs=bool(bindings),
+        directory_faults=directory_faults, domain_faults=domain_faults,
+        receipt_domains=receipt_domains,
+    )
+    projects = [root for selection in selections for root in selection["projects"]]
+    if any(_protected_history(launcher, projects) for launcher in retiring_launchers):
+        _fail("unsafe-path", "a retiring launcher overlaps a selected project's historical graph")
+    if required_targets and domain_faults is None:
+        if not bindings:
+            _fail("plan-stale", "a completed retirement lacks its selected ownership evidence")
+        selected = {config["path"] for selection in selections for config in selection["configs"]}
+        selected.update(str(Path(root) / "AGENTS.md") for selection in selections for root in selection["projects"])
+        if not selected.issuperset(required_targets):
+            _fail("plan-stale", "a completed retirement is outside the selected host or project paths")
+    if bindings and not selections and not domain_faults:
+        _fail("scope-conflict", "retirement evidence requires a selected host config domain")
+    if bindings and vault is None:
+        _fail("scope-conflict", "retirement evidence requires the private backup root")
+    module = _retirement()
+    rendered_parts: list[dict[str, Any]] = []
+    reports: list[dict[str, Any]] = []
+    for selection in selections:
+        report = module.inspect_retirement(selections=selection, evidence=bindings)
+        if not isinstance(report, dict):
+            _fail("invalid-inventory", "retirement inspection must return an object")
+        reports.append(report)
+    for observation in observations:
+        # Alternate, inherited and project configs contribute dependencies, never ownership.
+        report = module.inspect_retirement(selections=observation, evidence=[])
+        if not isinstance(report, dict):
+            _fail("invalid-inventory", "retirement inspection must return an object")
+        reports.append({**report, "manual": []} if reports else report)
+    if directory_faults is None and not scope.get("retirement_bindings"):
+        # Explicit pairs go through the shared receipt gate instead of requiring
+        # a duplicate selected-host installation path. The engine must bind them
+        # before granting any planned withdrawal.
+        _require_launcher_bindings(hosts, retiring_launchers, selections, reports, completed_originals)
+    for report in reports:
+        rendered = module.render_candidates(report, purpose="upgrade")
+        if not isinstance(rendered, dict):
+            _fail("invalid-inventory", "retirement rendering must return an object")
+        if any(
+            _same_file_entry(Path(item["target"]), path)
+            for item in rendered["candidates"] if isinstance(item, Mapping) and _is_abs(item.get("target"))
+            for path in preserved
+        ):
+            _fail("decision-conflict", "a retirement candidate conflicts with an explicit preserve decision")
+        rendered_parts.append(rendered)
+    disclosure = _merge_rendered(rendered_parts)
+    disclosure["candidates"] = _public_rows(disclosure["candidates"], candidates=True)
+    disclosure["blocked"] = _public_rows(disclosure["blocked"])
+    disclosure["preserved"] = _public_rows(disclosure["preserved"])
+    resources = _resources(rendered_parts, reports, projects, directory_faults=directory_faults)
+    if domain_faults is not None:
+        config_faults = {
+            error["path"]: error["code"]
+            for report in reports for error in report.get("errors", [])
+            if error.get("code") in {"read-failed", "unsafe-path"}
+        }
+        for host in hosts:
+            config = host["config"]
+            direct = (config, str(Path(host["config_home"]) / "hooks.json")) if host["platform"] == "codex" else (config,)
+            for path in direct:
+                if path in config_faults and path not in (directory_faults or ()):
+                    domain_faults.setdefault(host["id"], (path, config_faults[path]))
+    for path, reason in (domain_faults or {}).values():
+        disclosure["stop"] = True
+        disclosure["stop_reason"] = disclosure["stop_reason"] or reason
+        disclosure["blocked"].append({
+            "path": path, "classification": "blocked", "verification": "unproven",
+            "write_authority": False, "global_effect": False, "reason": reason,
+        })
+    return {"disclosure": disclosure, "resources": resources, "config_paths": sorted(config_paths)}
+
+
+def _candidate_fields(item: Mapping[str, Any], projects: Sequence[str]) -> dict[str, Any]:
+    for key in ("id", "target", "path", "action", "write_authority"):
+        if key not in item:
+            _fail("invalid-inventory", "a retirement candidate is missing a required field")
+    if item["path"] != item["target"] or not _is_abs(item["target"]):
+        _fail("invalid-inventory", "a retirement candidate path is not its absolute target")
+    if item["write_authority"] is not True:
+        _fail("invalid-inventory", "a displayed candidate lacks write authority")
+    if item["action"] not in {"edit", "remove-file"}:
+        _fail("invalid-inventory", "a retirement candidate action is not recognized")
+    if _protected_history(str(item["target"]), projects):
+        _fail("scope-conflict", "historical graft data is not an upgrade deletion target")
+    return {
+        "id": item["id"],
+        "target": item["target"],
+        "path": item["path"],
+        "action": item["action"],
+        "role": item.get("role"),
+        "entry": item.get("entry"),
+        "mode": item.get("mode"),
+        "before": item.get("before"),
+        **({"windows_acl_digest": item["windows_acl_digest"]} if "windows_acl_digest" in item else {}),
+        **({"posix_owner": item["posix_owner"]} if "posix_owner" in item else {}),
+        "historical_mode": "unknown",
+        "global_effect": bool(item.get("global_effect")),
+        "write_authority": True,
+    }
+
+
+def _render_target_bytes(report: Mapping[str, Any], target: str, before: bytes) -> bytes:
+    # Validate this file again without reopening siblings that may already be retired.
+    current = {**report, "items": [
+        item for item in report["items"] if isinstance(item, Mapping) and item.get("path") == target
+    ]}
+    rendered = _retirement().retirement_file_bytes(
+        report=current, purpose="upgrade", target=target, before=before,
+    )
+    if not isinstance(rendered, (bytes, bytearray)):
+        _fail("invalid-inventory", "retirement rendering must return bytes")
+    return bytes(rendered)
+
+
+def _resources(
+    rendered_parts: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]], projects: Sequence[str],
+    *, directory_faults: set[str] | None,
+) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    report_for: dict[str, dict[str, Any]] = {}
+    for rendered, report in zip(rendered_parts, reports, strict=True):
+        for raw in rendered.get("candidates") or []:
+            if not isinstance(raw, Mapping):
+                _fail("invalid-inventory", "a retirement candidate is not an object")
+            item = _candidate_fields(raw, projects)
+            grouped.setdefault(item["target"], []).append(item)
+            report_for[item["target"]] = report
+    resources: list[dict[str, Any]] = []
+    for target, items in grouped.items():
+        actions = {item["action"] for item in items}
+        if len(actions) != 1:
+            _fail("invalid-inventory", "one retirement target mixes edit and removal")
+        action = next(iter(actions))
+        path = Path(target)
+        identity, observed = _retirement_file_identity(path)
+        before = snapshot(path)
+        if before["type"] != "file" or any(item["before"] != before for item in items):
+            _fail("state-conflict", "retirement candidates no longer match the live file bytes")
+        source = {"path": target, "state": before}
+        base = {
+            "id": contracts.resource_id(_OWNER_KIND, target),
+            "kind": "retirement",
+            "target": target,
+            "source": source,
+            "before": before,
+            "host": {"platform": "retirement", "config": target},
+        }
+        details = {
+            "action": action,
+            "items": items,
+            "report": report_for[target],
+            "historical_mode": "unknown",
+            "mode_before": _require_live_mode(path, items),
+            "identity_before": identity,
+        }
+        if os.name == "nt":
+            from sbtd_retirement_permissions import capture, digest
+
+            sealed_acl = items[0].get("windows_acl_digest")
+            if sealed_acl is None or any(item.get("windows_acl_digest") != sealed_acl for item in items):
+                _fail("state-conflict", "retirement candidates do not bind one Windows ACL")
+            if digest(capture(Path(target))) != sealed_acl:
+                _fail("state-conflict", "retirement candidate Windows ACL is not the live ACL")
+            details["windows_acl_digest"] = sealed_acl
+        elif os.name == "posix":
+            owner = [observed.st_uid, observed.st_gid]
+            if any(item.get("posix_owner") != owner for item in items):
+                _fail("state-conflict", "retirement candidates do not bind the live POSIX owner and group")
+            details["posix_owner"] = owner
+            if sys.platform == "darwin":
+                try:
+                    details["darwin_provenance"] = _snapshot_darwin_file_provenance(path, before)
+                except ContractError as error:
+                    if directory_faults is None or error.code != "tree-permissions-unproven":
+                        raise
+                    # Verification can still measure independent resources.
+                    continue
+        desired = (
+            {"type": "absent", "checksum": None} if action == "remove-file" else
+            {"type": "file", "checksum": hashlib.sha256(
+                _render_target_bytes(report_for[target], target, read_file(path, before))
+            ).hexdigest()}
+        )
+        current_identity, current = _retirement_file_identity(path)
+        if current_identity != identity or (
+            current.st_mode, current.st_uid, current.st_gid, current.st_mtime_ns, current.st_ctime_ns
+        ) != (observed.st_mode, observed.st_uid, observed.st_gid, observed.st_mtime_ns, observed.st_ctime_ns):
+            _fail("state-conflict", "retirement target changed while sealing its identity")
+        resources.append(
+            {
+                **base,
+                "desired": desired,
+                "classification": "known-old",
+                "decision": "replace",
+                "details": details,
+            }
+        )
+    if directory_faults is None and any(part.get("stop") for part in rendered_parts):
+        seen: set[str] = set()
+        for rendered in rendered_parts:
+            for raw in rendered.get("blocked") or []:
+                if not isinstance(raw, Mapping):
+                    _fail("invalid-inventory", "a blocked retirement row is not an object")
+                path = raw.get("path") or raw.get("target")
+                if not _is_abs(path) or path in seen:
+                    continue
+                seen.add(str(path))
+                if _protected_history(str(path), projects):
+                    _fail("scope-conflict", "historical graft data is not an upgrade deletion target")
+                before = snapshot(Path(path))
+                resources.append(
+                    {
+                        "id": contracts.resource_id(_OWNER_KIND, str(path)),
+                        "kind": "retirement",
+                        "target": str(path),
+                        "source": {"path": str(path), "state": before},
+                        "before": before,
+                        "desired": None,
+                        "classification": "identity-conflict",
+                        "decision": "blocked",
+                        "details": {
+                            "action": "block",
+                            "items": [_item_summary(raw)],
+                            "error_code": "retirement-unproven",
+                            "guidance": raw.get("guidance"),
+                            "historical_mode": "unknown",
+                        },
+                        "host": {"platform": "retirement", "config": str(path)},
+                    }
+                )
+        if not any(resource["decision"] == "blocked" for resource in resources):
+            _fail("blocked-resource", "retirement stop produced no blocked resource")
+    return resources
+
+
+def build_host_resources(
+    scope: Mapping[str, Any], *, package_root: Path | str | None = None, completed_targets: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """Validate host scope. Does not install or wire Graft."""
+    if not isinstance(scope, Mapping):
+        _fail("scope-conflict", "the upgrade scope must be a JSON object")
+    _package_root(package_root)
+    _scope_decisions(scope)
+    _scope_hosts(scope, completed_targets=completed_targets)
+    _scope_shell_profiles(scope)
+    return []
+
+
+def render_resource(
+    resource: Mapping[str, Any], *, package_root: Path | str | None = None
+) -> bytes:
+    """Regenerate retirement edit bytes. ``remove-file`` is not a byte write."""
+    del package_root
+    if not isinstance(resource, Mapping) or resource.get("kind") != "retirement":
+        _fail("unsupported-in-rc.3", "a sealed plan still contains Graft operations; regenerate the plan")
+    details = resource.get("details")
+    if not isinstance(details, Mapping) or details.get("action") != "edit":
+        _fail("unsupported-operation", "remove-file retirement is not rendered as empty bytes")
+    target = Path(str(resource.get("target")))
+    return _render_target_bytes(details["report"], str(target), read_file(target, resource["before"]))
+
+
+def _retirement_file_identity(path: Path) -> tuple[list[int] | str, os.stat_result]:
+    """Use the same physical file identity as the native retirement primitive."""
+    info = _lstat(_canonical(path))
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        _fail("state-conflict", "retirement requires a single-link regular file")
+    if os.name == "nt":
+        from sbtd_retirement_permissions import file_identity
+
+        return file_identity(path), info
+    if not info.st_ino:
+        _fail("state-conflict", "retirement requires a proven file identity")
+    return [info.st_dev, info.st_ino], info
+
+
+def _live_mode(path: Path) -> str | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return format(stat.S_IMODE(info.st_mode), "04o")
+
+
+def _require_live_mode(path: Path, items: Sequence[Mapping[str, Any]]) -> str:
+    """Bind the live mode; on Windows this is only the read-only attribute."""
+    mode = _live_mode(path)
+    if mode is None or any(item.get("mode") != mode for item in items):
+        _fail("state-conflict", "retirement candidate mode does not match the live file")
+    return mode
+
+
+def _probe_registration_bytes(path: Path) -> bytes:
+    return b"" if _regular_or_absent(str(path)) == "absent" else read_file(path)
+
+
+def _omp_server_names(document: Mapping[str, Any], field: str) -> set[str]:
+    names = document.get(field)
+    if names is None:
+        return set()
+    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+        _fail("invalid-config", "OMP MCP enablement cannot be safely analyzed")
+    return set(names)
+
+
+def _registration_launches_removed_runtime(
+    document: Mapping[str, Any], *, omp_json: bool, inherited_codex: bool = False,
+    cursor: bool = False,
+    disabled: set[str] | frozenset[str] = frozenset(), forced: set[str] | frozenset[str] = frozenset(),
+    extensions: set[str] | frozenset[str] = frozenset(), omp_environ: Mapping[str, str] | None = None,
+) -> bool:
+    retirement = _retirement()
+    servers = retirement._servers(document, omp=omp_json)
+    if inherited_codex and "mcp_servers" not in document:
+        return False
+    for name, entry in servers.items():
+        if name in disabled or f"mcp:{name}" in extensions:
+            continue
+        if not isinstance(entry, Mapping):
+            return True
+        enabled = entry.get("enabled")
+        if cursor and type(enabled) is not bool:
+            enabled = None  # The released Cursor provider only forwards booleans.
+        elif omp_json and isinstance(enabled, str):
+            enabled = {"true": True, "1": True, "false": False, "0": False}.get(enabled.lower(), enabled)
+        if enabled is not None and type(enabled) is not bool:
+            return True
+        if enabled is False and name not in forced:
+            continue
+        if (omp_json or inherited_codex) and retirement._mcp_remote(entry, omp_json=omp_json):
+            continue
+        command, args = entry.get("command", ""), entry.get("args", [])
+        if not isinstance(command, str) or not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+            return True
+        if retirement._mcp_launcher(name, entry, omp=omp_json) or _argv_invokes_removed_runtime(
+            (command, *args), omp_environ=omp_environ,
+        ):
+            return True
+    return False
+
+
+def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
+    """Check effective registration files in the selected host and every selected project."""
+    from sbtd_cleanup_legacy import _omp_launch_environment
+    from sbtd_launcher_retirement import require_fixed_omp_agent_directory
+
+    platform = host["platform"]
+    config = Path(host["config"])
+    projects = [Path(root) for root in host["project_roots"]]
+    retirement = _retirement()
+    try:
+        if platform == "omp":
+            home, environ = _omp_scope_context(host, for_probe=True)
+            # A session-relative target is not proven by the updater's cwd.
+            require_fixed_omp_agent_directory(environ if home is not None else os.environ)
+            omp_environ = _omp_launch_environment(home, environ) if home is not None else {}
+            active = retirement._json_document(_probe_registration_bytes(config), omp=True)
+            disabled = _omp_server_names(active, "disabledServers")
+            forced = _omp_server_names(active, "enabledServers")
+            configs, _ = _registration_observations(
+                "omp", config, projects, home=home, environ=environ, for_probe=True,
+            )
+            for row in configs:
+                path = Path(row["path"])
+                omp_json = row["role"] == "omp-mcp"
+                if row["path"] == str(config):
+                    document = active
+                else:
+                    raw = read_file(path)
+                    document = retirement._json_document(raw, omp=True) if omp_json else retirement._toml_document(raw)
+                if _registration_launches_removed_runtime(
+                    document, omp_json=omp_json, inherited_codex=not omp_json, disabled=disabled,
+                    cursor=bool({"omp_cursor_cwds", "omp_gemini_cwds"} & row.keys())
+                    and not {"omp_cwds", "omp_claude_cwds"} & row.keys(),
+                    forced=forced, extensions=row["probe_disabled_extensions"], omp_environ=omp_environ,
+                ):
+                    return True
+            return False
+        configs, _ = _registration_observations("codex", None, projects, home=None, environ={})
+        for row in (
+            {"path": str(config), "role": "codex-mcp"},
+            {"path": str(config.with_name("hooks.json")), "role": "codex-hooks"},
+            *configs,
+        ):
+            raw = _probe_registration_bytes(Path(row["path"]))
+            if row["role"] == "codex-hooks":
+                commands = retirement._hook_commands(retirement._json_document(raw))
+                if any(
+                    _removed_operand(value)
+                    for values in commands.values() for command in values
+                    for value in retirement._shell_operands(command, cmd=os.name == "nt")
+                ):
+                    return True
+            elif _registration_launches_removed_runtime(retirement._toml_document(raw), omp_json=False):
+                return True
+    except (ContractError, OSError):
+        return True
+    return False
+
+
+def _proven_project_root(host: Mapping[str, Any]) -> Path | None:
+    for root in host["project_roots"]:
+        try:
+            validate_project(Path(root))
+        except ContractError:
+            continue
+        return Path(root)
+    return None
 
 
 def _parse_skills(payload: Any, copies: Sequence[str]) -> tuple[list[str], int]:
@@ -2039,28 +2102,37 @@ def _parse_skills(payload: Any, copies: Sequence[str]) -> tuple[list[str], int]:
     return sorted(found), errors
 
 
-def _omp_skill_names(payload: Any, expected: Sequence[str]) -> list[str]:
-    """Only exact callable command identities count, never response prose."""
-    entries = payload.get("commands") if isinstance(payload, Mapping) else payload
+def _omp_skill_names(payload: Any) -> list[str]:
+    entries = payload.get("commands") if isinstance(payload, Mapping) else None
     if not isinstance(entries, list):
         raise _ProbeError("failed", "protocol-evidence-invalid")
-    identities: set[str] = set()
-    for entry in entries:
-        if not isinstance(entry, Mapping) or entry.get("enabled") is False:
-            continue
-        for key in ("name", "uri"):
-            identity = entry.get(key)
-            if isinstance(identity, str):
-                identities.add(identity)
-    return sorted(
-        name for name in expected
-        if f"skill:{name}" in identities or f"skill://{name}" in identities
-    )
+    # The host reports command origin, not a path. The private projection
+    # supplies the only Skills available to this process.
+    return sorted({
+        entry["name"].removeprefix("skill:")
+        for entry in entries
+        if isinstance(entry, Mapping) and entry.get("source") == "skill" and entry.get("enabled") is not False
+        and isinstance(entry.get("name"), str) and entry["name"].startswith("skill:")
+    })
 
 
-# ---------------------------------------------------------------------------
-# OMP RPC host-load adapter (omp 18.x headless rpc mode)
-# ---------------------------------------------------------------------------
+_CODEX_FIXTURE_CONFIG = """\
+check_for_update_on_startup = false
+model = "probe-model"
+model_provider = "probe-local"
+approval_policy = "never"
+sandbox_mode = "read-only"
+
+[features]
+plugins = false
+daemon_auto_start = false
+
+[model_providers.probe-local]
+name = "probe-local-unreachable"
+base_url = "http://127.0.0.1:9/v1"
+env_key = "CODEX_PROBE_DUMMY_API_KEY"
+wire_api = "responses"
+"""
 
 _OMP_FIXTURE_MODELS = """\
 providers:
@@ -2081,731 +2153,292 @@ startup:
   quiet: true
 mcp:
   enableProjectConfig: false
+  shared: false
+skills:
+  enablePiProject: false
+  enableClaudeProject: false
+  enableAgentsProject: false
+  enableAgentsUser: false
 tools:
   xdev: false
 """
 
-def _omp_projection(
-    host: Mapping[str, Any], bindings: Sequence[Mapping[str, Any]],
-    home: Path, agent: Path,
-) -> str:
-    """Preserve the selected effective route, projecting only its managed entry."""
-    from sbtd_codex_wiring import codex_mcp_candidate
-    from sbtd_omp_sources import discover_omp_sources
-    from sbtd_omp_wiring import analyze_omp_configuration, desired_omp_server
 
-    selected_home, environ, target = _omp_resolution(host)
-    observed = discover_omp_sources(
-        _project_paths(host["project_roots"]),
-        home=selected_home, environ=environ,
-    )
-    analysis = analyze_omp_configuration(
-        target, bindings, observed["sources"],
-        disabled_extensions=observed["disabled_extensions"],
-    )
-    matches = analysis["inherited_matches"]
-    if analysis["writes"] or analysis["removals"] or not matches:
-        raise _ProbeError("failed", "effective-binding-not-aligned")
-    route = matches[0]
-    name, source = route["name"], route["source"]
-    config = _OMP_FIXTURE_CONFIG
-    if source == "codex-user":
-        destination = home / ".codex" / "config.toml"
-        document = _toml().parse(codex_mcp_candidate(b"", bindings).decode("utf-8"))
-        if name != _GLOBAL_SERVER:
-            entry = document["mcp_servers"].pop(_GLOBAL_SERVER)
-            document["mcp_servers"][name] = entry
-        content = _toml().dumps(document).encode("utf-8")
-        config += 'enabledProviders: ["codex"]\n'
-    else:
-        destinations = {
-            "active": agent / "mcp.json",
-            "native-user-alternate": agent / ".mcp.json",
-            "claude-user-json": home / ".claude.json",
-            "claude-user": home / ".claude" / "mcp.json",
-        }
-        destination = destinations.get(source)
-        if destination is None:
-            raise _ProbeError("failed", "effective-route-not-user-wide")
-        content = contracts.canonical_json_bytes(
-            {"mcpServers": {name: dict(desired_omp_server(bindings[0]))}}
-        )
-        if source.startswith("claude-"):
-            config += 'enabledProviders: ["claude"]\n'
-    destination.parent.mkdir(mode=0o700, exist_ok=True)
-    destination.write_bytes(content)
-    (agent / "config.yml").write_text(config, encoding="utf-8")
-    return re.sub(r"[^a-z0-9_]", "_", name.lower())
+def _host_links(
+    host_id: str, authorizations: Sequence[Mapping[str, Any]]
+) -> list[Mapping[str, Any]]:
+    selected = []
+    for item in authorizations:
+        payload = item.get("payload") if isinstance(item, Mapping) else None
+        if isinstance(payload, Mapping) and payload.get("host_id") == host_id:
+            selected.append(item)
+    return selected
 
 
-def _omp_registered_tools(state: Any, prefix: str) -> list[str]:
-    """Authoritative callable registry: structured ``get_state`` dumpTools.
-
-    Only fully-described tool definitions (name plus description plus a
-    parameters schema) count as registered-callable evidence; prompt text or
-    any other blob never proves a callable tool. Anything malformed in the
-    structured payload invalidates the protocol evidence itself.
-    """
-    if not isinstance(state, Mapping):
-        raise _ProbeError("failed", "protocol-evidence-invalid")
-    tools = state.get("dumpTools")
-    if not isinstance(tools, list):
-        raise _ProbeError("failed", "protocol-evidence-invalid")
-    names: list[str] = []
-    for tool in tools:
-        if not isinstance(tool, Mapping) or not isinstance(tool.get("name"), str):
-            raise _ProbeError("failed", "protocol-evidence-invalid")
-        if not isinstance(tool.get("description"), str) or not isinstance(
-            tool.get("parameters"), Mapping
-        ):
-            continue
-        names.append(tool["name"])
-    return sorted(name for name in names if name.startswith(prefix))
-
-
-def _probe_omp(
-    executable: str,
-    host: Mapping[str, Any],
-    bindings: Sequence[Mapping[str, Any]],
-    proven_root: Path | None,
-    *,
-    link_authorizations: Sequence[Mapping[str, Any]] | None = None,
+def _probe_selected_host(
+    host: Mapping[str, Any], authorizations: Sequence[Mapping[str, Any]]
 ) -> dict[str, Any]:
-
-    if proven_root is None:
+    """Spawn the selected host in a clean fixture. Never load a retained server."""
+    proven = _proven_project_root(host)
+    if proven is None:
         raise _ProbeError("unavailable", "no-proven-project-root")
-    holder, fixture = _probe_fixture("sbtd-upgrade-omp-")
+    if _retained_server_would_launch(host):
+        raise _ProbeError("failed", "unsafe-registered-server")
+    platform = host["platform"]
+    binary = "codex" if platform == "codex" else "omp"
+    executable = host.get("executable") or _which(binary)
+    if not isinstance(executable, str) or not executable:
+        raise _ProbeError("unavailable", "host-cli-not-found")
     try:
-        home = fixture / "home"
-        agent = fixture / "agent"
-        require_private_directory(agent, create=True)
-        require_private_directory(home, create=True)
-        server_identity = _omp_projection(host, bindings, home, agent)
-        (agent / "models.yml").write_text(_OMP_FIXTURE_MODELS, encoding="utf-8")
-        # _omp_projection wrote the exact provider route's fixture settings.
+        path = Path(executable)
+        if _removed_executable(executable) or (
+            path.is_symlink() and _removed_executable(str(path.readlink()))
+        ):
+            raise _ProbeError("failed", "unsafe-registered-server")
+        executable = str(path.resolve())
+    except (OSError, RuntimeError, ValueError):
+        raise _ProbeError("unavailable", "host-cli-unavailable") from None
+    if _removed_executable(executable):
+        raise _ProbeError("failed", "unsafe-registered-server")
+    holder, fixture = _probe_fixture("sbtd-upgrade-host-")
+    try:
+        require_private_directory(fixture / "home", create=True)
         outcomes: list[dict[str, Any]] = []
+        selected_links = _host_links(host["id"], authorizations)
+        copy_reference = (
+            partial(_copy_windows_probe_reference, fixture=fixture)
+            if os.name == "nt" and platform == "omp" else None
+        )
         copies = _copy_skill_roots(
             host["skills_roots"],
             fixture / "skills-roots",
-            link_authorizations=link_authorizations,
+            link_authorizations=selected_links,
             outcomes=outcomes,
+            copy_reference=copy_reference,
         )
-        link_evidence = _link_evidence(link_authorizations, outcomes)
-        selected = require_private_directory(agent / "skills", create=True)
-        for copy in copies:
-            for child in sorted(Path(copy).iterdir()):
-                state = snapshot(child)
-                destination = selected / child.name
-                backup_reference(
-                    {"path": str(child), "state": state},
-                    destination,
-                    private_root=selected,
-                )
+        if sorted(row["authorization_id"] for row in outcomes if row["status"] == "materialized") != sorted(
+            item["authorization_id"] for item in selected_links
+        ):
+            _fail("skill-identity-unproven", "an authorized link was not materialized in the probe projection")
         expected = _expected_skill_names(
-            copies, required=[entry["payload"]["skill_name"] for entry in link_authorizations or []]
+            copies,
+            required=[item["payload"]["skill_name"] for item in selected_links],
         )
-        env = _probe_env(fixture, {"HOME": str(home), "PI_CODING_AGENT_DIR": str(agent)})
-        try:
-            proc = _spawn(
-                [executable, "--mode", "rpc", "--no-ui", "--no-extensions", "--no-rules"],
-                env=env,
-                cwd=str(proven_root),
+        if platform == "codex":
+            codex_home = fixture / "codex-home"
+            require_private_directory(codex_home, create=True)
+            quoted = json.dumps(str(proven))
+            config = (
+                _CODEX_FIXTURE_CONFIG
+                + f'\n[projects.{quoted}]\ntrust_level = "untrusted"\n'
+            ).encode("utf-8")
+            (codex_home / "config.toml").write_bytes(config)
+            env = _probe_env(
+                fixture,
+                {"CODEX_HOME": str(codex_home), "CODEX_PROBE_DUMMY_API_KEY": "dummy"},
             )
+            argv = [executable, "app-server", "--listen", "stdio://"]
+        else:
+            # Bound OMP's ancestor walk even when TMPDIR is inside a repository.
+            require_private_directory(fixture / ".git", create=True)
+            agent = fixture / "agent"
+            require_private_directory(agent, create=True)
+            (agent / "models.yml").write_text(_OMP_FIXTURE_MODELS, encoding="utf-8")
+            (agent / "config.yml").write_text(_OMP_FIXTURE_CONFIG, encoding="utf-8")
+            active_skills = require_private_directory(agent / "skills", create=True)
+            for copy in copies:
+                for name, kind in _root_entries(Path(copy)):
+                    source = Path(copy) / name
+                    if kind != "directory" or snapshot(source / "SKILL.md")["type"] != "file":
+                        continue
+                    target = active_skills / name
+                    (copy_reference or backup_reference)(
+                        {"path": str(source), "state": snapshot(source)},
+                        target,
+                        private_root=active_skills if copy_reference is not None else fixture,
+                    )
+            env = _probe_env(fixture, {
+                "PI_CODING_AGENT_DIR": str(agent),
+                "GIT_CEILING_DIRECTORIES": str(fixture.parent),
+            })
+            argv = [executable, "--mode", "rpc", "--no-ui", "--no-extensions", "--no-rules"]
+        if _argv_invokes_removed_runtime(argv):
+            raise _ProbeError("failed", "unsafe-registered-server")
+        try:
+            proc = _spawn(argv, env=env, cwd=str(fixture))
         except OSError:
             raise _ProbeError("unavailable", "host-cli-unavailable") from None
         rpc = _JsonLines(proc, _HOST_TIMEOUT)
         try:
-            rpc.call("negotiate_protocol", {"protocolVersion": 2}, key="type")
-            prefix = f"mcp__{server_identity}_"
-            registered: list[str] = []
-            deadline = time.monotonic() + _HOST_TIMEOUT
-            while time.monotonic() < deadline:
-                state = rpc.call("get_state", {}, key="type")
-                registered = _omp_registered_tools(state, prefix)
-                if all(
-                    f"{prefix}{tool}" in registered for tool in _PINNED_GRAFT_TOOLS
-                ):
-                    break
-                time.sleep(1.0)
-            matched = sorted(
-                tool for tool in _PINNED_GRAFT_TOOLS if f"{prefix}{tool}" in registered
-            )
-            commands = rpc.call("get_available_commands", {}, key="type")
-            found = _omp_skill_names(commands, expected)
-            skill_evidence: dict[str, Any] = {
-                "expected": expected,
-                "found": found,
-                "errors": 0,
-            }
-            if link_evidence is not None:
-                skill_evidence["link_authorizations"] = link_evidence
-            return {
-                "reload": "session-connect",
-                "server": {"tools": matched, "registered": registered},
-                "skills": skill_evidence,
-                "exit": rpc.close(),
-            }
-        except _ProbeError:
-            rpc.close()
-            raise
-    finally:
-        shutil.rmtree(holder, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# verify_hosts
-# ---------------------------------------------------------------------------
-
-
-def _proven_project_root(host: Mapping[str, Any]) -> Path | None:
-    for root in host["project_roots"]:
-        candidate = Path(root)
-        try:
-            validate_project(candidate)
-        except ContractError:
-            continue
-        return candidate
-    return None
-
-
-def _runtime_check(resource: Mapping[str, Any]) -> dict[str, Any]:
-    details = resource["details"]
-    runtime = details["runtime"]
-    if any(not _is_abs(runtime.get(key)) for key in ("python", "node", "cli")):
-        return {"status": "unavailable", "reason": "runtime-incomplete"}
-    try:
-        validate_runtime(Path(str(runtime["node"])), Path(str(runtime["cli"])))
-    except ContractError as error:
-        status = "unavailable" if error.code == "runtime-missing" else "failed"
-        return {"status": status, "reason": error.code}
-    interpreter = snapshot(Path(str(runtime["python"])))
-    if interpreter["type"] == "absent":
-        return {"status": "unavailable", "reason": "runtime-missing"}
-    if interpreter["type"] != "file":
-        return {"status": "failed", "reason": "invalid-config"}
-    return {"status": "verified"}
-
-def _probe_pins(resource: Mapping[str, Any]) -> dict[str, str] | None:
-    """Runtime pins for probe spawns; None when the resource is not probeable."""
-    details = resource["details"]
-    runtime = details["runtime"]
-    if resource["decision"] == "blocked" or any(
-        not _is_abs(runtime.get(key)) for key in ("python", "node", "cli")
-    ):
-        return None
-    launcher = details.get("launcher")
-    if not isinstance(launcher, Mapping) or snapshot(Path(launcher["path"])) != launcher["desired"]:
-        return None
-    if _payload_digest(Path(resource["host"]["onboard_root"])) != details["onboard_payload_digest"]:
-        return None
-    return {key: str(runtime[key]) for key in ("python", "node", "cli")}
-
-
-def _binding_check(host: Mapping[str, Any], resource: Mapping[str, Any]) -> dict[str, Any]:
-    details = resource["details"]
-    if resource["decision"] == "blocked":
-        return {"status": "failed", "reason": details.get("error_code", "blocked")}
-    launcher = details["launcher"]
-    if snapshot(Path(launcher["path"])) != launcher["desired"]:
-        return {"status": "failed", "reason": "installed-launcher-not-aligned"}
-    if _payload_digest(Path(host["onboard_root"])) != details["onboard_payload_digest"]:
-        return {"status": "failed", "reason": "installed-payload-not-aligned"}
-    runtime = {key: str(details["runtime"][key]) for key in ("python", "node", "cli")}
-    bindings = launch_bindings([], runtime, package_root=Path(host["onboard_root"]))
-    platform = host["platform"]
-    desired = _desired_mcp_record(platform, bindings)
-    if platform == "omp":
-        from sbtd_omp_sources import discover_omp_sources
-        from sbtd_omp_wiring import analyze_omp_configuration
-
-        home, environ, target = _omp_resolution(host)
-        try:
-            observed = discover_omp_sources(
-                _project_paths(host["project_roots"]),
-                home=home, environ=environ,
-            )
-            if observed["inputs"] != details.get("effective_inputs", []):
-                return {"status": "failed", "reason": "effective-inputs-changed"}
-            analysis = analyze_omp_configuration(
-                target, bindings, observed["sources"],
-                disabled_extensions=observed["disabled_extensions"],
-                retire_legacy=False,
-            )
-        except ContractError as error:
-            return {"status": "failed", "reason": error.code}
-        if analysis["writes"] or analysis["removals"] or not analysis["inherited_matches"]:
-            return {"status": "failed", "reason": "managed-entry-differs"}
+            if platform == "codex":
+                rpc.call(
+                    "initialize",
+                    {
+                        "clientInfo": {"name": "sbtd-upgrade-verify", "version": "1.0.0"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                )
+                rpc.notify("initialized", {})
+                thread = rpc.call("thread/start", {"ephemeral": True, "cwd": str(proven)})
+                thread_id = None
+                if isinstance(thread, Mapping):
+                    node = thread.get("thread")
+                    if isinstance(node, Mapping):
+                        thread_id = node.get("id")
+                    thread_id = thread_id or thread.get("threadId")
+                if not isinstance(thread_id, str):
+                    raise _ProbeError("failed", "host-thread-unavailable")
+                if copies:
+                    rpc.call("skills/extraRoots/set", {"extraRoots": copies})
+                listed = rpc.call(
+                    "skills/list", {"cwds": [str(proven)], "forceReload": True}
+                )
+                found, errors = _parse_skills(listed, copies)
+            else:
+                rpc.call("negotiate_protocol", {"protocolVersion": 2}, key="type")
+                commands = rpc.call("get_available_commands", {}, key="type")
+                found = _omp_skill_names(commands)
+                errors = 0
+        finally:
+            exit_code = rpc.close()
         return {
-            "status": "verified", "managed_digest": _digest_json(desired),
-            "routes": [
-                {"source": match["source"], "name": match["name"]}
-                for match in analysis["inherited_matches"]
-            ],
+            "expected": expected,
+            "found": found,
+            "errors": errors,
+            "exit": exit_code,
+            "link_authorizations": outcomes,
         }
-    target = Path(host["config"])
-    live = snapshot(target)
-    raw = b"" if live["type"] == "absent" else read_file(target, live)
-    record, _legacy = _codex_managed(raw)
-    if record is None:
-        return {"status": "failed", "reason": "managed-entry-absent"}
-    if record != desired:
-        return {"status": "failed", "reason": "managed-entry-differs"}
-    return {"status": "verified", "managed_digest": _digest_json(record)}
-
-
-def _protocol_check(host: Mapping[str, Any], resource: Mapping[str, Any]) -> dict[str, Any]:
-    pins = _probe_pins(resource)
-    if pins is None:
-        return {"status": "failed", "reason": "resource-blocked"}
-    proven = _proven_project_root(host)
-    if proven is None:
-        return {"status": "unavailable", "reason": "no-proven-project-root"}
-    details = resource["details"]
-    argv = [
-        pins["python"],
-        *_STARTUP_FLAGS,
-        str(details["launcher"]["path"]),
-        "mcp",
-        "--node",
-        pins["node"],
-        "--entry",
-        pins["cli"],
-    ]
-    try:
-        holder, fixture = _probe_fixture("sbtd-upgrade-mcp-")
-    except ContractError as error:
-        return {"status": "failed", "reason": error.code}
-    try:
-        require_private_directory(fixture / "home", create=True)
-        evidence = _mcp_handshake(argv, cwd=proven, fixture=fixture)
-    except _ProbeError as error:
-        return {"status": error.kind, "reason": error.reason}
     finally:
         shutil.rmtree(holder, ignore_errors=True)
-    tools = evidence.get("tools") or []
-    version = evidence.get("server_version")
-    if sorted(_PINNED_GRAFT_TOOLS) != tools or version != GRAFT_PINNED_VERSION:
-        return {"status": "failed", "reason": "protocol-evidence-mismatch"}
-    return {"status": "verified", "tools": tools, "server_version": version}
 
 
-def _host_load_check(
+
+def _host_entry(
     host: Mapping[str, Any],
-    resource: Mapping[str, Any],
     *,
-    link_authorizations: Sequence[Mapping[str, Any]] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Real host reload/load plus skills evidence; never fabricated.
-
-    Evidence comes from an isolated HOME carrying only the selected managed
-    projection; it is labelled ``isolated-host/selected-projection`` and never
-    claims the original GUI, live profile, or existing sessions were loaded.
-    """
-    platform = host["platform"]
-    binary = "codex" if platform == "codex" else "omp"
-
-    def load_result(status: str, reason: str, **extra: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        load = {
-            "status": status,
-            "reason": reason,
-            "evidence_scope": _HOST_LOAD_EVIDENCE_SCOPE,
-            **extra,
-        }
-        return load, {"status": status, "reason": reason}
-
-    executable = host.get("executable") or _which(binary)
-    if executable is None:
-        return load_result("unavailable", "host-cli-not-found")
-    pins = _probe_pins(resource)
-    if pins is None:
-        return load_result("failed", "resource-blocked")
-    bindings = launch_bindings([], pins, package_root=Path(host["onboard_root"]))
-    proven = _proven_project_root(host)
-    adapter = _probe_codex if platform == "codex" else _probe_omp
-    host_links = None
-    if link_authorizations is not None:
-        host_links = [
-            entry
-            for entry in link_authorizations
-            if entry["payload"]["host_id"] == host["id"]
-        ]
-    try:
-        evidence = adapter(
-            executable, host, bindings, proven, link_authorizations=host_links
-        )
-    except _ProbeError as error:
-        return load_result(error.kind, error.reason)
-    except ContractError as error:
-        return load_result("failed", error.code)
-    server = evidence["server"]
-    tools = server.get("tools") or []
-    mcp_ok = sorted(_PINNED_GRAFT_TOOLS) == sorted(tools) and (
-        platform != "codex"
-        or (
-            server.get("status") == "connected"
-            and server.get("server_version") == GRAFT_PINNED_VERSION
-            and not server.get("tools_error")
-        )
-    )
-    skills = evidence["skills"]
-    skills_ok = skills["errors"] == 0 and sorted(skills["expected"]) == sorted(skills["found"])
-    load = {
-        "status": "verified" if mcp_ok and evidence.get("exit") == 0 else "failed",
-        "reload": evidence.get("reload"),
-        "evidence_scope": _HOST_LOAD_EVIDENCE_SCOPE,
-        "tools": sorted(name for name in tools if name in _PINNED_GRAFT_TOOLS),
-        "exit": evidence.get("exit"),
-    }
-    if not mcp_ok:
-        load["reason"] = "host-load-evidence-mismatch"
-    elif evidence.get("exit") != 0:
-        load["reason"] = "host-exit-nonzero"
-    skill_status = {
-        "status": "verified" if skills_ok else "failed",
-        "skills": sorted(name for name in skills["found"] if name in skills["expected"]),
-    }
-    if not skills_ok:
-        skill_status["expected"] = sorted(skills["expected"])
-        skill_status["reason"] = "skills-evidence-mismatch"
-    if skills.get("link_authorizations") is not None:
-        skill_status["link_authorizations"] = skills["link_authorizations"]
-    return load, skill_status
-
-
-def _worst(checks: Iterable[Mapping[str, Any]]) -> str:
-    statuses = [check["status"] for check in checks]
-    for token in ("failed", "unavailable", "unsupported"):
-        if token in statuses:
-            return token
-    if all(status == "verified" for status in statuses):
-        return "verified"
-    return "unverified"
-
-
-def _disk_status(resource: Mapping[str, Any]) -> dict[str, Any]:
-    details = resource["details"]
-    mapping = {
-        "current": "aligned",
-        "missing": "missing",
-        "unknown-drift": "drifted",
-        "identity-conflict": "blocked",
-    }
-    return {
-        "status": mapping[resource["classification"]],
-        "target": resource["target"],
-        "decision": resource["decision"],
-        "managed_digest": details.get("managed_digest"),
-        "before_managed_digest": details.get("before_managed_digest"),
-        **(
-            {"reason": details["error_code"]}
-            if details.get("error_code")
-            else {}
-        ),
-    }
-
-
-def _legacy_mcp(host: Mapping[str, Any]) -> dict[str, Any]:
-    target = Path(host["config"])
-    try:
-        live = snapshot(target)
-        if live["type"] == "absent":
-            return {"status": "none", "entries": []}
-        if live["type"] != "file":
-            return {"status": "unknown", "reason": "invalid-config"}
-        raw = read_file(target, live)
-    except ContractError as error:
-        # A read racing a concurrent write keeps the contract reason,
-        # distinct from malformed-content invalid-config.
-        return {"status": "unknown", "reason": error.code}
-    except OSError:
-        return {"status": "unknown", "reason": "invalid-config"}
-    if not raw.strip():
-        return {"status": "none", "entries": []}
-    # Parse authority decides: a valid config with only unrelated servers is
-    # genuinely legacy-free; a config that cannot be parsed, names a null or
-    # non-object servers section, or holds a null/non-object server entry is
-    # unknown. A section that is simply absent reports none.
-    servers: Any = None
-    section = False
-    if host["platform"] == "codex":
-        try:
-            document = _toml().parse(raw.decode("utf-8")).unwrap()
-        except (ValueError, RecursionError, UnicodeDecodeError):
-            return {"status": "unknown", "reason": "invalid-config"}
-        section = "mcp_servers" in document
-        servers = document.get("mcp_servers")
-    else:
-        try:
-            document = strict_json_object(raw)
-        except (ValueError, TypeError, RecursionError):
-            return {"status": "unknown", "reason": "invalid-config"}
-        section = "mcpServers" in document
-        servers = document.get("mcpServers")
-    if section and not isinstance(servers, dict):
-        return {"status": "unknown", "reason": "invalid-config"}
-    if servers and any(not isinstance(entry, Mapping) for entry in servers.values()):
-        return {"status": "unknown", "reason": "invalid-config"}
-    legacy = sorted(key for key in (servers or {}) if key.startswith(_SERVER_PREFIX))
-    return {"status": "present" if legacy else "none", "entries": legacy}
-
-
-def _verify_mcp_host(
-    host: Mapping[str, Any],
-    resource: Mapping[str, Any],
     probe: bool,
-    *,
-    link_authorizations: Sequence[Mapping[str, Any]] | None = None,
+    authorizations: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    legacy = _legacy_mcp(host)
-    if host["platform"] == "omp" and legacy["status"] != "unknown":
-        entries = sorted(set(legacy["entries"]) | set(resource["details"].get("legacy", [])))
-        legacy = {"status": "present" if entries else "none", "entries": entries}
-        if not entries and not resource["details"].get("legacy_discovered", False):
-            legacy = {"status": "unknown", "reason": "source-discovery-incomplete"}
+    supported = host["platform"] in _SUPPORTED
     entry: dict[str, Any] = {
         "id": host["id"],
         "platform": host["platform"],
-        "applicability": "supported",
-        "disk": _disk_status(resource),
-        "legacy": legacy,
-    }
-    if not probe:
-        entry["runtime"] = {"status": "unverified"}
-        entry["host"] = {"status": "unverified"}
-        entry["status"] = (
-            "fail" if entry["disk"]["status"] in {"drifted", "missing", "blocked"} else "unverified"
-        )
-        return entry
-    runtime = _runtime_check(resource)
-    binding = _binding_check(host, resource)
-    protocol = _protocol_check(host, resource)
-    load, skills = _host_load_check(host, resource, link_authorizations=link_authorizations)
-    host_status = _worst((binding, protocol, load, skills))
-    entry["runtime"] = runtime
-    entry["host"] = {
-        "status": host_status,
-        "live_reload": dict(_LIVE_RELOAD),
-        "checks": {
-            "binding": binding,
-            "protocol": protocol,
-            "host_load": load,
-            "skills": skills,
-        },
-    }
-    if (
-        entry["disk"]["status"] in {"drifted", "missing", "blocked"}
-        or runtime["status"] == "failed"
-        or host_status == "failed"
-    ):
-        entry["status"] = "fail"
-    elif runtime["status"] == "unavailable" or host_status == "unavailable":
-        entry["status"] = "unavailable"
-    elif host_status == "unsupported":
-        entry["status"] = "unsupported"
-    elif runtime["status"] == "verified" and host_status == "verified":
-        entry["status"] = "pass"
-    else:
-        entry["status"] = "unverified"
-    return entry
-
-
-def _shell_resolution(
-    profile: Mapping[str, str], details: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Parse and load the selected profile in an isolated shell; resolve graft."""
-    shell = profile["shell"]
-    bin_dir = _canonical(Path(profile["bin"]))
-    if not bin_dir.exists():
-        return {"status": "unavailable", "reason": "bin-missing"}
-    if not bin_dir.is_dir():
-        return {"status": "failed", "reason": "bin-not-a-directory"}
-    identity = _command_identity(bin_dir, shell)
-    if identity != details.get("command_identity"):
-        return {"status": "failed", "reason": "selected-executable-changed"}
-    executable = _which(shell if shell != "powershell" else "pwsh")
-    if executable is None and shell == "powershell":
-        executable = _which("powershell")
-    if executable is None:
-        return {"status": "unavailable", "reason": "shell-cli-not-found"}
-    target = Path(profile["path"])
-    before = snapshot(target)
-    if before["type"] != "file":
-        return {"status": "failed", "reason": "profile-missing"}
-    with tempfile.TemporaryDirectory(prefix="sbtd-upgrade-shell-") as directory:
-        holder = Path(directory).resolve()
-        try:
-            fixture = require_private_directory(holder / "fixture", create=True)
-        except ContractError as error:
-            return {"status": "failed", "reason": error.code}
-        require_private_directory(fixture / "home", create=True)
-        selected = fixture / ("profile.ps1" if shell == "powershell" else "profile")
-        selected.write_bytes(read_file(target, before))
-        env = _probe_env(fixture, {"PATH": os.defpath, "SBTD_PROBE_PROFILE": str(selected)})
-        if shell in {"bash", "zsh"}:
-            env["HOME"] = _posix_shell_path(env["HOME"])
-            env["SBTD_PROBE_PROFILE"] = _posix_shell_path(str(selected))
-            # Only the selected profile may expose bin: the seeded PATH is the
-            # bare OS default, never runtime or sibling directories.
-            if os.name == "nt":
-                env["PATH"] = "/usr/bin:/bin"
-            env["SBTD_PROBE_BIN"] = _posix_shell_path(str(bin_dir))
-        else:
-            env["SBTD_PROBE_BIN"] = str(bin_dir)
-            if os.name == "nt":
-                # Get-Command uses PATHEXT for native applications; this adds no PATH entries.
-                env["PATHEXT"] = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
-        marker = "SBTD_RESOLVED_GRAFT="
-        if shell == "powershell":
-            # The winning command is inspected unfiltered: an alias or
-            # function shadowing graft must fail, never be filtered away.
-            script = (
-                "$e=$null;$t=$null;"
-                "[void][System.Management.Automation.Language.Parser]::ParseFile("
-                "$env:SBTD_PROBE_PROFILE,[ref]$t,[ref]$e);"
-                "if($e.Count){exit 41};"
-                "try { . $env:SBTD_PROBE_PROFILE; "
-                "$w=Get-Command graft -ErrorAction Stop; "
-                "if($w.CommandType -ne 'Application' -and $w.CommandType -ne 'ExternalScript'){exit 43}; "
-                "$p=$w.Source; "
-                "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
-                "[Console]::Out.WriteLine('SBTD_PS_ENCODING='+$PSVersionTable.PSVersion.Major+':'+[Text.Encoding]::Default.CodePage); "
-                f"[Console]::Out.WriteLine('{marker}'+$p)"
-                " } catch {exit 42}"
-            )
-            argv = [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
-        else:
-            syntax = [executable, "-n", _posix_shell_path(str(selected))]
-            try:
-                parsed = subprocess.run(
-                    syntax, cwd=fixture, env=env, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, timeout=15, check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                return {"status": "unavailable", "reason": "shell-parse-unavailable"}
-            if parsed.returncode != 0:
-                return {"status": "failed", "reason": "profile-syntax-invalid"}
-            script = (
-                '. "$SBTD_PROBE_PROFILE" >/dev/null 2>&1 || exit 41; '
-                'p=$(command -v graft) || exit 42; '
-                f"printf '{marker}%s\\n' \"$p\""
-            )
-            # Interactive load: real profiles guard on $- / -o interactive, so
-            # the probe must meet the same condition the user session meets.
-            flags = ["--noprofile", "--norc", "-i"] if shell == "bash" else ["-f", "-i"]
-            login_profiles = (
-                (".bash_profile", ".bash_login", ".profile")
-                if shell == "bash" else (".zprofile", ".zlogin")
-            )
-            if target.name in login_profiles:
-                flags.append("-l")
-            argv = [executable, *flags, "-c", script]
-        try:
-            result = subprocess.run(
-                argv, cwd=fixture, env=env, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=15, check=False,
-            )
-        except OSError:
-            return {"status": "unavailable", "reason": "shell-launch-unavailable"}
-        except subprocess.TimeoutExpired:
-            return {"status": "failed", "reason": "shell-probe-timeout"}
-        if result.returncode != 0:
-            reason = {
-                41: "profile-load-failed",
-                42: "graft-not-resolved",
-                43: "graft-resolution-shadowed",
-            }.get(result.returncode, "graft-not-resolved")
-            return {"status": "failed", "reason": reason}
-        resolutions = [
-            line[len(marker):].removesuffix("\r")
-            for line in result.stdout.decode("utf-8", errors="replace").split("\n")
-            if line.startswith(marker)
-        ]
-        expected = {_resolution_key(str(bin_dir / name)) for name in
-                    ("graft", "graft.exe", "graft.cmd", "graft.ps1")}
-        if len(resolutions) != 1 or _resolution_key(resolutions[0]) not in expected:
-            return {"status": "failed", "reason": "graft-resolution-mismatch"}
-        identity = _command_identity(bin_dir, shell)
-        if identity["resolved"] is None or identity["state"]["type"] != "file":
-            return {"status": "failed", "reason": "graft-not-an-ordinary-file"}
-        reported = _resolution_key(resolutions[0])
-        selected_key = _resolution_key(identity["path"])
-        if reported != selected_key:
-            selected_path = Path(identity["path"])
-            extensionless_bash_alias = (
-                os.name == "nt"
-                and shell in {"bash", "zsh"}
-                and selected_path.suffix.lower() == ".exe"
-                and reported == _resolution_key(str(selected_path.with_suffix("")))
-                and not os.path.lexists(selected_path.with_suffix(""))
-            )
-            if not extensionless_bash_alias:
-                return {"status": "failed", "reason": "graft-resolution-mismatch"}
-        pinned = details.get("runtime_cli_targets", [])
-        shim = identity.get("shim")
-        if shim is not None:
-            if shell == "powershell" and shim["template"] == "npm-cmd-shim-ps1" and not shim["relative"].isascii():
-                engines = re.findall(
-                    r"^SBTD_PS_ENCODING=(\d+):(\d+)\r?$",
-                    result.stdout.decode("utf-8", errors="replace"), re.MULTILINE,
-                )
-                if len(engines) != 1 or not (int(engines[0][0]) >= 6 or int(engines[0][1]) == 65001):
-                    return {"status": "failed", "reason": "graft-shim-encoding-unproven"}
-            # A recognized npm wrapper binds its embedded logical cli target,
-            # never the wrapper file itself; the physical wrapper identity is
-            # already proven by the sealed command_identity above.
-            if pinned and not any(
-                str(Path(item["path"]).resolve()) == shim["target"] for item in pinned
-            ):
-                return {"status": "failed", "reason": "graft-runtime-binding-mismatch"}
-        elif pinned and not any(
-            str(Path(item["path"]).resolve()) == identity["resolved"] for item in pinned
-        ):
-            return {"status": "failed", "reason": "graft-runtime-binding-mismatch"}
-        return {
-            "status": "verified", "command": "graft",
-            "runtime_binding": "matched" if pinned else "not-selected",
-            "evidence_scope": "isolated-shell/selected-profile",
-        }
-
-
-def _verify_shell_profile(
-    profile: Mapping[str, str], resource: Mapping[str, Any], probe: bool
-) -> dict[str, Any]:
-    details = resource["details"]
-    disk = _disk_status(resource)
-    legacy_lines = details.get("legacy_lines") or []
-    entry: dict[str, Any] = {
-        "path": profile["path"],
-        "shell": profile["shell"],
-        "applicability": "supported",
-        "disk": disk,
+        "applicability": "supported" if supported else "unsupported",
+        "disk": {"status": "not-applicable"},
         "runtime": {"status": "not-applicable"},
-        "legacy": {
-            "status": "present" if legacy_lines else "none",
-            "lines": legacy_lines,
-        },
+        "legacy": {"status": "not-applicable"},
     }
-    if not probe:
-        entry["host"] = {"status": "unverified"}
-        entry["status"] = (
-            "fail" if disk["status"] in {"drifted", "missing", "blocked"} else "unverified"
-        )
+    if not supported:
+        entry["status"] = "unsupported"
+        entry["host"] = {"status": "not-applicable"}
         return entry
-    resolution = _shell_resolution(profile, details)
-    entry["host"] = {
-        "status": resolution["status"],
-        "checks": {"command_resolution": resolution},
-        "live_reload": {
-            "status": "unverified",
-            "reason": "existing-sessions-not-reloaded",
-        },
-    }
-    if disk["status"] in {"drifted", "missing", "blocked"} or resolution["status"] == "failed":
+    config_paths = [host["config"]]
+    if host["platform"] == "codex":
+        config_paths.append(str(Path(host["config_home"]) / "hooks.json"))
+    problems = []
+    for path in config_paths:
+        try:
+            _regular_or_absent(path)
+        except ContractError as error:
+            problems.append({"path": path, "reason": error.code})
+    if problems:
+        entry["status"] = "blocked"
+        entry["disk"] = {"status": "blocked", "problems": problems}
+        entry["legacy"] = {"status": "unknown"}
+        entry["host"] = {"status": "unverified"}
+        return entry
+    if not probe:
+        entry["status"] = "unverified"
+        entry["host"] = {"status": "unverified"}
+        return entry
+    selected = bool(host["project_roots"] or host["skills_roots"])
+    if not selected:
+        entry["status"] = "unverified"
+        entry["host"] = {
+            "status": "not-applicable",
+            "checks": {
+                "binding": {"status": "not-applicable"},
+                "protocol": {"status": "not-applicable"},
+                "host_load": {"status": "not-applicable"},
+                "skills": {"status": "not-applicable"},
+            },
+            "live_reload": dict(_LIVE_RELOAD),
+        }
+        return entry
+    try:
+        evidence = _probe_selected_host(host, authorizations)
+    except _ProbeError as error:
+        load = {
+            "status": error.kind,
+            "reason": error.reason,
+            "evidence_scope": _HOST_LOAD_EVIDENCE_SCOPE,
+        }
+        skills = {
+            "status": error.kind,
+            "reason": error.reason,
+            "skills": [],
+        }
+        entry["status"] = "fail" if error.kind == "failed" else error.kind
+        entry["host"] = {
+            "status": "failed" if error.kind == "failed" else error.kind,
+            "checks": {
+                "binding": {"status": "not-applicable"},
+                "protocol": {"status": error.kind, "reason": error.reason},
+                "host_load": load,
+                "skills": skills,
+            },
+            "live_reload": dict(_LIVE_RELOAD),
+        }
+        return entry
+    except ContractError as error:
         entry["status"] = "fail"
-    elif resolution["status"] == "unavailable":
-        entry["status"] = "unavailable"
-    else:
-        entry["status"] = "pass"
+        entry["host"] = {
+            "status": "failed",
+            "checks": {
+                "binding": {"status": "not-applicable"},
+                "protocol": {"status": "not-applicable"},
+                "host_load": {
+                    "status": "failed",
+                    "reason": error.code,
+                    "evidence_scope": _HOST_LOAD_EVIDENCE_SCOPE,
+                },
+                "skills": {"status": "failed", "reason": error.code, "skills": []},
+            },
+            "live_reload": dict(_LIVE_RELOAD),
+        }
+        return entry
+    skills_ok = evidence["errors"] == 0 and evidence["found"] == evidence["expected"]
+    protocol_ok = evidence["exit"] == 0
+    skill_status: dict[str, Any] = {
+        "status": "verified" if skills_ok else "failed",
+        "skills": list(evidence["found"]),
+    }
+    if not skills_ok:
+        skill_status["expected"] = list(evidence["expected"])
+        skill_status["reason"] = "skills-evidence-mismatch"
+    if evidence["link_authorizations"]:
+        skill_status["link_authorizations"] = evidence["link_authorizations"]
+    load_status = {
+        "status": "verified" if protocol_ok and skills_ok else "failed",
+        "evidence_scope": _HOST_LOAD_EVIDENCE_SCOPE,
+        "exit": evidence["exit"],
+    }
+    if not protocol_ok:
+        load_status["reason"] = "host-exit-nonzero"
+    elif not skills_ok:
+        load_status["reason"] = "skills-evidence-mismatch"
+    failed = not protocol_ok or not skills_ok
+    entry["status"] = "fail" if failed else "pass"
+    entry["host"] = {
+        "status": "failed" if failed else "verified",
+        "checks": {
+            "binding": {"status": "not-applicable"},
+            "protocol": {"status": "verified" if protocol_ok else "failed"},
+            "host_load": load_status,
+            "skills": skill_status,
+        },
+        "live_reload": dict(_LIVE_RELOAD),
+    }
     return entry
 
 
@@ -2815,42 +2448,33 @@ def verify_hosts(
     package_root: Path | str | None = None,
     probe: bool = False,
     link_authorizations: Sequence[Mapping[str, Any]] | None = None,
+    completed_targets: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Per-domain disk/runtime/host/legacy status; probe adds real evidence.
-
-    ``link_authorizations`` carries sealed ``sbtd_probe_links`` entries
-    (``{"authorization_id", "payload"}``) already bound to the upgrade plan
-    by the engine; without ``probe`` they are never consulted.
-    """
-    root = _package_root(package_root)
-    resources = {
-        resource["target"]: resource
-        for resource in build_host_resources(scope, package_root=root)
-    }
+    """Selected-host protocol and Skills evidence. Never starts a removed server."""
+    del package_root
+    if link_authorizations and not probe:
+        _fail("invalid-argument", "link authorizations are only meaningful for an explicit probe")
+    authorizations = list(link_authorizations or [])
     result: dict[str, Any] = {"probe": bool(probe), "hosts": [], "shell_profiles": []}
-    for host in _scope_hosts(scope):
-        if host["platform"] not in _SUPPORTED_MCP_PLATFORMS:
-            result["hosts"].append(
-                {
-                    "id": host["id"],
-                    "platform": host["platform"],
-                    "applicability": "unsupported",
-                    "status": "unsupported",
-                    "disk": {"status": "not-applicable"},
-                    "runtime": {"status": "not-applicable"},
-                    "host": {"status": "not-applicable"},
-                    "legacy": {"status": "not-applicable"},
-                }
-            )
-            continue
+    for host in _scope_hosts(scope, completed_targets=completed_targets):
         result["hosts"].append(
-            _verify_mcp_host(
-                host, resources[host["config"]], probe,
-                link_authorizations=link_authorizations,
-            )
+            _host_entry(host, probe=bool(probe), authorizations=authorizations)
         )
     for profile in _scope_shell_profiles(scope):
+        try:
+            absent = _regular_or_absent(profile["path"]) == "absent"
+        except ContractError:
+            absent = False
         result["shell_profiles"].append(
-            _verify_shell_profile(profile, resources[profile["path"]], probe)
+            {
+                "path": profile["path"],
+                "shell": profile["shell"],
+                "applicability": "supported",
+                "status": "unverified",
+                "disk": {"status": "not-applicable"},
+                "runtime": {"status": "not-applicable"},
+                "host": {"status": "not-applicable"},
+                "legacy": {"status": "absent" if absent else "unverified", "lines": []},
+            }
         )
     return result

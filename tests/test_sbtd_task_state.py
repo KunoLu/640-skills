@@ -64,6 +64,140 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(resumed.document.events, ())
         self.assertIn("Keep narrow scope.", resumed.document.text)
 
+    def test_unproved_git_image_keeps_both_ignore_modes(self) -> None:
+        from onboard import project_git_environment
+
+        store = TaskStore(self.root)
+        image = store._ensure_git()
+        clean = project_git_environment(smoke=True)
+        subprocess.run([str(image), "-C", str(self.root), "config", "--local", "core.ignoreCase", "false"],
+                       env=clean, check=True, capture_output=True)
+        with mock.patch.dict(os.environ, clean, clear=True):
+            for selected in (None, str(self.root.parent / "missing-image"), sys.executable, str(image)):
+                with self.subTest(selected=selected), mock.patch.object(store, "_operator_git", return_value=selected):
+                    expected = (False,) if selected == str(image) else (False, True)
+                    self.assertEqual(store._ignore_case_modes(live=True), expected)
+                    self.assertEqual(store._ignore_case_modes(), expected)
+
+    @unittest.skipUnless(os.name == "nt", "requires a native Windows case-sensitive directory")
+    def test_windows_case_distinct_git_images_are_not_the_same_file(self) -> None:
+        images = self.root.parent / "images"
+        images.mkdir()
+        subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(images), "enable"],
+                       check=True, capture_output=True, timeout=30)
+        native, operator = images / "git.exe", images / "GIT.exe"
+        # These are data-only identity fixtures. Neither file may be executed.
+        native.touch(exist_ok=False)
+        operator.touch(exist_ok=False)
+        self.assertEqual(native, operator)  # WindowsPath compares their spellings case-insensitively.
+        self.assertFalse(os.path.samefile(native, operator))
+        alias = images / "same-file.exe"
+        os.link(native, alias)
+        store = TaskStore(self.root, git=native)
+        with mock.patch.object(store, "_operator_git", return_value=str(operator)):
+            self.assertFalse(store._operator_uses_native_git())
+        with mock.patch.object(store, "_operator_git", return_value=str(alias)):
+            self.assertTrue(store._operator_uses_native_git())
+        for suffix in (".cmd", ".BAT"):
+            with self.subTest(suffix=suffix):
+                batch_name = images / ("git" + suffix)
+                os.link(native, batch_name)
+                self.assertTrue(os.path.samefile(native, batch_name))
+                with mock.patch.object(store, "_operator_git", return_value=str(batch_name)):
+                    self.assertFalse(store._operator_uses_native_git())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlink path resolution")
+    def test_operator_git_preserves_parent_after_symlink_in_relative_path(self) -> None:
+        from onboard import native_git_argv, project_git_environment
+
+        caller = self.root.parent / "caller"
+        physical = self.root.parent / "operator"
+        (physical / "child").mkdir(parents=True)
+        (physical / "bin").mkdir()
+        caller.mkdir()
+        (caller / "link").symlink_to(physical / "child", target_is_directory=True)
+        ignore = self.root / ".gitignore"
+        rule = b"/.SBTD/\n"
+        ignore.write_bytes(rule)
+        config = native_git_argv(self.root, "config", "--local", "core.ignoreCase", "false")
+        subprocess.run(
+            config,
+            env=project_git_environment(self.env, smoke=True), check=True, capture_output=True, timeout=10,
+        )
+        git = physical / "bin/git"
+        git.write_bytes(b'#!/bin/sh\nexec "$FIXTURE_GIT" -c core.ignoreCase=true "$@"\n')
+        git.chmod(0o700)
+        previous = Path.cwd()
+        try:
+            os.chdir(caller)
+            with mock.patch.dict(os.environ, {
+                "PATH": os.pathsep.join(("link/../bin", str(Path(config[0]).parent))),
+                "FIXTURE_GIT": config[0],
+            }):
+                created = TaskStore(self.root).create(
+                    "operator-git", body="Local task.\n", confirmed=True,
+                )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(created.task_path, ".sbtd/tasks/operator-git/task.md")
+        self.assertEqual(TaskStore(self.root).inspect().task_path, created.task_path)
+        self.assertEqual(ignore.read_bytes(), rule)
+
+    def test_operator_ignore_check_uses_the_selected_git(self) -> None:
+        from onboard import native_git_argv, project_git_environment
+
+        config = native_git_argv(self.root, "config", "--local", "core.ignoreCase", "false")
+        subprocess.run(
+            config,
+            env=project_git_environment(self.env, smoke=True), check=True, capture_output=True, timeout=10,
+        )
+        excludes = self.root.parent / "operator ignores"
+        excludes.write_bytes(b"/.sbtd/\n")
+        ignore = self.root / ".gitignore"
+        ignore.write_bytes(b"# No local protection.\n")
+        if os.name == "nt":
+            selected = self.root.parent / "selected-git.cmd"
+            selected.write_bytes(
+                b'@"%FIXTURE_GIT%" -c core.ignoreCase=true -c "core.excludesFile=%FIXTURE_EXCLUDES%" %*\r\n',
+            )
+        else:
+            selected = self.root.parent / "selected-git"
+            selected.write_bytes(
+                b'#!/bin/sh\nexec "$FIXTURE_GIT" -c core.ignoreCase=true -c "core.excludesFile=$FIXTURE_EXCLUDES" "$@"\n',
+            )
+            selected.chmod(0o700)
+        with mock.patch.dict(os.environ, {"FIXTURE_GIT": config[0], "FIXTURE_EXCLUDES": str(excludes)}):
+            store = TaskStore(self.root)
+            with mock.patch.object(store, "_operator_git", return_value=str(selected)):
+                with self.assertRaises(TaskStateError):
+                    store.create("protected-task", body="Local task.\n", confirmed=True)
+                self.assertFalse((self.root / ".sbtd").exists())
+                self.assertEqual(ignore.read_bytes(), b"# No local protection.\n")
+                ignore.write_bytes(b"/.SBTD/\n")
+                created = store.create("protected-task", body="Local task.\n", confirmed=True)
+        self.assertEqual(created.task_path, ".sbtd/tasks/protected-task/task.md")
+        self.assertEqual(ignore.read_bytes(), b"/.SBTD/\n")
+
+    def test_default_user_excludes_do_not_authorize_local_state(self) -> None:
+        ignore = self.root / ".gitignore"
+        ignore.write_bytes(b"# No local protection.\n")
+        user_config = self.root.parent / "operator-config"
+        (user_config / "git").mkdir(parents=True)
+        (user_config / "git/ignore").write_bytes(b"/.sbtd/\n")
+        with mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(user_config)):
+            for policy in ("operator", "bounded"):
+                with self.subTest(policy=policy):
+                    store = TaskStore(self.root, git_policy=policy)
+                    with self.assertRaises(TaskStateError):
+                        store.create("local-task", body="Local task.\n", confirmed=True)
+                    self.assertFalse((self.root / ".sbtd").exists())
+            repo_exclude = self.root / ".git/info/exclude"
+            repo_exclude.parent.mkdir(exist_ok=True)
+            repo_exclude.write_bytes(b"/.sbtd/\n")
+            created = TaskStore(self.root).create("local-task", body="Local task.\n", confirmed=True)
+        self.assertEqual(created.task_path, ".sbtd/tasks/local-task/task.md")
+        self.assertEqual(ignore.read_bytes(), b"# No local protection.\n")
+
     def test_partial_ignore_protection_never_authorizes_local_writes(self) -> None:
         for protected in (
             "/.sbtd/active-task.json",

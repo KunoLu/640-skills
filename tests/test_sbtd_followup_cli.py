@@ -19,6 +19,11 @@ _FOLLOWUP_OPTIONS = (
     ("--followup-cleanup-receipt", "/private/cleanup.json"),
 )
 
+_RETIREMENT_OPTIONS = (
+    "--followup-retirement-plan", "/private/backup/retirement-plan.json",
+    "--followup-retirement-receipt", "/private/backup/retirement-receipt.json",
+)
+
 
 class FollowupCliTests(unittest.TestCase):
     def _argv(self, *extra, phase="plan"):
@@ -64,6 +69,19 @@ class FollowupCliTests(unittest.TestCase):
         self.assertEqual(args.followup_cleanup_receipt, "/private/cleanup.json")
         self.assertEqual(args.deployment_mode, "init")
         self.assertEqual(args.deployment_platform, "omp")
+
+    def test_followup_standalone_retirement_requires_pair_and_predecessor(self):
+        args = onboard_arguments.parse_workflow_args(self._followup_argv(*_RETIREMENT_OPTIONS))
+        self.assertEqual(args.followup_retirement_plan, _RETIREMENT_OPTIONS[1])
+        self.assertEqual(args.followup_retirement_receipt, _RETIREMENT_OPTIONS[3])
+        for inputs in (
+            self._followup_argv(*_RETIREMENT_OPTIONS[:2]),
+            self._followup_argv(*_RETIREMENT_OPTIONS[:3], ""),
+            self._argv(*_RETIREMENT_OPTIONS, "--deployment-mode", "init", "--deployment-platform", "omp"),
+            self._argv(*_RETIREMENT_OPTIONS, phase="apply"),
+        ):
+            with self.subTest(inputs=inputs):
+                self.assert_parse_error(inputs)
 
     def test_partial_followup_group_is_rejected(self):
         # Each single option alone, and all-but-one, must fail closed.

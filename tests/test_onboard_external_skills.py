@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -492,6 +493,108 @@ class ExternalSkillInstallTests(unittest.TestCase):
         )
         self.assertFalse(self.git_log.exists())
 
+    def test_explicit_skill_install_preserves_nested_host_configuration(self) -> None:
+        config = self.skills_dir / "diagnosing-bugs" / "domain" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b'keep = "fixture"\n')
+        self.env["CODEX_HOME"] = str(config.parent)
+        completed = self.run_onboard(
+            "install-external-skills", "--scope", "global", "--global-skills-dir", str(self.skills_dir),
+            "--skills", "diagnosing-bugs", "--source", "stable", "--yes", "--json",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["transaction"]["status"], "aborted-before-commit")
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        self.assertFalse((config.parents[1] / "SKILL.md").exists())
+
+    def test_external_install_protects_both_effective_omp_directories(self) -> None:
+        # OMP's MCP resolver expands "~"; its rules resolver uses a literal
+        # directory under the current working directory.
+        self.skills_dir = self.home / "skills"
+        skill = self.write_valid_skill(self.skills_dir / "diagnosing-bugs", "diagnosing-bugs", "old payload")
+        work = self.root / "work"
+        work.mkdir()
+        rules = work / "~" / "skills" / skill.name / "agent"
+        mcp = skill / "agent"
+        rules.mkdir(parents=True)
+        mcp.mkdir()
+        originals = {
+            rules / "AGENTS.md": b"operator rules\n",
+            mcp / "mcp.json": b'{"mcpServers":{}}\n',
+            mcp / ".mcp.json": b'{"mcpServers":{"operator":{"command":"fixture-only"}}}\n',
+        }
+        for path, raw in originals.items():
+            path.write_bytes(raw)
+        env = {
+            key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP", "COMSPEC")
+            if key in os.environ
+        }
+        env.update(
+            HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(self.home / ".codex"),
+            PI_CODING_AGENT_DIR=f"~/skills/{skill.name}/agent", PATH=str(self.bin_dir),
+        )
+        old_skill = (skill / "SKILL.md").read_bytes()
+        for target_root, name, blocked in (
+            (self.skills_dir, skill.name, True),
+            (rules.parent.parent, skill.name, True),
+            (self.skills_dir, "tdd", False),
+        ):
+            with self.subTest(target_root=target_root, name=name):
+                before = {path: path.stat() for path in originals}
+                completed = subprocess.run(
+                    (sys.executable, "-B", str(ONBOARD), "install-external-skills",
+                     "--scope", "global", "--global-skills-dir", str(target_root),
+                     "--skills", name, "--source", "stable", "--yes", "--json"),
+                    cwd=work, env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                self.assertEqual(completed.returncode, 1 if blocked else 0, completed.stderr or completed.stdout)
+                result = json.loads(completed.stdout)
+                self.assertEqual(result["transaction"]["status"], "aborted-before-commit" if blocked else "committed")
+                if blocked:
+                    self.assertIn("overlaps the active host configuration directory", result["results"][0]["error"])
+                    self.assertEqual(list(target_root.glob(".sbtd-external-*")), [])
+                else:
+                    self.assertTrue((target_root / name / "SKILL.md").is_file())
+                self.assertEqual((skill / "SKILL.md").read_bytes(), old_skill)
+                for path, raw in originals.items():
+                    self.assertEqual(path.read_bytes(), raw)
+                    self.assertTrue(os.path.samestat(before[path], path.stat()))
+                    self.assertEqual(before[path].st_mtime_ns, path.stat().st_mtime_ns)
+
+    def test_explicit_install_keeps_launcher_in_replaced_skill_tree(self) -> None:
+        target = self.write_valid_skill(self.skills_dir / "diagnosing-bugs", "diagnosing-bugs")
+        launcher = target / "nested/sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"historical entry; never execute\n")
+        completed = self.run_onboard(
+            "install-external-skills", "--scope", "global", "--global-skills-dir", str(self.skills_dir),
+            "--skills", "diagnosing-bugs", "--source", "stable", "--yes", "--json",
+        )
+        self.assertEqual(completed.returncode, 1, completed.stderr or completed.stdout)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["transaction"]["status"], "aborted-before-commit")
+        self.assertIn("affected Codex or OMP domain", result["results"][0]["error"])
+        self.assertEqual(launcher.read_bytes(), b"historical entry; never execute\n")
+        self.assertEqual(list(self.skills_dir.glob(".sbtd-external-*")), [])
+
+    def test_install_preserves_active_config_inside_a_legacy_alias(self) -> None:
+        alias = self.skills_dir / "writing-great-skills"
+        self.write_valid_skill(alias, alias.name, "legacy payload")
+        config = alias / "private-domain" / "config.toml"
+        config.parent.mkdir()
+        config.write_bytes(b'keep = "fixture"\n')
+        self.env["CODEX_HOME"] = str(config.parent)
+        completed = self.run_onboard(
+            "install-external-skills", "--scope", "global", "--global-skills-dir", str(self.skills_dir),
+            "--skills", "writing-for-agents", "--source", "stable", "--yes", "--json",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(json.loads(completed.stdout)["transaction"]["status"], "aborted-before-commit")
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        self.assertTrue((alias / "SKILL.md").is_file())
+        self.assertFalse((self.skills_dir / "writing-for-agents").exists())
+
     def test_stable_reset_install_replaces_retired_writing_skill(self) -> None:
         self.write_valid_skill(
             self.skills_dir / "writing-great-skills",
@@ -530,6 +633,24 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 for item in payload["results"]
             )
         )
+
+    def test_legacy_host_overlap_blocks_before_installing_any_replacement(self) -> None:
+        for name in ("diagnose", "zoom-out"):
+            self.write_valid_skill(self.skills_dir / name, name, "historical content")
+        config = self.skills_dir / "zoom-out" / "domain" / "config.toml"
+        config.parent.mkdir()
+        config.write_bytes(b'keep = "fixture"\n')
+        self.env["CODEX_HOME"] = str(config.parent)
+        completed = self.run_onboard(
+            "migrate-external-skills", "--scope", "global", "--global-skills-dir",
+            str(self.skills_dir), "--source", "stable", "--yes", "--json",
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["installationResults"], [])
+        self.assertEqual(config.read_bytes(), b'keep = "fixture"\n')
+        self.assertTrue((self.skills_dir / "diagnose/SKILL.md").is_file())
+        self.assertFalse((self.skills_dir / "diagnosing-bugs").exists())
 
     def test_migrate_external_skills_installs_replacements_for_all_legacy_aliases(
         self,
@@ -1033,6 +1154,274 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 self.assertEqual(
                     recovery.read_text(encoding="utf-8"), "previous payload"
                 )
+
+    def test_init_rechecks_live_registrations_after_required_skills_stage(self) -> None:
+        onboard = self.load_onboard_module()
+        codex_home = self.home / ".codex"
+        codex_home.mkdir()
+        config = codex_home / "config.toml"
+        launcher = self.skills_dir / "sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"historical launcher; never execute\n")
+        registration = (
+            f"[mcp_servers.saved-during-staging]\ncommand = {json.dumps(sys.executable)}\n"
+            f"args = [{json.dumps(str(launcher))}]\n"
+        ).encode()
+        stage = onboard.stage_external_skills
+
+        def add_registration(*args):
+            staged = stage(*args)
+            config.write_bytes(registration)
+            return staged
+
+        parser = onboard.build_parser()
+        flags = ["--platform", "codex", "--retirement-domain", "omp",
+                 "--global-skills-dir", str(self.skills_dir), "--json"]
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {
+                "HOME": str(self.home), "USERPROFILE": str(self.home), "CODEX_HOME": str(codex_home),
+                "PI_CONFIG_DIR": ".omp", "OMP_PROFILE": "", "PI_PROFILE": "", "PI_CODING_AGENT_DIR": "",
+                "PATH": str(self.bin_dir),
+            }, clear=True),
+            mock.patch.object(onboard, "stage_external_skills", side_effect=add_registration),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.run("plan", parser.parse_args(["plan", "--action", "init", *flags]))
+            self.assertEqual(code, 0, out.getvalue())
+            confirmation = json.loads(out.getvalue())["graftRetirement"]["confirmationId"]
+            self.assertIsNotNone(confirmation)
+            out.seek(0)
+            out.truncate(0)
+            args = parser.parse_args(["init", "--yes", "--confirm-retirement", confirmation, *flags])
+            code = onboard.run(args.mode, args)
+        self.assertEqual(code, 3, out.getvalue())
+        result = json.loads(out.getvalue())
+        row = next(row for row in result["operationResults"] if row["label"] == "global skill sbtd-workflow-onboard")
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("Bind each affected domain", row["reason"])
+        self.assertNotIn("retirementResult", result)
+        self.assertEqual(config.read_bytes(), registration)
+        self.assertEqual(launcher.read_bytes(), b"historical launcher; never execute\n")
+
+    def test_reset_rechecks_skills_and_registrations_after_external_staging(self) -> None:
+        from onboard_contracts import canonical_json_bytes, operation_id, resource_id
+        from sbtd_migration_files import require_private_directory, snapshot
+        import sbtd_migration_files
+
+        onboard = self.load_onboard_module()
+        cases = (
+            ("writing-for-agents", "sbtd-workflow-onboard", True),
+            ("diagnose", "sbtd-workflow-onboard", True),
+            ("registration", "sbtd-workflow-onboard", True),
+            ("registration", "diagnosing-bugs", False),
+            ("launcher", "sbtd-workflow-onboard", True),
+            ("fence", "sbtd-workflow-onboard", True),
+            ("fence-created", "sbtd-workflow-onboard", True),
+            ("fence-after-global-backup", "sbtd-workflow-onboard", True),
+            ("fence-after-global-backup-occupied", "sbtd-workflow-onboard", True),
+            ("fence-after-global-backup-replaced", "sbtd-workflow-onboard", True),
+            ("fence-after-backup", "sbtd-workflow-onboard", True),
+        )
+        for changed, target_name, confirmed in cases:
+            with self.subTest(changed=changed, target=target_name, confirmed=confirmed):
+                root = self.root / f"{target_name}-{changed}"
+                skills = root / "skills"
+                target = skills / target_name
+                entry = "scripts/sbtd_graft_entry.py" if confirmed else "scripts/old/sbtd_graft_entry.py"
+                launcher = target / entry
+                launcher.parent.mkdir(parents=True)
+                launcher.write_bytes(b"old launcher; never execute\n")
+                user_data = target / "user-note.txt"
+                user_data.write_bytes(b"keep user data\n")
+                for name in ("diagnosing-bugs", "writing-for-agents") if confirmed else (target_name,):
+                    self.write_valid_skill(skills / name, name, "before")
+                domain = root / "codex"
+                domain.mkdir()
+                config = domain / "config.toml"
+                flags = ["--platform", "codex", "--retirement-domain", "omp",
+                         "--global-skills-dir", str(skills), "--json"]
+                project = root / "project"
+                agents = project / "AGENTS.md"
+                ordinary_rules = b"original project rules\n"
+                fenced_rules = ordinary_rules + b"\n<!-- graft:start -->\nGraft rules\n<!-- graft:end -->\n"
+                global_agents = domain / "AGENTS.md"
+                global_original = b"original global rules\n"
+                concurrent = b"concurrent global rules\n"
+                original_identity = None
+                if changed.startswith("fence"):
+                    global_agents.write_bytes(global_original)
+                    original_identity = global_agents.stat()
+                    project.mkdir()
+                    if changed != "fence-created":
+                        agents.write_bytes(ordinary_rules)
+                    flags += ["--projects-root", str(project)]
+                if confirmed:
+                    from tests.test_sbtd_retirement import released_codex_mcp_bytes
+
+                    config.write_bytes(released_codex_mcp_bytes(b"", {"sbtd-graft": {
+                        "command": sys.executable, "args": [
+                            "-E", "-s", str(launcher), "mcp", "--node", str(root / "node"),
+                            "--entry", str(root / "cli.js"),
+                        ],
+                    }}))
+                    original_config = config.read_bytes()
+                    vault = require_private_directory(root / "vault", create=True)
+                    history = vault / "historical-result.json"
+                    resource = resource_id("toml", str(config))
+                    history.write_bytes(canonical_json_bytes({"graftWiring": {"operationResults": [{
+                        "phase": "deploy", "resource_id": resource,
+                        "operation_ids": [operation_id("deploy", resource, "graft-mcp")],
+                        "dependent_projects": [], "status": "succeeded", "error": None,
+                        "before": {"type": "absent", "checksum": None}, "backup_ref": None,
+                        "after": snapshot(config),
+                    }]}}))
+                    descriptor = vault / "descriptor.json"
+                    binding = {"schema": "sbtd-retirement-evidence/1",
+                               "items": [{"kind": "operation-results", "path": str(history)}]}
+                    descriptor.write_bytes(canonical_json_bytes({
+                        "schema_version": 1, "payload": binding,
+                        "descriptor_id": hashlib.sha256(canonical_json_bytes(binding)).hexdigest(),
+                    }))
+                    flags += ["--retirement-backup-root", str(vault), "--retirement-evidence", str(descriptor)]
+                new_registration = (
+                    f"[mcp_servers.saved-during-staging]\ncommand = {json.dumps(sys.executable)}\n"
+                    f"args = [{json.dumps(str(launcher))}]\n"
+                ).encode()
+                stage = onboard.stage_external_skills
+                rename_entry = sbtd_migration_files.rename_entry_exclusive
+
+                def change_after_backup(source, destination):
+                    rename_entry(source, destination)
+                    if changed == "fence-after-backup" and source == agents:
+                        agents.write_bytes(fenced_rules)
+                    if changed.startswith("fence-after-global-backup") and source == global_agents:
+                        agents.write_bytes(fenced_rules)
+                        if changed.endswith("-occupied"):
+                            global_agents.write_bytes(concurrent)
+                        elif changed.endswith("-replaced"):
+                            # Leave the original available outside the backup name. A
+                            # byte-identical but foreign inode does not authorize restore.
+                            rename_entry(destination, domain / "fixture-original.md")
+                            destination.write_bytes(global_original)
+
+                def change_during_staging(*args):
+                    staged = stage(*args)
+                    if changed == "registration":
+                        self.assertFalse(config.exists())
+                        config.write_bytes(new_registration)
+                    elif changed in {"fence", "fence-created"}:
+                        agents.write_bytes(fenced_rules)
+                    elif changed == "launcher":
+                        replacement = launcher.with_suffix(".replacement")
+                        replacement.write_bytes(launcher.read_bytes())
+                        os.replace(replacement, launcher)
+                    elif not changed.startswith("fence-after"):
+                        self.write_valid_skill(skills / changed, changed, "concurrent change")
+                    return staged
+
+                parser = onboard.build_parser()
+                environment = {
+                    key: os.environ[key] for key in ("SystemRoot", "WINDIR", "TEMP", "TMP")
+                    if key in os.environ
+                }
+                environment.update(
+                    HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(domain),
+                    PATH=str(self.bin_dir), DO_NOT_TRACK="1",
+                )
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    stdout = io.StringIO()
+                    with contextlib.redirect_stdout(stdout):
+                        code = onboard.run("plan", parser.parse_args(["plan", "--action", "reset", *flags]))
+                    self.assertEqual(code, 0, stdout.getvalue())
+                    confirmation = json.loads(stdout.getvalue())["graftRetirement"]["confirmationId"]
+                    self.assertIsNotNone(confirmation)
+                    flags += ["--confirm-retirement", confirmation]
+                    before = (skills / "diagnosing-bugs/SKILL.md").read_bytes()
+                    stdout = io.StringIO()
+                    with (
+                        mock.patch.object(onboard, "stage_external_skills", side_effect=change_during_staging),
+                        mock.patch.object(
+                            sbtd_migration_files, "rename_directory_exclusive",
+                            wraps=sbtd_migration_files.rename_directory_exclusive,
+                        ) as move,
+                        mock.patch.object(sbtd_migration_files, "rename_entry_exclusive", side_effect=change_after_backup),
+                        contextlib.redirect_stdout(stdout),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        code = onboard.run("reset", parser.parse_args(["reset", "--yes", *flags]))
+
+                payload = json.loads(stdout.getvalue())
+                transaction = payload["requiredExternalInstall"]["transaction"]
+                if changed.startswith("fence"):
+                    self.assertEqual(code, 3, payload)
+                    self.assertEqual(transaction["status"], "committed")
+                    self.assertEqual(agents.read_bytes(), fenced_rules)
+                    if changed.endswith("-occupied"):
+                        self.assertEqual(global_agents.read_bytes(), concurrent)
+                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertEqual(held.read_bytes(), global_original)
+                        self.assertTrue(os.path.samestat(held.stat(), original_identity))
+                        self.assertEqual(payload["backups"], [{"target": str(global_agents), "backup": str(held)}])
+                    elif changed.endswith("-replaced"):
+                        self.assertFalse(global_agents.exists())
+                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertFalse(os.path.samestat(held.stat(), original_identity))
+                        self.assertEqual(held.read_bytes(), global_original)
+                        recovered = domain / "fixture-original.md"
+                        self.assertTrue(os.path.samestat(recovered.stat(), original_identity))
+                        self.assertEqual(payload["backups"], [{"target": str(global_agents), "backup": str(held)}])
+                    elif changed == "fence-after-backup":
+                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertEqual(held.read_bytes(), global_original)
+                        self.assertTrue(os.path.samestat(held.stat(), original_identity))
+                        self.assertEqual(global_agents.read_bytes(), onboard.GLOBAL_AGENTS_TEMPLATE.read_bytes())
+                    else:
+                        self.assertEqual(global_agents.read_bytes(), global_original)
+                        self.assertTrue(os.path.samestat(global_agents.stat(), original_identity))
+                        self.assertEqual(list(domain.glob("AGENTS.md.*")), [])
+                        self.assertEqual(payload["backups"], [])
+                    backups = list(project.glob("AGENTS.md.*"))
+                    if changed != "fence-after-backup":
+                        self.assertEqual(backups, [])
+                    else:
+                        (backup,) = backups
+                        self.assertEqual(backup.read_bytes(), ordinary_rules)
+                        denied = [row for row in payload["operationResults"] if row["target"] == str(agents)]
+                        self.assertEqual([row["status"] for row in denied], ["failed"])
+                elif changed == "registration" and confirmed:
+                    # External staging completed, but the bundled launcher was not withdrawn.
+                    self.assertEqual(code, 3, payload)
+                    self.assertEqual(transaction["status"], "committed")
+                    denied = [row for row in payload["operationResults"] if row["target"] == str(target)]
+                    self.assertEqual([row["status"] for row in denied], ["failed"])
+                else:
+                    self.assertEqual(code, 4, payload)
+                    self.assertEqual(transaction["status"], "aborted-before-commit")
+                    move.assert_not_called()
+                    self.assertEqual((skills / "diagnosing-bugs/SKILL.md").read_bytes(), before)
+                if changed != "fence-after-backup":
+                    self.assertEqual(launcher.read_bytes(), b"old launcher; never execute\n")
+                    self.assertEqual(user_data.read_bytes(), b"keep user data\n")
+                if changed == "registration":
+                    self.assertEqual(config.read_bytes(), new_registration)
+                elif changed == "launcher":
+                    self.assertFalse(config.exists())
+                elif not changed.startswith("fence"):
+                    self.assertIn(b"concurrent change", (skills / changed / "SKILL.md").read_bytes())
+                    self.assertFalse(config.exists())
+                if confirmed:
+                    retirement = payload["retirementResult"]
+                    self.assertEqual(retirement["status"], "cleaned")
+                    if changed.startswith("fence"):
+                        self.assertFalse(config.exists())
+                    self.assertTrue(Path(retirement["receipt_path"]).is_file())
+                    self.assertTrue(any(
+                        path.read_bytes() == original_config for path in vault.rglob("*") if path.is_file()
+                    ))
+                else:
+                    self.assertNotIn("retirementResult", payload)
 
     def test_stable_manifest_paths_cannot_escape_the_declared_root(self) -> None:
         onboard = self.load_onboard_module()

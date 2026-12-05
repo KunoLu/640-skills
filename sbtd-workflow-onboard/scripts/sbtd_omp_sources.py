@@ -1,4 +1,4 @@
-"""Read-only OMP 18.2.5 MCP source discovery for SBTD deployment.
+"""Read-only OMP path resolution and MCP source discovery.
 
 This module mirrors the pinned host's configuration selection without importing
 or launching it. It parses declared files only; environment expansion,
@@ -7,18 +7,21 @@ provider commands, and every write stay out of this layer.
 
 from __future__ import annotations
 
+import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
 import onboard_contracts as contracts
 from sbtd_migration_files import read_file, snapshot
-from sbtd_omp_wiring import _servers, _strict_json, analyze_omp_configuration
 from sbtd_project import (
     TaskDataError,
+    _check_finite,
     _build_safe_loader,
+    _reject_json_constant,
+    _reject_json_duplicates,
     require_dependency,
     validate_json_compatible,
 )
@@ -26,7 +29,6 @@ from sbtd_project import (
 __all__ = [
     "active_omp_agent_dir",
     "active_omp_paths",
-    "analyze_omp_sources",
     "discover_omp_sources",
     "omp_config_root",
 ]
@@ -204,12 +206,12 @@ def _yaml_settings(raw: bytes) -> dict[str, Any]:
 
 
 def _provider_settings(
-    agent: Path, inputs: dict[str, dict[str, Any]]
+    agent: Path, read_input: Callable[[Path], bytes | None]
 ) -> dict[str, Any]:
     yml = agent / "config.yml"
     yaml_path = agent / "config.yaml"
-    yml_raw = _read_snapshot(yml, inputs)
-    yaml_raw = _read_snapshot(yaml_path, inputs)
+    yml_raw = read_input(yml)
+    yaml_raw = read_input(yaml_path)
     selected_raw = yml_raw if yml_raw is not None else yaml_raw
     settings = _yaml_settings(selected_raw) if selected_raw is not None else {}
     result: dict[str, Any] = {
@@ -236,19 +238,19 @@ def _provider_settings(
 def _guard_dynamic_sources(
     roots: Sequence[Path],
     agent: Path,
-    inputs: dict[str, dict[str, Any]],
+    read_input: Callable[[Path, Collection[str] | None], bytes | None],
     environ: Mapping[str, str],
     *,
     claude_user_settings: Path | None,
 ) -> None:
     if environ.get("PI_CONFIG_FILES", "").strip():
         _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
-    if _read_snapshot(agent / ".env", inputs) is not None:
+    if read_input(agent / ".env", None) is not None:
         _fail("invalid-config", "the active OMP agent environment is dynamic")
-    if _read_snapshot(agent / "settings.json", inputs) is not None:
+    if read_input(agent / "settings.json", None) is not None:
         _fail("invalid-config", "legacy OMP settings cannot be safely analyzed")
     if claude_user_settings is not None:
-        raw = _read_snapshot(claude_user_settings, inputs)
+        raw = read_input(claude_user_settings, None)
         if raw is not None:
             settings = _strict_json(raw, "Claude user settings")
             if not isinstance(settings, dict):
@@ -259,13 +261,14 @@ def _guard_dynamic_sources(
                     "Claude user extension settings cannot be safely analyzed",
                 )
     for root in roots:
+        projects = (str(root),)
         for path, parser in (
             (root / ".omp/config.yml", "yaml"),
             (root / ".omp/config.yaml", "yaml"),
             (root / ".omp/settings.json", "json"),
             (root / ".claude/settings.json", "json"),
         ):
-            raw = _read_snapshot(path, inputs)
+            raw = read_input(path, projects)
             if raw is None:
                 continue
             settings = (
@@ -294,6 +297,48 @@ def _user_enabled(
     if provider == "claude" and environ.get("CLAUDE_CONFIG_DIR", "").strip():
         return True
     return bool(settings["enabled"] & {provider, "*", "all"})
+
+
+def _strict_json(raw: bytes, label: str) -> Any:
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        _fail("invalid-utf8", f"the {label} is not strict UTF-8")
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_json_duplicates,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError):
+        _fail("invalid-json", f"the {label} is not strict JSON")
+    if not _check_finite(value):
+        _fail("invalid-json", f"the {label} contains a non-finite number")
+    return value
+
+
+def _reject_dynamic(value: Any) -> None:
+    if isinstance(value, str) and re.search(r"\$\{[^}:]+(?::-[^}]*)?\}", value):
+        _fail("invalid-config", "OMP configuration contains unsupported dynamic values")
+    if isinstance(value, list):
+        for item in value:
+            _reject_dynamic(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _reject_dynamic(item)
+
+
+def _servers(document: Any, label: str) -> dict[str, Mapping[str, Any]]:
+    if not isinstance(document, dict):
+        _fail("invalid-config", f"the {label} must be a JSON object")
+    servers = document.get("mcpServers", {})
+    if not isinstance(servers, dict) or any(
+        not isinstance(name, str) or not isinstance(server, Mapping)
+        for name, server in servers.items()
+    ):
+        _fail("invalid-config", f"the {label} MCP server section is malformed")
+    _reject_dynamic(servers)
+    return servers
 
 
 def _json_servers(raw: bytes, label: str) -> dict[str, Mapping[str, Any]]:
@@ -401,12 +446,21 @@ def _append_source(
         )
 
 
+def _workspace_plugin_anchor(root: Path, config_name: str) -> Path | None:
+    ancestry = (root, *root.parents)
+    return next(
+        (path for path in ancestry if (path / config_name).is_dir()), None,
+    ) or next((path for path in ancestry if (path / ".git").exists()), None)
+
+
 def _guard_claude_plugin_sources(
     roots: Sequence[Path],
     home: Path,
     environ: Mapping[str, str],
     paths: Mapping[str, Path | str | None],
-    inputs: dict[str, dict[str, Any]],
+    read_input: Callable[[Path, Collection[str] | None], bytes | None],
+    *,
+    track_scopes: bool,
 ) -> None:
     # Pinned OMP discovers project and OMP-origin plugins without a user
     # provider opt-in. Until manifests are modeled, a registry is a conflict.
@@ -417,29 +471,28 @@ def _guard_claude_plugin_sources(
     )
     config_root = paths["config_root"]
     assert isinstance(config_root, Path)
-    registries = {
+    registries: dict[Path, set[str] | None] = dict.fromkeys((
         claude_root / "plugins/installed_plugins.json",
         home / config_name / "plugins/installed_plugins.json",
         config_root / "plugins/installed_plugins.json",
-    }
+    ))
     xdg = environ.get("XDG_DATA_HOME", "")
     if xdg:
         xdg_root = Path(xdg).expanduser().resolve() / "omp"
         profile = paths["profile"]
         if isinstance(profile, str):
             xdg_root = xdg_root / "profiles" / profile
-        registries.add(xdg_root / "plugins/installed_plugins.json")
+        registries[xdg_root / "plugins/installed_plugins.json"] = None
     for root in roots:
-        ancestry = (root, *root.parents)
-        anchor = next(
-            (path for path in ancestry if (path / config_name).is_dir()), None
-        )
-        if anchor is None:
-            anchor = next((path for path in ancestry if (path / ".git").exists()), None)
+        anchor = _workspace_plugin_anchor(root, config_name)
         if anchor is not None:
-            registries.add(anchor / config_name / "plugins/installed_plugins.json")
+            registry = anchor / config_name / "plugins/installed_plugins.json"
+            if registry not in registries:
+                registries[registry] = {str(root)} if track_scopes else None
+            elif (projects := registries[registry]) is not None:
+                projects.add(str(root))
     for path in sorted(registries):
-        if _read_snapshot(path, inputs) is not None:
+        if read_input(path, registries[path]) is not None:
             _fail("invalid-config", "Plugin MCP sources cannot be safely analyzed")
 
 
@@ -448,17 +501,38 @@ def discover_omp_sources(
     *,
     home: Path,
     environ: Mapping[str, str],
+    input_paths: Collection[str] | None = None,
+    input_scopes: dict[str | None, set[str]] | None = None,
 ) -> dict[str, Any]:
-    """Return active target metadata and every source snapshot without writes."""
+    """Return active target metadata and every source snapshot without writes.
+
+    If supplied, populate input_scopes with ambient inputs under None and
+    per-project input paths under the respective root string.
+    """
     paths = active_omp_paths(home=home, environ=environ)
     inputs: dict[str, dict[str, Any]] = {}
+    if input_scopes is not None:
+        input_scopes[None] = set()
+        input_scopes.update((str(root), set()) for root in roots)
+
+    def read_input(path: Path, projects: Collection[str] | None = None) -> bytes | None:
+        key = str(path)
+        if input_paths is not None and key not in input_paths:
+            _fail("state-conflict", "the sealed OMP configuration sources have drifted (unsealed input)")
+        if input_scopes is not None:
+            for project in (None,) if projects is None else projects:
+                input_scopes[project].add(key)
+        return _read_snapshot(path, inputs)
+
     sources: list[dict[str, Any]] = []
     agent = paths["agent_dir"]
     assert isinstance(agent, Path)
     target = paths["target"]
     assert isinstance(target, Path)
-    settings = _provider_settings(agent, inputs)
-    _guard_claude_plugin_sources(roots, home, environ, paths, inputs)
+    settings = _provider_settings(agent, read_input)
+    _guard_claude_plugin_sources(
+        roots, home, environ, paths, read_input, track_scopes=input_scopes is not None,
+    )
     claude_override = environ.get("CLAUDE_CONFIG_DIR", "").strip()
     claude_dir = (
         Path(claude_override).expanduser().resolve()
@@ -472,7 +546,7 @@ def discover_omp_sources(
     _guard_dynamic_sources(
         roots,
         agent,
-        inputs,
+        read_input,
         environ,
         claude_user_settings=claude_dir / "settings.json" if claude_enabled else None,
     )
@@ -482,7 +556,7 @@ def discover_omp_sources(
     codex_user = home / ".codex/config.toml"
     codex_raw = None
     if _user_enabled("codex", settings, environ):
-        codex_raw = _read_snapshot(codex_user, inputs)
+        codex_raw = read_input(codex_user)
     _append_source(
         sources,
         name="codex-user",
@@ -494,10 +568,10 @@ def discover_omp_sources(
     claude_raw: dict[Path, bytes | None] = {}
     if claude_enabled:
         claude_raw = {
-            path: _read_snapshot(path, inputs)
+            path: read_input(path)
             for path in (claude_json, claude_dir / "mcp.json")
         }
-    user_alternate_raw = _read_snapshot(agent / ".mcp.json", inputs)
+    user_alternate_raw = read_input(agent / ".mcp.json")
     if user_alternate_raw is not None:
         _append_source(
             sources,
@@ -520,6 +594,7 @@ def discover_omp_sources(
             break
 
     for root in roots:
+        projects = (str(root),)
         root = root.resolve(strict=True)
         codex_project = root / ".codex/config.toml"
         _append_source(
@@ -527,11 +602,11 @@ def discover_omp_sources(
             name="codex-project",
             path=codex_project,
             enabled=codex_project_enabled,
-            raw=_read_snapshot(codex_project, inputs),
+            raw=read_input(codex_project, projects),
             parser="toml",
         )
         claude_project = (root / ".claude/.mcp.json", root / ".claude/mcp.json")
-        project_raw = [(path, _read_snapshot(path, inputs)) for path in claude_project]
+        project_raw = [(path, read_input(path, projects)) for path in claude_project]
         for path, raw in project_raw:
             added = len(sources)
             _append_source(
@@ -553,7 +628,7 @@ def discover_omp_sources(
                 name=name,
                 path=path,
                 enabled=True,
-                raw=_read_snapshot(path, inputs),
+                raw=read_input(path, projects),
                 parser="json",
             )
     return {
@@ -565,21 +640,3 @@ def discover_omp_sources(
         "sources": sources,
         "disabled_extensions": sorted(settings["disabled_extensions"]),
     }
-
-
-def analyze_omp_sources(
-    roots: Sequence[Path],
-    bindings: Sequence[Mapping[str, Any]],
-    *,
-    home: Path,
-    environ: Mapping[str, str],
-) -> dict[str, Any]:
-    """Return source discovery plus the desired-binding target analysis."""
-    discovered = discover_omp_sources(roots, home=home, environ=environ)
-    discovered["analysis"] = analyze_omp_configuration(
-        Path(discovered["target"]),
-        bindings,
-        discovered["sources"],
-        disabled_extensions=discovered["disabled_extensions"],
-    )
-    return discovered

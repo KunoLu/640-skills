@@ -20,6 +20,9 @@
       "$ref": "#/$defs/cleanup_receipt"
     },
     {
+      "$ref": "#/$defs/cleanup_transition"
+    },
+    {
       "$ref": "#/$defs/deployment_evidence"
     },
     {
@@ -1008,8 +1011,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "onboard",
-            "graft"
+            "onboard"
           ],
           "properties": {
             "onboard": {
@@ -1115,6 +1117,16 @@
             }
           ]
         },
+        "publication": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "identity"],
+          "properties": {
+            "state": {"$ref": "#/$defs/present_state"},
+            "identity": {"$ref": "#/$defs/digest"}
+          }
+        },
+        "disposal_error": {"$ref": "#/$defs/nonblank"},
         "error": {
           "anyOf": [
             {
@@ -1126,6 +1138,7 @@
           ]
         }
       },
+      "dependentRequired": {"disposal_error": ["publication"]},
       "allOf": [
         {
           "if": {
@@ -1155,6 +1168,20 @@
               }
             }
           }
+        },
+        {
+          "if": {"required": ["publication"]},
+          "then": {
+            "properties": {
+              "phase": {"enum": ["apply", "deploy"]},
+              "status": {"const": "failed"},
+              "before": {"$ref": "#/$defs/state"}
+            }
+          }
+        },
+        {
+          "if": {"required": ["disposal_error"]},
+          "then": {"properties": {"phase": {"const": "deploy"}}}
         }
       ]
     },
@@ -1185,8 +1212,7 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/resource_result"
-          },
-          "minItems": 1
+          }
         }
       }
     },
@@ -1235,6 +1261,33 @@
         },
         "cleanup_receipt_ref": {
           "$ref": "#/$defs/object_ref"
+        },
+        "retirement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["plan_id", "receipt_id", "plan_ref", "receipt_ref", "evidence_refs"],
+          "properties": {
+            "plan_id": {
+              "$ref": "#/$defs/digest"
+            },
+            "receipt_id": {
+              "$ref": "#/$defs/digest"
+            },
+            "plan_ref": {
+              "$ref": "#/$defs/file_ref"
+            },
+            "receipt_ref": {
+              "$ref": "#/$defs/file_ref"
+            },
+            "evidence_refs": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/file_ref"
+              }
+            }
+          }
         }
       }
     },
@@ -1724,8 +1777,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "onboard",
-            "graft"
+            "onboard"
           ],
           "properties": {
             "onboard": {
@@ -1816,6 +1868,7 @@
         "status": {
           "enum": [
             "verified",
+            "not-verified",
             "blocked",
             "failed"
           ]
@@ -1860,6 +1913,41 @@
         }
       ]
     },
+    "legacy_resource_status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resource_id",
+        "target",
+        "bytes",
+        "mode",
+        "status",
+        "mode_source",
+        "reason"
+      ],
+      "properties": {
+        "resource_id": {"$ref": "#/$defs/digest"},
+        "target": {"$ref": "#/$defs/absolute_path"},
+        "bytes": {"enum": ["match", "differ", "unreadable"]},
+        "mode": {"enum": ["match", "differ", "absent"]},
+        "status": {"enum": ["verified", "drifted", "not-verified"]},
+        "mode_source": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "purpose"],
+              "properties": {
+                "kind": {"const": "signed-attestation"},
+                "purpose": {"const": "post-write-mode"}
+              }
+            }
+          ]
+        },
+        "reason": {"$ref": "#/$defs/nonblank"}
+      }
+    },
     "verification_payload": {
       "type": "object",
       "additionalProperties": false,
@@ -1885,6 +1973,7 @@
         "status": {
           "enum": [
             "verified",
+            "not-verified",
             "blocked",
             "failed"
           ]
@@ -1908,6 +1997,21 @@
         },
         "acceptance_basis": {
           "const": "current-state"
+        },
+        "legacy_resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/legacy_resource_status"
+          },
+          "minItems": 0
+        }
+      },
+      "if": {"required": ["acceptance_basis"]},
+      "then": {
+        "properties": {
+          "legacy_resources": {
+            "items": {"properties": {"mode": {"const": "absent"}, "mode_source": {"type": "null"}}}
+          }
         }
       }
     },
@@ -1942,6 +2046,86 @@
         }
       }
     },
+    "cleanup_tree_permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "entries"],
+      "properties": {
+        "kind": {"enum": ["posix-mode-owner", "windows-dacl"]},
+        "entries": {"type": "object", "required": ["."]},
+        "provenance": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
+        "identities": {"type": "object", "required": ["."], "additionalProperties": {
+          "type": "string", "pattern": "^-?[0-9a-f]+:[1-9a-f][0-9a-f]*:[1-9a-f][0-9a-f]*$"
+        }}
+      },
+      "if": {"properties": {"kind": {"const": "posix-mode-owner"}}},
+      "then": {"required": ["provenance", "identities"], "properties": {"entries": {"additionalProperties": {
+        "type": "array", "minItems": 3, "maxItems": 3,
+        "prefixItems": [
+          {"type": "integer", "minimum": 0, "maximum": 4294967294},
+          {"type": "integer", "minimum": 0, "maximum": 4294967294},
+          {"type": "integer", "minimum": 0, "maximum": 65535}
+        ],
+        "items": false
+      }}}},
+      "else": {
+        "not": {"anyOf": [{"required": ["provenance"]}, {"required": ["identities"]}]},
+        "properties": {"entries": {"additionalProperties": {"$ref": "#/$defs/digest"}}}
+      }
+    },
+    "cleanup_transition_effect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource_id", "target", "operation_ids", "before", "after", "action", "vendor_digest", "permissions_before"],
+      "properties": {
+        "resource_id": {"$ref": "#/$defs/digest"},
+        "target": {"$ref": "#/$defs/absolute_path"},
+        "operation_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/digest"}},
+        "before": {"$ref": "#/$defs/state"},
+        "after": {"$ref": "#/$defs/state"},
+        "permissions_before": {"anyOf": [{"$ref": "#/$defs/cleanup_tree_permissions"}, {"type": "null"}]},
+        "action": {"enum": ["remove", "vendor-uninstall", "already-complete"]},
+        "vendor_digest": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]}
+      }
+    },
+    "cleanup_transition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "transition_id", "payload"],
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "transition_id": {"$ref": "#/$defs/digest"},
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["manifest_id", "apply_id", "verification_id", "previous_receipt_id", "evidence",
+                       "upgrade_context", "resource_id", "before", "after", "effects"],
+          "properties": {
+            "manifest_id": {"$ref": "#/$defs/digest"},
+            "apply_id": {"$ref": "#/$defs/digest"},
+            "verification_id": {"$ref": "#/$defs/digest"},
+            "previous_receipt_id": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+            "evidence": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["manifest", "apply_receipt", "deployment_evidence", "verification", "cleanup_receipt"],
+              "properties": {
+                "manifest": {"$ref": "#/$defs/file_ref"},
+                "apply_receipt": {"$ref": "#/$defs/file_ref"},
+                "deployment_evidence": {"$ref": "#/$defs/file_ref"},
+                "verification": {"$ref": "#/$defs/file_ref"},
+                "cleanup_receipt": {"anyOf": [{"$ref": "#/$defs/file_ref"}, {"type": "null"}]}
+              }
+            },
+            "upgrade_context": {"$ref": "#/$defs/cleanup_upgrade_context"},
+            "resource_id": {"$ref": "#/$defs/digest"},
+            "before": {"$ref": "#/$defs/directory_ref"},
+            "after": {"$ref": "#/$defs/directory_ref"},
+            "effects": {"type": "array", "items": {"$ref": "#/$defs/cleanup_transition_effect"}}
+          }
+        }
+      }
+    },
     "cleanup_receipt_payload": {
       "type": "object",
       "additionalProperties": false,
@@ -1959,6 +2143,7 @@
         "finished_at"
       ],
       "properties": {
+        "cleanup_transition": {"$ref": "#/$defs/cleanup_transition"},
         "deployment_only_inputs": {
           "type": "array",
           "items": {
@@ -2260,7 +2445,7 @@
           "minItems": 0
         },
         "target": {
-          "const": "pre-apply"
+          "enum": ["pre-apply", "pre-cleanup"]
         },
         "created_at": {
           "$ref": "#/$defs/timestamp"
@@ -2345,6 +2530,22 @@
             }
           ]
         },
+        "publication": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["identity", "checkpoint", "record_ref"],
+              "properties": {
+                "identity": {"type": "string", "pattern": "^(?:[0-9a-f]{48}|[0-9a-f]+:[0-9a-f]+)$"},
+                "checkpoint": {"$ref": "#/$defs/digest"},
+                "record_ref": {"$ref": "#/$defs/file_ref"}
+              }
+            }
+          ]
+        },
+        "disposal_error": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/nonblank"}]},
         "error": {
           "anyOf": [
             {
@@ -2671,7 +2872,7 @@
       "properties": {
         "schema_version": {
           "type": "integer",
-          "const": 1
+          "enum": [1, 2]
         },
         "payload": {
           "$ref": "#/$defs/cleanup_receipt_payload"
@@ -2679,7 +2880,14 @@
         "cleanup_id": {
           "$ref": "#/$defs/digest"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"schema_version": {"const": 1}}},
+          "then": {"properties": {"payload": {"not": {"required": ["cleanup_transition"]}}}},
+          "else": {"properties": {"payload": {"required": ["cleanup_transition", "upgrade_context"]}}}
+        }
+      ]
     },
     "deployment_evidence": {
       "type": "object",
@@ -2713,7 +2921,7 @@
       "properties": {
         "schema_version": {
           "type": "integer",
-          "const": 1
+          "enum": [1, 2]
         },
         "payload": {
           "$ref": "#/$defs/recovery_plan_payload"
@@ -2721,7 +2929,17 @@
         "plan_id": {
           "$ref": "#/$defs/digest"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"schema_version": {"const": 1}}},
+          "then": {"properties": {"payload": {"properties": {"target": {"const": "pre-apply"}}}}},
+          "else": {"properties": {"payload": {"properties": {
+            "target": {"const": "pre-cleanup"},
+            "input_evidence": {"properties": {"cleanup_receipt": {"$ref": "#/$defs/file_ref"}}}
+          }}}}
+        }
+      ]
     },
     "recovery_receipt": {
       "type": "object",
@@ -2734,7 +2952,7 @@
       "properties": {
         "schema_version": {
           "type": "integer",
-          "const": 1
+          "enum": [1, 2]
         },
         "payload": {
           "$ref": "#/$defs/recovery_receipt_payload"
@@ -2742,7 +2960,21 @@
         "receipt_id": {
           "$ref": "#/$defs/digest"
         }
-      }
+      },
+      "if": {"properties": {"schema_version": {"const": 2}}},
+      "then": {"properties": {"payload": {"properties": {
+        "input_evidence": {"properties": {"cleanup_receipt": {"$ref": "#/$defs/file_ref"}}},
+        "results": {"items": {
+          "required": ["publication", "disposal_error"],
+          "properties": {"phase": {"const": "cleanup"}},
+          "if": {"properties": {"status": {"const": "succeeded"}}},
+          "then": {"properties": {"publication": {"type": "object"}}},
+          "else": {"properties": {"publication": {"type": "null"}, "disposal_error": {"type": "null"}}}
+        }}
+      }}}},
+      "else": {"properties": {"payload": {"properties": {"results": {"items": {
+        "not": {"anyOf": [{"required": ["publication"]}, {"required": ["disposal_error"]}]}
+      }}}}}}
     },
     "deployment_result": {
       "anyOf": [
@@ -2785,6 +3017,7 @@
             "planned",
             "applied",
             "verified",
+            "not-verified",
             "cleaned",
             "restored",
             "reconciled",
@@ -2816,6 +3049,7 @@
         "migration"
       ],
       "properties": {
+        "code": { "enum": ["unsupported-in-rc.3", "version-conflict", "inapplicable-historical-proof"] },
         "mode": {
           "const": "migration"
         },
@@ -2834,6 +3068,7 @@
             "applied",
             "reconciled",
             "verified",
+            "not-verified",
             "cleaned",
             "already-complete",
             "blocked",
@@ -2878,6 +3113,10 @@
         }
       },
       "allOf": [
+        {
+          "if": { "required": ["code"] },
+          "then": { "properties": { "status": { "enum": ["blocked", "failed"] }, "migration": { "maxProperties": 0 } } }
+        },
         {
           "if": {
             "properties": {
@@ -3043,6 +3282,7 @@
               "status": {
                 "enum": [
                   "verified",
+                  "not-verified",
                   "blocked",
                   "failed"
                 ]
@@ -3080,7 +3320,8 @@
               },
               "status": {
                 "enum": [
-                  "verified"
+                  "verified",
+                  "not-verified"
                 ]
               }
             }
@@ -3130,6 +3371,12 @@
                     "additionalProperties": false,
                     "required": [],
                     "properties": {}
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["cleanup_transition"],
+                    "properties": {"cleanup_transition": {"$ref": "#/$defs/cleanup_transition"}}
                   },
                   {
                     "type": "object",

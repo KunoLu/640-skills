@@ -37,11 +37,33 @@ __all__ = [
     "open_regular_file",
     "parse_active_pointer",
     "parse_task_frontmatter",
+    "project_metadata_path",
     "require_dependency",
     "validate_json_compatible",
     "validate_task_data",
     "validate_task_timestamps",
 ]
+
+
+def project_metadata_path(root: Path | None, relative: str, *, contained: bool) -> Path | None:
+    """Resolve a project marker. Isolated smoke only accepts targets inside the project."""
+    if root is None:
+        return None
+    try:
+        root = root.resolve(strict=True)
+        marker = (root / relative).resolve(strict=True)
+        if contained:
+            if not marker.is_relative_to(root):
+                return None
+            if os.name == "nt":
+                # pathlib folds case even when the filesystem distinguishes these directories.
+                ancestor = Path(*marker.parts[:len(root.parts)])
+                selected = root.stat()
+                if not selected.st_ino or not os.path.samestat(selected, ancestor.stat()):
+                    return None
+    except (OSError, RuntimeError):
+        return None
+    return marker
 
 
 class TaskSummary(TypedDict):
@@ -128,6 +150,14 @@ def _result(
         "bootstrapTask": bootstrap_task,
         "legacyPresent": legacy_present,
     }
+
+
+def unavailable_project_git() -> StateInspection:
+    return _result(
+        "blocked", "native Git is unavailable for the bounded project check",
+        "provide a trusted native Git executable outside the project and retry",
+        legacy_present=None,
+    )
 
 
 def require_dependency(module_name: str, package: str) -> Any:
@@ -671,7 +701,9 @@ def _guard(
         ) from None
 
 
-def inspect_project_state(project_root: Path) -> StateInspection:
+def inspect_project_state(
+    project_root: Path, *, migration_context: tuple[Path, Path] | None = None, git: Path | None = None,
+) -> StateInspection:
     """Inspect one project's optional SBTD state without modifying anything.
 
     Always returns a dict with ``status`` (success, blocked, needs-user or
@@ -679,12 +711,32 @@ def inspect_project_state(project_root: Path) -> StateInspection:
     ``activeTask``, ``bootstrapTask`` and ``legacyPresent``. Summaries carry
     only ``relativePath``, ``id``, ``status`` and ``workflowMode``.
     """
+    return _inspect_project_state(project_root, migration_context=migration_context, git=git)[0]
+
+
+def _inspect_project_state(
+    project_root: Path, *, migration_context: tuple[Path, Path] | None, git: Path | None,
+) -> tuple[StateInspection, Path | None]:
     try:
         root_real = _checked_root(Path(project_root))
     except TaskDataError as exc:
         return _result(
             "blocked", exc.reason, exc.next_step, legacy_present=None
-        )
+        ), git
+    bound = None
+    if migration_context is not None:
+        from onboard_contracts import ContractError
+        from sbtd_deployment_smoke import _bound_smoke_context
+
+        try:
+            bound = _bound_smoke_context(root_real, *migration_context, git=git)
+        except (ContractError, OSError, ValueError, RuntimeError):
+            return _result(
+                "blocked", "migration evidence does not prove this project's retained state",
+                "preserve originals and recheck the manifest, apply receipt and project",
+                legacy_present=None,
+            ), git
+        git = bound.git
     try:
         (root_real / _LEGACY_PATH).lstat()
     except FileNotFoundError:
@@ -695,17 +747,32 @@ def inspect_project_state(project_root: Path) -> StateInspection:
             "legacy state presence could not be inspected",
             _REPAIR_NEXT,
             legacy_present=None,
-        )
+        ), git
     else:
         legacy_present = True
-    if legacy_present:
+    if bound is not None:
+        if legacy_present != (bound.retained_state is not None):
+            return _result(
+                "blocked", "migration legacy state changed during inspection",
+                _REPAIR_NEXT, legacy_present=None,
+            ), git
+    elif legacy_present:
         return _result(
             "needs-user",
             "legacy .trellis state is present and was retained without being read",
             "run the explicit v1 -> v2 migration path; onboarding never invokes "
             "the legacy runtime and never modifies retained state",
             legacy_present=True,
-        )
+        ), git
+    result = _inspect_task_records(root_real)
+    if legacy_present:
+        result["legacyPresent"] = True
+        if result["status"] == "success":
+            result["reason"] = "task state passed inspection; the recorded legacy directory is retained pending separate cleanup"
+    return result, git
+
+
+def _inspect_task_records(root_real: Path) -> StateInspection:
 
     problems: list[TaskDataError] = []
     active_task: TaskSummary | None = None

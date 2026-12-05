@@ -1,14 +1,12 @@
 """Followup lifecycle over a genuine reconciled predecessor chain.
 
-The fixture first builds a real original -> successor codex deployment ->
-verified cleanup predecessor (labeled smoke-only native doubles; 合成夹具，
-不证明真实 host 部署。), then reseals deployment evidence with typed
-current-state reconciliation provenance plus the verification/cleanup pair
-bound over it. That is the genuine reconciled+verified+cleaned predecessor a
-followup must consume: planning and every later consumer accept it while the
-cited missing historical receipt stays absent, fail closed the moment that
-path reappears, and never rewrite predecessor history. The centralized
-immutable-stage iterator also keeps the absent missing path protected
+Most tests reseal a completed Codex predecessor with typed current-state
+provenance to isolate specific ancestry failures. The signed-hop regressions
+run real deployment, reconciliation, verification and cleanup over an
+isolated runtime. Every predecessor proof stays private and immutable.
+The OMP followup consumes that predecessor while the cited missing historical
+receipt stays absent, fails closed if it reappears, and never rewrites history.
+The immutable-stage iterator also protects the absent missing path
 against descendant evidence output.
 """
 from __future__ import annotations
@@ -35,6 +33,7 @@ import sbtd_migration as migration
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_migration import _protected_followup_ancestry, apply_migration
 from sbtd_migration_files import save_document, snapshot
+from sbtd_reconciliation import reconcile_deployment
 
 from tests.test_sbtd_followup_batch import FollowupMigration, assert_proof_intact
 
@@ -46,10 +45,7 @@ def _digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _reconciled_predecessor(
-    fixture: FollowupMigration, *, observer: str | None = None,
-    observer_lineage: dict | None = None,
-) -> Path:
+def _reconciled_predecessor(fixture: FollowupMigration, *, observer: str | None = None) -> Path:
     """Reseal the completed predecessor with current-state provenance.
 
     Manifest and apply receipt stay byte-identical; deployment evidence gains
@@ -80,8 +76,6 @@ def _reconciled_predecessor(
     }
     if observer is not None:
         metadata["runtime_versions"]["onboard"] = observer
-    if observer_lineage is not None:
-        metadata["observer_lineage"] = copy.deepcopy(observer_lineage)
     deployment_payload = copy.deepcopy(fixture.deployment["payload"])
     deployment_payload["reconciliation"] = metadata
     deployment = contracts.seal_document("deployment_evidence", deployment_payload)
@@ -105,6 +99,36 @@ def _reconciled_predecessor(
     fixture.deployment = deployment
     fixture.verification = verification
     fixture.cleanup_receipt = cleanup
+    return missing_path
+
+
+def _observe_predecessor(fixture, authority, *, legacy=False):
+    """Lose the genuine Codex receipt, then observe its actual outcomes under B."""
+    execute = fixture.execute_deployment
+    missing_path = fixture.evidence / "interrupted-deployment.json"
+
+    def deploy_and_observe(manifest_path, apply_path, output_path):
+        result, code = execute(manifest_path, apply_path, missing_path)
+        if code != 0:
+            return result, code
+        missing_path.unlink()
+        sealed = fixture.manifest["payload"]["tool_versions"]["onboard"]
+        observer = authority.use_runtime("observer")["onboard"]
+        authority.install(sealed, observer)
+        observed = reconcile_deployment(
+            manifest_path, apply_path, missing_path, output_path, confirmed=True
+        )
+        if legacy:
+            from tests.test_sbtd_reconciliation import _reseal_deployment_evidence
+
+            # Exercise the proof-less format without changing the real smoke.
+            observed["evidence"] = _reseal_deployment_evidence(
+                output_path, lambda payload: payload["reconciliation"].pop("observer_lineage")
+            )
+        return {"deploymentEvidence": observed}, 0
+
+    with mock.patch.object(fixture, "execute_deployment", side_effect=deploy_and_observe):
+        fixture.build()
     return missing_path
 
 
@@ -214,7 +238,7 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
             self.assertEqual({path: snapshot(path) for path in before}, before)
 
     def test_followup_deploy_preserves_results_when_ancestor_provenance_drifts(self):
-        import sbtd_graft_deployment as deployment
+        import sbtd_deployment as deployment
 
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())
@@ -251,6 +275,132 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
                 self.assertEqual(row["status"], "succeeded")
                 self.assertEqual(snapshot(Path(operations[resource_id]["target"])), row["after"])
             self.assertEqual(missing.read_bytes(), FORGED)
+
+    def test_followup_reconcile_rechecks_report_and_provenance_after_final_scan(self):
+        import sbtd_deployment as deployment
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            fixture.environment.update(
+                PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"),
+                XDG_DATA_HOME=str(fixture.base / "xdg-data"),
+            )
+            fixture.build()
+            ancestor_missing = _reconciled_predecessor(fixture)
+            proof = fixture.predecessor_proof()
+            followup = fixture.plan_followup()
+            manifest_path, apply_path = _apply_followup_at(fixture, followup, fixture.followup_evidence)
+            deployed, code, missing = fixture.deploy_followup(manifest_path, apply_path)
+            self.assertEqual(code, 0, deployed)
+            missing.unlink()
+            inputs = {path: path.read_bytes() for path in (manifest_path, apply_path)}
+            observed_path = fixture.followup_evidence / "observed.json"
+            with mock.patch.dict(os.environ, fixture.environment):
+                observed = reconcile_deployment(manifest_path, apply_path, missing, observed_path, confirmed=True)
+            self.assertEqual(observed["evidence"]["payload"]["status"], "succeeded")
+            verified, code = fixture.verify(
+                manifest_path, apply_path, observed_path, fixture.followup_evidence / "observed-verification.json",
+            )
+            self.assertEqual((code, verified["status"]), (0, "verified"), verified)
+            saved = observed_path.read_bytes()
+
+            smoke_dir = fixture.followup_evidence / "deployment-smoke"
+            changed = b"Operator edit during final followup scan.\n"
+            check_profile = deployment._require_published_followup_profile_clear
+
+            predecessor_paths = {
+                "verification": fixture.verification_path,
+                "cleanup": fixture.cleanup_path,
+                "ancestor-provenance": ancestor_missing,
+            }
+            for artifact in ("report", *predecessor_paths):
+                with self.subTest(artifact=artifact):
+                    existing = set(smoke_dir.glob("*/*.json"))
+                    output = fixture.followup_evidence / f"refused-{artifact}.json"
+                    drifted = predecessor_paths.get(artifact)
+                    original = proof.get(str(drifted)) if drifted is not None else None
+                    revised = original + b"\n" if original is not None else changed
+
+                    def drift_after_scan(payload, results):
+                        nonlocal drifted
+                        check_profile(payload, results)
+                        if drifted is None:
+                            drifted, = set(smoke_dir.glob("*/*.json")) - existing
+                        drifted.write_bytes(revised)
+
+                    with (
+                        mock.patch.dict(os.environ, fixture.environment),
+                        mock.patch.object(deployment, "_require_published_followup_profile_clear", side_effect=drift_after_scan),
+                        self.assertRaises(ContractError) as refusal,
+                    ):
+                        reconcile_deployment(manifest_path, apply_path, missing, output, confirmed=True)
+                    self.assertEqual(refusal.exception.code, "state-conflict")
+                    self.assertIsNotNone(drifted)
+                    self.assertEqual(drifted.read_bytes(), revised)
+                    self.assertFalse(missing.exists())
+                    self.assertFalse(output.exists())
+                    self.assertEqual({path: path.read_bytes() for path in inputs}, inputs)
+                    if original is not None:
+                        drifted.write_bytes(original)
+                    elif drifted == ancestor_missing:
+                        ancestor_missing.unlink()
+                    assert_proof_intact(self, proof)
+            self.assertEqual(observed_path.read_bytes(), saved)
+            self.assertEqual(snapshot(ancestor_missing), ABSENT)
+
+    def test_verify_rechecks_current_evidence_after_final_host_scan(self):
+        import sbtd_deployment as deployment
+        from sbtd_migration_verify import verify_migration
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = FollowupMigration(Path(directory).resolve(), via_successor=False)
+            fixture.environment.update(
+                PI_CONFIG_FILES="", CLAUDE_CONFIG_DIR=str(fixture.home / ".claude"),
+                XDG_DATA_HOME=str(fixture.base / "xdg-data"),
+            )
+            fixture.build()
+            followup = fixture.plan_followup()
+            manifest, applied = _apply_followup_at(fixture, followup, fixture.followup_evidence)
+            result, code, executed = fixture.deploy_followup(manifest, applied)
+            self.assertEqual(code, 0, result)
+            check = deployment._require_followup_retirement_open
+            with mock.patch.dict(os.environ, fixture.environment):
+                for origin in ("executed", "reconciled"):
+                    evidence = executed
+                    if origin == "reconciled":
+                        executed.unlink()
+                        evidence = fixture.followup_evidence / "observed.json"
+                        reconcile_deployment(manifest, applied, executed, evidence, confirmed=True)
+                    payload = json.loads(evidence.read_bytes())["payload"]
+                    reports = [Path(ref["path"]) for ref in payload["projects"][0]["report_refs"]]
+                    self.assertCountEqual([p.suffix for p in reports], [".json", ".md"])
+                    paths = reports if origin == "executed" else [*reports, manifest, applied, executed]
+                    for path in paths:
+                        with self.subTest(origin=origin, artifact=path.name):
+                            original = path.read_bytes() if path.exists() else None
+                            changed = (original or b"") + b"\n"
+
+                            def update_during_scan(scope):
+                                check(scope)
+                                path.write_bytes(changed)
+
+                            with (
+                                mock.patch.object(deployment, "_require_followup_retirement_open", update_during_scan),
+                                self.assertRaises(ContractError) as refused,
+                            ):
+                                verify_migration(manifest, applied, evidence)
+                            self.assertEqual(refused.exception.code, "state-conflict")
+                            self.assertEqual(path.read_bytes(), changed)
+                            if original is None:
+                                path.unlink()
+                            else:
+                                path.write_bytes(original)
+                    verified, code = verify_migration(manifest, applied, evidence)
+                    self.assertEqual((code, verified["status"]), (0, "verified"), verified)
 
     def test_followup_planning_fails_closed_when_missing_history_reappears(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -307,7 +457,6 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
             with self.assertRaises(ContractError) as error:
                 fixture.execute_deployment(manifest_path, apply_path, missing_path)
             self.assertEqual(error.exception.code, "private-scope")
-            self.assertIn("protected predecessor object", str(error.exception))
             # The rejection happened before any write: the historical path
             # stays absent, targets are untouched, and every predecessor
             # proof keeps its exact bytes.
@@ -317,54 +466,60 @@ class ReconciledPredecessorFollowupTests(unittest.TestCase):
             assert_proof_intact(self, proof)
 
     def test_signed_successor_observer_survives_historical_followup(self):
+        from tests.test_sbtd_reconciliation_lineage import _installed, _LineageAuthority, _smoke_path
+
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            fixture = FollowupMigration(base)
-            fixture.build()
-            predecessor = fixture.manifest["payload"]["tool_versions"]["onboard"]
-            observer = "runtime-sha256:" + "a" * 64
-            self.assertNotEqual(predecessor, observer)
-            _reconciled_predecessor(fixture, observer=observer)
-            public_path, pair_path = _signed_lineage(base, predecessor, observer)
-            proof = fixture.predecessor_proof()
-            with (
-                mock.patch.object(migration, "_LINEAGE_PUBLIC_KEY", public_path),
-                mock.patch.object(migration, "_LINEAGE_DOCUMENT", pair_path),
-            ):
-                # The old observer differs from this consumer; historical
-                # provenance must not be compared to its current runtime.
+            # A direct Codex batch has the successful apply outcomes required
+            # by the signed hop. A deploy-only successor has no apply work.
+            fixture = FollowupMigration(base, via_successor=False)
+            authority = _LineageAuthority(base)
+            with _installed(authority):
+                sealed = authority.use_runtime("predecessor")
+                missing = _observe_predecessor(fixture, authority, legacy=True)
+                provenance = fixture.deployment["payload"]["reconciliation"]
+                self.assertNotIn("observer_lineage", provenance)
+                observer = provenance["runtime_versions"]
+                self.assertNotEqual(observer, sealed)
+                report = json.loads(_smoke_path(fixture.deployment).read_bytes())
+                self.assertEqual(report["onboardVersion"], observer["onboard"])
+                proof = fixture.predecessor_proof()
+
+                # Read the completed predecessor at A, not its observer B.
+                self.assertEqual(authority.use_runtime("predecessor"), sealed)
                 followup = fixture.plan_followup()
                 artifacts = fixture.complete_followup(followup)
             self.assertEqual(artifacts["cleanup_receipt"]["payload"]["status"], "cleaned")
             assert_proof_intact(self, proof)
+            self.assertFalse(missing.exists())
 
     def test_rotated_lineage_preserves_historical_followup_chain(self):
-        from tests import test_sbtd_followup_batch as followup_tests
-        from tests.test_sbtd_reconciliation_lineage import _installed, _LineageAuthority
+        from tests.test_sbtd_reconciliation_lineage import _installed, _LineageAuthority, _smoke_path
 
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            fixture = FollowupMigration(base)
-            fixture.build()
-            sealed = fixture.manifest["payload"]["tool_versions"]
-            observer = "runtime-sha256:" + "a" * 64
-            current = {**sealed, "onboard": "runtime-sha256:" + "c" * 64}
+            fixture = FollowupMigration(base, via_successor=False)
             authority = _LineageAuthority(base)
-            original_pair = authority.install(sealed["onboard"], observer)
-            _reconciled_predecessor(
-                fixture, observer=observer, observer_lineage=original_pair
-            )
-            proof = fixture.predecessor_proof()
-            authority.install(observer, current["onboard"])
-            with (
-                _installed(authority),
-                mock.patch.object(followup_tests, "runtime_versions", return_value=current),
-                mock.patch.object(migration, "runtime_versions", return_value=current),
-            ):
+            with _installed(authority):
+                sealed = authority.use_runtime("predecessor")
+                missing = _observe_predecessor(fixture, authority)
+                provenance = fixture.deployment["payload"]["reconciliation"]
+                observer = provenance["runtime_versions"]["onboard"]
+                original_pair = provenance["observer_lineage"]
+                self.assertEqual(
+                    (original_pair["predecessor"], original_pair["successor"]),
+                    (sealed["onboard"], observer),
+                )
+                proof = fixture.predecessor_proof()
+                current = authority.use_runtime("successor")
+                authority.install(observer, current["onboard"])
                 followup = fixture.plan_followup()
                 artifacts = fixture.complete_followup(followup)
+                report = json.loads(_smoke_path(artifacts["deployment"]).read_bytes())
+                self.assertEqual(report["onboardVersion"], current["onboard"])
             self.assertEqual(artifacts["cleanup_receipt"]["payload"]["status"], "cleaned")
             assert_proof_intact(self, proof)
+            self.assertFalse(missing.exists())
 
     def test_historical_observer_requires_valid_forward_lineage(self):
         with tempfile.TemporaryDirectory() as directory:

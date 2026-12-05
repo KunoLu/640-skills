@@ -594,6 +594,81 @@ class ExecuteTests(unittest.TestCase):
             self.assertEqual(runner.uninstall_calls(), [])
             self.assertEqual(snapshot(fixture.project), original_tree)
 
+    def test_vendor_launch_rechecks_footprint_and_paths_after_batch_guard(self) -> None:
+        for change in ("tree-member", "missing-path", "new-footprint"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                fixture = AdapterFixture(Path(directory))
+                (fixture.project / ".codex").mkdir()
+                plan = _plan_payload(deletions=[
+                    {"path": ".claude/settings.json", "missing": False},
+                    {"path": ".codex/hooks.json", "missing": True},
+                ])
+                prepared, _ = self._prepared(fixture, plan)
+                original_rules = (fixture.project / "AGENTS.md").read_bytes()
+                expected_error = "state-conflict"
+                replay = plan
+                if change == "tree-member":
+                    added = fixture.project / ".trellis/workspace/dev01/late.md"
+                elif change == "missing-path":
+                    added = fixture.project / ".codex/hooks.json"
+                else:
+                    added = fixture.project / ".cursor"
+                    replay = {**plan, "pruned_dirs": [*plan["pruned_dirs"], ".cursor"]}
+                    expected_error = "scope-conflict"
+                runner = FakeRunner([plan, replay])
+                guards = 0
+
+                def batch_guard():
+                    nonlocal guards
+                    guards += 1
+                    if guards != 1:
+                        return
+                    if change == "new-footprint":
+                        added.mkdir()
+                    else:
+                        added.write_bytes(b"operator work saved after backup\n")
+
+                with self.assertRaises(contracts.ContractError) as refusal:
+                    execute_trellis_uninstall(
+                        fixture.project, prepared, fixture.vault,
+                        environ=fixture.environ, runner=runner, before_execute=batch_guard,
+                    )
+                self.assertEqual(refusal.exception.code, expected_error)
+                self.assertEqual(runner.uninstall_calls(), [])
+                self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), original_rules)
+                if change == "new-footprint":
+                    self.assertTrue(added.is_dir())
+                else:
+                    self.assertEqual(added.read_bytes(), b"operator work saved after backup\n")
+                for index, resource in enumerate(prepared["payload"]["resources"]):
+                    original = fixture.vault / prepared["prepared_id"] / "resources" / f"{index:03d}"
+                    self.assertEqual(snapshot(original), resource["before"])
+
+    def test_vendor_launch_rechecks_binding_after_final_guard(self) -> None:
+        for executable in ("node", "tl"):
+            with self.subTest(executable=executable), tempfile.TemporaryDirectory() as directory:
+                fixture = AdapterFixture(Path(directory))
+                prepared, plan = self._prepared(fixture)
+                runner = FakeRunner(plan)
+                original = snapshot(fixture.project)
+                selected = fixture.binary / "node" if executable == "node" else fixture.cli
+                guards = 0
+
+                def guard():
+                    nonlocal guards
+                    guards += 1
+                    if guards == 2:
+                        selected.rename(selected.with_name(selected.name + ".withdrawn"))
+
+                with self.assertRaises(contracts.ContractError) as refusal:
+                    execute_trellis_uninstall(
+                        fixture.project, prepared, fixture.vault,
+                        environ=fixture.environ, runner=runner, before_execute=guard,
+                    )
+                self.assertEqual(refusal.exception.code, "tool-binding")
+                self.assertEqual(runner.uninstall_calls(), [])
+                self.assertEqual(snapshot(fixture.project), original)
+
     def test_execute_runs_vendor_and_records_everything(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = AdapterFixture(Path(directory))
@@ -770,10 +845,8 @@ class ExecuteTests(unittest.TestCase):
             prepared, plan = self._prepared(fixture)
             original_backup = adapter.backup_reference
 
-            def concurrent_edit(source_ref, destination, *, private_root):
-                result = original_backup(
-                    source_ref, destination, private_root=private_root
-                )
+            def concurrent_edit(source_ref, destination, **options):
+                result = original_backup(source_ref, destination, **options)
                 if source_ref["path"] == str(fixture.project / ".claude"):
                     with open(fixture.project / "AGENTS.md", "ab") as handle:
                         handle.write(b"concurrent user edit\n")
@@ -840,10 +913,8 @@ class ExecuteTests(unittest.TestCase):
             prepared, _ = self._prepared(fixture, plan)
             original_backup = adapter.backup_reference
 
-            def concurrent_create(source_ref, destination, *, private_root):
-                result = original_backup(
-                    source_ref, destination, private_root=private_root
-                )
+            def concurrent_create(source_ref, destination, **options):
+                result = original_backup(source_ref, destination, **options)
                 (codex / "hooks.json").write_text("created mid-backup\n")
                 return result
 

@@ -1,6 +1,7 @@
 # Codex / OMP 三模式 host smoke 验证手册
 
-本手册区分现行验证原则、P1-15旧执行器和P3实际观察。行为要求以[主PRD的验收条件](../prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md#15-可检验验收条件)及[任务Skill](../../sbtd-workflow-onboard/templates/skills/sbtd-task/SKILL.md)为准；历史P1-15结果见[阶段记录](../prd/sbtd-workflow-v2-host-mode-smoke.md)，不由任务done推定所有host/方法通过。
+现行操作以[任务 Skill](../../sbtd-workflow-onboard/templates/skills/sbtd-task/SKILL.md)和本次验收计划为准。[旧版验收条件](../prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md#15-可检验验收条件)及[P1-15 阶段记录](../prd/sbtd-workflow-v2-host-mode-smoke.md)仅解释历史执行，不是 rc.3 的放行依据。
+现行边界：rc.3 已从工作流移除 Graft。历史 P1-15／P3 观察不作为当前通过证明。根安装器在加载实现前按操作核对入口、写入模块与适配器的兼容契约；精确版本以 `installer_source_check.py` 为准。这不是参数解析测试或宿主 smoke。`upgrade verify --probe` 仍需单独授权。旧部署 `migration verify` 保持只读，不重跑 smoke。新迁移 deploy／reconcile 的本地检查只运行受信的只读 `check-projects` 并复核密封目标；它不运行 Graft，也不证明业务 API、宿主或模型验收通过。
 
 ## 先核验认证与隔离
 
