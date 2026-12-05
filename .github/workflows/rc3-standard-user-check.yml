@@ -1,0 +1,123 @@
+name: rc3-standard-user-check
+on:
+  push:
+    branches: [diag/rc3-standard-user-b89a8a1]
+permissions:
+  contents: read
+jobs:
+  standard-user:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      TEST_SHA: b89a8a1ddc67da439ea6e5e4a9b131fa7edbf92f
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b89a8a1ddc67da439ea6e5e4a9b131fa7edbf92f
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+      - name: Install the unchanged test dependencies
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:TEST_SHA) { throw 'Test revision mismatch' }
+          python -I -m pip install --no-user -r sbtd-workflow-onboard/requirements.txt
+          exit $LASTEXITCODE
+      - name: Run original ACL test as a disposable local standard user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'acl' + [guid]::NewGuid().ToString('N').Substring(0,12)
+          $secure = ConvertTo-SecureString ('aA9!' + [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))) -AsPlainText -Force
+          $user = New-LocalUser -Name $name -Password $secure -AccountExpires (Get-Date).AddHours(1)
+          try {
+            $users = Get-LocalGroup -SID 'S-1-5-32-545'
+            if ($user.SID.Value -notin @((Get-LocalGroupMember -Group $users).SID.Value)) {
+              Add-LocalGroupMember -Group $users -Member $user
+            }
+            $root = Join-Path $env:ProgramData $name
+            $out = Join-Path $root 'result'
+            $src = Join-Path $root 'source'
+            New-Item -Type Directory -Path $root -ErrorAction Stop | Out-Null
+            & icacls.exe $root '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' ('*' + $user.SID.Value + ':(OI)(CI)RX') | Out-Null
+            if ($LASTEXITCODE) { throw 'Cannot secure diagnostic directory' }
+            New-Item -Type Directory -Path $out,$src | Out-Null
+            & icacls.exe $out '/grant:r' ('*' + $user.SID.Value + ':(OI)(CI)M') | Out-Null
+            if ($LASTEXITCODE) { throw 'Cannot prepare isolated output' }
+            $tar = Join-Path $root 'source.tar'
+            git archive --format=tar --output=$tar $env:TEST_SHA -- sbtd-workflow-onboard tests LICENSE
+            if ($LASTEXITCODE) { throw 'Source archive failed' }
+            tar.exe -xf $tar -C $src
+            if ($LASTEXITCODE) { throw 'Source extraction failed' }
+            $user.SID.Value | Set-Content -LiteralPath "$root/expected.sid" -Encoding ascii
+            (Get-Command python.exe).Source | Set-Content -LiteralPath "$root/python.path" -Encoding ascii
+            @'
+          import ctypes, json, pathlib, sys, unittest
+          root = pathlib.Path(__file__).resolve().parent
+          src = root / 'source'
+          sys.path[:0] = [str(src), str(src / 'tests')]
+          case = 'tests.test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_reconciliation_refuses_report_privacy_drift_with_unchanged_bytes'
+          if ctypes.windll.shell32.IsUserAnAdmin():
+              raise SystemExit(42)
+          suite = unittest.defaultTestLoader.loadTestsFromName(case)
+          result = unittest.TestResult()
+          suite.run(result)
+          ok = result.testsRun == 1 and result.wasSuccessful() and not result.skipped
+          errors = []
+          for test, trace in result.failures + result.errors:
+              sub = getattr(test, 'params', {}).get('changed', 'setup')
+              allowed = ('json','markdown','report-directory','smoke-root','file-type','healthy')
+              category = ('known-child' if 'private root enumeration returned known child' in trace else
+                          'empty-list' if 'private root enumeration returned empty' in trace else
+                          'permission-error' if 'PermissionError:' in trace else 'other-error')
+              errors.append({'case': sub if sub in allowed else 'setup', 'category': category})
+          (root/'result'/'result.json').write_text(json.dumps({'case':case,'non_admin':True,'tests':result.testsRun,'skips':len(result.skipped),'passed':ok,'errors':errors}),encoding='utf-8')
+          raise SystemExit(0 if ok else 1)
+          '@ | Set-Content -LiteralPath "$root/case.py" -Encoding ascii
+            @'
+          $ErrorActionPreference = 'Stop'
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($id)
+          if ($id.User.Value -ne (Get-Content -Raw "$PSScriptRoot/expected.sid").Trim() -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 41 }
+          $profileDir = [Environment]::GetFolderPath('UserProfile')
+          if ([string]::IsNullOrWhiteSpace($profileDir)) { exit 43 }
+          $env:USERPROFILE = $env:HOME = $profileDir
+          $env:TEMP = $env:TMP = Join-Path $profileDir 'AppData\Local\Temp'
+          [void][IO.Directory]::CreateDirectory($env:TEMP)
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $env:DO_NOT_TRACK = '1'
+          $env:PYTHONDONTWRITEBYTECODE = '1'
+          $python = (Get-Content -Raw "$PSScriptRoot/python.path").Trim()
+          $env:PATH = (Split-Path $python) + ';' + [Environment]::GetEnvironmentVariable('PATH','Machine')
+          Set-Location -LiteralPath "$PSScriptRoot/source"
+          & $python -I -B "$PSScriptRoot/case.py"
+          exit $LASTEXITCODE
+          '@ | Set-Content -LiteralPath "$root/run.ps1" -Encoding ascii
+            $cred = [PSCredential]::new("$env:COMPUTERNAME\$name", $secure)
+            $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+            $proc = Start-Process -FilePath $shell -ArgumentList @('-NoProfile','-NonInteractive','-File',('"' + $root + '\run.ps1"')) -Credential $cred -LoadUserProfile -UseNewEnvironment -WorkingDirectory $root -Wait -PassThru
+            $result = Join-Path $out 'result.json'
+            if (!(Test-Path -LiteralPath $result -PathType Leaf)) { throw "Standard-user test produced no result; child exit $($proc.ExitCode)" }
+            $r = Get-Content -Raw -LiteralPath $result | ConvertFrom-Json
+            if ($r.non_admin -ne $true -or $r.tests -ne 1 -or $r.skips -ne 0) { throw 'Wrong test identity, count, or skips' }
+            $safe = [ordered]@{test_sha=$env:TEST_SHA; workflow_sha=$env:GITHUB_SHA; non_admin=$true; tests=1; skips=0; passed=($r.passed -eq $true -and $proc.ExitCode -eq 0); failures=@()}
+            foreach ($e in $r.errors) {
+              if ($e.case -notin 'json','markdown','report-directory','smoke-root','file-type','healthy','setup' -or $e.category -notin 'known-child','empty-list','permission-error','other-error') { throw 'Unexpected diagnostic label' }
+              $safe.failures += "$($e.case):$($e.category)"
+            }
+            $json = $safe | ConvertTo-Json -Compress
+            $json | Set-Content -LiteralPath "$env:RUNNER_TEMP/standard-user-result.json" -Encoding utf8
+            Write-Output $json
+            if (!$safe.passed -or $safe.failures.Count) { throw 'Original standard-user test did not pass' }
+          } finally {
+            Remove-LocalUser -SID $user.SID -ErrorAction Stop
+            $secure.Dispose()
+          }
+      - name: Keep minimal identity and test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: standard-user-b89a8a1
+          path: ${{ runner.temp }}/standard-user-result.json
+          if-no-files-found: warn
