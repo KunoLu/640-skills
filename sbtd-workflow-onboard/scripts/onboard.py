@@ -2968,6 +2968,11 @@ def _replace_bundled_skill(
         def require_parent() -> None:
             _require_same_observation(parent_identity, _lstat(target.parent.resolve()), identity_only=True)
 
+        def check_live_tree() -> None:
+            # Editing a descendant need not change the root directory's stat.
+            require_parent()
+            require_original(live)
+
         require_parent()
         candidate = None
         staged_identity = None
@@ -2978,7 +2983,7 @@ def _replace_bundled_skill(
             failures = compare_tree(operation.source, staged)
             if failures:
                 raise _ResetSkillStateChanged("Bundled Skill staging did not verify: " + ", ".join(failures[:20]))
-            with _skill_withdrawal(target, reset=reset):
+            with _skill_withdrawal(target, reset=reset, before_authorize=None if detach_link else check_live_tree):
                 require_parent()
                 _require_same_observation(before, _lstat(live))
                 move(live, held)
@@ -4385,21 +4390,22 @@ def _require_skill_withdrawal_clear(
 
 
 @contextmanager
-def _skill_withdrawal(target: Path, *, reset: _ResetSkillCommit | None):
-    if reset is None or not reset.launcher_bindings:
-        _require_skill_withdrawal_clear(target, reset=reset)
-        yield
-        return
+def _skill_withdrawal(
+    target: Path, *, reset: _ResetSkillCommit | None, before_authorize: Callable[[], None] | None = None,
+):
+    bindings = reset.launcher_bindings if reset is not None else ()
+    with ExitStack() if bindings else nullcontext() as gates:
+        if bindings:
+            from onboard_contracts import ContractError
+            from sbtd_launcher_retirement import lock_launcher_retirements
 
-    from onboard_contracts import ContractError
-    from sbtd_launcher_retirement import lock_launcher_retirements
-
-    with ExitStack() as gates:
-        try:
-            lock_launcher_retirements(reset.launcher_bindings, (str(target),), gates)
-        except (ContractError, OSError) as exc:
-            reason = exc.message if isinstance(exc, ContractError) else "retirement locks cannot be acquired"
-            raise _ResetSkillStateChanged(f"Refusing to withdraw {target}: {reason}") from exc
+            try:
+                lock_launcher_retirements(bindings, (str(target),), gates)
+            except (ContractError, OSError) as exc:
+                reason = exc.message if isinstance(exc, ContractError) else "retirement locks cannot be acquired"
+                raise _ResetSkillStateChanged(f"Refusing to withdraw {target}: {reason}") from exc
+        if before_authorize is not None:
+            before_authorize()
         _require_skill_withdrawal_clear(target, reset=reset)
         yield
 

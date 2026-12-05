@@ -2097,6 +2097,95 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertFalse((project / "AGENTS.md").exists())
                 self.assertFalse((self.skills / "diagnosing-bugs").exists())
 
+    def test_init_preserves_bundled_skill_edited_during_staging(self):
+        import onboard
+
+        self.launcher.unlink()
+        target = self.launcher.parent.parent
+        nested = target / "operator" / "notes"
+        nested.mkdir(parents=True)
+        note = nested / "existing.txt"
+        note.write_bytes(b"old contents\n")
+        extra = nested / "new.txt"
+        identity, note_identity = target.lstat(), note.lstat()
+        compare = onboard.compare_tree
+        argv = ["onboard.py", "init", "--yes", "--json", "--global-skills-dir", str(self.skills), "--platform", "codex"]
+        for change in ("edit", "add"):
+            with self.subTest(change=change):
+                def finish_staging(source, staged, ignored_names=None):
+                    failures = compare(source, staged, ignored_names)
+                    if source == SCRIPTS.parent and Path(staged).name.startswith(".sbtd-bundled-stage-"):
+                        if change == "edit":
+                            note.write_bytes(b"new contents\n")
+                        else:
+                            extra.write_bytes(b"new member\n")
+                    return failures
+
+                with (
+                    patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv),
+                    patch.object(onboard, "compare_tree", side_effect=finish_staging),
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+                ):
+                    code = onboard.main()
+                result = json.loads(output.getvalue())
+                self.assertEqual(code, 3, result)
+                failure, = [row for row in result["operationResults"] if row["status"] == "failed"]
+                self.assertEqual(failure["target"], str(target))
+                self.assertIn("Bundled Skill original changed", failure["reason"])
+                self.assertTrue(os.path.samestat(identity, target.lstat()))
+                self.assertTrue(os.path.samestat(note_identity, note.lstat()))
+                self.assertEqual(note.read_bytes(), b"new contents\n")
+                if change == "add":
+                    self.assertEqual(extra.read_bytes(), b"new member\n")
+                self.assertFalse((target / "SKILL.md").exists())
+                self.assertEqual(list(self.skills.glob(".sbtd-bundled-*")), [])
+
+        # Fresh approval of the current, unchanged tree can still repair the install.
+        code, repaired = self.cli("init", "--yes", "--platform", "codex")
+        self.assertEqual(code, 0, repaired)
+        self.assertEqual((target / "SKILL.md").read_bytes(), (SCRIPTS.parent / "SKILL.md").read_bytes())
+
+    def test_reset_preserves_bundled_skill_registered_during_final_tree_check(self):
+        import onboard
+        import sbtd_onboard_retirement
+
+        self.launcher.unlink()
+        target = self.skills / "sbtd-task"
+        target.mkdir()
+        (target / "operator-note.txt").write_bytes(b"retain this package\n")
+        # A newly saved registration for a missing legacy entry still binds this package.
+        launcher = target / "scripts" / self.launcher.name
+        original = snapshot(target)
+        identity = target.lstat()
+        registration = None
+        observe = sbtd_onboard_retirement.confirmed_skill_state
+
+        def inspect_tree(path, **options):
+            nonlocal registration
+            state = observe(path, **options)
+            if (registration is None and path == target and options.get("relocating")
+                    and any(self.skills.glob(".sbtd-bundled-stage-*"))):
+                registration = self.set_server(launcher=launcher)
+            return state
+
+        argv = ["onboard.py", "reset", "--yes", "--json", "--global-skills-dir", str(self.skills), "--platform", "codex"]
+        with (
+            patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv),
+            patch.object(sbtd_onboard_retirement, "confirmed_skill_state", side_effect=inspect_tree),
+            redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.main()
+        result = json.loads(output.getvalue())
+        self.assertIsNotNone(registration, result)
+        self.assertEqual(code, 3, result)
+        failure, = [row for row in result["operationResults"] if row["status"] == "failed"]
+        self.assertEqual(failure["target"], str(target))
+        self.assertIn("Reset refused to withdraw", failure["reason"])
+        self.assertEqual(snapshot(target), original)
+        self.assertTrue(os.path.samestat(identity, target.lstat()))
+        self.assertEqual(self.config.read_bytes(), registration)
+        self.assertEqual(list(self.skills.glob(".sbtd-bundled-*")), [])
+
     def test_bundled_skill_restores_exact_original_on_publication_read_failure(self):
         import onboard
         import sbtd_onboard_retirement
