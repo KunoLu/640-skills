@@ -126,6 +126,7 @@
 <a id="ci-native"></a>
 ## CI调度、原生平台与文件权限
 - CI 只读影响范围另包含 `.github/workflows/validation.yml`、`.github/test-weights.json`、`tests/run_ci.py`、`tests/test_sbtd_followup_batch.py` 和 `tests/test_sbtd_reconciliation.py`。评估分片的完整发现集合、互斥 test ID、同 SHA 成功回执与聚合门禁；保留平台原生权限／路径／Shell 行为和最低 TOML 编辑器变体。耗时权重只影响分配，不决定是否运行用例；不能以删安全用例、增加 skip 或只核对 shard 数量冒充覆盖保持。缩小边界夹具输入时保留完整清单生命周期与已安装副本锚点，不缓存安全结论、不复用回执、不省略新鲜校验或漂移阶段；区分并行等待与总 runner 成本，以同环境完整样本验证性能。汇总保留原生 skip 与 subTest 明细，不从父例状态推导跳过事件总数。版本检查不触发 CI、不修改上述文件。
+- Windows 四台执行器仍须覆盖完整集合。评估 `tests/run_ci_windows_standard.ps1` 和普通用户专用分片时，区分托管账户与临时非管理员的原生证据；定点诊断、跳过或不同 SHA 不替代完整聚合。
 
 安装器依赖或 Python 启动参数变化时，区分主分片与 Linux 上单独运行的 Python 3.10 安装预检；主解释器通过不能替代该兼容性用例。
 

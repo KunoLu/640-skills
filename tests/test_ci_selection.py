@@ -168,6 +168,45 @@ class CiSelectionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     measured_weights(directory, "windows")
 
+    def test_standard_user_cases_remain_disjoint_and_cannot_split_a_shared_fixture(self):
+        regular, acl = CaseIdentity("ordinary"), CaseIdentity("acl")
+        self.assertEqual(partition([regular, acl], 2, {}, standard_user_cases=["acl"]), [[regular], [acl]])
+        with self.assertRaises(ValueError):
+            partition([regular], 2, {}, standard_user_cases=["acl"])
+
+        class Bound(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                pass
+
+            def test_a(self):
+                pass
+
+            def test_b(self):
+                pass
+
+        a, b = Bound("test_a"), Bound("test_b")
+        with self.assertRaises(ValueError):
+            partition([a, b], 2, {}, standard_user_cases=[a.id()])
+
+    def test_standard_user_aggregation_rejects_wrong_identity_skip_and_missing_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            common = dict(platform="windows", shards=2, source_sha="same", successful=True,
+                          scope=["ordinary", "acl"], run_attempt=1)
+            (base / "windows-1.json").write_text(json.dumps(dict(common, shard=1, selected=["ordinary"])))
+            native = dict(common, shard=2, selected=["acl"], windows_standard_user=True, skipped=0,
+                          cases=[{"id": "acl", "status": "passed"}])
+            file = base / "windows-2.json"
+            file.write_text(json.dumps(native))
+            self.assertEqual(verify_reports(base, "windows", 2, "same", standard_user_cases=["acl"]), 2)
+            for change in ({"windows_standard_user": False}, {"skipped": 1}, {"cases": []},
+                           {"cases": [{"id": "acl", "status": "failed-subtest"}]}):
+                with self.subTest(change=change):
+                    file.write_text(json.dumps({**native, **change}))
+                    with self.assertRaises(ValueError):
+                        verify_reports(base, "windows", 2, "same", standard_user_cases=["acl"])
+
     def test_duplicate_identity_is_an_error_not_an_extra_execution(self):
         with self.assertRaisesRegex(ValueError, "Duplicate test identity"):
             partition([CaseIdentity("module.Tests.test_one")] * 2, 2, {})

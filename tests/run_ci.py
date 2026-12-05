@@ -160,8 +160,12 @@ MACOS_CASES = (
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_versioned_cleanup_finalizes_unknown_receipt_and_recovers_proven_sibling",
 )
 
-WINDOWS_CASES = (
+WINDOWS_STANDARD_USER_CASES = (
     "test_sbtd_migration_rc3_deploy.Rc3DeployCutoverTests.test_reconciliation_refuses_report_privacy_drift_with_unchanged_bytes",
+)
+
+WINDOWS_CASES = (
+    *WINDOWS_STANDARD_USER_CASES,
     "test_sbtd_retirement.RetirementProofTests.test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp",
     "test_sbtd_migration_files.MigrationFileTests.test_private_receipt_can_be_published_while_its_evidence_is_held",
     "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",
@@ -367,8 +371,8 @@ def unweighted(cases, weights):
     return sorted(case.id() for case in cases if case.id() not in weights)
 
 
-def partition(cases, count, weights):
-    """Greedy bins over fixture units: single cases unless a fixture binds them."""
+def partition(cases, count, weights, *, standard_user_cases=()):
+    """Balance fixture units. An optional final shard reserves complete standard-user units."""
     if count < 1:
         raise ValueError("Shard count must be positive")
     units = {}
@@ -379,6 +383,18 @@ def partition(cases, count, weights):
             raise ValueError(f"Duplicate test identity: {identity}")
         order[identity] = index
         units.setdefault(fixture_unit(case), []).append(case)
+    reserved = set(standard_user_cases)
+    final = []
+    if reserved:
+        if count < 2 or not reserved.issubset(order):
+            raise ValueError("Standard-user cases require a separate shard and complete discovery")
+        for name, members in list(units.items()):
+            ids = {case.id() for case in members}
+            if ids & reserved:
+                if not ids <= reserved:
+                    raise ValueError("Cannot split a fixture between Windows identities")
+                final.extend(units.pop(name))
+        count -= 1
     fallback = fallback_weight(weights)
     unit_weights = {
         name: sum(weights.get(case.id(), fallback) for case in members)
@@ -390,6 +406,8 @@ def partition(cases, count, weights):
         slot = min(range(count), key=lambda index: (totals[index], index))
         bins[slot].extend(units[name])
         totals[slot] += unit_weights[name]
+    if reserved:
+        bins.append(final)
     return [sorted(shard, key=lambda case: order[case.id()]) for shard in bins]
 
 
@@ -544,7 +562,7 @@ class RecordedResult(unittest.TextTestResult):
         super().stopTest(test)
 
 
-def verify_reports(directory, target, count, sha):
+def verify_reports(directory, target, count, sha, *, standard_user_cases=()):
     """Fail closed on absent, foreign-revision, overlapping or incomplete shards."""
     if not sha:
         raise ValueError("An exact validation SHA is required")
@@ -569,6 +587,14 @@ def verify_reports(directory, target, count, sha):
                 or report["shard"] != index or report["shards"] != count
                 or report["successful"] is not True):
             raise ValueError(f"Unsuccessful or mismatched shard: {path.name}")
+        if standard_user_cases and index == count:
+            expected = set(standard_user_cases)
+            rows = report.get("cases", [])
+            if (report.get("windows_standard_user") is not True
+                    or report.get("skipped") != 0 or set(report["selected"]) != expected
+                    or len(rows) != len(expected)
+                    or {row["id"] for row in rows if row["status"] == "passed"} != expected):
+                raise ValueError("Missing successful native standard-user evidence")
         if scope is None:
             scope = report["scope"]
         if report["scope"] != scope or not report["selected"]:
@@ -589,11 +615,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--list", action="store_true", help="Emit selected IDs without executing tests")
     parser.add_argument("--verify-reports", action="store_true", help="Verify the complete downloaded shard union")
+    parser.add_argument("--windows-standard-user-shard", action="store_true",
+                        help="Reserve the final Windows shard for tests requiring a real non-admin account")
     parser.add_argument("--refresh-weights", action="store_true",
                         help="Rewrite this platform's scheduling weights from downloaded shard reports")
     args = parser.parse_args()
     if not 1 <= args.shard <= args.shards:
         parser.error("shard must be in 1..shards")
+    if args.windows_standard_user_shard and (args.platform != "windows" or args.shards < 2):
+        parser.error("A standard-user shard requires Windows and at least two shards")
+    reserved = WINDOWS_STANDARD_USER_CASES if args.windows_standard_user_shard else ()
     weights_path = ROOT / ".github" / "test-weights.json"
     if args.refresh_weights:
         sha, seconds = measured_weights(args.output, args.platform)
@@ -604,7 +635,8 @@ def main():
         print(f"Recorded {len(seconds)} {args.platform} case weights from {sha}")
         return 0
     if args.verify_reports:
-        count = verify_reports(args.output, args.platform, args.shards, os.environ.get("VALIDATION_SHA"))
+        count = verify_reports(args.output, args.platform, args.shards, os.environ.get("VALIDATION_SHA"),
+                               standard_user_cases=reserved)
         print(f"Verified {count} distinct tests across all {args.shards} successful {args.platform} shards")
         return 0
     sys.path.insert(0, str(ROOT))
@@ -614,7 +646,7 @@ def main():
         parser.error("Test discovery failed:\n" + "\n".join(loader.errors))
     cases = select_cases(discovered, args.platform)
     weights = json.loads(weights_path.read_text(encoding="utf-8")).get(args.platform, {})
-    shards = partition(cases, args.shards, weights)
+    shards = partition(cases, args.shards, weights, standard_user_cases=reserved)
     selected = shards[args.shard - 1]
     if not selected:
         parser.error("Empty required shard")
@@ -632,10 +664,17 @@ def main():
     if args.list:
         print(json.dumps(manifest, indent=2))
         return 0
+    if reserved and args.shard == args.shards:
+        import ctypes
+        if os.name != "nt" or ctypes.windll.shell32.IsUserAnAdmin():
+            parser.error("The standard-user shard must run natively under a non-admin Windows account")
+        manifest["windows_standard_user"] = True
     tick = time.monotonic()
     result = unittest.TextTestRunner(verbosity=2, resultclass=RecordedResult).run(unittest.TestSuite(selected))
     native_failures = unpassed_required(required.intersection(manifest["selected"]), result.records)
     successful = result.wasSuccessful() and not native_failures
+    if manifest.get("windows_standard_user") and result.skipped:
+        successful = False
     report = {**manifest, "started_at": started, "finished_at": datetime.now(timezone.utc).isoformat(),
               "seconds": time.monotonic() - tick, "python": sys.version, "environment": platform.platform(),
               "source_sha": os.environ.get("VALIDATION_SHA"), "successful": successful,
