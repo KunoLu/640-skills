@@ -415,12 +415,23 @@ def _onboard_retirement_view(
 
 
 def require_reset_launcher_dependencies_clear(
-    target: Path, *, selections, home: Path, environ, bindings=None, ordinary_skill_links=None,
+    target: Path, held_link: Path | None = None, *, selections, home: Path, environ,
+    bindings=None, ordinary_skill_links=None,
 ) -> None:
     """Observe only selected registrations, for one live withdrawal. Not a cross-process CAS."""
     link = (ordinary_skill_links or {}).get(str(target))
-    if link is not None:
-        _require_same_observation(link, _lstat(_canonical(target.parent) / target.name))
+
+    def require_link() -> None:
+        public = _canonical(target.parent) / target.name
+        if held_link is None:
+            _require_same_observation(link, _lstat(public))
+        else:
+            if link is None or held_link.parent != public.parent or _lstat(public) is not None:
+                raise ContractError("state-conflict", "the withdrawn Skill link no longer has its reserved names")
+            _require_same_observation(link, _lstat(held_link), identity_only=True)
+
+    if link is not None or held_link is not None:
+        require_link()
     elif bindings is not None:
         from sbtd_launcher_retirement import require_launcher_retirements
 
@@ -448,22 +459,25 @@ def require_reset_launcher_dependencies_clear(
     # No evidence or project rules: this read cannot grant new write authority.
     roots = (target,)
     module = _retirement()
+    withdrawn = target if held_link is not None else None
     report = module.inspect_retirement(selections={
         "configs": [*explicit, *configs],
         "retiring_launchers": list(map(str, launchers)),
         "replacement_roots": [str(target)],
         **_launch_context(host, home, environ),
-    })
+    }, withdrawn_link=withdrawn, launcher_was_live=(
+        held_link is not None and module._presence(str(held_link / LEGACY_LAUNCHER_RELATIVE)) != "absent"
+    ))
     if report["status"] == "blocked":
         raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")
     if any(
         item["at_risk"] if item["launcher"] is None else
-        module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots)
+        module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots, withdrawn_link=withdrawn)
         for item in report["items"]
     ):
         raise ContractError("launcher-dependency", "a selected registration still depends on a legacy launcher in this Skill; preview reset again")
     if link is not None:
-        _require_same_observation(link, _lstat(_canonical(target.parent) / target.name))
+        require_link()
 
 
 def _rootless_codex_check_configs(home: Path, environ: Mapping[str, str]):

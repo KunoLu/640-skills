@@ -1337,6 +1337,126 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(snapshot(retained), before)
         self.assertEqual(self.config.read_bytes(), independent)
 
+    def test_ordinary_reset_rechecks_withdrawn_skill_link_before_publication(self):
+        import onboard
+
+        for host in ("codex", "omp"):
+            for change in ("uses-link", "uses-backing-path", "new-occupant"):
+                with self.subTest(host=host, change=change):
+                    skills = self.root / f"skills-{host}-{change}"
+                    skills.mkdir()
+                    backing = self.root / f"retained-{host}-{change}"
+                    backing.mkdir()
+                    worker = backing / "worker.py"
+                    worker.write_bytes(b"# Inert fixture; never executed.\n")
+                    retained = snapshot(backing)
+                    link = skills / "sbtd-task"
+                    link.symlink_to(backing, target_is_directory=True)
+                    original, text = link.lstat(), link.readlink()
+                    argument = worker if change == "uses-backing-path" else link / worker.name
+                    if host == "codex":
+                        config = self.config
+                        saved = (f"[mcp_servers.selected]\ncommand = {json.dumps(sys.executable)}\n"
+                                 f"args = [{json.dumps(str(argument))}]\n").encode()
+                    else:
+                        config = self.home / ".omp/agent/mcp.json"
+                        saved = canonical_json_bytes({"mcpServers": {"selected": {
+                            "command": sys.executable, "args": [str(argument)],
+                        }}})
+                    config.parent.mkdir(parents=True, exist_ok=True)
+                    config.write_bytes(b"" if host == "codex" else b'{"mcpServers":{}}')
+                    check = onboard._ResetSkillCommit.require_observation_clear
+
+                    def save_registration(commit, *targets, **options):
+                        check(commit, *targets, **options)
+                        if targets == (link,) and options.get("destructive_setup") and not os.path.lexists(link):
+                            config.write_bytes(saved)
+                            if change == "new-occupant":
+                                link.write_bytes(b"operator-created file")
+
+                    argv = ["onboard.py", "reset", "--yes", "--json", "--global-skills-dir", str(skills), "--platform", host]
+                    with (
+                        patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv),
+                        patch.object(onboard._ResetSkillCommit, "require_observation_clear", save_registration),
+                        redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+                    ):
+                        code = onboard.main()
+                    result = json.loads(output.getvalue())
+                    self.assertEqual(config.read_bytes(), saved)
+                    self.assertEqual(snapshot(backing), retained)
+                    held = list(skills.glob(".sbtd-bundled-held-*"))
+                    if change == "uses-backing-path":
+                        self.assertEqual(code, 0, result)
+                        self.assertFalse(link.is_symlink())
+                        self.assertTrue((link / "SKILL.md").is_file())
+                        self.assertEqual(held, [])
+                    else:
+                        self.assertEqual(code, 3, result)
+                        failure, = [row for row in result["operationResults"] if row["status"] == "failed"]
+                        self.assertEqual(failure["target"], str(link))
+                        if change == "new-occupant":
+                            self.assertEqual(link.read_bytes(), b"operator-created file")
+                            restored, = held
+                            self.assertIn(str(restored), failure["reason"])
+                        else:
+                            self.assertIn("selected registration", failure["reason"])
+                            self.assertEqual(held, [])
+                            restored = link
+                        self.assertEqual(restored.readlink(), text)
+                        self.assertTrue(os.path.samestat(original, restored.lstat()))
+
+    def test_withdrawn_link_checks_dependencies_of_recognized_registrations(self):
+        from onboard_contracts import ContractError
+        from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
+
+        backing = self.root / "retained-tools"
+        backing.mkdir()
+        link = self.skills / "sbtd-task"
+        link.symlink_to(backing, target_is_directory=True)
+        identity = link.lstat()
+        held = link.with_name("held-link")
+        link.rename(held)
+        for role in ("codex-mcp", "omp-mcp", "codex-hooks"):
+            for dependency in ("python", "node", "cli.js", "independent"):
+                with self.subTest(role=role, dependency=dependency):
+                    python, node, cli = (
+                        (link if name == dependency else backing) / name
+                        for name in ("python", "node", "cli.js")
+                    )
+                    if role == "codex-hooks":
+                        config = self.codex / "hooks.json"
+                        with patch.object(sys, "executable", str(python)):
+                            hooks = released_codex_hook_groups(self.launcher, self.root, node, cli)
+                        raw = released_codex_hooks_bytes({"hooks": {key: [group] for key, group in hooks.items()}})
+                    else:
+                        server = {"command": str(python), "args": [
+                            "-E", "-s", str(self.launcher), "mcp", "--node", str(node), "--entry", str(cli),
+                        ]}
+                        if role == "codex-mcp":
+                            config = self.config
+                            raw = released_codex_mcp_bytes(b"", {"sbtd-graft": server})
+                        else:
+                            config = self.home / ".omp/agent/mcp.json"
+                            config.parent.mkdir(parents=True, exist_ok=True)
+                            raw = canonical_json_bytes({"mcpServers": {"sbtd-graft": {
+                                **server, "type": "stdio", "env": {"DO_NOT_TRACK": "1", "DNT": "1"},
+                            }}})
+                    config.write_bytes(raw)
+                    selections = {"host": role.split("-")[0], "configs": [{"role": role, "path": str(config)}],
+                                  "projects": []}
+                    options = dict(selections=selections, home=self.home, environ=self.env,
+                                   ordinary_skill_links={str(link): identity})
+                    with patch.dict(os.environ, self.env, clear=True):
+                        if dependency == "independent":
+                            require_reset_launcher_dependencies_clear(link, held, **options)
+                        else:
+                            with self.assertRaises(ContractError) as refused:
+                                require_reset_launcher_dependencies_clear(link, held, **options)
+                            self.assertEqual(refused.exception.code, "launcher-dependency")
+                    self.assertEqual(config.read_bytes(), raw)
+                    self.assertTrue(os.path.samestat(held.lstat(), identity))
+                    self.assertFalse(os.path.lexists(link))
+
     def test_ordinary_init_preserves_fenced_rules_before_any_writes_unless_skipped(self):
         target = self.root / "selected"
         target.mkdir()

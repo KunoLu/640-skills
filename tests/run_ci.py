@@ -34,6 +34,8 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_retirement_refuses_publication_without_saved_intent",
     "test_global_mcp_installation.GlobalRetirementTests.test_init_refuses_skill_repair_with_unproved_omp_startup_scope",
     "test_global_mcp_installation.GlobalRetirementTests.test_init_preserves_bundled_skill_edited_during_staging",
+    "test_global_mcp_installation.GlobalRetirementTests.test_ordinary_reset_rechecks_withdrawn_skill_link_before_publication",
+    "test_global_mcp_installation.GlobalRetirementTests.test_withdrawn_link_checks_dependencies_of_recognized_registrations",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_preserves_bundled_skill_registered_during_final_tree_check",
     "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_restores_exact_original_on_publication_read_failure",
     "test_onboard_caveman_maintenance.CavemanMaintenanceTests.test_first_run_omp_optional_caveman_uses_only_the_bound_skills_root",

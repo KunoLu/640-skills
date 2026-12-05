@@ -2993,6 +2993,11 @@ def _replace_bundled_skill(
                     require_original(held)
                     if reset is not None:
                         reset.require_observation_clear(target, destructive_setup=True)
+                        if detach_link:
+                            if reset.check_withdrawn_link is None:
+                                raise _ResetSkillStateChanged("Missing ordinary Skill link registration guard")
+                            reset.check_withdrawn_link(target, held)
+                            require_original(held)
                         if reset.launcher_bindings:
                             require_launcher_retirements(
                                 reset.launcher_bindings, target=target, environ=os.environ, after_withdrawal=True,
@@ -4312,6 +4317,7 @@ class _ResetSkillCommit:
     ordinary_skill_links: frozenset[str] = frozenset()
     launcher_bindings: tuple[dict[str, object], ...] = ()
     check_observation_overlap: Callable[..., None] | None = None
+    check_withdrawn_link: Callable[[Path, Path], None] | None = None
 
     def require_observation_clear(self, *targets: Path, destructive_setup: bool = False) -> None:
         if self.check_observation_overlap is None:
@@ -8847,11 +8853,16 @@ def _run_setup(
                     emit_plan_json()
                     return code
             ordinary_skill_links = inputs.get("ordinary_skill_links", {})
-            reset = _ResetSkillCommit(partial(
+            check_registrations = partial(
                 require_reset_launcher_dependencies_clear,
                 selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
                 bindings=bindings, ordinary_skill_links=ordinary_skill_links,
-            ), sealed_states, project_rules, frozenset(ordinary_skill_links), tuple(bindings), observation_guard)
+            )
+            reset = _ResetSkillCommit(
+                check_registrations, sealed_states, project_rules, frozenset(ordinary_skill_links),
+                tuple(bindings), observation_guard,
+                check_withdrawn_link=check_registrations if ordinary_skill_links else None,
+            )
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
             target_dir=global_skills_dir if sealed_states is not None else None,
