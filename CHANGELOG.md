@@ -55,6 +55,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Repairing a bundled Skill now stops before moving the installed directory if a nested file changed during staging. Reset still checks selected registrations after inspecting the original package.
 - Ordinary reset rechecks the selected registrations before publishing over a withdrawn Skill link. If a new registration needs the link, reset restores it without overwriting a new occupant; the link's backing directory remains untouched.
 - In a Git checkout, handoff protection requires both the operator and native Git views to exclude the directory and leave it untracked. One view alone cannot authorize a private write.
+- Ignore-case protection no longer assumes that case-equivalent Windows Git paths name the same executable. When file identity is unknown or differs, both case modes must protect the handoff.
 - Vendor cleanup rechecks live state and authorization before launch. On macOS, standalone cleanup and followup recovery require private destinations before copying originals. Windows OMP probes apply the same first-write rule to Skill copies.
 - Retirement, checkpoint replacement and followup package deployment retain recoverable originals when required backups, permission records or durable intent cannot be verified at cutover.
 - On Windows, deployment creates missing backup directories with private permissions rather than relying on inherited access. Existing directories must pass ownership and access checks; deployment does not change their permissions.

@@ -142,6 +142,18 @@ class TaskStore:
         # Windows may return a caller-relative match; check-ignore changes cwd.
         return str(Path(image).absolute()) if image is not None else None
 
+    def _operator_uses_native_git(self) -> bool:
+        selected = self._operator_git(self._git_environment())
+        # Test the selected name before following links: a Windows batch entry uses cmd.exe.
+        if selected is None or (os.name == "nt" and Path(selected).suffix.casefold() != ".exe"):
+            return False
+        image = self._ensure_git()
+        try:
+            actual, pinned = os.stat(selected), image.stat()
+        except (OSError, ValueError):
+            return False
+        return bool(pinned.st_ino and stat.S_ISREG(pinned.st_mode) and os.path.samestat(actual, pinned))
+
     def _ignore_case_modes(self, *, live: bool = False) -> tuple[bool, ...]:
         """Return the possible case modes without inheriting operator config."""
         from onboard import _smoke_git_config_scope
@@ -155,8 +167,7 @@ class TaskStore:
             return False, True
         checkout = self
         if self.git_policy == "operator":
-            selected = self._operator_git(self._git_environment())
-            if selected is None or Path(selected).resolve() != image:
+            if not self._operator_uses_native_git():
                 # A wrapper can supply its own case mode. Never use it for proof.
                 return False, True
             checkout = TaskStore(self.root, read_only=True, git_policy="bounded", git=image)

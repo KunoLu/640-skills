@@ -331,12 +331,7 @@ class HandoffStore:
                 views = ((self.tasks, operator_modes), (native, modes))
             else:
                 # A bounded caller must never execute a different PATH wrapper to obtain permission to write.
-                selected = self.tasks._operator_git(self.tasks._git_environment())
-                try:
-                    same_image = selected is not None and os.path.samefile(selected, self.tasks._ensure_git())
-                except OSError:
-                    same_image = False
-                if not same_image:
+                if not self.tasks._operator_uses_native_git():
                     raise TaskStateError("bounded Git cannot verify the operator's handoff view")
                 views = ((self.tasks, modes),)
 

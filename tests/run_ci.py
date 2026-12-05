@@ -39,6 +39,7 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_handoff.HandoffTests.test_selected_index_must_be_bound_before_private_save",
     "test_sbtd_handoff.HandoffTests.test_disagreeing_index_names_are_refused_before_reading_either_index",
     "test_sbtd_handoff.HandoffTests.test_nested_bounded_checkout_cannot_authorize_non_git_handoff",
+    "test_sbtd_task_state.TaskStoreTests.test_unproved_git_image_keeps_both_ignore_modes",
     "test_global_mcp_installation.GlobalRetirementTests.test_withdrawn_link_checks_dependencies_of_recognized_registrations",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_preserves_bundled_skill_registered_during_final_tree_check",
     "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_restores_exact_original_on_publication_read_failure",
@@ -177,6 +178,7 @@ WINDOWS_STANDARD_USER_CASES = (
 
 WINDOWS_CASES = (
     *WINDOWS_STANDARD_USER_CASES,
+    "test_sbtd_task_state.TaskStoreTests.test_windows_case_distinct_git_images_are_not_the_same_file",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_uses_setup_binding",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_refuses_changed_skills_root",
     "test_sbtd_retirement.RetirementProofTests.test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp",

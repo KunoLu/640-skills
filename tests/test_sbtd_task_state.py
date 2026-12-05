@@ -64,6 +64,48 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(resumed.document.events, ())
         self.assertIn("Keep narrow scope.", resumed.document.text)
 
+    def test_unproved_git_image_keeps_both_ignore_modes(self) -> None:
+        from onboard import project_git_environment
+
+        store = TaskStore(self.root)
+        image = store._ensure_git()
+        clean = project_git_environment(smoke=True)
+        subprocess.run([str(image), "-C", str(self.root), "config", "--local", "core.ignoreCase", "false"],
+                       env=clean, check=True, capture_output=True)
+        with mock.patch.dict(os.environ, clean, clear=True):
+            for selected in (None, str(self.root.parent / "missing-image"), sys.executable, str(image)):
+                with self.subTest(selected=selected), mock.patch.object(store, "_operator_git", return_value=selected):
+                    expected = (False,) if selected == str(image) else (False, True)
+                    self.assertEqual(store._ignore_case_modes(live=True), expected)
+                    self.assertEqual(store._ignore_case_modes(), expected)
+
+    @unittest.skipUnless(os.name == "nt", "requires a native Windows case-sensitive directory")
+    def test_windows_case_distinct_git_images_are_not_the_same_file(self) -> None:
+        images = self.root.parent / "images"
+        images.mkdir()
+        subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(images), "enable"],
+                       check=True, capture_output=True, timeout=30)
+        native, operator = images / "git.exe", images / "GIT.exe"
+        # These are data-only identity fixtures. Neither file may be executed.
+        native.touch(exist_ok=False)
+        operator.touch(exist_ok=False)
+        self.assertEqual(native, operator)  # WindowsPath compares their spellings case-insensitively.
+        self.assertFalse(os.path.samefile(native, operator))
+        alias = images / "same-file.exe"
+        os.link(native, alias)
+        store = TaskStore(self.root, git=native)
+        with mock.patch.object(store, "_operator_git", return_value=str(operator)):
+            self.assertFalse(store._operator_uses_native_git())
+        with mock.patch.object(store, "_operator_git", return_value=str(alias)):
+            self.assertTrue(store._operator_uses_native_git())
+        for suffix in (".cmd", ".BAT"):
+            with self.subTest(suffix=suffix):
+                batch_name = images / ("git" + suffix)
+                os.link(native, batch_name)
+                self.assertTrue(os.path.samefile(native, batch_name))
+                with mock.patch.object(store, "_operator_git", return_value=str(batch_name)):
+                    self.assertFalse(store._operator_uses_native_git())
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX symlink path resolution")
     def test_operator_git_preserves_parent_after_symlink_in_relative_path(self) -> None:
         from onboard import native_git_argv, project_git_environment
