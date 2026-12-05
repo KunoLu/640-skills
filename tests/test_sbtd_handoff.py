@@ -360,6 +360,124 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(saved.status, "saved")
             self.assertEqual(handoffs.load(saved.path)["content"]["remaining"], ["verify change"])
 
+    def _second_metadata_view(self, tasks):
+        second = self.root.parent / "operator-view"
+        subprocess.run(["git", "init", "--template=", "-b", "main", str(second)],
+                       env=self.env, capture_output=True, check=True)
+        other = second / ".git"
+        return other, {**tasks._git_environment(), "GIT_DIR": str(other), "GIT_WORK_TREE": str(self.root)}
+
+    def test_private_handoff_requires_both_git_views(self) -> None:
+        # Use two real Git metadata directories for the same temporary worktree.
+        (self.root / ".gitignore").write_text("/.sbtd/\n", encoding="utf-8")
+        tasks = self._make_task(self.root)
+        handoffs = HandoffStore(tasks)
+        other, env = self._second_metadata_view(tasks)
+        native_rule = self.root / ".git/info/exclude"
+        operator_rule = other / "info/exclude"
+        for rule in (native_rule, operator_rule):
+            rule.parent.mkdir(exist_ok=True)
+        with patch.object(tasks, "_git_environment", side_effect=env.copy):
+            for positive in (native_rule, operator_rule):
+                with self.subTest(ignored_only_by=positive.parent.parent.parent.name):
+                    for rule in (native_rule, operator_rule):
+                        rule.write_bytes(b"/docs/handoffs/\n" if rule == positive else b"")
+                    for confirmed in (False, True):
+                        denied = self._save(handoffs, confirmed=confirmed)
+                        self.assertEqual(denied.status, "unprotected")
+                        self.assertFalse(denied.persisted)
+                        self.assertFalse((self.root / "docs/handoffs").exists())
+            native_rule.write_bytes(b"/docs/handoffs/\n")
+            self.assertEqual(self._save(handoffs, confirmed=False).status, "pending-confirmation")
+            saved = self._save(handoffs)
+            self.assertEqual(saved.status, "saved")
+            self.assertEqual(handoffs.load(saved.path)["task_id"], "task")
+
+            # check-ignore --no-index is not proof that either index is clean.
+            self._git("add", "-f", "--", saved.path)
+            original = (self.root / saved.path).read_bytes()
+            with self.assertRaisesRegex(TaskStateError, "tracked"):
+                self._save(handoffs, content=self._content(goal="new task goal"))
+            self.assertEqual((self.root / saved.path).read_bytes(), original)
+
+    def test_bounded_handoff_never_uses_an_unverified_operator_view(self) -> None:
+        self._make_task(self.root)
+        tasks = TaskStore(self.root, git_policy="bounded")
+        store = HandoffStore(tasks)
+        with patch.object(tasks, "_operator_git", return_value=sys.executable):
+            with self.assertRaisesRegex(TaskStateError, "cannot verify the operator"):
+                self._save(store)
+        self.assertFalse((self.root / "docs/handoffs").exists())
+        with patch.object(tasks, "_operator_git", return_value=str(tasks._ensure_git())):
+            self.assertEqual(self._save(store, confirmed=False).status, "pending-confirmation")
+
+    def test_git_metadata_cannot_use_the_non_git_protection_fallback(self) -> None:
+        tasks = self._make_task(self.root)
+        original = (self.root / ".gitignore").read_bytes()
+        with patch.object(tasks, "current_binding", return_value=None):
+            with self.assertRaisesRegex(TaskStateError, "disagrees with checkout metadata"):
+                HandoffStore(tasks).protect(confirmed=True)
+        self.assertEqual((self.root / ".gitignore").read_bytes(), original)
+        self.assertFalse((self.root / "docs/handoffs").exists())
+
+    def test_selected_index_must_be_bound_before_private_save(self) -> None:
+        tasks = self._make_task(self.root)
+        handoffs = HandoffStore(tasks)
+        alternate = self.root / ".git/fixture-index"
+        probe = self.root / "docs/handoffs/fixture.md"
+        probe.parent.mkdir(parents=True)
+        probe.write_bytes(b"synthetic fixture\n")
+        subprocess.run(["git", "-C", str(self.root), "add", "-f", "--", "docs/handoffs/fixture.md"],
+                       env={**self.env, "GIT_INDEX_FILE": str(alternate)}, check=True, capture_output=True)
+        probe.unlink()
+        original = alternate.read_bytes()
+        with patch.dict(os.environ, GIT_INDEX_FILE=str(alternate)):
+            with self.assertRaisesRegex(TaskStateError, "operator-selected Git index"):
+                self._save(handoffs)
+        self.assertEqual(alternate.read_bytes(), original)
+        self.assertEqual(self._handoff_files(), [])
+        with patch.dict(os.environ, GIT_INDEX_FILE=str(self.root / ".git/index")):
+            self.assertEqual(self._save(handoffs).status, "saved")
+
+        caller = Path.cwd()
+        try:
+            os.chdir(self.root.parent)
+            with patch.dict(os.environ, GIT_INDEX_FILE=".git/index"):
+                self.assertEqual(self._save(handoffs, confirmed=False).status, "unchanged")
+            # This spells the default only from the caller's cwd, not from Git's -C root.
+            with patch.dict(os.environ, GIT_INDEX_FILE=f"{self.root.name}/.git/index"):
+                with self.assertRaisesRegex(TaskStateError, "operator-selected Git index"):
+                    self._save(handoffs, confirmed=False)
+        finally:
+            os.chdir(caller)
+
+    def test_disagreeing_index_names_are_refused_before_reading_either_index(self) -> None:
+        tasks = self._make_task(self.root)
+        other, env = self._second_metadata_view(tasks)
+        alternate = other / "index"
+        raw = b"synthetic unreadable index format"
+        alternate.write_bytes(raw)
+        with patch.dict(os.environ, GIT_INDEX_FILE=str(alternate)), patch.object(tasks, "_git_environment", side_effect=env.copy):
+            with self.assertRaisesRegex(TaskStateError, "operator-selected Git index"):
+                HandoffStore(tasks).protect(confirmed=True)
+        self.assertEqual(alternate.read_bytes(), raw)
+        self.assertFalse((self.root / "docs/handoffs").exists())
+
+    def test_nested_bounded_checkout_cannot_authorize_non_git_handoff(self) -> None:
+        nested = self.root / "component"
+        nested.mkdir()
+        ignore = nested / ".gitignore"
+        ignore.write_bytes(b"/docs/handoffs/\n/.sbtd/\n")
+        tasks = TaskStore(nested, git_policy="bounded")
+        tasks.create("task", mode="lite", body="Synthetic task.\n", confirmed=True)
+        view = HandoffStore(tasks)
+        with self.assertRaisesRegex(TaskStateError, "disagrees with checkout metadata"):
+            self._save(view)
+        with self.assertRaisesRegex(TaskStateError, "disagrees with checkout metadata"):
+            view.protect(confirmed=True)
+        self.assertFalse((nested / "docs/handoffs").exists())
+        self.assertEqual(ignore.read_bytes(), b"/docs/handoffs/\n/.sbtd/\n")
+
     def test_protect_does_not_hide_unknown_existing_data(self) -> None:
         (self.root / ".gitignore").write_text("/.sbtd/\n", encoding="utf-8")
         tasks = self._make_task(self.root)
