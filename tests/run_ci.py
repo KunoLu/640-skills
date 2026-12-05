@@ -69,6 +69,7 @@ POSIX_CUTOVER_CASES = (
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_preserves_bound_redirect",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_refuses_dangling_redirect",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_rechecks_redirect_at_publication",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_menu_preserves_in_place_save_during_render",
     "test_sbtd_trellis_uninstall.ExecuteTests.test_vendor_launch_rechecks_footprint_and_paths_after_batch_guard",
     "test_sbtd_trellis_uninstall.ExecuteTests.test_vendor_launch_rechecks_binding_after_final_guard",
 )
@@ -196,6 +197,7 @@ WINDOWS_CASES = (
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_preserves_bound_redirect",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_refuses_dangling_redirect",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_rechecks_redirect_at_publication",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_preserves_in_place_save_during_render",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_v2_vendor_reuses_original_on_retry_and_recovery",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_windows_v2_vendor_refuses_unbound_original_and_preserves_partial_outcome",
     "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_custom_omp_plan_and_probe_ignore_unrelated_ambient_read_error",

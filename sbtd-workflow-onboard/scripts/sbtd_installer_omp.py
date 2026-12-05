@@ -20,11 +20,11 @@ if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from onboard_contracts import ContractError
-from sbtd_migration_files import _entry_at, _is_reparse, _lstat, _search_directory_flags
+from sbtd_migration_files import _entry_at, _hash_stream, _is_reparse, _lstat, _search_directory_flags
 from sbtd_project import TaskDataError, open_regular_file
 
 
-INSTALLER_OMP_WRITE_CONTRACT = 4
+INSTALLER_OMP_WRITE_CONTRACT = 5
 _WINDOWS_TRAVERSE = 0x0020
 
 
@@ -582,6 +582,10 @@ def _publish(target: Path, token: str, render: Callable[[bytes | None], bytes]) 
                 if hashlib.sha256(raw).hexdigest() != checksum:
                     raise DestinationChanged
                 payload = render(raw)
+                # Rendering can wait on stdin. An editor can save different bytes on the same inode.
+                stream.seek(0)
+                if _hash_stream(stream) != checksum:
+                    raise DestinationChanged
                 require_current(identities)
                 stream.seek(0)
                 stream.write(payload)

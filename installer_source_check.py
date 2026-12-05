@@ -62,7 +62,7 @@ def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", ve
 
 def _check_omp_contract(script: Path, writer: Path) -> bool:
     return script.parent == writer.parent and all(
-        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 4) for component in (script, writer)
+        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 5) for component in (script, writer)
     )
 
 

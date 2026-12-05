@@ -132,6 +132,7 @@ Ordinary `init` keeps valid Skill directories. If repairing an invalid directory
 On Windows, a file with a named data stream is not a retirement candidate: the ordinary byte backup cannot restore that stream. A source that is too old to support explicit retirement confirmation is refused before onboarding.
 
 For the OMP MCP menu, use an Onboard source that supports the current destination checks. If the installer refuses an older source or cannot bind a newly created parent directory, stop and reselect the source or destination. Do not create the configuration by following the refused path.
+If another editor saves `mcp.json` while the menu prepares an update, the installer refuses the stale update. Review the saved file before running the menu again.
 
 For setup or a workflow that writes files, select a complete, compatible Onboard package. Replacing only its entrypoint does not update its writers or probe adapter. An older source may still qualify for read-only inspection. If `init` repair or `reset` cannot establish which selected OMP configuration it would affect, keep the registration and preview with an unambiguous agent directory. Selecting a domain for observation does not authorize retirement.
 

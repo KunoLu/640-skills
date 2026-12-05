@@ -177,11 +177,13 @@ class InstallerBoundaryTests(unittest.TestCase):
         source = self.fixture.copy_onboard_source()
         scripts = [source / "scripts" / name for name in ("onboard.py", "sbtd_installer_omp.py")]
         current = {script: script.read_bytes() for script in scripts}
-        # bb0cd24 had no scoped OMP contract. The preceding writer advertised
-        # v2 before setup itself carried native parent bindings to publication.
+        # Missing or older guards must be rejected even in a mixed source.
         for outdated, old_declaration in (
             (scripts, b""), (scripts[:1], b""), (scripts[1:], b""),
             (scripts, b"INSTALLER_OMP_WRITE_CONTRACT = 3\n"),
+            (scripts, b"INSTALLER_OMP_WRITE_CONTRACT = 4\n"),
+            (scripts[:1], b"INSTALLER_OMP_WRITE_CONTRACT = 4\n"),
+            (scripts[1:], b"INSTALLER_OMP_WRITE_CONTRACT = 4\n"),
         ):
             with self.subTest(outdated=[script.name for script in outdated], declared=bool(old_declaration)):
                 for script, raw in current.items():
@@ -416,6 +418,43 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.assertFalse(alias.exists())
         self.assertEqual(alias.with_name("detached-" + alias.name).readlink(), bound)
         self.assertEqual(config.read_bytes(), original)
+
+    def omp_menu_preserves_in_place_save_during_render(self, *, powershell):
+        run, home, _ = self.wrapper(powershell=powershell)
+        config = home / ".omp/agent/mcp.json"
+        config.parent.mkdir(parents=True)
+        before = b'{"editor":"old","mcpServers":{"operator":{"command":"keep"}}}\n'
+        saved = before.replace(b'"old"', b'"new"')
+        config.write_bytes(before)
+        identity = config.stat()
+        source = self.configured_source(f"""
+            def render_during_save(render, *args, **kwargs):
+                payload = render(*args, **kwargs)
+                Path(sys.argv[1]).write_bytes({saved!r})
+                return payload
+
+            _render = partial(render_during_save, _render)
+            _powershell_payload = partial(render_during_save, _powershell_payload)
+        """, script_name="sbtd_installer_omp.py")
+        refused = run("oh-my-pi", source, user_input="1\n")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("configuration changed after preflight", refused.stderr)
+        self.assertTrue(os.path.samestat(identity, config.stat()))
+        self.assertEqual(config.read_bytes(), saved)
+
+        completed = run("oh-my-pi", user_input="1\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        merged = json.loads(config.read_bytes())
+        self.assertEqual(merged["editor"], "new")
+        self.assertEqual(merged["mcpServers"]["operator"], {"command": "keep"})
+        self.assertEqual(merged["mcpServers"]["chrome-devtools"]["command"], "npx")
+
+    @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
+    def test_bash_omp_menu_preserves_in_place_save_during_render(self):
+        self.omp_menu_preserves_in_place_save_during_render(powershell=False)
+
+    def test_powershell_omp_menu_preserves_in_place_save_during_render(self):
+        self.omp_menu_preserves_in_place_save_during_render(powershell=True)
 
     @unittest.skipUnless(os.name == "posix", "Bash wrapper fixture")
     def test_bash_omp_menu_rechecks_redirect_at_publication(self):
