@@ -364,6 +364,42 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         self.assertEqual(self.member.read_bytes(), self.content)
         check_original(backup, permissions, private_root=self.vault)
 
+    def test_windows_withdrawal_returns_exact_original_after_readback_refusal(self):
+        import sbtd_windows_cleanup_tree as trees
+
+        state, permissions = observe_tree(self.target, for_withdrawal=True)
+        identity = file_identity(self.member)
+        collect = trees._collect
+
+        for occupied in (False, True):
+            with self.subTest(occupied=occupied):
+                self.original = self.vault / ("occupied-original" if occupied else "available-original")
+                backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)
+                held = self.original.with_name(self.original.name + "-held")
+
+                def readback(path, **options):
+                    if path == held:
+                        if occupied:
+                            self.target.mkdir()
+                            (self.target / "new.txt").write_bytes(b"new work")
+                        raise ContractError("state-conflict", "fixture cannot confirm the withdrawn member")
+                    return collect(path, **options)
+
+                with mock.patch.object(trees, "_collect", side_effect=readback), self.assertRaises(ContractError) as failure:
+                    self._remove(state, permissions, before_withdrawal=lambda: None)
+                if occupied:
+                    self.assertIsInstance(failure.exception, files.RetainedObjectError)
+                    self.assertEqual((self.target / "new.txt").read_bytes(), b"new work")
+                    self.assertFalse(self.member.exists())
+                    original = held / self.member.relative_to(self.target)
+                else:
+                    self.assertEqual(failure.exception.code, "state-conflict")
+                    self.assertFalse(held.exists())
+                    original = self.member
+                self.assertEqual(file_identity(original), identity)
+                self.assertEqual(original.read_bytes(), self.content)
+                check_original(backup, permissions, private_root=self.vault)
+
     def test_windows_direct_cleanup_keeps_intact_tree_when_original_evidence_is_lost(self):
         import sbtd_windows_cleanup_tree as trees
 

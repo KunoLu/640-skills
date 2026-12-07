@@ -384,9 +384,18 @@ def remove_tree(
         _fail("the live Windows tree differs from the sealed cleanup", code="state-conflict")
     _require_private_replay(members)
     check_original_at_cutover = bind_original(backup_ref, expected_permissions, private_root=private_root)
-    with custody as (held, _, recheck_custody), _parents(held) as custody_volume, _parents(target) as volume:
+    with (
+        custody as (held, _, recheck_custody),
+        _parents(held) as custody_volume,
+        _parents(target) as volume,
+        win._file(target, directory=True) as (anchor, _),
+    ):
         if custody_volume != volume:
             _fail("Windows cleanup custody must be on the live NTFS volume")
+        # Keep the file ID alive across readback without blocking a directory rename.
+        original_id = win._file_identity(anchor)
+        if original_id != members[_ROOT]["identity"]:
+            _fail("the selected Windows tree changed before withdrawal", code="state-conflict")
         before_withdrawal()
         moved = False
         try:
@@ -398,8 +407,20 @@ def remove_tree(
                 # A late proof failure must leave a whole original, not a partially disposed tree.
                 win._rename_handle(handle, held)
                 moved = True
-            if _collect(held) != members:
-                _fail("withdrawn Windows tree failed native readback", code="state-conflict")
+            try:
+                if _collect(held) != members:
+                    _fail("withdrawn Windows tree failed native readback", code="state-conflict")
+            except (ContractError, OSError, RuntimeError):
+                # Return the very tree we moved, not a copy of the earlier bytes.
+                check_original_at_cutover()
+                files.require_private_directory(held.parent)
+                recheck_custody()
+                with win._file(held, win._DELETE, share=1, directory=True) as (original, _):
+                    if win._file_identity(original) != original_id:
+                        _fail("the retained Windows tree changed identity", code="state-conflict")
+                    win._rename_handle(original, target)  # Never replaces an occupied name.
+                    moved = False
+                raise
             check_original_at_cutover()
             recheck_custody()
             files.require_private_directory(held.parent)

@@ -405,6 +405,8 @@ On macOS, a cleanup also stops if the live vendor tree changes during backup ver
 
 Linux standalone cleanup also checks private backups and retained registrations immediately before starting the vendor uninstaller. If either can no longer be verified, the uninstaller does not run.
 
+On Windows, if direct cleanup cannot verify a tree immediately after moving it, it returns that exact tree to its original name only while custody and backup evidence remain valid. It never overwrites a new occupant; a conflict leaves the original in custody for reconciliation.
+
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

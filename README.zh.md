@@ -397,6 +397,8 @@ Linux 独立退役也会保留带扩展 POSIX 访问 ACL 的注册文件。仅�
 
 Linux 独立清理还会在启动厂商卸载程序前复核私有备份和必须保留的注册。任一项无法核实时，不启动卸载程序。
 
+在 Windows 上，直接清理移走目录后若无法核实整棵树，仅在保管凭据和备份仍有效时才将同一原树放回原名。不会覆盖新占用该名称的文件或目录；有冲突时保留原树供核对。
+
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>
