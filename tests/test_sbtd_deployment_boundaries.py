@@ -487,6 +487,49 @@ class DeploymentBoundaryTests(unittest.TestCase):
             for relative, copied in copy_identities.items():
                 self.assertTrue(os.path.samestat((backup / relative).stat(), copied))
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows withdrawal-time NTFS metadata")
+    def test_windows_custody_requires_historical_member_proof_without_backfilling(self):
+        from sbtd_migration_files import replacement_custody_path, require_windows_replacement_custody
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            operation, target, vault = self._windows_bound_package(base)
+            before = snapshot(target)
+            result = deployment.execute_resource(
+                operation, expected=before, root=base, private_root=vault, backup_path=vault / "saved",
+                guard_replacement_backup=True,
+            )
+            self.assertEqual(result["status"], "succeeded", result)
+            ref = result["backup_ref"]
+            held = replacement_custody_path(Path(ref["path"]))
+            proof = held.with_name("member-proof.json")
+            seal = proof.read_bytes()
+            locator = held.with_name("binding.json").read_bytes()
+            require_windows_replacement_custody(ref, private_root=vault, target=target)
+
+            # An old locator cannot stand in for a missing historical observation.
+            retained = proof.with_name("offline-proof.json")
+            proof.rename(retained)
+            with self.assertRaises(contracts.ContractError) as refused:
+                require_windows_replacement_custody(ref, private_root=vault, target=target)
+            self.assertEqual(refused.exception.code, "binding-violation")
+            self.assertFalse(proof.exists())
+            retained.rename(proof)
+
+            # A timestamp-only maintenance change leaves the default data stream intact.
+            leaf = held / "nested/notes.txt"
+            observed = leaf.stat()
+            os.utime(leaf, ns=(observed.st_atime_ns, observed.st_mtime_ns - 2_000_000_000))
+            self.assertTrue(os.path.samestat(observed, leaf.stat()))
+            self.assertEqual(snapshot(held), before)
+            with self.assertRaises(contracts.ContractError) as changed:
+                require_windows_replacement_custody(ref, private_root=vault, target=target)
+            self.assertEqual(changed.exception.code, "binding-violation")
+            self.assertEqual(proof.read_bytes(), seal)
+            self.assertEqual(held.with_name("binding.json").read_bytes(), locator)
+            self.assertEqual(snapshot(Path(ref["path"])), before)
+            self.assertEqual(snapshot(target), operation["change"]["source_ref"]["state"])
+
     @unittest.skipUnless(os.name == "nt", "requires native Windows package backup ACLs")
     def test_windows_followup_requires_private_custody_at_acceptance(self):
         from sbtd_migration_files import replacement_custody_path

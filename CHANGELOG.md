@@ -66,6 +66,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Windows direct cleanup compensates a failed post-move tree check by returning the exact original without replacing an occupied name. If safe return is impossible, it reports the retained tree instead.
 - Windows tree recovery keeps the verified canonical backup and permission evidence bound through the no-replace publication, including after the final staged-tree scan.
 - Guarded package replacement rechecks the separate backup, withdrawn tree and custody locator after the publication guard and staging preparation, before publishing or witnessing a replacement.
+- Windows guarded replacements persist a private member proof for later acceptance. An unchanged package checksum or an older root-only locator cannot substitute for withdrawal-time member identities and native change times.
 - Windows package replacement creates private directories and files throughout a new backup copy. An existing copy that fails the access check is not repaired or silently reused.
 
 ## v2.2.0-rc.2 (2026-11-25)

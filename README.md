@@ -409,6 +409,7 @@ On Windows, if direct cleanup cannot verify a tree immediately after moving it, 
 Windows recovery also keeps the verified backup files and their permission evidence open through publication. A staged tree alone does not authorize restoration.
 
 Guarded package replacement rechecks its separate backup and the original in custody after preparing the candidate for publication. If a check fails, no candidate is published. An unverified original stays in custody for reconciliation.
+On Windows, keep `member-proof.json` beside the custody locator. Later acceptance checks the original members against the identities and NTFS change times observed at withdrawal. An old locator alone cannot prove this history; do not regenerate the proof from today's tree.
 
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 

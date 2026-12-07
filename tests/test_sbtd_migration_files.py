@@ -130,6 +130,23 @@ class MigrationFileTests(unittest.TestCase):
                     self.assertEqual(snapshot(Path(backup["path"])), before)
                     self.assertEqual(list(root.glob(".sbtd-migration-*")), [])
 
+    def test_withdrawal_member_digest_distinguishes_file_id_and_native_change_time(self):
+        from sbtd_migration_files import _windows_member_digest
+
+        def entry(inode, mode=stat.S_IFREG):
+            return os.stat_result((mode, inode, 7, 1, 0, 0, 5, 0, 0, 0))
+
+        directory = entry(42, stat.S_IFDIR), 4100
+        original = {"pkg": directory, "pkg/leaf": (entry(43), 4200)}
+        sealed = _windows_member_digest(original)
+        self.assertEqual(sealed, _windows_member_digest(dict(reversed(original.items()))))
+        for inode, change_time in ((44, 4200), (43, 4201)):
+            with self.subTest(inode=inode, change_time=change_time):
+                current = {"pkg": directory, "pkg/leaf": (entry(inode), change_time)}
+                self.assertNotEqual(sealed, _windows_member_digest(current))
+        with self.assertRaises(ContractError):
+            _windows_member_digest({"pkg": directory, "pkg/leaf": (entry(43), None)})
+
     def test_guarded_package_refuses_unavailable_backup_after_publication_guard(self):
         with tempfile.TemporaryDirectory() as directory:
             root = retirement_fixture_root(directory)

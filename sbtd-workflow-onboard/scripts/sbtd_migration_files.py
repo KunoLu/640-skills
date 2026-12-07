@@ -2270,8 +2270,19 @@ def _open_replacement_tree(path: Path) -> Iterator[tuple[Path | int, os.stat_res
             yield fd, info, None
 
 
+def _windows_member_digest(observed: Mapping[str, tuple[os.stat_result, int | None]]) -> str:
+    """Commit to the volume, file ID, type and native ChangeTime at every relative name."""
+    rows = {}
+    for name, (info, stamp) in observed.items():
+        if not info.st_ino or not stamp:
+            _fail("preservation-failed", "Windows package member identity is unavailable", exit_code=3)
+        rows[name] = [info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), stamp]
+    return _bytes_checksum(canonical_json_bytes(rows))
+
+
 def _bind_replacement_tree(
     path: Path, state: Mapping[str, Any], *, created: Mapping[str, os.stat_result] | None = None,
+    windows_seal: dict[str, Any] | None = None,
 ) -> tuple[os.stat_result, Callable[[], None]]:
     observed: dict[str, tuple[os.stat_result, int | None]] = {}
     with _open_replacement_tree(path) as (root, identity, change_time):
@@ -2302,6 +2313,14 @@ def _bind_replacement_tree(
                         ):
                             _fail("privacy-unproven", "a Windows package member does not have private access")
             _recheck_directory_members(root, observed)
+            if windows_seal is not None:
+                if not change_time:
+                    _fail("preservation-failed", "Windows package change times are unavailable", exit_code=3)
+                # Relative names survive the move. The root's own ChangeTime does not.
+                windows_seal.update(
+                    root_change_time=change_time,
+                    members_sha256=_windows_member_digest(observed),
+                )
 
     def recheck() -> None:
         with _open_replacement_tree(path) as (current, info, stamp):
@@ -2380,8 +2399,11 @@ def require_windows_replacement_custody(
     path, state = _reference(backup_ref)
     path, private_root, target = _canonical(path), _canonical(private_root), _canonical(target)
     locator = _require_replacement_backup_scope(path, private_root, target) / "binding.json"
+    proof = locator.with_name("member-proof.json")
+    if _lstat(_canonical(proof)) is None:
+        _fail("binding-violation", "Windows package custody has no withdrawal-time member proof")
     slots = {str(slot): slot for slot in (replacement_custody_path(path), replacement_custody_path(path, local_target=target))}
-    with _hold_private_windows_evidence(private_root, (locator,)) as recheck_locator:
+    with _hold_private_windows_evidence(private_root, (locator, proof)) as recheck_locator:
         raw = _read_private_windows_file(locator)
         try:
             name = json.loads(raw)["held_ref"]["path"] if raw is not None else None
@@ -2393,10 +2415,11 @@ def require_windows_replacement_custody(
         if original.parent != locator.parent:
             require_custody_outside_checkout(target.parent)
         holder = require_private_directory(original.parent).lstat()
-        measured, recheck_held = _bind_replacement_tree(original, state)
+        observed_seal: dict[str, Any] = {}
+        measured, recheck_held = _bind_replacement_tree(original, state, windows_seal=observed_seal)
         if not holder.st_ino or measured.st_dev != holder.st_dev:
             _fail("state-conflict", "the private package custody holder no longer binds the original")
-        if raw != canonical_json_bytes({
+        if raw is None or raw != canonical_json_bytes({
             "schema_version": 1, "target": str(target),
             "backup_ref": {"path": str(path), "state": state},
             "held_ref": {"path": name, "state": state},
@@ -2404,6 +2427,10 @@ def require_windows_replacement_custody(
             "holder_identity": [holder.st_dev, holder.st_ino],
         }):
             _fail("binding-violation", "the private package custody locator no longer matches the original")
+        if _read_private_windows_file(proof) != canonical_json_bytes({
+            "schema_version": 1, "binding_sha256": _bytes_checksum(raw), **observed_seal,
+        }):
+            _fail("binding-violation", "the withdrawn Windows package differs from its recorded native members")
         _, recheck_backup = _bind_replacement_tree(path, state)
         recheck_held()
         recheck_backup()
@@ -2440,7 +2467,7 @@ def _create_replacement_holder(holder: Path) -> None:
 @contextlib.contextmanager
 def _hold_replacement_custody(
     backup: _BoundReplacementBackup,
-) -> Iterator[tuple[int | None, Callable[[], None]]]:
+) -> Iterator[tuple[int | None, Callable[[], None], bytes]]:
     original = backup.custody
     holder = original.parent
     locator_holder = replacement_custody_path(backup.path).parent
@@ -2505,7 +2532,7 @@ def _hold_replacement_custody(
         if created:
             save_document(locator, document, private_root=backup.private_root, darwin_acl=True)
         recheck()
-        yield holder_fd, recheck
+        yield holder_fd, recheck, payload
 
 
 def _create_private_windows_tree_directory(path: Path) -> os.stat_result:
@@ -3165,6 +3192,9 @@ def _replace_directory(
     )
     with stage as (staging, created, staged_identity, prepare_publish, verify_published), contextlib.ExitStack() as held:
         holder_fd = check_custody = recheck_live = None
+        live_seal: dict[str, Any] | None = None
+        captured_seal: dict[str, Any] | None = None
+        locator_payload = None
 
         def move_original(*, restore: bool = False) -> None:
             if holder_fd is None:
@@ -3190,9 +3220,10 @@ def _replace_directory(
             if replacement_backup is not None:
                 assert expected_live is not None
                 replacement_backup.recheck()
-                holder_fd, check_custody = held.enter_context(_hold_replacement_custody(replacement_backup))
+                holder_fd, check_custody, locator_payload = held.enter_context(_hold_replacement_custody(replacement_backup))
                 if os.name == "nt":
-                    identity, recheck_live = _bind_replacement_tree(destination, before)
+                    live_seal = {}
+                    identity, recheck_live = _bind_replacement_tree(destination, before, windows_seal=live_seal)
                     _require_same_observation(expected_live, identity)
                 replacement_backup.recheck()
                 if recheck_live is not None:
@@ -3226,6 +3257,11 @@ def _replace_directory(
                 check_captured()
                 check_custody()
 
+        def check_recovery() -> None:
+            assert replacement_backup is not None
+            replacement_backup.recheck()
+            check_original_in_custody()
+
         def return_unpublished_original() -> None:
             try:
                 check_original_in_custody()
@@ -3240,7 +3276,13 @@ def _replace_directory(
                 captured = _lstat(retired)
                 _require_same_observation(expected_live, captured, identity_only=True)
             if check_custody is not None:
-                measured, check_captured = _bind_replacement_tree(retired, before)
+                captured_seal = {} if live_seal is not None else None
+                measured, check_captured = _bind_replacement_tree(retired, before, windows_seal=captured_seal)
+                if captured_seal is not None and live_seal is not None and (
+                    captured_seal["members_sha256"] != live_seal["members_sha256"]
+                ):
+                    check_captured = None  # Do not adopt changed members for compensation.
+                    _fail("state-conflict", "Windows package members changed during withdrawal")
                 _require_same_observation(captured, measured)
                 check_custody()
                 assert replacement_backup is not None
@@ -3257,8 +3299,7 @@ def _replace_directory(
             if prepare_publish is not None:
                 prepare_publish(restore_root_mode)
             if replacement_backup is not None:
-                replacement_backup.recheck()
-                check_original_in_custody()
+                check_recovery()
         except (ContractError, OSError, RuntimeError):
             if _lstat(destination) is None:
                 return_unpublished_original()
@@ -3316,8 +3357,15 @@ def _replace_directory(
             # writer. Preserve the complete native original, not its residue.
             assert replacement_backup is not None and check_captured is not None
             try:
-                check_original_in_custody()
-                replacement_backup.recheck()
+                if captured_seal is not None:
+                    assert locator_payload is not None
+                    proof = replacement_custody_path(replacement_backup.path).with_name("member-proof.json")
+                    # Seal the withdrawal observation, never a new scan after publication.
+                    save_document(proof, {
+                        "schema_version": 1, "binding_sha256": _bytes_checksum(locator_payload), **captured_seal,
+                    }, private_root=replacement_backup.private_root, before_publish=check_recovery)
+                else:
+                    check_recovery()
             except (ContractError, OSError, RuntimeError) as error:
                 raise RetainedObjectError(retired) from error
             return

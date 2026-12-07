@@ -198,6 +198,7 @@ WINDOWS_CASES = (
     "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_windows_composed_retirement_keeps_original_without_durable_completion",
     "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_followup_requires_private_custody_at_acceptance",
+    "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_windows_custody_requires_historical_member_proof_without_backfilling",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_recovery_keeps_failed_copy_outside_checkout",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_direct_cleanup_rechecks_bound_descendants_at_withdrawal",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_withdrawal_returns_exact_original_after_readback_refusal",
