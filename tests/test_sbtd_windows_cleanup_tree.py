@@ -307,6 +307,38 @@ class WindowsCleanupTreeTests(unittest.TestCase):
         held = self.original.with_name(self.original.name + "-held")
         self.assertEqual(observe_tree(held), (state, permissions))
 
+    def test_windows_restore_holds_original_and_sidecar_during_publication(self):
+        import sbtd_retirement_permissions as win
+
+        state, permissions = observe_tree(self.target)
+        backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)
+        self._remove(state, permissions, before_withdrawal=lambda: None)
+        sidecar = self.original.with_name(self.original.name + ".windows-tree.json")
+        copied = self.original / self.member.relative_to(self.target)
+        for proof in (sidecar, copied):
+            with proof.open("r+b"):
+                pass  # The fixture itself permits writes before the publication guard.
+        rename = win._rename_handle
+        checked = []
+
+        def publish(handle, destination):
+            if destination == self.target:
+                for proof in (sidecar, copied):
+                    # Request write access without altering any evidence.
+                    with self.assertRaises(PermissionError), proof.open("r+b"):
+                        pass
+                    checked.append(proof)
+            return rename(handle, destination)
+
+        witnessed = []
+        with mock.patch.object(win, "_rename_handle", side_effect=publish):
+            restore_tree(backup, self.target, permissions, private_root=self.vault,
+                         before_publish=self._guard, on_commit=witnessed.append)
+        self.assertEqual(checked, [sidecar, copied])
+        self.assertEqual(len(witnessed), 1)
+        self.assertEqual(self.member.read_bytes(), self.content)
+        check_restored(self.target, backup, permissions, private_root=self.vault, expected_identity=witnessed[0])
+
     def test_windows_recovery_keeps_failed_copy_outside_checkout(self):
         state, permissions = observe_tree(self.target)
         backup = create_original(self.target, self.original, state, permissions, private_root=self.vault)

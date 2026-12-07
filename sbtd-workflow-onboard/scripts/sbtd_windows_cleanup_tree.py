@@ -199,11 +199,12 @@ def _collect(
 
 def _recheck_cutover(
     root: Path, entries: _CutoverEntries, *, private_root: Path | None = None,
-    opened_root: tuple[int, int] | None = None,
+    opened_root: tuple[int, int] | None = None, hold: contextlib.ExitStack | None = None,
 ) -> None:
     if private_root is not None:
         _private_backup_path(root, private_root)
-    with contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as transient:
+        stack = transient if hold is None else hold
         if opened_root is None:
             stack.enter_context(_parents(root))
         user = stack.enter_context(win._current_user_sid()) if private_root is not None else None
@@ -216,6 +217,8 @@ def _recheck_cutover(
                 contextlib.nullcontext(opened_root) if opened_root is not None and path == root
                 else win._file(path, win._READ_DATA, share=1, directory=directory)
             )
+            if hold is not None:
+                entry = contextlib.nullcontext(hold.enter_context(entry))
             with entry as (handle, fd):
                 if private_root is not None and not files._win32_acl_private(handle, user, trusted):
                     _fail("the private original changed privacy before cutover", code="privacy-unproven")
@@ -574,6 +577,7 @@ def _staging_parent(target: Path, private_root: Path, volume: str) -> Iterator[P
 def _stage_and_publish(
     target: Path, expected: Mapping[str, Any], *, source: Path | None, private_root: Path,
     before_publish: Callable[[], None] | None = None, on_commit: Callable[[str], None] | None = None,
+    original_entries: _CutoverEntries | None = None,
 ) -> None:
     _require_private_replay(expected)
     with (
@@ -623,9 +627,16 @@ def _stage_and_publish(
                 _prove_private_creation(holder_handle, user)
             if files._lstat(destination) is not None:
                 raise FileExistsError("the Windows tree publication name is occupied")
-            with win._file(stage, win._DELETE | win._READ_DATA, share=1, directory=True) as (handle, fd):
+            with (
+                win._file(stage, win._DELETE | win._READ_DATA, share=1, directory=True) as (handle, fd),
+                contextlib.ExitStack() as publication,
+            ):
                 if _member(stage, handle, fd, volume) != owned[_ROOT]:
                     _fail("staged Windows tree root changed before publication", code="state-conflict")
+                if source is not None:
+                    if not original_entries:
+                        _fail("restoration requires bound original evidence", code="binding-violation")
+                    _recheck_cutover(source, original_entries, private_root=private_root, hold=publication)
                 try:
                     win._rename_handle(handle, destination)
                 except OSError:
@@ -712,7 +723,8 @@ def restore_tree(
     # Validate the parent without following a late occupant at the target itself.
     target = files._canonical(target.parent) / target.name
     win._native_path(target)
-    source, members = _verified_original(backup_ref, expected_permissions, private_root)
+    original_entries: _CutoverEntries = {}
+    source, members = _verified_original(backup_ref, expected_permissions, private_root, cutover=original_entries)
     if target.is_relative_to(source) or source.is_relative_to(target):
         _fail("the Windows cleanup target overlaps its original", code="scope-conflict")
     if files._lstat(target) is not None:
@@ -724,4 +736,5 @@ def restore_tree(
 
     _stage_and_publish(
         target, members, source=source, private_root=private_root, before_publish=check, on_commit=on_commit,
+        original_entries=original_entries,
     )

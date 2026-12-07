@@ -64,6 +64,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Handoff protection must account for inherited Git case settings. Windows vendor cleanup rechecks retained-asset authorization after the live scan. Before starting the vendor, Linux standalone cleanup rechecks retained registrations, private backups and live targets.
 - Package replacement and direct v2 directory cleanup preserve a complete withdrawn original rather than depending on a backup check before the first file deletion. Keep retained trees and private evidence for reconciliation. A locator does not authorize restore or deletion.
 - Windows direct cleanup compensates a failed post-move tree check by returning the exact original without replacing an occupied name. If safe return is impossible, it reports the retained tree instead.
+- Windows tree recovery keeps the verified canonical backup and permission evidence bound through the no-replace publication, including after the final staged-tree scan.
 - Windows package replacement creates private directories and files throughout a new backup copy. An existing copy that fails the access check is not repaired or silently reused.
 
 ## v2.2.0-rc.2 (2026-11-25)
