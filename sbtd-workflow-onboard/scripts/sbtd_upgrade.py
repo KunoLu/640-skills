@@ -45,10 +45,11 @@ Security semantics, by design:
   Each write is preceded by an immutable persisted intent and followed by
   a measured after-state and an immutable cumulative receipt. Original
   backups are never destroyed by the engine.
-- Retry skips only resources whose live state matches the prior receipt's
-  recorded after-state. For Skill and AGENTS writes, interruption reconciliation
-  uses the persisted intent and live state. For retirement, only a bound
-  completed receipt proves the write; an intent and matching bytes do not.
+- Retry skips completed resources only when their recorded outcome still matches.
+  To reconcile a pending write, the saved publication proof must bind this
+  attempt and the live object. Intent and matching bytes alone do not prove
+  who installed a Skill or AGENTS file. Preserve the target and vault if the
+  process stopped after publication but before it saved that proof.
 - Recovery covers only resources this batch actually changed, re-seals
   the current after-state, requires its own confirmation, refuses live
   drift (unknown changes are never overwritten) and restores backups
@@ -2818,7 +2819,11 @@ def _reconcile_resource(
                     _require_upgrade_disposal(disposal, target, vault, plan_id)
                 return {"verb": "record", "row": {**recorded, "result": "reconciled", "reason": None}}
         if live == resource["desired"]:
-            _fail("state-conflict", "an interrupted target has no proven write outcome")
+            _fail(
+                "state-conflict",
+                "an interrupted target has no proven write outcome; preserve the target, "
+                "plan, latest receipt and private backup vault for manual reconciliation",
+            )
         if live != resource["before"]:
             _fail(
                 "state-conflict",

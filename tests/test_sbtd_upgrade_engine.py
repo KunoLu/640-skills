@@ -1203,6 +1203,7 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(sorted(vault.glob("originals/**/*")), backups_after_first)
 
     def test_interrupted_write_reconciled_from_intent(self):
+        """The write proof survived; only the subsequent cumulative receipt was lost."""
         skills = self._skills_root()
         target = skills / "skill-a"
         target.mkdir()
@@ -2349,6 +2350,60 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(orphaned["status"], "blocked")
         self.assertEqual({step["target"]: step["reason"] for step in orphaned["steps"]},
                          dict.fromkeys(map(str, targets), "unattributed-outcome"))
+
+    def test_pending_install_without_publication_proof_requires_manual_reconciliation(self):
+        import io
+        from contextlib import redirect_stdout
+        from sbtd_upgrade_cli import run_upgrade
+
+        for kind in ("skill", "agents"):
+            with self.subTest(kind=kind):
+                if kind == "skill":
+                    root = self._skills_root()
+                    target = root / "skill-a"
+                    resource = self._skill_fixture(target, "payload/skill-a")
+                    source, installed = "payload/skill-a/SKILL.md", target / "SKILL.md"
+                    scope = {"skills_roots": [str(root)]}
+                else:
+                    target = self.base / "rules" / "AGENTS.md"
+                    source, installed = "payload/AGENTS.md", target
+                    resource = {"id": f"agents@{target}", "kind": kind, "source": source, "target": str(target)}
+                    scope = {"agents_targets": [str(target)]}
+                package = self._package(fixture={"baseline_id": "b1", "resources": [resource]},
+                                        files={source: "installed\n"}, name=f"package-{kind}")
+                self._register(package)
+                vault = self._vault(f"vault-{kind}")
+                plan = self._plan({"schema_version": 1, **scope}, vault, package)
+                # The public apply stages its executor before entering the local writer.
+                sbtd_upgrade._upgrade_execution_stage(plan, vault)
+                save = sbtd_upgrade._save_once
+
+                def stop_before_proof(path, document, private_root):
+                    if path.name.startswith("commit-intent-"):
+                        raise OSError("fixture: publication proof not persisted")
+                    return save(path, document, private_root)
+
+                with mock.patch.object(sbtd_upgrade, "_save_once", stop_before_proof), self.assertRaises(ContractError) as halt:
+                    self._apply_local(plan)
+                checkpoint = Path(halt.exception.details["batch"]["checkpoint"]["path"])
+                receipt = json.loads(checkpoint.read_bytes())
+                self.assertEqual(receipt["payload"]["resources"][0]["result"], "pending")
+                self.assertEqual(installed.read_bytes(), b"installed\n")
+                identity, evidence = installed.stat(), snapshot(vault)
+                plan_path = vault / f"upgrade-plan-{plan['plan_id']}.json"
+                args = types.SimpleNamespace(phase="apply", plan=str(plan_path), receipt=str(checkpoint),
+                                             yes=True, confirm_plan=plan["plan_id"], json=True)
+                with redirect_stdout(io.StringIO()) as output:
+                    code = run_upgrade(args)
+                refusal = json.loads(output.getvalue())
+                self.assertEqual((code, refusal["status"], refusal["reason"]), (2, "blocked", "state-conflict"))
+                self.assertIn("latest receipt and private backup vault", refusal["nextStep"])
+                recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                step, = recovery["payload"]["steps"]
+                self.assertEqual((step["status"], step["reason"]), ("blocked", "unattributed-outcome"))
+                self.assertTrue(os.path.samestat(identity, installed.stat()))
+                self.assertEqual(installed.read_bytes(), b"installed\n")
+                self.assertEqual(snapshot(vault), evidence)
 
     def test_install_failure_does_not_claim_foreign_matching_bytes(self):
         for published in (False, True):

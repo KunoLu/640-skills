@@ -89,6 +89,10 @@ def _failure(args: Any, error: Exception, mode: str) -> int:
                             "reason": reason, "batch": batch,
                             "nextStep": "Inspect the bound checkpoint and backup root, reconcile unknown mutation, then re-plan recovery; originals are preserved."},
                      3)
+    if mode == "upgrade" and args.phase == "apply" and reason == "state-conflict" and args.receipt:
+        return _emit(args, {"mode": mode, "phase": args.phase, "status": "blocked", "reason": reason,
+                            "nextStep": "Preserve the target, plan, latest receipt and private backup vault. "
+                                        "Verify read-only and reconcile ownership before any further write."}, code)
     return _emit(args, {"mode": mode, "phase": args.phase, "status": "blocked",
                         "reason": reason,
                         "nextStep": "Check input paths, private vault, declared dependencies and the selected phase; preserve originals."},

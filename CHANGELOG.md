@@ -58,6 +58,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Ordinary reset rechecks the selected registrations before publishing over a withdrawn Skill link. If a new registration needs the link, reset restores it without overwriting a new occupant; the link's backing directory remains untouched.
 - Ordinary reset also rechecks selected registrations before publishing a bundled Skill over a withdrawn directory. A new dependency keeps the original directory in place; unrelated registrations do not block publication.
 - Caveman family replacement holds selected retirement locks through publication or rollback. Reset rechecks dependencies before replacing a member or removing one that has no successor.
+- Interrupted upgrades now explain what to preserve when a pending Skill or AGENTS write lacks publication proof. Retry and recovery still refuse to claim matching content without that proof.
 - In a Git checkout, handoff protection requires both the operator and native Git views to exclude the directory and leave it untracked. One view alone cannot authorize a private write.
 - Ignore-case protection no longer assumes that case-equivalent Windows Git paths name the same executable. When file identity is unknown or differs, both case modes must protect the handoff.
 - Vendor cleanup rechecks live state and authorization before launch. On macOS, standalone cleanup and followup recovery require private destinations before copying originals. Windows OMP probes apply the same first-write rule to Skill copies.

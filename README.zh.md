@@ -182,6 +182,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 
 升级计划包含同一份 `graftRetirement` 披露。用既有升级确认来确认那份已显示的计划。升级成功不是清理同意。升级没有 `--retirement-evidence` 参数。退役只通过升级 scope 里的 `retirement_evidence` 回执绑定声明，并使用普通的单一私有 `backup_root`。不要传递未注册的参数。通用 `upgrade verify --probe` 和安装器能力探针保留；它们不启动 Graft，也不是宿主验收。
 
+升级若在发布 Skill 或 `AGENTS.md` 后、保存本次写入凭证前中断，即使内容相同也不能认领该写入或自动回退。保留现场、原计划、最近回执和私有备份目录。先做只读核验，按[升级恢复指引](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment)核实归属，再决定是否另行写入。
+
 仍含 `build-graft` 或 `configure-graft` 的密封迁移计划以 `unsupported-in-rc.3` 拒绝执行，须重新生成。历史 `migration verify` 要求签名将精确前驱绑定到当前执行后继，否则返回 `version-conflict`。它不重跑 smoke，也不启动 Graft。普通文件的字节和可信写后 POSIX 模式都匹配时可判 `verified`；已证明的不一致为 `drifted`。字节匹配但缺少权限证据为 `not-verified`。图树的内容和根目录模式都匹配，**不能证明子项权限**。其他资源继续核验，结果不授予写入权。新的部署和调和使用本地只读 `check-projects` 并复核密封目标；这不是业务 API、宿主或模型验收。
 
 `migration --phase verify --post-write-attestation <private-file>` 只接受可信签发方针对该部署及资源的既有附证。签名绑定的写后模式、after 状态与 `observed_at` 必须对应原执行窗口；运行时沿革另行验签。操作人不得事后补签或传入自选信任公钥。rc.2 仅含字节的回执不能证明权限；字节匹配但缺可信权限证据时仍为 `not-verified`。任何核验结果都不授权写入。
