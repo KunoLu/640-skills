@@ -349,7 +349,6 @@ class LinuxVendorBackupTests(unittest.TestCase):
                     mock.patch.object(vendor_adapter, "prepare_trellis_uninstall", partial(
                         vendor_adapter.prepare_trellis_uninstall, runner=vendor, which=fixture.which,
                     )),
-                    mock.patch.object(vendor_adapter, "execute_trellis_uninstall", partial(execute, runner=run)),
                 ):
                     preview, code = plan_cleanup_legacy(
                         [fixture.project], fixture.vault, skills_root=skills, environ=fixture.environ,
@@ -369,21 +368,24 @@ class LinuxVendorBackupTests(unittest.TestCase):
                         "missing-path": (skipped, b'{"hooks": {}}\n'),
                         "registration": (config, registration),
                     }.get(drift, (None, b""))
-                    scan = migration_files._scan_directory
                     edited = False
 
-                    def save_during_backup(root, **options):
-                        nonlocal edited
-                        if replays == 2 and root == copies[tree][0] and not edited and late is not None:
-                            late.write_bytes(saved)
-                            edited = True
-                        return scan(root, **options)
+                    def execute_with_edit(*args, before_execute, **options):
+                        def after_backup_checks():
+                            nonlocal edited
+                            before_execute()
+                            if replays == 2 and not edited and late is not None:
+                                late.write_bytes(saved)
+                                edited = True
 
-                    with mock.patch.object(migration_files, "_scan_directory", side_effect=save_during_backup):
+                        return execute(*args, runner=run, before_execute=after_backup_checks, **options)
+
+                    with mock.patch.object(vendor_adapter, "execute_trellis_uninstall", execute_with_edit):
                         result, code = apply_cleanup_legacy(
                             Path(planned["plan_path"]), confirm_cleanup=preview["plan_id"], environ=fixture.environ,
                         )
                 accepted = drift == "unchanged"
+                self.assertEqual(edited, not accepted)
                 self.assertEqual((code, result["status"]), (0, "cleaned") if accepted else (3, "failed"), result)
                 row, = result["cleanup_legacy"]["receipt"]["payload"]["results"]
                 self.assertEqual(row["status"], "succeeded" if accepted else "failed")
