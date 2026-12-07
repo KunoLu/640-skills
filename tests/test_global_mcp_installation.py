@@ -2306,6 +2306,34 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), registration)
         self.assertEqual(list(self.skills.glob(".sbtd-bundled-*")), [])
 
+    def test_bundled_skill_returns_edited_original_before_publication(self):
+        import onboard
+        import sbtd_onboard_retirement
+
+        self.launcher.unlink()
+        target = self.launcher.parent.parent
+        note = target / "operator-note.txt"
+        note.write_text("before")
+        original = target.lstat()
+        observe = sbtd_onboard_retirement.confirmed_skill_state
+
+        def finish_edit(path, **options):
+            if path.name.startswith(".sbtd-bundled-held-") and os.path.samestat(original, path.lstat()):
+                (path / note.name).write_text("saved")
+            return observe(path, **options)
+
+        argv = ["onboard.py", "init", "--yes", "--json", "--global-skills-dir", str(self.skills), "--platform", "codex"]
+        with (
+            patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv),
+            patch.object(sbtd_onboard_retirement, "confirmed_skill_state", side_effect=finish_edit),
+            redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.main()
+        self.assertEqual(code, 3, output.getvalue())
+        self.assertTrue(os.path.samestat(original, target.lstat()))
+        self.assertEqual(note.read_text(), "saved")
+        self.assertEqual(list(self.skills.glob(".sbtd-bundled-*")), [])
+
     def test_bundled_skill_restores_exact_original_on_publication_read_failure(self):
         import onboard
         import sbtd_onboard_retirement

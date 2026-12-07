@@ -54,6 +54,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - The OMP MCP menu requires a compatible destination writer and refuses an unbound new parent. Reset protects explicitly selected observation domains even without a retirement receipt. Handoff checks use the checkout’s ignore semantics, not personal Git exclusions.
 - The OMP menu preserves edits saved to an existing `mcp.json` during rendering. Root installers reject older writer packages that do not recheck the contents.
 - Repairing a bundled Skill now stops before moving the installed directory if a nested file changed during staging. Reset still checks selected registrations after inspecting the original package.
+- If a bundled Skill is edited during withdrawal, a failure before publication returns the original directory and its edits to the vacant install name. It never replaces a new occupant.
 - Ordinary reset rechecks the selected registrations before publishing over a withdrawn Skill link. If a new registration needs the link, reset restores it without overwriting a new occupant; the link's backing directory remains untouched.
 - In a Git checkout, handoff protection requires both the operator and native Git views to exclude the directory and leave it untracked. One view alone cannot authorize a private write.
 - Ignore-case protection no longer assumes that case-equivalent Windows Git paths name the same executable. When file identity is unknown or differs, both case modes must protect the handoff.

@@ -2956,13 +2956,22 @@ def _replace_bundled_skill(
             _rename_posix_entry(Path(source.name), Path(destination.name), from_fd=parent_fd, to_fd=parent_fd)
 
     with ExitStack() as stack:
+        original_pin = stack.enter_context(ExitStack())
+        original_fd = None
         if os.name == "nt":
             from sbtd_retirement_permissions import _file
 
             _, parent_fd = stack.enter_context(_file(parent, 0, share=3, directory=True))
+            if stat.S_ISDIR(before.st_mode) and not detach_link:
+                _, original_fd = original_pin.enter_context(_file(live, directory=True))
         else:
             parent_fd = os.open(parent, _search_directory_flags())
             stack.callback(os.close, parent_fd)
+            if stat.S_ISDIR(before.st_mode) and not detach_link:
+                original_fd = os.open(live.name, _search_directory_flags(), dir_fd=parent_fd)
+                original_pin.callback(os.close, original_fd)
+        if original_fd is not None:
+            _require_same_observation(before, os.fstat(original_fd), identity_only=True)
         parent_identity = os.fstat(parent_fd)
 
         def require_parent() -> None:
@@ -3013,7 +3022,11 @@ def _replace_bundled_skill(
                 except (ContractError, OSError, RuntimeError, ValueError) as error:
                     try:
                         require_parent()
-                        require_original(held)
+                        if published or original_fd is None:
+                            require_original(held)
+                        else:
+                            # Return the pinned directory, including edits made before publication.
+                            _require_same_observation(os.fstat(original_fd), _lstat(held), identity_only=True)
                         if published:
                             if confirmed_skill_state(live, relocating=True) != candidate:
                                 raise _ResetSkillStateChanged("the published Skill changed and was left in place")
@@ -3023,6 +3036,7 @@ def _replace_bundled_skill(
                     except (ContractError, OSError, RuntimeError, ValueError) as restore_error:
                         raise _ResetSkillStateChanged(f"{error}; original retained at {held}: {restore_error}") from error
                     raise
+                original_pin.close()
                 if detach_link:
                     held.unlink()
                 elif original is not None and not _cleanup_external_path(held, original[0], parent, before):
