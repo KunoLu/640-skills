@@ -1795,6 +1795,52 @@ class CleanupLegacyTests(unittest.TestCase):
         self.assertEqual(row["error"], "state-conflict")
         self.assertEqual((Path(row["backup_ref"]["path"]) / state.relative_to(trellis)).read_bytes(), original)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires native Linux vendor observations")
+    def test_linux_vendor_requires_original_and_registration_at_launch(self):
+        from sbtd_migration_files import _DarwinCutoverObservation
+
+        for refusal in ("backup", "registration"):
+            with self.subTest(refusal=refusal), tempfile.TemporaryDirectory() as directory:
+                fixture = CleanupLegacyFixture(Path(directory))
+                tree = fixture.project / ".trellis"
+                tree.mkdir()
+                member = tree / "state"
+                member.write_bytes(b"original")
+
+                def execute(root, prepared, backup_root, *, before_launch, **kwargs):
+                    resources = prepared["payload"]["resources"]
+                    index = next(i for i, row in enumerate(resources) if row["kind"] == "vendor-scrub")
+                    original = Path(backup_root) / prepared["prepared_id"] / "resources" / f"{index:03d}"
+                    recheck = _DarwinCutoverObservation.recheck
+
+                    def check_copy(observation):
+                        if observation.path == original:
+                            raise ContractError("backup-conflict", "fixture storage cannot verify its copy")
+                        recheck(observation)
+
+                    def launch_guard():
+                        self.assertEqual(original.read_bytes(), AGENTS_RAW)
+                        guard = (
+                            mock.patch.object(_DarwinCutoverObservation, "recheck", check_copy)
+                            if refusal == "backup" else
+                            mock.patch("sbtd_cleanup_legacy._registration_footprint_overlap", return_value=True)
+                        )
+                        with guard:
+                            before_launch()
+                        self.fail("vendor launch accepted an unverified original or registration")
+
+                    return _fake_vendor_execute(root, prepared, backup_root, before_launch=launch_guard, **kwargs)
+
+                with _fake_vendor(execute=execute):
+                    plan, plan_id = fixture.prepare()
+                    result, code = fixture.apply(plan, plan_id)
+                self.assertEqual((code, result["status"]), (3, "failed"), result)
+                (row,) = result["cleanup_legacy"]["receipt"]["payload"]["results"]
+                error = "backup-conflict" if refusal == "backup" else "registration-cleanup-overlap"
+                self.assertEqual(row["error"], error)
+                self.assertEqual(member.read_bytes(), b"original")
+                self.assertEqual((fixture.project / "AGENTS.md").read_bytes(), AGENTS_RAW)
+
     @unittest.skipUnless(os.name == "posix", "POSIX mode fixture")
     def test_retry_rejects_mode_drift_in_completed_backup_before_next_write(self):
         fixture = self.fixture

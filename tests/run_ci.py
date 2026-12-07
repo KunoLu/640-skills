@@ -511,6 +511,7 @@ def required_native_cases(target, identities):
             *BOUND_SCOPE_CASES,
             *POSIX_CUTOVER_CASES,
             "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_linux_vendor_refuses_saved_content_during_final_mode_check",
+            "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_linux_vendor_requires_original_and_registration_at_launch",
             "test_sbtd_deployment_boundaries.DeploymentBoundaryTests.test_followup_rechecks_recorded_omp_profile_and_selected_codex_hooks",
             "test_global_mcp_installation.GlobalRetirementTests.test_upgrade_holds_exact_retirement_locks_through_withdrawal_and_receipt",
             "test_sbtd_migration_rc3_graft.HistoricalFollowupTests.test_signed_followup_rechecks_the_bound_omp_profile_not_only_active_omp",

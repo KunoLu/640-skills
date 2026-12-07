@@ -2283,6 +2283,7 @@ def _preflight_vendor(
     composed: Mapping[str, Mapping[str, Any]] | None = None,
     darwin_metadata: Mapping[str, Any] | None = None,
     before_live: Callable[[], None] | None = None,
+    backup_observations: list[_DarwinCutoverObservation] | None = None,
     live_observations: list[_DarwinCutoverObservation] | None = None,
 ) -> None:
     resources = _vendor_resources(candidate)
@@ -2302,7 +2303,10 @@ def _preflight_vendor(
             }
             if descendant_modes is not None and path in descendant_modes:
                 original["descendant_modes_digest_before"] = descendant_modes[path]
-            _preflight_backup(original, vault, Path(path), check_mode=mode_bound, darwin_metadata=darwin_metadata)
+            _preflight_backup(
+                original, vault, Path(path), check_mode=mode_bound, darwin_metadata=darwin_metadata,
+                observations=backup_observations,
+            )
     if before_live is not None:
         before_live()
     for path, resource in resources.items():
@@ -3562,6 +3566,7 @@ def _apply_cleanup_locked(
 
                 darwin_vendor = sys.platform == "darwin"
                 live_observations: list[_DarwinCutoverObservation] | None = [] if sys.platform.startswith("linux") else None
+                backup_observations: list[_DarwinCutoverObservation] = []
 
                 def verify_vendor_footprint() -> _DarwinCutoverObservation | None:
                     original = _bind_darwin_vendor_backup(
@@ -3570,12 +3575,16 @@ def _apply_cleanup_locked(
                     ) if darwin_vendor else None
                     if live_observations is not None:
                         live_observations.clear()
-                        _preflight_backup(row, vault, path, darwin_metadata=darwin_metadata)
+                        backup_observations.clear()
+                        _preflight_backup(
+                            row, vault, path, darwin_metadata=darwin_metadata, observations=backup_observations,
+                        )
                     _preflight_vendor(
                         item, vault, legacy_retry=legacy_retry, require_backups=True,
                         descendant_modes=row["vendor_descendant_modes_before"], composed=composed,
                         darwin_metadata=darwin_metadata,
                         before_live=(lambda: recheck_write_scope(item)) if live_observations is not None else None,
+                        backup_observations=backup_observations if live_observations is not None else None,
                         live_observations=live_observations,
                     )
                     return original
@@ -3588,6 +3597,18 @@ def _apply_cleanup_locked(
 
                 def before_vendor_launch() -> None:
                     assert live_observations is not None
+                    recheck_write_scope(item)
+                    # The copies may retain the originals' modes. Their enclosing vault must still be private.
+                    private_dirs = {vault}
+                    for backup in backup_observations:
+                        parent = backup.path.parent
+                        while parent not in private_dirs:
+                            private_dirs.add(parent)
+                            parent = parent.parent
+                    for directory in private_dirs:
+                        require_private_directory(directory)
+                    for backup in backup_observations:
+                        backup.recheck()
                     for observation in live_observations:
                         observation.recheck()
 
@@ -4034,6 +4055,7 @@ def _retired_matches(
 def _preflight_backup(
     row: Mapping[str, Any], vault: Path, live: Path, *, check_mode: bool = True,
     darwin_metadata: Mapping[str, Any] | None = None, embedded: bool = False,
+    observations: list[_DarwinCutoverObservation] | None = None,
 ) -> Any:
     backup = row.get("backup_ref")
     if not isinstance(backup, Mapping) or "path" not in backup or "state" not in backup:
@@ -4041,9 +4063,13 @@ def _preflight_backup(
     backup_path = _safe_path(Path(backup["path"]))
     if not backup_path.is_relative_to(vault) or backup_path == live:
         _fail("scope-conflict", "restore backup is outside the private vault")
-    if backup.get("state") != row["before"] or (
-        (sys.platform != "darwin" or row["before"]["type"] == "absent") and snapshot(backup_path) != row["before"]
-    ):
+    if backup.get("state") != row["before"]:
+        _fail("backup-conflict", "restore backup does not match the recorded original")
+    if observations is not None:
+        observed = _snapshot_darwin_observed(backup_path, observations=observations)
+        if observed != row["before"]:
+            _fail("backup-conflict", "restore backup does not match the recorded original")
+    elif (sys.platform != "darwin" or row["before"]["type"] == "absent") and snapshot(backup_path) != row["before"]:
         _fail("backup-conflict", "restore backup does not match the recorded original")
     mark = _check_cleanup_darwin_metadata(
         backup_path, row["before"], darwin_metadata, source=str(live), for_withdrawal=False, backup=True,

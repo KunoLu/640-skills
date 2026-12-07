@@ -395,6 +395,8 @@ Linux 独立退役也会保留带扩展 POSIX 访问 ACL 的注册文件。仅�
 
 在 macOS 上，备份核验期间若现场厂商目录树发生变化，或恢复暂存区不再私密，清理或恢复会停止。在 Linux 上，升级退役在最终移除或替换前仍要求已绑定的备份完整。请保留现场文件和原件，不要通过删除其中一份绕过拒绝。
 
+Linux 独立清理还会在启动厂商卸载程序前复核私有备份和必须保留的注册。任一项无法核实时，不启动卸载程序。
+
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

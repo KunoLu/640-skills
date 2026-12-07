@@ -403,6 +403,8 @@ The same rule applies when historical verification replays retained `.gitignore`
 
 On macOS, a cleanup also stops if the live vendor tree changes during backup verification or its restoration staging area no longer provides privacy. On Linux, upgrade retirement requires the confirmed backup to remain intact at the final removal or replacement. Preserve the live files and the original; do not work around a refusal by deleting either one.
 
+Linux standalone cleanup also checks private backups and retained registrations immediately before starting the vendor uninstaller. If either can no longer be verified, the uninstaller does not run.
+
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>
