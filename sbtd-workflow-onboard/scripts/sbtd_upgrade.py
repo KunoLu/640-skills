@@ -4304,10 +4304,11 @@ def _require_recovery_disposal(
 def _legacy_absent_restore(
     vault: Path, recovery_id: str, step: Mapping[str, Any], prior: Mapping[str, Any] | None,
 ) -> bool:
-    # Old executors could stop after clearing the target. Resume with a fresh
-    # exclusive publication only; an absent target never proves a deletion.
+    # Only a legacy checkpoint can use an intent without an attempt ID.
+    # A newer attempt must prove its own publication, even if the old intent remains.
     if (
-        prior is None or prior["result"] not in ("pending", "failed") or "publication_id" in prior
+        prior is None or "attempt_id" in prior or "publication_id" in prior
+        or prior["result"] not in ("pending", "failed")
         or step["action"] != "restore" or step["kind"] == "retirement"
         or snapshot(Path(step["target"])) != _ABSENT
     ):

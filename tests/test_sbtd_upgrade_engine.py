@@ -2441,7 +2441,7 @@ class UpgradeEngineTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b"installed\n")
                 self.assertTrue(os.path.samestat(foreign_identity, target.stat()))
 
-    def test_recovery_resumes_legacy_absent_target_after_restore_intent(self):
+    def _recovery_with_legacy_restore_intent(self):
         plan, receipt, target, agents, vault = self._recovery_batch()
         recovery = sbtd_upgrade.plan_recovery(plan, receipt)
         steps = recovery["payload"]["steps"]
@@ -2463,6 +2463,10 @@ class UpgradeEngineTests(unittest.TestCase):
                 **{key: step[key] for key in ("step_id", "target", "action", "expected_current", "restore_state")},
             },
         }, private_root=vault)
+        return recovery, checkpoint, step, target, agents, vault
+
+    def test_recovery_resumes_legacy_absent_target_after_restore_intent(self):
+        recovery, checkpoint, step, target, agents, _vault = self._recovery_with_legacy_restore_intent()
         sbtd_upgrade.remove_reference(target, step["expected_mechanical"], scope=target.parent)
         self.assertFalse(target.exists())
         retried = self._apply_recovery_local(recovery, receipt=checkpoint)
@@ -2472,6 +2476,46 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertRegex(restored["publication_id"], r"^[0-9a-f]{64}$")
         self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "original bytes\n")
         self.assertFalse(agents.exists())
+
+    def _assert_new_attempt_preserves_absence(self, expected_result):
+        recovery, legacy, step, target, _agents, vault = self._recovery_with_legacy_restore_intent()
+        execute = sbtd_upgrade._execute_step
+
+        class InterruptedBeforeWrite(Exception):
+            pass
+
+        def stop_at_target(current, *args, **kwargs):
+            if current["step_id"] == step["step_id"]:
+                if expected_result == "pending":
+                    raise InterruptedBeforeWrite
+                raise OSError("fixture: restore unavailable")
+            return execute(current, *args, **kwargs)
+
+        with mock.patch.object(sbtd_upgrade, "_execute_step", stop_at_target):
+            if expected_result == "pending":
+                with self.assertRaises(InterruptedBeforeWrite):
+                    self._apply_recovery_local(recovery, receipt=legacy)
+                receipts = (json.loads(path.read_bytes()) for path in vault.glob("upgrade-recovery-receipt-*.json"))
+                current = max(receipts, key=lambda item: item["payload"]["sequence"])
+            else:
+                current = self._apply_recovery_local(recovery, receipt=legacy)
+        row = next(item for item in current["payload"]["steps"] if item["step_id"] == step["step_id"])
+        self.assertEqual(row["result"], expected_result)
+        self.assertIn("attempt_id", row)
+        self.assertNotIn("publication_id", row)
+        target.rename(self.base / "set-aside-by-operator")
+        before = snapshot(vault)
+        with self.assertRaises(ContractError) as denied:
+            self._apply_recovery_local(recovery, receipt=current)
+        self.assertEqual(denied.exception.code, "plan-stale")
+        self.assertFalse(target.exists())
+        self.assertEqual(snapshot(vault), before)
+
+    def test_pending_recovery_does_not_use_legacy_restore_intent(self):
+        self._assert_new_attempt_preserves_absence("pending")
+
+    def test_failed_recovery_does_not_use_legacy_restore_intent(self):
+        self._assert_new_attempt_preserves_absence("failed")
 
     def test_recovery_refuses_absence_after_foreign_delete(self):
         plan, receipt, _target, agents, vault = self._recovery_batch()
