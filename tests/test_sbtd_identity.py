@@ -182,12 +182,10 @@ class DeveloperIdentityTests(unittest.TestCase):
 
     @contextmanager
     def replaced_bytes(self, path: Path, data: bytes):
-        original = path.read_bytes()
-        path.write_bytes(data)
-        try:
+        # Keep the actual gitfile (including its Windows attributes) untouched.
+        with self.held_aside(path):
+            path.write_bytes(data)
             yield
-        finally:
-            path.write_bytes(original)
 
     def fresh_repo(self, name: str) -> Path:
         path = self.root.parent / name

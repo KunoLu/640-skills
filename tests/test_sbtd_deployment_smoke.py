@@ -326,7 +326,13 @@ class DeploymentSmokeTests(unittest.TestCase):
                 else:
                     git_calls.append(Path(argv[0]))
                     self.assertEqual(Path(argv[0]), git)
-                    self.assertEqual(kwargs["cwd"], git.parent)
+                    cwd = Path(kwargs["cwd"])
+                    if kwargs["env"].get("GIT_DIR") == os.devnull:
+                        self.assertFalse(cwd.is_relative_to(project))
+                        self.assertNotIn("-C", argv)
+                        self.assertEqual(kwargs["env"]["PATH"], str(git.parent))
+                    else:
+                        self.assertEqual(cwd, git.parent)
                     self.assertFalse(kwargs.get("shell", False))
                 return real_run(argv, **kwargs)
 
