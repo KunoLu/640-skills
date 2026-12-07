@@ -1405,6 +1405,49 @@ class GlobalRetirementTests(unittest.TestCase):
                         self.assertEqual(restored.readlink(), text)
                         self.assertTrue(os.path.samestat(original, restored.lstat()))
 
+    def test_reset_rechecks_withdrawn_directory_before_publication(self):
+        import onboard
+
+        self.launcher.unlink()
+        for host in ("codex", "omp"):
+            for dependent in (False, True):
+                with self.subTest(host=host, dependent=dependent):
+                    skills = self.root / f"skills-{host}-{dependent}"
+                    target = skills / "sbtd-task"
+                    target.mkdir(parents=True)
+                    note = target / "original.txt"
+                    note.write_bytes(b"original")
+                    identity = target.lstat()
+                    config = self.config if host == "codex" else self.home / ".omp/agent/mcp.json"
+                    config.parent.mkdir(parents=True, exist_ok=True)
+                    config.write_bytes(b"" if host == "codex" else b'{"mcpServers":{}}')
+                    outside = self.root / "separate" / self.launcher.name
+                    launcher = target / self.launcher.name if dependent else outside
+                    saved = []
+                    observe = onboard._ResetSkillCommit.require_observation_clear
+
+                    def save_selection(commit, *paths, **options):
+                        observe(commit, *paths, **options)
+                        if paths == (target,) and options.get("destructive_setup") and not target.exists():
+                            saved.append(self.set_server(launcher=launcher) if host == "codex"
+                                         else self.set_omp_server(launcher=launcher)[1])
+
+                    argv = ["onboard.py", "reset", "--yes", "--json", "--global-skills-dir", str(skills), "--platform", host]
+                    with (
+                        patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv),
+                        patch.object(onboard._ResetSkillCommit, "require_observation_clear", save_selection),
+                        redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+                    ):
+                        code = onboard.main()
+                    self.assertEqual(saved, [config.read_bytes()])
+                    self.assertEqual(code, 3 if dependent else 0, output.getvalue())
+                    if dependent:
+                        self.assertTrue(os.path.samestat(identity, target.lstat()))
+                        self.assertEqual(note.read_bytes(), b"original")
+                    else:
+                        self.assertTrue((target / "SKILL.md").is_file())
+                    self.assertEqual(list(skills.glob(".sbtd-bundled-*")), [])
+
     def test_withdrawn_link_checks_dependencies_of_recognized_registrations(self):
         from onboard_contracts import ContractError
         from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear

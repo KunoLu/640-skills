@@ -2925,7 +2925,6 @@ def _replace_bundled_skill(
     from uuid import uuid4
 
     from onboard_contracts import ContractError
-    from sbtd_launcher_retirement import require_launcher_retirements
     from sbtd_migration_files import (
         _lstat, _rename_posix_entry, _require_same_observation, _search_directory_flags, rename_entry_exclusive,
     )
@@ -2999,18 +2998,11 @@ def _replace_bundled_skill(
                 published = False
                 try:
                     require_parent()
-                    require_original(held)
                     if reset is not None:
                         reset.require_observation_clear(target, destructive_setup=True)
-                        if detach_link:
-                            if reset.check_withdrawn_link is None:
-                                raise _ResetSkillStateChanged("Missing ordinary Skill link registration guard")
-                            reset.check_withdrawn_link(target, held)
-                            require_original(held)
-                        if reset.launcher_bindings:
-                            require_launcher_retirements(
-                                reset.launcher_bindings, target=target, environ=os.environ, after_withdrawal=True,
-                            )
+                    require_original(held)
+                    if reset is not None:
+                        reset.check_registrations(target, held)
                     require_parent()
                     _require_same_observation(staged_identity, _lstat(staged))
                     move(staged, live)
@@ -4325,13 +4317,12 @@ def _external_commit_result(
 
 @dataclass(frozen=True)
 class _ResetSkillCommit:
-    check_registrations: Callable[[Path], None]
+    check_registrations: Callable[[Path, Path | None], None]
     sealed_states: _SealedSkillStates | None
     project_rules: tuple[Path, ...] = ()
     ordinary_skill_links: frozenset[str] = frozenset()
     launcher_bindings: tuple[dict[str, object], ...] = ()
     check_observation_overlap: Callable[..., None] | None = None
-    check_withdrawn_link: Callable[[Path, Path], None] | None = None
 
     def require_observation_clear(self, *targets: Path, destructive_setup: bool = False) -> None:
         if self.check_observation_overlap is None:
@@ -4352,7 +4343,7 @@ class _ResetSkillCommit:
         self.require_observation_clear(target)
         # Dependency reads are last: an overlap scan cannot veto a new reference outside this tree.
         try:
-            self.check_registrations(target)
+            self.check_registrations(target, None)
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
@@ -8716,8 +8707,10 @@ def _run_setup(
         from sbtd_launcher_retirement import require_launcher_retirements
 
         reset = _ResetSkillCommit(
-            lambda target: require_launcher_retirements(bindings, target=target, environ=os.environ), sealed_states,
-            project_rules, launcher_bindings=tuple(bindings),
+            lambda target, held: require_launcher_retirements(
+                bindings, target=target, environ=os.environ, after_withdrawal=held is not None,
+            ),
+            sealed_states, project_rules, launcher_bindings=tuple(bindings),
             check_observation_overlap=observation_guard,
         )
         if preflight_error is None and planned_action == "init" and not (retirement and retirement["blocked"]):
@@ -8873,9 +8866,8 @@ def _run_setup(
                 bindings=bindings, ordinary_skill_links=ordinary_skill_links,
             )
             reset = _ResetSkillCommit(
-                check_registrations, sealed_states, project_rules, frozenset(ordinary_skill_links),
-                tuple(bindings), observation_guard,
-                check_withdrawn_link=check_registrations if ordinary_skill_links else None,
+                check_registrations, sealed_states, project_rules,
+                frozenset(ordinary_skill_links), tuple(bindings), observation_guard,
             )
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",

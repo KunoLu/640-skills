@@ -34,6 +34,8 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_retirement_refuses_publication_without_saved_intent",
     "test_global_mcp_installation.GlobalRetirementTests.test_init_refuses_skill_repair_with_unproved_omp_startup_scope",
     "test_global_mcp_installation.GlobalRetirementTests.test_init_preserves_bundled_skill_edited_during_staging",
+    "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_returns_edited_original_before_publication",
+    "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_directory_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_ordinary_reset_rechecks_withdrawn_skill_link_before_publication",
     "test_sbtd_handoff.HandoffTests.test_private_handoff_requires_both_git_views",
     "test_sbtd_handoff.HandoffTests.test_selected_index_must_be_bound_before_private_save",

@@ -415,7 +415,7 @@ def _onboard_retirement_view(
 
 
 def require_reset_launcher_dependencies_clear(
-    target: Path, held_link: Path | None = None, *, selections, home: Path, environ,
+    target: Path, held: Path | None = None, *, selections, home: Path, environ,
     bindings=None, ordinary_skill_links=None,
 ) -> None:
     """Observe only selected registrations, for one live withdrawal. Not a cross-process CAS."""
@@ -423,24 +423,29 @@ def require_reset_launcher_dependencies_clear(
 
     def require_link() -> None:
         public = _canonical(target.parent) / target.name
-        if held_link is None:
+        if held is None:
             _require_same_observation(link, _lstat(public))
         else:
-            if link is None or held_link.parent != public.parent or _lstat(public) is not None:
+            if held.parent != public.parent or _lstat(public) is not None:
                 raise ContractError("state-conflict", "the withdrawn Skill link no longer has its reserved names")
-            _require_same_observation(link, _lstat(held_link), identity_only=True)
+            _require_same_observation(link, _lstat(held), identity_only=True)
 
-    if link is not None or held_link is not None:
+    if held is not None and (held.parent != _canonical(target.parent) or _lstat(target) is not None):
+        raise ContractError("state-conflict", "the withdrawn Skill no longer has its reserved names")
+    if link is not None:
         require_link()
     elif bindings is not None:
         from sbtd_launcher_retirement import require_launcher_retirements
 
-        require_launcher_retirements(bindings, target=target, environ=environ)
+        require_launcher_retirements(bindings, target=target, environ=environ, after_withdrawal=held is not None)
         if any(row["target"] == str(target) for row in bindings):
             return
     from sbtd_cleanup_legacy import _retirement
-    launchers = () if link is not None else live_launchers(target)
-    if link is None and not target.is_dir():
+    original = target if held is None else held
+    launchers = () if link is not None else live_launchers(original)
+    if held is not None and link is None and bindings is not None and launchers:
+        raise ContractError("launcher-scope-unproven", "the withdrawn Skill contains an unbound launcher")
+    if link is None and not original.is_dir():
         return
     host = selections["host"]
     live_launcher = bool(launchers)
@@ -459,14 +464,14 @@ def require_reset_launcher_dependencies_clear(
     # No evidence or project rules: this read cannot grant new write authority.
     roots = (target,)
     module = _retirement()
-    withdrawn = target if held_link is not None else None
+    withdrawn = target if held is not None else None
     report = module.inspect_retirement(selections={
         "configs": [*explicit, *configs],
-        "retiring_launchers": list(map(str, launchers)),
+        "retiring_launchers": [str(target / path.relative_to(original)) for path in launchers],
         "replacement_roots": [str(target)],
         **_launch_context(host, home, environ),
-    }, withdrawn_link=withdrawn, launcher_was_live=(
-        held_link is not None and module._presence(str(held_link / LEGACY_LAUNCHER_RELATIVE)) != "absent"
+    }, withdrawn_link=withdrawn, launcher_was_live=held is not None and (
+        live_launcher or link is not None and module._presence(str(held / LEGACY_LAUNCHER_RELATIVE)) != "absent"
     ))
     if report["status"] == "blocked":
         raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")
