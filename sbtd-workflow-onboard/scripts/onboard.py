@@ -6292,6 +6292,9 @@ def _install_caveman_payload_staged(
     global_skills_dir: Path, result: dict[str, object], reset: _ResetSkillCommit | None,
     first_run: Callable[[list[Path]], None] | None,
 ) -> dict[str, object]:
+    from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import lock_launcher_retirements
+
     sealed_states = reset.sealed_states if reset is not None else None
     with tempfile.TemporaryDirectory(prefix="sbtd-caveman-stage-") as temp_dir:
         stage_root = Path(temp_dir)
@@ -6419,6 +6422,7 @@ def _install_caveman_payload_staged(
 
         moved: dict[Path, tuple[Path, _CavemanEntry]] = {}
         published: dict[Path, _CavemanEntry] = {}
+        family_locks = ExitStack()
         try:
             with tempfile.TemporaryDirectory(prefix=".sbtd-caveman-payload-", dir=global_skills_dir) as staged:
                 staging = Path(staged)
@@ -6432,11 +6436,12 @@ def _install_caveman_payload_staged(
                     raise _ResetSkillStateChanged("Caveman staged payload did not verify")
                 if sealed_states is not None:
                     _require_reset_caveman_states(global_skills_dir, caveman_family_dirs(global_skills_dir), sealed_states)
+                if reset is not None and reset.launcher_bindings:
+                    lock_launcher_retirements(reset.launcher_bindings, tuple(map(str, original_states)), family_locks)
                 for target, before in original_states.items():
                     _require_caveman_entry_state(target, before)
-                    with _skill_withdrawal(target, reset=reset):
-                        # Hold the exact original, including metadata not carried by copy2.
-                        held = _set_aside_sibling(target)
+                    _require_skill_withdrawal_clear(target, reset=reset)
+                    held = _set_aside_sibling(target)
                     moved[target] = held, before
                     _require_caveman_entry_state(held, before)
                 for source, expected in candidates.items():
@@ -6444,6 +6449,10 @@ def _install_caveman_payload_staged(
                     _require_caveman_entry_state(source, expected)
                     if reset is not None:
                         reset.require_observation_clear(target)
+                        if target in moved:
+                            held, before = moved[target]
+                            _require_caveman_entry_state(held, before)
+                            reset.check_registrations(target, held)
                     _publish_external_stage(source, target)
                     published[target] = expected
                     _require_caveman_entry_state(target, expected)
@@ -6451,7 +6460,14 @@ def _install_caveman_payload_staged(
             result["afterState"] = after_state
             if after_state != "current":
                 raise _ResetSkillStateChanged("Caveman workflow skill payload did not verify after sync")
-        except (OSError, ExternalCleanupError, _ResetSkillStateChanged) as exc:
+            # An old family member may have no successor to trigger its publication guard.
+            if reset is not None:
+                for target, (held, before) in moved.items():
+                    if target not in published:
+                        reset.require_observation_clear(target)
+                        _require_caveman_entry_state(held, before)
+                        reset.check_registrations(target, held)
+        except (ContractError, OSError, ExternalCleanupError, _ResetSkillStateChanged) as exc:
             restore_error = _restore_caveman_family(moved, published)
             result["status"] = "failed"
             result["error"] = f"Unable to sync caveman workflow skill payload: {exc}"
@@ -6473,6 +6489,8 @@ def _install_caveman_payload_staged(
             else:
                 result["status"] = "success"
                 result["familySkills"] = [source.name for source in source_family]
+        finally:
+            family_locks.close()
         if backup_dir:
             result["backup"] = str(backup_dir)
         return result

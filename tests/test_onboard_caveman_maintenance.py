@@ -1013,6 +1013,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
 
         module = self.load_onboard_module()
         before = {"caveman": OLDER_SKILL, "cavecrew": OLDER_CAVECREW, "cavecrew-helper": OLDER_CAVECREW_HELPER}
+        before["cavecrew-retired"] = b"---\nname: cavecrew-retired\n---\n\nold companion\n"
         after = {"caveman": CURRENT_SKILL, "cavecrew": CURRENT_CAVECREW, "cavecrew-helper": CURRENT_CAVECREW_HELPER}
         source_repo = self.root / "upstream-reset"
         for name, body in after.items():
@@ -1022,7 +1023,10 @@ class CavemanMaintenanceTests(unittest.TestCase):
             "v2.6.0": {name: {"SKILL.md": body} for name, body in after.items()},
         }
         copy_entry = module.copy_caveman_entry
-        for failure in ("copy", "publish", "concurrent-edit", "concurrent-delete", "new-occupant", "held-child-edit"):
+        for failure in (
+            "copy", "publish", "concurrent-edit", "concurrent-delete", "new-occupant", "held-child-edit",
+            "registered-replacement", "registered-removal",
+        ):
             with self.subTest(failure=failure):
                 root = self.root / failure
                 skills = root / "skills"
@@ -1036,6 +1040,10 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 edited = skills / "cavecrew" / "SKILL.md"
                 concurrent = b"concurrent Caveman rules\n"
                 new_sibling = skills / "cavecrew-local" / "SKILL.md"
+                registration = failure.startswith("registered-")
+                config = root / ".codex" / "config.toml"
+                dependency = (core if failure == "registered-replacement" else skills / "cavecrew-retired") / "worker.py"
+                selected = f'[mcp_servers.local]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(dependency))}]\n'
 
                 def copy_with_failure(source: Path, destination: Path) -> None:
                     if failure == "copy" and source.name == "caveman" and source.parent.parent.name == "repository":
@@ -1046,7 +1054,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
 
                 def publish_with_failure(source: Path, destination: Path) -> None:
                     nonlocal held_core
-                    if destination == core and source.parent.name.startswith(".sbtd-caveman-payload-"):
+                    if not registration and destination == core and source.parent.name.startswith(".sbtd-caveman-payload-"):
                         self.assertEqual(edited.read_bytes(), CURRENT_CAVECREW)
                         if failure == "concurrent-edit":
                             edited.write_bytes(concurrent)
@@ -1061,11 +1069,15 @@ class CavemanMaintenanceTests(unittest.TestCase):
                             (held_core / "SKILL.md").write_bytes(concurrent)
                         raise OSError("fixture publication failed")
                     rename_directory_exclusive(source, destination)
+                    if registration and destination == edited.parent and source.parent.name.startswith(".sbtd-caveman-payload-"):
+                        config.parent.mkdir(exist_ok=True)
+                        config.write_text(selected, encoding="utf-8")
                     if failure == "held-child-edit" and source == core:
                         held_core = destination
 
                 args = module.build_parser().parse_args([
                     "reset", "--global-skills-dir", str(skills), "--yes", "--json",
+                    *(("--platform", "codex") if registration else ()),
                 ])
                 stdout = io.StringIO()
                 environment = {
@@ -1090,7 +1102,11 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 self.assertNotIn("retirementResult", payload)
                 maintenance = payload["cavemanMaintenance"]
                 self.assertEqual(maintenance["status"], "failed", maintenance)
-                self.assertIn("fixture copy failed" if failure == "copy" else "fixture publication failed", maintenance["error"])
+                if registration:
+                    self.assertEqual(config.read_text(encoding="utf-8"), selected)
+                    self.assertIn("selected registration", maintenance["error"])
+                else:
+                    self.assertIn("fixture copy failed" if failure == "copy" else "fixture publication failed", maintenance["error"])
                 self.assertEqual(
                     "restoreError" in maintenance,
                     failure in {"concurrent-edit", "concurrent-delete", "new-occupant", "held-child-edit"},
