@@ -3218,6 +3218,23 @@ def _replace_directory(
             )
         captured = None
         check_captured = None
+
+        def check_original_in_custody() -> None:
+            if check_custody is not None:
+                if check_captured is None:
+                    _fail("original-unavailable", "the withdrawn package was not verified", exit_code=3)
+                check_captured()
+                check_custody()
+
+        def return_unpublished_original() -> None:
+            try:
+                check_original_in_custody()
+                move_original(restore=True)
+            except (ContractError, OSError, RuntimeError) as error:
+                if replacement_backup is None:
+                    raise RetainedObjectError(retired) from error
+                raise RetainedObjectError(retired, staging) from error
+
         try:
             if expected_live is not None:
                 captured = _lstat(retired)
@@ -3239,12 +3256,12 @@ def _replace_directory(
                 before_publish()
             if prepare_publish is not None:
                 prepare_publish(restore_root_mode)
+            if replacement_backup is not None:
+                replacement_backup.recheck()
+                check_original_in_custody()
         except (ContractError, OSError, RuntimeError):
             if _lstat(destination) is None:
-                try:
-                    move_original(restore=True)
-                except OSError:
-                    raise RetainedObjectError(retired) from None
+                return_unpublished_original()
             remove_stage()
             if _lstat(retired) is not None:
                 raise RetainedObjectError(retired) from None
@@ -3254,10 +3271,7 @@ def _replace_directory(
         except OSError:
             if _lstat(destination) is not None:
                 raise RetainedObjectError(retired, staging, destination) from None
-            try:
-                move_original(restore=True)
-            except OSError:
-                raise RetainedObjectError(retired) from None
+            return_unpublished_original()
             remove_stage()
             _fail(
                 "write-failed",
@@ -3302,8 +3316,7 @@ def _replace_directory(
             # writer. Preserve the complete native original, not its residue.
             assert replacement_backup is not None and check_captured is not None
             try:
-                check_custody()
-                check_captured()
+                check_original_in_custody()
                 replacement_backup.recheck()
             except (ContractError, OSError, RuntimeError) as error:
                 raise RetainedObjectError(retired) from error

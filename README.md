@@ -408,6 +408,8 @@ Linux standalone cleanup also checks private backups and retained registrations 
 On Windows, if direct cleanup cannot verify a tree immediately after moving it, it returns that exact tree to its original name only while custody and backup evidence remain valid. It never overwrites a new occupant; a conflict leaves the original in custody for reconciliation.
 Windows recovery also keeps the verified backup files and their permission evidence open through publication. A staged tree alone does not authorize restoration.
 
+Guarded package replacement rechecks its separate backup and the original in custody after preparing the candidate for publication. If a check fails, no candidate is published. An unverified original stays in custody for reconciliation.
+
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
 </details>

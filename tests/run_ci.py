@@ -41,6 +41,7 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_handoff.HandoffTests.test_nested_bounded_checkout_cannot_authorize_non_git_handoff",
     "test_sbtd_task_state.TaskStoreTests.test_unproved_git_image_keeps_both_ignore_modes",
     "test_sbtd_identity.DeveloperIdentityTests.test_linked_checkout_reads_real_main_identity_without_copying_it",
+    "test_sbtd_migration_files.MigrationFileTests.test_guarded_package_refuses_unavailable_backup_after_publication_guard",
     "test_sbtd_identity.DeveloperIdentityTests.test_bounded_inheritance_does_not_run_git_in_main_checkout",
     "test_sbtd_identity.DeveloperIdentityTests.test_bounded_inheritance_pins_main_metadata_until_identity_is_read",
     "test_sbtd_identity.DeveloperIdentityTests.test_bounded_invalid_metadata_blocks_before_identity_use",

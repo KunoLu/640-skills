@@ -130,6 +130,48 @@ class MigrationFileTests(unittest.TestCase):
                     self.assertEqual(snapshot(Path(backup["path"])), before)
                     self.assertEqual(list(root.glob(".sbtd-migration-*")), [])
 
+    def test_guarded_package_refuses_unavailable_backup_after_publication_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = retirement_fixture_root(directory)
+            target, source = root / "installed", root / "candidate"
+            target.mkdir()
+            source.mkdir()
+            (target / "payload").write_bytes(b"previous")
+            (source / "payload").write_bytes(b"candidate")
+            vault = require_private_directory(root / "vault", create=True)
+            before, identity = snapshot(target), target.stat()
+            backup = backup_reference({"path": str(target), "state": before}, vault / "original",
+                                      private_root=vault, windows_private_tree=os.name == "nt")
+            bound = sbtd_migration_files.bind_replacement_backup(
+                backup, private_root=vault, target=target, expected_live=identity,
+            )
+            guarded = False
+            committed = []
+
+            def publication_guard():
+                nonlocal guarded
+                self.assertFalse(target.exists())
+                guarded = True
+
+            def verify_copy():
+                if guarded:
+                    raise ContractError("original-unavailable", "fixture backup storage is unavailable")
+                bound.recheck_tree()
+
+            with self.assertRaises(ContractError) as refusal:
+                install_reference(
+                    {"path": str(source), "state": snapshot(source)}, target, before, scope=root,
+                    backup_ref=backup, replacement_backup=bound._replace(recheck_tree=verify_copy),
+                    before_publish=publication_guard, on_commit=committed.append,
+                )
+            self.assertTrue(guarded)
+            self.assertEqual(refusal.exception.code, "original-unavailable")
+            self.assertEqual(committed, [])
+            self.assertTrue(os.path.samestat(identity, target.stat()))
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(snapshot(Path(backup["path"])), before)
+            self.assertFalse(bound.custody.exists())
+
     @unittest.skipUnless(os.name == "posix", "POSIX directory modes")
     def test_absent_install_discards_stage_with_readonly_nested_skill(self):
         with tempfile.TemporaryDirectory() as directory:
