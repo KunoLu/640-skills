@@ -12,7 +12,7 @@
 ### 变更
 
 - Windows CI 使用临时普通用户验证受权限限制的调和流程。原用例必须同时证明目录不可列举、按已知路径仍能发布证据；管理员身份运行或跳过用例均不能放行。
-- 有界查询从已核实的主工作树读取身份，不在主工作树启动 Git。无法核实主库配置或发现重定向时，既不继承身份，也不创建本地身份。
+- 有界身份检查现在直接从已固定的元数据核实链接工作树的注册关系，不再让 Git 重新发现现场仓库。布局不受支持或配置无法核实时，既不继承身份，也不创建本地身份；普通 Git 查询不变。
 - 版本检查自动化不再监控 Graft。删除 `ENTRYPOINT.md` 监控表和版本汇总中的 Graft 行、已发布 pin 同步例外，以及 Graft 专属的范围与影响检查。`update` 不再有跳过 Graft 的分支，自动化也不再查询 `nanonets/graft` 或 `@nanonets/graft`。本条不改变已发布工作流中固定的 Graft 运行时。
 - **不兼容变更：**移除 Graft 安装器、启动器、MCP 接线和 hooks。既有 Codex／OMP 配置仍可能引用已移除的启动器。项目 `graft/` 和 `.graft` 继续忽略；不自动删除项目数据、遥测文件或全局 npm 包。
 - 用 `graftRetirement` 检查选定配置域。优先在明确确认的 reset 或 upgrade 计划中退役已证明归属的条目。若 Onboard 已被替换，使用 `cleanup-legacy` 重新生成计划。归属不明且指向缺失或即将被替换的启动器时，阻断 reset 和 upgrade。全局变更可能影响其他项目。仅凭私有备份与匹配回执恢复，见[退役与回退](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)。

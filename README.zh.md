@@ -468,7 +468,7 @@ Strict 门禁由事实触发：领域歧义、持久／共享数据、不明确�
 - 真实暂停／切换或手动请求时，handoff 写入受保护的 `docs/handoffs/`；它不覆盖任务事实。纯问答／只读任务不创建 task、身份或 handoff 文件。
 - 私有 handoff 需要操作者 Git 与原生 Git 的结论一致。若仓库被重定向或使用另一个索引而无法核验，交接内容留在会话中；不要删除索引或修改忽略规则来强行保存。
 - 真正要写长期 lesson 时才需要 developer 身份，普通工作不需要。本地合法 `.sbtd/developer` 优先；只有确实缺失且已验证为 linked worktree，才只读主 checkout 的身份。不得猜名字或覆盖异常身份。
-  有界检查要求原生 Git 安装在工作树外。若无法核实主工作树或其生效配置，既不继承身份，也不准许在本地创建替代身份。
+  有界身份检查直接核实链接工作树的注册记录及指回该工作树的指针，不让 Git 重新发现现场仓库，也不创建临时仓库。原生 Git 必须位于两个工作树之外。布局或配置无法核实时，既不继承身份，也不准许在本地创建身份。
 
 [任务状态](sbtd-workflow-onboard/templates/skills/sbtd-task/references/state.md) · [交接](sbtd-workflow-onboard/templates/skills/sbtd-task/references/handoff.md) · [Lessons](sbtd-workflow-onboard/templates/skills/lessons-record/SKILL.md)
 

@@ -3165,7 +3165,7 @@ def _smoke_git_config_scope(root: Path, *, git: Path | None = None) -> bool:
             ):
                 return False
         image, _ = _native_git_location(root, git=git)
-        # Linked-worktree identity verification also queries its main checkout.
+        # Check both shared and worktree-specific configuration before the smoke query.
         for path in dict.fromkeys((common / "config", common / "config.worktree",
                                    admin / "config.worktree", common / "info/exclude")):
             file_info = _lstat(_canonical(path))
