@@ -614,6 +614,27 @@ class HostPlatformNormalizationTests(unittest.TestCase):
             check = result["hosts"][0]["host"]["checks"]["host_load"]
             self.assertEqual((check["status"], check["reason"]), ("failed", "unsafe-registered-server"))
 
+    def test_probe_checks_npm_exec_packages_after_global_options(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _codex_host(base, _runtime(base))
+            project = base / "project"
+            project.mkdir()
+            host["project_roots"] = [str(project)]
+            config = Path(host["config"])
+            config.parent.mkdir(parents=True)
+            for args in (
+                ["--yes", "exec", "@nanonets/graft"],
+                ["-y", "x", "--package=@nanonets/graft", "fixture-tool"],
+                ["--package", "@nanonets/graft", "--silent", "exec", "--", "fixture-tool"],
+            ):
+                with self.subTest(args=args):
+                    config.write_text(f'[mcp_servers.fixture]\ncommand = "npm"\nargs = {json.dumps(args)}\n', encoding="utf-8")
+                    with mock.patch.object(hosts, "_spawn", side_effect=AssertionError("probe reached spawn")) as spawn:
+                        result = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                    spawn.assert_not_called()
+                    self.assertEqual(result["hosts"][0]["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+
     @unittest.skipUnless(os.name == "posix", "executable symlink fixture")
     def test_probe_refuses_direct_and_resolved_retired_executable_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

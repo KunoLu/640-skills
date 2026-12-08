@@ -3473,6 +3473,11 @@ Set-Acl -LiteralPath $path -AclObject $acl
                 ("npm", ["exec", f"-c={message}"], True),
                 ("npm", ["x", "--call", message], True),
                 ("npm", ["--quiet", "exec", "-yc", message], True),
+                ("npm", ["--call", message, "--silent", "exec", "fixture-tool"], True),
+                ("npm", ["-p", "--call", message, "exec"], True),
+                ("npm", ["exec", "-p", "--call", message], True),
+                ("npx", ["-p", "fixture-package", "fixture-tool"], False),
+                ("npm", ["--silent", "view", "exec", "--call", message], False),
                 ("npx", ["--package", "fixture-package", "fixture-tool"], False),
                 ("npx", ["-y", "fixture-tool", "--call", message], False),
                 ("npm", ["exec", "--", "fixture-tool", "--call", message], False),
@@ -3491,6 +3496,26 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     else:
                         self.assertEqual(report["items"], [])
                     self.assertEqual(config.read_bytes(), raw)
+
+    def test_npm_global_options_preserve_exec_script_dependencies(self):
+        config = self.home / "mcp.json"
+        for args, expected in (
+            (["--yes", "exec", str(self.launcher)], True),
+            (["--silent", "exec", "--", str(self.launcher)], True),
+            (["--prefix", str(self.home), "-y", "x", str(self.launcher)], True),
+            (["-p", "exec", "--", str(self.cli)], False),
+            (["--yes", "exec", "--", str(self.cli), str(self.launcher)], False),
+            (["--silent", "view", str(self.launcher)], False),
+        ):
+            with self.subTest(args=args):
+                raw = self._write(config, {"mcpServers": {"selected": {"command": "npm", "args": args}}})
+                view = render_candidates(inspect_retirement(selections=self._select(config)), purpose="reset")
+                self.assertEqual(view["stop"], expected)
+                self.assertEqual(view["candidates"], [])
+                if expected:
+                    item, = view["blocked"]
+                    self.assertEqual(item["launcher"]["path"], str(self.launcher))
+                self.assertEqual(config.read_bytes(), raw)
 
     def test_omp_shell_cwd_and_unknown_operands_block_launcher_withdrawal(self):
         from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear

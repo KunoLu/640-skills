@@ -2637,19 +2637,38 @@ def _npm_call_option(arg: str) -> bool:
 
 
 def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | None]:
-    if npm and (first := next(args, "")) not in _NPM_EXEC_COMMANDS:
-        if first.startswith("-"):
-            # Global options may precede exec; an opaque call is not a path.
-            call, executable = _npm_call_option(first), False
-            for arg in args:
-                if arg == "--":
-                    break
-                call |= _npm_call_option(arg)
-                executable |= arg in _NPM_EXEC_COMMANDS
-                if call and executable:
+    if npm:
+        packages: list[str | None] = []
+        opaque_call = False
+        for arg in args:
+            if arg in _NPM_EXEC_COMMANDS:
+                break
+            if arg == "--":
+                if next(args, None) is not None:
                     yield None
-                    break
-        return
+                return
+            if not arg.startswith("-"):
+                return  # A different npm subcommand; its arguments are not exec operands.
+            option, equals, value = arg.partition("=")
+            if option == "--package":
+                packages.append((value if equals else next(args, "")) or None)
+            elif _npm_call_option(arg):
+                opaque_call = True
+                if not equals:
+                    next(args, None)
+            elif option in {"--prefix", "--cache", "--registry", "--userconfig", "--loglevel"}:
+                if not equals:
+                    next(args, None)
+            elif not equals and option not in _NPX_SWITCHES and option not in {"-p", "--parseable"}:
+                # Without the option's arity the executable boundary is unknown.
+                yield None
+                return
+        else:
+            return
+        if opaque_call:
+            yield None
+            return
+        yield from packages
     operand = False
     maybe_value = False
     for arg in args:
@@ -2671,7 +2690,8 @@ def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | No
             maybe_value = False
             continue
         option, equals, value = arg.partition("=")
-        if not operand and option in {"--package", "-p"}:
+        # npx -p selects a package; npm -p is the boolean parseable option.
+        if not operand and (option == "--package" or not npm and option == "-p"):
             yield value if equals else next(args, "")
             maybe_value = False
         elif not npm:
