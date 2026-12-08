@@ -62,7 +62,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Ordinary reset also rechecks selected registrations before publishing a bundled Skill over a withdrawn directory. A new dependency keeps the original directory in place; unrelated registrations do not block publication.
 - Caveman family replacement holds selected retirement locks through publication or rollback. Reset rechecks dependencies before replacing a member or removing one that has no successor.
 - Reset now checks selected registrations again before publishing required external Skills and before discarding withdrawn aliases. Refusals preserve the existing rollback and retained-path reporting.
-- Windows followup verification uses the same recorded observer as reconciliation when checking package custody. Changing verifier versions no longer changes the missing-custody decision.
+- Windows followup verification uses the same recorded observer as reconciliation when checking package custody. Changing verifier versions no longer changes the missing-custody decision. The backup must belong to the recorded deployment and resource, including for historical receipts.
 - PowerShell workflow forwarding rejects explicitly supplied installer-only options, including `-DryRun`, before invoking Onboard. `cleanup-legacy` still accepts its Skills directory override.
 - Retirement and host probes now refuse JavaScript inline evaluation they cannot inspect, and check preload and loader paths before treating a registration as independent.
 - Retirement and host probes inspect `npm exec` package and script operands even when global npm options precede the subcommand.

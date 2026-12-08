@@ -2547,6 +2547,8 @@ def _require_windows_deployment_custody(
     for target, row in _completed_package_replacements(payload, results):
         backup = row["backup_ref"]
         path = Path(backup["path"])
+        if path != vault / manifest["manifest_id"] / "deploy" / row["resource_id"]:
+            _fail("binding-violation", "the private package original is not this deployment's retained backup", 3)
         # Older receipts without native evidence retain their original claim.
         # If either custody holder exists, it is evidence to prove, not infer.
         if not custody_required and all(
@@ -2554,8 +2556,6 @@ def _require_windows_deployment_custody(
             for original in (replacement_custody_path(path), replacement_custody_path(path, local_target=target))
         ):
             continue
-        if path != vault / manifest["manifest_id"] / "deploy" / row["resource_id"]:
-            _fail("binding-violation", "the private package original is not this deployment's retained backup", 3)
         require_windows_replacement_custody(backup, private_root=vault, target=target)
 
 

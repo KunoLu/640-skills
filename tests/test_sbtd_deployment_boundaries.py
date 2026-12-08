@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -552,13 +553,13 @@ class DeploymentBoundaryTests(unittest.TestCase):
             current = runtime_versions()
             historical = {**current, "onboard": hashlib.sha256(b"historical runtime fixture").hexdigest()}
 
-            def accept(manifest_versions, observer_versions):
+            def accept(manifest_versions, observer_versions, *, result=row):
                 manifest = {"manifest_id": "batch", "payload": {
                     "tool_versions": manifest_versions, "backup_root": str(vault),
                     "followup": {}, "shared_operations": [operation],
                 }}
                 evidence = {"reconciliation": {"runtime_versions": observer_versions}}
-                deployment._require_windows_deployment_custody(manifest, {resource: row}, evidence)
+                deployment._require_windows_deployment_custody(manifest, {resource: result}, evidence)
 
             # Both holders absent: the original same-version observation required custody,
             # even on a newer verifier. A distinct observer keeps its historical exception.
@@ -577,6 +578,14 @@ class DeploymentBoundaryTests(unittest.TestCase):
             with self.assertRaises(contracts.ContractError) as incomplete:
                 accept(current, historical)
             self.assertEqual(incomplete.exception.code, "binding-violation")
+            # An identical backup from another batch is not this deployment's receipt.
+            other = vault / "other-batch" / "deploy" / resource
+            shutil.copytree(backup, other)
+            self.assertEqual(snapshot(other), before)
+            other_result = {**row, "backup_ref": {**row["backup_ref"], "path": str(other)}}
+            with self.assertRaisesRegex(contracts.ContractError, "not this deployment's retained backup") as mismatch:
+                accept(current, historical, result=other_result)
+            self.assertEqual(mismatch.exception.code, "binding-violation")
             self.assertFalse(proof.exists())
             saved.rename(proof)
             accept(historical, historical)
