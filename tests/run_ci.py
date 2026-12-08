@@ -36,6 +36,7 @@ BOUND_SCOPE_CASES = (
     "test_global_mcp_installation.GlobalRetirementTests.test_init_preserves_bundled_skill_edited_during_staging",
     "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_returns_edited_original_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_directory_before_publication",
+    "test_global_mcp_installation.GlobalRetirementTests.test_reset_preview_and_cutover_protect_execution_paths_not_data",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_skill_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_alias_before_disposal",
     "test_onboard_caveman_maintenance.CavemanMaintenanceTests.test_reset_caveman_failure_restores_only_attempt_owned_targets",

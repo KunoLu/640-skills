@@ -2199,20 +2199,11 @@ def _matching_launcher_path(paths: set[str], retiring: set[str]) -> bool:
     return False
 
 
-def _in_replacement(
-    launcher: str, paths: set[str], roots: Sequence[Path], *, withdrawn_link: Path | None = None,
-) -> bool:
+def _in_replacement(launcher: str, paths: set[str], roots: Sequence[Path]) -> bool:
     if not roots or not paths:
         return False
-    # An alias and its backing file can carry different, nonstandard names.
+    # Check the public spelling too: resolving a withdrawn entry cannot recover its old identity.
     lexical = os.path.normpath(launcher)
-    spelling = Path(launcher)
-    if paths == {lexical} and ".." not in spelling.parts and spelling.name.casefold() != _LAUNCHER_NAME.casefold():
-        if withdrawn_link is None:
-            return False
-        # This public name was a verified symlink before withdrawal. realpath()
-        # can no longer reveal that an ordinary filename used that alias.
-        roots = (withdrawn_link,)
     from sbtd_upgrade_paths import path_contains
 
     return any(path_contains(Path(path), root) for path in paths | {launcher, lexical} for root in roots)
@@ -2222,7 +2213,6 @@ def _launcher_token(
     values: Sequence[Any], retiring: set[str], *,
     cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
     observe_named: bool = False,
-    withdrawn_link: Path | None = None,
 ) -> str | None:
     missing = None
     observed = None
@@ -2234,8 +2224,9 @@ def _launcher_token(
             paths = _launcher_paths(path)
             if not paths:
                 continue
-            if _matching_launcher_path(paths, retiring) or _in_replacement(
-                path, paths, replacement_roots, withdrawn_link=withdrawn_link,
+            if _matching_launcher_path(paths, retiring) or (
+                (not isinstance(value, _WrapperArgument) or Path(path).name.casefold() == _LAUNCHER_NAME.casefold())
+                and _in_replacement(path, paths, replacement_roots)
             ):
                 return path
             if any(Path(Path(p).name) == Path(_LAUNCHER_NAME) for p in paths) or (
@@ -2250,14 +2241,11 @@ def _launcher_token(
 
 def _points_at_retiring(
     launcher: str, retiring: set[str], *, replacement_roots: Sequence[Path] = (),
-    withdrawn_link: Path | None = None,
 ) -> bool:
     if not retiring and not replacement_roots:
         return False
     paths = _launcher_paths(launcher)
-    return _matching_launcher_path(paths, retiring) or _in_replacement(
-        launcher, paths, replacement_roots, withdrawn_link=withdrawn_link,
-    )
+    return _matching_launcher_path(paths, retiring) or _in_replacement(launcher, paths, replacement_roots)
 
 
 def _omp_path(value: Any, environ: Mapping[str, str]) -> str | None:
@@ -2332,7 +2320,6 @@ def _omp_launch_args(args: Sequence[Any]) -> Iterator[str]:
 def _omp_dependency(
     entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *,
     inherited_codex: bool, replacement_roots: Sequence[Path], session_cwds: Sequence[Path], ignore_cwd: bool,
-    withdrawn_link: Path | None = None,
 ) -> tuple[str | None, bool]:
     """Resolve launch operands without loading environment files or running a shell."""
     if _mcp_remote(entry, omp_json=not inherited_codex):
@@ -2360,7 +2347,7 @@ def _omp_dependency(
             cwd = expanded
     return _codex_dependency(
         operands, retiring, {}, cwds=tuple(map(str, session_cwds)), cwd=cwd,
-        replacement_roots=replacement_roots, withdrawn_link=withdrawn_link,
+        replacement_roots=replacement_roots,
         # Standalone cleanup observes stored launchers without write authority.
         observe_named=not (retiring or replacement_roots),
     )
@@ -2398,6 +2385,10 @@ class _CwdRelativeOperand:
     """An execution path, not merely a candidate wrapper argument."""
 
     path: str
+
+
+class _WrapperArgument(str):
+    """An untyped wrapper argument, not a known executable or script operand."""
 
 
 _LaunchOperand = str | _CwdRelativeOperand | None
@@ -2716,7 +2707,7 @@ def _launch_operands(
                 return None
             if track_relative and (file_operand or os.path.basename(value) != value):
                 return _CwdRelativeOperand(value)
-        return value
+        return _WrapperArgument(value) if wrapper_argument else value
 
     yield at_cwd(command)
     name = _executable_name(command)
@@ -2825,6 +2816,8 @@ def _omp_launch_operands(
             yield operand
         elif expanded_path is not None and isinstance(operand, _CwdRelativeOperand):
             yield _CwdRelativeOperand(expanded_path)
+        elif expanded_path is not None and isinstance(operand, _WrapperArgument):
+            yield _WrapperArgument(expanded_path)
         else:
             yield expanded_path
 
@@ -2837,7 +2830,6 @@ def _codex_dependency(
     operands: Iterator[_LaunchOperand], retiring: set[str], context: Mapping[str, str], *,
     cwds: Sequence[str], replacement_roots: Sequence[Path], cwd: Any = None,
     observe_named: bool = False,
-    withdrawn_link: Path | None = None,
 ) -> tuple[str | None, bool]:
     if isinstance(cwd, str) and cwd:
         directory = _codex_path(cwd, context)
@@ -2866,10 +2858,9 @@ def _codex_dependency(
         ):
             unresolved = True
         if path is not None:
-            values.append(path)
+            values.append(_WrapperArgument(path) if isinstance(operand, _WrapperArgument) else path)
     return _launcher_token(
         values, retiring, cwds=cwds, replacement_roots=replacement_roots, observe_named=observe_named,
-        withdrawn_link=withdrawn_link,
     ), unresolved
 
 
@@ -2878,7 +2869,6 @@ def _watch(
     codex_cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
     codex_environ: Mapping[str, str] | None = None,
     observe_named: bool = False,
-    withdrawn_link: Path | None = None,
     mcp_slot: str | None = None, mcp_case_insensitive: bool = False,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     """Separate producer shapes from dependency observations; keep unknowns alongside path hits."""
@@ -2892,11 +2882,14 @@ def _watch(
         if launcher is not None:
             pointed.append((entry, launcher))
 
-    def require_independent_paths(paths: Sequence[str], link: Path) -> None:
-        # Ownership identifies the legacy launcher, not every executable the entry needs.
-        for path in paths:
-            if _in_replacement(path, _launcher_paths(path), (link,), withdrawn_link=link):
-                _fail("launcher-dependency", "a selected registration depends on the withdrawn Skill link")
+    def record_recognized(entry: str, launcher: str, executables: Sequence[str]) -> None:
+        recognized.append((entry, launcher))
+        # An unretired registration can also depend on an interpreter or CLI entry in the tree.
+        if replacement_roots and not _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots):
+            for path in executables:
+                if _in_replacement(path, _launcher_paths(path), replacement_roots):
+                    pointed.append((entry, path))
+                    break
 
     if role == "agents-fence":
         return recognized, pointed
@@ -2913,14 +2906,12 @@ def _watch(
                         if owned_command is not None and _managed_hook_group(group) else None
                     )
                     if binding and _HOOK_EVENTS[binding[-1]] == event:
-                        if withdrawn_link is not None:
-                            require_independent_paths(binding[1:-1], withdrawn_link)
-                        recognized.append((_hook_entry(event, command), binding[2]))
+                        _, python, launcher, _, node, cli, _ = binding
+                        record_recognized(_hook_entry(event, command), launcher, (python, node, cli))
                         continue
                     launcher, unresolved = _codex_dependency(
                         _codex_hook_operands(command, context), retiring, {},
                         cwds=codex_cwds, replacement_roots=replacement_roots, observe_named=observe_named,
-                        withdrawn_link=withdrawn_link,
                     )
                     if launcher is not None or unresolved:
                         entry = (
@@ -2947,10 +2938,9 @@ def _watch(
         plain = _plain(entry)
         launcher = _mcp_launcher(key, plain, omp=omp)
         if launcher:
-            if withdrawn_link is not None:
-                # Both recognized argv layouts have path-valued options after the launcher.
-                require_independent_paths((plain["command"], launcher, *plain["args"][5::2]), withdrawn_link)
-            recognized.append((key, launcher))
+            args = plain["args"]
+            runtime = (args[i + 1] for i in range(4, len(args) - 1, 2) if args[i] in {"--node", "--entry"})
+            record_recognized(key, launcher, (plain["command"], *runtime))
             continue
         if observation is not None:
             launcher = None
@@ -2966,11 +2956,10 @@ def _watch(
                 candidate, unknown = _omp_dependency(
                     plain, retiring, observation, inherited_codex=not omp, replacement_roots=replacement_roots,
                     session_cwds=cwds, ignore_cwd=ignore_cwd,
-                    withdrawn_link=withdrawn_link,
                 )
                 unresolved |= unknown
                 if candidate and _points_at_retiring(
-                    candidate, retiring, replacement_roots=replacement_roots, withdrawn_link=withdrawn_link,
+                    candidate, retiring, replacement_roots=replacement_roots,
                 ):
                     launcher = candidate
                     break
@@ -2991,7 +2980,6 @@ def _watch(
         launcher, unresolved = _codex_dependency(
             operands, retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
             replacement_roots=replacement_roots, observe_named=observe_named,
-            withdrawn_link=withdrawn_link,
         )
         record(key, launcher, unresolved)
     return recognized, pointed
@@ -3225,7 +3213,6 @@ def _classify_file(
     codex_environ: Mapping[str, str] | None = None,
     replacement_roots: Sequence[Path] = (),
     live_replacement: bool = False,
-    withdrawn_link: Path | None = None,
 ) -> list[dict[str, Any]]:
     mode = _mode(path)
     live = {"type": "file", "checksum": _sha(raw)}
@@ -3299,14 +3286,17 @@ def _classify_file(
         raw, role, retiring, observation=observation, codex_cwds=codex_cwds, replacement_roots=replacement_roots,
         codex_environ=codex_environ,
         observe_named=not (retiring or replacement_roots),
-        withdrawn_link=withdrawn_link,
     )
     shown = {entry: launcher for entry, launcher in recognized_live}
     shown.update({entry: launcher for entry, launcher in pointed})
     recognized_names = {entry for entry, _launcher in entries}
     recognized_names.update(entry for entry, _launcher in recognized_live)
     for entry, launcher in entries:
-        shown[entry] = launcher
+        if proven:
+            shown[entry] = launcher
+        else:
+            # A recognized shape alone must not hide its observed executable dependency.
+            shown.setdefault(entry, launcher)
     if role == "agents-fence" and (fence is not None or has_legacy_fence(raw)):
         shown.setdefault("graft-fence", "")
     if not shown:
@@ -3322,7 +3312,7 @@ def _classify_file(
     risks = (unresolved if live_replacement else set()) | unknown | {
         entry for entry, launcher in shown.items()
         if launcher and (
-            _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots, withdrawn_link=withdrawn_link)
+            _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
             or availability[entry] == "absent"
         )
     }
@@ -3375,7 +3365,7 @@ def _classify_file(
             {"type": "file", "checksum": _sha(file_safe)} if action == "edit" and file_safe is not None else None
         )
         if live_replacement and entry in unresolved and launcher is not None and not _points_at_retiring(
-            launcher, retiring, replacement_roots=replacement_roots, withdrawn_link=withdrawn_link,
+            launcher, retiring, replacement_roots=replacement_roots,
         ):
             # The withdrawal guard reads either a confirmed target or an unresolved risk, not an unrelated hit.
             launcher = None
@@ -3451,17 +3441,12 @@ def inspect_retirement(
     evidence: Sequence[Mapping[str, Any]] = (),
     allow_unavailable_toml: bool = False,
     launcher_was_live: bool = False,
-    withdrawn_link: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only report. A missing file is absent; a link is not.
 
     A withdrawal may carry forward risk observed before the launcher moved.
     """
     parsed = _selections(selections)
-    if withdrawn_link is not None and (
-        evidence or parsed["vault"] is not None or parsed["replacement_roots"] != [str(withdrawn_link)]
-    ):
-        _fail("invalid-argument", "a withdrawn link is only a read-only single-root observation")
     if not any(parsed[key] for key in ("configs", "projects", "retiring_launchers", "replacement_roots")) and not evidence:
         return _blank()
     vault = parsed["vault"]
@@ -3493,7 +3478,7 @@ def inspect_retirement(
                 retiring, errors, project_local=config["project_local"], observation=config["omp_observation"],
                 codex_cwds=config["codex_cwds"], replacement_roots=replacement_roots,
                 codex_environ=parsed["codex_environ"],
-                live_replacement=live_replacement, vault=vault, withdrawn_link=withdrawn_link,
+                live_replacement=live_replacement, vault=vault,
             ))
         except ContractError as error:
             if (

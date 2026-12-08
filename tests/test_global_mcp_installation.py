@@ -1466,6 +1466,63 @@ class GlobalRetirementTests(unittest.TestCase):
                     self.assertEqual(list(skills.glob(".sbtd-bundled-*")), [])
                     self.assertEqual(list(skills.glob(".sbtd-external-*")), [])
 
+    def test_reset_preview_and_cutover_protect_execution_paths_not_data(self):
+        import onboard
+
+        self.launcher.unlink()
+        target = self.skills / "sbtd-task"
+        target.mkdir()
+        worker = target / "worker.py"
+        worker.write_bytes(b"# inert selected script\n")
+        ordinary = self.home / "ordinary.py"
+        ordinary.write_bytes(b"# inert unrelated script\n")
+        identity = target.lstat()
+        flags = ("--global-skills-dir", str(self.skills), "--platform", "codex")
+
+        def register(command, args):
+            raw = f'[mcp_servers.selected]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n'.encode()
+            self.config.write_bytes(raw)
+            return raw
+
+        for command, args in ((str(worker), []), (sys.executable, [str(worker)]),
+                              ("node", ["--require", str(worker), str(ordinary)])):
+            with self.subTest(command=command, args=args):
+                raw = register(command, args)
+                code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
+                self.assertEqual(code, 2, preview)
+                self.assertTrue(preview["graftRetirement"]["blocked"])
+                self.assertEqual(self.config.read_bytes(), raw)
+                self.assertTrue(os.path.samestat(identity, target.lstat()))
+
+        register(sys.executable, [str(ordinary), str(worker)])
+        code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
+        self.assertEqual(code, 0, preview)
+        observed = onboard._ResetSkillCommit.require_observation_clear
+        edits = []
+
+        def save_after_withdrawal(commit, *paths, **options):
+            observed(commit, *paths, **options)
+            if paths == (target,) and not target.exists():
+                edits.append(register(sys.executable, [str(worker)]))
+
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", ["onboard.py", "reset", "--yes", "--json", *flags]),
+            patch.object(onboard._ResetSkillCommit, "require_observation_clear", save_after_withdrawal),
+            redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.main()
+        self.assertEqual(code, 3, output.getvalue())
+        self.assertEqual(edits, [self.config.read_bytes()])
+        self.assertTrue(os.path.samestat(identity, target.lstat()))
+        self.assertEqual(worker.read_bytes(), b"# inert selected script\n")
+
+        raw = register(str(self.home / "fixture-tool"), [str(worker)])
+        code, result = self.cli("reset", "--yes", "--platform", "codex")
+        self.assertEqual(code, 0, result)
+        self.assertFalse(worker.exists())
+        self.assertEqual(self.config.read_bytes(), raw)
+
     def test_withdrawn_link_checks_dependencies_of_recognized_registrations(self):
         from onboard_contracts import ContractError
         from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear

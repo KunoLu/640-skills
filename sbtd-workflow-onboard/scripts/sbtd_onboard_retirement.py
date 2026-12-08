@@ -471,23 +471,22 @@ def require_reset_launcher_dependencies_clear(
     # No evidence or project rules: this read cannot grant new write authority.
     roots = (target,)
     module = _retirement()
-    withdrawn = target if held is not None else None
     report = module.inspect_retirement(selections={
         "configs": [*explicit, *configs],
         "retiring_launchers": [str(target / path.relative_to(original)) for path in launchers],
         "replacement_roots": [str(target)],
         **_launch_context(host, home, environ),
-    }, withdrawn_link=withdrawn, launcher_was_live=held is not None and (
+    }, launcher_was_live=held is not None and (
         live_launcher or link is not None and module._presence(str(held / LEGACY_LAUNCHER_RELATIVE)) != "absent"
     ))
     if report["status"] == "blocked":
         raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")
     if any(
         item["at_risk"] if item["launcher"] is None else
-        module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots, withdrawn_link=withdrawn)
+        module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots)
         for item in report["items"]
     ):
-        raise ContractError("launcher-dependency", "a selected registration still depends on a legacy launcher in this Skill; preview reset again")
+        raise ContractError("launcher-dependency", "a selected registration depends on an executable in this Skill; update the registration and preview reset again")
     if link is not None:
         require_link()
 

@@ -108,6 +108,7 @@ For an rc.2 backup originally stored in a project, bind a custodian-selected pri
 For a combined reset and retirement, review `graftRetirement.extraDirectoryEffects` too. It lists installation, replacement and removal targets with their pre-reset states. If an external Skill appears or changes after preview, the old confirmation no longer authorizes reset.
 
 Before publishing a replacement external Skill or dropping its old alias, reset rechecks the selected host registrations. A new dependency stops the transaction; rollback does not overwrite an occupied name.
+Preview and publication use the same rule: a selected registration that executes a program, script or loader inside the directory prevents its replacement. An ordinary data argument under that directory does not. Update the registration or exclude the replacement before previewing again.
 
 Retirement runs before Skill installation. Keep `retirementResult` and its private plan, receipt and backups even if a later installation step fails.
 
