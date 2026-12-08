@@ -761,7 +761,7 @@ def _hardlinked_gitnexus_commands(candidate: Mapping[str, Any], path: Path) -> b
 
 def _vendor_codex_leaf_safe(
     path: Path, role: str, resource: Mapping[str, Any], resources: Mapping[str, Mapping[str, Any]],
-    root: Path, environ: Mapping[str, str],
+    root: Path, environ: Mapping[str, str], *, removed_hooks: set[tuple[str, str]] | None = None,
 ) -> bool:
     """The pinned vendor owns these direct transitions, never a registration by name."""
     if resource["before"]["type"] != "file" or resource["kind"] not in {"vendor-delete", "vendor-scrub"}:
@@ -825,6 +825,8 @@ def _vendor_codex_leaf_safe(
                             or not module._same_value(handler, {"type": "command", "command": command, "timeout": 15})
                         ):
                             return False
+                        if removed_hooks is not None:
+                            removed_hooks.add((module._hook_entry(event, command), str(root / script)))
                         found = True
                     elif resource["kind"] == "vendor-delete":
                         return False
@@ -1028,8 +1030,30 @@ def _launcher_in_cleanup(launcher: str, removals: Sequence[tuple[Path, str, bool
     return False
 
 
+def _vendor_removes_this_hook(
+    row: Mapping[str, Any], pending: Sequence[Mapping[str, Any]], environ: Mapping[str, str],
+) -> bool:
+    """The dependency is not preserved if the same vendor plan removes its exact handler."""
+    if row["role"] != "codex-hooks":
+        return False
+    for item in pending:
+        if item["kind"] != "trellis-uninstall":
+            continue
+        root = Path(item["root"])
+        hooks = root / ".codex/hooks.json"
+        if str(hooks) != row["path"]:
+            continue
+        resources = _vendor_resources(item)
+        leaf = resources.get(str(hooks))
+        removed: set[tuple[str, str]] = set()
+        if leaf and _vendor_codex_leaf_safe(hooks, "codex-hooks", leaf, resources, root, environ, removed_hooks=removed):
+            return (row["entry"], row["launcher"]["path"]) in removed
+    return False
+
+
 def _cleanup_removes_preserved_launcher(
     plan: Mapping[str, Any], removals: Sequence[tuple[Path, str, bool]], environ: Mapping[str, str],
+    pending: Sequence[Mapping[str, Any]],
 ) -> bool:
     from sbtd_launcher_retirement import live_launchers
     from sbtd_onboard_retirement import _launch_context, _observe_registrations
@@ -1069,7 +1093,8 @@ def _cleanup_removes_preserved_launcher(
         # A proven footprint intersection is checked even without a named launcher.
         if (names and report["status"] == "blocked") or any(
             (bool(names) and row["at_risk"]) if row["launcher"] is None
-            else row["launcher"]["presence"] != "absent" and _launcher_in_cleanup(row["launcher"]["path"], removals)
+            else (row["launcher"]["presence"] != "absent" and _launcher_in_cleanup(row["launcher"]["path"], removals)
+                  and not _vendor_removes_this_hook(row, pending, environ))
             for row in report["items"]
         ):
             return True
@@ -1106,7 +1131,7 @@ def _cleanup_retirement_conflict(
         for launcher, availability in _candidate_launchers(plan, candidate, original):
             if availability == "present" and _launcher_in_cleanup(launcher, removals):
                 return "rollback-launcher-overlap"
-    if _cleanup_removes_preserved_launcher(plan, removals, environ):
+    if _cleanup_removes_preserved_launcher(plan, removals, environ, pending):
         return "preserved-launcher-overlap"
     return None
 

@@ -2858,6 +2858,11 @@ def _codex_dependency(
         ):
             unresolved = True
         if path is not None:
+            # A bare command is resolved on PATH; only an explicit file operand
+            # is known to be relative to the launch directory.
+            if (not isinstance(operand, _CwdRelativeOperand) and not os.path.dirname(path)
+                    and path.casefold() != _LAUNCHER_NAME.casefold()):
+                continue
             values.append(_WrapperArgument(path) if isinstance(operand, _WrapperArgument) else path)
     return _launcher_token(
         values, retiring, cwds=cwds, replacement_roots=replacement_roots, observe_named=observe_named,
