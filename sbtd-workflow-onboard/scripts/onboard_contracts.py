@@ -2254,7 +2254,7 @@ def _check_envelope(value: Mapping[str, Any], kind: str) -> None:
     allowed = _ENVELOPE_PROJECT_STATUSES[(mode, phase)]
     severity = {"blocked": 1, "failed": 2}
     if (mode, phase) == ("migration", "verify"):
-        severity = {status: index for index, status in enumerate(reversed(_VERIFY_STATUS_PRIORITY))}
+        severity = {status: index for index, status in enumerate(reversed(_VERIFY_STATUS_PRIORITY), start=1)}
     envelope_severity = severity.get(value["status"], 0)
     for project in value["projects"]:
         if project["status"] not in allowed:
@@ -2265,7 +2265,7 @@ def _check_envelope(value: Mapping[str, Any], kind: str) -> None:
         if severity.get(project["status"], 0) > envelope_severity:
             _fail(
                 "semantic-violation",
-                "envelope status masks a failed or blocked project",
+                "envelope status masks a worse project outcome",
             )
 
     holder, artifact_key, doc_kind = _ENVELOPE_ARTIFACT[(mode, phase)]

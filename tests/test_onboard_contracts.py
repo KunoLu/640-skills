@@ -1343,6 +1343,17 @@ class EnvelopeTests(unittest.TestCase):
             with self.subTest(name=name):
                 contracts.validate_document(self.family[name], "recovery_envelope")
 
+    def test_verify_envelope_can_downgrade_but_not_mask_a_project(self) -> None:
+        envelope = copy.deepcopy(self.family["migration_envelope_verify"])
+        downgrade = {"status": "not-verified", "reason": "Observation unavailable", "nextStep": "Verify again."}
+        envelope.update(downgrade)
+        contracts.validate_document(envelope, "migration_envelope")
+        envelope["projects"][0].update(downgrade)
+        contracts.validate_document(envelope, "migration_envelope")
+        envelope.update(status="verified", reason="", nextStep="")
+        with self.assertRaisesRegex(ContractError, "masks a worse project outcome"):
+            contracts.validate_document(envelope, "migration_envelope")
+
     def test_blocked_envelope_has_honest_null_ids_and_empty_artifact(self) -> None:
         envelope = contracts.make_envelope(
             "migration",

@@ -336,7 +336,7 @@ class HistoricalVerificationContractTests(unittest.TestCase):
             "Do not write.", verification, identifiers,
         )
         self.assertEqual([row["status"] for row in envelope["projects"]], ["blocked", "not-verified"])
-        with self.assertRaisesRegex(contracts.ContractError, "masks a failed or blocked project"):
+        with self.assertRaisesRegex(contracts.ContractError, "masks a worse project outcome"):
             contracts.make_envelope(
                 "migration", "verify", "not-verified", summaries, "Observation unavailable",
                 "Do not write.", verification, identifiers,
