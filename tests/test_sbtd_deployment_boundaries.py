@@ -190,6 +190,49 @@ class DeploymentBoundaryTests(unittest.TestCase):
                 self.assertTrue(os.path.samestat(original, target.lstat()))
                 self.assertEqual(predecessor.read_bytes(), predecessor_raw)
 
+    def test_recorded_omp_agent_distinguishes_native_and_override_profiles(self):
+        from sbtd_omp_sources import active_omp_paths
+        from sbtd_upgrade_hosts import _require_static_omp_session
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            ambient = {"OMP_PROFILE": "current", "PI_PROFILE": "old", "PI_CONFIG_DIR": ".omp"}
+            for name in ("default", "Work", "work"):
+                with self.subTest(name=name):
+                    agent = home / "archive/profiles" / name / "agent"
+                    agent.mkdir(parents=True, exist_ok=True)
+                    primary = agent / "mcp.json"
+                    selected = deployment._recorded_omp_environment(primary, home, ambient)
+                    actual = active_omp_paths(home=home, environ=selected)
+                    self.assertEqual(actual["target"], primary)
+                    self.assertEqual(actual["profile"], name if name == "work" else None)
+                    archive = home / "archive"
+                    self.assertEqual(actual["config_root"], agent.parent if name == "work" else archive)
+                    dotenv = archive / ".env"
+                    dotenv.touch()
+                    with self.assertRaisesRegex(contracts.ContractError, "OMP dotenv"):
+                        _require_static_omp_session(primary, [], home, selected)
+                    dotenv.unlink()
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows drive semantics")
+    def test_recorded_omp_agent_on_another_drive_keeps_exact_override(self):
+        from sbtd_omp_sources import active_omp_paths
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            # Only the recorded directory is accessed. No second mounted drive is needed.
+            home = Path("C:/recorded-home" if base.drive.upper() != "C:" else "D:/recorded-home")
+            for relative in ("work/agent", "archive/profiles/work/agent"):
+                with self.subTest(relative=relative):
+                    agent = base / relative
+                    agent.mkdir(parents=True)
+                    primary = agent / "mcp.json"
+                    selected = deployment._recorded_omp_environment(primary, home, {"PI_CONFIG_DIR": ".historical"})
+                    actual = active_omp_paths(home=home, environ=selected)
+                    self.assertEqual(actual["target"], primary)
+                    self.assertIsNone(actual["profile"])
+                    self.assertEqual(actual["config_root"], home / ".historical")
+
     def test_followup_rechecks_recorded_omp_profile_and_selected_codex_hooks(self):
         _focused_installation_templates(self)
         with tempfile.TemporaryDirectory() as directory:

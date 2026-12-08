@@ -2451,6 +2451,31 @@ def _require_launcher_registrations_clear(
         _fail(*_LAUNCHER_DEPENDENCY)
 
 
+def _recorded_omp_environment(primary: Path, home: Path, environ: Mapping[str, str]) -> dict[str, str]:
+    """Reconstruct a recorded selection without treating an arbitrary directory as a profile."""
+    from sbtd_omp_sources import _checked_profile
+
+    agent = primary.parent
+    selected = {**environ, "OMP_PROFILE": "", "PI_PROFILE": "", "PI_CODING_AGENT_DIR": str(agent)}
+    # PI_CONFIG_DIR is relative to home. Only the exact agent override can
+    # select a directory on another Windows drive or UNC share.
+    if agent.drive.casefold() != home.drive.casefold() or agent.name.casefold() != "agent":
+        return selected
+    config_root = agent.parent
+    if config_root.parent.name.casefold() == "profiles":
+        try:
+            profile = _checked_profile(config_root.name)
+        except contracts.ContractError:
+            profile = None
+        if profile is not None and profile == config_root.name:
+            selected.update(OMP_PROFILE=profile, PI_CODING_AGENT_DIR="")
+        # Even an override with a non-profile name is not the default agent
+        # of the intermediate profiles/<name> directory.
+        config_root = config_root.parent.parent
+    selected["PI_CONFIG_DIR"] = os.path.relpath(config_root, home)
+    return selected
+
+
 def _require_followup_omp_profiles_clear(
     roots: Sequence[str], recorded: Sequence[Path], replacement_roots: Sequence[Path],
     *, home: Path, replacing_launcher: bool, launcher_was_live: bool,
@@ -2468,18 +2493,7 @@ def _require_followup_omp_profiles_clear(
             _canonical(primary)
             if any(same_file_entry(primary, selected) for selected, _ in profiles):
                 continue
-            # rc.2 recorded the mirror path, not its shell selection. Derive
-            # only a conventional config root or an exact agent override.
-            parts = primary.parts
-            native = len(parts) >= 5 and parts[-4].casefold() == "profiles" and parts[-2].casefold() == "agent"
-            profile = parts[-3] if native else ""
-            environ = {
-                **os.environ, "OMP_PROFILE": profile, "PI_PROFILE": "",
-                "PI_CODING_AGENT_DIR": "" if native else str(primary.parent),
-            }
-            if native or primary.parent.name.casefold() == "agent":
-                config_root = primary.parents[3] if native else primary.parent.parent
-                environ["PI_CONFIG_DIR"] = os.path.relpath(config_root, home)
+            environ = _recorded_omp_environment(primary, home, os.environ)
             selected = active_omp_paths(home=home, environ=environ)["target"]
             assert isinstance(selected, Path)
             if not same_file_entry(primary, selected):
