@@ -569,6 +569,34 @@ class InstallerBoundaryTests(unittest.TestCase):
     def test_powershell_omp_menu_creates_first_run_rules(self):
         self.omp_first_run_rules(powershell=True)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX dotfiles link")
+    def test_omp_first_run_with_linked_codex_rules_preserves_referent(self):
+        run, home, _ = self.wrapper(powershell=False)
+        backing = home / "dotfiles-rules.md"
+        original = b"Operator dotfiles.\n"
+        backing.write_bytes(original)
+        rules = home / ".codex/AGENTS.md"
+        rules.parent.mkdir(exist_ok=True)
+        rules.symlink_to(backing)
+        completed = run("oh-my-pi", user_input="1,2\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertEqual(backing.read_bytes(), original)
+        installed = home / ".omp/agent"
+        self.assertEqual((installed / "AGENTS.md").read_bytes(), (installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md").read_bytes())
+        self.assertEqual(set(json.loads((installed / "mcp.json").read_bytes())["mcpServers"]), {"chrome-devtools", "playwright"})
+
+    @unittest.skipUnless(os.name == "posix", "case-insensitive POSIX path alias")
+    def test_omp_first_run_binds_skills_under_case_alias_of_home(self):
+        run, home, _ = self.wrapper(powershell=False)
+        alias = home.with_name(home.name.swapcase())
+        if not alias.exists() or not alias.samefile(home) or str(alias) == str(home):
+            self.skipTest("requires a case-insensitive fixture volume")
+        selected = alias / ".omp/skills"
+        result = run("oh-my-pi", global_skills_dir=selected, user_input="1,2\nn\n")
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertTrue((home / ".omp/skills/sbtd-task/SKILL.md").is_file())
+        self.assertEqual(set(json.loads((home / ".omp/agent/mcp.json").read_bytes())["mcpServers"]), {"chrome-devtools", "playwright"})
+
     def omp_first_run_optional_skills_after_mcp(self, *, powershell, change_root):
         run, home, _ = self.wrapper(powershell=powershell)
         root = home / ".omp/skills"

@@ -142,14 +142,31 @@ class RulesMirrorPlan:
                 self.identities[len(parent.parts) - 1] = identity
                 break
 
+    def _approved_identities(self, paths: Sequence[Path]) -> list[list[int] | None]:
+        approved = dict(zip(reversed(Path(self.physical).parents), self.identities[:-1], strict=True))
+        approved.update(self._setup_directories)
+
+        def approved_identity(path: Path) -> list[int] | None:
+            if path in approved:
+                return approved[path]
+            # An alias can reuse only an inode already held for this setup.
+            from sbtd_upgrade_paths import alias_spelling
+
+            spelling = alias_spelling(path)
+            for bound, expected in approved.items():
+                if expected is not None and spelling == alias_spelling(bound):
+                    if _identity(_lstat(path), directory=True) == expected:
+                        return expected
+            return None
+
+        return [approved_identity(path) for path in paths]
+
     def bind_setup_skills(self) -> None:
         root = Path(self.skills_root)
         if not self.covers_setup_target(root):
             return
         # The setup writer can attest only directories it already pinned.
-        approved = dict(zip(reversed(Path(self.physical).parents), self.identities[:-1], strict=True))
-        approved.update(self._setup_directories)
-        identities = [approved.get(path) for path in (*reversed(root.parents), root)]
+        identities = self._approved_identities((*reversed(root.parents), root))
         if any(identity is None for identity in identities):
             raise RulesScopeChanged
         self.skills_identities = identities
@@ -168,24 +185,9 @@ class RulesMirrorPlan:
         """Publish a fresh first-run target into its bound parent, never a replacement."""
         if not self.covers_setup_target(target):
             raise RulesScopeChanged
-        mcp = Path(self.physical)
-        approved = dict(zip(reversed(mcp.parents), self.identities[:-1], strict=True))
-        approved.update(self._setup_directories)
         parents = tuple(reversed(target.parents))
         published = False
 
-        def approved_identity(path: Path) -> list[int] | None:
-            if path in approved:
-                return approved[path]
-            # An alias can reuse only an inode already held for this setup.
-            from sbtd_upgrade_paths import alias_spelling
-
-            spelling = alias_spelling(path)
-            for bound, expected in approved.items():
-                if expected is not None and spelling == alias_spelling(bound):
-                    if _identity(_lstat(path), directory=True) == expected:
-                        return expected
-            return None
 
         def require_parents() -> None:
             self.require_current()
@@ -198,7 +200,7 @@ class RulesMirrorPlan:
         try:
             self.require_current()
             with ExitStack() as stack:
-                descriptors, identities = _pin_parent(target, [approved_identity(path) for path in parents], stack)
+                descriptors, identities = _pin_parent(target, self._approved_identities(parents), stack)
                 for path, identity in zip(parents, identities, strict=True):
                     if len(path.parts) >= len(self._setup_root.parts):
                         self._record_setup_directory(path, identity)

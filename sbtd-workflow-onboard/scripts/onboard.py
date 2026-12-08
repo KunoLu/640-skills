@@ -8356,9 +8356,10 @@ def _installer_mcp_preflight(
         if omp and scope_only and _lstat(target.parent.parent) is None:
             sibling = _installer_mirror_target(physical_target)
             if sibling is not None:
-                agents = _installer_global_agents(operations).resolve()
+                agents = _installer_global_agents(operations)
+                physical_agents = agents.resolve()
                 # Setup already creates a coalesced global target itself.
-                if not (path_contains(sibling, agents) and path_contains(agents, sibling)):
+                if not (path_contains(sibling, physical_agents) and path_contains(physical_agents, sibling)):
                     identity = destination_identity(physical_target)
                     if identity[-3:] != [None, None, None] or _lstat(sibling) is not None:
                         raise RulesScopeChanged

@@ -103,6 +103,8 @@ POSIX_CUTOVER_CASES = (
 )
 
 MACOS_CASES = (
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_binds_skills_under_case_alias_of_home",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_with_linked_codex_rules_preserves_referent",
     "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
     "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_darwin_upgrade_rechecks_backup_and_intent_at_native_cutover",
     "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_direct_cleanup_retains_intact_native_tree_on_late_original_loss",
