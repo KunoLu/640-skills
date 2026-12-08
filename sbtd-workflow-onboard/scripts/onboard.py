@@ -4550,7 +4550,7 @@ def _commit_external_skills(
     def require_publication_clear(target: Path) -> None:
         if reset is None:
             return
-        reset.require_observation_clear(target)
+        reset.require_observation_clear(target, destructive_setup=target in moved)
         if original := moved.get(target):
             held, expected, identity = original
             in_rollback = held.parent == rollback
@@ -6471,7 +6471,7 @@ def _install_caveman_payload_staged(
                     target = global_skills_dir / source.name
                     _require_caveman_entry_state(source, expected)
                     if reset is not None:
-                        reset.require_observation_clear(target)
+                        reset.require_observation_clear(target, destructive_setup=target in moved)
                         if target in moved:
                             held, before = moved[target]
                             _require_caveman_entry_state(held, before)
@@ -6487,7 +6487,7 @@ def _install_caveman_payload_staged(
             if reset is not None:
                 for target, (held, before) in moved.items():
                     if target not in published:
-                        reset.require_observation_clear(target)
+                        reset.require_observation_clear(target, destructive_setup=True)
                         _require_caveman_entry_state(held, before)
                         reset.check_registrations(target, held, None)
         except (ContractError, OSError, ExternalCleanupError, _ResetSkillStateChanged) as exc:

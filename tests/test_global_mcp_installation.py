@@ -1466,6 +1466,43 @@ class GlobalRetirementTests(unittest.TestCase):
                     self.assertEqual(list(skills.glob(".sbtd-bundled-*")), [])
                     self.assertEqual(list(skills.glob(".sbtd-external-*")), [])
 
+    def test_omp_reset_restores_external_original_if_dotenv_appears_after_withdrawal(self):
+        import onboard
+
+        self.launcher.unlink()
+        observe = onboard._ResetSkillCommit.require_observation_clear
+        for name in ("i-have-adhd", "diagnose"):
+            with self.subTest(name=name):
+                skills = self.root / f"skills-{name}"
+                target = skills / name
+                target.mkdir(parents=True)
+                original = f"---\nname: {name}\n---\noriginal\n".encode()
+                (target / "SKILL.md").write_bytes(original)
+                identity = target.lstat()
+                dotenv = self.home / ".env"
+
+                def change_scope(commit, *paths, **options):
+                    if paths == (target,) and not target.exists():
+                        dotenv.touch(exist_ok=False)
+                    observe(commit, *paths, **options)
+
+                argv = ["onboard.py", "reset", "--platform", "omp", "--yes", "--json", "--global-skills-dir", str(skills)]
+                with (
+                    patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv),
+                    patch.object(onboard._ResetSkillCommit, "require_observation_clear", change_scope),
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+                ):
+                    code = onboard.main()
+                self.assertEqual(code, 4, output.getvalue())
+                result = json.loads(output.getvalue())["requiredExternalInstall"]
+                self.assertIn("OMP dotenv", json.dumps(result))
+                self.assertEqual(result["transaction"]["status"], "rolled-back")
+                self.assertTrue(os.path.samestat(identity, target.lstat()))
+                self.assertEqual((target / "SKILL.md").read_bytes(), original)
+                self.assertFalse((skills / "diagnosing-bugs").exists())
+                self.assertTrue(dotenv.is_file())
+                dotenv.unlink()
+
     def test_reset_preview_and_cutover_protect_execution_paths_not_data(self):
         import onboard
 

@@ -39,6 +39,7 @@ BOUND_SCOPE_CASES = (
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_preview_and_cutover_protect_execution_paths_not_data",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_skill_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_alias_before_disposal",
+    "test_global_mcp_installation.GlobalRetirementTests.test_omp_reset_restores_external_original_if_dotenv_appears_after_withdrawal",
     "test_onboard_caveman_maintenance.CavemanMaintenanceTests.test_reset_caveman_failure_restores_only_attempt_owned_targets",
     "test_global_mcp_installation.GlobalRetirementTests.test_ordinary_reset_rechecks_withdrawn_skill_link_before_publication",
     "test_sbtd_handoff.HandoffTests.test_private_handoff_requires_both_git_views",

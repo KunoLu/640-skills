@@ -1025,7 +1025,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
         copy_entry = module.copy_caveman_entry
         for failure in (
             "copy", "publish", "concurrent-edit", "concurrent-delete", "new-occupant", "held-child-edit",
-            "registered-replacement", "registered-removal",
+            "registered-replacement", "registered-removal", "dotenv-replacement", "dotenv-removal",
         ):
             with self.subTest(failure=failure):
                 root = self.root / failure
@@ -1041,6 +1041,15 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 concurrent = b"concurrent Caveman rules\n"
                 new_sibling = skills / "cavecrew-local" / "SKILL.md"
                 registration = failure.startswith("registered-")
+                dotenv = failure.startswith("dotenv-")
+                guarded = core if failure == "dotenv-replacement" else skills / "cavecrew-retired"
+                observe = module._ResetSkillCommit.require_observation_clear
+
+                def change_scope(commit, *paths, **options):
+                    if dotenv and paths == (guarded,) and not guarded.exists():
+                        (root / ".env").touch(exist_ok=False)
+                    observe(commit, *paths, **options)
+
                 config = root / ".codex" / "config.toml"
                 dependency = (core if failure == "registered-replacement" else skills / "cavecrew-retired") / "worker.py"
                 selected = f'[mcp_servers.local]\ncommand = {json.dumps(sys.executable)}\nargs = [{json.dumps(str(dependency))}]\n'
@@ -1054,7 +1063,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
 
                 def publish_with_failure(source: Path, destination: Path) -> None:
                     nonlocal held_core
-                    if not registration and destination == core and source.parent.name.startswith(".sbtd-caveman-payload-"):
+                    if not (registration or dotenv) and destination == core and source.parent.name.startswith(".sbtd-caveman-payload-"):
                         self.assertEqual(edited.read_bytes(), CURRENT_CAVECREW)
                         if failure == "concurrent-edit":
                             edited.write_bytes(concurrent)
@@ -1077,7 +1086,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
 
                 args = module.build_parser().parse_args([
                     "reset", "--global-skills-dir", str(skills), "--yes", "--json",
-                    *(("--platform", "codex") if registration else ()),
+                    *(("--platform", "omp") if dotenv else ("--platform", "codex") if registration else ()),
                 ])
                 stdout = io.StringIO()
                 environment = {
@@ -1093,6 +1102,7 @@ class CavemanMaintenanceTests(unittest.TestCase):
                     mock.patch.object(module, "install_required_external_skills", return_value=None),
                     mock.patch.object(module, "clone_repo_at_revision", side_effect=self.fake_clone_from(source_repo)),
                     mock.patch.object(module, "copy_caveman_entry", side_effect=copy_with_failure),
+                    mock.patch.object(module._ResetSkillCommit, "require_observation_clear", change_scope),
                     mock.patch("sbtd_migration_files.rename_directory_exclusive", side_effect=publish_with_failure),
                     contextlib.redirect_stdout(stdout),
                 ):
@@ -1105,6 +1115,9 @@ class CavemanMaintenanceTests(unittest.TestCase):
                 if registration:
                     self.assertEqual(config.read_text(encoding="utf-8"), selected)
                     self.assertIn("selected registration", maintenance["error"])
+                elif dotenv:
+                    self.assertIn("OMP dotenv", maintenance["error"])
+                    self.assertTrue((root / ".env").is_file())
                 else:
                     self.assertIn("fixture copy failed" if failure == "copy" else "fixture publication failed", maintenance["error"])
                 self.assertEqual(
