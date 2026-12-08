@@ -2208,8 +2208,7 @@ def save_deployment_evidence(
         _check_deployment_source_backups(manifest, projects)
         origin = _check_deployment_apply_originals(manifest, applied_results, project_roots=project_roots)
         _check_stage_backups({"deploy": checked_results})
-    _check_project_smoke_eligibility(payload, applied_results, projects=projects)
-    if provenance or succeeded:
+        _check_project_smoke_eligibility(payload, applied_results, projects=projects)
         for operation in contracts._manifest_operations(payload):
             if operation["phase"] != "deploy":
                 continue
@@ -2234,8 +2233,9 @@ def save_deployment_evidence(
         )
     for reference in provenance:
         _check_reference(reference)
-    for reference in _no_touch_references_for_projects(context, project_roots):
-        _check_reference(reference)
+    if provenance or succeeded:
+        for reference in _no_touch_references_for_projects(context, project_roots):
+            _check_reference(reference)
     with _lock_followup_retirement(payload):
         predecessor_refs = _refresh_followup_retirement(manifest)
         _require_followup_retirement_open(payload)

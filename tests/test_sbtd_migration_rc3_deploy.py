@@ -1418,6 +1418,64 @@ class Rc3DeployCutoverTests(unittest.TestCase):
             self.assertEqual(journal.read_bytes(), changed)
             self.assertEqual({path: snapshot(path) for path in before}, before)
 
+    def test_all_failed_smokes_keep_deployment_ledger_unless_inputs_changed(self):
+        from onboard import GLOBAL_AGENTS_TEMPLATE, PROJECT_AGENTS_TEMPLATE
+        from tests.test_sbtd_followup_batch import _focused_installation_templates
+
+        _focused_installation_templates(self)
+        for change in ("retained-tree", "ignore", "missing-rules", "no-touch", "manifest", "apply"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                batch = _Batch(Path(directory).resolve())
+                if change == "no-touch":
+                    _align_existing_agents(batch.root, PROJECT_AGENTS_TEMPLATE.read_bytes())
+                shared = batch.codex / "AGENTS.md"
+                shared.parent.mkdir(exist_ok=True)
+                shared.write_bytes(GLOBAL_AGENTS_TEMPLATE.read_bytes())
+                original = snapshot(shared)
+                output = batch.evidence / "deployment.json"
+                with mock.patch.dict(os.environ, batch.environment):
+                    manifest = batch.plan(deployment_mode="init", deployment_platform="codex")
+                    manifest_path, apply_path = batch.apply(manifest, "plan")
+                    context = batch.load(manifest_path, apply_path, output)
+
+                    def fail_smoke(root, *args, **kwargs):
+                        if change == "missing-rules":
+                            batch.agents.unlink()
+                        elif change in {"manifest", "apply"}:
+                            path = manifest_path if change == "manifest" else apply_path
+                            path.write_bytes(path.read_bytes() + b"\n")
+                        else:
+                            path = {
+                                "retained-tree": root / ".trellis/workspace/dev01/journal-1.md",
+                                "ignore": root / ".gitignore", "no-touch": batch.agents,
+                            }[change]
+                            path.write_bytes(b"Operator edit.\n")
+                        raise OSError("project smoke failed")
+
+                    with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=fail_smoke):
+                        deployed, code = execute_migration_deployment(context)
+                self.assertEqual((code, deployed["status"]), (5, "failed"), deployed)
+                targets = {op["resource_id"]: Path(op["target"]) for op in manifest["payload"]["shared_operations"]}
+                self.assertTrue(any(
+                    row["status"] == "succeeded" and row["before"] != row["after"]
+                    and row["resource_id"] in targets and snapshot(targets[row["resource_id"]]) == row["after"]
+                    for row in deployed["operationResults"]
+                ))
+                if change in {"manifest", "apply"}:
+                    self.assertIsNone(deployed["deploymentEvidence"])
+                    self.assertFalse(output.exists())
+                    continue
+                saved = load_document(output.read_bytes(), "deployment_evidence")
+                self.assertEqual(deployed["deploymentEvidence"]["evidence"], saved)
+                project, = saved["payload"]["projects"]
+                self.assertEqual((project["status"], project["report_refs"]), ("failed", []))
+                ledger = _result_index(saved)
+                self.assertEqual(ledger, {row["resource_id"]: row for row in deployed["operationResults"]})
+                operation, = [op for op in manifest["payload"]["shared_operations"] if op["target"] == str(shared)]
+                row = ledger[operation["resource_id"]]
+                self.assertEqual((row["before"], row["after"]), (original, snapshot(shared)))
+                self.assertEqual(snapshot(Path(row["backup_ref"]["path"])), original)
+
     def test_partial_deployment_keeps_independent_success_without_waiving_shared_checks(self):
         from sbtd_deployment import run_completed_smokes
         from sbtd_deployment_smoke import run_project_smoke
