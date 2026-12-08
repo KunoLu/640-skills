@@ -91,6 +91,8 @@ These are **natural-language requests to your agent**, not new CLI commands. Rep
 | Retire detected legacy assets | `cleanup-legacy` | Display actual candidates, then obtain separate execution consent |
 | Restore an authorized batch | `recovery` | Plan and confirm restoration from trusted batch evidence; not a general undo command |
 
+PowerShell `-DryRun` is an installer option, not a preview of a forwarded workflow. `-WorkflowMode` rejects it before dispatch; use the workflow's `--phase plan` to review its proposed effects.
+
 <a id="graft-retirement"></a>
 <details>
 <summary><strong>Existing projects: removing Graft is a breaking change</strong></summary>

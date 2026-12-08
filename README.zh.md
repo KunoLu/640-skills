@@ -91,6 +91,8 @@ python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.t
 | 退役已检测旧资产 | `cleanup-legacy` | 展示实际候选，再单独确认执行 |
 | 恢复已授权批次 | `recovery` | 根据可信批次证据计划并确认恢复，不是通用撤销命令 |
 
+PowerShell 的 `-DryRun` 不是工作流预览。与 `-WorkflowMode` 同用时会在转发前拒绝；要审阅拟执行的操作，请使用对应工作流的 `--phase plan`。
+
 <a id="graft-retirement"></a>
 <details>
 <summary><strong>旧项目：移除 Graft 是不兼容改动（breaking change）</strong></summary>

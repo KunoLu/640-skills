@@ -1080,6 +1080,8 @@ python scripts/onboard.py upgrade --phase verify \
 
 Bash 入口为 `bash install.sh upgrade ...`，PowerShell 为 `./install.ps1 -WorkflowMode upgrade ...`；工作流参数直接转发，不运行普通 onboarding。恢复也由两入口转发。
 
+PowerShell 的 `-DryRun` 只适用于普通安装。与 `-WorkflowMode` 同时使用时，安装器会在转发前拒绝。预览请使用工作流自己的 `--phase plan`；`-GlobalSkillsDir` 只可转发给 `cleanup-legacy`。
+
 ### 独立恢复与旧资产退出
 
 ```bash

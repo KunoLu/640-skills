@@ -81,6 +81,8 @@ Options:
   -WorkflowMode <migration|recovery|cleanup-legacy|upgrade>
       Forward directly to scripts/onboard.py without onboarding. Remaining
       arguments are passed through unchanged, except --source-root.
+      Installer options such as -DryRun are rejected, not applied to the
+      forwarded command. -GlobalSkillsDir is supported only for cleanup-legacy.
       PowerShell-bound --yes and --help are forwarded explicitly; the `--`
       end-of-options marker is not supported on this forwarding path.
 "@
@@ -1094,6 +1096,18 @@ function Final-Checks {
 }
 
 if ($WorkflowMode) {
+  # Check here: inside Invoke-WorkflowMode, PSBoundParameters belongs to the function.
+  foreach ($name in @("Platform", "ProjectsRoot", "InitProjects", "Action", "SkipProjectAgents",
+                      "GlobalAgentsPath", "NoMcp", "DryRun", "NoColor")) {
+    if ($PSBoundParameters.ContainsKey($name)) {
+      Stop-WithMessage "-$name is an installer option and cannot be used with -WorkflowMode."
+    }
+  }
+  if ($PSBoundParameters.ContainsKey("GlobalSkillsDir")) {
+    if ($WorkflowMode -ne "cleanup-legacy" -or [string]::IsNullOrWhiteSpace($GlobalSkillsDir)) {
+      Stop-WithMessage "-GlobalSkillsDir requires cleanup-legacy and a nonempty directory in workflow mode."
+    }
+  }
   Invoke-WorkflowMode
 }
 if ($WorkflowArgs.Count -gt 0) {

@@ -2350,6 +2350,31 @@ exit $LASTEXITCODE
         self.assertFalse((self.project_root / "AGENTS.md").exists())
         self.assertFalse((self.project_root / ".gitignore").exists())
 
+    def test_powershell_workflow_rejects_bound_installer_options_before_dispatch(self) -> None:
+        powershell = self.powershell_fake_onboard_environment()
+        cases = (
+            ("cleanup-legacy", "-DryRun"), ("migration", "-DryRun"), ("recovery", "-DryRun"),
+            ("upgrade", "-DryRun"), ("migration", "-DryRun:$false"), ("migration", "-Platform", "codex"),
+            ("recovery", "-ProjectsRoot", str(self.project_root)), ("upgrade", "-InitProjects", str(self.project_root)),
+            ("cleanup-legacy", "-Action", "reset"), ("migration", "-SkipProjectAgents"),
+            ("recovery", "-GlobalAgentsPath", str(self.root / "rules")), ("upgrade", "-NoMcp"),
+            ("cleanup-legacy", "-NoColor"), ("migration", "-GlobalSkillsDir", str(self.root / "skills")),
+        )
+        for mode, *options in cases:
+            with self.subTest(mode=mode, options=options):
+                result = self.run_workflow_mode(mode, *options, "--phase", "apply", powershell=powershell)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(options[0].split(":")[0], result.stderr)
+                self.assertFalse(self.capability_log_path.exists())
+                self.assertFalse(self.log_path.exists())
+
+        skills = str(self.root / "skills")
+        result = self.run_workflow_mode("cleanup-legacy", "-GlobalSkillsDir", skills, "--phase", "plan",
+                                        powershell=powershell)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.modes(), ["cleanup-legacy"])
+        self.assertIn(f"--global-skills-dir {skills}", self.invocation_args()[-1])
+
     def test_powershell_workflow_mode_forwards_without_onboarding(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
         completed = subprocess.run(
