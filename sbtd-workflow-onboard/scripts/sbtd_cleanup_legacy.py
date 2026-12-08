@@ -980,7 +980,7 @@ def _unproven_mcp_removal(
             if toml:
                 if not module._mcp_remote(server, omp_json=False):
                     launcher, unknown = module._codex_dependency(
-                        module._launch_operands([server.get("command"), *server.get("args", [])], wrapper_args=True),
+                        module._codex_mcp_operands(server, launch_environ),
                         set(), launch_environ, cwds=codex_cwds, cwd=server.get("cwd"),
                         replacement_roots=(), observe_named=True,
                     )

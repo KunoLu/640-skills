@@ -2692,13 +2692,16 @@ def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | No
 def _launch_operands(
     argv: Sequence[Any], *, wrapper_args: bool = False, depth: int = 0, uncertain_cwd: bool = False,
     shell_environ: Mapping[str, str] | None = None,
+    direct_environ: Mapping[str, str] | None = None,
 ) -> Iterator[_LaunchOperand]:
     if not argv or not isinstance(command := argv[0], str) or not command:
         return
+    operand_environ = shell_environ if direct_environ is None else direct_environ
+
 
     def at_cwd(value: str, *, file_operand: bool = False, wrapper_argument: bool = False) -> _LaunchOperand:
-        if shell_environ is not None:
-            if (resolved := _codex_path(value, shell_environ)) is None:
+        if operand_environ is not None:
+            if (resolved := _codex_path(value, operand_environ)) is None:
                 return None
             value = resolved
         track_relative = wrapper_args and not wrapper_argument
@@ -2742,7 +2745,7 @@ def _launch_operands(
             if depth < 4 and not arg.startswith("-"):
                 yield from _launch_operands(
                     (arg, *args), wrapper_args=wrapper_args, depth=depth + 1, uncertain_cwd=uncertain_cwd,
-                    shell_environ=wrapped_environ,
+                    shell_environ=wrapped_environ, direct_environ=direct_environ,
                 )
             else:
                 yield None
@@ -2824,6 +2827,16 @@ def _omp_launch_operands(
 
 def _codex_hook_operands(command: str, environ: Mapping[str, str]) -> Iterator[_LaunchOperand]:
     yield from _shell_operands(command, cmd=os.name == "nt", wrapper_args=True, shell_environ=environ)
+
+
+def _codex_mcp_operands(entry: Mapping[str, Any], context: Mapping[str, str]) -> Iterator[_LaunchOperand]:
+    # Codex resolves direct paths in its own account. A child shell expands
+    # its body in the process environment, including explicit server overrides.
+    args = entry.get("args")
+    return _launch_operands(
+        [entry.get("command"), *(args if isinstance(args, list) else ())], wrapper_args=True,
+        direct_environ=context, shell_environ=_mcp_home_paths(entry.get("env"), context),
+    )
 
 
 def _codex_dependency(
@@ -2976,12 +2989,12 @@ def _watch(
                 continue
         if omp and _mcp_remote(plain, omp_json=True):
             continue
-        args = plain.get("args")
-        argv = [plain.get("command"), *(args if isinstance(args, list) else ())]
-        operands = (
-            _omp_launch_operands(argv, {}, wrapper_args=True, shell_environ=_mcp_home_paths(plain.get("env"), {}))
-            if omp else _launch_operands(argv, wrapper_args=True)
-        )
+        if omp:
+            args = plain.get("args")
+            argv = [plain.get("command"), *(args if isinstance(args, list) else ())]
+            operands = _omp_launch_operands(argv, {}, wrapper_args=True, shell_environ=_mcp_home_paths(plain.get("env"), {}))
+        else:
+            operands = _codex_mcp_operands(plain, context)
         launcher, unresolved = _codex_dependency(
             operands, retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
             replacement_roots=replacement_roots, observe_named=observe_named,

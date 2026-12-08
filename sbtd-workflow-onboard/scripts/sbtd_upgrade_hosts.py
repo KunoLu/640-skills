@@ -1034,6 +1034,54 @@ def _omp_scope_context(
     return None, {}
 
 
+def _codex_observation_context(
+    host: Mapping[str, Any], receipt_domains: Sequence[Mapping[str, Any]], environ: Mapping[str, str],
+) -> tuple[Path | None, Mapping[str, str]]:
+    from sbtd_cleanup_legacy import _codex_home, _home
+    from sbtd_launcher_retirement import launcher_domain_context, retirement_source_context
+
+    config = Path(host["config"])
+    caller = _home(environ)
+    active = _same_file_entry(config, _codex_home(caller, environ) / "config.toml")
+    home = None
+    current = {}
+    if active:
+        home = caller
+        current = retirement_source_context("codex", home, environ)
+    elif _same_file_entry(config, config.parent.parent / ".codex/config.toml"):
+        # Only a conventional directory proves another account's home.
+        home = config.parent.parent
+        current = retirement_source_context("codex", home, {"CODEX_HOME": str(config.parent)})
+
+    matched = None
+    for domain in receipt_domains:
+        if domain["host"] != "codex" or not any(
+            row["role"] == "codex-mcp" and _same_file_entry(Path(row["path"]), config) for row in domain["configs"]
+        ):
+            continue
+        sealed_home, sealed = launcher_domain_context(domain, environ)
+        # An inactive conventional account can also seal the other OS home
+        # selector, but not use it to redirect expansion into a different account.
+        if active:
+            conflict = current != sealed
+        elif home is None:
+            caller_paths = {str(caller)}
+            caller_paths.update(path for key in ("HOME", "USERPROFILE") if (path := environ.get(key)) and Path(path).is_absolute())
+            conflict = any(
+                value == path or same_directory(Path(value), Path(path))
+                for key in ("HOME", "USERPROFILE") if (value := sealed.get(key))
+                for path in caller_paths
+            )
+        else:
+            conflict = any(
+                not same_directory(Path(sealed[key]), home) for key in ("HOME", "USERPROFILE") if key in sealed
+            )
+        if conflict or (matched is not None and matched[1] != sealed):
+            _fail("launcher-scope-unproven", "the selected upgrade Codex context differs from its retirement receipt")
+        matched = sealed_home, sealed
+    return matched if matched is not None else (home, current)
+
+
 def _omp_observation_context(
     host: Mapping[str, Any], receipt_domains: Sequence[Mapping[str, Any]], environ: Mapping[str, str],
     *, replacing_launcher: bool = False,
@@ -1089,6 +1137,10 @@ def selected_upgrade_launcher_domains(
         }
         if platform == "codex":
             domain["configs"].append({"role": "codex-hooks", "path": str(config.with_name("hooks.json"))})
+            home, context = _codex_observation_context(host, receipt_domains, environ)
+            if home is None:
+                _fail("launcher-scope-unproven", "the selected upgrade Codex account is not proven")
+            domain["context"] = context
         else:
             home, context = _omp_observation_context(host, receipt_domains, environ, replacing_launcher=True)
             if home is None:
@@ -1401,7 +1453,7 @@ def _selections(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     selected: list[dict[str, Any]] = []
     observed: list[dict[str, Any]] = []
-    configs_by_context: dict[tuple[tuple[str, str], ...] | None, dict[str, dict[str, Any]]] = {}
+    configs_by_context: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, dict[str, Any]]] = {}
     config_paths: set[str] = set()
     footprint = {
         "retiring_launchers": list(retiring_launchers),
@@ -1412,21 +1464,23 @@ def _selections(
         platform = host["platform"]
         home: Path | None = None
         environ: Mapping[str, str] = {}
-        omp_environ: Mapping[str, str] = {}
+        launch_environ: Mapping[str, str] = {}
         observed_path = host["config"]
         projects = []
         configs: list[dict[str, Any]] = []
         registrations: list[dict[str, Any]] = []
         paths: set[str] = set()
         try:
-            if platform == "omp":
-                from sbtd_cleanup_legacy import _omp_launch_environment
+            from sbtd_cleanup_legacy import _omp_launch_environment
 
+            if platform == "omp":
                 home, environ = _omp_observation_context(
                     host, receipt_domains, os.environ, replacing_launcher=replacing_launcher,
                 )
-                if home is not None:
-                    omp_environ = _omp_launch_environment(home, environ)
+            else:
+                home, environ = _codex_observation_context(host, receipt_domains, os.environ)
+            if home is not None:
+                launch_environ = _omp_launch_environment(home, environ)
             projects = [root for root in host["project_roots"] if _directory_or_absent(root) == "directory"]
             role = f"{platform}-mcp"
             kind = _regular_or_absent(observed_path, directory_faults=directory_faults)
@@ -1451,9 +1505,10 @@ def _selections(
                 raise
             reason = error.code if isinstance(error, ContractError) else "read-failed"
             domain_faults[host["id"]] = (observed_path, reason)
-        context = {"omp_environ": omp_environ} if platform == "omp" else {}
+        context_key = f"{platform}_environ"
+        context = {context_key: launch_environ}
         config_paths.update(paths)
-        key = tuple(sorted(omp_environ.items())) if platform == "omp" else None
+        key = context_key, tuple(sorted(launch_environ.items()))
         domain = configs_by_context.setdefault(key, {})
         for row in registrations:
             prior = domain.setdefault(row["path"], row)
@@ -1472,18 +1527,15 @@ def _selections(
             }
         )
     explicit = [(selection, row) for selection in selected for row in selection["configs"]]
-    for key, domain in configs_by_context.items():
-        context = {} if key is None else {"omp_environ": dict(key)}
+    for (context_key, values), domain in configs_by_context.items():
+        context = {context_key: dict(values)}
         registrations = []
         for row in domain.values():
             for selection, owner in explicit:
                 if row["role"] != owner["role"] or not _same_file_entry(Path(row["path"]), Path(owner["path"])):
                     continue
-                if key is not None:
-                    # Observe with the OMP session context; authorization still
-                    # belongs only to this explicitly selected config.
-                    if selection.setdefault("omp_environ", context["omp_environ"]) != context["omp_environ"]:
-                        _fail("scope-conflict", "one selected config has conflicting OMP account contexts")
+                if selection.setdefault(context_key, context[context_key]) != context[context_key]:
+                    _fail("scope-conflict", "one selected config has conflicting launcher account contexts")
                 _merge_registration_contexts(owner, row)
                 break
             else:

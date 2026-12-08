@@ -825,6 +825,84 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                         self.assertEqual(launcher.read_bytes(), b"# inert legacy launcher fixture\n")
                         self.assertEqual(list(vault.iterdir()), [Path(scope["retirement_evidence"][0]["path"])])
 
+    def test_codex_upgrade_observes_shells_and_project_hooks_in_the_selected_account(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = retirement_fixture_root(directory)
+            home, caller, project = base / "selected", base / "caller", base / "project"
+            config = home / ".codex/config.toml"
+            hooks = project / ".codex/hooks.json"
+            config.parent.mkdir(parents=True)
+            hooks.parent.mkdir(parents=True)
+            target = home / "old"
+            launcher = target / "scripts/sbtd_graft_entry.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"# inert fixture\n")
+            host = {**_host(base, config), "onboard_root": str(target), "project_roots": [str(project)]}
+            environment = {"HOME": str(caller), "USERPROFILE": str(caller), "CODEX_HOME": str(caller / ".codex")}
+            prefix = "%USERPROFILE%" if os.name == "nt" else "$HOME"
+            shell, flag = ("cmd", "/c") if os.name == "nt" else ("sh", "-c")
+
+            def write_server(script):
+                config.write_text(
+                    f'[mcp_servers.ordinary]\ncommand = {json.dumps(shell)}\n'
+                    f'args = {json.dumps([flag, f"python {prefix}/{script}"])}\n', encoding="utf-8",
+                )
+
+            def blocked_paths():
+                result = hosts.plan_retirement({"hosts": [host]}, retiring_launchers=[str(launcher)])
+                return {item["path"] for item in result["disclosure"]["blocked"]}
+
+            with mock.patch.dict(os.environ, environment, clear=True):
+                write_server("tools/ordinary.py")
+                self.assertEqual(blocked_paths(), set())
+                selected, = hosts.selected_upgrade_launcher_domains([host], (), environ=environment)
+                self.assertEqual(selected["context"]["CODEX_HOME"], str(config.parent))
+                account_key = "USERPROFILE" if os.name == "nt" else "HOME"
+                self.assertEqual(selected["context"][account_key], str(home))
+                write_server("old/scripts/sbtd_graft_entry.py")
+                self.assertEqual(blocked_paths(), {str(config)})
+                # A server override applies inside the shell, not to direct Codex argv.
+                separate = caller / launcher.relative_to(home)
+                separate.parent.mkdir(parents=True)
+                separate.write_bytes(b"# inert unrelated fixture\n")
+                with config.open("a", encoding="utf-8") as stream:
+                    stream.write(f'[mcp_servers.ordinary.env]\n{account_key} = {json.dumps(str(caller))}\n')
+                self.assertEqual(blocked_paths(), set())
+                config.write_text(
+                    '[mcp_servers.ordinary]\ncommand = "python"\nargs = ["~/old/scripts/sbtd_graft_entry.py"]\n'
+                    f'[mcp_servers.ordinary.env]\n{account_key} = {json.dumps(str(caller))}\n', encoding="utf-8",
+                )
+                self.assertEqual(blocked_paths(), {str(config)})
+                write_server("tools/ordinary.py")
+                hooks.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [
+                    {"command": f"python {prefix}/old/scripts/sbtd_graft_entry.py"},
+                ]}]}}), encoding="utf-8")
+                self.assertEqual(blocked_paths(), {str(hooks)})
+                custom = {**host, "config_home": str(base / "custom"), "config": str(base / "custom/config.toml")}
+                with self.assertRaises(ContractError) as refused:
+                    hosts.selected_upgrade_launcher_domains([custom], (), environ=environment)
+                self.assertEqual(refused.exception.code, "launcher-scope-unproven")
+                current = {**environment, "CODEX_HOME": custom["config_home"]}
+                sealed = dict(selected, configs=[
+                    {"role": "codex-mcp", "path": custom["config"]},
+                    {"role": "codex-hooks", "path": str(Path(custom["config_home"]) / "hooks.json")},
+                ], context={**selected["context"], "CODEX_HOME": custom["config_home"]})
+                from_receipt, = hosts.selected_upgrade_launcher_domains([custom], [sealed], environ=environment)
+                self.assertEqual(from_receipt["context"], sealed["context"])
+                caller_seal = {**sealed, "context": {**environment, "CODEX_HOME": custom["config_home"]}}
+                alternate_key = "HOME" if os.name == "nt" else "USERPROFILE"
+                redirected = {**selected, "context": {**selected["context"], alternate_key: str(caller)}}
+                mixed = {**sealed, "context": {**sealed["context"], alternate_key: str(caller)}}
+                for scoped_host, receipt in ((custom, caller_seal), (custom, mixed), (host, redirected)):
+                    with self.subTest(host=scoped_host["config_home"]), self.assertRaises(ContractError) as unproved:
+                        hosts.selected_upgrade_launcher_domains([scoped_host], [receipt], environ=environment)
+                    self.assertEqual(unproved.exception.code, "launcher-scope-unproven")
+                with self.assertRaises(ContractError) as conflict:
+                    hosts.selected_upgrade_launcher_domains([custom], [sealed], environ=current)
+                self.assertEqual(conflict.exception.code, "launcher-scope-unproven")
+                active, = hosts.selected_upgrade_launcher_domains([custom], (), environ=current)
+                self.assertEqual(active["context"][account_key], str(caller))
+
     def test_nested_omp_upgrade_binds_current_effective_home_without_guessing_other_accounts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = retirement_fixture_root(directory)
