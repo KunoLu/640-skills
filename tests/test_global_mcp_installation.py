@@ -1406,6 +1406,15 @@ class GlobalRetirementTests(unittest.TestCase):
                         self.assertTrue(os.path.samestat(original, restored.lstat()))
 
     def test_reset_rechecks_withdrawn_directory_before_publication(self):
+        self._assert_reset_rechecks_withdrawn_directory("sbtd-task")
+
+    def test_reset_rechecks_withdrawn_external_skill_before_publication(self):
+        self._assert_reset_rechecks_withdrawn_directory("i-have-adhd")
+
+    def test_reset_rechecks_withdrawn_external_alias_before_disposal(self):
+        self._assert_reset_rechecks_withdrawn_directory("diagnose")
+
+    def _assert_reset_rechecks_withdrawn_directory(self, name):
         import onboard
 
         self.launcher.unlink()
@@ -1413,8 +1422,9 @@ class GlobalRetirementTests(unittest.TestCase):
             for dependent in (False, True):
                 with self.subTest(host=host, dependent=dependent):
                     skills = self.root / f"skills-{host}-{dependent}"
-                    target = skills / "sbtd-task"
+                    target = skills / name
                     target.mkdir(parents=True)
+                    (target / "SKILL.md").write_text(f"---\nname: {name}\n---\noriginal\n", encoding="utf-8")
                     note = target / "original.txt"
                     note.write_bytes(b"original")
                     identity = target.lstat()
@@ -1428,7 +1438,7 @@ class GlobalRetirementTests(unittest.TestCase):
 
                     def save_selection(commit, *paths, **options):
                         observe(commit, *paths, **options)
-                        if paths == (target,) and options.get("destructive_setup") and not target.exists():
+                        if paths == (target,) and not saved and not target.exists():
                             saved.append(self.set_server(launcher=launcher) if host == "codex"
                                          else self.set_omp_server(launcher=launcher)[1])
 
@@ -1440,13 +1450,21 @@ class GlobalRetirementTests(unittest.TestCase):
                     ):
                         code = onboard.main()
                     self.assertEqual(saved, [config.read_bytes()])
-                    self.assertEqual(code, 3 if dependent else 0, output.getvalue())
+                    refused = 3 if name == "sbtd-task" else 4
+                    self.assertEqual(code, refused if dependent else 0, output.getvalue())
                     if dependent:
                         self.assertTrue(os.path.samestat(identity, target.lstat()))
                         self.assertEqual(note.read_bytes(), b"original")
+                        if name != "sbtd-task":
+                            tx = json.loads(output.getvalue())["requiredExternalInstall"]["transaction"]
+                            self.assertEqual(tx["status"], "rolled-back")
+                    elif name == "diagnose":
+                        self.assertFalse(target.exists())
+                        self.assertTrue((skills / "diagnosing-bugs" / "SKILL.md").is_file())
                     else:
                         self.assertTrue((target / "SKILL.md").is_file())
                     self.assertEqual(list(skills.glob(".sbtd-bundled-*")), [])
+                    self.assertEqual(list(skills.glob(".sbtd-external-*")), [])
 
     def test_withdrawn_link_checks_dependencies_of_recognized_registrations(self):
         from onboard_contracts import ContractError

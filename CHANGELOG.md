@@ -58,6 +58,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Ordinary reset rechecks the selected registrations before publishing over a withdrawn Skill link. If a new registration needs the link, reset restores it without overwriting a new occupant; the link's backing directory remains untouched.
 - Ordinary reset also rechecks selected registrations before publishing a bundled Skill over a withdrawn directory. A new dependency keeps the original directory in place; unrelated registrations do not block publication.
 - Caveman family replacement holds selected retirement locks through publication or rollback. Reset rechecks dependencies before replacing a member or removing one that has no successor.
+- Reset now checks selected registrations again before publishing required external Skills and before discarding withdrawn aliases. Refusals preserve the existing rollback and retained-path reporting.
 - Interrupted upgrades now explain what to preserve when a pending Skill or AGENTS write lacks publication proof. Retry and recovery still refuse to claim matching content without that proof.
 - Recovery no longer restores an absent target from a legacy intent after a newer attempt has been recorded. A genuinely legacy checkpoint can still resume.
 - In a Git checkout, handoff protection requires both the operator and native Git views to exclude the directory and leave it untracked. One view alone cannot authorize a private write.

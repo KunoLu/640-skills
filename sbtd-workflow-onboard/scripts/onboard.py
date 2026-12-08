@@ -3002,7 +3002,7 @@ def _replace_bundled_skill(
                         reset.require_observation_clear(target, destructive_setup=True)
                     require_original(held)
                     if reset is not None:
-                        reset.check_registrations(target, held)
+                        reset.check_registrations(target, held, None)
                     require_parent()
                     _require_same_observation(staged_identity, _lstat(staged))
                     move(staged, live)
@@ -4317,7 +4317,7 @@ def _external_commit_result(
 
 @dataclass(frozen=True)
 class _ResetSkillCommit:
-    check_registrations: Callable[[Path, Path | None], None]
+    check_registrations: Callable[[Path, Path | None, Path | None], None]
     sealed_states: _SealedSkillStates | None
     project_rules: tuple[Path, ...] = ()
     ordinary_skill_links: frozenset[str] = frozenset()
@@ -4343,7 +4343,7 @@ class _ResetSkillCommit:
         self.require_observation_clear(target)
         # Dependency reads are last: an overlap scan cannot veto a new reference outside this tree.
         try:
-            self.check_registrations(target, None)
+            self.check_registrations(target, None, None)
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
@@ -4476,7 +4476,7 @@ def commit_external_skill_transaction(
         raise
     try:
         results, transaction = _commit_external_skills(
-            selected, resolved, target_dir, staging, rollback, published, reset,
+            selected, resolved, target_dir, staging, rollback, rollback_identity, published, reset,
         )
     except Exception as exc:  # noqa: BLE001 - do not claim an unknown transaction was unwritten.
         retained = [str(path) for path in (staging, rollback) if filesystem_entry_exists(path)]
@@ -4502,10 +4502,11 @@ def commit_external_skill_transaction(
 
 def _commit_external_skills(
     selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, staging: Path,
-    rollback: Path, published: set[str],
+    rollback: Path, rollback_identity: os.stat_result, published: set[str],
     reset: _ResetSkillCommit | None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import lock_launcher_retirements
     from sbtd_migration_files import _lstat, _require_same_observation, rename_directory_exclusive, snapshot
 
     sealed_states = reset.sealed_states if reset is not None else None
@@ -4544,6 +4545,22 @@ def _commit_external_skills(
     committed: dict[Path, tuple[dict, os.stat_result]] = {}
     results: list[dict[str, object]] = []
     rollback_errors: list[str] = []
+    locks = ExitStack()
+
+    def require_publication_clear(target: Path) -> None:
+        if reset is None:
+            return
+        reset.require_observation_clear(target)
+        if original := moved.get(target):
+            held, expected, identity = original
+            in_rollback = held.parent == rollback
+            if in_rollback:
+                _require_same_observation(rollback_identity, _lstat(rollback), identity_only=True)
+            _require_same_observation(identity, _lstat(held), identity_only=True)
+            if snapshot(held) != expected:
+                raise _ResetSkillStateChanged(f"withdrawn external Skill changed: {held}")
+            reset.check_registrations(target, held, rollback if in_rollback else None)
+
     try:
         check_skill_replacement_targets(targets)
         if sealed_states is not None:
@@ -4551,6 +4568,11 @@ def _commit_external_skills(
             # before withdrawing any live directory; recheck each withdrawal.
             for name in dict.fromkeys((*sealed_states, *map(str, targets))):
                 _require_reset_skill_state(Path(name), sealed_states)
+        if reset is not None and reset.launcher_bindings:
+            try:
+                lock_launcher_retirements(reset.launcher_bindings, tuple(map(str, targets)), locks)
+            except (ContractError, OSError) as exc:
+                raise _ResetSkillStateChanged("Cannot lock the selected external Skill retirements") from exc
         for target in targets:
             expected = sealed_states[str(target)][0] if sealed_states is not None else None
             identity = _lstat(target)
@@ -4558,22 +4580,21 @@ def _commit_external_skills(
                 continue
             before = expected if expected is not None else snapshot(target)
             absent = before["type"] == "absent"
-            guard = _skill_withdrawal(target, reset=reset) if identity is not None and not absent else nullcontext()
-            with guard:
-                if reset is not None:
-                    if (identity is None) != absent:
-                        raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
-                    try:
-                        _require_same_observation(identity, _lstat(target))
-                    except ContractError as exc:
-                        raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}") from exc
-                if identity is None or absent:
-                    continue
-                backup = rollback / target.name
-                if _readonly_posix_directory(target):
-                    backup = _set_aside_sibling(target)
-                else:
-                    rename_directory_exclusive(target, backup)
+            if reset is not None and (identity is None) != absent:
+                raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
+            if not absent:
+                _require_skill_withdrawal_clear(target, reset=reset)
+            try:
+                _require_same_observation(identity, _lstat(target))
+            except ContractError as exc:
+                raise _ResetSkillStateChanged(f"external Skill changed before withdrawal: {target}") from exc
+            if absent:
+                continue
+            backup = rollback / target.name
+            if _readonly_posix_directory(target):
+                backup = _set_aside_sibling(target)
+            else:
+                rename_directory_exclusive(target, backup)
             moved[target] = (backup, before, identity)
             if not os.path.samestat(identity, backup.lstat()) or snapshot(backup) != before:
                 raise RuntimeError(f"set-aside directory changed: {backup}")
@@ -4584,8 +4605,7 @@ def _commit_external_skills(
             before = snapshot(staging / name)
             if before["type"] != "directory":
                 raise RuntimeError(f"staged External Skill is not a real directory: {staging / name}")
-            if reset is not None:
-                reset.require_observation_clear(target)
+            require_publication_clear(target)
             try:
                 _publish_external_stage(staging / name, target)
             except ExternalCleanupError:
@@ -4600,6 +4620,7 @@ def _commit_external_skills(
 
         for legacy_name in legacy_names:
             if target_dir / legacy_name in moved:
+                require_publication_clear(target_dir / legacy_name)
                 results.append(
                     {
                         "name": legacy_name,
@@ -4679,6 +4700,8 @@ def _commit_external_skills(
             "rollbackPath": str(rollback) if retain_rollback else None,
             **({"retainedPaths": retained_paths} if retained_paths else {}),
         }
+    finally:
+        locks.close()
 
 
 def remove_legacy_external_targets(
@@ -6452,7 +6475,7 @@ def _install_caveman_payload_staged(
                         if target in moved:
                             held, before = moved[target]
                             _require_caveman_entry_state(held, before)
-                            reset.check_registrations(target, held)
+                            reset.check_registrations(target, held, None)
                     _publish_external_stage(source, target)
                     published[target] = expected
                     _require_caveman_entry_state(target, expected)
@@ -6466,7 +6489,7 @@ def _install_caveman_payload_staged(
                     if target not in published:
                         reset.require_observation_clear(target)
                         _require_caveman_entry_state(held, before)
-                        reset.check_registrations(target, held)
+                        reset.check_registrations(target, held, None)
         except (ContractError, OSError, ExternalCleanupError, _ResetSkillStateChanged) as exc:
             restore_error = _restore_caveman_family(moved, published)
             result["status"] = "failed"
@@ -8725,7 +8748,7 @@ def _run_setup(
         from sbtd_launcher_retirement import require_launcher_retirements
 
         reset = _ResetSkillCommit(
-            lambda target, held: require_launcher_retirements(
+            lambda target, held, rollback: require_launcher_retirements(
                 bindings, target=target, environ=os.environ, after_withdrawal=held is not None,
             ),
             sealed_states, project_rules, launcher_bindings=tuple(bindings),

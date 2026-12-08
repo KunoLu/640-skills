@@ -415,7 +415,7 @@ def _onboard_retirement_view(
 
 
 def require_reset_launcher_dependencies_clear(
-    target: Path, held: Path | None = None, *, selections, home: Path, environ,
+    target: Path, held: Path | None = None, rollback_root: Path | None = None, *, selections, home: Path, environ,
     bindings=None, ordinary_skill_links=None,
 ) -> None:
     """Observe only selected registrations, for one live withdrawal. Not a cross-process CAS."""
@@ -430,8 +430,15 @@ def require_reset_launcher_dependencies_clear(
                 raise ContractError("state-conflict", "the withdrawn Skill link no longer has its reserved names")
             _require_same_observation(link, _lstat(held), identity_only=True)
 
-    if held is not None and (held.parent != _canonical(target.parent) or _lstat(target) is not None):
-        raise ContractError("state-conflict", "the withdrawn Skill no longer has its reserved names")
+    if held is not None:
+        parent = _canonical(target.parent)
+        if rollback_root is None:
+            reserved = held.parent == parent
+        else:
+            # The external transaction verifies this rollback directory and the moved original.
+            reserved = link is None and _canonical(rollback_root).parent == parent and held == rollback_root / target.name
+        if not reserved or _lstat(target) is not None:
+            raise ContractError("state-conflict", "the withdrawn Skill no longer has its reserved names")
     if link is not None:
         require_link()
     elif bindings is not None:
