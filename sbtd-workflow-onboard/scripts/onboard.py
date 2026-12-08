@@ -4690,12 +4690,15 @@ def _commit_external_skills(
             for name in selected
         ]
         retain_rollback = bool(rollback_errors)
-        aborted = isinstance(exc, _ResetSkillStateChanged) and not (moved or committed)
+        attempted_rollback = bool(moved or committed)
+        status = "rolled-back" if attempted_rollback else "aborted-before-commit"
+        if retain_rollback:
+            status = "rollback-failed"
+        elif retained_paths:
+            status += "-cleanup-incomplete"
         return results, {
-            "status": ("aborted-before-commit" if aborted else
-                       "rollback-failed" if retain_rollback else
-                       "rolled-back-cleanup-incomplete" if retained_paths else "rolled-back"),
-            "rolledBack": not aborted,
+            "status": status,
+            "rolledBack": attempted_rollback,
             "rollbackErrors": rollback_errors,
             "rollbackPath": str(rollback) if retain_rollback else None,
             **({"retainedPaths": retained_paths} if retained_paths else {}),

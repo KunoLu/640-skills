@@ -1050,6 +1050,76 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     self.assertFalse(stage.exists())
                     self.assertEqual(list(slots.glob(".sbtd-external-*")), [])
 
+    def test_failure_before_first_withdrawal_does_not_claim_rollback(self) -> None:
+        from onboard_contracts import ContractError
+        import sbtd_migration_files as files
+
+        onboard = self.load_onboard_module()
+        resolved = {"tdd": {"repo": "fixture", "sourceUsed": "stable", "sourceRevision": "1" * 40}}
+        target = self.write_valid_skill(self.skills_dir / "tdd", "tdd", "previous")
+        original = (target / "SKILL.md").read_bytes()
+        identity = target.stat()
+        for owner, method, error in (
+            (onboard, "check_skill_replacement_targets", OSError("preflight unavailable")),
+            (files, "snapshot", ContractError("state-conflict", "snapshot unavailable")),
+            (files, "rename_directory_exclusive", OSError("withdrawal refused")),
+        ):
+            with self.subTest(method=method):
+                stage = self.root / f"stage-{method}"
+                self.write_valid_skill(stage / "tdd", "tdd", "new")
+                original_method = getattr(owner, method)
+
+                def fail_target(first, *args, **kwargs):
+                    if first == target or first == [target]:
+                        raise error
+                    return original_method(first, *args, **kwargs)
+
+                with mock.patch.object(owner, method, side_effect=fail_target):
+                    rows, tx = onboard.commit_external_skill_transaction(["tdd"], resolved, self.skills_dir, stage)
+                self.assertEqual((tx["status"], tx["rolledBack"]), ("aborted-before-commit", False), tx)
+                self.assertIn(str(error), rows[0]["error"])
+                self.assertTrue(os.path.samestat(identity, target.stat()))
+                self.assertEqual((target / "SKILL.md").read_bytes(), original)
+
+    def test_first_publication_collision_preserves_occupant_and_reports_private_residue(self) -> None:
+        import sbtd_migration_files as files
+
+        onboard = self.load_onboard_module()
+        resolved = {"tdd": {"repo": "fixture", "sourceUsed": "stable", "sourceRevision": "1" * 40}}
+        move = files.rename_directory_exclusive
+        for readonly in ((False, True) if os.name == "posix" else (False,)):
+            with self.subTest(readonly=readonly):
+                skills = self.root / f"skills-{readonly}"
+                skills.mkdir()
+                target = skills / "tdd"
+                stage = self.root / f"stage-{readonly}"
+                candidate = self.write_valid_skill(stage / "tdd", "tdd", "new")
+                staged = (candidate / "SKILL.md").read_bytes()
+                if readonly:
+                    candidate.chmod(0o555)
+
+                def occupy(source, destination):
+                    if destination == target:
+                        destination.mkdir()
+                        (destination / "marker").write_bytes(b"operator")
+                    move(source, destination)
+
+                with mock.patch.object(files, "rename_directory_exclusive", side_effect=occupy):
+                    _, tx = onboard.commit_external_skill_transaction(["tdd"], resolved, skills, stage)
+                self.assertFalse(tx["rolledBack"], tx)
+                self.assertEqual((target / "marker").read_bytes(), b"operator")
+                self.assertEqual(tx["rollbackErrors"], [])
+                self.assertIsNone(tx["rollbackPath"])
+                if readonly:
+                    self.assertEqual(tx["status"], "aborted-before-commit-cleanup-incomplete")
+                    held, = map(Path, tx["retainedPaths"])
+                    self.addCleanup(held.chmod, 0o700)
+                    self.assertEqual((held / "SKILL.md").read_bytes(), staged)
+                    self.assertEqual(stat.S_IMODE(held.stat().st_mode), 0o555)
+                else:
+                    self.assertEqual(tx["status"], "aborted-before-commit")
+                    self.assertFalse(tx.get("retainedPaths"))
+
     def test_rollback_failure_retains_the_only_backup_copy(self) -> None:
         onboard = self.load_onboard_module()
         self.write_valid_skill(
