@@ -2204,11 +2204,20 @@ def save_deployment_evidence(
     applied_results = _result_index(context.applied)
     origin = None
     checked_results = _stage_results_for_projects(results, project_roots)
+    # A failed first attempt is not evidence of a write: another process can
+    # occupy the target. Only owned changes or retained backups need a ledger.
+    preserve_failed_writes = not provenance and not succeeded and any(
+        row.get("backup_ref") or row.get("publication")
+        or (row["status"] == "succeeded" and row["before"] != row["after"])
+        for row in results.values()
+    )
     if provenance or succeeded:
         _check_deployment_source_backups(manifest, projects)
         origin = _check_deployment_apply_originals(manifest, applied_results, project_roots=project_roots)
         _check_stage_backups({"deploy": checked_results})
+    if not preserve_failed_writes:
         _check_project_smoke_eligibility(payload, applied_results, projects=projects)
+    if provenance or succeeded:
         for operation in contracts._manifest_operations(payload):
             if operation["phase"] != "deploy":
                 continue
@@ -2233,7 +2242,7 @@ def save_deployment_evidence(
         )
     for reference in provenance:
         _check_reference(reference)
-    if provenance or succeeded:
+    if not preserve_failed_writes:
         for reference in _no_touch_references_for_projects(context, project_roots):
             _check_reference(reference)
     with _lock_followup_retirement(payload):
@@ -2243,6 +2252,9 @@ def save_deployment_evidence(
             _require_published_followup_profile_clear(payload, results)
             _require_windows_deployment_custody(manifest, checked_results, evidence["payload"])
         _require_deployment_inputs_unchanged(context)
+        if successor := payload.get("successor"):
+            _check_reference(successor["manifest_ref"])
+            _check_reference(successor["apply_receipt_ref"])
         for reference in predecessor_refs:
             _check_reference(reference)
         save_document(
