@@ -30,6 +30,8 @@ from sbtd_migration_verify import (
     onboard_cli_smoke_producer,
 )
 
+INSTALLER_WRITE_CONTRACT = 3
+
 _DEADLINE_SECONDS = 120
 _ABSENT = {"type": "absent", "checksum": None}
 _KEEP_ENV = frozenset(

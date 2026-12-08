@@ -116,6 +116,8 @@ __all__ = [
     "validate_cleanup_upgrade",
 ]
 
+INSTALLER_WRITE_CONTRACT = 3
+
 PROVENANCE_SCHEMA = "cleanup-upgrade-provenance"
 
 _ONBOARD_ID = "skill:sbtd-workflow-onboard"

@@ -5,13 +5,15 @@ import sys
 from pathlib import Path
 
 # These are compatibility declarations, not authentication of untrusted code.
+_PERMISSIONS_WRITER = "sbtd_retirement_permissions.py"
 _SHARED_WRITERS = (
     "sbtd_migration_files.py", "sbtd_launcher_retirement.py", "sbtd_retirement.py", "sbtd_upgrade_hosts.py",
+    _PERMISSIONS_WRITER,
 )
 _CLEANUP_WRITERS = (*_SHARED_WRITERS, "sbtd_cleanup_legacy.py", "sbtd_trellis_uninstall.py")
 _MIGRATION_WRITERS = (
     *_CLEANUP_WRITERS, "sbtd_migration.py", "sbtd_migration_plan.py", "sbtd_deployment.py",
-    "sbtd_migration_verify.py", "sbtd_windows_cleanup_tree.py",
+    "sbtd_migration_verify.py", "sbtd_windows_cleanup_tree.py", "sbtd_cleanup_upgrade.py", "sbtd_deployment_smoke.py",
 )
 _UPGRADE_WRITERS = (*_SHARED_WRITERS, "sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_probe_links.py")
 _WORKFLOW_VALIDATORS = {
@@ -63,7 +65,7 @@ def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", ve
 def _check_omp_contract(script: Path, writer: Path) -> bool:
     return script.parent == writer.parent and all(
         _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 5) for component in (script, writer)
-    )
+    ) and _has_write_contract(script.with_name(_PERMISSIONS_WRITER))
 
 
 def main() -> int:

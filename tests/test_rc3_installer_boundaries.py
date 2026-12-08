@@ -152,6 +152,42 @@ class InstallerBoundaryTests(unittest.TestCase):
     def test_powershell_required_skill_failure_does_not_open_mcp_menu(self):
         self.required_skill_failure(powershell=True)
 
+    def test_mixed_permission_custody_and_smoke_writers_are_rejected_before_import(self):
+        scripts = self.fixture.copy_onboard_source() / "scripts"
+        guard = installer_flow.SOURCE_ROOT.parent / "installer_source_check.py"
+
+        def check(*args):
+            return subprocess.run(
+                [sys.executable, "-IB", str(guard), str(scripts / "onboard.py"), *args],
+                capture_output=True, text=True, check=False,
+            )
+
+        migration = ("migration", "--phase=cleanup")
+        recovery = ("recovery", "--phase=apply")
+        omp = ("omp-mcp", str(scripts / "sbtd_installer_omp.py"))
+        upgrade = ("upgrade", "--phase=apply")
+        for module, actions in (
+            ("sbtd_retirement_permissions.py", (("setup",), omp, ("cleanup-legacy", "--phase=apply"),
+                                                upgrade, migration, recovery, (*recovery, "--upgrade-plan", "plan"))),
+            ("sbtd_cleanup_upgrade.py", (migration, recovery)),
+            ("sbtd_deployment_smoke.py", (("migration", "--phase=reconcile"), recovery)),
+        ):
+            path = scripts / module
+            original = path.read_bytes()
+            path.write_text('INSTALLER_WRITE_CONTRACT = 2\nraise AssertionError("must not import")\n', encoding="utf-8")
+            for action in actions:
+                with self.subTest(module=module, action=action):
+                    result = check(*action)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("write contract", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+            for readonly in (("migration", "--phase=verify"), ("recovery", "--phase=plan"), ("upgrade", "--help")):
+                self.assertEqual(check(*readonly).returncode, 0)
+            path.write_bytes(original)
+        for action in (("setup",), omp, migration, recovery, upgrade):
+            result = check(*action)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def omp_menu_refuses_old_contract_before_writes(self, *, powershell):
         run, home, env = self.wrapper(powershell=powershell)
         project = self.fixture.project_root

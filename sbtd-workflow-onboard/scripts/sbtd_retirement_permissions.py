@@ -22,6 +22,8 @@ from typing import Any, NoReturn
 from onboard_contracts import ContractError
 from sbtd_project import TaskDataError, _reject_windows_reparse_points
 
+INSTALLER_WRITE_CONTRACT = 3
+
 _READ_CONTROL = 0x00020000
 _WRITE_DAC = 0x00040000
 _WRITE_OWNER = 0x00080000
