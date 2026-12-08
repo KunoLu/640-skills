@@ -408,6 +408,7 @@ Windows 恢复还会持有已核验的备份文件及权限附证，直至发布
 
 受保护的包替换在候选目录准备完毕后，再核对独立备份和保管中的原树。复核失败不发布候选；原树无法核实时，留在保管位置供核对。
 在 Windows 上，请保留定位记录旁的 `member-proof.json`。后续验收按撤回时的成员身份及 NTFS 变更时间核对原树。旧定位记录不能单独证明这段历史；不要从当前目录补造证明。
+Windows 后续批次使用调和证据时，保管要求取决于记录中的观察者，不随当前核验程序的版本变化。只要保管目录存在，就仍须核验其中的证明。
 
 [升级与恢复](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 

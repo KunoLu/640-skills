@@ -496,8 +496,6 @@ def reconcile_deployment(
                 "the reconciliation evidence target appeared before publication",
             )
         # Reconciliation observes existing custody; it cannot create proof of a past write.
-        deployment._require_windows_deployment_custody(
-            manifest, results, current_producer=payload["tool_versions"] == reconciliation["runtime_versions"],
-        )
+        deployment._require_windows_deployment_custody(manifest, results, evidence["payload"])
         _publish_reconciliation(context, evidence, (*provenance, *no_touch_refs))
     return result

@@ -2184,7 +2184,6 @@ def save_deployment_evidence(
         _check_stage_backups,
         _require_reconciliation_provenance,
         _result_index,
-        runtime_versions,
     )
     from sbtd_migration_plan import _lock_followup_retirement, _refresh_followup_retirement
 
@@ -2242,14 +2241,7 @@ def save_deployment_evidence(
         _require_followup_retirement_open(payload)
         if succeeded:
             _require_published_followup_profile_clear(payload, results)
-            if os.name == "nt" and payload.get("followup") is not None:
-                _require_windows_deployment_custody(
-                    manifest, checked_results,
-                    current_producer=(
-                        evidence["payload"].get("reconciliation") is None
-                        or payload["tool_versions"] == runtime_versions()
-                    ),
-                )
+            _require_windows_deployment_custody(manifest, checked_results, evidence["payload"])
         _require_deployment_inputs_unchanged(context)
         for reference in predecessor_refs:
             _check_reference(reference)
@@ -2536,12 +2528,20 @@ def _completed_package_replacements(
 
 
 def _require_windows_deployment_custody(
-    manifest: Mapping[str, Any], results: Mapping[str, Mapping[str, Any]], *, current_producer: bool,
+    manifest: Mapping[str, Any], results: Mapping[str, Mapping[str, Any]], evidence: Mapping[str, Any],
+    *, report_producers: Collection[str] | None = None,
 ) -> None:
     payload = manifest["payload"]
     if os.name != "nt" or payload.get("followup") is None or legacy_graft_operations(payload):
         return
     from sbtd_migration_files import require_windows_replacement_custody
+    from sbtd_migration import runtime_versions
+
+    if (observation := evidence.get("reconciliation")) is not None:
+        # Later consumers may run another authorized version. The observation does not change.
+        custody_required = payload["tool_versions"] == observation["runtime_versions"]
+    else:
+        custody_required = report_producers is None or runtime_versions()["onboard"] in report_producers
 
     vault = Path(payload["backup_root"])
     for target, row in _completed_package_replacements(payload, results):
@@ -2549,7 +2549,7 @@ def _require_windows_deployment_custody(
         path = Path(backup["path"])
         # Older receipts without native evidence retain their original claim.
         # If either custody holder exists, it is evidence to prove, not infer.
-        if not current_producer and all(
+        if not custody_required and all(
             _lstat(_canonical(original.parent)) is None
             for original in (replacement_custody_path(path), replacement_custody_path(path, local_target=target))
         ):

@@ -530,6 +530,60 @@ class DeploymentBoundaryTests(unittest.TestCase):
             self.assertEqual(snapshot(Path(ref["path"])), before)
             self.assertEqual(snapshot(target), operation["change"]["source_ref"]["state"])
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows package custody")
+    def test_windows_reconciled_custody_follows_recorded_observer(self):
+        from sbtd_migration_files import replacement_custody_path
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = retirement_fixture_root(directory)
+            operation, target, vault = self._windows_bound_package(base)
+            operation["phase"] = "deploy"
+            resource = operation["resource_id"]
+            backup = vault / "batch" / "deploy" / resource
+            before = snapshot(target)
+            row = deployment.execute_resource(
+                operation, expected=before, root=base, private_root=vault, backup_path=backup,
+                guard_replacement_backup=True,
+            )
+            self.assertEqual(row["status"], "succeeded", row)
+            holder = replacement_custody_path(backup).parent
+            proof = holder / "member-proof.json"
+            seal = proof.read_bytes()
+            current = runtime_versions()
+            historical = {**current, "onboard": hashlib.sha256(b"historical runtime fixture").hexdigest()}
+
+            def accept(manifest_versions, observer_versions):
+                manifest = {"manifest_id": "batch", "payload": {
+                    "tool_versions": manifest_versions, "backup_root": str(vault),
+                    "followup": {}, "shared_operations": [operation],
+                }}
+                evidence = {"reconciliation": {"runtime_versions": observer_versions}}
+                deployment._require_windows_deployment_custody(manifest, {resource: row}, evidence)
+
+            # Both holders absent: the original same-version observation required custody,
+            # even on a newer verifier. A distinct observer keeps its historical exception.
+            offline = holder.with_name("offline-custody")
+            holder.rename(offline)
+            with self.assertRaises(contracts.ContractError) as missing:
+                accept(historical, historical)
+            self.assertEqual(missing.exception.code, "binding-violation")
+            accept(current, historical)
+            self.assertFalse(holder.exists())
+            offline.rename(holder)
+
+            # The historical exception never excuses an incomplete holder that is present.
+            saved = proof.with_suffix(".retained")
+            proof.rename(saved)
+            with self.assertRaises(contracts.ContractError) as incomplete:
+                accept(current, historical)
+            self.assertEqual(incomplete.exception.code, "binding-violation")
+            self.assertFalse(proof.exists())
+            saved.rename(proof)
+            accept(historical, historical)
+            self.assertEqual(proof.read_bytes(), seal)
+            self.assertEqual(snapshot(backup), before)
+            self.assertEqual(snapshot(target), row["after"])
+
     @unittest.skipUnless(os.name == "nt", "requires native Windows package backup ACLs")
     def test_windows_followup_requires_private_custody_at_acceptance(self):
         from sbtd_migration_files import replacement_custody_path

@@ -1753,12 +1753,8 @@ def verify_migration(
         _require_published_followup_profile_clear(payload, stage_results["deploy"])
         _require_followup_retirement_open(payload)
         if producer_versions is not None:
-            current = migration.runtime_versions()
             _require_windows_deployment_custody(
-                manifest, stage_results["deploy"],
-                current_producer=(
-                    payload["tool_versions"] == current if reconciled else current["onboard"] in producer_versions
-                ),
+                manifest, stage_results["deploy"], deployment["payload"], report_producers=producer_versions,
             )
         for reference in predecessor_refs:
             migration._check_reference(reference)
