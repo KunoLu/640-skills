@@ -3438,6 +3438,29 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     self.assertEqual(report["items"], [])
                 self.assertEqual(config.read_bytes(), raw)
 
+    def test_js_registration_checks_inline_source_and_preloads_without_running_them(self):
+        config = self.home / "mcp.json"
+        independent = str(self.cli)
+        for executable, args, blocked in (
+            ("node", ["-e", "0"], True), ("node", ["--eval=0"], True),
+            ("nodejs", ["-p", "0"], True), ("bun", ["--print=0"], True),
+            ("deno", ["eval", "0"], True), ("deno", ["repl"], True),
+            ("node", [f"--require={self.launcher}", independent], True),
+            ("node", [f"-r={self.launcher}", independent], True),
+            ("bun", [f"--import={self.launcher}", independent], True),
+            ("node", ["--loader", str(self.launcher), independent], True),
+            ("node", ["--require="], True),
+            ("node", ["--require", independent, independent], False),
+            ("node", [independent, "--eval=0"], False),
+        ):
+            with self.subTest(executable=executable, args=args):
+                raw = self._write(config, {"mcpServers": {"selected": {"command": executable, "args": args}}})
+                report = inspect_retirement(selections=self._select(config))
+                view = render_candidates(report, purpose="reset")
+                self.assertEqual(view["stop"], blocked)
+                self.assertEqual(view["candidates"], [])
+                self.assertEqual(config.read_bytes(), raw)
+
     def test_npm_shell_call_registrations_are_unresolved_without_authority(self):
         config = self.home / "mcp.json"
         selections = self._select(config)

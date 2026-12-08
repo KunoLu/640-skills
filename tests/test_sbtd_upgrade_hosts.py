@@ -598,6 +598,22 @@ class HostPlatformNormalizationTests(unittest.TestCase):
             self.assertEqual(load["reason"], "unsafe-registered-server")
             self.assertNotIn("sbtd-graft", json.dumps(result["hosts"][0]["host"]["checks"]))
 
+    def test_probe_refuses_unresolved_javascript_before_host_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _codex_host(base, _runtime(base))
+            project = base / "project"
+            project.mkdir()
+            host["project_roots"] = [str(project)]
+            config = Path(host["config"])
+            config.parent.mkdir(parents=True)
+            config.write_text('[mcp_servers.fixture]\ncommand = "node"\nargs = ["--eval=0"]\n', encoding="utf-8")
+            with mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unsafe probe reached spawn")) as spawn:
+                result = hosts.verify_hosts({"hosts": [host]}, package_root=_package(base), probe=True)
+            spawn.assert_not_called()
+            check = result["hosts"][0]["host"]["checks"]["host_load"]
+            self.assertEqual((check["status"], check["reason"]), ("failed", "unsafe-registered-server"))
+
     @unittest.skipUnless(os.name == "posix", "executable symlink fixture")
     def test_probe_refuses_direct_and_resolved_retired_executable_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

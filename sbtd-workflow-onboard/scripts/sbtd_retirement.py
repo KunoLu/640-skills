@@ -2761,7 +2761,12 @@ def _launch_operands(
             yield from (at_cwd(arg, wrapper_argument=True) for arg in _omp_launch_args(tuple(args)))
         return
     for arg in args:
-        if arg in {"-c", "-m", "-e", "-p", "--eval", "--print"}:
+        option, equals, value = arg.partition("=")
+        if (option in {"--eval", "--print"} or arg.startswith(("-e", "-p"))
+                or name == "deno" and arg in {"eval", "repl"}):
+            yield None  # Inline source has no statically provable script path.
+            return
+        if arg in {"-c", "-m"}:
             if arg == "-m" and next(args, None) == "sbtd_graft_entry":
                 yield _LAUNCHER_NAME
             elif depth and arg != "-m":
@@ -2769,10 +2774,15 @@ def _launch_operands(
             return
         if arg in {"-W", "-X", "--port", "--inspect-port"}:
             next(args, None)
-        elif arg in {"-r", "--require", "--import", "--"}:
-            yield at_cwd(next(args, ""), file_operand=True)
-            if arg == "--":
-                return
+        elif option in {"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"}:
+            path = value if equals else next(args, "")
+            yield at_cwd(path, file_operand=True) if path else None
+        elif arg.startswith("-r") and len(arg) > 2:
+            yield at_cwd(arg[2:], file_operand=True)
+        elif arg == "--":
+            script = next(args, "")
+            yield at_cwd(script, file_operand=True) if script else None
+            return
         elif wrapper_args and arg.startswith("--entry="):
             yield at_cwd(arg.partition("=")[2], file_operand=True)
         elif not arg.startswith("-"):

@@ -61,6 +61,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Reset now checks selected registrations again before publishing required external Skills and before discarding withdrawn aliases. Refusals preserve the existing rollback and retained-path reporting.
 - Windows followup verification uses the same recorded observer as reconciliation when checking package custody. Changing verifier versions no longer changes the missing-custody decision.
 - PowerShell workflow forwarding rejects explicitly supplied installer-only options, including `-DryRun`, before invoking Onboard. `cleanup-legacy` still accepts its Skills directory override.
+- Retirement and host probes now refuse JavaScript inline evaluation they cannot inspect, and check preload and loader paths before treating a registration as independent.
 - Interrupted upgrades now explain what to preserve when a pending Skill or AGENTS write lacks publication proof. Retry and recovery still refuse to claim matching content without that proof.
 - Recovery no longer restores an absent target from a legacy intent after a newer attempt has been recorded. A genuinely legacy checkpoint can still resume.
 - In a Git checkout, handoff protection requires both the operator and native Git views to exclude the directory and leave it untracked. One view alone cannot authorize a private write.
