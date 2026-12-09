@@ -1274,7 +1274,7 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(self._apply_recovery_local(resumed_recovery)["status"], "complete")
         self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "old\n")
 
-    def _partial_upgrade(self):
+    def _partial_upgrade(self, second_install_error: ContractError):
         skills = self._skills_root()
         target_a = skills / "skill-a"
         target_b = skills / "skill-b"
@@ -1306,9 +1306,7 @@ class UpgradeEngineTests(unittest.TestCase):
 
         def failing_install(source_ref, target, expected, **options):
             if Path(target).name == "skill-b":
-                raise ContractError(
-                    "write-failed", "injected write failure", exit_code=3
-                )
+                raise second_install_error
             return real_install(source_ref, target, expected, **options)
 
         with mock.patch.object(sbtd_upgrade, "install_reference", failing_install):
@@ -1316,12 +1314,15 @@ class UpgradeEngineTests(unittest.TestCase):
         return plan, receipt, target_a, target_b
 
     def test_partial_failure_records_measured_state_then_retry_completes(self):
-        plan, receipt, target_a, target_b = self._partial_upgrade()
+        plan, receipt, target_a, target_b = self._partial_upgrade(
+            ContractError("write-failed", "injected write failure", exit_code=3)
+        )
         self.assertEqual(receipt["payload"]["status"], "partial")
         rows = self._receipt_rows(receipt)
         self.assertEqual(rows[f"skill@{target_a}"]["result"], "succeeded")
         self.assertEqual(rows[f"skill@{target_b}"]["result"], "failed")
         self.assertEqual(rows[f"skill@{target_b}"]["reason"], "write-failed")
+        self.assertIsNone(rows[f"skill@{target_b}"]["mutated"])
         self.assertEqual(
             rows[f"skill@{target_b}"]["after"],
             rows[f"skill@{target_b}"]["before"],
@@ -1784,7 +1785,10 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(wrong.exception.code, "confirmation-mismatch")
 
     def test_forward_retry_stays_closed_after_recovery_interrupts_before_first_write(self):
-        plan, partial, replaced, pending = self._partial_upgrade()
+        plan, partial, replaced, pending = self._partial_upgrade(
+            ContractError("state-conflict", "injected pre-write refusal")
+        )
+        self.assertIs(self._receipt_rows(partial)[f"skill@{pending}"]["mutated"], False)
         resources = {row["target"]: row for row in plan["payload"]["resources"]}
         recovery = sbtd_upgrade.plan_recovery(plan, partial)
         self.assertEqual(recovery["payload"]["status"], "planned")
