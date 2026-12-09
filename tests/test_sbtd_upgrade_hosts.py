@@ -702,6 +702,47 @@ class HostPlatformNormalizationTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.args[0][0], str(unrelated))
             self.assertEqual(report["hosts"][0]["host"]["checks"]["host_load"]["reason"], "host-cli-unavailable")
 
+    def test_package_launch_dependencies_are_checked_before_probe_spawn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _codex_host(base, _runtime(base))
+            project = base / "project"
+            project.mkdir()
+            host["project_roots"] = [str(project)]
+            host["executable"] = str(base / "inert-host")
+            Path(host["executable"]).touch()
+            config = Path(host["config"])
+            config.parent.mkdir(parents=True)
+            dist = base / "node_modules/@nanonets/graft/dist"
+            retired = str(dist / "cli.js")
+            ordinary = str(base / "other.js")
+            for command, args, refuse in (
+                ("npm", ["exec", "--", "node", retired], True),
+                ("npx", ["node@22", "--require", retired, ordinary], True),
+                ("npx", ["node", ordinary, retired], False),
+                ("npm", ["--script-shell=" + retired, "exec", "ordinary"], True),
+                ("npx", ["--shell", retired, "ordinary"], True),
+                ("npm", ["exec", "--", "ordinary", "--script-shell", retired], False),
+                ("bun", ["--cwd=" + str(dist), "./cli.js"], True),
+                ("bun", ["--cwd", str(base), "ordinary.js", retired], False),
+                ("npm", ["exec", "-w", "selected", "--", "node", "./entry.js"], True),
+                ("npm", ["exec", "-w", "selected", "--", "node", ordinary], False),
+                ("npm", ["--yes", "true", "--tag", "--package=@nanonets/graft", "exec", "ordinary"], True),
+                ("npx", ["--workspace", "--tag", retired], True),
+                ("npx", ["--yes", "true", "--package=@nanonets/graft"], False),
+            ):
+                with self.subTest(command=command, args=args):
+                    config.write_text(f'[mcp_servers.fixture]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n')
+                    with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
+                        report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                    reason = report["hosts"][0]["host"]["checks"]["host_load"]["reason"]
+                    if refuse:
+                        spawn.assert_not_called()
+                        self.assertEqual(reason, "unsafe-registered-server")
+                    else:
+                        self.assertEqual(spawn.call_args.args[0][0], host["executable"])
+                        self.assertEqual(reason, "host-cli-unavailable")
+
     @unittest.skipIf(os.name == "nt", "fixture uses a POSIX directory symlink")
     def test_probe_does_not_read_through_selected_project_config_parent_link(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

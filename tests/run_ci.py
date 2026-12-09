@@ -37,6 +37,8 @@ BOUND_SCOPE_CASES = (
     "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_returns_edited_original_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_directory_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_preview_and_cutover_protect_execution_paths_not_data",
+    "test_global_mcp_installation.GlobalRetirementTests.test_reset_preview_and_cutover_refuse_hidden_skill_launch_operands",
+    "test_sbtd_upgrade_hosts.HostPlatformNormalizationTests.test_package_launch_dependencies_are_checked_before_probe_spawn",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_skill_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_alias_before_disposal",
     "test_global_mcp_installation.GlobalRetirementTests.test_omp_reset_restores_external_original_if_dotenv_appears_after_withdrawal",

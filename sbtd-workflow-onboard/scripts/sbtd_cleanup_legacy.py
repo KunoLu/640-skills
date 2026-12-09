@@ -1091,6 +1091,8 @@ def _cleanup_removes_preserved_launcher(
         })
         # An opaque observation does not make a disjoint legacy-only cleanup unsafe.
         # A proven footprint intersection is checked even without a named launcher.
+        if any(error["code"] == "launch-cwd-unproven" for error in report["errors"]):
+            return True
         if (names and report["status"] == "blocked") or any(
             (bool(names) and row["at_risk"]) if row["launcher"] is None
             else (row["launcher"]["presence"] != "absent" and _launcher_in_cleanup(row["launcher"]["path"], removals)

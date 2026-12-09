@@ -1560,6 +1560,61 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertFalse(worker.exists())
         self.assertEqual(self.config.read_bytes(), raw)
 
+    def test_reset_preview_and_cutover_refuse_hidden_skill_launch_operands(self):
+        import onboard
+
+        self.launcher.unlink()  # An ordinary Skill must be protected too.
+        target = self.skills / "sbtd-task"
+        target.mkdir()
+        worker = target / "worker.js"
+        worker.write_bytes(b"// preserve this operator file\n")
+        identity = target.lstat()
+        other = self.home / "worker.js"
+        other.write_bytes(b"// unrelated entry\n")
+
+        def register(command, args):
+            raw = (f'[mcp_servers.selected]\ncommand = {json.dumps(command)}\n'
+                   f'args = {json.dumps(args)}\ncwd = {json.dumps(str(self.home))}\n').encode()
+            self.config.write_bytes(raw)
+            return raw
+
+        harmless = ("npx", ["node", str(other), str(worker)])
+        register(*harmless)
+        code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
+        self.assertEqual(code, 0, preview)
+        observed = onboard._ResetSkillCommit.require_observation_clear
+        for command, args in (
+            ("npm", ["exec", "--", "node", str(worker), str(other)]),
+            ("npx", ["--shell", str(worker), "ordinary-tool"]),
+            ("npm", ["exec", "--workspace=selected", "--", "node", "./worker.js"]),
+            ("bun", [f"--cwd={target}", "./worker.js"]),
+            ("npm", ["--yes", "true", "--tag", "--package=" + str(target), "exec", "ordinary-tool"]),
+        ):
+            with self.subTest(command=command, args=args):
+                raw = register(command, args)
+                code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
+                self.assertEqual((code, preview["graftRetirement"]["blocked"]), (2, True))
+                self.assertEqual(self.config.read_bytes(), raw)
+                register(*harmless)
+
+                def change_registration_after_withdrawal(commit, *paths, **options):
+                    observed(commit, *paths, **options)
+                    if paths == (target,) and not target.exists():
+                        self.config.write_bytes(raw)
+
+                with (
+                    patch.dict(os.environ, self.env, clear=True),
+                    patch.object(sys, "argv", ["onboard.py", "reset", "--yes", "--json",
+                                               "--global-skills-dir", str(self.skills), "--platform", "codex"]),
+                    patch.object(onboard._ResetSkillCommit, "require_observation_clear", change_registration_after_withdrawal),
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+                ):
+                    code = onboard.main()
+                self.assertEqual(code, 3, output.getvalue())
+                self.assertEqual(self.config.read_bytes(), raw)
+                self.assertTrue(os.path.samestat(identity, target.lstat()))
+                self.assertEqual(worker.read_bytes(), b"// preserve this operator file\n")
+
     def test_withdrawn_link_checks_dependencies_of_recognized_registrations(self):
         from onboard_contracts import ContractError
         from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear

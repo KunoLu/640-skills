@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-09T19:18:33.357669+08:00"
+updated_at: "2026-12-09T23:20:02.967834+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -649,3 +649,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-09T19:17:13.254268+08:00 | blocked | checking | OMP：用户授权修复 macOS 作业超时，验证后推送并等待 CI；不合并。 | run 48280345131 的 macOS 单作业内，第 6 步从 10:27:05 持续至 11:07:08 UTC；托管 runner 已执行。 |
 | 2026-12-09T19:17:36.397305+08:00 | checking | in-progress | OMP：开始 macOS 原生用例加权分片，保持原检查名与门禁。 | 上次成功的原生报告 48212989247（dd810a81）含 1062 个用例、2125.766 秒；用作调度输入，不充当新 SHA 通过证据。 |
 | 2026-12-09T19:18:33.357669+08:00 | in-progress | checking | OMP：完成 macOS 分片返修与本地验证，提交推送并等待同 SHA CI，不合并。 | 报告 ai/tasks/v2.2.0-rc.3-graft-removal/reports/macos-shards-3f2c187-x2WfVsCC/selection.xml 与同 stem 中文汇总；16 passed、22 subtests passed。两片 568+514，互斥并集等于原生 1082 项，原必跑清单不变。原名聚合门禁。README 和 CHANGELOG 双语已更新，版本检查 prompt 的范围和权限未变。 |
+| 2026-12-09T20:02:26.159678+08:00 | checking | blocked | OMP：macOS 超时返修的同提交 CI 全绿；等待最终候选内外审，按要求不合并。 | cc0949434010166b66041839c9f5254e3154ca49；https://github.com/KunoLu/640-skills/actions/runs/48290103574 ：15/15 成功。两片分别用时 13 分 28 秒、21 分钟；原名聚合门禁通过。PR #234 开放且未启用自动合并。 |
+| 2026-12-09T23:03:39.087668+08:00 | blocked | checking | OMP：用户授权核实并修复最终内审 4 项，分别验证后提交推送并等待 CI；不合并。 | cc09494 内审 CHANGES_REQUESTED：npm 子命令、执行 shell、有效 cwd、选项元数。保留 registry 与本地文件的边界。 |
+| 2026-12-09T23:04:02.163780+08:00 | checking | in-progress | OMP：开始同一共享解析路径的四项修复与消费端回归。 | 依据 npm/npx 实际选项语义及 Bun cwd 契约，仅被动观察，不执行所选注册。 |
+| 2026-12-09T23:20:02.967834+08:00 | in-progress | checking | OMP：四项包管理器启动依赖修复完成，逐项定点和组合回归通过，提交候选并等待同 SHA CI；暂不合并。 | 基点 cc09494；reports/package-parser-cc09494-qC47QnYn/ 含修复前 10 个失败子用例、四份独立通过报告及集成报告。最终组合：23 项、176 个子测试通过。独立复核补入 npx 转发与 nopt 的双阶段分界及用例。三平台清单均选择 reset 撤回重查和探针拒启。 |

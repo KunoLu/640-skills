@@ -144,7 +144,7 @@ def _argv_invokes_removed_runtime(argv: Sequence[str], *, omp_environ: Mapping[s
         retirement._launch_operands(argv) if omp_environ is None
         else retirement._omp_launch_operands(argv, omp_environ)
     )
-    return any(_removed_operand(value) for value in operands)
+    return any(_removed_operand(retirement._operand_path(operand, for_probe=True)) for operand in operands)
 
 
 class _JsonLines:
@@ -2117,7 +2117,7 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
             if row["role"] == "codex-hooks":
                 commands = retirement._hook_commands(retirement._json_document(raw))
                 if any(
-                    _removed_operand(value)
+                    _removed_operand(retirement._operand_path(value, for_probe=True))
                     for values in commands.values() for command in values
                     for value in retirement._shell_operands(command, cmd=os.name == "nt")
                 ):

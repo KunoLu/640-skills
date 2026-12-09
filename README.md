@@ -111,6 +111,7 @@ For a combined reset and retirement, review `graftRetirement.extraDirectoryEffec
 
 Before publishing a replacement external Skill or dropping its old alias, reset rechecks the selected host registrations. A new dependency stops the transaction; rollback does not overwrite an occupied name.
 Preview and publication use the same rule: a selected registration that executes a program, script or loader inside the directory prevents its replacement. An ordinary data argument under that directory does not. Update the registration or exclude the replacement before previewing again.
+For npm/npx registrations, the selected script shell and a child interpreter's entrypoint or preload count as execution dependencies. Bun entrypoints use its effective `--cwd`. If a relative entry needs a workspace directory the check cannot establish, use an absolute entrypoint and preview again; the check does not run the package manager to discover workspaces.
 
 Retirement runs before Skill installation. Keep `retirementResult` and its private plan, receipt and backups even if a later installation step fails.
 

@@ -136,16 +136,15 @@ _PYTHON_SWITCHES = frozenset("bBdEiIOPqRsStuvx")
 _PYTHON_INFORMATION = frozenset({"--help", "--help-all", "--help-env", "--help-xoptions", "--version"})
 _JS_INTERPRETER = frozenset({"node", "nodejs", "bun", "deno"})
 _NPM_EXEC_COMMANDS = frozenset({"exec", "exe", "x"})
+_NESTED_EXECUTABLES = _JS_INTERPRETER | _SHELLS | {"npm", "npx", "env", "exec", "command", "call"}
 _NPM_SHORT_OPTIONS = frozenset("?BCDEHLOPSacdfghlmnpqsvwy")
-_NPX_SWITCHES = frozenset({
-    "-y", "--yes", "--no", "--no-install", "--offline", "--prefer-offline", "--prefer-online",
-    "-q", "--quiet", "-s", "--silent", "--verbose", "-g", "--global", "-v", "--version", "-h", "--help",
-})
 _NPM_VALUE_LONG = frozenset({
     "cache", "cafile", "globalconfig", "location", "loglevel", "message", "node-options",
     "otp", "prefix", "registry", "scope", "script-shell", "shell", "tag", "user-agent",
     "userconfig", "workspace",
 })
+# nopt leaves the next option in place for plain String, not for Path or union types.
+_NPM_PLAIN_STRINGS = frozenset({"message", "m", "scope", "shell", "tag", "user-agent"})
 _NPM_SWITCH_LONG = frozenset({
     "all", "dev", "dry-run", "force", "fund", "global", "help", "ignore-scripts", "json",
     "long", "no", "no-install", "offline", "parseable", "prefer-offline", "prefer-online",
@@ -2408,7 +2407,8 @@ def _executable_name(command: str) -> str:
 class _CwdRelativeOperand:
     """An execution path, not merely a candidate wrapper argument."""
 
-    path: str
+    path: str | None
+    package_cwd: bool = False
 
 
 class _WrapperArgument(str):
@@ -2423,8 +2423,11 @@ class _RegistryOperand(str):
 _LaunchOperand = str | _CwdRelativeOperand | None
 
 
-def _operand_path(operand: _LaunchOperand) -> str | None:
-    return operand.path if isinstance(operand, _CwdRelativeOperand) else operand
+def _operand_path(operand: _LaunchOperand, *, for_probe: bool = False) -> str | None:
+    if isinstance(operand, _CwdRelativeOperand):
+        # A host-wide probe cannot assume a registration's working directory.
+        return None if for_probe and operand.package_cwd else operand.path
+    return operand
 
 
 
@@ -2699,101 +2702,159 @@ def _npm_is_switch(name: str, *, npm: bool) -> bool:
     return not npm and name in {"no-install", "q", "quiet", "v", "version", "h", "help"}
 
 
-def _npm_exec_operands(rest: Sequence[str], *, npm: bool) -> Iterator[str | None]:
-    """Yield package specs and the command. Unknown option arity stays unresolved."""
-    packages: list[str] = []
-    command: str | None = None
-    separated = False
-    index = 0
-    while index < len(rest):
-        arg = rest[index]
-        if separated:
-            if command is None:
-                command = arg
+@dataclass(slots=True)
+class _NpmInvocation:
+    packages: list[str]
+    command: list[str]
+    shell: str | None = None
+    workspace: bool = False
+    call: bool = False
+
+
+def _npx_option_end(argv: Sequence[str]) -> int:
+    """Find where npx inserts --, before npm's separate typed option pass."""
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--" or not arg.startswith("-"):
+            break
+        name, attached, _ = _npm_flag_name(arg)
+        index += 1
+        if not attached and index < len(argv) and not _npm_is_switch(name, npm=False):
+            if name in _NPX_FORCED_VALUES or not argv[index].startswith("-"):
+                index += 1
+    return index
+
+
+def _npm_invocation(argv: Sequence[Any], *, npm: bool) -> _NpmInvocation | None:
+    """Separate npm options from the child's argv without invoking a package manager."""
+    if any(not isinstance(arg, str) for arg in argv):
+        return None
+    parsed = _NpmInvocation([], [])
+    exec_seen = not npm
+    index = 1
+    option_end = len(argv) if npm else _npx_option_end(argv)
+    while index < len(argv):
+        arg = argv[index]
+        index += 1
+        if not npm and index - 1 == option_end and arg != "--":
+            parsed.command.extend(argv[option_end:])
             break
         if arg == "--":
-            separated = True
-            index += 1
-            continue
+            if not exec_seen:
+                if index == len(argv) or argv[index] not in _NPM_EXEC_COMMANDS:
+                    return _NpmInvocation([], [])
+                index += 1
+                exec_seen = True
+            parsed.command.extend(argv[index:])
+            break
         if not arg.startswith("-"):
-            if command is None:
-                command = arg
-            # npx stops at its first positional. npm exec keeps parsing until --,
-            # so a later --package is still an npm option, not a bin argument.
-            if not npm:
-                break
-            index += 1
-            continue
-        if _npm_call_option(arg):
-            yield None
-            return
-        name, attached, value = _npm_flag_name(arg)
-        if _npm_selects_package(name, npm=npm):
-            if attached:
-                chosen = value
-            elif index + 1 < len(rest):
-                chosen = rest[index + 1]
-                index += 1
+            if not exec_seen:
+                if arg not in _NPM_EXEC_COMMANDS:
+                    return _NpmInvocation([], [])
+                exec_seen = True
             else:
-                chosen = ""
-            if not chosen:
-                yield None
-                return
-            packages.append(chosen)
-            index += 1
+                parsed.command.append(arg)
             continue
-        if _npm_takes_value(name, npm=npm):
-            always = npm or name in _NPX_FORCED_VALUES
-            if not attached and (
-                always or (index + 1 < len(rest) and not rest[index + 1].startswith("-"))
-            ):
+
+        name, attached, value = _npm_flag_name(arg)
+        following = argv[index] if index < option_end else None
+        call = _npm_call_option(arg)
+        package = _npm_selects_package(name, npm=npm)
+        if call or package or _npm_takes_value(name, npm=npm):
+            if not attached:
+                value = ""
+                if isinstance(following, str) and following != "--" and (
+                    not following.startswith("-") or (not npm and name in _NPX_FORCED_VALUES)
+                    or name not in _NPM_PLAIN_STRINGS
+                ):
+                    value = following
+                    index += 1
+            if call:
+                parsed.call = True
+            elif package:
+                if not value:
+                    return None
+                parsed.packages.append(value)
+            elif name == "script-shell" or (not npm and name == "shell"):
+                parsed.shell = value or None
+            elif name in {"workspace", "w"}:
+                parsed.workspace = True
+            continue
+        if _npm_is_switch(name, npm=npm):
+            # Loglevel shorthands inject their own value. npx puts a delimiter
+            # before a separate literal true/false, unlike npm's Boolean parser.
+            boolean = name not in {"d", "q", "s", "quiet", "silent", "verbose"}
+            nullable = name in {"yes", "y", "no", "n", "production", "workspaces"}
+            if not attached and boolean and (following in ("true", "false") or (nullable and following == "null")):
+                value = following
                 index += 1
-            index += 1
+            if name == "workspaces" and value not in {"false", "null"}:
+                parsed.workspace = True
             continue
-        if attached or _npm_is_switch(name, npm=npm):
-            index += 1
-            continue
-        yield None
-        return
-    yield from packages
-    if command:
-        yield command
+        if not attached:
+            return None  # Unknown arity must not shift the executable boundary.
+    return parsed if exec_seen else _NpmInvocation([], [])
 
 
-def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | None]:
-    if npm:
-        packages: list[str | None] = []
-        opaque_call = False
-        for arg in args:
-            if arg in _NPM_EXEC_COMMANDS:
-                break
-            if arg == "--":
-                if next(args, None) is not None:
-                    yield None
-                return
-            if not arg.startswith("-"):
-                return  # A different npm subcommand; its arguments are not exec operands.
-            name, equals, value = _npm_flag_name(arg)
-            if _npm_selects_package(name, npm=True):
-                packages.append((value if equals else next(args, "")) or None)
-            elif _npm_call_option(arg):
-                opaque_call = True
-                if not equals:
-                    next(args, None)
-            elif _npm_takes_value(name, npm=True):
-                if not equals:
-                    next(args, None)
-            elif not equals and not _npm_is_switch(name, npm=True):
-                # Without the option's arity the executable boundary is unknown.
-                yield None
-                return
-        else:
-            return
-        if opaque_call or None in packages:
-            yield None
-            return
-        yield from packages
-    yield from _npm_exec_operands(list(args), npm=npm)
+def _package_file(value: str) -> bool:
+    return value.startswith((".", "~", "$", "%")) or "/" in value or "\\" in value or bool(Path(value).drive)
+
+
+def _rebase_operand(operand: _LaunchOperand, base: _LaunchOperand) -> _LaunchOperand:
+    """Only rebase execution paths. PATH commands, registry specs and data keep their meaning."""
+    if not isinstance(operand, _CwdRelativeOperand) or operand.path is None:
+        return operand
+    path = _operand_path(base)
+    if not path:
+        return _CwdRelativeOperand(None, package_cwd=True)
+    # Path elides "." without collapsing ".." across a potential link.
+    joined = str(Path(path) / operand.path)
+    return joined if _absolute_launch_path(joined) else _CwdRelativeOperand(joined, package_cwd=True)
+
+
+def _js_entrypoints(args: Iterator[str], name: str, *, wrapper_args: bool) -> tuple[list[str | None], str | None]:
+    # Bun applies its cwd to preloads as well, including ones preceding the option.
+    paths: list[str | None] = []
+    cwd = None
+    for arg in args:
+        option, equals, value = arg.partition("=")
+        if name == "bun" and option == "--cwd":
+            cwd = value if equals else next(args, "")
+        elif option in {"--eval", "--print"} or arg.startswith(("-e", "-p")) or (
+            name in {"bun", "deno"} and arg in {"eval", "repl", "x", "exec"}
+        ):
+            paths.append(None)
+            break
+        elif name in {"deno", "bun"} and arg == "run":
+            continue
+        elif name in {"bun", "deno"} and option in {"-c", "--config"}:
+            if name == "deno" and not equals:
+                next(args, None)
+        elif name in {"node", "nodejs"} and (option in _NODE_DATA_OPTIONS or arg == "-C"):
+            if not equals:
+                next(args, None)
+        elif ((name in {"node", "nodejs"} and arg in _NODE_SWITCHES)
+              or (name == "deno" and arg in {"-A", "--allow-all"})):
+            continue
+        elif arg in {"--port", "--inspect-port"}:
+            next(args, None)
+        elif option in {"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"}:
+            paths.append((value if equals else next(args, "")) or None)
+        elif arg.startswith("-r") and len(arg) > 2:
+            paths.append(arg[2:])
+        elif arg == "--":
+            paths.append(next(args, "") or None)
+            break
+        elif wrapper_args and arg.startswith("--entry="):
+            paths.append(value or None)
+        elif not arg.startswith("-"):
+            paths.append(arg)
+            break  # The script's remaining arguments are data.
+        elif not equals:
+            paths.append(None)
+            break
+    return paths, cwd
 
 
 def _launch_operands(
@@ -2805,17 +2866,18 @@ def _launch_operands(
         return
     operand_environ = shell_environ if direct_environ is None else direct_environ
 
-    def at_cwd(value: str, *, file_operand: bool = False, wrapper_argument: bool = False) -> _LaunchOperand:
+    def at_cwd(value: str, *, file_operand: bool = False, wrapper_argument: bool = False,
+               rebase: bool = False) -> _LaunchOperand:
         if operand_environ is not None:
             if (resolved := _codex_path(value, operand_environ)) is None:
                 return None
             value = resolved
-        track_relative = wrapper_args and not wrapper_argument
-        if (uncertain_cwd or track_relative) and value and not _absolute_launch_path(value):
-            if uncertain_cwd and (file_operand or Path(value).name != value or value.casefold() == _LAUNCHER_NAME):
+        if value and not _absolute_launch_path(value) and not wrapper_argument and (
+            file_operand or os.path.dirname(value) or value.casefold() == _LAUNCHER_NAME
+        ):
+            if uncertain_cwd and not rebase:
                 return None
-            if track_relative and (file_operand or os.path.basename(value) != value):
-                return _CwdRelativeOperand(value)
+            return _CwdRelativeOperand(value)
         return _WrapperArgument(value) if wrapper_argument else value
 
     yield at_cwd(command)
@@ -2858,17 +2920,41 @@ def _launch_operands(
             return
         return
     if name in {"npm", "npx"}:
-        for operand in _npm_launch_operands(args, npm=name == "npm"):
-            if operand is None:
-                yield None
-            elif _REGISTRY_SPEC.fullmatch(operand):
-                yield _RegistryOperand(operand)
+        invocation = _npm_invocation(argv, npm=name == "npm")
+        if invocation is None or depth >= 4:
+            yield None
+            return
+        for spec in invocation.packages:
+            if _REGISTRY_SPEC.fullmatch(spec):
+                yield _RegistryOperand(spec)
             else:
-                file_operand = operand.startswith(("~", "$", "%", "/", ".", "\\")) or (
-                    "/" in operand or "\\" in operand
-                    or (os.name == "nt" and len(operand) > 2 and operand[1] == ":")
-                )
-                yield at_cwd(operand, file_operand=file_operand)
+                operand = at_cwd(spec, file_operand=_package_file(spec), rebase=invocation.workspace)
+                yield _rebase_operand(operand, None) if invocation.workspace else operand
+        if invocation.shell:
+            shell = at_cwd(invocation.shell, file_operand=_package_file(invocation.shell), rebase=invocation.workspace)
+            yield _rebase_operand(shell, None) if invocation.workspace else shell
+        if invocation.call:
+            yield None
+            return
+        child = invocation.command
+        if not child:
+            return
+        binary = child[0]
+        # With no --package, npm infers the bin from the package spec.
+        package_name, version_sep, _ = binary.partition("@")
+        if not invocation.packages and version_sep and package_name in {"node", "bun", "deno"}:
+            binary = child[0] = package_name
+        child_name = _executable_name(binary)
+        if _REGISTRY_SPEC.fullmatch(binary):
+            yield _RegistryOperand(binary)
+        elif child_name in _NESTED_EXECUTABLES or _PYTHON_INTERPRETER.fullmatch(child_name):
+            for operand in _launch_operands(child, wrapper_args=wrapper_args, depth=depth + 1,
+                                           uncertain_cwd=uncertain_cwd and not invocation.workspace, shell_environ=shell_environ,
+                                           direct_environ=direct_environ):
+                yield _rebase_operand(operand, None) if invocation.workspace else operand
+        else:
+            executable = at_cwd(binary, file_operand=_package_file(binary), rebase=invocation.workspace)
+            yield _rebase_operand(executable, None) if invocation.workspace else executable
         return
     if name in _SHELLS:
         yield from _shell_invocation_operands(
@@ -2890,47 +2976,11 @@ def _launch_operands(
         if wrapper_args:
             yield from (at_cwd(arg, wrapper_argument=True) for arg in _omp_launch_args(tuple(args)))
         return
-    for arg in args:
-        option, equals, value = arg.partition("=")
-        if (option in {"--eval", "--print"} or arg.startswith(("-e", "-p"))
-                or name in {"bun", "deno"} and arg in {"eval", "repl", "x", "exec"}):
-            yield None  # Inline source has no statically provable script path.
-            return
-        if name in {"deno", "bun"} and arg == "run":
-            continue
-        if name in {"bun", "deno"} and option in {"-c", "--config"}:
-            # bun accepts only -c=path. deno -c/--config names a config file, not the script.
-            if name == "deno" and not equals:
-                next(args, None)
-            continue
-        if name in {"node", "nodejs"} and (option in _NODE_DATA_OPTIONS or arg == "-C"):
-            if not equals:
-                next(args, None)
-            continue
-        if ((name in {"node", "nodejs"} and arg in _NODE_SWITCHES)
-                or (name == "deno" and arg in {"-A", "--allow-all"})):
-            continue
-        if arg in {"--port", "--inspect-port"}:
-            next(args, None)
-        elif option in {"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"}:
-            path = value if equals else next(args, "")
-            yield at_cwd(path, file_operand=True) if path else None
-        elif arg.startswith("-r") and len(arg) > 2:
-            yield at_cwd(arg[2:], file_operand=True)
-        elif arg == "--":
-            script = next(args, "")
-            yield at_cwd(script, file_operand=True) if script else None
-            return
-        elif wrapper_args and arg.startswith("--entry="):
-            yield at_cwd(arg.partition("=")[2], file_operand=True)
-        elif not arg.startswith("-"):
-            # An interpreter runs the script, not its trailing arguments.
-            yield at_cwd(arg, file_operand=True)
-            return
-        elif not equals:
-            # Its arity is unknown: the next word might not be the script.
-            yield None
-            return
+    paths, cwd = _js_entrypoints(args, name, wrapper_args=wrapper_args)
+    base = at_cwd(cwd, file_operand=True) if cwd else None
+    for path in paths:
+        operand = at_cwd(path, file_operand=True, rebase=cwd is not None) if path else None
+        yield _rebase_operand(operand, base) if cwd is not None else operand
 
 
 def _omp_launch_operands(
@@ -2946,7 +2996,7 @@ def _omp_launch_operands(
         if expanded_path == path:
             yield operand
         elif expanded_path is not None and isinstance(operand, _CwdRelativeOperand):
-            yield _CwdRelativeOperand(expanded_path)
+            yield _CwdRelativeOperand(expanded_path, package_cwd=operand.package_cwd)
         elif expanded_path is not None and isinstance(operand, _WrapperArgument):
             yield _WrapperArgument(expanded_path)
         else:
@@ -2981,18 +3031,21 @@ def _codex_dependency(
     unresolved = False
     withdrawing = bool(retiring or replacement_roots)
     for operand in operands:
+        package_relative = isinstance(operand, _CwdRelativeOperand) and operand.package_cwd
         spelling = _operand_path(operand)
-        if spelling is None:
-            unresolved = True
-            continue
         if isinstance(operand, _RegistryOperand):
             continue
-        if "\x00" in spelling:
+        if spelling is not None and "\x00" in spelling:
             continue
-        path = _codex_path(spelling, context)
+        path = _codex_path(spelling, context) if spelling is not None else None
         unbased = path is None or (not _absolute_launch_path(path) and (
             not cwds or (os.name == "nt" and any(not _absolute_launch_path(os.path.join(root, path)) for root in cwds))
         ))
+        if package_relative and unbased and replacement_roots:
+            _fail("launch-cwd-unproven", "a relative execution path depends on an unverified working directory")
+        if spelling is None:
+            unresolved = True
+            continue
         # Only execution paths need a proved base regardless of basename.
         # Tentative wrapper arguments retain the narrower legacy-name check.
         if unbased and (
@@ -3635,7 +3688,7 @@ def inspect_retirement(
             ):
                 unverified.append({"path": str(config["path"]), "code": error.code, "reason": error.message})
                 continue
-            if error.code != "invalid-config":
+            if error.code not in {"invalid-config", "launch-cwd-unproven"}:
                 raise
             errors.append({"path": str(config["path"]), "code": error.code, "reason": error.message})
     for root in parsed["projects"]:

@@ -3575,6 +3575,61 @@ Set-Acl -LiteralPath $path -AclObject $acl
             self.assertFalse(view["stop"])
             self.assertEqual(config.read_bytes(), raw)
 
+    def test_package_invocation_preserves_child_script_not_its_data(self):
+        self._assert_package_dependencies([
+            ("npm", ["exec", "--", "node", str(self.launcher)], True),
+            ("npx", ["node", "--require", str(self.launcher), "other.js"], True),
+            ("npm", ["exec", "--", "node", str(self.home / "other.js"), str(self.launcher)], False),
+            ("npm", ["exec", "--", "fixture-tool", str(self.launcher)], False),
+        ])
+
+    def test_package_shell_is_an_execution_dependency(self):
+        self._assert_package_dependencies([
+            ("npm", ["--script-shell", str(self.launcher), "exec", "--", "fixture-tool"], True),
+            ("npm", ["exec", "--script-shell=" + str(self.launcher), "fixture-tool"], True),
+            ("npx", ["--shell", str(self.launcher), "fixture-tool"], True),
+            ("npx", ["--shell=" + str(self.launcher), "fixture-tool"], True),
+            ("npx", ["fixture-tool", "--shell", str(self.launcher)], False),
+            ("npm", ["exec", "--", "fixture-tool", "--script-shell", str(self.launcher)], False),
+        ])
+
+    def test_package_working_directory_is_not_the_registration_directory(self):
+        root = self.launcher.parent
+        self._assert_package_dependencies([
+            ("bun", [f"--cwd={root}", "run", "./" + self.launcher.name], True),
+            ("bun", ["--preload", "./" + self.launcher.name, f"--cwd={root}", "other.js"], True),
+            ("bun", [f"--cwd={self.home}", "other.js", str(self.launcher)], False),
+            ("npm", ["-w", "selected", "exec", "--", "node", "./worker.js"], True),
+            ("npm", ["exec", "--workspace=selected", "--", "node", str(self.home / "other.js")], False),
+            ("npx", ["-w", "selected", "@scope/fixture-tool"], False),
+        ])
+
+    def test_npm_consumes_boolean_and_string_arguments_by_type(self):
+        script = str(self.launcher)
+        self._assert_package_dependencies([
+            ("npm", ["--yes", "true", "exec", "--", script], True),
+            ("npm", ["exec", "--yes", "false", "--", script], True),
+            ("npm", ["exec", "--tag", "--package", script, "fixture-tool"], True),
+            ("npm", ["--scope", "--package=" + script, "exec", "--", "fixture-tool"], True),
+            ("npm", ["exec", "--tag", script, "fixture-tool"], False),
+            ("npm", ["--yes", "null", "exec", "--", script], True),
+            ("npx", ["--workspace", "--tag", script], True),
+            ("npx", ["--prefix", "--tag", "fixture-tool", "--package", script], True),
+            ("npx", ["--yes", "true", script], False),  # npx inserts -- before the first positional.
+        ])
+
+    def _assert_package_dependencies(self, cases):
+        config = self.home / "mcp.json"
+        for command, args, blocked in cases:
+            with self.subTest(command=command, args=args):
+                raw = self._write(config, {"mcpServers": {"selected": {
+                    "command": command, "args": args, "cwd": str(self.home),
+                }}})
+                view = render_candidates(inspect_retirement(selections=self._select(config)), purpose="reset")
+                self.assertEqual(view["stop"], blocked)
+                self.assertFalse(view["candidates"])
+                self.assertEqual(config.read_bytes(), raw)
+
     def test_shell_home_and_js_launch_flags(self):
         config = self.home / "mcp.json"
         ordinary = self.home / "ordinary.js"
