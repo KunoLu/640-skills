@@ -35,9 +35,9 @@
 
 - 协议模块／交换schema变更须核对严格解码、闭集字段、批准快照、资源归属／ID、累计证据和单JSON输出；不修改原生验证报告schema。检查公开入口与真实handler是否已原子接线，不能以文件存在或接口fixture通过冒充migration/deployment/recovery可执行，也不注册占位handler。目录复制或`npx skills add`不安装Python依赖；依赖须惰性加载、缺失fail-closed，必要时在完整隔离安装副本中分别验证无依赖和按副本requirements准备依赖的路径，不以宿主CI已有包推断用户副本可用，不改真实HOME或全局Python。
 
-- 验证根 `.gitignore` 内容严格为十行且顺序一致：`.DS_Store`、`/.sbtd`、`/docs/handoffs`、`/ai/tasks/**/reports`、`/graft`、`/.graft`、`__pycache__/`、`AGENTS.md`、`.chrome-devtools-mcp/`、`.playwright-mcp/`；与业务项目模板独立。用原生Git正反检查本地根、文件／symlink和同名业务子目录，确认共享任务正文／spec／lessons及ENTRYPOINT可追踪，任务reports本地产物被忽略。旧工具根已不受该文件保护；检查磁盘与索引残留，未知或敏感内容先报告并等待授权，不自动删除、untrack或加入提交。保留历史lesson原文，只维护现行规则说明。验证 `git ls-files -- AGENTS.md ENTRYPOINT.md` 只包含 `ENTRYPOINT.md`。`AGENTS.md` 若存在可读取、评估或修改；缺失时跳过，不得把它的存在当作 Gate。
+- 验证根 `.gitignore` 内容严格为十三行且顺序一致：`.DS_Store`、`/.sbtd`、`/docs/handoffs`、`/ai/tasks/**/reports`、`/graft`、`/.graft`、`__pycache__/`、`/.pytest_cache/`、`/.ruff_cache/`、`node_modules/`、`AGENTS.md`、`.chrome-devtools-mcp/`、`.playwright-mcp/`；与业务项目模板独立。用原生Git正反检查本地根、文件／symlink和同名业务子目录，确认共享任务正文／spec／lessons及ENTRYPOINT可追踪，任务reports本地产物被忽略。旧工具根已不受该文件保护；检查磁盘与索引残留，未知或敏感内容先报告并等待授权，不自动删除、untrack或加入提交。保留历史lesson原文，只维护现行规则说明。验证 `git ls-files -- AGENTS.md ENTRYPOINT.md` 只包含 `ENTRYPOINT.md`。`AGENTS.md` 若存在可读取、评估或修改；缺失时跳过，不得把它的存在当作 Gate。
 
-- 核对两份 README 与本 prompt 均指向 `docs/lessons.md` 短入口，入口路由和 `docs/lessons/index.md` 的 detail 文件及锚点可解析；每个 lesson ID 只对应一处 topic / archive 完整记录。topics 中的三／四／五行状态保留为历史，不覆盖上面的现行十行验收；入口只链接当前规则，不要求保留旧五行摘要，不为通过新验收改写历史详情。
+- 核对两份 README 与本 prompt 均指向 `docs/lessons.md` 短入口，入口路由和 `docs/lessons/index.md` 的 detail 文件及锚点可解析；每个 lesson ID 只对应一处 topic / archive 完整记录。topics 中的历史行数不覆盖上面的现行验收；入口只链接当前规则，不要求保留旧五行摘要，不为通过新验收改写历史详情。
 
 - 验证 project-only 安装契约：付费 React Bits Skill 固定落在 `.agents/skills/react-bits-pro/SKILL.md` 且使用覆盖语义；项目 `.gitignore` 重复执行不产生重复行，现有通用保护保持，v2新模板无Trellis/GitNexus旧段。原生Git确认`/.sbtd`、`/docs/handoffs`、`/graft`、`/.graft`保护根级目录／文件／symlink且不误伤同名业务子目录；AGENTS/CLAUDE、共享`.agents`、ai/tasks正文含子任务和归档、docs/spec/lessons、CONTEXT/ADR、features、maestro/flow与三个可入库Web manifest可追踪。`/ai/tasks/**/reports`保护普通／嵌套／季度及undated归档任务的报告目录、同名文件／symlink与全部后代；`reports.md`、业务`src/reports/`和根`reports/`不受此规则影响。安装器探针与模板同批对齐；broad ai/docs/tests或重新包含冲突须返回具体来源，无规则覆盖则报告缺失规则，Git不可用不得报已验证。已有项目只追加新保护，不自动删除旧段、untrack数据或证明所有权／迁移完成；真实清理另经授权。报告原件与汇总本地留存，不自动公开或迁移其他runner报告目录；ignore不能替代脱敏或阻止强制添加。
 
