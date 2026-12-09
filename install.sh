@@ -70,8 +70,10 @@ Options:
       Forward directly to scripts/onboard.py migration without onboarding.
   recovery --phase <phase> [recovery options]
       Forward directly to scripts/onboard.py recovery without onboarding.
-  cleanup-legacy --phase <plan|apply> [cleanup options]
-      Forward directly to scripts/onboard.py; no normal onboarding.
+  cleanup-legacy --phase <plan|apply|rollback> [cleanup options]
+      Plan accepts --retirement-evidence <descriptor-in-private-vault>. Rollback requires
+      --plan <plan-file>, --cleanup-receipt <matching-receipt> and
+      --confirm-cleanup <plan-id> to restore. No normal onboarding.
   upgrade --phase <plan|apply|verify|authorize-link> [upgrade options]
       Forward the selected upgrade phase. Link authorization is a separate opt-in.
   -h, --help

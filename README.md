@@ -342,7 +342,7 @@ executor and preserve the existing installation; request that installation appro
 Agree an external private vault, custodian, retained originals, publication decisions,
 approved candidates and recovery limits. Show the real migration plan before requesting apply.
 After authorized apply, request deployment approval separately; consume the bound
-manifest/receipts for new rules/Skills/wiring, then verify data, host behavior and recovery evidence.
+manifest/receipts for the new rules and Skills. Verify the ignore entries, data, host behavior and recovery evidence.
 Only after verification, display batch and fresh cleanup candidates and request deletion
 approval separately. Keep unknown content and backups; do not promise writable Trellis rollback.
 Stop at each unapproved phase. Do not use reset as a substitute for upgrade or migration.
