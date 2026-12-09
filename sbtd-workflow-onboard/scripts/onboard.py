@@ -8097,7 +8097,7 @@ def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> 
 
 # Advertise the current mutation guards to the root installers, not to old plans.
 INSTALLER_WRITE_CONTRACT = 3
-INSTALLER_OMP_WRITE_CONTRACT = 5
+INSTALLER_OMP_WRITE_CONTRACT = 6
 
 
 def installer_setup_preflight(action: str, argv: list[str]) -> int:

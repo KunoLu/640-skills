@@ -1015,7 +1015,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 5:
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
 name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
 handler = module.get(name)
@@ -1131,7 +1131,7 @@ configure_omp_stdio() {
     die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
   fi
 
-  if ! "$PYTHON_BIN" -B "$OMP_WRITER" \
+  if ! "$PYTHON_BIN" -IB -X utf8 "$OMP_WRITER" \
       "$target" "$checked" "$name" "$command" "$args_json" "$env_json"; then
     die "Oh My Pi MCP setup did not complete."
   fi

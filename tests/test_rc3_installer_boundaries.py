@@ -188,6 +188,53 @@ class InstallerBoundaryTests(unittest.TestCase):
             result = check(*action)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_isolated_omp_writer_reports_unicode_after_publication(self):
+        from unittest.mock import patch
+
+        scripts = installer_flow.SOURCE_ROOT / "scripts"
+        with patch.object(sys, "path", [str(scripts), *sys.path]):
+            from sbtd_installer_omp import destination_identity, destination_token
+
+        target = self.fixture.root.resolve() / "规则" / "mcp.json"
+        target.parent.mkdir()
+        name = "検査"
+        poison = self.fixture.root / "external-python"
+        poison.mkdir()
+        marker = poison / "imported"
+        (poison / "sitecustomize.py").write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('imported')\n", encoding="utf-8",
+        )
+        (poison / "sbtd_project.py").write_text("raise RuntimeError('external import')\n", encoding="utf-8")
+        env = {**os.environ, "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0",
+               "PYTHONPATH": str(poison), "PYTHONUSERBASE": str(poison)}
+        for powershell in (False, True):
+            with self.subTest(powershell=powershell):
+                token = destination_token(target, destination_identity(target), target.read_bytes() if target.exists() else None)
+                args = ["--powershell"] if powershell else ["fixture-only", "[]", "{}"]
+                content = json.dumps({"mcpServers": {name: {"type": "stdio", "command": "fixture-only",
+                                                           "args": [], "env": {}}}}).encode()
+                result = subprocess.run(
+                    [sys.executable, "-IB", "-X", "utf8", str(scripts / "sbtd_installer_omp.py"),
+                     str(target), token, name, *args],
+                    env=env, input=content if powershell else None, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"wrote {name} MCP server to {target}", result.stdout.decode("utf-8"))
+                self.assertEqual(json.loads(target.read_bytes())["mcpServers"][name]["command"], "fixture-only")
+                self.assertFalse(marker.exists())
+
+    def test_powershell_omp_menu_decodes_writer_output_and_restores_console_encoding(self):
+        run, _, env = self.wrapper(powershell=True)
+        home = self.fixture.root / "用户"
+        home.mkdir()
+        env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"),
+                   FIXTURE_CHECK_UNICODE_OUTPUT="1")
+        completed = run("oh-my-pi", user_input="1\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertIn(str(home), completed.stdout)
+        config = json.loads((home / ".omp/agent/mcp.json").read_bytes())
+        self.assertIn("chrome-devtools", config["mcpServers"])
+
     def omp_menu_refuses_old_contract_before_writes(self, *, powershell):
         run, home, env = self.wrapper(powershell=powershell)
         project = self.fixture.project_root
@@ -220,6 +267,8 @@ class InstallerBoundaryTests(unittest.TestCase):
             (scripts, b"INSTALLER_OMP_WRITE_CONTRACT = 4\n"),
             (scripts[:1], b"INSTALLER_OMP_WRITE_CONTRACT = 4\n"),
             (scripts[1:], b"INSTALLER_OMP_WRITE_CONTRACT = 4\n"),
+            (scripts[:1], b"INSTALLER_OMP_WRITE_CONTRACT = 5\n"),
+            (scripts[1:], b"INSTALLER_OMP_WRITE_CONTRACT = 5\n"),
         ):
             with self.subTest(outdated=[script.name for script in outdated], declared=bool(old_declaration)):
                 for script, raw in current.items():
@@ -582,7 +631,7 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.preflight_import_paths(powershell=True)
 
     def omp_first_run_rules(self, *, powershell):
-        run, home, _ = self.wrapper(powershell=powershell)
+        run, home, env = self.wrapper(powershell=powershell)
         root = home / ".omp"
         rules = root / "agent/AGENTS.md"
         declined = run("oh-my-pi", user_input="\n")
@@ -590,6 +639,8 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.assertFalse(root.exists())
         self.assertIn(str(rules), declined.stdout.split("Available MCP options:", 1)[0])
 
+        env["PYTHONIOENCODING"] = "ascii"
+        env["PYTHONUTF8"] = "0"
         completed = run("oh-my-pi", user_input="1,2\n")
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         template = installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md"

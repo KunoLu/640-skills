@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
 
-if __name__ == "__main__" and getattr(sys.flags, "safe_path", False):
+if __name__ == "__main__" and getattr(sys.flags, "safe_path", sys.flags.isolated):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from onboard_contracts import ContractError
@@ -24,7 +24,7 @@ from sbtd_migration_files import _entry_at, _hash_stream, _is_reparse, _lstat, _
 from sbtd_project import TaskDataError, open_regular_file
 
 
-INSTALLER_OMP_WRITE_CONTRACT = 5
+INSTALLER_OMP_WRITE_CONTRACT = 6
 _WINDOWS_TRAVERSE = 0x0020
 
 

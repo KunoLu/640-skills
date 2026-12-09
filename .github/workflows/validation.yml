@@ -70,6 +70,7 @@ jobs:
         run: >-
           PYTHONPATH=tests python -B -m unittest
           test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_preflight_excludes_project_import_paths
+          test_rc3_installer_boundaries.InstallerBoundaryTests.test_isolated_omp_writer_reports_unicode_after_publication
 
       - name: Preserve native results and Chinese summary
         if: always()

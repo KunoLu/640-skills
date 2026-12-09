@@ -810,7 +810,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 5:
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
 name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
 handler = module.get(name)
@@ -940,12 +940,22 @@ function Configure-OmpStdio {
     env = $ServerEnv
   }
   $config.mcpServers | Add-Member -MemberType NoteProperty -Name $Name -Value $server -Force
-  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $previousConsoleEncoding = [Console]::OutputEncoding
+  $previousOutputEncoding = $OutputEncoding
+  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $OutputEncoding = [Console]::OutputEncoding
   $writeArgs = $PythonPrefix + @(
-    "-B", $script:OmpWriter, $target, $checked[0], $Name, "--powershell"
+    "-IB", "-X", "utf8", $script:OmpWriter, $target, $checked[0], $Name, "--powershell"
   )
-  ($config | ConvertTo-Json -Depth 20) | & $PythonExe @writeArgs
-  if ($LASTEXITCODE -ne 0) {
+  try {
+    ($config | ConvertTo-Json -Depth 20) | & $PythonExe @writeArgs
+    $writerExitCode = $LASTEXITCODE
+  }
+  finally {
+    [Console]::OutputEncoding = $previousConsoleEncoding
+    $OutputEncoding = $previousOutputEncoding
+  }
+  if ($writerExitCode -ne 0) {
     Stop-WithMessage "Oh My Pi MCP setup did not complete."
   }
   $script:OmpRulesPlan = $null

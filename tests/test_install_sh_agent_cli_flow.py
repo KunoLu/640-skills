@@ -98,13 +98,13 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             if [ "$1" = "-" ]; then
               exec "$REAL_PYTHON" "$@"
             fi
+            case "$1:$2:$3:$4" in
+              -IB:-X:utf8:*sbtd_installer_omp.py) exec "$REAL_PYTHON" "$@" ;;
+            esac
             if [ "$1" = "-IB" ]; then
               printf '%s\n' "$*" >> "$FAKE_ONBOARD_CAPABILITY_LOG"
               exec "$REAL_PYTHON" "$@"
             fi
-            case "$1:$2" in
-              -B:*sbtd_installer_omp.py) exec "$REAL_PYTHON" "$@" ;;
-            esac
             if [ "$1" = "-ESB" ]; then
               if [ -n "${FAKE_MCP_TOML_READERS:-}" ]; then
                 with_toml_readers "$@"
@@ -1871,6 +1871,17 @@ $scope = @{}
 if ($env:FIXTURE_PROJECT) { $scope.ProjectsRoot = $env:FIXTURE_PROJECT }
 if ($env:FIXTURE_GLOBAL_AGENTS) { $scope.GlobalAgentsPath = $env:FIXTURE_GLOBAL_AGENTS }
 if ($env:FIXTURE_ASSUME_YES) { $scope.Yes = $true }
+if ($env:FIXTURE_CHECK_UNICODE_OUTPUT) {
+  [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(1252)
+  $output = & $env:FIXTURE_INSTALL_PS1 -SourceRoot $env:FIXTURE_SOURCE_ROOT -Platform 'oh-my-pi' @scope `
+    -GlobalSkillsDir $env:FIXTURE_SKILLS -Action $env:FIXTURE_ACTION -SkipProjectAgents -NoColor
+  $code = $LASTEXITCODE
+  if (-not ($output | Where-Object { $_ -like "*$env:HOME*" })) { throw "writer output did not preserve the Unicode path" }
+  if ([Console]::OutputEncoding.CodePage -ne 1252) { throw "installer did not restore console output encoding" }
+  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $output
+  exit $code
+}
 & $env:FIXTURE_INSTALL_PS1 -SourceRoot $env:FIXTURE_SOURCE_ROOT -Platform 'oh-my-pi' @scope `
   -GlobalSkillsDir $env:FIXTURE_SKILLS -Action $env:FIXTURE_ACTION -SkipProjectAgents -NoColor
 exit $LASTEXITCODE

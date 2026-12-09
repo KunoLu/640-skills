@@ -202,6 +202,8 @@ WINDOWS_CASES = (
     "test_sbtd_task_state.TaskStoreTests.test_windows_case_distinct_git_images_are_not_the_same_file",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_uses_setup_binding",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_refuses_changed_skills_root",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_isolated_omp_writer_reports_unicode_after_publication",
+    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_decodes_writer_output_and_restores_console_encoding",
     "test_sbtd_retirement.RetirementProofTests.test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp",
     "test_sbtd_migration_files.MigrationFileTests.test_private_receipt_can_be_published_while_its_evidence_is_held",
     "test_sbtd_retirement.RetirementProofTests.test_windows_retirement_keeps_original_when_disposal_evidence_changes",
