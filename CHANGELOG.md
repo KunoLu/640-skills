@@ -11,6 +11,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 ### Changed
 
+- The `macos-bash-installer` CI check now verifies two weighted native test shards instead of running the entire suite under one 40-minute deadline. Both shards must pass and cover the original scope exactly once.
 - Recovery distinguishes publication from disposal: a failed disposal cannot become a successful restore on retry. Upgrade verification also distinguishes a matching installed file or Skill from a completed disposal, and recovery keeps an unattributed write blocked even when the bytes match.
 - Installer workflow checks cover the selected route's transitive writers. PowerShell direct invocation forwards workflow arguments, and a blocked prerequisite check stops optional installation.
 - Windows CI now verifies permission-sensitive reconciliation with a temporary standard user. The original test must both refuse directory listing and publish evidence by its known path; an administrator run or skipped check does not satisfy this gate.

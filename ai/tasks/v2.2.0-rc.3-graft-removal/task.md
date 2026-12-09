@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-09T18:21:35.206404+08:00"
+updated_at: "2026-12-09T19:18:33.357669+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -645,3 +645,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-09T18:20:20.759696+08:00 | blocked | checking | OMP：用户授权定位修复 CI，验证后推送并等待同 SHA CI；不合并。 | 48271206875 同一恢复夹具在 Linux/Windows 返回 blocked；两项 macOS 注解为托管 runner 未获分配。 |
 | 2026-12-09T18:20:43.783492+08:00 | checking | in-progress | OMP：开始核实恢复中断用例的回执归属及前置条件。 | 保留未知写入阻断与恢复开始后关闭正向重试的两项契约。 |
 | 2026-12-09T18:21:35.206404+08:00 | in-progress | checking | OMP：完成 CI 返修并验证，提交和推送恢复中断用例的夹具修正，等待同 SHA CI；不合并。 | tests/test_sbtd_upgrade_engine.py：原用例的 write-failed 是未知归属，不满足可恢复前提；改为写前 state-conflict，保留首写前中断、双向重试保护及原件断言。两个夹具调用方和 P1-6 对照合计 3 passed、2 subtests passed；Ruff 定向检查通过。证据 ai/tasks/v2.2.0-rc.3-graft-removal/reports/ci-fixture-6fd9ee4-AwQ20h8Y/unit.xml 及同 stem 中文汇总。仅测试更改，不改生产、双语 README／CHANGELOG 或版本检查 prompt。 |
+| 2026-12-09T19:12:27.220503+08:00 | checking | blocked | OMP：完成提交、推送并等待同 SHA CI。原失败的 Linux/Windows 分片通过；macOS 安装器超时取消，整轮未全绿。按要求不合并。 | 3f2c187cca1e1c8f3d410dea451129f8f337ffc8；https://github.com/KunoLu/640-skills/actions/runs/48280345131 12 成功、0 失败、1 取消；macos-bash-installer 注解明确超过 40m0s。runtime-e2e-macos 通过。PR #234 开放且未启用自动合并。 |
+| 2026-12-09T19:17:13.254268+08:00 | blocked | checking | OMP：用户授权修复 macOS 作业超时，验证后推送并等待 CI；不合并。 | run 48280345131 的 macOS 单作业内，第 6 步从 10:27:05 持续至 11:07:08 UTC；托管 runner 已执行。 |
+| 2026-12-09T19:17:36.397305+08:00 | checking | in-progress | OMP：开始 macOS 原生用例加权分片，保持原检查名与门禁。 | 上次成功的原生报告 48212989247（dd810a81）含 1062 个用例、2125.766 秒；用作调度输入，不充当新 SHA 通过证据。 |
+| 2026-12-09T19:18:33.357669+08:00 | in-progress | checking | OMP：完成 macOS 分片返修与本地验证，提交推送并等待同 SHA CI，不合并。 | 报告 ai/tasks/v2.2.0-rc.3-graft-removal/reports/macos-shards-3f2c187-x2WfVsCC/selection.xml 与同 stem 中文汇总；16 passed、22 subtests passed。两片 568+514，互斥并集等于原生 1082 项，原必跑清单不变。原名聚合门禁。README 和 CHANGELOG 双语已更新，版本检查 prompt 的范围和权限未变。 |
