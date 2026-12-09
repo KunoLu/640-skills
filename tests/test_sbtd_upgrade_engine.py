@@ -3545,6 +3545,170 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(batch["mutation"]["state"], "unknown")
         self.assertEqual(batch["mutation"]["resources"], [])
 
+    def test_unattributed_unchanged_outcome_blocks_recovery(self):
+        """An unknown mutation must stay visible when measured bytes did not change."""
+        for reason, mutated, blocked in (
+            ("write-failed", None, True),
+            ("state-conflict", False, False),
+        ):
+            with self.subTest(reason=reason):
+                skills = self._skills_root(f"skills-{reason}")
+                target = skills / "skill-a"
+                target.mkdir()
+                (target / "SKILL.md").write_bytes(b"original bytes\n")
+                package = self._package(
+                    fixture={"baseline_id": "b1", "resources": [
+                        self._skill_fixture(target, "payload/skill-a"),
+                    ]},
+                    files={"payload/skill-a/SKILL.md": "new bytes\n"},
+                    name=f"pkg-{reason}",
+                )
+                self._register(package)
+                vault = self._vault(f"vault-{reason}")
+                plan = self._plan({
+                    "schema_version": 1, "skills_roots": [str(skills)],
+                    "decisions": {str(target): "replace"},
+                }, vault, package)
+                identity = target.stat()
+
+                with mock.patch.object(sbtd_upgrade, "install_reference",
+                                       side_effect=ContractError(reason, "fixture stopped before the target changed")):
+                    receipt = self._apply_local(plan)
+                row = self._receipt_rows(receipt)[f"skill@{target}"]
+                self.assertEqual((row["result"], row["mutated"], row["before"] == row["after"]), ("failed", mutated, True))
+                self.assertEqual((target / "SKILL.md").read_bytes(), b"original bytes\n")
+                self.assertTrue(os.path.samestat(identity, target.stat()))
+                recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                if blocked:
+                    self.assertEqual(recovery["payload"]["status"], "blocked")
+                    step, = recovery["payload"]["steps"]
+                    self.assertEqual((step["status"], step["reason"], step["target"]), ("blocked", "unattributed-outcome", str(target)))
+                    with self.assertRaises(ContractError) as refused:
+                        sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                    self.assertEqual(refused.exception.code, "blocked-recovery-step")
+                else:
+                    self.assertEqual(recovery["payload"]["steps"], [])
+                self.assertEqual((target / "SKILL.md").read_bytes(), b"original bytes\n")
+                self.assertTrue(os.path.samestat(identity, target.stat()))
+
+    def test_committed_skill_and_agents_disposal_failure_is_not_aligned(self):
+        from sbtd_migration_files import RetainedObjectError
+
+        skills = self._skills_root()
+        target = skills / "skill-a"
+        target.mkdir()
+        (target / "SKILL.md").write_bytes(b"original bytes\n")
+        agents = self.base / "rules" / "AGENTS.md"
+        agents.parent.mkdir()
+        agents.write_bytes(b"# old\n")
+        package = self._package(
+            fixture={"baseline_id": "b1", "resources": [
+                {"id": f"agents@{agents}", "kind": "agents", "source": "payload/AGENTS.md", "target": str(agents)},
+                self._skill_fixture(target, "payload/skill-a"),
+            ]},
+            files={"payload/skill-a/SKILL.md": "new bytes\n", "payload/AGENTS.md": "# new\n"},
+        )
+        self._register(package)
+        vault = self._vault()
+        plan = self._plan({
+            "schema_version": 1, "skills_roots": [str(skills)], "agents_targets": [str(agents)],
+            "decisions": {str(target): "replace", str(agents): "replace"},
+        }, vault, package)
+        with mock.patch(
+            "sbtd_migration_files.discard_withdrawn_directory",
+            side_effect=RetainedObjectError(target),
+        ):
+            receipt = self._apply_local(plan)
+        rows = self._receipt_rows(receipt)
+        self.assertEqual(rows[f"agents@{agents}"]["result"], "succeeded")
+        self.assertTrue(rows[f"agents@{agents}"]["commit_identity"])
+        skill = rows[f"skill@{target}"]
+        self.assertEqual((skill["result"], skill["reason"], skill["mutated"]), ("failed", "foreign-content-conflict", True))
+        self.assertTrue(skill["commit_identity"])
+        held = list(target.parent.glob(".sbtd-migration-retired-*"))
+        self.assertTrue(held)
+        verified = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)
+        self.assertNotEqual(verified["status"], "aligned")
+        by_kind = {row["kind"]: row for row in verified["payload"]["resources"]}
+        self.assertEqual(by_kind["agents"]["result"], "aligned")
+        self.assertEqual((by_kind["skill"]["result"], by_kind["skill"]["reason"]), ("blocked", "foreign-content-conflict"))
+        self.assertEqual((target / "SKILL.md").read_bytes(), b"new bytes\n")
+        self.assertTrue(held[0].exists())
+
+
+    def test_verify_preserves_agents_failure_after_publication(self):
+        agents = self.base / "AGENTS.md"
+        agents.write_bytes(b"old rules\n")
+        package = self._package(
+            fixture={"baseline_id": "b1", "resources": [
+                {"id": f"agents@{agents}", "kind": "agents", "source": "payload/AGENTS.md", "target": str(agents)},
+            ]}, files={"payload/AGENTS.md": "new rules\n"},
+        )
+        self._register(package)
+        plan = self._plan({"schema_version": 1, "agents_targets": [str(agents)],
+                           "decisions": {str(agents): "replace"}}, self._vault(), package)
+        measure = sbtd_upgrade._payload_state
+        failed = False
+
+        def fail_first_readback(path):
+            nonlocal failed
+            if path == agents and not failed and agents.read_bytes() == b"new rules\n":
+                failed = True
+                raise OSError("fixture: post-publication read failed")
+            return measure(path)
+
+        with mock.patch.object(sbtd_upgrade, "_payload_state", side_effect=fail_first_readback):
+            receipt = self._apply_local(plan)
+        row, = self._receipt_rows(receipt).values()
+        self.assertTrue(row["commit_identity"])
+        self.assertEqual((row["result"], agents.read_bytes()), ("failed", b"new rules\n"))
+        verified, = sbtd_upgrade.verify_upgrade(plan, receipt=receipt)["payload"]["resources"]
+        self.assertEqual((verified["result"], verified["reason"]), ("blocked", "write-failed"))
+
+
+class FileIdentityContractTests(unittest.TestCase):
+    def test_signed_posix_device_keeps_inode_and_windows_formats(self):
+        import jsonschema
+        import sbtd_upgrade_hosts as hosts
+        from sbtd_migration_files import _posix_directory_identity
+
+        package = ROOT / "sbtd-workflow-onboard"
+        upgrade = json.loads((package / "upgrade.schema.json").read_bytes())["$defs"]["fileIdentity"]
+        result = json.loads((package / "onboard-contracts.schema.json").read_bytes())["$defs"]["recovery_step_result"]
+        publication = result["properties"]["publication"]["anyOf"][1]["properties"]["identity"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "owned"
+            path.touch()
+            live, info = hosts._retirement_file_identity(path)
+            self.assertEqual(sbtd_upgrade._expect_file_identity(live), live)
+            jsonschema.validate(live, upgrade)
+            if os.name == "posix":
+                signed = os.stat_result((info.st_mode, info.st_ino, -5, 1, info.st_uid, info.st_gid, 0, 0, 0, 0))
+                with mock.patch.object(hosts, "_lstat", return_value=signed):
+                    measured, observed = hosts._retirement_file_identity(path)
+                self.assertEqual(measured, [-5, info.st_ino])
+                self.assertEqual(sbtd_upgrade._expect_file_identity(measured), measured)
+                jsonschema.validate(measured, upgrade)
+                stamp = _posix_directory_identity(observed)
+                self.assertEqual(stamp, f"-5:{info.st_ino:x}")
+                jsonschema.validate(stamp, publication)
+            else:
+                self.assertIsInstance(live, str)
+                jsonschema.validate(live, publication)
+
+        for identity in ([-5, 0], [1, -1], [True, 1], "00" * 24, "ab" * 23):
+            with self.subTest(upgrade=identity), self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(identity, upgrade)
+            with self.assertRaises(ContractError):
+                sbtd_upgrade._expect_file_identity(identity)
+        for identity in ("5:a", "ab" * 24):
+            jsonschema.validate(identity, publication)
+        for invalid in ("5:-7", "-:7", "A:1", "ab" * 23, "-5:7:1", "5:0"):
+            with self.subTest(publication=invalid), self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(invalid, publication)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

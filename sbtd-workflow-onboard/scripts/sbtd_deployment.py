@@ -2467,7 +2467,10 @@ def _recorded_omp_environment(primary: Path, home: Path, environ: Mapping[str, s
             profile = _checked_profile(config_root.name)
         except contracts.ContractError:
             profile = None
-        if profile is not None and profile == config_root.name:
+        if (
+            profile is not None and profile == config_root.name
+            and agent.name == "agent" and config_root.parent.name == "profiles"
+        ):
             selected.update(OMP_PROFILE=profile, PI_CODING_AGENT_DIR="")
         # Even an override with a non-profile name is not the default agent
         # of the intermediate profiles/<name> directory.

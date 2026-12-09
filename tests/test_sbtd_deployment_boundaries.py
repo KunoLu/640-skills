@@ -197,17 +197,22 @@ class DeploymentBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
             ambient = {"OMP_PROFILE": "current", "PI_PROFILE": "old", "PI_CONFIG_DIR": ".omp"}
-            for name in ("default", "Work", "work"):
-                with self.subTest(name=name):
-                    agent = home / "archive/profiles" / name / "agent"
+            for index, (profiles, name, leaf, native) in enumerate((
+                ("profiles", "default", "agent", False), ("profiles", "Work", "agent", False),
+                ("profiles", "work", "agent", True), ("Profiles", "work", "agent", False),
+                ("profiles", "work", "Agent", False),
+            )):
+                with self.subTest(profiles=profiles, name=name, leaf=leaf):
+                    archive = home / f"archive-{index}"
+                    agent = archive / profiles / name / leaf
                     agent.mkdir(parents=True, exist_ok=True)
                     primary = agent / "mcp.json"
                     selected = deployment._recorded_omp_environment(primary, home, ambient)
                     actual = active_omp_paths(home=home, environ=selected)
                     self.assertEqual(actual["target"], primary)
-                    self.assertEqual(actual["profile"], name if name == "work" else None)
-                    archive = home / "archive"
-                    self.assertEqual(actual["config_root"], agent.parent if name == "work" else archive)
+                    self.assertEqual(actual["profile"], name if native else None)
+                    self.assertEqual(selected["PI_CODING_AGENT_DIR"], "" if native else str(agent))
+                    self.assertEqual(actual["config_root"], agent.parent if native else archive)
                     dotenv = archive / ".env"
                     dotenv.touch()
                     with self.assertRaisesRegex(contracts.ContractError, "OMP dotenv"):

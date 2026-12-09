@@ -733,9 +733,19 @@ def _recovery_projects(
         }
         complete = all(step["step_id"] in results for step in relevant)
         unresolved_reason = None if unresolved is None else unresolved.get(root)
+        disposal_blocked = any(
+            results[step["step_id"]].get("disposal_error")
+            for step in relevant
+            if step["step_id"] in results
+        )
         if "failed" in statuses:
             status = "failed"
-        elif unresolved_reason is not None or not complete or "blocked" in statuses:
+        elif (
+            unresolved_reason is not None
+            or disposal_blocked
+            or not complete
+            or "blocked" in statuses
+        ):
             status = "blocked"
         else:
             old = previous_projects.get(root)
@@ -1064,6 +1074,11 @@ def _apply_recovery(
         for step in plan["payload"]["steps"]:
             old = previous_results.get(step["step_id"])
             if old is not None and old["status"] == "succeeded":
+                # Publication already happened. A retained holder is not consent to continue.
+                if old.get("disposal_error"):
+                    global_error = "a directory was restored and verified, but its staging holder was retained"
+                    unresolved.update({root: unresolved.get(root, global_error) for root in step["dependent_projects"]})
+                    break
                 continue
             if not first_step:
                 _refresh_followup_retirement(manifest)

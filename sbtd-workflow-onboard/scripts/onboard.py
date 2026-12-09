@@ -2689,7 +2689,12 @@ def backup_path(target: Path) -> Path:
 
 
 def remove_existing_target(target: Path) -> None:
-    if target.is_dir() and not target.is_symlink():
+    from sbtd_migration_files import _is_reparse
+
+    info = target.lstat()
+    if _is_reparse(info) and not stat.S_ISLNK(info.st_mode):
+        raise OSError(f"Refusing to remove a reparse point: {target}")
+    if stat.S_ISDIR(info.st_mode):
         shutil.rmtree(target)
     else:
         target.unlink()
@@ -3426,13 +3431,24 @@ def external_transaction_aliases(selected: list[str]) -> list[str]:
     return list(dict.fromkeys(alias for name in selected for alias in legacy_external_skill_names_for(name)))
 
 def filesystem_entry_exists(path: Path) -> bool:
-    return path.exists() or path.is_symlink()
+    return os.path.lexists(path)
+
+
+def _plain_skill_entry(path: Path, kind: int) -> bool:
+    from sbtd_migration_files import _is_reparse
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_IFMT(info.st_mode) == kind and not _is_reparse(info)
+
 
 def legacy_external_skill_identity_error(target: Path, legacy_name: str) -> str | None:
-    if not target.is_dir() or target.is_symlink():
+    if not _plain_skill_entry(target, stat.S_IFDIR):
         return f"legacy target is not a regular Skill directory: {target}"
     skill_md = target / "SKILL.md"
-    if not skill_md.is_file() or skill_md.is_symlink():
+    if not _plain_skill_entry(skill_md, stat.S_IFREG):
         return f"legacy target has no regular SKILL.md: {target}"
     actual_name = read_skill_frontmatter_name(skill_md)
     if actual_name != legacy_name:
@@ -4698,7 +4714,7 @@ def _commit_external_skills(
             status += "-cleanup-incomplete"
         return results, {
             "status": status,
-            "rolledBack": attempted_rollback,
+            "rolledBack": attempted_rollback and not retain_rollback,
             "rollbackErrors": rollback_errors,
             "rollbackPath": str(rollback) if retain_rollback else None,
             **({"retainedPaths": retained_paths} if retained_paths else {}),
@@ -4727,24 +4743,23 @@ def remove_legacy_external_targets(
 
     for legacy_name in legacy_names:
         target = target_dir / legacy_name
-        if sealed_states is None and not filesystem_entry_exists(target):
-            continue
-        identity_error = legacy_external_skill_identity_error(target, legacy_name)
-        if identity_error is not None:
-            results.append(
-                {
-                    "name": legacy_name,
-                    "replacement": canonical_external_skill_name(legacy_name),
-                    "target": str(target),
-                    "status": "failed",
-                    "phase": "preflight-legacy-identity",
-                    "error": identity_error,
-                }
-            )
-            continue
         try:
-            if sealed_states is not None and not filesystem_entry_exists(target):
-                _require_reset_skill_state(target, sealed_states)
+            if not filesystem_entry_exists(target):
+                if sealed_states is not None:
+                    _require_reset_skill_state(target, sealed_states)
+                continue
+            identity_error = legacy_external_skill_identity_error(target, legacy_name)
+            if identity_error is not None:
+                results.append(
+                    {
+                        "name": legacy_name,
+                        "replacement": canonical_external_skill_name(legacy_name),
+                        "target": str(target),
+                        "status": "failed",
+                        "phase": "preflight-legacy-identity",
+                        "error": identity_error,
+                    }
+                )
                 continue
             with _skill_withdrawal(target, reset=reset):
                 remove_existing_target(target)
@@ -7627,16 +7642,14 @@ def build_operations(mode: str, args: argparse.Namespace) -> list[Operation]:
         )
         omp_agents_path, omp_agents_explicit = omp_agents_target()
         if omp_agents_explicit or detect_omp_root() is not None:
-            omp_agents = omp_agents_path.resolve()
-            if omp_agents != global_agents.resolve():
-                operations.append(
-                    Operation(
-                        "omp global AGENTS.md",
-                        GLOBAL_AGENTS_TEMPLATE,
-                        omp_agents,
-                        "file",
-                    )
+            operations.append(
+                Operation(
+                    "omp global AGENTS.md",
+                    GLOBAL_AGENTS_TEMPLATE,
+                    omp_agents_path.resolve(),
+                    "file",
                 )
+            )
 
 
         skills_root = scoped_skills_root(args)
@@ -7679,7 +7692,8 @@ def dedupe_file_operations(operations: list[Operation]) -> list[Operation]:
     unique: list[Operation] = []
     for operation in operations:
         if operation.kind == "file":
-            target = operation.target.resolve()
+            # Backup and publication replace the directory entry, not its symlink referent.
+            target = operation.target.parent.resolve() / operation.target.name
             if target in seen:
                 continue
             seen.add(target)
@@ -7707,11 +7721,12 @@ def build_bundled_skill_migration_plan(
         legacy_targets: list[Path] = []
         for legacy_name in legacy_names:
             legacy_target = skills_root / legacy_name
-            if not legacy_target.exists():
+            if not filesystem_entry_exists(legacy_target):
                 continue
             actual_name = (
                 read_skill_frontmatter_name(legacy_target / "SKILL.md")
-                if legacy_target.is_dir()
+                if _plain_skill_entry(legacy_target, stat.S_IFDIR)
+                and _plain_skill_entry(legacy_target / "SKILL.md", stat.S_IFREG)
                 else None
             )
             if actual_name != legacy_name:
@@ -7780,6 +7795,8 @@ def run_bundled_skill_migration(
         for legacy_target in legacy_targets:
             try:
                 with _skill_withdrawal(legacy_target, reset=reset):
+                    if error := legacy_external_skill_identity_error(legacy_target, legacy_target.name):
+                        raise _ResetSkillStateChanged(error)
                     remove_existing_target(legacy_target)
             except (OSError, _ResetSkillStateChanged) as exc:
                 results.append(
@@ -8357,7 +8374,7 @@ def _installer_mcp_preflight(
             sibling = _installer_mirror_target(physical_target)
             if sibling is not None:
                 agents = _installer_global_agents(operations)
-                physical_agents = agents.resolve()
+                physical_agents = agents.parent.resolve() / agents.name
                 # Setup already creates a coalesced global target itself.
                 if not (path_contains(sibling, physical_agents) and path_contains(physical_agents, sibling)):
                     identity = destination_identity(physical_target)
@@ -8404,12 +8421,25 @@ def _installer_mcp_preflight(
             for path in (*directory_effects, *writes, *selected_rules):
                 if paths_overlap(rules, path) or paths_overlap(rules, path.resolve()):
                     raise RuntimeError(f"OMP rules destination {str(rules)!r} overlaps {str(path)!r}")
+                if (
+                    approved is not None and approved.covers_setup_target(path)
+                    and str(path) != approved.agents_target and not path_contains(path, skills_root)
+                ):
+                    raise RulesScopeChanged
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             print(f"{error}. No configuration was written.", file=sys.stderr)
             return 2
     if action == "init":
         for path in (*directory_effects, *writes):
-            if paths_overlap(target, path) or paths_overlap(physical_target, path):
+            try:
+                overlap = (
+                    paths_overlap(target, path) or paths_overlap(physical_target, path)
+                    or paths_overlap(physical_target, path.resolve())
+                )
+            except (ContractError, OSError, RuntimeError, ValueError):
+                print("Cannot establish the MCP installation write scope. No configuration was written.", file=sys.stderr)
+                return 2
+            if overlap:
                 print(
                     f"The MCP destination {str(target)!r} overlaps installation target {str(path)!r}. "
                     "No configuration was written.",

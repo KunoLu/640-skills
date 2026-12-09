@@ -2097,6 +2097,35 @@ def _check_recovery_plan_payload(payload: Mapping[str, Any]) -> None:
             )
 
 
+_RECOVERY_COMPLETION = frozenset({"restored", "already-complete"})
+
+
+def _recovery_disposal_roots(results: Iterable[Mapping[str, Any]]) -> set[str]:
+    return {
+        root
+        for result in results
+        if result.get("disposal_error")
+        for root in result["dependent_projects"]
+    }
+
+
+def _fail_recovery_disposal_claim(
+    payload: Mapping[str, Any], *, code: str, exit_code: int = 2,
+) -> None:
+    roots = _recovery_disposal_roots(payload["results"])
+    if not roots:
+        return
+    if payload["status"] in _RECOVERY_COMPLETION or any(
+        project["root"] in roots and project["status"] in _RECOVERY_COMPLETION
+        for project in payload["projects"]
+    ):
+        _fail(
+            code,
+            "a recovery completion claim contradicts a retained disposal error",
+            exit_code=exit_code,
+        )
+
+
 def _check_recovery_receipt_payload(payload: Mapping[str, Any]) -> None:
     if (
         payload["status"] in {"failed", "blocked"}
@@ -2243,6 +2272,7 @@ def _check_recovery_receipt_payload(payload: Mapping[str, Any]) -> None:
             "semantic-violation",
             "recovery status does not match the priority aggregation of project statuses",
         )
+    _fail_recovery_disposal_claim(payload, code="semantic-violation")
 
 
 def _check_envelope(value: Mapping[str, Any], kind: str) -> None:
@@ -3670,6 +3700,7 @@ def _bind_recovery_receipt(
             for result in payload["results"]
         ):
             _fail("binding-violation", "a recovery outcome crosses an unproven deployment observation")
+    _fail_recovery_disposal_claim(payload, code="binding-violation")
     if plan_document is None:
         return
     if payload["plan_id"] != plan_document["plan_id"]:
@@ -3730,6 +3761,14 @@ def _bind_recovery_receipt(
             "manifest_id": payload["manifest_id"], "status": "recovery-pending", "plan_id": payload["plan_id"],
             "cleanup_hash": payload["input_evidence"]["cleanup_receipt"]["state"]["checksum"],
         })
+        disposal_open = False
+        recorded_results = {result["step_id"]: result for result in payload["results"]}
+        for step in plan_document["payload"]["steps"]:
+            result = recorded_results.get(step["step_id"])
+            if disposal_open and result is not None and result["status"] == "succeeded":
+                _fail("binding-violation", "a recovery receipt advanced past a retained disposal error")
+            if result is not None and result.get("disposal_error"):
+                disposal_open = True
     for result in payload["results"]:
         step = plan_steps.get(result["step_id"])
         if step is None:
@@ -4509,6 +4548,20 @@ def validate_cumulative(previous: Any, current: Any, kind: str) -> Any:
                 old[key] != new[key] for key in ("publication", "disposal_error")
             ):
                 _fail("cumulative-violation", "retry changed its measured recovery publication or disposal evidence", exit_code=3)
+        if previous["schema_version"] == 2 and any(
+            row.get("disposal_error") for row in previous_results.values()
+        ):
+            _fail_recovery_disposal_claim(
+                current["payload"], code="cumulative-violation", exit_code=3,
+            )
+            if set(current["payload"]["completed_step_ids"]) - set(
+                previous["payload"]["completed_step_ids"]
+            ):
+                _fail(
+                    "cumulative-violation",
+                    "retry advanced a recovery step while a disposal error remains",
+                    exit_code=3,
+                )
         _check_cumulative_report_artifacts(
             previous["payload"]["report_refs"],
             current["payload"]["report_refs"],

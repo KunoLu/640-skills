@@ -3517,6 +3517,122 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     self.assertEqual(item["launcher"]["path"], str(self.launcher))
                 self.assertEqual(config.read_bytes(), raw)
 
+    def test_npm_exec_npx_option_arity_and_package_separators(self):
+        from sbtd_upgrade_hosts import _argv_invokes_removed_runtime
+
+        config = self.home / "mcp.json"
+        launcher = str(self.launcher)
+        ordinary = str(self.home / "ordinary-tool")
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
+            for label, command, args, blocked, seen in (
+                ("npm-prefix-script", "npm", ["exec", "--prefix", str(self.home), launcher], True, launcher),
+                ("npm-prefix-separator", "npm", ["exec", "--prefix", str(self.home), "--", launcher], True, launcher),
+                ("npm-post-bin-package", "npm", ["exec", "fixture-tool", "--package", launcher], True, launcher),
+                ("npx-post-bin-package", "npx", ["fixture-tool", "--package", launcher], False, None),
+                ("npm-workspace-short", "npm", ["exec", "-w", "fixture-workspace", launcher], True, launcher),
+                ("npm-prefix-short", "npm", ["exec", "-C", str(self.home), launcher], True, launcher),
+                ("npx-prefix-script", "npx", ["--prefix", str(self.home), launcher], True, launcher),
+                ("npx-workspace-script", "npx", ["-w", "fixture-workspace", launcher], True, launcher),
+                ("npm-prefix-before-exec", "npm", ["-w", "fixture-workspace", "exec", launcher], True, launcher),
+                ("npm-prefix-is-data", "npm", ["exec", "--prefix", launcher, "fixture-tool"], False, None),
+                ("npx-workspace-is-data", "npx", ["-w", launcher, "fixture-tool"], False, None),
+                ("known-switch-unrelated", "npm", ["exec", "--yes", "fixture-tool"], False, None),
+                ("npx-stops-at-bin", "npx", ["-y", "fixture-tool", "--call", "echo fixture"], False, None),
+                ("attached-unknown-keeps-command", "npx", ["--not-a-real-option=1", "fixture-tool"], False, None),
+                ("npm-unknown-arity", "npm", ["exec", "--not-a-real-option", "fixture-tool"], True, None),
+                ("npx-unknown-arity", "npx", ["--not-a-real-option", ordinary], True, None),
+            ):
+                with self.subTest(label=label):
+                    raw = self._write(config, {"mcpServers": {"selected": {"command": command, "args": args}}})
+                    view = render_candidates(inspect_retirement(selections=self._select(config)), purpose="reset")
+                    self.assertEqual(view["stop"], blocked)
+                    self.assertEqual(view["candidates"], [])
+                    if blocked:
+                        item, = view["blocked"]
+                        self.assertFalse(item["write_authority"])
+                        self.assertEqual(item["launcher"]["path"] if item["launcher"] else None, seen)
+                    else:
+                        self.assertEqual(view["blocked"], [])
+                    self.assertEqual(config.read_bytes(), raw)
+            self.assertTrue(_argv_invokes_removed_runtime(
+                ["npm", "exec", "fixture-tool", "--package=@nanonets/graft"],
+            ))
+            self.assertFalse(_argv_invokes_removed_runtime(
+                ["npx", "fixture-tool", "--package=@nanonets/graft"],
+            ))
+            self.assertFalse(_argv_invokes_removed_runtime(
+                ["npm", "exec", "--", "fixture-tool", "--package=@nanonets/graft"],
+            ))
+            self.assertTrue(_argv_invokes_removed_runtime(
+                ["npx", "--package", "@nanonets/graft", "fixture-tool"],
+            ))
+            raw = self._write(config, {"mcpServers": {"selected": {
+                "command": "npm", "args": ["exec", "fixture-tool", "--package=@nanonets/graft"],
+            }}})
+            view = render_candidates(inspect_retirement(selections=self._select(config)), purpose="reset")
+            # The host probe must not run this package. Withdrawing a local
+            # launcher, however, does not uninstall a registry package.
+            self.assertFalse(view["stop"])
+            self.assertEqual(config.read_bytes(), raw)
+
+    def test_shell_home_and_js_launch_flags(self):
+        config = self.home / "mcp.json"
+        ordinary = self.home / "ordinary.js"
+        ordinary.write_bytes(b"// inert fixture; never executed\n")
+        relative = self.launcher.relative_to(self.home).as_posix()
+        home_ref = "%USERPROFILE%" if os.name == "nt" else "$HOME"
+        selections = {**self._select(config), "omp_environ": {
+            "HOME": str(self.home), "USERPROFILE": str(self.home),
+        }}
+        cases = [
+            ("node-input-type-eval", "node", ["--input-type", "module", "-e", "0"], True, None),
+            ("node-input-type-script", "node", ["--input-type=module", str(ordinary)], False, None),
+            ("node-env-file-is-data", "node", ["--env-file", str(self.launcher), str(ordinary)], False, None),
+            ("node-env-file-then-script", "node", ["--env-file", str(ordinary), str(self.launcher)], True, str(self.launcher)),
+            ("node-conditions-data", "node", ["--conditions", "development", str(ordinary)], False, None),
+            ("node-conditions-short-script", "node", ["-C", "development", str(self.launcher)], True, str(self.launcher)),
+            ("unknown-node-option-arity", "node", ["--unknown-flag", str(ordinary), str(self.launcher)], True, None),
+            ("node-boolean-switch", "node", ["--trace-warnings", str(ordinary)], False, None),
+            ("deno-config-then-script", "deno", ["-c", "deno.json", str(self.launcher)], True, str(self.launcher)),
+            ("bun-explicit-config-script", "bun", ["-c=bunfig.toml", str(self.launcher)], True, str(self.launcher)),
+            ("bun-config-space-is-script", "bun", ["-c", str(self.launcher)], True, str(self.launcher)),
+            ("bun-config-space-unrelated", "bun", ["-c", str(ordinary)], False, None),
+            ("bun-config-then-eval", "bun", ["-c=/dev/null", "-e", "0"], True, None),
+            ("bun-run-script", "bun", ["run", str(self.launcher)], True, str(self.launcher)),
+            ("bun-run-unrelated", "bun", ["run", str(ordinary)], False, None),
+            ("deno-run-allow-script", "deno", ["run", "-A", str(self.launcher)], True, str(self.launcher)),
+            ("deno-run-allow-unrelated", "deno", ["run", "-A", str(ordinary)], False, None),
+            ("deno-run-config-is-data", "deno", ["run", "-c", str(self.launcher), str(ordinary)], False, None),
+            ("home-npx-script", "npx", [f"{home_ref}/{relative}"], True, str(self.launcher)),
+            ("tilde-npx-script", "npx", [f"~/{relative}"], True, str(self.launcher)),
+            ("registry-name-not-file", "npx", ["@scope/fixture-tool"], False, None),
+        ]
+        if os.name == "posix":
+            cases.extend((
+                ("sh-c-e-script", "sh", ["-c", "-e", shlex.join(["python", str(self.launcher)])], True, str(self.launcher)),
+                ("sh-c-e-echo", "sh", ["-c", "-e", shlex.join(["echo", str(self.launcher)])], False, None),
+                ("bash-c-end-script", "bash", ["-c", "--", shlex.join(["python", str(self.launcher)])], True, str(self.launcher)),
+                ("bash-c-end-echo", "bash", ["-c", "--", shlex.join(["echo", str(self.launcher)])], False, None),
+                ("cd-relative-npx", "sh", ["-c", f'cd "{self.launcher.parent}" && npx "./{self.launcher.name}"'], True, None),
+                ("cd-registry-npx", "sh", ["-c", f'cd "{self.home}" && npx @scope/fixture-tool'], False, None),
+            ))
+        with patch.object(subprocess, "Popen", side_effect=AssertionError("retirement must not spawn")):
+            for label, command, args, blocked, seen in cases:
+                with self.subTest(label=label):
+                    raw = self._write(config, {"mcpServers": {"selected": {"command": command, "args": args}}})
+                    view = render_candidates(inspect_retirement(selections=selections), purpose="reset")
+                    self.assertEqual(view["stop"], blocked)
+                    self.assertEqual(view["candidates"], [])
+                    if blocked:
+                        item, = view["blocked"]
+                        self.assertFalse(item["write_authority"])
+                        actual = item["launcher"]["path"] if item["launcher"] else None
+                        self.assertEqual(os.path.normpath(actual) if actual is not None else None, seen)
+                    else:
+                        self.assertEqual(view["blocked"], [])
+                    self.assertEqual(config.read_bytes(), raw)
+                    self.assertEqual(self.launcher.read_bytes(), b"launcher")
+
     def test_omp_shell_cwd_and_unknown_operands_block_launcher_withdrawal(self):
         from sbtd_onboard_retirement import require_reset_launcher_dependencies_clear
 

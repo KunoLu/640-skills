@@ -1756,7 +1756,25 @@ def plan_retirement(
     disclosure["candidates"] = _public_rows(disclosure["candidates"], candidates=True)
     disclosure["blocked"] = _public_rows(disclosure["blocked"])
     disclosure["preserved"] = _public_rows(disclosure["preserved"])
-    resources = _resources(rendered_parts, reports, projects, directory_faults=directory_faults)
+    unproven_targets: set[str] = set()
+    resources = _resources(
+        rendered_parts, reports, projects, directory_faults=directory_faults, unproven_targets=unproven_targets,
+    )
+    if unproven_targets:
+        kept_candidates = []
+        for row in disclosure["candidates"]:
+            if row.get("path") in unproven_targets:
+                disclosure["blocked"].append({
+                    **row, "classification": "blocked", "verification": "unproven",
+                    "write_authority": False, "reason": "tree-permissions-unproven",
+                })
+            else:
+                kept_candidates.append(row)
+        disclosure["candidates"] = kept_candidates
+        disclosure["stop"] = True
+        disclosure["stop_reason"] = disclosure["stop_reason"] or "tree-permissions-unproven"
+        if directory_faults is not None:
+            directory_faults.update(unproven_targets)
     if domain_faults is not None:
         config_faults = {
             error["path"]: error["code"]
@@ -1823,7 +1841,7 @@ def _render_target_bytes(report: Mapping[str, Any], target: str, before: bytes) 
 
 def _resources(
     rendered_parts: Sequence[Mapping[str, Any]], reports: Sequence[Mapping[str, Any]], projects: Sequence[str],
-    *, directory_faults: set[str] | None,
+    *, directory_faults: set[str] | None, unproven_targets: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     report_for: dict[str, dict[str, Any]] = {}
@@ -1883,6 +1901,8 @@ def _resources(
                     if directory_faults is None or error.code != "tree-permissions-unproven":
                         raise
                     # Verification can still measure independent resources.
+                    if unproven_targets is not None:
+                        unproven_targets.add(target)
                     continue
         desired = (
             {"type": "absent", "checksum": None} if action == "remove-file" else

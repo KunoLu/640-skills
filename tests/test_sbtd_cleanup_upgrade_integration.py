@@ -1970,19 +1970,192 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                 self.assertEqual(set(built["evidence"].glob("recovery-*.json")), prior_paths | new_paths)
                 self.assertEqual(checkpoint()[1]["status"], "recovery")
                 self.assertFalse(occupied.exists())
-                restored, code = apply_recovery(
-                    inverse_path, confirm_recovery=inverse["plan_id"],
-                    previous_receipt_path=committed_path,
+                self.assertEqual(committed["payload"]["status"], "blocked")
+                self.assertTrue(all(
+                    project["status"] not in {"restored", "already-complete"}
+                    for project in committed["payload"]["projects"]
+                ))
+                with mock.patch("sbtd_cleanup_upgrade.restore_cleanup_tree", side_effect=AssertionError("recovery was repeated")):
+                    retried, code = apply_recovery(
+                        inverse_path, confirm_recovery=inverse["plan_id"],
+                        previous_receipt_path=committed_path,
+                    )
+                self.assertEqual((code, retried["status"]), (2, "blocked"), retried)
+                retry_receipt = retried["recovery"]["receipt"]
+                self.assertNotIn(retry_receipt["payload"]["status"], {"restored", "already-complete"})
+                self.assertTrue(all(
+                    project["status"] not in {"restored", "already-complete"}
+                    for project in retry_receipt["payload"]["projects"]
+                ))
+                self.assertIn(row, retry_receipt["payload"]["results"])
+                self.assertEqual(
+                    retry_receipt["payload"]["completed_step_ids"],
+                    committed["payload"]["completed_step_ids"],
                 )
-                self.assertEqual((code, restored["status"]), (0, "restored"), restored)
-                self.assertIn(row, restored["recovery"]["receipt"]["payload"]["results"])
-                self.assertTrue(all((root / ".trellis").is_dir() for root in built["roots"]))
+                self.assertIn(later["step_id"], retry_receipt["payload"]["pending_step_ids"])
+                self.assertTrue(target.is_dir())
+                self.assertFalse(occupied.exists())
                 self.assertEqual({name: stat.S_IMODE((first_tree / name).stat().st_mode) for name in modes}, modes)
+                import copy
+                from onboard_contracts import make_envelope, validate_cumulative
+
+                evidence_refs = inverse["payload"]["input_evidence"]
+                raw_documents = {
+                    "manifest": Path(evidence_refs["manifest"]["path"]).read_bytes(),
+                    "recovery_plan": inverse_path.read_bytes(),
+                }
+                bound = {"recovery_plan": inverse}
+                for kind, reference in evidence_refs.items():
+                    if kind == "manifest" or reference is None:
+                        continue
+                    blob = Path(reference["path"]).read_bytes()
+                    raw_documents[kind] = blob
+                    bound[kind] = load_document(blob, kind)
+                transition_evidence = bound["cleanup_receipt"]["payload"]["cleanup_transition"]["payload"]["evidence"]
+                for kind, reference in transition_evidence.items():
+                    if not isinstance(reference, dict) or kind in raw_documents:
+                        continue
+                    raw_documents[kind] = Path(reference["path"]).read_bytes()
+                    if kind != "cleanup_receipt":
+                        bound[kind] = load_document(raw_documents[kind], kind)
+                validate_declared_bindings(
+                    manifest, {**bound, "recovery_receipt": committed}, raw_documents,
+                )
+                validate_cumulative(committed, retry_receipt, "recovery_receipt")
+                self.assertEqual(
+                    seal_document(
+                        "recovery_receipt", copy.deepcopy(committed["payload"]), schema_version=2,
+                    )["payload"]["status"],
+                    "blocked",
+                )
+                blocked_envelope = make_envelope(
+                    "recovery", "apply", "blocked", copy.deepcopy(finalized["projects"]),
+                    finalized["reason"], finalized["nextStep"], committed,
+                    {
+                        "manifest_id": finalized["manifest_id"],
+                        "plan_id": finalized["plan_id"],
+                        "receipt_id": finalized["receipt_id"],
+                    },
+                )
+                self.assertEqual(blocked_envelope["status"], "blocked")
+
+                def rejected(document, *, message):
+                    encoded = canonical_json_bytes(document)
+                    for boundary, check in (
+                        ("load", lambda: load_document(encoded, "recovery_receipt")),
+                        ("seal", lambda: seal_document(
+                            "recovery_receipt", copy.deepcopy(document["payload"]), schema_version=2,
+                        )),
+                        ("bind", lambda: validate_declared_bindings(
+                            manifest, {**bound, "recovery_receipt": document}, raw_documents,
+                        )),
+                        ("cumulative", lambda: validate_cumulative(committed, document, "recovery_receipt")),
+                        ("envelope", lambda: make_envelope(
+                            "recovery", "apply", "blocked",
+                            [
+                                {
+                                    "root": project["root"],
+                                    "status": "blocked",
+                                    "reason": project["reason"] or "retained disposal error",
+                                    "nextStep": project["nextStep"] or "Preserve the retained holder.",
+                                }
+                                for project in document["payload"]["projects"]
+                            ],
+                            "retained disposal error",
+                            "Preserve the retained holder.",
+                            document,
+                            {
+                                "manifest_id": document["payload"]["manifest_id"],
+                                "plan_id": document["payload"]["plan_id"],
+                                "receipt_id": document["receipt_id"],
+                            },
+                        )),
+                    ):
+                        with self.subTest(boundary=boundary, message=message):
+                            with self.assertRaises(ContractError) as caught:
+                                check()
+                            self.assertIn(message, caught.exception.message)
+
+                aggregated = copy.deepcopy(committed)
+                aggregated["payload"]["status"] = "restored"
+                aggregated["payload"]["pending_step_ids"] = []
+                rejected(aggregated, message="priority aggregation")
+                for claim in ("restored", "already-complete"):
+                    claimed = copy.deepcopy(committed)
+                    claimed["payload"]["status"] = claim
+                    claimed["payload"]["pending_step_ids"] = []
+                    for project in claimed["payload"]["projects"]:
+                        project.update(status=claim, reason="", nextStep="")
+                    rejected(claimed, message="retained disposal error")
+                partial = copy.deepcopy(committed)
+                dependent = next(
+                    root
+                    for result in partial["payload"]["results"]
+                    if result.get("disposal_error")
+                    for root in result["dependent_projects"]
+                )
+                changed = next(
+                    project for project in partial["payload"]["projects"] if project["root"] == dependent
+                )
+                changed.update(status="restored", reason="", nextStep="")
+                if all(project["status"] == "restored" for project in partial["payload"]["projects"]):
+                    partial["payload"]["status"] = "blocked"
+                    rejected(partial, message="priority aggregation")
+                else:
+                    rejected(partial, message="retained disposal error")
+                advanced_payload = copy.deepcopy(committed["payload"])
+                advanced_payload["previous_receipt_id"] = committed["receipt_id"]
+                advanced_payload["started_at"] = committed["payload"]["finished_at"]
+                before = later["expected_current"]
+                advanced_payload["results"].append({
+                    "step_id": later["step_id"],
+                    "resource_id": later["resource_id"],
+                    "phase": later["phase"],
+                    "operation_ids": list(later["operation_ids"]),
+                    "dependent_projects": list(later["dependent_projects"]),
+                    "status": "succeeded",
+                    "protection_ref": None if before["type"] == "absent" else later["backup_ref"],
+                    "before": before,
+                    "after": later["restore_to"],
+                    "error": None,
+                    "publication": {
+                        "identity": "ab" * 24,
+                        "checkpoint": "cd" * 32,
+                        "record_ref": {
+                            "path": str((base.parent / "forged-later-publication.json").resolve()),
+                            "state": {"type": "file", "checksum": "ef" * 32},
+                        },
+                    },
+                    "disposal_error": None,
+                })
+                if set(later["operation_ids"]) & set(inverse["payload"]["shared_operation_ids"]):
+                    advanced_payload["shared_results"].append({
+                        "resource_id": later["resource_id"],
+                        "dependent_projects": sorted(later["dependent_projects"]),
+                        "step_ids": [later["step_id"]],
+                    })
+                advanced_payload["completed_step_ids"] = sorted(
+                    [*advanced_payload["completed_step_ids"], later["step_id"]]
+                )
+                advanced_payload["pending_step_ids"] = [
+                    step_id for step_id in advanced_payload["pending_step_ids"] if step_id != later["step_id"]
+                ]
+                advanced = seal_document("recovery_receipt", advanced_payload, schema_version=2)
+                with self.assertRaises(ContractError) as caught:
+                    validate_declared_bindings(
+                        manifest, {**bound, "recovery_receipt": advanced}, raw_documents,
+                    )
+                self.assertEqual(caught.exception.code, "binding-violation")
+                self.assertIn("advanced past", caught.exception.message)
+                with self.assertRaises(ContractError) as caught:
+                    validate_cumulative(committed, advanced, "recovery_receipt")
+                self.assertEqual(caught.exception.code, "cumulative-violation")
+                self.assertIn("advanced", caught.exception.message)
                 if modes:
                     self.assertEqual(native_provenance(fresh_original), original_provenance)
                     self.assertEqual(native_provenance(first_tree), original_provenance)
                 if modes:
-                    latest_recovery = restored["recovery"]["receipt"]
+                    latest_recovery = retried["recovery"]["receipt"]
                     latest_recovery_path = built["evidence"] / f"recovery-{latest_recovery['receipt_id']}.json"
                     member = first_tree / journal
                     member.chmod(modes[journal] ^ 0o040)

@@ -5,19 +5,20 @@ import sys
 from pathlib import Path
 
 # These are compatibility declarations, not authentication of untrusted code.
-_PERMISSIONS_WRITER = "sbtd_retirement_permissions.py"
-_SHARED_WRITERS = (
-    "sbtd_migration_files.py", "sbtd_launcher_retirement.py", "sbtd_retirement.py", "sbtd_upgrade_hosts.py",
-    _PERMISSIONS_WRITER,
+_FILE_WRITERS = ("sbtd_migration_files.py", "sbtd_retirement_permissions.py")
+_RETIREMENT_WRITERS = (
+    *_FILE_WRITERS, "sbtd_launcher_retirement.py", "sbtd_retirement.py", "sbtd_upgrade_hosts.py",
+    "sbtd_cleanup_legacy.py", "sbtd_onboard_retirement.py", "sbtd_migration_plan.py", "sbtd_migration.py",
 )
-_CLEANUP_WRITERS = (*_SHARED_WRITERS, "sbtd_cleanup_legacy.py", "sbtd_trellis_uninstall.py")
+_CLEANUP_WRITERS = (*_RETIREMENT_WRITERS, "sbtd_trellis_uninstall.py", "sbtd_windows_cleanup_tree.py")
+_UPGRADE_ENGINE = ("sbtd_upgrade.py", "sbtd_probe_links.py")
 _MIGRATION_WRITERS = (
-    *_CLEANUP_WRITERS, "sbtd_migration.py", "sbtd_migration_plan.py", "sbtd_deployment.py",
-    "sbtd_migration_verify.py", "sbtd_windows_cleanup_tree.py", "sbtd_cleanup_upgrade.py", "sbtd_deployment_smoke.py",
+    *_CLEANUP_WRITERS, *_UPGRADE_ENGINE, "sbtd_deployment.py", "sbtd_migration_verify.py",
+    "sbtd_cleanup_upgrade.py", "sbtd_deployment_smoke.py",
 )
-_UPGRADE_WRITERS = (*_SHARED_WRITERS, "sbtd_upgrade_cli.py", "sbtd_upgrade.py", "sbtd_probe_links.py")
+_UPGRADE_WRITERS = (*_RETIREMENT_WRITERS, *_UPGRADE_ENGINE, "sbtd_upgrade_cli.py")
 _WORKFLOW_VALIDATORS = {
-    "setup": (*_CLEANUP_WRITERS, "sbtd_onboard_retirement.py"),
+    "setup": _CLEANUP_WRITERS,
     "cleanup-legacy": _CLEANUP_WRITERS,
     "migration": _MIGRATION_WRITERS,
     "upgrade": _UPGRADE_WRITERS,
@@ -65,7 +66,7 @@ def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", ve
 def _check_omp_contract(script: Path, writer: Path) -> bool:
     return script.parent == writer.parent and all(
         _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 6) for component in (script, writer)
-    ) and _has_write_contract(script.with_name(_PERMISSIONS_WRITER))
+    ) and all(_has_write_contract(script.with_name(name)) for name in _FILE_WRITERS)
 
 
 def main() -> int:

@@ -152,6 +152,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 : > "$FAKE_STATE_DIR/agent"
                 printf '{"status":"installed"}\n'
                 ;;
+              install-rtk)
+                printf 'rtk installed\n'
+                ;;
               check)
                 json=false
                 for arg in "$@"; do
@@ -162,7 +165,12 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     printf '{"runtime":{"npm":{"installed":true}},"tools":[],"skills":[],"manualChecks":[],"ponytailProvider":{"provider":"conflict"}}\n'
                     exit 4
                   fi
-                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":true},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"caveman","installed":%s,"maintenanceState":"%s"},{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$caveman_installed" "$caveman_state" "$external_installed"
+                  rtk_installed=true
+                  [ -f "$FAKE_STATE_DIR/rtk-missing" ] && rtk_installed=false
+                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":%s},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"caveman","installed":%s,"maintenanceState":"%s"},{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$rtk_installed" "$caveman_installed" "$caveman_state" "$external_installed"
+                  if [ -f "$FAKE_STATE_DIR/check-json-exit" ]; then
+                    exit "$(tr -d '[:space:]' < "$FAKE_STATE_DIR/check-json-exit")"
+                  fi
                 else
                   printf 'preflight check\n'
                 fi
@@ -2823,6 +2831,184 @@ exit $LASTEXITCODE
         forwarded = self.invocation_args()[-1]
         self.assertIn("--language-tooling", forwarded)
         self.assertNotIn("--no-mcp", forwarded.split())
+
+    def isolate_installer_temp(self, environment: dict[str, str]) -> tuple[Path, dict[str, str]]:
+        root = self.root / "installer-temp"
+        root.mkdir(exist_ok=True)
+        temp = root / str(len(list(root.iterdir())))
+        temp.mkdir()
+        # macOS pwsh GetTempPath follows TMPDIR. Windows follows TEMP/TMP.
+        # Set all three so one fixture covers both hosts.
+        isolated = {
+            **environment,
+            "TMPDIR": str(temp),
+            "TEMP": str(temp),
+            "TMP": str(temp),
+        }
+        return temp, isolated
+
+    @staticmethod
+    def ps_quote(value: object) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    def prepare_check_fixture(self, *, json_exit: str | None = None, rtk_missing: bool = False) -> None:
+        (self.state_dir / "npm").touch()
+        (self.state_dir / "agent").touch()
+        if rtk_missing:
+            (self.state_dir / "rtk-missing").touch()
+        if json_exit is not None:
+            (self.state_dir / "check-json-exit").write_text(json_exit + "\n", encoding="ascii")
+
+    def run_powershell_global_init(
+        self,
+        runtime: str,
+        environment: dict[str, str],
+        *,
+        command: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        if command:
+            statement = (
+                f"& {self.ps_quote(INSTALL_PS1)} -Platform codex "
+                f"-SourceRoot {self.ps_quote(SOURCE_ROOT)} -Yes -Action init -NoMcp -NoColor"
+            )
+            argv = [runtime, "-NoProfile", "-NonInteractive", "-Command", statement]
+        else:
+            argv = [
+                runtime, "-NoProfile", "-NonInteractive", "-File", str(INSTALL_PS1),
+                "-Platform", "codex", "-SourceRoot", str(SOURCE_ROOT),
+                "-Yes", "-Action", "init", "-NoMcp", "-NoColor",
+            ]
+        return subprocess.run(
+            argv,
+            cwd=self.project_root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+
+    def test_bash_json_check_stops_for_other_exit_without_temp(self) -> None:
+        temp, _environment = self.isolate_installer_temp(self.env)
+        self.env.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+        self.prepare_check_fixture(json_exit="2")
+        completed = self.run_installer(yes=True, no_mcp=True)
+        self.assertEqual(completed.returncode, 2, completed.stderr or completed.stdout)
+        self.assertIn("Onboard check failed with exit code 2.", completed.stderr)
+        self.assertNotIn('"installed":true', completed.stderr)
+        self.assertNotIn("init", self.modes())
+        self.assertNotIn("install-rtk", self.modes())
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_bash_json_check_exit_4_continues_without_temp(self) -> None:
+        temp, _environment = self.isolate_installer_temp(self.env)
+        self.env.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+        self.prepare_check_fixture(json_exit="4")
+        completed = self.run_installer(yes=True, no_mcp=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertIn("init", self.modes())
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_bash_repeated_json_check_leaves_no_temp(self) -> None:
+        temp, _environment = self.isolate_installer_temp(self.env)
+        self.env.update(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+        self.prepare_check_fixture(rtk_missing=True)
+        completed = self.run_installer(yes=True, no_mcp=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertIn("install-rtk", self.modes())
+        self.assertGreaterEqual(self.modes().count("check"), 3)
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_powershell_json_check_stops_for_other_exit_without_temp(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        for command in (False, True):
+            with self.subTest(command=command):
+                self.log_path.unlink(missing_ok=True)
+                self.args_log_path.unlink(missing_ok=True)
+                self.prepare_check_fixture(json_exit="2")
+                temp, isolated = self.isolate_installer_temp(environment)
+                completed = self.run_powershell_global_init(runtime, isolated, command=command)
+                combined = completed.stdout + completed.stderr
+                self.assertIn("Onboard check failed with exit code 2.", combined)
+                # pwsh -File keeps exit 2. pwsh -Command turns that same exit into 1.
+                self.assertEqual(completed.returncode, 1 if command else 2, combined)
+                self.assertNotIn('"installed":true', combined)
+                self.assertNotIn("init", self.modes())
+                self.assertNotIn("install-rtk", self.modes())
+                self.assertEqual(list(temp.iterdir()), [])
+
+    def test_powershell_json_check_exit_4_continues_without_temp(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.prepare_check_fixture(json_exit="4")
+        temp, isolated = self.isolate_installer_temp(environment)
+        completed = self.run_powershell_global_init(runtime, isolated, command=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertIn("init", self.modes())
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_powershell_repeated_json_check_leaves_no_temp(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        self.prepare_check_fixture(rtk_missing=True)
+        temp, isolated = self.isolate_installer_temp(environment)
+        completed = self.run_powershell_global_init(runtime, isolated, command=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertIn("install-rtk", self.modes())
+        self.assertGreaterEqual(self.modes().count("check"), 3)
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_powershell_command_forwards_workflow_args_and_rejects_bound_options(self) -> None:
+        runtime, environment = self.powershell_fake_onboard_environment()
+        script = self.ps_quote(INSTALL_PS1)
+        source = self.ps_quote(SOURCE_ROOT)
+        forwarded = subprocess.run(
+            [
+                runtime, "-NoProfile", "-NonInteractive", "-Command",
+                f"& {script} -WorkflowMode migration -SourceRoot {source} --phase plan --json",
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(forwarded.returncode, 0, forwarded.stderr or forwarded.stdout)
+        self.assertEqual(self.modes(), ["migration"])
+        args = self.invocation_args()[-1]
+        self.assertIn("--phase", args)
+        self.assertIn(" plan", args)
+        self.assertIn("--json", args)
+        self.assertNotIn("--source-root", args)
+
+        self.log_path.unlink()
+        self.args_log_path.unlink()
+        self.capability_log_path.unlink(missing_ok=True)
+        for statement in (
+            f"& {script} -WorkflowMode migration -DryRun --phase apply",
+            f"& {script} -WorkflowMode migration -DryRun:$false --phase apply",
+            f"& {script} -WorkflowMode cleanup-legacy -Platform codex --phase plan",
+        ):
+            with self.subTest(statement=statement):
+                rejected = subprocess.run(
+                    [runtime, "-NoProfile", "-NonInteractive", "-Command", statement],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    check=False,
+                )
+                self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+                self.assertFalse(self.log_path.exists())
+                self.assertFalse(self.capability_log_path.exists())
+                self.assertTrue(
+                    "DryRun" in rejected.stderr or "Platform" in rejected.stderr,
+                    rejected.stderr,
+                )
 
 class PowerShellInstallerAgentCliFlowTests(unittest.TestCase):
     def test_powershell_startup_banner_matches_kuno_welcome_panel(self) -> None:

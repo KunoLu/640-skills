@@ -133,7 +133,13 @@ class RulesMirrorPlan:
         from sbtd_upgrade_paths import path_contains
 
         root = self._setup_root
-        return target.parts[:len(root.parts)] == root.parts or path_contains(target, root)
+        if target.parts[:len(root.parts)] == root.parts or path_contains(target, root):
+            return True
+        physical = target.resolve()
+        if str(physical) != str(target) and path_contains(physical, root):
+            # An ordinary writer outside the bound tree must not create it through a link.
+            raise RulesScopeChanged
+        return False
 
     def _record_setup_directory(self, path: Path, identity: list[int]) -> None:
         self._setup_directories[path] = identity

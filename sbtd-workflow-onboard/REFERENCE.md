@@ -732,6 +732,8 @@ If a v2 receipt was saved but the journal did not advance, supply the exact save
 
 For a partial cleanup receipt, an unknown outcome stays unknown. It makes no claim about the live target and authorizes neither cleanup retry nor restoration of that target. Finalizing the exact saved receipt allows a separately confirmed recovery of independently proven, non-overlapping removals.
 
+If a v2 recovery step reports `disposal_error`, the directory was published but disposal of a retained object failed. Keep the receipt and retained paths for reconciliation. Retrying with that receipt must not run later steps or report the project as restored.
+
 
 ### Backup retention and manual destruction
 
@@ -790,6 +792,8 @@ python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}
 ```
 
 Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command. Project `graft/` and `.graft`, the user telemetry file, and the global npm package are not deleted. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`.
+
+A registry package name alone does not identify a file in the local Skill being replaced. A host probe has a different boundary: it must not launch the retired Graft package.
 
 Before restoring anything and again before publishing a registration, rollback checks each recorded launcher's availability. A previously present launcher that disappeared blocks restoration. A previously absent launcher must still be absent: restoring a registration must not activate a program that arrived later. A write receipt does not authorize either change of state.
 

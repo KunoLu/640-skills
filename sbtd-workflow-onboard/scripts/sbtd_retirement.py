@@ -141,6 +141,30 @@ _NPX_SWITCHES = frozenset({
     "-y", "--yes", "--no", "--no-install", "--offline", "--prefer-offline", "--prefer-online",
     "-q", "--quiet", "-s", "--silent", "--verbose", "-g", "--global", "-v", "--version", "-h", "--help",
 })
+_NPM_VALUE_LONG = frozenset({
+    "cache", "cafile", "globalconfig", "location", "loglevel", "message", "node-options",
+    "otp", "prefix", "registry", "scope", "script-shell", "shell", "tag", "user-agent",
+    "userconfig", "workspace",
+})
+_NPM_SWITCH_LONG = frozenset({
+    "all", "dev", "dry-run", "force", "fund", "global", "help", "ignore-scripts", "json",
+    "long", "no", "no-install", "offline", "parseable", "prefer-offline", "prefer-online",
+    "production", "quiet", "save", "silent", "usage", "verbose", "version", "workspaces",
+    "yes",
+})
+_NPM_VALUE_SHORT = frozenset("CLmw")
+_NPM_SWITCH_SHORT = frozenset("?BHSabcdefghlopqsvy")
+# npx always consumes the next token for these, even when it starts with "-".
+_NPX_FORCED_VALUES = frozenset({
+    "cache", "call", "n", "node-arg", "npm", "package", "shell", "userconfig", "c", "p",
+})
+_REGISTRY_SPEC = re.compile(r"@(?:[A-Za-z0-9_][\w.-]*)/(?:[A-Za-z0-9_][\w.-]*)(?:@[^/\s\\]+)?\Z")
+_POSIX_PLUS_FLAGS = re.compile(r"\+[abCcefhiklmnpqrstuvxBHIPT]+")
+_NODE_DATA_OPTIONS = frozenset({"--env-file", "--env-file-if-exists", "--conditions", "--input-type"})
+_NODE_SWITCHES = frozenset({
+    "-c", "--check", "--enable-source-maps", "--no-warnings", "--trace-warnings",
+    "--preserve-symlinks", "--preserve-symlinks-main", "--trace-deprecation",
+})
 _POSIX_SHORT_FLAGS = re.compile(r"-[abCcefhiklmnpqrstuvxBHIPT]+")
 _LITERAL_SHELL_MESSAGE = re.compile(r"(?:echo|printf)(?:[ \t]+[\w.,:/%=-]+)*[ \t]*")
 _HOOK_FLAGS = ("--root", "--node", "--entry", "--event")
@@ -2391,6 +2415,11 @@ class _WrapperArgument(str):
     """An untyped wrapper argument, not a known executable or script operand."""
 
 
+class _RegistryOperand(str):
+    """An npm registry spec, not a filesystem path."""
+
+
+
 _LaunchOperand = str | _CwdRelativeOperand | None
 
 
@@ -2518,61 +2547,81 @@ def _shell_invocation_operands(
 ) -> Iterator[_LaunchOperand]:
     # Support only an unambiguous invocation prefix. In particular, a
     # non-flag word after an unknown flag might be that flag's value, not a script.
+    # POSIX sh and bash keep parsing options after a lone -c. -- ends that
+    # scan; the following word is the command string, not the option --.
     cmd = name == "cmd"
     powershell = name in {"powershell", "pwsh"}
     posix = not (cmd or powershell)
-    login = stdin = opaque_options = False
+    login = stdin = opaque_options = saw_command = False
     i = 0
+
+    def command_body(expression: str) -> Iterator[_LaunchOperand]:
+        if opaque_options and not _LITERAL_SHELL_MESSAGE.fullmatch(expression.strip(" \t")):
+            yield None
+            return
+        yield from _shell_operands(
+            expression, cmd=cmd, powershell=powershell, wrapper_args=wrapper_args,
+            depth=depth + 1, uncertain_cwd=uncertain_cwd or login,
+            shell_environ={} if login or shell_environ is None else shell_environ,
+        )
+
     while i < len(args):
         arg = args[i]
         flag = arg.casefold() if cmd or powershell else arg
         if (cmd and flag in {"/d", "/s", "/q", "/v:on", "/v:off"}) or (
             powershell and flag in {"-noprofile", "-nologo", "-noninteractive"}
-        ) or (name == "bash" and flag in {"--noprofile", "--norc"}):
+        ) or (posix and not saw_command and name == "bash" and flag in {"--noprofile", "--norc"}):
             i += 1
             continue
-        if name == "bash" and flag in {"-O", "+O"} and i + 1 < len(args):
-            # Named shell options can change interpretation of the body.
-            opaque_options = True
-            i += 2
-            continue
-        short = posix and _POSIX_SHORT_FLAGS.fullmatch(flag)
-        if short:
-            login |= "l" in flag
-            stdin |= "s" in flag
-        if (
-            (cmd and flag in {"/c", "/k"})
-            or (powershell and flag in {"-command", "-c"})
-            or (short and "c" in flag)
-        ):
+        if (cmd and flag in {"/c", "/k"}) or (powershell and flag in {"-command", "-c"}):
             if i + 1 >= len(args) or depth >= 4:
                 yield None
                 return
             expression = args[i + 1]
-            if opaque_options:
-                if not _LITERAL_SHELL_MESSAGE.fullmatch(expression.strip(" \t")):
-                    yield None
-                return
-            if (cmd or powershell) and i + 2 < len(args):
+            if i + 2 < len(args):
                 expression += " " + list2cmdline(args[i + 2:])
-            yield from _shell_operands(
-                expression, cmd=cmd, powershell=powershell, wrapper_args=wrapper_args,
-                depth=depth + 1, uncertain_cwd=uncertain_cwd or login,
-                shell_environ={} if login or shell_environ is None else shell_environ,
-            )
+            yield from command_body(expression)
             return
-        if short:
+        if not posix:
+            break
+        if flag in {"-o", "+o"} or (name == "bash" and flag in {"-O", "+O"}):
+            # Named shell options can change interpretation of the body.
+            opaque_options = flag in {"-O", "+O"} or opaque_options
+            if i + 1 >= len(args):
+                yield None
+                return
+            i += 2
+            continue
+        if flag == "--":
+            i += 1
+            if saw_command:
+                break
+            if i < len(args) and not stdin and not opaque_options:
+                yield resolve_script(args[i])
+                return
+            break
+        if _POSIX_SHORT_FLAGS.fullmatch(flag) or _POSIX_PLUS_FLAGS.fullmatch(flag):
+            login |= "l" in flag
+            stdin |= "s" in flag
+            saw_command = saw_command or "c" in flag
             i += 1
             continue
-        if posix and not stdin and not opaque_options:
-            if flag in {"--", "-"} and i + 1 < len(args):
-                yield resolve_script(args[i + 1])
+        if saw_command:
+            if flag.startswith("-"):
+                yield None
                 return
-            if not flag.startswith(("-", "+")):
-                yield resolve_script(arg)
-                return
+            break
+        if not stdin and not opaque_options and not flag.startswith(("-", "+")):
+            yield resolve_script(arg)
+            return
         break
 
+    if saw_command:
+        if i >= len(args) or depth >= 4:
+            yield None
+            return
+        yield from command_body(args[i])
+        return
     # Substring absence cannot clear a shell invocation with unparsed options
     # or input. In withdrawal scopes the caller treats it as unresolved.
     yield None
@@ -2627,6 +2676,90 @@ def _npm_call_option(arg: str) -> bool:
     return option in {"call", "cal"} or ("c" in option and all(flag in _NPM_SHORT_OPTIONS for flag in option))
 
 
+def _npm_flag_name(arg: str) -> tuple[str, bool, str]:
+    option, separator, value = arg.partition("=")
+    name = option[2:] if option.startswith("--") else option[1:]
+    return name, bool(separator), value
+
+
+def _npm_selects_package(name: str, *, npm: bool) -> bool:
+    # npx -p selects a package; npm -p is the boolean parseable option.
+    return name == "package" or (not npm and name == "p")
+
+
+def _npm_takes_value(name: str, *, npm: bool) -> bool:
+    return name in _NPM_VALUE_LONG or name in _NPM_VALUE_SHORT or (not npm and name in _NPX_FORCED_VALUES)
+
+
+def _npm_is_switch(name: str, *, npm: bool) -> bool:
+    if name == "p" and not npm:
+        return False
+    if name in _NPM_SWITCH_LONG or name in _NPM_SWITCH_SHORT:
+        return True
+    return not npm and name in {"no-install", "q", "quiet", "v", "version", "h", "help"}
+
+
+def _npm_exec_operands(rest: Sequence[str], *, npm: bool) -> Iterator[str | None]:
+    """Yield package specs and the command. Unknown option arity stays unresolved."""
+    packages: list[str] = []
+    command: str | None = None
+    separated = False
+    index = 0
+    while index < len(rest):
+        arg = rest[index]
+        if separated:
+            if command is None:
+                command = arg
+            break
+        if arg == "--":
+            separated = True
+            index += 1
+            continue
+        if not arg.startswith("-"):
+            if command is None:
+                command = arg
+            # npx stops at its first positional. npm exec keeps parsing until --,
+            # so a later --package is still an npm option, not a bin argument.
+            if not npm:
+                break
+            index += 1
+            continue
+        if _npm_call_option(arg):
+            yield None
+            return
+        name, attached, value = _npm_flag_name(arg)
+        if _npm_selects_package(name, npm=npm):
+            if attached:
+                chosen = value
+            elif index + 1 < len(rest):
+                chosen = rest[index + 1]
+                index += 1
+            else:
+                chosen = ""
+            if not chosen:
+                yield None
+                return
+            packages.append(chosen)
+            index += 1
+            continue
+        if _npm_takes_value(name, npm=npm):
+            always = npm or name in _NPX_FORCED_VALUES
+            if not attached and (
+                always or (index + 1 < len(rest) and not rest[index + 1].startswith("-"))
+            ):
+                index += 1
+            index += 1
+            continue
+        if attached or _npm_is_switch(name, npm=npm):
+            index += 1
+            continue
+        yield None
+        return
+    yield from packages
+    if command:
+        yield command
+
+
 def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | None]:
     if npm:
         packages: list[str | None] = []
@@ -2640,53 +2773,27 @@ def _npm_launch_operands(args: Iterator[str], *, npm: bool) -> Iterator[str | No
                 return
             if not arg.startswith("-"):
                 return  # A different npm subcommand; its arguments are not exec operands.
-            option, equals, value = arg.partition("=")
-            if option == "--package":
+            name, equals, value = _npm_flag_name(arg)
+            if _npm_selects_package(name, npm=True):
                 packages.append((value if equals else next(args, "")) or None)
             elif _npm_call_option(arg):
                 opaque_call = True
                 if not equals:
                     next(args, None)
-            elif option in {"--prefix", "--cache", "--registry", "--userconfig", "--loglevel"}:
+            elif _npm_takes_value(name, npm=True):
                 if not equals:
                     next(args, None)
-            elif not equals and option not in _NPX_SWITCHES and option not in {"-p", "--parseable"}:
+            elif not equals and not _npm_is_switch(name, npm=True):
                 # Without the option's arity the executable boundary is unknown.
                 yield None
                 return
         else:
             return
-        if opaque_call:
+        if opaque_call or None in packages:
             yield None
             return
         yield from packages
-    operand = False
-    maybe_value = False
-    for arg in args:
-        if arg == "--":
-            if not operand:
-                yield next(args, "")
-            return
-        if _npm_call_option(arg):
-            yield None
-            return
-        if not arg.startswith("-"):
-            if not operand:
-                yield arg
-                operand = True
-            # npx stops parsing at its first positional argument; npm exec
-            # continues until --. An opaque option may consume a value.
-            if not npm and not maybe_value:
-                return
-            maybe_value = False
-            continue
-        option, equals, value = arg.partition("=")
-        # npx -p selects a package; npm -p is the boolean parseable option.
-        if not operand and (option == "--package" or not npm and option == "-p"):
-            yield value if equals else next(args, "")
-            maybe_value = False
-        elif not npm:
-            maybe_value = not equals and option not in _NPX_SWITCHES
+    yield from _npm_exec_operands(list(args), npm=npm)
 
 
 def _launch_operands(
@@ -2697,7 +2804,6 @@ def _launch_operands(
     if not argv or not isinstance(command := argv[0], str) or not command:
         return
     operand_environ = shell_environ if direct_environ is None else direct_environ
-
 
     def at_cwd(value: str, *, file_operand: bool = False, wrapper_argument: bool = False) -> _LaunchOperand:
         if operand_environ is not None:
@@ -2752,7 +2858,17 @@ def _launch_operands(
             return
         return
     if name in {"npm", "npx"}:
-        yield from _npm_launch_operands(args, npm=name == "npm")
+        for operand in _npm_launch_operands(args, npm=name == "npm"):
+            if operand is None:
+                yield None
+            elif _REGISTRY_SPEC.fullmatch(operand):
+                yield _RegistryOperand(operand)
+            else:
+                file_operand = operand.startswith(("~", "$", "%", "/", ".", "\\")) or (
+                    "/" in operand or "\\" in operand
+                    or (os.name == "nt" and len(operand) > 2 and operand[1] == ":")
+                )
+                yield at_cwd(operand, file_operand=file_operand)
         return
     if name in _SHELLS:
         yield from _shell_invocation_operands(
@@ -2777,16 +2893,24 @@ def _launch_operands(
     for arg in args:
         option, equals, value = arg.partition("=")
         if (option in {"--eval", "--print"} or arg.startswith(("-e", "-p"))
-                or name == "deno" and arg in {"eval", "repl"}):
+                or name in {"bun", "deno"} and arg in {"eval", "repl", "x", "exec"}):
             yield None  # Inline source has no statically provable script path.
             return
-        if arg in {"-c", "-m"}:
-            if arg == "-m" and next(args, None) == "sbtd_graft_entry":
-                yield _LAUNCHER_NAME
-            elif depth and arg != "-m":
-                yield None  # Do not interpret executable source passed through a shell.
-            return
-        if arg in {"-W", "-X", "--port", "--inspect-port"}:
+        if name in {"deno", "bun"} and arg == "run":
+            continue
+        if name in {"bun", "deno"} and option in {"-c", "--config"}:
+            # bun accepts only -c=path. deno -c/--config names a config file, not the script.
+            if name == "deno" and not equals:
+                next(args, None)
+            continue
+        if name in {"node", "nodejs"} and (option in _NODE_DATA_OPTIONS or arg == "-C"):
+            if not equals:
+                next(args, None)
+            continue
+        if ((name in {"node", "nodejs"} and arg in _NODE_SWITCHES)
+                or (name == "deno" and arg in {"-A", "--allow-all"})):
+            continue
+        if arg in {"--port", "--inspect-port"}:
             next(args, None)
         elif option in {"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"}:
             path = value if equals else next(args, "")
@@ -2802,6 +2926,10 @@ def _launch_operands(
         elif not arg.startswith("-"):
             # An interpreter runs the script, not its trailing arguments.
             yield at_cwd(arg, file_operand=True)
+            return
+        elif not equals:
+            # Its arity is unknown: the next word might not be the script.
+            yield None
             return
 
 
@@ -2856,6 +2984,8 @@ def _codex_dependency(
         spelling = _operand_path(operand)
         if spelling is None:
             unresolved = True
+            continue
+        if isinstance(operand, _RegistryOperand):
             continue
         if "\x00" in spelling:
             continue

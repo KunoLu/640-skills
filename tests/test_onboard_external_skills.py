@@ -1153,6 +1153,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
             )
 
         self.assertEqual(transaction["status"], "rollback-failed")
+        self.assertFalse(transaction["rolledBack"])
         rollback_path = Path(transaction["rollbackPath"])
         self.assertTrue((rollback_path / "diagnosing-bugs" / "SKILL.md").is_file())
         self.assertIn(
@@ -1218,6 +1219,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 payload = json.loads(stdout.getvalue())
                 transaction = payload["requiredExternalInstall"]["transaction"]
                 self.assertEqual(transaction["status"], "rollback-failed")
+                self.assertFalse(transaction["rolledBack"])
                 recovery = (
                     Path(transaction["rollbackPath"]) / "diagnosing-bugs" / "SKILL.md"
                 )
@@ -1645,6 +1647,45 @@ class ExternalSkillInstallTests(unittest.TestCase):
             onboard.prune_unmanaged_stable_skill_directories(
                 {"skills": {}}, stable_root
             )
+
+    def test_bundled_legacy_link_is_not_migration_authority(self):
+        onboard = self.load_onboard_module()
+        args = argparse.Namespace(global_skills_dir=str(self.skills_dir))
+        legacy = self.skills_dir / "kuno-workflow-onboard-skills"
+        self.skills_dir.mkdir(exist_ok=True)
+        outside = self.root / "operator"
+        if os.name == "nt":
+            self.write_valid_skill(outside, legacy.name, "keep")
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(legacy), str(outside)], check=True, capture_output=True)
+            with self.assertRaises(OSError):
+                onboard.remove_existing_target(legacy)
+        else:
+            legacy.symlink_to(outside, target_is_directory=True)
+            self.assertEqual(onboard.build_bundled_skill_migration_plan("reset", args)["status"], "blocked")
+            self.write_valid_skill(outside, legacy.name, "keep")
+        self.assertEqual(onboard.build_bundled_skill_migration_plan("reset", args)["status"], "blocked")
+        self.assertTrue(legacy.samefile(outside))
+        self.assertIn("keep", (outside / "SKILL.md").read_text())
+
+    def test_removed_legacy_alias_requires_sealed_absence(self):
+        onboard = self.load_onboard_module()
+        from sbtd_onboard_retirement import confirmed_skill_state
+
+        target = self.skills_dir / "write-a-skill"
+        self.skills_dir.mkdir(exist_ok=True)
+        absent = confirmed_skill_state(target)
+        self.write_valid_skill(target, target.name)
+        present = confirmed_skill_state(target)
+        shutil.rmtree(target)
+        for sealed, failed in ((absent, False), (present, True)):
+            with self.subTest(failed=failed):
+                reset = onboard._ResetSkillCommit(lambda *_: None, {str(target): sealed})
+                result = onboard.remove_legacy_external_targets(self.skills_dir, [], [target.name], reset=reset)
+                if failed:
+                    self.assertEqual(result[0]["status"], "failed")
+                    self.assertEqual(result[0]["phase"], "remove-legacy")
+                else:
+                    self.assertEqual(result, [])
 
     def test_bundled_migration_reports_legacy_deletion_failure(self) -> None:
         onboard = self.load_onboard_module()

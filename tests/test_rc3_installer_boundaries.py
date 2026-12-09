@@ -171,6 +171,13 @@ class InstallerBoundaryTests(unittest.TestCase):
                                                 upgrade, migration, recovery, (*recovery, "--upgrade-plan", "plan"))),
             ("sbtd_cleanup_upgrade.py", (migration, recovery)),
             ("sbtd_deployment_smoke.py", (("migration", "--phase=reconcile"), recovery)),
+            ("sbtd_migration.py", (("cleanup-legacy", "--phase=apply"), upgrade)),
+            ("sbtd_migration_plan.py", (("setup",), ("cleanup-legacy", "--phase=apply"))),
+            ("sbtd_onboard_retirement.py", (("cleanup-legacy", "--phase=apply"), upgrade, migration, recovery)),
+            ("sbtd_cleanup_legacy.py", (upgrade, (*recovery, "--upgrade-plan", "plan"))),
+            ("sbtd_upgrade.py", (migration, recovery)),
+            ("sbtd_probe_links.py", (migration, recovery)),
+            ("sbtd_migration_files.py", (omp,)),
         ):
             path = scripts / module
             original = path.read_bytes()
@@ -671,6 +678,47 @@ class InstallerBoundaryTests(unittest.TestCase):
         installed = home / ".omp/agent"
         self.assertEqual((installed / "AGENTS.md").read_bytes(), (installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md").read_bytes())
         self.assertEqual(set(json.loads((installed / "mcp.json").read_bytes())["mcpServers"]), {"chrome-devtools", "playwright"})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX installer and directory link")
+    def test_first_run_codex_parent_link_uses_bound_omp_setup(self):
+        run, home, _ = self.wrapper(powershell=False)
+        codex = home / ".codex"
+        codex.symlink_to(home / ".omp/codex", target_is_directory=True)
+        completed = run("oh-my-pi", user_input="1\n")
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        template = installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md"
+        self.assertEqual((codex / "AGENTS.md").read_bytes(), template.read_bytes())
+        self.assertEqual((home / ".omp/agent/AGENTS.md").read_bytes(), template.read_bytes())
+        self.assertTrue(codex.is_symlink())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX installer and file link")
+    def test_first_run_refuses_project_ignore_link_into_absent_omp_root(self):
+        from unittest.mock import patch
+
+        run, home, env = self.wrapper(powershell=False)
+        ignore = self.fixture.project_root / ".gitignore"
+        root = home / ".omp"
+        for suffix in ("agent/mcp.json", "other/ignore"):
+            with self.subTest(target=suffix):
+                ignore.symlink_to(root / suffix)
+                with (
+                    patch.object(sys, "path", [str(installer_flow.SOURCE_ROOT / "scripts"), *sys.path]),
+                    patch.dict(os.environ, env, clear=True),
+                ):
+                    from onboard import installer_mcp_scope_preflight
+
+                    status = installer_mcp_scope_preflight(str(root / "agent/mcp.json"), [
+                        "--action", "init", "--platform", "oh-my-pi", "--projects-root", str(ignore.parent),
+                        "--global-skills-dir", str(self.skills),
+                    ])
+                self.assertEqual(status, 2)
+                result = run("oh-my-pi", rootless=False, user_input="1\n")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(root.exists())
+                self.assertFalse((self.skills / "sbtd-task").exists())
+                self.assertFalse((home / ".codex/AGENTS.md").exists())
+                self.assertEqual(ignore.readlink(), root / suffix)
+                ignore.unlink()
 
     @unittest.skipUnless(os.name == "posix", "case-insensitive POSIX path alias")
     def test_omp_first_run_binds_skills_under_case_alias_of_home(self):

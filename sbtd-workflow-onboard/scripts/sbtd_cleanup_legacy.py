@@ -1047,7 +1047,7 @@ def _vendor_removes_this_hook(
         leaf = resources.get(str(hooks))
         removed: set[tuple[str, str]] = set()
         if leaf and _vendor_codex_leaf_safe(hooks, "codex-hooks", leaf, resources, root, environ, removed_hooks=removed):
-            return (row["entry"], row["launcher"]["path"]) in removed
+            return (row["entry"], str(Path(row["launcher"]["path"]))) in removed
     return False
 
 

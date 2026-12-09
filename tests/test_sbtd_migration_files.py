@@ -94,6 +94,60 @@ class MigrationFileTests(unittest.TestCase):
             held = [Path(ref["path"]) for ref in caught.exception.retained_refs]
             self.assertTrue(any((p / "payload").is_file() and (p / "payload").read_bytes() == b"previous" for p in held))
 
+    def test_unreturned_directory_reports_every_retained_entry(self):
+        cases = [(False, False), (True, False)]
+        if sys.platform == "darwin":
+            cases.append((False, True))
+        for occupied, private_source in cases:
+            with self.subTest(occupied=occupied, private_source=private_source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                target = root / "installed"
+                vault = require_private_directory(root / "vault", create=True)
+                source = (vault if private_source else root) / "candidate"
+                target.mkdir()
+                source.mkdir(mode=0o700)
+                (target / "payload").write_bytes(b"original")
+                (source / "payload").write_bytes(b"candidate")
+                (source / "payload").chmod(0o600)
+                before = snapshot(target)
+                reference = {"path": str(source), "state": snapshot(source)}
+                backup = backup_reference({"path": str(target), "state": before}, vault / "original", private_root=vault)
+                rename = sbtd_migration_files.rename_directory_exclusive
+
+                def refuse_return(src, dst):
+                    if dst == target and src.name.startswith(".sbtd-migration-retired-"):
+                        raise PermissionError("cannot return the withdrawn directory")
+                    return rename(src, dst)
+
+                def refuse_publication():
+                    if occupied:
+                        target.mkdir()
+                        (target / "user").write_bytes(b"keep")
+                        stage, = root.glob(".sbtd-migration-stage-*")
+                        stage.rename(root / "displaced")
+                        shutil.copytree(source, stage)  # Same bytes, different owner's entry.
+                    raise OSError("publication refused")
+
+                with (
+                    mock.patch.object(sbtd_migration_files, "rename_directory_exclusive", side_effect=refuse_return),
+                    self.assertRaises(RetainedObjectError) as failure,
+                ):
+                    install_reference(reference, target, before, scope=root, backup_ref=backup,
+                                      before_publish=refuse_publication, darwin_private_root=vault if private_source else None)
+
+                retired, = root.glob(".sbtd-migration-retired-*")
+                expected = {retired: before}
+                self.assertEqual((retired / "payload").read_bytes(), b"original")
+                if occupied:
+                    stage, = root.glob(".sbtd-migration-stage-*")
+                    expected.update({stage: reference["state"], target: snapshot(target)})
+                    self.assertEqual((target / "user").read_bytes(), b"keep")
+                    self.assertEqual((stage / "payload").read_bytes(), b"candidate")
+                else:
+                    self.assertFalse(target.exists())
+                    self.assertEqual(list(root.glob(".sbtd-migration-stage-*")), [])
+                self.assertEqual({Path(ref["path"]): ref["state"] for ref in failure.exception.retained_refs}, expected)
+
     def test_directory_withdrawal_guard_refuses_after_staging_without_moving_original(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

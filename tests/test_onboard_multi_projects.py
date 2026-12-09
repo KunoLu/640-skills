@@ -1696,6 +1696,30 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             1,
         )
 
+    @unittest.skipUnless(os.name == "posix", "POSIX file symlink")
+    def test_setup_updates_both_entries_when_codex_rules_link_to_other_rules(self):
+        skills = self.root / "skills"
+        self._seed_required_external_skills(skills)
+        mirror = self.home / ".omp/agent/AGENTS.md"
+        mirror.parent.mkdir(parents=True)
+        codex = self.codex_home / "AGENTS.md"
+        codex.parent.mkdir()
+        for mode, other, template in (
+            ("init", mirror, "AGENTS.global.md"),
+            ("reset", self.project_one / "AGENTS.md", "AGENTS.project.md"),
+        ):
+            with self.subTest(mode=mode):
+                other.write_bytes(b"previous rules\n")
+                codex.unlink(missing_ok=True)
+                codex.symlink_to(other)
+                result = self.run_onboard(mode, "--projects-root", str(self.project_one),
+                                          "--global-skills-dir", str(skills), "--yes", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                templates = ONBOARD.parents[1] / "templates/agents"
+                self.assertFalse(codex.is_symlink())
+                self.assertEqual(codex.read_bytes(), (templates / "AGENTS.global.md").read_bytes())
+                self.assertEqual(other.read_bytes(), (templates / template).read_bytes())
+
     def test_init_same_global_agents_path_as_omp_target_overwrites_once(self) -> None:
         global_skills = self.root / "global-skills"
         self._seed_required_external_skills(global_skills)

@@ -413,6 +413,9 @@ refresh_check_json() {
   local args=()
   read_common_args
   args=(${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"})
+  if [[ -n "${CHECK_JSON:-}" && -f "$CHECK_JSON" ]]; then
+    rm -f "$CHECK_JSON"
+  fi
   CHECK_JSON="$(mktemp "${TMPDIR:-/tmp}/sbtd-onboard-check.XXXXXX")"
   # check exits 4 on a Ponytail provider conflict while still printing valid
   # JSON; assert_ponytail_provider_clear turns that state into a clear error.
@@ -420,7 +423,8 @@ refresh_check_json() {
   local rc=0
   "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" check ${args[@]+"${args[@]}"} --json > "$CHECK_JSON" || rc=$?
   if [[ "$rc" -ne 0 && "$rc" -ne 4 ]]; then
-    return "$rc"
+    printf 'Onboard check failed with exit code %s.\n' "$rc" >&2
+    exit "$rc"
   fi
 }
 

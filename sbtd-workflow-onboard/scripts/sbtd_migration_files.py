@@ -2663,7 +2663,14 @@ def _stage_darwin_tree(
                     _require_same_observation(info, _lstat(_canonical(target)))
 
                 yield staging, created, stage_identity, prepare_publish, verify_published
-    except RetainedObjectError:
+    except RetainedObjectError as error:
+        # A failed cutover can retain the withdrawn tree but leave this holder empty.
+        # Never discard a reported stage or lose the first error to a second one.
+        if not any(Path(ref["path"]).is_relative_to(holder_path) for ref in error.retained_refs):
+            try:
+                _release_removal_holder(holder_path, holder_identity)
+            except RetainedObjectError as retained:
+                error.retained_refs.extend(retained.retained_refs)
         retain_holder = True
         raise
     finally:
@@ -3204,7 +3211,9 @@ def _replace_directory(
             else:
                 _rename_posix_entry(destination, Path(retired.name), to_fd=holder_fd)
 
-        remove_stage = functools.partial(_remove_staging, staging, created, expected_identity=staged_identity)
+        def remove_stage() -> None:
+            _remove_staging(staging, created, expected_identity=staged_identity)
+
         try:
             mode = None
             if darwin_source is None:
@@ -3262,14 +3271,26 @@ def _replace_directory(
             replacement_backup.recheck()
             check_original_in_custody()
 
+        def report_unreturned_original(*, keep_stage: bool = False) -> NoReturn:
+            paths = [retired]
+            if _lstat(destination) is not None:
+                paths.append(destination)
+            if keep_stage:
+                raise RetainedObjectError(*paths, staging)
+            try:
+                remove_stage()
+            except RetainedObjectError as error:
+                retained = RetainedObjectError(*paths)
+                retained.retained_refs.extend(error.retained_refs)
+                raise retained from error
+            raise RetainedObjectError(*paths)
+
         def return_unpublished_original() -> None:
             try:
                 check_original_in_custody()
                 move_original(restore=True)
-            except (ContractError, OSError, RuntimeError) as error:
-                if replacement_backup is None:
-                    raise RetainedObjectError(retired) from error
-                raise RetainedObjectError(retired, staging) from error
+            except (ContractError, OSError, RuntimeError):
+                report_unreturned_original(keep_stage=replacement_backup is not None)
 
         try:
             if expected_live is not None:
@@ -3303,9 +3324,9 @@ def _replace_directory(
         except (ContractError, OSError, RuntimeError):
             if _lstat(destination) is None:
                 return_unpublished_original()
+            elif _lstat(retired) is not None:
+                report_unreturned_original()
             remove_stage()
-            if _lstat(retired) is not None:
-                raise RetainedObjectError(retired) from None
             raise
         try:
             rename_directory_exclusive(staging, destination)

@@ -285,7 +285,7 @@ def _expect_file_identity(value: Any) -> list[int] | str:
     else:
         valid = (
             isinstance(value, list) and len(value) == 2 and all(type(item) is int for item in value)
-            and value[0] >= 0 and value[1] > 0
+            and value[1] > 0
         )
     if not valid:
         _fail("invalid-document", "retirement requires a sealed file identity")
@@ -3925,7 +3925,7 @@ def _verify_resource(
         ):
             reason, result = "receipt-outcome-diverged", "drift"
     if (
-        result == "aligned" and permissions and receipt_row is not None
+        result == "aligned" and receipt_row is not None
         and receipt_row.get("result") == "failed" and receipt_row.get("commit_identity") is not None
     ):
         # A measured live write does not discharge a failed retained-object disposal.
@@ -4522,7 +4522,7 @@ def _plan_recovery(
             continue
         if row.get("after") is None or row.get("mechanical_after") is None:
             _fail("unmeasured-outcome", "recovery cannot authorize an unmeasured resource outcome")
-        if row.get("mechanical_after") == row.get("mechanical_before"):
+        if row.get("mechanical_after") == row.get("mechanical_before") and row.get("mutated") is not None:
             continue
         resource = allowed[row["id"]]
         resource_id = row["id"]

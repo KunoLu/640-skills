@@ -3731,3 +3731,51 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 self.assertEqual(config.lstat().st_file_attributes, attributes)
                 for document in (plan, receipt, verification, recovery, recovered):
                     jsonschema.validate(document, schema)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin tree permission proof")
+    def test_unsealed_candidate_skipped_for_unproven_tree_permissions_is_not_aligned(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = retirement_fixture_root(directory)
+            home = base / "home"
+            home.mkdir()
+            with mock.patch.dict(os.environ, {
+                "HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(home / ".claude"), "PI_CONFIG_DIR": ".omp",
+                "PI_CODING_AGENT_DIR": "", "PI_CONFIG_FILES": "", "OMP_PROFILE": "", "PI_PROFILE": "",
+            }):
+                scope, vault, config, _, installed = _codex_retirement_fixture(base)
+                config.write_bytes(b'model = "keep"\n')
+                config.chmod(0o600)
+                plan = sbtd_upgrade.plan_upgrade(scope, vault)
+                self.assertEqual(plan["payload"]["resources"], [])
+                self.assertEqual(sbtd_upgrade.verify_upgrade(plan)["status"], "aligned")
+                config.write_bytes(installed)
+                config.chmod(0o600)
+                added = subprocess.run(
+                    ["/bin/chmod", "+a", "everyone allow readattr", str(config)],
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(added.returncode, 0, added.stderr)
+                verified = sbtd_upgrade.verify_upgrade(plan)
+                self.assertEqual(verified["status"], "blocked")
+                report = verified["payload"]["graftRetirement"]
+                self.assertEqual(report["stop_reason"], "tree-permissions-unproven")
+                self.assertEqual(report["candidates"], [])
+                blocked, = report["blocked"]
+                self.assertEqual(blocked["path"], str(config))
+                self.assertEqual(blocked["reason"], "tree-permissions-unproven")
+                self.assertIs(blocked["write_authority"], False)
+                self.assertEqual(config.read_bytes(), installed)
+                removed = subprocess.run(
+                    ["/bin/chmod", "-a", "everyone allow readattr", str(config)],
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                provable = sbtd_upgrade.verify_upgrade(plan)
+                self.assertEqual(provable["status"], "blocked")
+                self.assertNotEqual(
+                    provable["payload"]["graftRetirement"].get("stop_reason"),
+                    "tree-permissions-unproven",
+                )
+                self.assertTrue(provable["payload"]["graftRetirement"]["candidates"])
+

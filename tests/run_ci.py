@@ -108,6 +108,8 @@ MACOS_CASES = (
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_binds_skills_under_case_alias_of_home",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_with_linked_codex_rules_preserves_referent",
     "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
+    "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_unsealed_candidate_skipped_for_unproven_tree_permissions_is_not_aligned",
+    "test_sbtd_migration_files.MigrationFileTests.test_unreturned_directory_reports_every_retained_entry",
     "test_sbtd_upgrade_retirement.RealRetirementUpgradeTests.test_darwin_upgrade_rechecks_backup_and_intent_at_native_cutover",
     "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_direct_cleanup_retains_intact_native_tree_on_late_original_loss",
     "test_sbtd_native_cleanup_privacy.DarwinCleanupPrivacyTests.test_direct_cleanup_uses_one_private_sibling_when_vault_device_differs",
@@ -201,6 +203,9 @@ WINDOWS_STANDARD_USER_CASES = (
 
 WINDOWS_CASES = (
     *WINDOWS_STANDARD_USER_CASES,
+    "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_trellis_0617_project_codex_file_effects_preserve_neighbors",
+    "test_onboard_external_skills.ExternalSkillInstallTests.test_bundled_legacy_link_is_not_migration_authority",
+    "test_sbtd_upgrade_engine.FileIdentityContractTests.test_signed_posix_device_keeps_inode_and_windows_formats",
     "test_sbtd_task_state.TaskStoreTests.test_windows_case_distinct_git_images_are_not_the_same_file",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_uses_setup_binding",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_refuses_changed_skills_root",

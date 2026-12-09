@@ -2538,7 +2538,7 @@
               "additionalProperties": false,
               "required": ["identity", "checkpoint", "record_ref"],
               "properties": {
-                "identity": {"type": "string", "pattern": "^(?:[0-9a-f]{48}|[0-9a-f]+:[0-9a-f]+)$"},
+                "identity": {"type": "string", "pattern": "^(?:[0-9a-f]{48}|-?[0-9a-f]+:[1-9a-f][0-9a-f]*)$"},
                 "checkpoint": {"$ref": "#/$defs/digest"},
                 "record_ref": {"$ref": "#/$defs/file_ref"}
               }

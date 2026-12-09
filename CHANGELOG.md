@@ -11,6 +11,8 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 ### Changed
 
+- Recovery distinguishes publication from disposal: a failed disposal cannot become a successful restore on retry. Upgrade verification also distinguishes a matching installed file or Skill from a completed disposal, and recovery keeps an unattributed write blocked even when the bytes match.
+- Installer workflow checks cover the selected route's transitive writers. PowerShell direct invocation forwards workflow arguments, and a blocked prerequisite check stops optional installation.
 - Windows CI now verifies permission-sensitive reconciliation with a temporary standard user. The original test must both refuse directory listing and publish evidence by its known path; an administrator run or skipped check does not satisfy this gate.
 - macOS CI requires the case-insensitive Claude alias and native directory ACL regressions to execute. Skipped subtests no longer overwrite recorded failures or count as a required native pass.
 - Bounded identity checks now verify linked-worktree registration directly from held metadata. They no longer ask Git to discover the live repository. Unsupported layouts and unverified configuration block inheritance and local identity creation; ordinary Git lookup is unchanged.

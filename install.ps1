@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+﻿[CmdletBinding(PositionalBinding=$false)]
 param(
   [string]$Platform = "",
   [string]$SourceRoot = "./sbtd-workflow-onboard",
@@ -396,13 +396,19 @@ function Invoke-Onboard {
 }
 
 function Update-Check {
-  $script:CheckJsonPath = [System.IO.Path]::GetTempFileName()
+  # Exit 4 is a Ponytail provider conflict with valid JSON. The caller reports
+  # that conflict. Every other non-zero exit stops, even when the JSON parses.
   $arguments = $PythonPrefix + @((Get-OnboardPy), "check") + (Get-CommonArgs) + @("--json")
   if ($DryRun) {
     Write-Host ("+ " + (@($PythonExe) + $arguments -join " "))
   }
-  & $PythonExe @arguments | Set-Content -LiteralPath $CheckJsonPath -Encoding UTF8
-  $script:Check = Get-Content -LiteralPath $CheckJsonPath -Raw | ConvertFrom-Json
+  $lines = @(& $PythonExe @arguments)
+  $checkExit = $LASTEXITCODE
+  if ($checkExit -ne 0 -and $checkExit -ne 4) {
+    [Console]::Error.WriteLine("Onboard check failed with exit code $checkExit.")
+    exit $checkExit
+  }
+  $script:Check = ($lines -join "`n") | ConvertFrom-Json
 }
 
 function Update-AgentCliCheck {
