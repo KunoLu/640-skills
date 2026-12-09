@@ -661,13 +661,13 @@ Ignore 不会脱敏、不取消已有 tracked 状态，也不授权删除。任�
 
 原生全量命令仍为 `python -B -m unittest discover -s tests -p 'test_*.py'`。CI 自动发现完整 Linux 集合，按逐例实测耗时权重分为互不重叠的分片：无fixture的用例逐个分配，类级／模块级fixture保持同片，缺少权重的用例按中位数估算并在各分片清单中列出；Windows 将原生范围分片，消除 PowerShell／Unicode 选择器重叠；macOS 保留原生范围。既有检查名称聚合全部必需分片，任一失败、取消或缺失均不能通过。最低 TOML 编辑器检查使用不同依赖版本，仍独立保留，不当作重复。逐例耗时、skip 原因和中文结果摘要保存为 CI artifact。精确范围见 [workflow](.github/workflows/validation.yml) 与[运行器](tests/run_ci.py)。源码检查、安装副本检查、真实宿主加载与发布验收仍是不同层次的证据。
 
-Linux CI 另用 Python 3.10 执行 Bash 安装器预检，验证该版本解释器的导入隔离。
+Linux CI 另用 Python 3.10 执行 Bash 安装器预检与隔离的 OMP 写入器，验证该版本的导入隔离和 UTF-8 输出。
 
 不依赖完整清单的迁移边界测试仅缩小安装输入：仍保留完整 Onboard 启动器包、多个兄弟 Skill 和全部文件路由操作；完整清单生命周期与已安装副本测试继续作为独立锚点。每个阶段仍调用真实迁移／恢复 API 并重新执行安全校验；小型夹具不授权缓存通过结论、复用回执或省略漂移场景。总 runner 成本与并行墙钟等待分别比较。
 
-Windows 必需原生检查（ACL、junction、Unicode、PowerShell 及已启用的大小写敏感路径）与 Linux 大小写敏感检查必须实际通过；仅被选中不够，skip 或预期失败也会阻断所在分片。
+Windows 必需原生检查（ACL、junction、Unicode、PowerShell 及已启用的大小写敏感路径）、Linux 大小写敏感检查以及 macOS 大小写别名和目录 ACL 检查必须实际通过；仅被选中不够，skip、子测试跳过或预期失败都会阻断必跑用例。
 
-CI artifact 按原生运行 attempt 保留，不覆盖失败记录。部分重跑可沿用同一 SHA 已成功的分片；聚合取各分片最新报告，拒绝较新的失败或同 attempt 重复证据，并核对分片并集完整且不重叠。skip 总数按原生事件统计，包含被跳过的子场景，可能不同于父例状态计数；跨轮对照保留子场景身份与理由。
+CI artifact 按原生运行 attempt 保留，不覆盖失败记录。部分重跑可沿用同一 SHA 已成功的分片；聚合取各分片最新报告，拒绝较新的失败或同 attempt 重复证据，并核对分片并集完整且不重叠。skip 总数按原生事件统计，包含被跳过的子场景，可能不同于父例状态计数；子测试跳过单独记录，不能覆盖失败。跨轮对照保留子场景身份与理由。
 
 Windows 使用四台并行执行器：托管账户运行四个加权分片，第四台另用一次性普通用户运行一个短分片。普通用户分片执行原始 ACL 调和用例；聚合必须取得同一提交、零跳过的原生结果。Linux 使用三个分片，macOS 使用一个作业。下载完整成功的原生报告集合后，可执行 `python -B tests/run_ci.py --platform windows --output <downloaded-reports> --refresh-weights` 刷新调度输入（Linux 使用 `linux`）。刷新要求非空源码修订身份及无歧义、完整互斥的最新 attempt 集合；重复测量或非规范分片文件名会被拒绝。权重只影响分配，不决定是否执行用例；行／分支覆盖相同本身不足以删除行为或平台边界测试。
 

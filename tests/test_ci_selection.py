@@ -318,6 +318,39 @@ class CiSelectionTests(unittest.TestCase):
             required - set(executed),
         )
 
+    def test_subtest_skips_never_hide_a_failure_or_count_as_native_pass(self):
+        class Outcomes(unittest.TestCase):
+            def test_only_skip(self):
+                with self.subTest(phase="skip"):
+                    self.skipTest("native capability unavailable")
+
+            def test_failure_then_skip(self):
+                with self.subTest(phase="failure"):
+                    self.fail("actual failure")
+                with self.subTest(phase="skip"):
+                    self.skipTest("native capability unavailable")
+
+            def test_skip_then_failure(self):
+                with self.subTest(phase="skip"):
+                    self.skipTest("native capability unavailable")
+                with self.subTest(phase="failure"):
+                    self.fail("actual failure")
+
+        cases = list(unittest.defaultTestLoader.loadTestsFromTestCase(Outcomes))
+        result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=RecordedResult).run(unittest.TestSuite(cases))
+        only_skip = next(case for case in cases if case._testMethodName == "test_only_skip")
+        skipped_result = unittest.TextTestRunner(stream=io.StringIO(), resultclass=RecordedResult).run(only_skip)
+        self.assertTrue(skipped_result.wasSuccessful())
+        self.assertEqual(unpassed_required({only_skip.id()}, skipped_result.records), [only_skip.id()])
+        statuses = {row["id"].rsplit(".", 1)[-1]: row["status"] for row in result.records}
+        self.assertEqual(statuses, {
+            "test_only_skip": "skipped-subtest",
+            "test_failure_then_skip": "failed-subtest",
+            "test_skip_then_failure": "failed-subtest",
+        })
+        self.assertFalse(result.wasSuccessful())
+        self.assertCountEqual(unpassed_required({case.id() for case in cases}, result.records), [case.id() for case in cases])
+
     def test_native_requirements_keep_platform_specific_failures_distinct(self):
         powershell = "test_install_sh_agent_cli_flow.BashInstallerAgentCliFlowTests.test_powershell_new_case"
         sensitive = "test_sbtd_upgrade_inventory.PhysicalTargetPlanTests.test_case_sensitive_onboard_provider_uses_selected_installation"
@@ -326,6 +359,8 @@ class CiSelectionTests(unittest.TestCase):
         macos = required_native_cases("macos", [powershell])
         alias = "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_omp_directory_alias_edits_once_and_rolls_back"
         self.assertIn(alias, macos)
+        self.assertIn("test_sbtd_cleanup_legacy.CleanupLegacyTests.test_gitnexus_cleanup_preserves_expanded_omp_launcher", macos)
+        self.assertIn("test_global_mcp_installation.GlobalRetirementTests.test_reset_seals_existing_native_directory_acl_without_requiring_replay", macos)
         self.assertIn(sensitive, windows)  # The fixture enables NTFS per-directory sensitivity.
         self.assertIn(sensitive, linux)
         self.assertTrue(set(WINDOWS_CASES).issubset(windows))

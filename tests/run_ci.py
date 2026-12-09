@@ -103,6 +103,8 @@ POSIX_CUTOVER_CASES = (
 )
 
 MACOS_CASES = (
+    "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_gitnexus_cleanup_preserves_expanded_omp_launcher",
+    "test_global_mcp_installation.GlobalRetirementTests.test_reset_seals_existing_native_directory_acl_without_requiring_replay",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_binds_skills_under_case_alias_of_home",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_with_linked_codex_rules_preserves_referent",
     "test_sbtd_retirement.RetirementProofTests.test_native_retirement_requires_intent_and_backup_at_cutover",
@@ -566,16 +568,19 @@ class RecordedResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.records = []
+        self.case = None
         self.row = None
 
     def startTest(self, test):
         self.started = time.monotonic()
         self.row = {"id": test.id(), "status": "passed"}
+        self.case = test
         super().startTest(test)
 
     def addSkip(self, test, reason):
-        if self.row is not None:
-            self.row.update(status="skipped", reason=reason)
+        if self.row is not None and self.row["status"] in {"passed", "skipped", "skipped-subtest"}:
+            status = "skipped" if test is self.case else "skipped-subtest"
+            self.row.update(status=status, reason=reason)
         super().addSkip(test, reason)
 
     def addError(self, test, error):
@@ -603,6 +608,7 @@ class RecordedResult(unittest.TextTestResult):
     def stopTest(self, test):
         self.row["seconds"] = time.monotonic() - self.started
         self.records.append(self.row)
+        self.case = None
         self.row = None
         super().stopTest(test)
 

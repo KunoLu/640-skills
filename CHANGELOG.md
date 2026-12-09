@@ -12,6 +12,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 ### Changed
 
 - Windows CI now verifies permission-sensitive reconciliation with a temporary standard user. The original test must both refuse directory listing and publish evidence by its known path; an administrator run or skipped check does not satisfy this gate.
+- macOS CI requires the case-insensitive Claude alias and native directory ACL regressions to execute. Skipped subtests no longer overwrite recorded failures or count as a required native pass.
 - Bounded identity checks now verify linked-worktree registration directly from held metadata. They no longer ask Git to discover the live repository. Unsupported layouts and unverified configuration block inheritance and local identity creation; ordinary Git lookup is unchanged.
 - Stop monitoring Graft in the version-check automation. Remove the Graft row from the `ENTRYPOINT.md` monitoring table and version summary, the published-pin sync exception, and the Graft-specific scope and impact checks. `update` no longer has a Graft skip branch, and the automation no longer queries `nanonets/graft` or `@nanonets/graft`. The pinned Graft runtime in the released workflow is unchanged by this entry.
 - **Breaking:** Remove the Graft installer, launcher, MCP wiring and hooks. Existing Codex and OMP configurations can still refer to the removed launcher. Project `graft/` and `.graft` stay ignored; project data, telemetry and the global npm package are not automatically removed.
