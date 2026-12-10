@@ -694,10 +694,17 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                         self.assertEqual((check["status"], check["reason"]), ("failed", "unsafe-registered-server"))
                 with self.assertRaises(hosts._ProbeError):
                     hosts._spawn([str(entry), "app-server"], env={}, cwd=str(base))
+                with self.assertRaises(hosts._ProbeError):
+                    hosts._spawn([host["runtime"]["node"], "graft.js"], env={}, cwd=str(entry.parent))
             popen.assert_not_called()
 
             unrelated = base / "graft.js"
             unrelated.write_bytes(b"// inert unrelated fixture\n")
+            with mock.patch.object(hosts.subprocess, "Popen", side_effect=FileNotFoundError("inert host")) as popen:
+                with self.assertRaises(FileNotFoundError):
+                    hosts._spawn([host["runtime"]["node"], "graft.js"], env={}, cwd=str(base))
+                popen.assert_called_once()
+                self.assertEqual(popen.call_args.kwargs["cwd"], str(base))
             host["executable"] = str(unrelated)
             with mock.patch.object(hosts, "_spawn", side_effect=OSError("fixture; never execute")) as spawn:
                 report = hosts.verify_hosts({"hosts": [host]}, probe=True)

@@ -2414,8 +2414,8 @@ class Rc3DeployCutoverTests(unittest.TestCase):
 
         _focused_installation_templates(self)
         catalog = deployment._installation_templates
-        for was_live in (True, False):
-            with self.subTest(was_live=was_live), tempfile.TemporaryDirectory() as directory:
+        for label, was_live in (("unresolved", True), ("unresolved", False), ("disjoint", False)):
+            with self.subTest(label=label, was_live=was_live), tempfile.TemporaryDirectory() as directory:
                 base = Path(directory).resolve()
                 fixture = FollowupMigration(base, via_successor=False)
                 fixture.environment.update(
@@ -2444,9 +2444,8 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                 config = active_omp_paths(home=fixture.home, environ=fixture.environment)["target"]
                 assert isinstance(config, Path)
                 config.parent.mkdir(parents=True, exist_ok=True)
-                registration = canonical_json_bytes({"mcpServers": {"unresolved": {
-                    "command": "${SBTD_FIXTURE_UNBOUND_LAUNCHER}",
-                }}})
+                command = "${SBTD_FIXTURE_UNBOUND_LAUNCHER}" if label == "unresolved" else sys.executable
+                registration = canonical_json_bytes({"mcpServers": {"fixture": {"command": command}}})
                 manifest = fixture.plan_followup()
                 applied, code, manifest_path = fixture.apply_followup(manifest)
                 self.assertEqual(code, 0, applied)
@@ -2457,6 +2456,7 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     if op["target"] == str(target)
                 ]
                 original = snapshot(target)
+                identity = target.stat()
 
                 check_dependencies = deployment._require_followup_launcher_dependencies_clear
 
@@ -2470,31 +2470,38 @@ class Rc3DeployCutoverTests(unittest.TestCase):
                     result, code, output = fixture.deploy_followup(manifest_path, apply_path)
                 self.assertEqual(config.read_bytes(), registration)
                 row = next(row for row in result["operationResults"] if row["resource_id"] == replacement["resource_id"])
-                if not was_live:
+                if label == "disjoint":
                     self.assertEqual((code, result["status"]), (0, "succeeded"), result)
                     self.assertEqual(snapshot(target), replacement["change"]["source_ref"]["state"])
                     self.assertFalse(launcher.exists())
-                else:
-                    self.assertEqual((code, result["status"]), (5, "failed"), result)
-                    self.assertEqual((row["status"], row["after"]), ("failed", original))
-                    self.assertEqual(snapshot(target), original)
-                    self.assertEqual(snapshot(Path(row["backup_ref"]["path"])), original)
-                    config.unlink()
+                    self.assertTrue(output.is_file())
+                    assert_proof_intact(self, proof)
+                    continue
+                self.assertEqual((code, result["status"]), (5, "failed"), result)
+                self.assertEqual((row["status"], row["after"]), ("failed", original))
+                self.assertEqual(snapshot(target), original)
+                self.assertTrue(os.path.samestat(identity, target.stat()))
+                self.assertEqual(snapshot(Path(row["backup_ref"]["path"])), original)
+                evidence = output.read_bytes()
+                saved = _result_index(load_document(evidence, "deployment_evidence"))
+                self.assertEqual(saved[replacement["resource_id"]]["after"], original)
+                config.unlink()
 
-                    def register_after_smoke(*args, **kwargs):
-                        refs = run_project_smoke(*args, **kwargs)
-                        config.write_bytes(registration)
-                        return refs
+                def register_after_smoke(*args, **kwargs):
+                    refs = run_project_smoke(*args, **kwargs)
+                    config.write_bytes(registration)
+                    return refs
 
-                    with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=register_after_smoke):
-                        refused, code, late_output = fixture.deploy_followup(
-                            manifest_path, apply_path, previous_path=output, output_name="late-registration.json",
-                        )
-                    self.assertEqual((code, refused["status"]), (5, "failed"), refused)
-                    self.assertIsNone(refused["deploymentEvidence"])
-                    self.assertFalse(late_output.exists())
-                    self.assertFalse(launcher.exists())
-                    self.assertEqual(config.read_bytes(), registration)
+                with mock.patch("sbtd_deployment_smoke.run_project_smoke", side_effect=register_after_smoke):
+                    refused, code, late_output = fixture.deploy_followup(
+                        manifest_path, apply_path, previous_path=output, output_name="late-registration.json",
+                    )
+                self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+                self.assertIsNone(refused["deploymentEvidence"])
+                self.assertFalse(late_output.exists())
+                self.assertFalse(launcher.exists())
+                self.assertEqual(config.read_bytes(), registration)
+                self.assertEqual(output.read_bytes(), evidence)
                 assert_proof_intact(self, proof)
 
     def test_followup_replacement_preserves_original_when_exact_backup_is_unavailable(self):

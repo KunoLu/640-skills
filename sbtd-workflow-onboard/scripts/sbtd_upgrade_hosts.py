@@ -101,7 +101,7 @@ class _ProbeError(Exception):
 
 
 def _spawn(argv: list[str], *, env: Mapping[str, str], cwd: str) -> subprocess.Popen[bytes]:
-    if _argv_invokes_removed_runtime(argv) or (argv and _removed_executable(str(Path(argv[0]).resolve()))):
+    if _argv_invokes_removed_runtime(argv, cwd=cwd) or (argv and _removed_executable(str(Path(argv[0]).resolve()))):
         raise _ProbeError("failed", "unsafe-registered-server")
     return subprocess.Popen(
         argv,
@@ -154,8 +154,9 @@ def _removed_operand(operand: object, cwds: Sequence[str] = ()) -> bool:
     return _removed_executable(path) or _graft_package(path)
 
 
-def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
-    return any(_removed_operand(operand) for operand in _retirement()._launch_operands(argv))
+def _argv_invokes_removed_runtime(argv: Sequence[str], *, cwd: str | None = None) -> bool:
+    bases = (cwd,) if cwd is not None and Path(cwd).is_absolute() else ()
+    return any(_removed_operand(operand, bases) for operand in _retirement()._launch_operands(argv))
 
 
 class _JsonLines:
@@ -2364,7 +2365,7 @@ def _probe_selected_host(
                 "GIT_CEILING_DIRECTORIES": str(fixture.parent),
             })
             argv = [executable, "--mode", "rpc", "--no-ui", "--no-extensions", "--no-rules"]
-        if _argv_invokes_removed_runtime(argv):
+        if _argv_invokes_removed_runtime(argv, cwd=str(fixture)):
             raise _ProbeError("failed", "unsafe-registered-server")
         try:
             proc = _spawn(argv, env=env, cwd=str(fixture))

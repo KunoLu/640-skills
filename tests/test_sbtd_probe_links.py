@@ -478,21 +478,46 @@ class IsolatedProbeProtocolTests(_LinksCase):
         host["executable"] = str(parent / "codex")
         config = Path(host["config"])
         config.parent.mkdir(parents=True)
-        config.write_text(
+        data = str(parent / "sbtd_graft_entry.py")
+        graft = (
             "[mcp_servers.unrelated]\n"
             f"command = {json.dumps(str(parent / 'unrelated'))}\n"
             "[mcp_servers.filesystem]\n"
             'command = "npx"\n'
             f"args = {json.dumps(['-y', '@modelcontextprotocol/server-filesystem', str(parent)])}\n"
+        )
+        absolute_script = (
             "[mcp_servers.script]\n"
             'command = "python"\n'
-            f"args = {json.dumps(['server.py', str(parent / 'sbtd_graft_entry.py')])}\n",
-            encoding="utf-8",
+            f"args = {json.dumps([str(parent / 'server.py'), data])}\n"
         )
+        # Historical global registration: relative script, no registration cwd.
+        unbased = (
+            "[mcp_servers.script]\n"
+            'command = "python"\n'
+            f"args = {json.dumps(['server.py', data])}\n"
+        )
+        proven_cwd = self.base / "proven-registration-cwd"
+        proven_cwd.mkdir()
+        proven = unbased + f"cwd = {json.dumps(str(proven_cwd))}\n"
         rig = _Rig(self, ["alpha"]).install()
-        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
-        self.assertEqual(entry["status"], "pass", entry)
-        self.assertEqual(len(rig.host_spawns()), 1)
+        calls = 0
+        for label, body, expected in (
+            ("absolute-script", graft + absolute_script, "pass"),
+            ("explicit-cwd", graft + proven, "pass"),
+            ("unbased-relative", graft + unbased, "fail"),
+        ):
+            with self.subTest(label=label):
+                raw = body.encode()
+                config.write_bytes(raw)
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if expected == "fail":
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                else:
+                    calls += 1
+                self.assertEqual(len(rig.host_spawns()), calls)
+                self.assertEqual(config.read_bytes(), raw)
 
     def test_probe_allows_literal_hook_messages_but_not_a_chained_launcher(self) -> None:
         scope = self._scope()
@@ -509,7 +534,8 @@ class IsolatedProbeProtocolTests(_LinksCase):
             (r'echo "graft \"quoted\""' if os.name != "nt" else 'echo "graft (quoted)"', "pass"),
             (f'echo "{launcher}" {"&" if os.name == "nt" else ";"} echo ready', "pass"),
             (f'pwsh -Command "Write-Output \'{launcher}\'"', "pass"),
-            (f'python ordinary.py "{self.base / "graft"}"', "pass"),
+            (f'python "{self.base / "ordinary.py"}" "{self.base / "graft"}"', "pass"),
+            (f'python ordinary.py "{self.base / "graft"}"', "fail"),
             (f'{text} {"&" if os.name == "nt" else ";"} "{launcher}"', "fail"),
             (f'pwsh -Command "python \'{launcher}\'"', "fail"),
         ):
@@ -526,6 +552,25 @@ class IsolatedProbeProtocolTests(_LinksCase):
                     calls += 1
                 self.assertEqual(len(rig.host_spawns()), calls)
                 self.assertEqual(hooks.read_bytes(), raw)
+
+        project = Path(scope["hosts"][0]["project_roots"][0])
+        local_hooks = project / ".codex" / "hooks.json"
+        local_hooks.parent.mkdir(parents=True)
+        harmless = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{
+            "type": "command", "command": text,
+        }]}]}})
+        hooks.write_bytes(harmless)
+        command = f'python ordinary.py "{self.base / "graft"}"'
+        raw = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{
+            "type": "command", "command": command,
+        }]}]}})
+        local_hooks.write_bytes(raw)
+        with self.subTest(command="project-local-hook-root"):
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+            self.assertEqual(entry["status"], "pass", entry)
+            self.assertEqual(len(rig.host_spawns()), calls + 1)
+            self.assertEqual(hooks.read_bytes(), harmless)
+            self.assertEqual(local_hooks.read_bytes(), raw)
 
     def test_probe_refuses_released_python_mcp_only_when_enabled(self) -> None:
         scope = self._scope()
