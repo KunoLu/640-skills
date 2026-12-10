@@ -780,6 +780,42 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                         self.assertEqual(reason, "host-cli-unavailable")
             hooks.unlink()
 
+    def test_probe_refuses_quoted_scoped_range_and_allows_same_basename(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _codex_host(base, _runtime(base))
+            project = base / "project"
+            project.mkdir()
+            host["project_roots"] = [str(project)]
+            host["executable"] = str(base / "inert-host")
+            Path(host["executable"]).touch()
+            config = Path(host["config"])
+            config.parent.mkdir(parents=True)
+            hooks = config.with_name("hooks.json")
+            retired = "@nanonets/graft@>=0.20.0 <1"
+            unrelated = "@example/graft@>=0.20.0 <1"
+            for label, source, refuse in (
+                ("mcp", retired, True), ("hook", retired, True),
+                ("mcp", unrelated, False), ("hook", unrelated, False),
+                ("mcp", "tool@npm:" + retired, True), ("mcp", "tool@npm:" + unrelated, False),
+            ):
+                with self.subTest(registration=label, source=source):
+                    argv = ["exec", source] if label == "mcp" else ["exec", "fixture-tool"]
+                    config.write_text(f'[mcp_servers.fixture]\ncommand = "npm"\nargs = {json.dumps(argv)}\n', encoding="utf-8")
+                    command = f'npm exec "{source}"' if label == "hook" else "fixture-tool"
+                    hooks.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [
+                        {"type": "command", "command": command},
+                    ]}]}}), encoding="utf-8")
+                    with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
+                        report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                    reason = report["hosts"][0]["host"]["checks"]["host_load"]["reason"]
+                    if refuse:
+                        spawn.assert_not_called()
+                        self.assertEqual(reason, "unsafe-registered-server")
+                    else:
+                        self.assertEqual(spawn.call_args.args[0][0], host["executable"])
+                        self.assertEqual(reason, "host-cli-unavailable")
+
     @unittest.skipIf(os.name == "nt", "fixture uses a POSIX directory symlink")
     def test_probe_does_not_read_through_selected_project_config_parent_link(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

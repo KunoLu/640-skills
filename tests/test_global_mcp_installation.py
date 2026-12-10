@@ -1578,6 +1578,12 @@ class GlobalRetirementTests(unittest.TestCase):
         disjoint.mkdir()
         imported = module.as_uri() + "?v=1#init"
         package = "file:" + target.as_posix()
+        skill_package = "@scope/selected-tool@file:" + target.as_posix()
+        outside_package = "@scope/selected-tool@file:" + disjoint.as_posix()
+        skill_node_options = (
+            "--require " + json.dumps(str(worker)) + " --import " + json.dumps(module.as_uri())
+        )
+        outside_node_options = "--trace-warnings --require " + json.dumps(str(other))
 
         def register(command, args):
             raw = (f'[mcp_servers.selected]\ncommand = {json.dumps(command)}\n'
@@ -1591,13 +1597,18 @@ class GlobalRetirementTests(unittest.TestCase):
             self.assertEqual(module.read_bytes(), preserved)
 
         harmless = ("npx", ["node", str(other), str(worker)])
-        for command, args in (
-            harmless,
-            ("node", ["--import", other.as_uri(), str(other), module.as_uri()]),
-            ("npm", ["--no-audit", "exec", "--", "node", str(other), str(worker)]),
-            ("npx", ["--package", "file:" + disjoint.as_posix(), "ordinary-tool"]),
+        for case, command, args in (
+            ("existing-outside-script", *harmless),
+            ("existing-outside-import", "node", ["--import", other.as_uri(), str(other), module.as_uri()]),
+            ("existing-npm-delimiter", "npm", ["--no-audit", "exec", "--", "node", str(other), str(worker)]),
+            ("existing-outside-package", "npx", ["--package", "file:" + disjoint.as_posix(), "ordinary-tool"]),
+            ("trailing-data", "npm", ["exec", "--", "node", str(other), str(worker), module.as_uri()]),
+            ("disjoint-known-options", "npm", [
+                "--node-options", outside_node_options, "exec", "--", "node", "--no-warnings", str(other),
+            ]),
+            ("local-package-outside", "npx", [outside_package]),
         ):
-            with self.subTest(command=command, args=args, blocked=False):
+            with self.subTest(case=case, command=command, args=args, blocked=False):
                 raw = register(command, args)
                 code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
                 self.assertEqual(code, 0, preview)
@@ -1605,19 +1616,26 @@ class GlobalRetirementTests(unittest.TestCase):
                 skill_preserved()
 
         observed = onboard._ResetSkillCommit.require_observation_clear
-        for command, args in (
-            ("npm", ["exec", "--", "node", str(worker), str(other)]),
-            ("npx", ["--shell", str(worker), "ordinary-tool"]),
-            ("npm", ["exec", "--workspace=selected", "--", "node", "./worker.js"]),
-            ("bun", [f"--cwd={target}", "./worker.js"]),
-            ("npm", ["--yes", "true", "--tag", "--package=" + str(target), "exec", "ordinary-tool"]),
-            ("npm", ["exec", "--unmodeled-option", str(worker), "ordinary-tool"]),
-            ("npm", ["--no-audit", "--unmodeled-option", "exec", "--", "node", str(worker)]),
-            ("node", ["--import=" + imported, str(other)]),
-            ("npm", ["exec", "--package=" + package, "ordinary-tool"]),
-            ("npx", [package]),
+        for case, command, args in (
+            ("existing-direct-script", "npm", ["exec", "--", "node", str(worker), str(other)]),
+            ("existing-shell", "npx", ["--shell", str(worker), "ordinary-tool"]),
+            ("existing-workspace", "npm", ["exec", "--workspace=selected", "--", "node", "./worker.js"]),
+            ("existing-bun-cwd", "bun", [f"--cwd={target}", "./worker.js"]),
+            ("existing-package-flag", "npm", ["--yes", "true", "--tag", "--package=" + str(target), "exec", "ordinary-tool"]),
+            ("existing-unmodeled-npm", "npm", ["exec", "--unmodeled-option", str(worker), "ordinary-tool"]),
+            ("existing-unmodeled-before-exec", "npm", ["--no-audit", "--unmodeled-option", "exec", "--", "node", str(worker)]),
+            ("existing-import-url", "node", ["--import=" + imported, str(other)]),
+            ("existing-package-equals", "npm", ["exec", "--package=" + package, "ordinary-tool"]),
+            ("existing-file-package", "npx", [package]),
+            ("nested-unknown-node-flag", "npm", [
+                "exec", "--", "node", "--trace-uncaught", "--unmodeled-node-flag", str(worker),
+            ]),
+            ("npm-node-options-preload", "npm", [
+                "--node-options", skill_node_options, "exec", "--", "node", str(other),
+            ]),
+            ("named-file-package", "npx", [skill_package]),
         ):
-            with self.subTest(command=command, args=args):
+            with self.subTest(case=case, command=command, args=args):
                 raw = register(command, args)
                 code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
                 self.assertEqual((code, preview["graftRetirement"]["blocked"]), (2, True))

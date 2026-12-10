@@ -3616,6 +3616,63 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("npx", ["--unmodeled-option", "value", "node", outside], True),
         ], ordinary_root=root)
 
+    def test_npm_child_interpreter_must_prove_its_entry(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        script = str(root / "worker.js")
+        outside = str(self.home / "app.js")
+        self._assert_package_dependencies([
+            ("npm", ["exec", "--", "node", "--trace-uncaught", script], True),
+            ("npm", ["exec", "--", "node", "--trace-uncaught", outside, script], False),
+            ("npx", ["node", "--unmodeled-switch", outside], True),
+            ("npx", ["env", "node", "--unmodeled-switch", script], True),
+            ("npx", ["node", outside, "--unmodeled-switch", script], False),
+        ], ordinary_root=root)
+
+    def test_npm_node_options_protect_preloads_not_child_data(self):
+        root = self.home / "local modules"
+        root.mkdir()
+        module = root / "preload #1.js"
+        outside = self.home / "app.js"
+        # Forward slashes avoid quoted backslash escapes on Windows too.
+        require = '--require "' + module.as_posix() + '"'
+        self._assert_package_dependencies([
+            ("npm", ["exec", "--node-options=" + require, "--", "node", str(outside)], True),
+            ("npm", ["--node-options", "--import=" + module.as_uri(), "exec", "--", "node", str(outside)], True),
+            ("npx", ["--node-options=--trace-warnings --require=" + outside.as_posix(), "node", str(outside)], False),
+            ("npm", ["exec", "--", "node", str(outside), "--node-options=" + require], False),
+            ("npm", ["exec", "--node-options=--unknown-option=x", "--", "node", str(outside)], True),
+            ("npm", ["exec", '--node-options=--require "unfinished', "--", "node", str(outside)], True),
+            ("npm", ["exec", "-w", "app", "--node-options=--import=./relative.mjs", "--", "node", str(outside)], True),
+        ], ordinary_root=root)
+
+    def test_named_npm_packages_preserve_local_source(self):
+        root = self.home / "vendor" / "tool"
+        root.mkdir(parents=True)
+        self._assert_package_dependencies([
+            ("npm", ["exec", "--package=tool@file:" + root.as_posix(), "--", "fixture-bin"], True),
+            ("npx", ["--package", "tool@" + str(root), "fixture-bin"], True),
+            ("npx", ["--package", "@scope/tool@file:./vendor/tool", "fixture-bin"], True),
+            ("npx", ["tool@./vendor/tool"], True),
+            ("npm", ["exec", "-w", "app", "--package=tool@file:./vendor/tool", "--", "fixture-bin"], True),
+            ("npm", ["exec", "--package=tool@file:./outside", "--", "fixture-bin"], False),
+        ], ordinary_root=root)
+        self._assert_package_dependencies([
+            ("npx", ["archive.tgz"], True),  # The relative file needs an invocation cwd.
+        ], ordinary_root=root, with_cwd=False)
+
+    def test_remote_npm_sources_do_not_require_a_local_cwd(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        url = "https://registry.example.invalid/tool/-/tool-1.tgz"
+        self._assert_package_dependencies([
+            ("npm", ["exec", "--package=" + url, "--", "fixture-bin"], False),
+            ("npx", ["--package", "@scope/tool@" + url, "fixture-bin"], False),
+            ("npx", [url], False),
+            ("npm", ["exec", "--package=" + url, "--", "node", str(root / "worker.js")], True),
+            ("npm", ["exec", "--package=file:./local", "--", "fixture-bin"], True),
+        ], ordinary_root=root, with_cwd=False)
+
     def test_file_operands_follow_their_runtime_grammar(self):
         root = self.home / "local modules"
         root.mkdir()
@@ -3669,7 +3726,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("npx", ["--yes", "true", script], False),  # npx inserts -- before the first positional.
         ])
 
-    def _assert_package_dependencies(self, cases, *, ordinary_root=None):
+    def _assert_package_dependencies(self, cases, *, ordinary_root=None, with_cwd=True):
         config = self.home / "mcp.json"
         selections = self._select(config)
         if ordinary_root is not None:
@@ -3677,7 +3734,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         for command, args, blocked in cases:
             with self.subTest(command=command, args=args):
                 raw = self._write(config, {"mcpServers": {"selected": {
-                    "command": command, "args": args, "cwd": str(self.home),
+                    "command": command, "args": args, **({"cwd": str(self.home)} if with_cwd else {}),
                 }}})
                 view = render_candidates(inspect_retirement(selections=selections), purpose="reset")
                 self.assertEqual(view["stop"], blocked)

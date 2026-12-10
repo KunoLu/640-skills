@@ -74,6 +74,7 @@ _HOST_SHUTDOWN = 10.0
 _HOST_LOAD_EVIDENCE_SCOPE = "isolated-host/selected-projection"
 _LIVE_RELOAD = {"status": "unverified", "reason": "original-domain-not-authorized"}
 _REMOVED_EXECUTABLES = frozenset({"graft", "sbtd-graft", Path(LEGACY_LAUNCHER_RELATIVE).name})
+_RETIRED_REGISTRY_NAME = "@nanonets/graft"
 _RETIRED_PACKAGE = re.compile(r"@nanonets/graft(?:@[^/\s\\]+)?\Z")
 
 
@@ -138,10 +139,12 @@ def _graft_package(value: str) -> bool:
 def _removed_operand(operand: object) -> bool:
     # _operand_path keeps the registry str subclass. Basename would treat
     # any scoped name ending in /graft as the retired executable.
+    # A typed registry operand is the canonical namespace+name. npm syntax
+    # stays with the emitter; this probe does not parse a version or alias.
     retirement = _retirement()
     path = retirement._operand_path(operand, for_probe=True)
     if isinstance(path, retirement._RegistryOperand):
-        return _graft_package(path)
+        return path.casefold() == _RETIRED_REGISTRY_NAME
     return path is None or _removed_executable(path) or _graft_package(path)
 
 

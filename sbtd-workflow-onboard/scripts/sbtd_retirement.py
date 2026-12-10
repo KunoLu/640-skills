@@ -158,12 +158,13 @@ _NPM_SWITCH_SHORT = frozenset("?BHSabcdefghlopqsvy")
 _NPX_FORCED_VALUES = frozenset({
     "cache", "call", "n", "node-arg", "npm", "package", "shell", "userconfig", "c", "p",
 })
-_REGISTRY_SPEC = re.compile(r"@(?:[A-Za-z0-9_][\w.-]*)/(?:[A-Za-z0-9_][\w.-]*)(?:@[^/\s\\]+)?\Z")
+_NPM_NAME_SPEC = re.compile(r"((?:@[\w~-][\w.~-]*/)?[\w~-][\w.~-]*)(?:@(.*))?\Z", re.ASCII)
+_NPM_TARBALL_SUFFIXES = (".tgz", ".tar.gz", ".tar")
 _POSIX_PLUS_FLAGS = re.compile(r"\+[abCcefhiklmnpqrstuvxBHIPT]+")
 _NODE_DATA_OPTIONS = frozenset({"--env-file", "--env-file-if-exists", "--conditions", "--input-type"})
 _NODE_SWITCHES = frozenset({
     "-c", "--check", "--enable-source-maps", "--no-warnings", "--trace-warnings",
-    "--preserve-symlinks", "--preserve-symlinks-main", "--trace-deprecation",
+    "--preserve-symlinks", "--preserve-symlinks-main", "--trace-deprecation", "--trace-uncaught",
 })
 _POSIX_SHORT_FLAGS = re.compile(r"-[abCcefhiklmnpqrstuvxBHIPT]+")
 _LITERAL_SHELL_MESSAGE = re.compile(r"(?:echo|printf)(?:[ \t]+[\w.,:/%=-]+)*[ \t]*")
@@ -2420,8 +2421,8 @@ class _RegistryOperand(str):
     """An npm registry spec, not a filesystem path."""
 
 
-class _InvocationRelativePackage(_CwdRelativeOperand):
-    """A directory package resolves against the invoking npm process, even with -w."""
+class _InvocationRelativeOperand(_CwdRelativeOperand):
+    """An npm source or child execution path that needs a proven invocation cwd."""
 
 
 class _UnprovenEntry:
@@ -2718,6 +2719,7 @@ class _NpmInvocation:
     packages: list[str]
     command: list[str]
     shell: str | None = None
+    node_options: str = ""
     workspace: bool = False
     call: bool = False
 
@@ -2789,6 +2791,8 @@ def _npm_invocation(argv: Sequence[Any], *, npm: bool) -> _NpmInvocation | None:
                 parsed.packages.append(value)
             elif name == "script-shell" or (not npm and name == "shell"):
                 parsed.shell = value or None
+            elif name == "node-options":
+                parsed.node_options = value
             elif name in {"workspace", "w"}:
                 parsed.workspace = True
             continue
@@ -2812,6 +2816,34 @@ def _package_file(value: str) -> bool:
     return value.startswith((".", "~", "$", "%")) or "/" in value or "\\" in value or bool(Path(value).drive)
 
 
+def _npm_package_source(spec: str) -> str | _UnprovenEntry | None:
+    """Return registry identity, local source, no local source (remote), or unknown."""
+    match = _NPM_NAME_SPEC.fullmatch(spec)
+    name, source = match.groups() if match else (None, spec)
+    if source is None:
+        # npm treats a bare tarball filename as a file, not a package name.
+        if not spec.startswith("@") and spec.lower().endswith(_NPM_TARBALL_SUFFIXES):
+            return spec
+        return _RegistryOperand(spec)
+    lower = source.lower()
+    if lower.startswith("npm:"):
+        alias = _NPM_NAME_SPEC.fullmatch(source[4:])
+        if alias and not re.search(r"[/\\:]", alias[2] or ""):
+            return _RegistryOperand(alias[1])
+        return _UNPROVEN_ENTRY
+    if lower.startswith(("https://", "http://", "git+https://", "git+http://", "git+ssh://", "git://")):
+        return None
+    if lower.startswith("file:"):
+        return source
+    if re.match(r"^[a-z][a-z+.-]+:", lower):
+        return _UNPROVEN_ENTRY  # Unsupported source scheme is not a cwd-relative file.
+    if source.startswith(".") or "/" in source or "\\" in source or lower.endswith(_NPM_TARBALL_SUFFIXES):
+        return source
+    if name and ":" not in source:
+        return _RegistryOperand(name)
+    return _UNPROVEN_ENTRY
+
+
 def _rebase_operand(operand: _LaunchOperand, base: _LaunchOperand) -> _LaunchOperand:
     """Only rebase execution paths. PATH commands, registry specs and data keep their meaning."""
     if not isinstance(operand, _CwdRelativeOperand) or operand.path is None:
@@ -2822,6 +2854,17 @@ def _rebase_operand(operand: _LaunchOperand, base: _LaunchOperand) -> _LaunchOpe
     # Path elides "." without collapsing ".." across a potential link.
     joined = str(Path(path) / operand.path)
     return joined if _absolute_launch_path(joined) else _CwdRelativeOperand(joined, package_cwd=True)
+
+
+def _npm_child_operand(operand: _LaunchOperand, workspace: bool) -> _LaunchOperand:
+    if operand is None:
+        return _UNPROVEN_ENTRY
+    if isinstance(operand, _CwdRelativeOperand):
+        if workspace:
+            return _CwdRelativeOperand(None, package_cwd=True)
+        if not operand.package_cwd:
+            return _InvocationRelativeOperand(operand.path)
+    return operand
 
 
 def _local_file_spec(spec: str, *, npm: bool) -> str | _UnprovenEntry:
@@ -2857,7 +2900,36 @@ def _local_file_spec(spec: str, *, npm: bool) -> str | _UnprovenEntry:
     return path if _absolute_launch_path(path) else os.path.join(".", path)
 
 
-def _js_entrypoints(args: Iterator[str], name: str, *, wrapper_args: bool) -> tuple[list[str | _UnprovenEntry | None], str | None]:
+def _node_env_words(value: str) -> list[str] | None:
+    """NODE_OPTIONS separates on spaces; only double quotes group and enable backslash escapes."""
+    words: list[str] = []
+    word: list[str] = []
+    quoted = False
+    chars = iter(value)
+    for char in chars:
+        if char == '"':
+            quoted = not quoted
+        elif quoted and char == "\\":
+            escaped = next(chars, None)
+            if escaped is None:
+                return None
+            word.append(escaped)
+        elif not quoted and char == " ":
+            if word:
+                words.append("".join(word))
+                word.clear()
+        else:
+            word.append(char)
+    if quoted:
+        return None
+    if word:
+        words.append("".join(word))
+    return words
+
+
+def _js_entrypoints(
+    args: Iterator[str], name: str, *, wrapper_args: bool, options_only: bool = False,
+) -> tuple[list[str | _UnprovenEntry | None], str | None]:
     # Bun applies its cwd to preloads as well, including ones preceding the option.
     paths: list[str | _UnprovenEntry | None] = []
     cwd = None
@@ -2883,15 +2955,25 @@ def _js_entrypoints(args: Iterator[str], name: str, *, wrapper_args: bool) -> tu
             continue
         elif arg in {"--port", "--inspect-port"}:
             next(args, None)
-        elif option in {"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"}:
-            spec = value if equals else next(args, "")
+        elif option in {"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"} or (
+            arg.startswith("-r") and len(arg) > 2
+        ):
+            if arg.startswith("-r") and option != "-r":
+                spec = arg[2:]
+            else:
+                spec = value if equals else next(args, "")
             esm_option = name in {"node", "nodejs"} and option in {"--import", "--loader", "--experimental-loader"}
             if esm_option and spec.lower().startswith("file:"):
                 paths.append(_local_file_spec(spec, npm=False))
+            elif options_only and spec.startswith("node:"):
+                continue  # A builtin module is not a local preload.
+            elif options_only and not (_absolute_launch_path(spec) or spec.startswith(("./", "../", ".\\", "..\\"))):
+                paths.append(_UNPROVEN_ENTRY)  # Bare modules need the runtime's module resolution.
             else:
                 paths.append(spec or None)
-        elif arg.startswith("-r") and len(arg) > 2:
-            paths.append(arg[2:])
+        elif options_only:
+            paths.append(_UNPROVEN_ENTRY)
+            break
         elif arg == "--":
             paths.append(next(args, "") or None)
             break
@@ -2974,16 +3056,18 @@ def _launch_operands(
             yield _UNPROVEN_ENTRY
             return
 
-        def package_source(spec: str) -> Iterator[_LaunchOperand]:
-            if _REGISTRY_SPEC.fullmatch(spec):
-                yield _RegistryOperand(spec)
+        def package_source(source: str | _UnprovenEntry | None) -> Iterator[_LaunchOperand]:
+            if source is None:
                 return
-            local = spec.lower().startswith("file:")
-            paths: list[str | _UnprovenEntry] = [_local_file_spec(spec, npm=True) if local else spec]
-            if local and any(ch in spec for ch in "%?#"):
+            if isinstance(source, (_RegistryOperand, _UnprovenEntry)):
+                yield source
+                return
+            local = source.lower().startswith("file:")
+            paths: list[str | _UnprovenEntry] = [_local_file_spec(source, npm=True) if local else source]
+            if local and any(ch in source for ch in "%?#"):
                 # Older npm-package-arg resolves these as URL components. The
                 # registration does not pin the npm version; protect either target.
-                alternative = _local_file_spec(spec, npm=False)
+                alternative = _local_file_spec(source, npm=False)
                 if alternative != paths[0]:
                     paths.append(alternative)
             for path in paths:
@@ -2991,17 +3075,29 @@ def _launch_operands(
                     yield path
                     continue
                 # Package directories resolve before launching in the workspace.
-                operand = at_cwd(path, file_operand=local or _package_file(path))
+                operand = at_cwd(path, file_operand=True)
                 if isinstance(operand, _CwdRelativeOperand):
-                    yield _InvocationRelativePackage(operand.path)
+                    yield _InvocationRelativeOperand(operand.path)
                 else:
                     yield _UNPROVEN_ENTRY if operand is None else operand
 
         for spec in invocation.packages:
-            yield from package_source(spec)
+            yield from package_source(_npm_package_source(spec))
         if invocation.shell:
             shell = at_cwd(invocation.shell, file_operand=_package_file(invocation.shell), rebase=invocation.workspace)
             yield _rebase_operand(shell, None) if invocation.workspace else shell
+        if invocation.node_options:
+            words = _node_env_words(invocation.node_options)
+            if words is None:
+                yield _UNPROVEN_ENTRY
+            else:
+                preloads, _ = _js_entrypoints(iter(words), "node", wrapper_args=False, options_only=True)
+                for preload in preloads:
+                    if not isinstance(preload, str):
+                        yield _UNPROVEN_ENTRY
+                        continue
+                    path = at_cwd(preload, file_operand=True, rebase=invocation.workspace)
+                    yield _npm_child_operand(path, invocation.workspace)
         if invocation.call:
             yield _UNPROVEN_ENTRY
             return
@@ -3009,21 +3105,26 @@ def _launch_operands(
         if not child:
             return
         binary = child[0]
-        if not invocation.packages and binary.lower().startswith("file:"):
-            yield from package_source(binary)
-            return
-        # With no --package, npm infers the bin from the package spec.
-        package_name, version_sep, _ = binary.partition("@")
-        if not invocation.packages and version_sep and package_name in {"node", "bun", "deno"}:
-            binary = child[0] = package_name
+        if not invocation.packages:
+            source = _npm_package_source(binary)
+            if isinstance(source, _RegistryOperand):
+                # A bare executable can come from PATH. For a package selector,
+                # preserve its identity and recurse only for known runtime bins.
+                if binary.startswith("@") or source != binary:
+                    yield source
+                    if source not in {"node", "bun", "deno"}:
+                        return
+                    binary = child[0] = str(source)
+            elif source != binary or binary.lower().startswith("file:") or binary.lower().endswith(_NPM_TARBALL_SUFFIXES):
+                yield from package_source(source)
+                return
+            # A plain filesystem command can itself be an interpreter.
         child_name = _executable_name(binary)
-        if _REGISTRY_SPEC.fullmatch(binary):
-            yield _RegistryOperand(binary)
-        elif child_name in _NESTED_EXECUTABLES or _PYTHON_INTERPRETER.fullmatch(child_name):
+        if child_name in _NESTED_EXECUTABLES or _PYTHON_INTERPRETER.fullmatch(child_name):
             for operand in _launch_operands(child, wrapper_args=wrapper_args, depth=depth + 1,
                                            uncertain_cwd=uncertain_cwd and not invocation.workspace, shell_environ=shell_environ,
                                            direct_environ=direct_environ):
-                yield _rebase_operand(operand, None) if invocation.workspace else operand
+                yield _npm_child_operand(operand, invocation.workspace)
         else:
             executable = at_cwd(binary, file_operand=_package_file(binary), rebase=invocation.workspace)
             yield _rebase_operand(executable, None) if invocation.workspace else executable
@@ -3109,7 +3210,7 @@ def _codex_dependency(
         if replacement_roots and isinstance(operand, _UnprovenEntry):
             _fail("launch-entry-unproven", "a registered executable dependency cannot be determined before replacement")
         package_relative = isinstance(operand, _CwdRelativeOperand) and (
-            operand.package_cwd or isinstance(operand, _InvocationRelativePackage)
+            operand.package_cwd or isinstance(operand, _InvocationRelativeOperand)
         )
         spelling = _operand_path(operand)
         if isinstance(operand, _RegistryOperand):
