@@ -36,11 +36,11 @@ AGENTS files are backed up before overwrite. On `reset`, bundled Skill targets a
 
 ## Official Skills CLI Bootstrap
 
-For a fresh installation of this prerelease, select its tag explicitly. If an existing registration still uses the installed launcher, keep that installation and follow [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment) from a separate reviewed copy first.
+For a fresh stable installation, select the v2.2.0 tag explicitly. If an existing registration still uses the old launcher, keep that installation and follow [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment) from a separate reviewed copy first.
 
 ```bash
 npx --yes skills@latest add \
-  'KunoLu/640-skills#v2.2.0-rc.3' \
+  'KunoLu/640-skills#v2.2.0' \
   --skill sbtd-workflow-onboard \
   --global \
   --agent codex \

@@ -7,10 +7,17 @@ English · [简体中文](CHANGELOG.zh.md)
 The Chinese and English changelogs are kept consistent version by version and entry by entry, differing only in language; version numbers, dates, links, commit SHAs, and code identifiers stay identical. Unreleased content is maintained in sync in both files, and historical facts are not rewritten through translation.
 
 
+## v2.2.0 (Unreleased)
+
+### Changed
+
+- Promote [v2.2.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3) to stable and point the installation guides at `v2.2.0`. Relative to rc.3, only release documentation changes; the installer, runtime and runtime contract identifiers are unchanged.
+- **Upgrading from v2.1.0:** the workflow no longer ships the Graft launcher or configures Graft MCP servers and hooks. Keep any installation still used by a registration and [preview retirement](README.md#graft-retirement) before replacement. Source publication does not migrate existing hosts. The rc.1–rc.3 sections below record the cumulative changes.
+
 ## v2.2.0-rc.3 (2026-12-10)
 
 This prerelease covers Graft retirement in the shipped workflow. [PR #234](https://github.com/KunoLu/640-skills/pull/234) landed at `12500b0e096d451491fc4dfd1037aace8b288a48`; its [main CI](https://github.com/KunoLu/640-skills/actions/runs/48532489809) passed all 15 jobs. The earlier [host baseline](ai/tasks/v2.2.0-rc.3-host-baseline/task.md) is not an Antigravity CLI adapter or a claim that existing hosts have been upgraded.
-This is a source prerelease, not Latest. [v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0) remains the latest stable release. Publication does not install, sync, migrate, retire registrations or dispose of backups.
+At publication, rc.3 was not marked Latest; [v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0) remained the latest stable release. Publication did not install, sync, migrate, retire registrations or dispose of backups.
 
 ### Changed
 
