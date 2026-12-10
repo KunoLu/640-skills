@@ -70,6 +70,8 @@ python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.t
 
 > **Check the write scope.** Normal `init`/`reset` writes global Codex rules by default, and also backs up and overwrites the OMP global rules file, following omp 18.19.0's own resolution: `$PI_CODING_AGENT_DIR/AGENTS.md` when `PI_CODING_AGENT_DIR` is non-empty (relative values, including a leading `~`, resolve against the process current directory — `~/x` means a folder literally named `~` there — and the directory is created when missing); a named profile (`OMP_PROFILE` before `PI_PROFILE`) targets `profiles/<name>/agent/AGENTS.md` and ignores the variable; otherwise `~/.omp/agent/AGENTS.md` only when `~/.omp` already exists, with `PI_CONFIG_DIR` naming the home subdirectory that replaces `.omp` (an absolute value is joined under home too, never used as an absolute path). Selecting a platform does not select the global AGENTS destination. `--global-agents-path` changes only the Codex target. Use project-only mode when global writes are not wanted.
 
+If the default Codex `AGENTS.md` is a symlink to another selected rules file, inspect both targets in the plan. Ordinary setup backs up the link itself and writes each selected entry's template. Selecting the same directory entry twice still produces only one write.
+
 [Bootstrap guide](sbtd-workflow-onboard/REFERENCE.md#official-skills-cli-bootstrap) · [Setup contract](sbtd-workflow-onboard/REFERENCE.md#two-execution-modes) · [Path resolution](sbtd-workflow-onboard/REFERENCE.md#paths)
 
 <a id="usage"></a>
@@ -83,31 +85,128 @@ These are **natural-language requests to your agent**, not new CLI commands. Rep
 | Goal | Choose | What it means |
 |---|---|---|
 | Inspect without installing | `check` / `plan` | Read-only inventory and proposed work; not proof that setup ran |
-| First full setup | `init` | Install missing/invalid Skills; preserve valid Skill shells, not necessarily current content; no default global Graft MCP |
+| First full setup | `init` | Install missing/invalid Skills; preserve valid Skill shells, not necessarily current content; does not install or retire managed host entries |
 | Add a project only | `init-projects` | Project AGENTS/ignore and applicable local assets; no global installation or user MCP/hooks |
 | Align an existing environment | `upgrade` | Fixed-baseline plan/apply/verify, explicit drift decisions, backups and recovery |
-| Deliberately reinstall | `reset` | Overwrite bundled Skills **without backup**, reinstall required externals; not an upgrade recovery protocol |
+| Deliberately reinstall | `reset` | Overwrite bundled Skills **without backup**, reinstall required externals; not an upgrade recovery protocol, and not permission to delete every matching host entry |
 | Move legacy data | `migration` | Approved projections, retained originals and verified receipts; separate deployment authorization; interrupted deployment evidence is reconciled from current state, never backfilled |
 | Retire detected legacy assets | `cleanup-legacy` | Display actual candidates, then obtain separate execution consent |
 | Restore an authorized batch | `recovery` | Plan and confirm restoration from trusted batch evidence; not a general undo command |
 
+PowerShell `-DryRun` is an installer option, not a preview of a forwarded workflow. `-WorkflowMode` rejects it before dispatch; use the workflow's `--phase plan` to review its proposed effects.
+
 <a id="graft-retirement"></a>
 <details>
-<summary><strong>Existing projects: Graft retirement is a breaking change</strong></summary>
+<summary><strong>Existing projects: removing Graft is a breaking change</strong></summary>
 
-Removing `sbtd-graft` takes away the MCP connection used for graph queries. Removing its Codex hook handlers also stops their event-driven updates. AST search replaces structural search, not every graph query or hook. **An upgrade is not consent to retire Graft.**
+rc.3 removes Graft from the workflow. There is no `install-graft` command and no `--graft-*` flag. Replacing Onboard, including with `npx skills add`, can leave a Codex or OMP entry that still names the removed launcher. Host startup may warn. The warning is not fatal, and it is not consent to delete the entry. This section does not claim that your environment has been upgraded, that a host accepted the change, or that Antigravity CLI support is available.
 
-Ordinary `init` and default `check`/`plan` leave global Graft MCP and hook configuration untouched. Explicit project roots still retain local fence/graph setup; a graph does not prove host registration. `reset`, explicit `--graft-hooks` / `--graft-retire-legacy`, and sealed migration deployment keep their wiring contracts. A separately confirmed `upgrade --phase apply` can write a managed MCP configuration if the upgrade plan includes that host and calls for the change. For upgrade originals, use the plan's `payload.backup_root` and the receipt's `backup_ref`. Neither `cleanup-legacy` nor `--graft-retire-legacy` uninstalls the current global connection; the latter switches older fixed-root bindings to the current wiring.
+`check`, `plan`, and `reset` report `graftRetirement` for the selected domain. `status: dangling` means the recognized entry's launcher is missing, **not** that Onboard owns the entry. `verification: proven` requires a bound write receipt and matching live bytes. Unproven or drifted entries stay. If one points to a missing launcher or one about to be replaced, reset and upgrade stop. Retiring a proven entry requires confirmation and a private backup. Global host changes affect every project using that domain.
 
-1. **Test the replacement first.** In the selected host, approve and run a read-only search on a known fixture; verify the match and that a tool outside the allowlist cannot run. If the project still needs graph queries or hooks, keep Graft.
-2. **Prove who wrote the entry.** Identify the exact Codex `mcp_servers.sbtd-graft`, OMP `mcpServers.sbtd-graft`, or Codex hook handler. Use the plan and `graftWiring.operationResults` for normal/reset wiring, the manifest and deployment evidence for migration, or the upgrade plan and its apply receipt for upgrade. Match the successful write to the specific entry; a changed file alone does not prove who wrote every entry in it.
-   - **Replaced file:** verify the recorded original backup and compare it with the recorded after-state to establish what changed.
-   - **New file:** require a recorded `before.type=absent` and evidence that the operation created the target with this entry. There was no original to back up; `backup_ref=null` alone does not prove creation.
-   - In either case, verify the current file still matches the recorded after-state. Preserve entries with unknown ownership or later edits.
-3. **Record the cutover.** List the exact entries, projects sharing the connection, and recovery path. Obtain separate consent and stop concurrent writers. Privately back up the **still-wired** files and their permissions. Remove only approved entries; keep unrelated entries and the user's hook file. After each change, before proceeding, record the target path, whether it now exists, and, if present, its content digest and permissions. Link that observation to its pre-retirement backup. If it cannot be recorded, stop. Verify replacement search and a second pass with no further writes.
-4. **Roll back only against that record.** Compare each target to its recorded post-retirement existence, digest and permissions. Restore the verified pre-retirement backup only on a match, then verify the restored bytes and permissions. If evidence is missing or the target has changed, preserve both copies; do not overwrite later edits. Check host loading separately. The isolated fixture exercised file restoration, not a production uninstall command.
+For an rc.2 backup originally stored in a project, bind a custodian-selected private copy using [`backup_copies`](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment). The copy must match the original receipt. Windows retirement refuses encrypted files or additional streams or extended attributes that an ordinary backup cannot restore.
 
-[Current wiring, backup locations and legacy cutover](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)
+**Reset is not cleanup consent.** Preview with `plan --action reset` and the same platform, roots and options. Retirement also requires the displayed `--confirm-retirement` digest, `--yes`, and an existing private `--retirement-backup-root` outside installation targets. Supply the `--retirement-evidence` descriptor from inside that vault. Select the affected Codex or OMP domain before replacing an existing launcher. For a proven project rules fence, reset retires only the fence and skips the template overwrite. If another write would overwrite unproven content, reset stops; exclude the target and preview again.
+
+For a combined reset and retirement, review `graftRetirement.extraDirectoryEffects` too. It lists installation, replacement and removal targets with their pre-reset states. If an external Skill appears or changes after preview, the old confirmation no longer authorizes reset.
+
+Before publishing a replacement external Skill or dropping its old alias, reset rechecks the selected host registrations. A new dependency stops the transaction; rollback does not overwrite an occupied name.
+Preview and publication use the same rule: a selected registration that executes a program, script or loader inside the directory prevents its replacement. An ordinary data argument under that directory does not. Update the registration or exclude the replacement before previewing again.
+For npm/npx registrations, the selected script shell and a child interpreter's entrypoint or preload count as execution dependencies. Bun entrypoints use its effective `--cwd`. If a relative entry needs a workspace directory the check cannot establish, use an absolute entrypoint and preview again; the check does not run the package manager to discover workspaces.
+Reset keeps the Skill when a direct Node entrypoint, a child interpreter, or a package lifecycle script cannot be resolved. It checks preloads in explicit registration `env.NODE_OPTIONS` and npm `--node-options` without reading dotenv or the operator’s environment. `npm run` without an event only lists scripts; for an active event, use a directly observable entrypoint if you need reset to prove the Skill is unrelated.
+Use an explicit file path for a Node preload when its package name cannot be resolved statically. `--env-file` and `--env-file-if-exists` can configure startup, so the check keeps the Skill rather than opening the file. POSIX `export NODE_OPTIONS` affects later commands; npm installation lifecycles are not read-only queries. An unresolved OMP placeholder in an executable is not ordinary data.
+Implicit local directories (`npx ./tool`) and named local packages (`name@file:…`) use npm’s invocation cwd. HTTPS tarballs and GitHub sources (`owner/repo` or `github:owner/repo`) need no local cwd; `./owner/repo` is local. Node ESM preloads use file URL escaping. For npm `file:` specs, reset protects both interpretations when npm versions differ on escaping.
+
+Retirement runs before Skill installation. Keep `retirementResult` and its private plan, receipt and backups even if a later installation step fails.
+
+If multiple configuration domains use the same launcher, retire their registrations separately. Keep each domain's private approved plan and completion receipt. Before removing the launcher, bind those receipts and recheck the affected domains. If their scope or current state is unclear, leave the launcher in place. Selecting Codex does not authorize discovery of OMP profiles, or vice versa.
+
+For a global registration, no project root is needed. Leave the live rc.2 installation in place. Set `RC3_ONBOARD` to `scripts/onboard.py` in a **separate, reviewed rc.3 copy**; rc.2 does not understand `--retirement-only`. Set `PLATFORM` to `codex` or `omp` and supply that domain's private `VAULT` and `EVIDENCE`. Review the first command's targets before setting `CONFIRMATION_ID` to its `graftRetirement.confirmationId`:
+
+```bash
+python -B "${RC3_ONBOARD:?}" plan --action reset --retirement-only --platform "${PLATFORM:?}" \
+  --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" --json
+python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" \
+  --retirement-backup-root "${VAULT:?}" --retirement-evidence "${EVIDENCE:?}" \
+  --yes --confirm-retirement "${CONFIRMATION_ID:?}" --json
+```
+
+This leaves the launcher installed. Save `retirementResult.plan_path` and `receipt_path` from each domain for the [separate final replacement](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment).
+
+Do not use the `reset --retirement-only` pair above for a signed rc.2 migration followup. The OMP followup accepts the private **`cleanup-legacy` plan and completed apply receipt** for the same project set; current bytes alone do not prove that transition. See the [migration command and evidence requirements](sbtd-workflow-onboard/REFERENCE.md).
+
+Before applying cleanup for a followup, inspect the saved plan: each affected registration must be a direct `kind: graft-retire` candidate. If an ordinary MCP cleanup candidate embeds the retirement instead, stop before apply. It can remove the registration without producing a receipt the followup accepts.
+
+Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
+
+Ordinary `init` skips valid Skills. Before replacing an invalid Skill directory, it checks whether a selected Codex or OMP registration needs a program, script or loader inside it. If so, it keeps the directory; a path used only as a data argument does not block repair. Do not delete the directory to force repair. Update the affected registration and preview again.
+
+On Windows, a file with a named data stream is not a retirement candidate: the ordinary byte backup cannot restore that stream. A source that is too old to support explicit retirement confirmation is refused before onboarding.
+
+For the OMP MCP menu, use an Onboard source that supports the current destination checks. If the installer refuses an older source or cannot bind a newly created parent directory, stop and reselect the source or destination. Do not create the configuration by following the refused path.
+If another editor saves `mcp.json` while the menu prepares an update, the installer refuses the stale update. Review the saved file before running the menu again.
+
+For setup or a workflow that writes files, select a complete, compatible Onboard package. Replacing only its entrypoint does not update its writers or probe adapter. An older source may still qualify for read-only inspection. If `init` repair or `reset` cannot establish which selected OMP configuration it would affect, keep the registration and preview with an unambiguous agent directory. Selecting a domain for observation does not authorize retirement.
+
+From the installed Onboard directory, run the plan and inspect its JSON. Only after approving its targets, set `PLAN_PATH` to `cleanup_legacy.plan_path` and `PLAN_ID` to the top-level `plan_id`.
+
+```bash
+python scripts/onboard.py cleanup-legacy --phase plan \
+  --projects-root /abs/project --backup-root /abs/private-vault \
+  --retirement-evidence /abs/private-vault/evidence.json --json
+```
+
+Apply the approved plan:
+
+```bash
+python scripts/onboard.py cleanup-legacy --phase apply \
+  --plan "${PLAN_PATH:?}" --confirm-cleanup "${PLAN_ID:?}" --json
+```
+
+Before rollback, review **all successful changes** in the apply receipt. In a mixed cleanup this command also restores eligible non-Graft changes; it is not a Graft-only undo. Continue only if you approve that full restore set. Set `RECEIPT_PATH` to `cleanup_legacy.receipt_path` from the selected apply:
+
+```bash
+python scripts/onboard.py cleanup-legacy --phase rollback --plan "${PLAN_PATH:?}" \
+  --cleanup-receipt "${RECEIPT_PATH:?}" --confirm-cleanup "${PLAN_ID:?}" --json
+```
+
+`--retirement-evidence` is optional on plan and must stay inside the selected vault. Apply may also pass the previous `--cleanup-receipt` for a retry. Rollback restores a retired resource only when the current bytes and permissions still match the recorded post-retirement state. There is no `restore-retirement` command.
+
+If the preview cannot determine whether a registration's launcher is present or absent, keep the registration. A matching ownership receipt alone does not establish that rollback can restore it safely.
+
+For OMP, check the effective agent directory for each selected session, including project `.env.local` settings. A missing launcher does not prove which registration to retire. If reset cannot establish the affected paths, keep the files and preview again with an unambiguous configuration.
+
+On macOS, use a private retirement vault without an extended ACL. Owner-only mode bits alone do not prove that the evidence or original copies are private. If the privacy check fails, preserve the existing vault; do not change its permissions to force retirement.
+
+On Windows, retirement must create each private backup or journal file with restricted access before writing any contents. A private vault alone is not enough: its access rules might not be inherited by new files.
+
+Rollback checks each registration's recorded launcher state. If a launcher was present, it must still be present. If it was missing, the path must still be vacant: rollback must not enable a newly arrived program. On a mismatch, leave the registration retired and keep the private evidence. Rollback does not reinstall the launcher.
+
+For a cleanup retry or rollback, keep the whole receipt chain. New receipts identify the previous attempt; equal finish times do not determine their order. A missing predecessor, a fork, or a tie between old receipts with no recorded order blocks the write.
+
+After a successful rollback, retain the rollback receipt. Start a new plan and confirm its new ID before retiring the same resource again. An unfinished rollback or an old confirmation does not authorize another write.
+
+Use a current Onboard installation for legacy cleanup, even when the private plan came from rc.2. A root installer will not forward a cleanup write to an older implementation that checks registrations by name.
+
+Windows blocks a mixed cleanup before writing if the selected retirement and ordinary cleanup cannot both be rolled back from the available evidence. Keep the original files; see [scoped retirement and separate cleanup](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment) before choosing a different plan.
+
+These are not deleted: project `graft/` and `.graft`, the user telemetry file, and the global npm package. The report lists present project trees and manual commands, including `npm uninstall -g @nanonets/graft`. You decide.
+
+An upgrade plan includes the same `graftRetirement` disclosure. Confirm that displayed plan with the existing upgrade confirmation. Upgrade success is not cleanup consent. Upgrade has no `--retirement-evidence` flag. Declare retirement only as scoped `retirement_evidence` receipt bindings in the upgrade scope, together with the normal single private `backup_root`. Do not pass an unregistered flag. Generic `upgrade verify --probe` and the installer capability probe stay; they do not start Graft and are not host acceptance.
+
+If an upgrade stopped after publishing a Skill or `AGENTS.md` but before saving proof of that write, matching bytes alone do not authorize retry or rollback. Keep the target, original plan, latest receipt and private backup vault. Use read-only verification and the [upgrade recovery instructions](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) before deciding on any further write.
+
+During recovery, an older intent cannot authorize restoring a missing target after a newer attempt has been recorded for that step. Keep the latest receipt; do not remove it to force a retry.
+
+A sealed migration plan containing `build-graft` or `configure-graft` fails closed as `unsupported-in-rc.3`; regenerate it. Historical `migration verify` requires a signature linking the exact predecessor to the executing successor (`version-conflict` otherwise). It neither reruns smoke nor starts Graft. For a regular file, matching recorded bytes and a trusted post-write POSIX mode can establish `verified`; a proven mismatch is `drifted`. Matching bytes without permission evidence are `not-verified`. Matching a graph tree’s bytes and root mode does **not** prove descendant permissions. Verification continues for independent resources and grants no write authority. Fresh deployment and reconciliation use local read-only `check-projects` and recheck sealed targets; this is not business API, host, or model acceptance.
+
+`migration --phase verify --post-write-attestation <private-file>` accepts only existing evidence from the trusted issuer for that deployment and resource. The signed post-write mode, after-state and `observed_at` must describe the original execution window. Runtime lineage is a separate check. An operator must not create a post-hoc signature or supply a new trust key. An rc.2 byte-only receipt cannot prove permissions; matching bytes without trusted permission evidence remain `not-verified`. No verification verdict authorizes a write.
+
+Fresh migration smoke checks one selected project against its manifest and successful apply receipt. A matching `.trellis` tree is expected until separately confirmed cleanup. The same tree still blocks ordinary onboarding; unrelated project-state errors still block migration smoke.
+
+
+Structural search uses actual source, LSP, and contracts. Use `ast-grep` or `rg` when they are already available. An empty result or exit 0 does not prove no impact.
+
+[Host wiring and retirement boundaries](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)
 
 </details>
 
@@ -146,7 +245,7 @@ and missing prerequisites. Do not install, reset, migrate, clean up or change co
 Use sbtd-workflow-onboard in init-projects mode for /abs/project, platform omp.
 Install project AGENTS.md. First run project-only preflight and show the local write scope;
 wait for approval before writing. Do not install or modify global tools, Skills,
-AGENTS, MCP or hooks. Report whether the local Graft graph was built or unavailable.
+AGENTS, MCP or hooks. Do not build or delete historical project trees.
 ```
 
 </details>
@@ -249,7 +348,7 @@ executor and preserve the existing installation; request that installation appro
 Agree an external private vault, custodian, retained originals, publication decisions,
 approved candidates and recovery limits. Show the real migration plan before requesting apply.
 After authorized apply, request deployment approval separately; consume the bound
-manifest/receipts for new rules/Skills/wiring, then verify data, host behavior and recovery evidence.
+manifest/receipts for the new rules and Skills. Verify the ignore entries, data, host behavior and recovery evidence.
 Only after verification, display batch and fresh cleanup candidates and request deletion
 approval separately. Keep unknown content and backups; do not promise writable Trellis rollback.
 Stop at each unapproved phase. Do not use reset as a substitute for upgrade or migration.
@@ -286,12 +385,14 @@ I confirm --yes explicitly and run the standard verify afterwards.
 The migration planner accepts characterized Trellis **0.6.15 / 0.6.17 data layouts**, not arbitrary old versions. Hash claims on user content are not deletion authority; missing approvals, contradictory task relationships and unknown host configuration still block. A genuinely host-free project can retain an empty platform list without inventing host files. Vendor-uninstall runtime support remains separately pinned.
 
 Stale recorded template hashes may be reconciled only against the installed package's reviewed **exact path/version/content pins**; migration neither refreshes the old hash file nor fetches templates at runtime. Mixed project `AGENTS.md` content is not generated-file ownership: replacing it still requires the existing signed approval, bound to the actual before-state and exact candidate. Recognition is not authorization to apply or clean up.
-Migration deployment retains the approved project-rule body, removing only the maintenance pause and adding the managed Graft fence; it does not silently swap that body for the generic template.
+Migration deployment retains the approved project-rule body and removes only the maintenance pause. It does not add a managed graph fence and does not silently swap that body for the generic template. A sealed plan that still contains `build-graft` or `configure-graft` fails closed until regenerated.
 OMP deployment also recognizes configuration-input changes already proved by bound successful migration receipts and intact originals. Unrecorded drift still blocks; this does not waive runtime-version checks or authorize a deployment retry.
 
 An interrupted deployment whose evidence was never saved is reconciled from **current state**, not backfilled: `migration --phase reconcile` requires the complete successful apply receipt, a genuinely absent historical evidence path, a new non-overwriting output path and explicit `--yes`. It revalidates the signed runtime lineage, retained originals and sealed resources, then writes one new evidence document explicitly typed `kind: current-state` / `historical_execution: unknown` — each result pairs a before-state proven by the retained original with a freshly measured after-state, and no historical exit code, success claim or timestamp is invented. Acceptance means the current postconditions hold, not that the original process exited cleanly or wrote new targets; the subsequent standard `verify` reports `acceptance_basis: current-state`. This authorizes no install, deployment retry or cleanup, and the regular deploy/retry/recovery gates are unchanged.
 
 Consumers recheck that the cited manifest/apply objects are safe files with the recorded digests. The observer must match the manifest runtime or its exact signature-approved successor; reverse or unrelated lineage is rejected. Historical observers need not match the current consumer, and cumulative retries never rewrite their provenance. This does not authenticate historical execution or authorize refreshing old evidence.
+
+Current-state verification does not prove who created a file. Recovery preserves an observed file unless independent evidence ties its creation or replacement to deployment. Other resources with proven writes remain eligible for recovery.
 
 New cross-runtime observations retain the verified signed authorization in `observer_lineage`, so later pair-file rotation does not erase historical observer authority. Consumers verify it with the installed trusted key, never a key supplied by the evidence. Legacy records without this proof still require the matching current pair (unless observer and manifest runtimes match); lost authority is not invented. Accepted plans and evidence recheck direct and followup-ancestor provenance at output; cleanup and recovery also recheck before writes. Post-write refusals preserve measured results without claiming successful acceptance.
 
@@ -299,7 +400,32 @@ Current-state acceptance completes semantic/lineage validation before its final 
 
 Already aligned project rules can remain untouched under exact-template evidence. Document-only legacy task folders are archived as documents, not fabricated tasks; historical task branches remain historical, with explicit deferred recovery instead of an automatic checkout or rebinding.
 
-Ordinary RC upgrades use content comparison and native upgrade receipts, not a new local lineage signature on every release. To retire an already verified original migration after one Onboard replacement, cleanup can consume paired `--upgrade-plan` / `--upgrade-receipt` and the intact old package backup. This is cleanup-only: it verifies existing historical signatures without executing old code and does not authorize followup or migration recovery. Proven unrelated deployment-discovery file/absent drift may be left untouched; target, retained-asset, profile, tool, footprint and provenance drift still block. See the [cleanup contract](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime).
+Ordinary RC upgrades use content comparison and native receipts, not a new local lineage signature. After one Onboard replacement, a verified original migration can bind `--upgrade-plan`, `--upgrade-receipt` and the intact old package. If the old verification listed that package as retained, preview its replacement and confirm the transition separately. Only a version 2 cleanup receipt can authorize the inverse of those non-Graft cleanup writes. Neither version authorizes a followup or restores the old deployment. Proven unrelated discovery-input drift may remain untouched; unrelated retained assets, targets, profiles, tools, vendor footprints and provenance must still match. See [upgrade-backed batch cleanup](sbtd-workflow-onboard/REFERENCE.md#upgrade-backed-batch-cleanup).
+
+If a Windows cleanup journal update stops with a retained original, keep that original and the file now at the journal path, if any. Do not force a retry by removing either file.
+
+During upgrade verification, a missing or changed retirement backup blocks that resource. If you requested `--probe`, the host probe is refused, but independent Skill and AGENTS disk results remain available. Those observations do not authorize apply or recovery without the required originals.
+
+On Linux, rc.3 does not issue a v2 directory-cleanup confirmation. The ordinary filesystem API can hide extended attributes, so a byte copy cannot prove the original is restorable. Keep the directory and private evidence. This restriction does not change v1 cleanup.
+
+Standalone retirement on Linux also leaves registration files with an extended POSIX access ACL untouched. Their mode bits alone cannot preserve named grants. This is a file check, not a ban on retiring ordinary files.
+
+On Windows, preview withholds confirmation if staged file or tree contents could become readable outside the private staging boundary before publication. The original remains in place. Do not change its permissions to make the plan pass.
+
+If a macOS migration check cannot prove its temporary Git index private, it stops before copying repository metadata. Use scratch storage with appropriate native access controls; do not loosen the repository or vault permissions to force the check.
+
+The same rule applies when historical verification replays retained `.gitignore` rules and when legacy vendor cleanup backs up originals. A private vault alone does not prove a reused backup directory or a newly opened file is private.
+
+On macOS, a cleanup also stops if the live vendor tree changes during backup verification or its restoration staging area no longer provides privacy. On Linux, upgrade retirement requires the confirmed backup to remain intact at the final removal or replacement. Preserve the live files and the original; do not work around a refusal by deleting either one.
+
+Linux standalone cleanup also checks private backups and retained registrations immediately before starting the vendor uninstaller. If either can no longer be verified, the uninstaller does not run.
+
+On Windows, if direct cleanup cannot verify a tree immediately after moving it, it returns that exact tree to its original name only while custody and backup evidence remain valid. It never overwrites a new occupant; a conflict leaves the original in custody for reconciliation.
+Windows recovery also keeps the verified backup files and their permission evidence open through publication. A staged tree alone does not authorize restoration.
+
+Guarded package replacement rechecks its separate backup and the original in custody after preparing the candidate for publication. If a check fails, no candidate is published. An unverified original stays in custody for reconciliation.
+On Windows, keep `member-proof.json` beside the custody locator. Later acceptance checks the original members against the identities and NTFS change times observed at withdrawal. An old locator alone cannot prove this history; do not regenerate the proof from today's tree.
+For reconciled Windows followups, custody requirements follow the recorded observer, not the version running verification today. Any custody holder that is present must still pass validation.
 
 [Upgrade & recovery](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime)
 
@@ -373,7 +499,9 @@ Strict gates are triggered by facts: domain ambiguity, persistent/shared data, u
 - `task.md` owns mode, status and events. Ordinary default tasks use `.sbtd/tasks/<id>/`; lite/strict or explicitly shared tasks use `ai/tasks/<id>/`. `.sbtd/active-task.json` is only a bookmark.
 - `cancelled` is a terminal cancellation, **not successful completion**: `completed_at` stays null. Cancellation never cascades to children; archive and explicit reopen preserve its history. Imported `blocked` records with an unknown prior phase require an explicit recovery choice. Update the task runtime, schema and Skill references together before using these records with older installations.
 - Handoffs live under protected `docs/handoffs/` on a real pause/switch or explicit request; they never override the task. Pure Q&A/read-only work creates no task, identity or handoff files.
+- A private handoff needs agreement between the operator and native Git views. If a redirected repository or separately named index prevents verification, leave the handoff in the conversation; do not delete the index or change ignore rules to force a save.
 - Developer identity is needed for a durable lesson write, not ordinary work. A valid local `.sbtd/developer` wins; only genuine absence in a verified linked worktree allows reading the main checkout's identity. Never guess names or replace a malformed identity.
+  Bounded identity checks verify a linked checkout from its registration and the matching pointer back to that checkout. They do not ask Git to discover the live repository or create a temporary one. Native Git must be outside both worktrees. An unverified layout or configuration blocks inheritance and local identity creation.
 
 [Task state](sbtd-workflow-onboard/templates/skills/sbtd-task/references/state.md) · [Handoffs](sbtd-workflow-onboard/templates/skills/sbtd-task/references/handoff.md) · [Lessons](sbtd-workflow-onboard/templates/skills/lessons-record/SKILL.md)
 
@@ -429,16 +557,14 @@ Onboard uses the **Ponytail skill-only provider**. An enabled official Ponytail 
 
 | Tool / layer | Owns | Does not prove |
 |---|---|---|
-| Graft | Pinned, scoped structural analysis and impact assistance | Compiler semantics, business correctness or automatic host readiness |
+| Structural evidence | Actual source, LSP, and contracts; `ast-grep` or `rg` when already available | Compiler semantics, business correctness, or no impact from an empty result or exit 0 |
 | Chrome DevTools MCP | Browser runtime, console/network/performance diagnosis | Repeatable CI regression |
 | Playwright MCP | Page exploration and locator assistance | A passing project Playwright suite |
 | Playwright CLI | Project-local Web regression and E2E | Full-stack behavior when only mocks/contracts are available |
 | Maestro CLI / MCP | Mobile/Hybrid flows; device/flow diagnostics; optional Web smoke | Primary Web regression or unavailable real-device behavior |
 | RTK / Caveman | Terminal-output / reply compression | Test execution, reports or reduced workflow obligations |
 
-Graft installation is separately confirmed and pinned by the [managed runtime](sbtd-workflow-onboard/scripts/graft_runtime.py). Ordinary `init` and default `check`/`plan` do not create, update, or remove a global `sbtd-graft` connection; existing global Graft MCP/hook configuration stays untouched. `reset` and explicit `--graft-hooks` / `--graft-retire-legacy` retain their existing wiring behavior. With explicit project roots, project setup prepares the local fence and graph; graph presence does not prove host registration. Where a global connection already exists or is explicitly configured, one connection per effective Codex/OMP configuration domain locks the real repository/worktree from startup cwd. No parent-directory multi-project graph, implicit cloud enrichment, or silent legacy binding replacement. Codex hooks are a separate opt-in; OMP setup does not write hooks. [Wiring contract](sbtd-workflow-onboard/REFERENCE.md#codex-and-omp-wiring-and-deployment)
-
-Managed Graft stays on the Graft command/tool contract even when Trail is installed: child environments disable automatic Trail switching and inherited Trail configuration. Project `.trail` notes are subject to the same no-link/no-special-file scope checks as native graph inputs. See [pin acceptance scenarios](sbtd-workflow-onboard/REFERENCE.md#graft-pin-acceptance-scenarios).
+Read only an authorized single repository root. Do not upload source, diffs, or author data, and do not enable LLM or cloud enrichment. Managed host-entry retirement is a separate confirmed operation: see [Existing projects: removing Graft](#graft-retirement).
 
 **Report what actually ran.** Native commands are preferred for report-producing tests. Keep failed runs, named native/raw reports and same-stem **Chinese** summaries. Distinguish `full-stack`, `contract-backed`, `mock-backed`/`app-mocked`, `backend-only`, `smoke-only` and `blocked`; a generated report is not a passing test. Dirty local evidence is not exact PR-head CI proof.
 
@@ -546,17 +672,19 @@ Ignore rules do not sanitize secrets, untrack existing files or authorize deleti
 
 For source changes, assess both language READMEs, [English CHANGELOG](CHANGELOG.md), [Chinese CHANGELOG](CHANGELOG.zh.md) and the [versioned automation prompt](prompts/automations/sbtd-workflow-tools-version-check.md). The changelogs must match entry for entry: same versions, dates, order, facts, URLs, commit SHAs and code identifiers; only prose language differs. Update the top unpublished section in both, and preserve published history. Ordinary edits do **not** sync installed copies or live automation. Repository-maintenance `sync` requires explicit authorization; `update` advances the monitored baselines and archives the analyzed update. These are not Onboard upgrade commands or BDD sync requests.
 
-The version-check automation uses a short main prompt, a per-run scope policy and an on-demand impact checklist. It validates the assigned Orca workspace, protects existing changes, distinguishes unavailable evidence from “no update”, and keeps `ENTRYPOINT.md` as the fixed baseline for official tool releases. Graft is not monitored. Native tag names are retained separately from comparison versions. When no confirmed unpublished CHANGELOG section exists, release-note proposals stay in `UPDATE.md` or the run output; the automation does not invent the next tag. Updating these source files does not update the live automation; that remains an explicit `sync` operation.
+The version-check automation uses a short main prompt, a per-run scope policy and an on-demand impact checklist. It validates the assigned Orca workspace, protects existing changes, distinguishes unavailable evidence from “no update”, and keeps `ENTRYPOINT.md` as the fixed baseline for official tool releases. Native tag names are retained separately from comparison versions. When no confirmed unpublished CHANGELOG section exists, release-note proposals stay in `UPDATE.md` or the run output; the automation does not invent the next tag. Updating these source files does not update the live automation; that remains an explicit `sync` operation.
 
 The native full-suite command remains `python -B -m unittest discover -s tests -p 'test_*.py'`. CI discovers that complete Linux set and partitions it into disjoint shards weighted by measured per-case seconds, splitting fixture-free cases individually and keeping class/module fixtures together (cases without a recorded weight are estimated at the median and listed in each shard inventory); Windows partitions its native scope without repeating overlapping PowerShell/Unicode selectors. macOS keeps its native scope. The existing check names aggregate all required shards; any failed, cancelled or missing shard blocks success. The minimum supported TOML-editor run remains a separate dependency variant, not a duplicate. Per-case timings, skip reasons and Chinese result summaries are retained as CI artifacts. Consult the [workflow](.github/workflows/validation.yml) and [runner](tests/run_ci.py) for exact scope. Source checks, installed-copy checks, real host loading and release acceptance remain separate evidence.
 
+Linux CI also runs the Bash installer preflight and isolated OMP writer on Python 3.10 to check import isolation and UTF-8 output on that interpreter.
+
 Catalog-independent migration boundary tests narrow only their installation inputs: they retain the complete Onboard launcher package, multiple sibling Skills and all file-routing operations. Full-catalog lifecycle and installed-copy tests remain separate anchors. Every stage still runs the real migration/recovery APIs and fresh safety checks; smaller fixtures do not authorize cached verdicts, reused receipts or omitted drift cases. Compare total runner cost separately from parallel wall-clock time.
 
-Required native Windows checks (including ACLs, junctions, Unicode, PowerShell and enabled case-sensitive paths) and Linux case-sensitive checks must pass, not merely be selected: skip or expected failure blocks their shard.
+Required native Windows checks (including ACLs, junctions, Unicode, PowerShell and enabled case-sensitive paths), Linux case-sensitive checks, and macOS case-alias and directory-ACL checks must pass, not merely be selected. A skip, skipped subtest or expected failure blocks a required case.
 
-CI artifacts retain each native run attempt without overwriting failures. Partial retries may reuse successful shards from the same SHA; aggregation selects each shard's newest report, rejects newer failures or ambiguous duplicates, and proves that the union covers the complete scope exactly once. Skip totals count native events, including skipped subtests; parent-case status counts can differ. Preserve subtest identities and reasons when comparing runs.
+CI artifacts retain each native run attempt without overwriting failures. Partial retries may reuse successful shards from the same SHA; aggregation selects each shard's newest report, rejects newer failures or ambiguous duplicates, and proves that the union covers the complete scope exactly once. Skip totals count native events, including skipped subtests; parent-case status counts can differ. A skipped subtest is recorded separately and cannot overwrite a failure. Preserve subtest identities and reasons when comparing runs.
 
-Windows currently uses four shards, Linux three, and macOS one job. After downloading a complete successful native report set, refresh scheduling inputs with `python -B tests/run_ci.py --platform windows --output <downloaded-reports> --refresh-weights` (use `linux` for Linux). Refresh requires a nonempty source revision and an unambiguous, complete, disjoint latest-attempt set; duplicate measurements or noncanonical shard filenames are rejected. Weights only change allocation, never test selection. Equal line/branch coverage alone does not justify removing a behavioral or platform boundary test.
+Windows uses four parallel workers: four weighted shards under the hosted account and one short standard-user shard on the fourth worker. The latter runs the original ACL reconciliation test as a disposable non-administrator; the aggregate requires its same-revision, zero-skip native result. Linux uses three shards. On macOS, two weighted native shards each retain the 40-minute limit; `macos-bash-installer` verifies their combined coverage. After downloading a complete successful native report set, refresh scheduling inputs with `python -B tests/run_ci.py --platform windows --output <downloaded-reports> --refresh-weights` (use `linux` or `macos` for those platforms). Refresh requires a nonempty source revision and an unambiguous, complete, disjoint latest-attempt set; duplicate measurements or noncanonical shard filenames are rejected. Weights only change allocation, never test selection. Equal line/branch coverage alone does not justify removing a behavioral or platform boundary test.
 
 <a id="license"></a>
 ## License and credits

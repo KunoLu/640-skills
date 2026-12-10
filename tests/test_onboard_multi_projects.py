@@ -19,7 +19,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory(prefix="sbtd-multi-project-test-")
         self.addCleanup(self.temp_dir.cleanup)
-        self.root = Path(self.temp_dir.name)
+        self.root = Path(self.temp_dir.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
         self.codex_home = self.home / ".codex"
@@ -28,7 +28,10 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.project_one.mkdir()
         self.project_two.mkdir()
         self.projects_csv = f"{self.project_one},{self.project_two}"
-        self.env = os.environ.copy()
+        runtime_keys = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
+        self.env = {key: value for key, value in os.environ.items() if key.upper() in runtime_keys}
+        self.env.update(TMPDIR=str(self.root), TEMP=str(self.root), TMP=str(self.root),
+                        PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         self.env["HOME"] = str(self.home)
         self.env["USERPROFILE"] = str(self.home)
         self.env["CODEX_HOME"] = str(self.codex_home)
@@ -443,6 +446,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         subprocess.run(
             ("git", "init", "--quiet"),
             cwd=self.project_one,
+            env=self.env,
             check=True,
             capture_output=True,
             text=True,
@@ -831,6 +835,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         subprocess.run(
             ["git", "init", "--quiet"],
             cwd=self.project_one,
+            env=self.env,
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -852,6 +857,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                     str(control_file.relative_to(self.project_one)),
                 ],
                 cwd=self.project_one,
+                env=self.env,
             )
             self.assertEqual(ignored.returncode, 0, control_file)
 
@@ -860,8 +866,6 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         template = (
             ROOT / "sbtd-workflow-onboard" / "templates" / "project" / ".gitignore"
         ).read_text(encoding="utf-8")
-        initial_bytes = b"\xef\xbb\xbf" + template.encode("utf-8")
-        gitignore.write_bytes(initial_bytes)
         args = (
             "init-projects",
             "--projects-root",
@@ -870,12 +874,15 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--yes",
         )
 
-        first = self.run_onboard(*args)
-        second = self.run_onboard(*args)
-
-        self.assertEqual(first.returncode, 0, first.stderr or first.stdout)
-        self.assertEqual(second.returncode, 0, second.stderr or second.stdout)
-        self.assertEqual(gitignore.read_bytes(), initial_bytes)
+        for heading in ("# ---------- 历史 Graft 数据 ----------", "# ---------- Graft ----------"):
+            with self.subTest(heading=heading):
+                existing = template.replace("# ---------- 历史 Graft 数据 ----------", heading)
+                initial_bytes = b"\xef\xbb\xbf" + existing.encode("utf-8")
+                gitignore.write_bytes(initial_bytes)
+                for _ in range(2):
+                    result = self.run_onboard(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                    self.assertEqual(gitignore.read_bytes(), initial_bytes)
 
     def test_external_skill_project_scope_is_rejected(self) -> None:
         completed = self.run_onboard(
@@ -1179,6 +1186,33 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                 self.assertEqual(list(self.project_one.iterdir()), [])
                 self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_plan_and_ordinary_reset_use_the_selected_project_alias(self) -> None:
+        linked_project = self.root / "project-link"
+        linked_project.symlink_to(self.project_one, target_is_directory=True)
+        skills = self.root / "global-skills"
+        agents = self.root / "global-AGENTS.md"
+        scope = ("--projects-root", str(linked_project), "--global-skills-dir", str(skills),
+                 "--global-agents-path", str(agents), "--json")
+        planned = self.run_onboard("plan", "--action", "reset", *scope)
+        self.assertEqual(planned.returncode, 0, planned.stderr or planned.stdout)
+        plan = json.loads(planned.stdout)
+        for row in plan["operations"]:
+            self.assertTrue(Path(row["target"]).resolve().is_relative_to(self.root), row)
+        self.assertEqual(plan["graftRetirement"]["targetsToRetire"], [])
+        self.assertTrue(linked_project.is_symlink())
+        self.assertEqual(linked_project.resolve(), self.project_one.resolve())
+        self.assertEqual(list(self.project_one.iterdir()), [])
+        self.assertFalse(skills.exists())
+        self.assertFalse(agents.exists())
+
+        completed = self.run_onboard("reset", "--yes", *scope)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertTrue(linked_project.is_symlink())
+        self.assertEqual(linked_project.resolve(), self.project_one.resolve())
+        self.assertTrue((self.project_one / ".gitignore").is_file())
+        self.assertTrue(skills.is_dir())
+        self.assertTrue(agents.is_file())
+
     def test_new_ignore_protection_does_not_hide_existing_reserved_data(self) -> None:
         private = self.project_one / "graft" / "user-content.txt"
         private.parent.mkdir()
@@ -1193,6 +1227,55 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertEqual(private.read_bytes(), b"user-owned, not a graph\n")
         self.assertFalse((self.project_one / ".gitignore").exists())
         self.assertFalse((self.project_one / "AGENTS.md").exists())
+
+    def test_ignore_protection_honors_alternate_git_index(self) -> None:
+        project = self.project_one
+        subprocess.run(["git", "init", "--quiet", str(project)], env=self.env, check=True)
+        (project / ".git/info/exclude").write_text("graft/\n", encoding="utf-8")
+        data = project / "graft" / "retained"
+        data.parent.mkdir()
+        data.write_bytes(b"private\n")
+        self.env["GIT_INDEX_FILE"] = str(self.root / "selected-index")
+        subprocess.run(["git", "-C", str(project), "add", "-f", "--", "graft/retained"],
+                       env=self.env, check=True)
+        result = self.run_onboard("init-projects", "--projects-root", str(project), "--yes", "--json")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["sbtdProjectSetup"]["status"], "needs-user")
+        self.assertEqual(data.read_bytes(), b"private\n")
+        self.assertFalse((project / ".gitignore").exists())
+
+    def test_ignore_protection_honors_command_scoped_git_config(self) -> None:
+        project = self.project_one
+        subprocess.run(["git", "init", "--quiet", str(project)], env=self.env, check=True)
+        data = project / "graft" / "retained"
+        data.parent.mkdir()
+        data.write_text("user-owned\n", encoding="utf-8")
+        ignored = self.home / "excluded"
+        ignored.write_text("/graft\n", encoding="utf-8")
+        visible = self.home / "visible"
+        visible.touch()
+        config = self.home / ".gitconfig"
+        config.write_text(f'[core]\n\texcludesFile = "{ignored.as_posix()}"\n', encoding="utf-8")
+        self.env.pop("GIT_CONFIG_COUNT", None)
+        self.env.pop("GIT_CONFIG_PARAMETERS", None)
+        self.env.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1")
+        args = ("check-projects", "--projects-root", str(project), "--json")
+        baseline = self.run_onboard(*args)
+        self.assertEqual(baseline.returncode, 0, baseline.stdout or baseline.stderr)
+        ordinary = self.env.copy()
+        for override in (
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile",
+             "GIT_CONFIG_VALUE_0": visible.as_posix()},
+            {"GIT_CONFIG_PARAMETERS": f"'core.excludesFile'='{visible.as_posix()}'"},
+        ):
+            with self.subTest(override=override):
+                self.env = {**ordinary, **override}
+                result = self.run_onboard(*args)
+                self.assertEqual(result.returncode, 2, result.stdout or result.stderr)
+                state = json.loads(result.stdout)["projects"][0]["sbtd"]
+                self.assertIn("newly hide", state["reason"])
+                self.assertEqual(data.read_text(encoding="utf-8"), "user-owned\n")
+                self.assertFalse((project / ".gitignore").exists())
 
     def test_ignore_symlink_cannot_modify_an_external_file(self) -> None:
         external = self.root / "external-ignore"
@@ -1211,21 +1294,18 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         external.write_bytes(b"preserve external instructions\n")
         agents = self.project_one / "AGENTS.md"
         agents.symlink_to(external)
-        rejected = self.run_onboard(
-            "check-projects", "--projects-root", str(self.project_one), "--json"
-        )
-        self.assertEqual(rejected.returncode, 2, rejected.stderr)
-        allowed = self.run_onboard(
-            "check-projects",
-            "--projects-root",
-            str(self.project_one),
-            "--skip-project-agents",
-            "--json",
-        )
-        self.assertEqual(allowed.returncode, 0, allowed.stderr)
-        self.assertEqual(
-            json.loads(allowed.stdout)["projects"][0]["sbtd"]["status"], "success"
-        )
+        for cmd in (("check-projects",), ("check",), ("plan", "--action", "init")):
+            with self.subTest(cmd=cmd):
+                common = ("--projects-root", str(self.project_one), "--json")
+                rejected = self.run_onboard(*cmd, *common)
+                self.assertEqual(rejected.returncode, 2, rejected.stdout)
+                allowed = self.run_onboard(*cmd, *common, "--skip-project-agents")
+                self.assertEqual(allowed.returncode, 0, allowed.stdout)
+                report = json.loads(allowed.stdout)
+                if cmd[0] == "check-projects":
+                    self.assertEqual(report["projects"][0]["sbtd"]["status"], "success")
+                else:
+                    self.assertFalse(report["graftRetirement"]["blocked"], report)
         self.assertTrue(agents.is_symlink())
         self.assertEqual(external.read_bytes(), b"preserve external instructions\n")
         self.assertFalse((self.project_one / ".gitignore").exists())
@@ -1615,6 +1695,30 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             ),
             1,
         )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file symlink")
+    def test_setup_updates_both_entries_when_codex_rules_link_to_other_rules(self):
+        skills = self.root / "skills"
+        self._seed_required_external_skills(skills)
+        mirror = self.home / ".omp/agent/AGENTS.md"
+        mirror.parent.mkdir(parents=True)
+        codex = self.codex_home / "AGENTS.md"
+        codex.parent.mkdir()
+        for mode, other, template in (
+            ("init", mirror, "AGENTS.global.md"),
+            ("reset", self.project_one / "AGENTS.md", "AGENTS.project.md"),
+        ):
+            with self.subTest(mode=mode):
+                other.write_bytes(b"previous rules\n")
+                codex.unlink(missing_ok=True)
+                codex.symlink_to(other)
+                result = self.run_onboard(mode, "--projects-root", str(self.project_one),
+                                          "--global-skills-dir", str(skills), "--yes", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                templates = ONBOARD.parents[1] / "templates/agents"
+                self.assertFalse(codex.is_symlink())
+                self.assertEqual(codex.read_bytes(), (templates / "AGENTS.global.md").read_bytes())
+                self.assertEqual(other.read_bytes(), (templates / template).read_bytes())
 
     def test_init_same_global_agents_path_as_omp_target_overwrites_once(self) -> None:
         global_skills = self.root / "global-skills"

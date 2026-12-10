@@ -67,7 +67,7 @@ Caveman目标升级也不修改 `CAVEMAN_PINNED_REF`、`CAVEMAN_PINNED_REVISION`
 | migration/reconcile、followup、legacy/vendor cleanup、原件/保留 | `migration` |
 | dispatch、sub-agent、hooks、MCP协议、遥测、平台接线/部署 | `platform-wiring` |
 | Playwright、Maestro、Web/Mobile、报告格式与证据 | `reports` |
-| CI分片、fixture、权重、Windows ACL、目录捕获/恢复 | `ci-native` |
+| CI 分片、fixture、权重、Python 安装预检兼容性、Windows 普通用户与 ACL、目录捕获／恢复 | `ci-native` |
 | Codex/OMP/Orca资源发现、CODEX_HOME、profile、同名Skill/模板 | `host-loading` |
 
 逐工具记录上游依据、本地命中文件/符号、兼容结论、需要配套的只读代码变更、可安全实施的最小文档修正或待人工事项。当前宿主、配置目录、安装位置与真实加载证据分开；不扫描其他项目/账户，不因缺少已退役副本而补装，不把磁盘内容对齐等同GUI会话重载。

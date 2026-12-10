@@ -22,9 +22,8 @@ Phase 2 (``validate_link_authorization`` at ``verify`` time and
 ``materialize_authorized_skill`` inside the isolated probe copy) revalidates
 the document against the sealed plan and scope, then re-proves link identity
 + text, target identity and content digest before AND after the safe copy.
-The copy itself is the existing nofollow ``backup_reference`` primitive, so a
-partial copy is rolled back and the host process is never spawned on any
-mismatch. A replaced link object — even one carrying identical link text —
+The isolated copy uses a nofollow backup writer; a mismatch never starts the
+host. A replaced link object — even one carrying identical link text —
 fails on its lstat identity, and a stale artifact is never refreshed: the
 operator re-runs the prepare phase instead.
 
@@ -37,7 +36,7 @@ import hashlib
 import ntpath
 import os
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -57,6 +56,8 @@ __all__ = [
     "prepare_link_authorization",
     "validate_link_authorization",
 ]
+
+INSTALLER_WRITE_CONTRACT = 3
 
 AUTHORIZATION_SCHEMA = "upgrade-probe-link-authorization"
 
@@ -525,19 +526,19 @@ def _validate_live(payload: Mapping[str, Any]) -> None:
 
 
 def materialize_authorized_skill(
-    payload: Mapping[str, Any], *, destination: Any, private_root: Any
+    payload: Mapping[str, Any], *, destination: Any, private_root: Any,
+    copy_reference: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Copy the authorized physical target as a plain fixture directory.
 
     The sealed payload is structurally re-asserted, every live binding is
-    revalidated, the existing nofollow backup primitive performs the copy
-    with its own source-state check and readback, and the live bindings are
-    revalidated again after the copy — any drift before or during the copy
-    refuses the materialization before the probe host is ever spawned.
+    revalidated, the nofollow writer checks the source state and copy
+    readback, and the live bindings are revalidated again after the copy.
+    Drift at either boundary refuses materialization before any host launch.
     """
     sealed = _expect_payload(payload)
     _validate_live(sealed)
-    result = backup_reference(
+    result = (copy_reference or backup_reference)(
         {"path": sealed["target"]["path"], "state": dict(sealed["state"])},
         Path(destination),
         private_root=Path(private_root),

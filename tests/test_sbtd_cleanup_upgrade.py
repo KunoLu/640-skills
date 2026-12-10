@@ -35,7 +35,15 @@ if str(SCRIPTS) not in sys.path:
 
 import sbtd_cleanup_upgrade
 import sbtd_upgrade
-from onboard_contracts import ContractError, canonical_json_bytes
+from onboard_contracts import (
+    ContractError,
+    canonical_json_bytes,
+    load_document,
+    operation_id,
+    resource_id,
+    seal_document,
+    validate_cumulative,
+)
 from sbtd_migration_files import require_private_directory, snapshot
 
 ONBOARD_ID = "skill:sbtd-workflow-onboard"
@@ -106,7 +114,7 @@ def _decision(classification, choice):
     return "blocked"
 
 
-def build_inventory(scope, *, package_root=None):
+def build_inventory(scope, *, package_root=None, completed_targets=()):
     root = _root(package_root)
     spec = _spec(root)
     decisions = scope.get("decisions", {})
@@ -151,10 +159,15 @@ def build_inventory(scope, *, package_root=None):
 
 ENGINE_COPY = (
     "sbtd_upgrade.py",
+    "sbtd_upgrade_hosts.py",
+    "sbtd_retirement.py",
+    "sbtd_retirement_paths.py",
     "sbtd_external_notices.py",
+    "sbtd_launcher_retirement.py",
     "sbtd_upgrade_paths.py",
     "onboard_contracts.py",
     "sbtd_migration_files.py",
+    "sbtd_retirement_permissions.py",
     "sbtd_cleanup_targets.py",
     "sbtd_project.py",
 )
@@ -221,6 +234,9 @@ class CleanupUpgradeTests(unittest.TestCase):
 
     def _skills_root(self, name: str) -> Path:
         root = self.base / name
+        if os.name == "nt":
+            # Keep fixture packages from inheriting TEMP's OWNER RIGHTS ACE.
+            return require_private_directory(root, create=True)
         root.mkdir(exist_ok=True)
         return root
 
@@ -280,6 +296,7 @@ class CleanupUpgradeTests(unittest.TestCase):
             receipt = sbtd_upgrade._apply_upgrade_local(
                 plan, confirmed=plan["plan_id"], receipt=None, package_root=package
             )
+        self.assertEqual(receipt["payload"]["status"], "complete", receipt["payload"]["failure"])
         return types.SimpleNamespace(
             skills=skills,
             target=target,
@@ -463,7 +480,7 @@ class CleanupUpgradeTests(unittest.TestCase):
             sum(1 for decision in decisions_set.values() if decision == "keep"), 3
         )
         receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
-        self.assertEqual(receipt["payload"]["status"], "complete")
+        self.assertEqual(receipt["payload"]["status"], "complete", receipt["payload"]["failure"])
         context = sbtd_cleanup_upgrade.validate_cleanup_upgrade(
             vault / f"upgrade-plan-{plan['plan_id']}.json",
             vault / f"upgrade-receipt-{receipt['receipt_id']}.json",
@@ -606,8 +623,8 @@ class CleanupUpgradeTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "upgrade-hop-binding")
 
     def test_rejects_inert_result_that_contradicts_sealed_decision(self):
-        neighbor = self.base / "skills-flip" / "skill-0"
-        neighbor.mkdir(parents=True)
+        neighbor = self._skills_root("skills-flip") / "skill-0"
+        neighbor.mkdir()
         (neighbor / "SKILL.md").write_text("current 0\n", encoding="utf-8")
         hop = self._hop(
             label="flip",
@@ -949,6 +966,109 @@ class CleanupUpgradeTests(unittest.TestCase):
                 hop.plan_path, hop.receipt_path, current_package=hop.target
             )
         self.assertEqual(raised.exception.code, "upgrade-hop-binding")
+
+
+class CleanupReceiptContractTests(unittest.TestCase):
+    def _partial_receipt(self, base: Path) -> dict:
+        root = str(base / "project")
+        absent = {"type": "absent", "checksum": None}
+        previous_package = {
+            "path": str(base / "previous-package"),
+            "state": {"type": "directory", "checksum": "1" * 64},
+        }
+        current_package = {
+            "path": str(base / "skills" / "sbtd-workflow-onboard"),
+            "state": {"type": "directory", "checksum": "2" * 64},
+        }
+
+        def file_ref(name):
+            return {"path": str(base / f"{name}.json"), "state": {"type": "file", "checksum": "3" * 64}}
+
+        def effect(target):
+            rid = resource_id("directory", str(target))
+            return {
+                "target": str(target), "resource_id": rid,
+                "operation_ids": [operation_id("cleanup", rid, "whole-resource")],
+                "before": absent, "after": absent, "action": "remove",
+                "vendor_digest": None, "permissions_before": None,
+            }
+
+        def result(effect, **outcome):
+            return {
+                "phase": "cleanup", "resource_id": effect["resource_id"],
+                "operation_ids": effect["operation_ids"], "dependent_projects": [root],
+                "status": "succeeded", "before": absent, "after": absent,
+                "backup_ref": None, "error": None, **outcome,
+            }
+
+        private = effect(base / "project" / ".trellis")
+        shared = effect(base / "skills" / "trellis-workflow")
+        not_attempted = effect(base / "skills" / "trellis-channel")
+        evidence = {
+            kind: file_ref(kind) for kind in ("manifest", "apply_receipt", "deployment_evidence", "verification")
+        }
+        evidence["cleanup_receipt"] = None
+        bindings = {
+            "manifest_id": "4" * 64, "apply_id": "5" * 64, "verification_id": "6" * 64,
+            "previous_receipt_id": None,
+            "upgrade_context": {
+                "schema": "cleanup-upgrade-provenance", "schema_version": 1,
+                "plan_id": "7" * 64, "receipt_id": "8" * 64, "baseline_id": "sha256:" + "9" * 64,
+                "resource_id": f"{ONBOARD_ID}@{current_package['path']}", "backup_root": str(base / "vault"),
+                "plan_ref": file_ref("upgrade-plan"), "receipt_ref": file_ref("upgrade-receipt"),
+                "current_package": current_package, "previous_package": previous_package,
+                "previous_payload_state": previous_package["state"],
+            },
+        }
+        transition = seal_document("cleanup_transition", {
+            **bindings, "evidence": evidence,
+            "resource_id": resource_id("directory", current_package["path"]),
+            "before": {"path": current_package["path"], "state": previous_package["state"]},
+            "after": current_package, "effects": [private, shared, not_attempted],
+        })
+        return seal_document("cleanup_receipt", {
+            **bindings, "cleanup_transition": transition,
+            "deployment_evidence_hash": evidence["deployment_evidence"]["state"]["checksum"],
+            "status": "failed", "retained_assets": [],
+            "started_at": "2026-09-18T04:00:00Z", "finished_at": "2026-09-18T04:05:00Z",
+            "projects": [{
+                "root": root, "source_ref": None, "head": None, "status": "failed",
+                "reason": "Cleanup outcome unknown.", "nextStep": "Inspect the retained originals.",
+                "private_results": [result(private, status="failed", before=None, after=None, error="Unknown outcome.")],
+                "shared_operation_ids": shared["operation_ids"], "retained_assets": [],
+            }],
+            "shared_results": [result(shared)],
+        }, schema_version=2)
+
+    def test_v2_cleanup_rejects_results_outside_confirmed_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            receipt = self._partial_receipt(base)
+            outside_id = resource_id("directory", str(base / "unrelated"))
+            absent = {"type": "absent", "checksum": None}
+            for scope in ("private_results", "shared_results"):
+                for status in ("succeeded", "failed", "blocked"):
+                    with self.subTest(scope=scope, status=status):
+                        payload = copy.deepcopy(receipt["payload"])
+                        container = payload["projects"][0] if scope == "private_results" else payload
+                        container[scope][0].update(
+                            resource_id=outside_id, status=status,
+                            before=None if status == "failed" else absent,
+                            after=None if status == "failed" else absent,
+                            error=None if status == "succeeded" else "Synthetic cleanup outcome.",
+                        )
+                        document = {
+                            "schema_version": 2, "payload": payload,
+                            "cleanup_id": hashlib.sha256(canonical_json_bytes(payload)).hexdigest(),
+                        }
+                        with self.assertRaises(ContractError) as loaded:
+                            load_document(canonical_json_bytes(document), "cleanup_receipt")
+                        with self.assertRaises(ContractError) as cumulative:
+                            validate_cumulative(None, document, "cleanup_receipt")
+                        for rejected in (loaded.exception, cumulative.exception):
+                            self.assertEqual((rejected.code, rejected.exit_code), ("binding-violation", 2))
+                            self.assertNotIn(outside_id, str(rejected))
+                            self.assertNotIn(str(base), str(rejected))
 
 
 if __name__ == "__main__":

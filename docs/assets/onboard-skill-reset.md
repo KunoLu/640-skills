@@ -13,6 +13,8 @@
 
 执行前核对已审阅的 v2 包和真实目标，特别确认 bundled Skills 的无备份覆盖风险；需要保留定制内容时先另行授权备份或选择 upgrade。可复制的 reset 提示词见[中文 README](../../README.zh.md#onboard-prompts)和[英文 README](../../README.md#onboard-prompts)；v1 数据迁移不由 reset 执行。
 
+无论使用根安装器还是直接运行 Skill，`check-projects` 通过后，都要先用所选平台、项目和 Skills 根运行只读 `plan --action reset`。退役或目录交叠检查未通过时，不修 CLI、不装 npm。若须分域退役，单独确认每个域并保存回执；随后用绑定回执的新预览重新进入正常检查流程。批准退役不等于批准最终 reset。
+
 ```mermaid
 flowchart TD
   start[Agent 调用 sbtd-workflow-onboard 执行 reset] --> q[解析 Required Questions]
@@ -27,35 +29,31 @@ flowchart TD
   skipProjAgents --> earlyCheck
   wantProjAgents --> earlyCheck[完整只读 check-projects, 尊重 AGENTS 选择]
   earlyCheck --> earlySafe{所有所选项目允许安装?}
-  earlySafe -->|否| earlyBlock[报告冲突, 不执行全局或项目安装写入]
-  earlySafe -->|是| cliGate
-  cliGate["check-agent-cli --platform 唯一平台"] --> cliOk{该平台 version 命令通过?}
+  earlySafe -->|否| earlyBlock[停止本次 reset；保留现场及已有的退役证据]
+  earlySafe -->|是| earlyPlan["安装器和直接 Skill 均先取同范围 plan --action reset；不修 CLI 或 npm"]
+  earlyPlan --> earlyRetirement{退役与目录交叠预检允许继续？}
+  earlyRetirement -->|否| sharedProof{"仅因共享启动器须分域退役，且各域归属可证明？"}
+  sharedProof -->|否或证据不足| earlyBlock
+  sharedProof -->|是，另行授权| needConfirm["从已审查的 rc.3 副本逐域预览和确认 retirement-only，保存各域计划与完成回执"]
+  needConfirm --> bindPairs["固定原平台、项目与 Skills 根，逐域传 --retirement-binding PLAN RECEIPT，重新预览最终 reset"]
+  bindPairs --> boundSafe{绑定后的范围与目录交叠检查通过？}
+  boundSafe -->|否| earlyBlock
+  boundSafe -->|是，保留这些绑定| preflight
+  earlyRetirement -->|是| preflight[核对 MCP 写入范围并执行全局 check：runtime、tools、Skills]
+  preflight --> cliGate["check-agent-cli --platform 唯一平台"]
+  cliGate --> cliOk{该平台 version 命令通过?}
   cliOk -->|是| skipCli[already-installed: 不重装]
   cliOk -->|否| repairCli[只修复缺失或校验失败的 CLI]
-  skipCli --> preflight
-  repairCli --> preflight[check 全局 runtime / tools / Skills]
-  preflight --> graftProbe[install-graft --json 只读探测]
-  graftProbe -->|already-installed| preserve
-  graftProbe -->|blocked / 其他失败| skipGraft[说明原因, 不覆盖冲突内容, 继续不依赖 Graft 的步骤]
-  graftProbe -->|needs-confirmation| graftConsent{展示安装或仅 telemetry 计划后明确同意?}
-  graftConsent -->|否| skipGraft
-  skipGraft --> preserve
-  graftConsent -->|是| installGraft[Python install-graft --yes]
-  installGraft --> graftReady{包/native/telemetry 验证通过?}
-  graftReady -->|否| blockTools[失败如实报告, 不循环安装]
-  graftReady -->|是| preserve{React Bits 已检测到 tier?}
+  skipCli --> preserve
+  repairCli --> preserve{React Bits 已检测到 tier?}
   preserve -->|是| keepTier[保留已检测 tier 和 registry]
   preserve -->|否或不适用| noRb[不询问也不安装 React Bits]
   keepTier --> plan
-  noRb --> plan["用相同平台、根和选项输出 plan --action reset --json"]
-  plan --> wiring{"计划中的 graftWiring？"}
-  wiring -->|planned| targets["逐项核对 sharedOperations 中的宿主目标；空列表表示没有共享写入"]
-  wiring -->|字段省略| confirm
-  wiring -->|not-available| unavailable[查看原因，只考虑不依赖 Graft 的操作]
-  wiring -->|blocked| blockPlan[报告原因，停止执行 reset]
-  targets --> confirm{"其余计划项也已核对，确认 reset --yes？"}
-  unavailable --> confirm
-  confirm -->|否| abort[不执行 reset 或其接线写入]
+  noRb --> plan["用相同范围、最终选项和已有绑定再取 plan --action reset --json；不重复分域退役"]
+  plan --> safeFinal{最终预览仍允许所示目标与效果？}
+  safeFinal -->|否或范围变化| earlyBlock
+  safeFinal -->|是| confirm{"已核对备份并批准最终 reset？有退役效果时须传最终 digest；仅撤回共享启动器时传原绑定"}
+  confirm -->|否| abort[不执行最终 reset；不撤销此前单独确认的退役]
   confirm -->|是| stateCheck[检查所有所选项目状态及安装目标]
   stateCheck --> stateOk{允许写入?}
   stateOk -->|否| stateBlock[逐项目报告, Python 零安装写入]
@@ -63,7 +61,11 @@ flowchart TD
   provider -->|是| providerBlock["阻断: provider=conflict, 人工禁用或移除 plugin 后重跑"]
   provider -->|否或无法检测| identity{legacy Skill 身份冲突?}
   identity -->|是| failClosed[fail-closed: 原目录不动]
-  identity -->|否| installExt[从 stable 强制覆盖全部 19 个 required external Skills]
+  identity -->|否| retirementWrite{本批有明确确认的退役写入？}
+  retirementWrite -->|否| installExt
+  retirementWrite -->|是| retireFirst[先执行退役并保存 retirementResult；受管围栏只做选择性编辑]
+  retireFirst -->|失败或后态未知| stopWithReceipt[停止；保留私有计划、回执与备份]
+  retireFirst -->|已成功| installExt[安装 required external Skills；若失败仍保留之前的退役回执]
   installExt --> migrate[只迁身份匹配的 legacy 目录]
 
   migrate --> writes[同一套 operations 回写]
@@ -84,9 +86,11 @@ flowchart TD
   skipGi --> pAgents{本轮是否重写项目 AGENTS.md?}
   pAgents -->|否| done
   pAgents -->|是且不存在| copyProj[复制模板]
-  pAgents -->|是且已存在| bakProj[备份后覆盖]
+  pAgents -->|本批已退役此围栏| fenceOnly[跳过整文件模板覆盖；保留其余正文]
+  pAgents -->|已存在，允许整文件安装| bakProj[备份后覆盖]
   copyProj --> done[只读复查 SBTD, 汇总覆盖项 / 跳过项 / 备份]
   bakProj --> done
+  fenceOnly --> done
 ```
 
 ## 从未安装 vs 已安装后再 reset
@@ -94,13 +98,13 @@ flowchart TD
 | 对象 | 环境从未装过就直接 reset | 已装过再 reset |
 |---|---|---|
 | 行为本质 | 按 reset 的计划安装；不能用默认 init 的计划代替 | 按已确认的 reset 计划回写 |
-| Agent CLI / npm / Graft | 缺失 Agent 按既有授权修复；Graft另行展示计划并确认 | 已验证则不重装，不自动升级 |
-| 宿主 Graft 接线 | 可用 runtime 且计划包含接线时，可能创建所选宿主的全局 MCP 配置 | 核对预览中的实际宿主路径；`--no-mcp` 不授权接线，hooks 与旧绑定仍有独立确认门 |
-| 项目本地 Graft 资源 | 显式项目根与可用 runtime 对应项目围栏／图／stamp；`--no-mcp` 不等于跳过本地项目资源 | 无可用 runtime 时报告不可用，不以目录已存在推断建图成功 |
+| Agent CLI / npm | 缺失 Agent 按既有授权修复 | 已验证则不重装，不自动升级 |
+| 受管宿主条目 | 不因 reset 预览而删除 | 已证明的退役还须已显示 digest、`--confirm-retirement`、`--yes` 和已有私有 `--retirement-backup-root`；`--no-mcp` 只跳过安装器通用 MCP 菜单，不转发给 Onboard |
+| 历史项目目录 | 不构建、不删除 | 目录存在不证明宿主已接线 |
 | 19 个 required external Skills | 从 stable 事务安装；官方 Ponytail plugin 启用时阻断 | **强制覆盖** 为当前 stable 快照 |
 | bundled Skills | 复制 | **无备份覆盖** 为当前 Onboard 模板 |
 | 全局 `AGENTS.md` | 复制 Codex 目标；omp 侧 `PI_CODING_AGENT_DIR` 非空时写 `<变量目录>/AGENTS.md`（相对值——含开头的 `~`——按进程当前目录解析，`~/x` 会在当前目录建名为 `~` 的目录；目录缺失时创建）；命名 profile（`OMP_PROFILE` 优先于 `PI_PROFILE`）生效时写 `profiles/<名>/agent/AGENTS.md` 并忽略该变量；否则在 `~/.omp` 已存在时另写 `~/.omp/agent/AGENTS.md`（`PI_CONFIG_DIR` 指定替换 `.omp` 的 home 下子目录名，绝对值也拼到 home 下） | **备份后覆盖**；未设变量且无命名 profile 时不创建缺失的 `~/.omp` |
-| 项目 `AGENTS.md` | 仅 Q4 同意时复制 | 同意则备份后覆盖 |
+| 项目 `AGENTS.md` | 仅 Q4 同意时复制 | 计划确认仅退役受管围栏时保留其余正文，不覆盖模板；其他获准的整文件安装才备份后覆盖 |
 | `.gitignore` | 追加缺行 | 行齐全则 skip |
 | task / identity / spec / lessons / handoff / 旧 `.trellis` | 不预建 | **不删除、不重建、不迁移**；异常或旧状态先报告 |
 | React Bits | 不适用则不问 | **保留已检测 tier** |

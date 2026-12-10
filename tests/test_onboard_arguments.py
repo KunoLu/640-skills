@@ -76,8 +76,11 @@ class CommonModeGrammarTests(ParseErrorAssertions):
         self.assertIsNone(args.projects_root)
 
     def test_plan_and_reset_parse_common_options(self) -> None:
-        plan = parse_workflow_args(["plan", "--platform", "omp", "--developer", "a1"])
+        plan = parse_workflow_args(["plan", "--action", "reset", "--platform", "omp", "--developer", "a1"])
         self.assertEqual(plan.mode, "plan")
+        self.assertEqual(plan.action, "reset")
+        self.assert_parse_error(["plan", "--action", "upgrade"])
+        self.assert_parse_error(["plan", "--action", "init", "--action", "reset"])
         reset = parse_workflow_args(["reset", "--yes", "--json"])
         self.assertEqual(reset.mode, "reset")
         self.assertTrue(reset.yes)
@@ -97,6 +100,19 @@ class CommonModeGrammarTests(ParseErrorAssertions):
         self.assert_parse_error(
             ["check-projects", "--projects-root", "/repo/one", "--yes"]
         )
+
+    def test_bound_project_check_requires_a_pair_and_one_complete_project(self) -> None:
+        base = ["check-projects", "--projects-root", "/repo/one"]
+        manifest = ["--migration-manifest", "/private/m.json"]
+        receipt = ["--migration-apply-receipt", "/private/a.json"]
+        parsed = parse_workflow_args(base + manifest + receipt)
+        self.assertEqual((parsed.migration_manifest, parsed.migration_apply_receipt),
+                         (manifest[1], receipt[1]))
+        for args in (base + manifest, base + receipt,
+                     base + manifest + receipt + ["--skip-project-agents"],
+                     ["check-projects", "--projects-root", "/a,/b", *manifest, *receipt]):
+            with self.subTest(args=args):
+                self.assert_parse_error(args)
 
     def test_developer_rejects_non_matching_values(self) -> None:
         self.assert_parse_error(["check", "--developer", "Alice"])
@@ -374,6 +390,25 @@ class MigrationPhaseTests(ParseErrorAssertions):
         )
         self.assertEqual(args.deployment_evidence, "d.json")
 
+    def test_detached_mode_proof_is_verify_only(self) -> None:
+        chain = ["--manifest", "m.json", "--apply-receipt", "a.json", "--deployment-evidence", "d.json"]
+        proof = ["--post-write-attestation", "modes.json"]
+        args = parse_workflow_args(["migration", "--phase", "verify", *chain, *proof])
+        self.assertEqual(args.post_write_attestation, "modes.json")
+        self.assert_parse_error(["migration", "--phase", "cleanup", *chain, "--verification", "v.json", *proof])
+        self.assert_parse_error(["migration", "--phase", "apply", "--manifest", "m.json", *proof])
+
+    def test_historical_retry_evidence_is_repeatable_for_verify_only(self) -> None:
+        chain = ["--manifest", "m.json", "--apply-receipt", "a.json", "--deployment-evidence", "d.json"]
+        previous = ["--previous-deployment-evidence", "retry.json", "--previous-deployment-evidence", "first.json"]
+        args = parse_workflow_args(["migration", "--phase", "verify", *chain, *previous])
+        self.assertEqual(args.previous_deployment_evidence, ["retry.json", "first.json"])
+        self.assert_parse_error(["migration", "--phase", "cleanup", *chain, "--verification", "v.json", *previous])
+        self.assert_parse_error([
+            "init-projects", "--projects-root", "/repo", "--migration-manifest", "m.json",
+            "--migration-apply-receipt", "a.json", "--deployment-evidence-out", "d.json", *previous,
+        ])
+
     def test_verify_phase_requires_full_evidence_chain(self) -> None:
         self.assert_parse_error(
             ["migration", "--phase", "verify", "--manifest", "m.json"]
@@ -414,6 +449,18 @@ class MigrationPhaseTests(ParseErrorAssertions):
         self.assertEqual(args.verification, "v.json")
         self.assertEqual(args.cleanup_receipt, "c.json")
         self.assertEqual(args.confirm_cleanup, "verification-id-value")
+
+    def test_cleanup_transition_confirmation_needs_both_independent_inputs(self) -> None:
+        chain = [
+            "migration", "--phase", "cleanup", "--manifest", "m", "--apply-receipt", "a",
+            "--deployment-evidence", "d", "--verification", "v",
+        ]
+        hop = ["--upgrade-plan", "up", "--upgrade-receipt", "ur"]
+        transition = ["--confirm-cleanup-transition", "transition-id"]
+        self.assert_parse_error([*chain, *hop, *transition])
+        self.assert_parse_error([*chain, "--confirm-cleanup", "verification-id", *transition])
+        args = parse_workflow_args([*chain, *hop, "--confirm-cleanup", "verification-id", *transition])
+        self.assertEqual(args.confirm_cleanup_transition, "transition-id")
 
     def test_cleanup_upgrade_evidence_must_be_a_complete_pair(self) -> None:
         cleanup = [
@@ -478,7 +525,6 @@ class MigrationPhaseTests(ParseErrorAssertions):
             ["--deployment-evidence", "existing.json"],
             ["--verification", "verification.json"],
             ["--confirm-cleanup", "cleanup-id"],
-            ["--graft-hooks"],
             ["--no-routing-approvals"],
         ):
             with self.subTest(extra=extra[0]):
@@ -647,6 +693,17 @@ class RecoveryPhaseTests(ParseErrorAssertions):
         self.assertEqual(full.cleanup_receipt, "c.json")
         self.assertEqual(full.projects_root, "/repo/one")
 
+    def test_recovery_transition_inputs_are_one_group_and_plan_only(self) -> None:
+        chain = [
+            "recovery", "--phase", "plan", "--manifest", "m", "--apply-receipt", "a",
+            "--deployment-evidence", "d", "--cleanup-receipt", "c",
+        ]
+        proof = ["--verification", "v", "--cleanup-upgrade-plan", "up", "--cleanup-upgrade-receipt", "ur"]
+        args = parse_workflow_args([*chain, *proof])
+        self.assertEqual(args.cleanup_upgrade_receipt, "ur")
+        self.assert_parse_error([*chain, *proof[:-2]])
+        self.assert_parse_error(["recovery", "--phase", "apply", "--plan", "p", *proof])
+
     def test_plan_phase_requires_manifest(self) -> None:
         self.assert_parse_error(["recovery", "--phase", "plan"])
 
@@ -752,6 +809,13 @@ class CleanupLegacyPhaseTests(ParseErrorAssertions):
             ["cleanup-legacy", "--phase", "apply", "--plan", "/private/plan.json"]
         )
         self.assertEqual(args.phase, "apply")
+        self.assertIsNone(args.confirm_cleanup)
+
+    def test_rollback_leaves_missing_confirmation_to_runtime_gate(self) -> None:
+        base = ["cleanup-legacy", "--phase", "rollback", "--plan", "/private/plan.json"]
+        self.assert_parse_error(base)
+        args = parse_workflow_args(base + ["--cleanup-receipt", "/private/receipt.json", "--json"])
+        self.assertEqual(args.phase, "rollback")
         self.assertIsNone(args.confirm_cleanup)
 
     def test_plan_rejects_execution_confirmation(self) -> None:

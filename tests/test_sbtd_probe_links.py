@@ -45,14 +45,6 @@ SCHEMA = json.loads(
     (ROOT / "sbtd-workflow-onboard" / "upgrade.schema.json").read_text(encoding="utf-8")
 )
 
-# Fixed protocol fixture standing in for the currently pinned runtime;
-# the probe compares the mock server version against GRAFT_PINNED_VERSION,
-# so this constant must track the pin.
-PINNED_TOOLS = [
-    "graft_check_freshness", "graft_file_api", "graft_find_all",
-    "graft_find_code", "graft_repo_map", "graft_trace_calls",
-]
-GRAFT_VERSION = "0.29.0"
 HOST_ID = "codex-account"
 
 
@@ -85,7 +77,6 @@ def _runtime(base: Path) -> dict[str, str]:
 def _package(base: Path) -> Path:
     root = base / "package"
     (root / "scripts").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(SCRIPTS / "sbtd_graft_entry.py", root / "scripts" / "sbtd_graft_entry.py")
     return root
 
 
@@ -131,6 +122,7 @@ def _sealed_plan(vault: Path, scope: dict, resources: list[dict]) -> dict:
         "resources": resources,
         "domains": [],
         "blocked_resources": [],
+        "graftRetirement": hosts.plan_retirement(scope, vault, evidence=[])["disclosure"],
     }
     return {"schema_version": 1, "plan_id": _digest(payload), "payload": payload}
 
@@ -184,6 +176,7 @@ def _tree_bytes(root: Path) -> dict[str, bytes]:
 class _Stdin:
     def __init__(self, proc: "_Proc") -> None:
         self._proc = proc
+        self.closed = False
 
     def write(self, data: bytes) -> int:
         for line in data.splitlines():
@@ -195,18 +188,20 @@ class _Stdin:
         return None
 
     def close(self) -> None:
+        self.closed = True
         self._proc._close()
 
 
 class _Stdout:
     def __init__(self, proc: "_Proc") -> None:
         self._proc = proc
+        self.closed = False
 
     def readline(self) -> bytes:
         return self._proc._next_line()
 
     def close(self) -> None:
-        return None
+        self.closed = True
 
 
 class _Proc:
@@ -219,6 +214,7 @@ class _Proc:
         self._pending: list[bytes] = []
         self._closed = False
         self.returncode: int | None = None
+        self.reaped = False
         self.stdin = _Stdin(self)
         self.stdout = _Stdout(self)
         self.requests: list[dict] = []
@@ -228,8 +224,9 @@ class _Proc:
         response = self._handler(request)
         if response is None:
             return
+        line = response if isinstance(response, bytes) else json.dumps(response).encode("utf-8")
         with self._condition:
-            self._pending.append((json.dumps(response) + "\n").encode("utf-8"))
+            self._pending.append(line + b"\n")
             self._condition.notify_all()
 
     def _close(self) -> None:
@@ -252,6 +249,7 @@ class _Proc:
             if self.returncode is None:
                 self.returncode = self._exit_code
                 self._condition.notify_all()
+            self.reaped = True
             return self.returncode
 
     def terminate(self) -> None:
@@ -269,29 +267,8 @@ class _Rig:
         self.expected_skills = list(expected_skills)
         self.extra_roots: list[str] = []
         self.spawns: list[list[str]] = []
-
-    def _mcp_handler(self, request: dict):
-        method = request.get("method")
-        request_id = request.get("id")
-        if request_id is None:
-            return None
-        if method == "initialize":
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "serverInfo": {"name": "graft", "version": GRAFT_VERSION},
-                },
-            }
-        if method == "tools/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {"tools": [{"name": name} for name in PINNED_TOOLS]},
-            }
-        return None
+        self.omp_agent: Path | None = None
+        self.omp_commands_skills: list[str] | None = None
 
     def _codex_handler(self, request: dict):
         method = request.get("method")
@@ -302,23 +279,6 @@ class _Rig:
             return {"jsonrpc": "2.0", "id": request_id, "result": {"codexHome": "/fixture"}}
         if method == "thread/start":
             return {"jsonrpc": "2.0", "id": request_id, "result": {"thread": {"id": "t-1"}}}
-        if method == "config/mcpServer/reload":
-            return {"jsonrpc": "2.0", "id": request_id, "result": {}}
-        if method == "mcpServerStatus/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {
-                    "data": [
-                        {
-                            "name": "sbtd-graft",
-                            "runtimeStatus": "connected",
-                            "tools": {name: {} for name in PINNED_TOOLS},
-                            "serverInfo": {"name": "graft", "version": GRAFT_VERSION},
-                        }
-                    ]
-                },
-            }
         if method == "skills/extraRoots/set":
             self.extra_roots = list(request["params"]["extraRoots"])
             return {"jsonrpc": "2.0", "id": request_id, "result": {}}
@@ -349,35 +309,31 @@ class _Rig:
         }
         if rtype == "negotiate_protocol":
             return {**envelope, "data": {}}
-        if rtype == "get_state":
-            return {
-                **envelope,
-                "data": {
-                    "systemPrompt": ["probe fixture prompt"],
-                    "dumpTools": [
-                        {
-                            "name": f"mcp__sbtd_graft_{name}",
-                            "description": f"pinned graft tool {name}",
-                            "parameters": {"type": "object", "properties": {}},
-                        }
-                        for name in PINNED_TOOLS
-                    ],
-                },
-            }
         if rtype == "get_available_commands":
+            assert self.omp_agent is not None
+            active = self.omp_agent / "skills"
+            self.omp_commands_skills = sorted(
+                child.name
+                for child in active.iterdir()
+                if child.is_dir() and (child / "SKILL.md").is_file()
+            ) if active.is_dir() else []
             return {
                 **envelope,
-                "data": [{"name": f"skill:{name}"} for name in self.expected_skills],
+                "data": {"commands": [
+                    {"name": f"skill:{name}", "source": "skill"}
+                    for name in self.omp_commands_skills
+                ]},
             }
         return None
 
     def _spawn(self, argv, *, env, cwd):
         self.spawns.append(list(argv))
-        if "app-server" in argv:
+        if argv[1:] == ["app-server", "--listen", "stdio://"]:
             return _Proc(self._codex_handler)
-        if "--mode" in argv:
+        if argv[1:] == ["--mode", "rpc", "--no-ui", "--no-extensions", "--no-rules"]:
+            self.omp_agent = Path(env["PI_CODING_AGENT_DIR"])
             return _Proc(self._omp_handler)
-        return _Proc(self._mcp_handler)
+        raise AssertionError(f"unexpected probe spawn: {argv!r}")
 
     def install(self) -> "_Rig":
         self.testcase.addCleanup(self._restore)
@@ -432,6 +388,509 @@ class _LinksCase(unittest.TestCase):
 
     def prepare(self, plan_id: str, root: Path, link: Path, physical: Path) -> dict:
         return _prepare(plan_id, root, link, physical)
+
+
+class IsolatedProbeProtocolTests(_LinksCase):
+    def _scope(self):
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _codex_host(self.base, _runtime(self.base), root, project)
+        return {"hosts": [host], "skills_roots": [str(root)]}
+
+    def test_codex_reply_id_requires_exact_json_category_and_value(self) -> None:
+        scope = self._scope()
+        rig = _Rig(self, ["alpha"]).install()
+        original = rig._codex_handler
+        for token, expected in (
+            (b"1.0", "pass"), (b"1e0", "pass"), (b"true", "fail"),
+            (b'"1"', "fail"), (b"1.0000000000000000001", "fail"),
+        ):
+            with self.subTest(id=token):
+                def reply(request):
+                    if request["method"] == "initialize":
+                        return b'{"id":' + token + b',"result":{"codexHome":"/fixture"}}'
+                    return original(request)
+
+                with (
+                    mock.patch.object(rig, "_codex_handler", side_effect=reply),
+                    mock.patch.object(hosts, "_HOST_TIMEOUT", 0.2),
+                ):
+                    (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if expected == "fail":
+                    self.assertEqual(entry["host"]["checks"]["protocol"]["reason"], "host-response-timeout")
+
+    def test_codex_result_with_even_null_error_cannot_supply_evidence(self) -> None:
+        scope = self._scope()
+        rig = _Rig(self, ["alpha"]).install()
+        original = rig._codex_handler
+        for error in (None, {"code": -32601, "message": "method not found"}):
+            with self.subTest(error=error):
+                def reply(request):
+                    result = original(request)
+                    if request["method"] == "initialize":
+                        result["error"] = error
+                    return result
+
+                with mock.patch.object(rig, "_codex_handler", side_effect=reply):
+                    (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], "fail")
+                self.assertEqual(entry["host"]["checks"]["protocol"], {
+                    "status": "failed", "reason": "protocol-evidence-invalid",
+                })
+
+
+    def test_only_parsed_selected_registrations_block_host_probe(self) -> None:
+        scope = self._scope()
+        host = scope["hosts"][0]
+        config = Path(host["config"])
+        config.parent.mkdir(parents=True)
+        harmless = (
+            b'# sbtd-graft used to be registered here\nmodel = "mention sbtd_graft_entry.py"\n'
+            b'[mcp_servers.sbtd-graft-docs]\nurl = "https://example.invalid/mcp"\n'
+        )
+        config.write_bytes(harmless)
+        unselected = self.base / "unselected" / ".codex" / "config.toml"
+        unselected.parent.mkdir(parents=True)
+        retired = b'[mcp_servers.other]\ncommand = "python"\nargs = ["/old/sbtd_graft_entry.py"]\n'
+        unselected.write_bytes(retired)
+        rig = _Rig(self, ["alpha"]).install()
+        with mock.patch.object(hosts, "read_file", wraps=hosts.read_file) as read:
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "pass")
+        self.assertEqual(len(rig.host_spawns()), 1)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [config])
+        self.assertEqual(config.read_bytes(), harmless)
+        self.assertEqual(unselected.read_bytes(), retired)
+
+        config.write_bytes(retired)
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        self.assertEqual(len(rig.host_spawns()), 1)
+        self.assertEqual(config.read_bytes(), retired)
+
+    def test_probe_accepts_harmless_graft_named_parent_directories(self) -> None:
+        scope = self._scope()
+        host = scope["hosts"][0]
+        parent = self.base / "sbtd-graft-removal" / "graft"
+        host["executable"] = str(parent / "codex")
+        config = Path(host["config"])
+        config.parent.mkdir(parents=True)
+        data = str(parent / "sbtd_graft_entry.py")
+        graft = (
+            "[mcp_servers.unrelated]\n"
+            f"command = {json.dumps(str(parent / 'unrelated'))}\n"
+            "[mcp_servers.filesystem]\n"
+            'command = "npx"\n'
+            f"args = {json.dumps(['-y', '@modelcontextprotocol/server-filesystem', str(parent)])}\n"
+        )
+        absolute_script = (
+            "[mcp_servers.script]\n"
+            'command = "python"\n'
+            f"args = {json.dumps([str(parent / 'server.py'), data])}\n"
+        )
+        # Historical global registration: relative script, no registration cwd.
+        unbased = (
+            "[mcp_servers.script]\n"
+            'command = "python"\n'
+            f"args = {json.dumps(['server.py', data])}\n"
+        )
+        proven_cwd = self.base / "proven-registration-cwd"
+        proven_cwd.mkdir()
+        proven = unbased + f"cwd = {json.dumps(str(proven_cwd))}\n"
+        rig = _Rig(self, ["alpha"]).install()
+        calls = 0
+        for label, body, expected in (
+            ("absolute-script", graft + absolute_script, "pass"),
+            ("explicit-cwd", graft + proven, "pass"),
+            ("unbased-relative", graft + unbased, "fail"),
+        ):
+            with self.subTest(label=label):
+                raw = body.encode()
+                config.write_bytes(raw)
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if expected == "fail":
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                else:
+                    calls += 1
+                self.assertEqual(len(rig.host_spawns()), calls)
+                self.assertEqual(config.read_bytes(), raw)
+
+    def test_probe_allows_literal_hook_messages_but_not_a_chained_launcher(self) -> None:
+        scope = self._scope()
+        hooks = Path(scope["hosts"][0]["config"]).with_name("hooks.json")
+        hooks.parent.mkdir(parents=True)
+        text = 'echo "graft (obsolete); sbtd_graft_entry.py is not a command here"'
+        launcher = self.base / "inert" / "sbtd_graft_entry.py"
+        rig = _Rig(self, ["alpha"]).install()
+        calls = 0
+        for command, expected in (
+            (text, "pass"),
+            ('echo graft ";"', "pass"),
+            ("printf '%s' 'graft $(literal) `text`'" if os.name != "nt" else 'echo graft "&"', "pass"),
+            (r'echo "graft \"quoted\""' if os.name != "nt" else 'echo "graft (quoted)"', "pass"),
+            (f'echo "{launcher}" {"&" if os.name == "nt" else ";"} echo ready', "pass"),
+            (f'pwsh -Command "Write-Output \'{launcher}\'"', "pass"),
+            (f'python "{self.base / "ordinary.py"}" "{self.base / "graft"}"', "pass"),
+            (f'python ordinary.py "{self.base / "graft"}"', "fail"),
+            (f'{text} {"&" if os.name == "nt" else ";"} "{launcher}"', "fail"),
+            (f'pwsh -Command "python \'{launcher}\'"', "fail"),
+        ):
+            with self.subTest(command=command):
+                raw = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{
+                    "type": "command", "command": command,
+                }]}]}})
+                hooks.write_bytes(raw)
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if expected == "fail":
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                else:
+                    calls += 1
+                self.assertEqual(len(rig.host_spawns()), calls)
+                self.assertEqual(hooks.read_bytes(), raw)
+
+        project = Path(scope["hosts"][0]["project_roots"][0])
+        local_hooks = project / ".codex" / "hooks.json"
+        local_hooks.parent.mkdir(parents=True)
+        harmless = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{
+            "type": "command", "command": text,
+        }]}]}})
+        hooks.write_bytes(harmless)
+        command = f'python ordinary.py "{self.base / "graft"}"'
+        raw = canonical_json_bytes({"hooks": {"SessionStart": [{"hooks": [{
+            "type": "command", "command": command,
+        }]}]}})
+        local_hooks.write_bytes(raw)
+        with self.subTest(command="project-local-hook-root"):
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+            self.assertEqual(entry["status"], "pass", entry)
+            self.assertEqual(len(rig.host_spawns()), calls + 1)
+            self.assertEqual(hooks.read_bytes(), harmless)
+            self.assertEqual(local_hooks.read_bytes(), raw)
+
+    def test_probe_refuses_released_python_mcp_only_when_enabled(self) -> None:
+        scope = self._scope()
+        config = Path(scope["hosts"][0]["config"])
+        config.parent.mkdir(parents=True)
+        launcher = self.base / "skills/sbtd-workflow-onboard/scripts/sbtd_graft_entry.py"
+        interpreter = self.base / ("python3.13t.exe" if os.name == "nt" else "python3.13t")
+        args = ["-E", "-s", str(launcher), "mcp", "--node", str(self.base / "node"), "--entry", str(self.base / "cli.js")]
+        command = f'[mcp_servers.sbtd-graft]\ncommand = {json.dumps(str(interpreter))}\nargs = {json.dumps(args)}\n'
+        release_env = '\n[mcp_servers.sbtd-graft.env]\nDO_NOT_TRACK = "1"\nDNT = "1"\n'
+        rig = _Rig(self, ["alpha"]).install()
+        for enabled, expected in ((False, "pass"), (True, "fail")):
+            with self.subTest(enabled=enabled):
+                # A producer record does not set enabled; test the default on the active case.
+                switch = "" if enabled else "enabled = false\n"
+                raw = (command + switch + release_env).encode()
+                config.write_bytes(raw)
+                (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if enabled:
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                self.assertEqual(len(rig.spawns), 1)
+                self.assertEqual(config.read_bytes(), raw)
+
+    def test_omp_probe_reuses_identical_skills_without_overwriting_conflicts(self) -> None:
+        primary = self.base / "skills"
+        duplicate = self.base / "second-skills"
+        first = _write_skill(primary, "alpha")
+        second = _write_skill(duplicate, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), primary, project)
+        host["skills_roots"].append(str(duplicate))
+        scope = {"hosts": [host], "skills_roots": host["skills_roots"]}
+        rig = _Rig(self, ["alpha"]).install()
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "pass", entry)
+        self.assertEqual(entry["host"]["checks"]["skills"]["skills"], ["alpha"])
+
+        (second / "reference.txt").write_bytes(b"different payload")
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "fail", entry)
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "state-conflict")
+        self.assertEqual(len(rig.host_spawns()), 1)
+        self.assertEqual((first / "reference.txt").read_text(), "alpha payload\n")
+        self.assertEqual((second / "reference.txt").read_bytes(), b"different payload")
+
+
+    def test_omp_probe_refuses_selected_native_and_claude_project_registrations(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        document = {"mcpServers": {"renamed": {
+            "command": "python", "args": [str(self.base / "sbtd_graft_entry.py")],
+        }}}
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        second = self.base / "second-project"
+        second.mkdir()
+        host["project_roots"].append(str(second))
+        rig = _Rig(self, ["alpha"]).install()
+        for relative in ("mcp.json", ".mcp.json", ".omp/mcp.json", ".omp/.mcp.json",
+                         ".claude/.mcp.json", ".claude/mcp.json", ".cursor/mcp.json"):
+            with self.subTest(source=relative):
+                config = second / relative
+                config.parent.mkdir(exist_ok=True)
+                config.write_text(json.dumps(document), encoding="utf-8")
+                (entry,) = hosts.verify_hosts({"hosts": [host], "skills_roots": [str(root)]}, probe=True)["hosts"]
+                self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                self.assertEqual(rig.spawns, [])
+                self.assertEqual(json.loads(config.read_text(encoding="utf-8")), document)
+                config.unlink()
+
+    def test_omp_probe_honors_inherited_transport_and_enablement_under_absolute_override(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        home = Path(host["config_home"]).parent
+        agent = home / "custom-agent"
+        agent.mkdir(parents=True)
+        host.update(config_home=str(agent), config=str(agent / "mcp.json"))
+        scope = {"hosts": [host], "skills_roots": [str(root)]}
+        (agent / "config.yml").write_text("enabledProviders: [codex]\n", encoding="utf-8")
+        inherited = home / ".codex" / "config.toml"
+        inherited.parent.mkdir()
+        env = {"HOME": str(home), "USERPROFILE": str(home), "PI_CODING_AGENT_DIR": str(agent)}
+        for name in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+            if name in os.environ:
+                env[name] = os.environ[name]
+        rig = _Rig(self, ["alpha"]).install()
+        launches = 0
+        common = '[mcp_servers.renamed]\ncommand = "python"\nargs = ["sbtd_graft_entry.py"]\n'
+        for transport, active, expected in (
+            ('type = "http"\n', {}, "fail"),
+            ('url = "https://example.invalid/mcp"\n', {}, "pass"),
+            ('enabled = false\n', {}, "pass"),
+            ('enabled = false\n', {"enabledServers": ["renamed"]}, "fail"),
+            ("", {"disabledServers": ["renamed"]}, "pass"),
+        ):
+            with self.subTest(transport=transport, active=active):
+                raw = (common + transport).encode()
+                inherited.write_bytes(raw)
+                config = Path(host["config"])
+                config.write_bytes(canonical_json_bytes(active))
+                with mock.patch.dict(os.environ, env, clear=True):
+                    (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                self.assertEqual(entry["status"], expected, entry)
+                if expected == "fail":
+                    self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+                else:
+                    launches += 1
+                self.assertEqual(len(rig.spawns), launches)
+                self.assertEqual(inherited.read_bytes(), raw)
+                self.assertEqual(config.read_bytes(), canonical_json_bytes(active))
+
+    def test_omp_probe_checks_alternate_registration_only_in_selected_agent(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        unselected = Path(host["config"]).with_name(".mcp.json")
+        selected = Path(host["config_home"]) / "profiles" / "selected" / "agent" / ".mcp.json"
+        host["config"] = str(selected.with_name("mcp.json"))
+        scope = {"hosts": [host], "skills_roots": [str(root)]}
+        document = b'{"mcpServers":{"renamed":{"command":"graft"}}}'
+        unselected.parent.mkdir(parents=True)
+        unselected.write_bytes(document)
+        rig = _Rig(self, ["alpha"]).install()
+
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "pass", entry)
+        self.assertEqual(len(rig.spawns), 1)
+
+        selected.parent.mkdir(parents=True)
+        selected.write_bytes(document)
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "fail", entry)
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        self.assertEqual(len(rig.spawns), 1)
+        self.assertEqual(selected.read_bytes(), document)
+        self.assertEqual(unselected.read_bytes(), document)
+
+    def test_omp_probe_observes_only_effective_claude_sources(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        scope = {"hosts": [host], "skills_roots": [str(root)]}
+        settings = Path(host["config"]).with_name("config.yml")
+        settings.parent.mkdir(parents=True)
+        settings.write_text("enabledProviders: [claude]\n", encoding="utf-8")
+        home = Path(host["config_home"]).parent
+        primary = home / ".claude.json"
+        safe = b'{"mcpServers":{"sbtd-graft-docs":{"type":"http","url":"https://example.invalid/mcp"}}}'
+        obsolete = b'{"mcpServers":{"renamed":{"command":"graft"}}}'
+        primary.write_bytes(safe)
+        user_fallback = home / ".claude" / "mcp.json"
+        user_fallback.parent.mkdir()
+        user_fallback.write_bytes(obsolete)
+        project_primary = project / ".claude" / ".mcp.json"
+        project_primary.parent.mkdir()
+        project_primary.write_bytes(safe)
+        project_fallback = project_primary.with_name("mcp.json")
+        project_fallback.write_bytes(obsolete)
+        rig = _Rig(self, ["alpha"]).install()
+
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "pass", entry)
+        project_primary.unlink()
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        project_primary.write_bytes(safe)
+        primary.write_bytes(b"{}")
+        (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        self.assertEqual(len(rig.spawns), 1)
+        self.assertEqual(project_fallback.read_bytes(), obsolete)
+        self.assertEqual(user_fallback.read_bytes(), obsolete)
+
+    def test_relative_claude_override_cannot_hide_enabled_user_cursor(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        scope = {"hosts": [host], "skills_roots": [str(root)]}
+        settings = Path(host["config"]).with_name("config.yml")
+        settings.parent.mkdir(parents=True)
+        settings.write_text("enabledProviders: [cursor]\n", encoding="utf-8")
+        project_settings = project / ".omp" / "config.yml"
+        project_settings.parent.mkdir()
+        project_settings.write_text("enabledProviders: []\n", encoding="utf-8")
+        home = Path(host["config_home"]).parent
+        cursor = home / ".cursor" / "mcp.json"
+        cursor.parent.mkdir()
+        raw = canonical_json_bytes({"mcpServers": {"retained": {
+            "command": "python", "args": [str(self.base / "sbtd_graft_entry.py")],
+        }}})
+        cursor.write_bytes(raw)
+        env = {"HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": ".config-claude"}
+        rig = _Rig(self, ["alpha"]).install()
+        with mock.patch.dict(os.environ, env, clear=True):
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "unsafe-registered-server")
+        self.assertEqual(rig.spawns, [])
+        self.assertEqual(cursor.read_bytes(), raw)
+
+    def test_omp_non_skill_command_cannot_supply_skill_evidence(self) -> None:
+        root = self.base / "skills"
+        _write_skill(root, "alpha")
+        project = self.base / "project"
+        project.mkdir()
+        host = _omp_host(self.base, _runtime(self.base), root, project)
+        rig = _Rig(self, ["alpha"]).install()
+        respond = rig._omp_handler
+
+        def reply(request):
+            response = respond(request)
+            if request["type"] == "get_available_commands":
+                response["data"]["commands"] = [{"name": "skill:alpha", "source": "file"}]
+            return response
+
+        with mock.patch.object(rig, "_omp_handler", side_effect=reply):
+            (entry,) = hosts.verify_hosts({"hosts": [host], "skills_roots": [str(root)]}, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "fail", entry)
+        self.assertEqual(entry["host"]["checks"]["skills"], {
+            "status": "failed", "skills": [], "expected": ["alpha"], "reason": "skills-evidence-mismatch",
+        })
+
+
+
+    def test_codex_failure_envelope_cannot_supply_result_evidence(self) -> None:
+        scope = self._scope()
+        rig = _Rig(self, ["alpha"]).install()
+        original = rig._codex_handler
+
+        def reply(request):
+            result = original(request)
+            if request["method"] == "initialize":
+                result["success"] = False
+            return result
+
+        with mock.patch.object(rig, "_codex_handler", side_effect=reply):
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual(entry["status"], "fail")
+        self.assertEqual(entry["host"]["checks"]["protocol"], {
+            "status": "failed", "reason": "host-request-refused",
+        })
+
+    def test_codex_method_not_found_reports_unsupported_without_claiming_skills(self) -> None:
+        scope = self._scope()
+        rig = _Rig(self, ["alpha"]).install()
+        original = rig._codex_handler
+
+        def reply(request):
+            if request["method"] == "skills/extraRoots/set":
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {
+                    "code": -32601, "message": "method not found",
+                }}
+            return original(request)
+
+        with mock.patch.object(rig, "_codex_handler", side_effect=reply):
+            (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+        self.assertEqual((entry["status"], entry["host"]["status"]), ("unsupported", "unsupported"))
+        checks = entry["host"]["checks"]
+        self.assertEqual(checks["protocol"], {"status": "unsupported", "reason": "host-method-unsupported"})
+        self.assertEqual(checks["skills"]["skills"], [])
+
+    def test_codex_load_errors_cannot_hide_behind_enabled_skills(self) -> None:
+        scope = self._scope()
+        rig = _Rig(self, ["alpha"]).install()
+        original = rig._codex_handler
+        for selected in (False, True):
+            with self.subTest(selected=selected):
+                def reply(request):
+                    result = original(request)
+                    if request["method"] == "skills/list":
+                        (row,) = result["result"]["data"]
+                        (skill,) = row["skills"]
+                        path = skill["path"] if selected else str(self.base / "unselected" / "SKILL.md")
+                        row["errors"] = [{"path": path, "message": "Skill could not be loaded"}]
+                    return result
+
+                with mock.patch.object(rig, "_codex_handler", side_effect=reply):
+                    (entry,) = hosts.verify_hosts(scope, probe=True)["hosts"]
+                checks = entry["host"]["checks"]
+                self.assertEqual(checks["protocol"]["status"], "verified")
+                self.assertEqual(entry["status"], "fail" if selected else "pass")
+                self.assertEqual(checks["skills"]["status"], "failed" if selected else "verified")
+                if selected:
+                    self.assertEqual(checks["host_load"]["reason"], "skills-evidence-mismatch")
+
+    def test_stalled_real_host_pipes_time_out_and_are_reaped(self) -> None:
+        for stall_write in (False, True):
+            with self.subTest(stall_write=stall_write), mock.patch.object(hosts, "_HOST_SHUTDOWN", 0.5):
+                command = (
+                    "import sys, time\n"
+                    + ("" if stall_write else "sys.stdin.buffer.readline()\n")
+                    + "time.sleep(2)\n"
+                )
+                with subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", command],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    cwd=self.base,
+                ) as proc:
+                    rpc = hosts._JsonLines(proc, 0.15)
+                    try:
+                        params = {"payload": "x" * (2 * 1024 * 1024)} if stall_write else {}
+                        with self.assertRaises(hosts._ProbeError) as caught:
+                            rpc.call("initialize", params)
+                        self.assertEqual(caught.exception.reason, "host-response-timeout")
+                    finally:
+                        rpc.close()
+                    self.assertIsNotNone(proc.poll())
+                    self.assertTrue(proc.stdin.closed)
+                    self.assertTrue(proc.stdout.closed)
 
 
 # ---------------------------------------------------------------------------
@@ -1167,10 +1626,6 @@ class VerifyHostsProbeLinkTests(_LinksCase):
     def _aligned_scope(self, platform: str = "codex"):
         runtime, package = _runtime(self.base), _package(self.base)
         root, link, physical, _alpha = self.linked_fixture()
-        # The installed Onboard copy used for launcher bindings.
-        onboard = root / "sbtd-workflow-onboard" / "scripts"
-        onboard.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(SCRIPTS / "sbtd_graft_entry.py", onboard / "sbtd_graft_entry.py")
         project = self.base / "project"
         project.mkdir()
         if platform == "codex":
@@ -1178,30 +1633,31 @@ class VerifyHostsProbeLinkTests(_LinksCase):
         else:
             host = _omp_host(self.base, runtime, root, project)
         scope = {"hosts": [host], "skills_roots": [str(root)]}
-        resource = hosts.build_host_resources(scope, package_root=package)[0]
-        config = Path(host["config"])
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_bytes(hosts.render_resource(resource))
         return scope, package, root, link, physical, host
 
     def test_authorized_probe_passes_with_full_link_evidence(self) -> None:
         scope, package, root, link, physical, host = self._aligned_scope()
         document = self.prepare("1" * 64, root, link, physical)
         rig = _Rig(self, ["alpha", "linked-skill"]).install()
-        result = hosts.verify_hosts(
-            scope,
-            package_root=package,
-            probe=True,
-            link_authorizations=[
-                {
-                    "authorization_id": document["authorization_id"],
-                    "payload": probe_links.validate_link_authorization(
-                        document, plan_id="1" * 64,
-                        hosts=[{"id": HOST_ID, "skills_roots": [str(root)]}],
-                    ),
-                }
-            ],
-        )
+        scratch = self.base / "scratch"
+        scratch.mkdir()
+        alias = self.base / "temp-alias"
+        alias.symlink_to(scratch, target_is_directory=True)
+        with mock.patch.object(tempfile, "tempdir", str(alias)):
+            result = hosts.verify_hosts(
+                scope,
+                package_root=package,
+                probe=True,
+                link_authorizations=[
+                    {
+                        "authorization_id": document["authorization_id"],
+                        "payload": probe_links.validate_link_authorization(
+                            document, plan_id="1" * 64,
+                            hosts=[{"id": HOST_ID, "skills_roots": [str(root)]}],
+                        ),
+                    }
+                ],
+            )
         entry = result["hosts"][0]
         self.assertEqual(entry["status"], "pass", entry)
         skills = entry["host"]["checks"]["skills"]
@@ -1217,9 +1673,14 @@ class VerifyHostsProbeLinkTests(_LinksCase):
         )
         self.assertTrue(rig.host_spawns(), "the isolated host probe never ran")
         self.assertTrue(link.is_symlink())
+        self.assertEqual(list(scratch.iterdir()), [], "probe left temporary copies")
 
     def test_authorized_probe_passes_for_omp_host(self) -> None:
         scope, package, root, link, physical, host = self._aligned_scope("omp")
+        nested = physical / "notes"
+        nested.mkdir()
+        (nested / "guide.txt").write_bytes(b"authorized fixture payload\n")
+        (nested / "empty").mkdir()
         document = probe_links.prepare_link_authorization(
             plan_id="1" * 64,
             hosts=[{"id": "omp-account", "skills_roots": [str(root)]}],
@@ -1227,26 +1688,62 @@ class VerifyHostsProbeLinkTests(_LinksCase):
             skill_path=str(link),
             target_path=str(physical),
         )
-        rig = _Rig(self, ["alpha", "linked-skill"]).install()
-        result = hosts.verify_hosts(
-            scope,
-            package_root=package,
-            probe=True,
-            link_authorizations=[
-                {
-                    "authorization_id": document["authorization_id"],
-                    "payload": probe_links.validate_link_authorization(
-                        document, plan_id="1" * 64,
-                        hosts=[{"id": "omp-account", "skills_roots": [str(root)]}],
-                    ),
-                }
-            ],
+        project = Path(host["project_roots"][0])
+        decoy = _write_skill(project / ".omp" / "skills", "linked-skill")
+        (decoy / "reference.txt").write_bytes(b"unselected project payload\n")
+        (project / ".omp" / "config.yml").write_text(
+            "mcp:\n  enableProjectConfig: true\n", encoding="utf-8",
         )
+        expected_tree = _tree_bytes(physical)
+        rig = _Rig(self, ["alpha", "linked-skill"]).install()
+
+        def private_spawn(argv, *, env, cwd):
+            agent = Path(env["PI_CODING_AGENT_DIR"])
+            fixture = agent.parent
+            self.assertEqual(Path(cwd), fixture)
+            self.assertEqual(Path(env["HOME"]), fixture / "home")
+            self.assertEqual(env["USERPROFILE"], env["HOME"])
+            self.assertEqual(Path(env["TMPDIR"]), fixture)
+            self.assertEqual(Path(env["GIT_CEILING_DIRECTORIES"]), fixture.parent)
+            self.assertTrue((fixture / ".git").is_dir())
+            self.assertFalse((fixture / ".omp").exists())
+            self.assertFalse((agent / "mcp.json").exists())
+            copy = agent / "skills" / "linked-skill"
+            self.assertFalse(copy.is_symlink())
+            self.assertEqual(_tree_bytes(copy), expected_tree)
+            if os.name == "nt":
+                from tests.test_sbtd_retirement import native_file_acl
+
+                projected = fixture / "skills-roots"
+                self.assertEqual(_tree_bytes(projected / "0" / "linked-skill"), expected_tree)
+                self.assertTrue((copy / "notes" / "empty").is_dir())
+                active = agent / "skills"
+                for path in (agent, projected, *projected.rglob("*"), active, *active.rglob("*")):
+                    sddl = native_file_acl(path)
+                    owner = sddl.split("G:", 1)[0].removeprefix("O:")
+                    dacl = sddl.split("D:", 1)[1]
+                    self.assertTrue(dacl.startswith("P"), path)
+                    self.assertEqual(dacl.count("("), 1, path)
+                    self.assertIn(f";;;{owner})", dacl)
+            return rig._spawn(argv, env=env, cwd=cwd)
+
+        with (
+            mock.patch.dict(os.environ, {"HOME": str(self.base), "USERPROFILE": str(self.base)}, clear=True),
+            mock.patch.object(tempfile, "tempdir", str(project)),
+            mock.patch.object(hosts, "_spawn", side_effect=private_spawn),
+        ):
+            result = hosts.verify_hosts(
+                scope, package_root=package, probe=True, link_authorizations=[_entry(document)],
+            )
         entry = result["hosts"][0]
         self.assertEqual(entry["status"], "pass", entry)
         skills = entry["host"]["checks"]["skills"]
         self.assertEqual(skills["status"], "verified", skills)
         self.assertEqual(skills["link_authorizations"][0]["status"], "materialized")
+        self.assertEqual(rig.omp_commands_skills, ["alpha", "linked-skill"])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(_tree_bytes(physical), expected_tree)
+        self.assertEqual((decoy / "reference.txt").read_bytes(), b"unselected project payload\n")
 
     def test_unauthorized_link_fails_before_any_host_spawn(self) -> None:
         scope, package, root, link, physical, _host = self._aligned_scope()
@@ -1284,6 +1781,100 @@ class VerifyHostsProbeLinkTests(_LinksCase):
         self.assertEqual(load["reason"], "unsafe-path")
         self.assertEqual(rig.host_spawns(), [])
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows probe DACLs")
+    def test_windows_omp_probe_refuses_unproved_directories_and_file_dacl_before_writes(self) -> None:
+        import ctypes
+
+        import sbtd_migration_files as files
+        import sbtd_retirement_permissions as windows
+
+        scope, package, root, link, physical, host = self._aligned_scope("omp")
+        notes = physical / "notes"
+        notes.mkdir()
+        (notes / "guide.txt").write_bytes(b"isolated fixture payload\n" * 4)
+        before = _tree_bytes(physical)
+        document = _prepare("1" * 64, root, link, physical, host["id"])
+        scratch = self.base / "scratch"
+        scratch.mkdir()
+        rig = _Rig(self, ["alpha", "linked-skill"]).install()
+        api = files._win32()
+        read_acl = api.GetSecurityInfo
+        final_name = windows._win32().FinalName
+        create_file = files._create_private_windows_file
+        chunk = 32
+
+        for phase, proof, already_written in (
+            ("skills-roots/0", "notes", 0),
+            ("agent/skills", "agent", 0),
+            ("agent/skills", "skills", 0),
+            ("agent/skills", "notes", 0),
+            ("agent/skills", "file", 0),
+            ("agent/skills", "file", chunk),
+        ):
+            with self.subTest(phase=phase, proof=proof, already_written=already_written):
+                relative = Path(phase) / "linked-skill" / "notes" / "guide.txt"
+                candidate = None
+                refusals: list[int] = []
+                sizes: list[int] = []
+
+                @contextlib.contextmanager
+                def observe_writer(path):
+                    nonlocal candidate
+                    with create_file(path) as (handle, fd):
+                        if path.parts[-len(relative.parts):] != relative.parts:
+                            yield handle, fd
+                            return
+                        fixture = path.parents[len(relative.parts) - 1]
+                        self.assertEqual(fixture.parent.parent, scratch)
+                        witness = {
+                            "agent": fixture / "agent",
+                            "skills": fixture / "agent" / "skills",
+                            "notes": path.parent,
+                        }.get(proof)
+                        candidate = handle, fd, witness
+                        try:
+                            yield handle, fd
+                        finally:
+                            sizes.append(os.fstat(fd).st_size)
+                            candidate = None
+
+                def refuse_dacl(handle, *args):
+                    if candidate is not None:
+                        writing, fd, witness = candidate
+                        size = os.fstat(fd).st_size
+                        if size >= already_written:
+                            if witness is None:
+                                checked = handle == writing
+                            else:
+                                name = ctypes.create_unicode_buffer(final_name(handle, None, 0, 0))
+                                checked = final_name(handle, name, len(name), 0) and (
+                                    os.path.normcase(name.value) == os.path.normcase(windows._native_path(witness))
+                                )
+                            if checked:
+                                refusals.append(size)
+                                return 5  # ERROR_ACCESS_DENIED; leave the native DACL unchanged.
+                    return read_acl(handle, *args)
+
+                with (
+                    mock.patch.dict(os.environ, {"HOME": str(self.base), "USERPROFILE": str(self.base)}, clear=True),
+                    mock.patch.object(tempfile, "tempdir", str(scratch)),
+                    mock.patch.object(files, "_CHUNK", chunk),
+                    mock.patch.object(files, "_create_private_windows_file", side_effect=observe_writer),
+                    mock.patch.object(api, "GetSecurityInfo", side_effect=refuse_dacl),
+                ):
+                    (entry,) = hosts.verify_hosts(
+                        scope, package_root=package, probe=True, link_authorizations=[_entry(document)],
+                    )["hosts"]
+
+                self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "privacy-unproven")
+                self.assertEqual(refusals, [already_written])
+                self.assertEqual(sizes, [already_written])
+                self.assertEqual(rig.spawns, [])
+                self.assertEqual(list(scratch.iterdir()), [])
+                self.assertEqual(_tree_bytes(physical), before)
+                self.assertTrue(link.is_symlink())
+
+
     def test_replaced_link_with_plain_directory_invalidates_authorization(self) -> None:
         scope, package, root, link, physical, _host = self._aligned_scope()
         document = self.prepare("1" * 64, root, link, physical)
@@ -1315,6 +1906,31 @@ class VerifyHostsProbeLinkTests(_LinksCase):
         self.assertEqual(load["reason"], "link-mismatch")
         self.assertEqual(rig.host_spawns(), [])
 
+    def test_same_named_skill_cannot_replace_an_unmaterialized_authorized_link(self) -> None:
+        scope, package, root, link, physical, host = self._aligned_scope()
+        document = self.prepare("1" * 64, root, link, physical)
+        alternate = self.base / "alternate" / "skills"
+        _write_skill(alternate, "linked-skill")
+        host["skills_roots"].append(str(alternate))
+        scope["skills_roots"].append(str(alternate))
+        rig = _Rig(self, ["alpha", "linked-skill"]).install()
+        list_entries = hosts._root_entries
+
+        def link_disappears(path: Path):
+            if path == root:
+                link.unlink(missing_ok=True)
+            return list_entries(path)
+
+        with mock.patch.object(hosts, "_root_entries", side_effect=link_disappears):
+            result = hosts.verify_hosts(
+                scope, package_root=package, probe=True, link_authorizations=[_entry(document)],
+            )
+        (entry,) = result["hosts"]
+        self.assertEqual(entry["host"]["checks"]["host_load"]["reason"], "skill-identity-unproven")
+        self.assertEqual(rig.host_spawns(), [])
+        self.assertTrue((alternate / "linked-skill" / "SKILL.md").is_file())
+
+
 
 # ---------------------------------------------------------------------------
 # Engine integration (sbtd_upgrade)
@@ -1325,9 +1941,6 @@ class UpgradeEngineLinkTests(_LinksCase):
     def _engine_fixture(self):
         runtime, package = _runtime(self.base), _package(self.base)
         root, link, physical, alpha = self.linked_fixture()
-        onboard = root / "sbtd-workflow-onboard" / "scripts"
-        onboard.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(SCRIPTS / "sbtd_graft_entry.py", onboard / "sbtd_graft_entry.py")
         project = self.base / "project"
         project.mkdir()
         host = _codex_host(self.base, runtime, root, project)
@@ -1410,10 +2023,6 @@ class UpgradeEngineLinkTests(_LinksCase):
             )
             for selected in scope["hosts"]
         ]
-        for resource in hosts.build_host_resources(scope, package_root=SCRIPTS.parent):
-            config = Path(resource["target"])
-            config.parent.mkdir(parents=True, exist_ok=True)
-            config.write_bytes(hosts.render_resource(resource))
         rig = _Rig(self, ["alpha", "linked-skill", "sbtd-workflow-onboard"]).install()
         result = sbtd_upgrade.verify_upgrade(plan, probe=True, link_authorizations=documents)
         self.assertEqual(result["status"], "aligned", result)
@@ -1458,10 +2067,6 @@ class UpgradeEngineLinkTests(_LinksCase):
         document = sbtd_upgrade.prepare_probe_link_authorization(
             plan, host_id=HOST_ID, skill_path=str(link), target_path=str(physical)
         )
-        resource = hosts.build_host_resources(scope, package_root=SCRIPTS.parent)[0]
-        config = Path(host["config"])
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_bytes(hosts.render_resource(resource))
         rig = _Rig(self, ["alpha", "linked-skill", "sbtd-workflow-onboard"]).install()
         result = sbtd_upgrade.verify_upgrade(
             plan, probe=True, link_authorizations=[document]
@@ -1469,18 +2074,32 @@ class UpgradeEngineLinkTests(_LinksCase):
         self.assertEqual(result["status"], "aligned", result["payload"]["hosts"])
         skills = result["payload"]["hosts"]["hosts"][0]["host"]["checks"]["skills"]
         self.assertEqual(skills["status"], "verified", skills)
+        self.assertEqual(skills["skills"], ["alpha", "linked-skill", "sbtd-workflow-onboard"])
         evidence = skills["link_authorizations"]
         self.assertEqual(len(evidence), 1)
         self.assertEqual(evidence[0]["authorization_id"], document["authorization_id"])
         self.assertEqual(evidence[0]["status"], "materialized")
         self.assertEqual(evidence[0]["target"], document["payload"]["target"])
-        self.assertTrue(rig.host_spawns())
+        self.assertEqual(len(rig.host_spawns()), 1)
         self.assertEqual(plan_path.read_bytes(), plan_bytes)
         self.assertEqual(legacy_receipt.read_bytes(), receipt_bytes)
         self.assertTrue(link.is_symlink())
         import jsonschema
 
         jsonschema.validate(result, SCHEMA)
+
+        rig.expected_skills.remove("linked-skill")
+        failed = sbtd_upgrade.verify_upgrade(plan, probe=True, link_authorizations=[document])
+        self.assertEqual(failed["status"], "drift", failed)
+        (report,) = failed["payload"]["hosts"]["hosts"]
+        checks = report["host"]["checks"]
+        self.assertEqual(checks["protocol"]["status"], "verified")
+        self.assertEqual(checks["host_load"]["reason"], "skills-evidence-mismatch")
+        self.assertEqual(checks["skills"]["status"], "failed")
+        self.assertEqual(checks["skills"]["skills"], ["alpha", "sbtd-workflow-onboard"])
+        self.assertEqual(checks["skills"]["expected"], ["alpha", "linked-skill", "sbtd-workflow-onboard"])
+        self.assertEqual(checks["skills"]["link_authorizations"], evidence)
+        jsonschema.validate(failed, SCHEMA)
 
 
 # ---------------------------------------------------------------------------
@@ -1512,10 +2131,13 @@ class UpgradeCliLinkTests(_LinksCase):
 
     def _cli_fixture(self):
         root, link, physical, _alpha = self.linked_fixture()
+        project = self.base / "project"
+        project.mkdir()
+        host = _codex_host(self.base, _runtime(self.base), root, project)
         scope = {
             "schema_version": 1,
             "skills_roots": [str(root)],
-            "hosts": [{"id": HOST_ID, "skills_roots": [str(root)]}],
+            "hosts": [host],
             "decisions": {},
         }
         vault = require_private_directory(self.base / "vault", create=True)
@@ -1656,10 +2278,6 @@ class UpgradeCliLinkTests(_LinksCase):
         first_file.write_text(json.dumps(first), encoding="utf-8")
         second_file = self.base / "auth-two.json"
         second_file.write_text(json.dumps(second_doc), encoding="utf-8")
-        resource = hosts.build_host_resources(scope, package_root=SCRIPTS.parent)[0]
-        config = Path(host["config"])
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_bytes(hosts.render_resource(resource))
         rig = _Rig(
             self, ["alpha", "linked-skill", "other-skill", "sbtd-workflow-onboard"]
         ).install()

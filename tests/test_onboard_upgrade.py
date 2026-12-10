@@ -70,6 +70,7 @@ class UpgradeCliTests(unittest.TestCase):
             scope = base / "scope.json"
             scope.write_text(json.dumps({
                 "schema_version": 1,
+                "agents_targets": [str(base / "AGENTS.md")],
                 "hosts": [{"id": "codex", "platform": "codex", "config": str(config),
                            "config_home": str(config.parent), "onboard_root": str(CLI.parents[1]),
                            "skills_roots": [], "project_roots": [], "runtime": runtime}],
@@ -119,7 +120,7 @@ class UpgradeCliTests(unittest.TestCase):
             )
             self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
             recovery_plan = json.loads(recovery.stdout)["plan"]
-            vault_before, config_before = snapshot(vault), config.read_bytes()
+            vault_before, agents_before = snapshot(vault), (base / "AGENTS.md").read_bytes()
             (site_dir / "tomlkit").unlink()
             restored = subprocess.run(
                 [str(binary), "-B", str(CLI), "recovery", "--phase", "apply",
@@ -130,12 +131,12 @@ class UpgradeCliTests(unittest.TestCase):
             self.assertEqual(restored.returncode, 2, restored.stderr)
             self.assertEqual(json.loads(restored.stdout)["reason"], "isolated-dependencies-unavailable")
             self.assertEqual(snapshot(vault), vault_before)
-            self.assertEqual(config.read_bytes(), config_before)
+            self.assertEqual((base / "AGENTS.md").read_bytes(), agents_before)
+            self.assertFalse(config.exists())
 
     def test_shell_command_dependency_refuses_before_skill_replacement(self):
-        """U28: replacing a command's containing Skill must not partially commit."""
+        """A shell profile is not a graft PATH install and does not authorize a write."""
         import sbtd_upgrade
-        from onboard_contracts import ContractError
 
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary).resolve()
@@ -157,12 +158,10 @@ class UpgradeCliTests(unittest.TestCase):
             profile = base / ".bashrc"
             scope["shell_profiles"] = [{"path": str(profile), "shell": "bash", "bin": str(command.parent)}]
             plan = sbtd_upgrade.plan_upgrade(scope, vault)
-            with self.assertRaises(ContractError) as caught:
-                sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
-            self.assertEqual(caught.exception.code, "shell-dependency-conflict")
+            self.assertFalse(any(row["kind"] == "shell" for row in plan["payload"]["resources"]))
+            self.assertFalse(profile.exists())
             self.assertEqual((target / "SKILL.md").read_bytes(), original)
             self.assertEqual(command.read_bytes(), b"#!/bin/sh\nexit 0\n")
-            self.assertFalse(profile.exists())
 
     def _user_created_desired_after_intent(self):
         import sbtd_upgrade
@@ -183,7 +182,7 @@ class UpgradeCliTests(unittest.TestCase):
             target.write_bytes(desired)
             return real_write(*args, **kwargs)
 
-        def in_process(_runner, _argv):
+        def in_process(_runner, _argv, **_options):
             return sbtd_upgrade._apply_upgrade_local(
                 plan, confirmed=plan["plan_id"], receipt=None, package_root=CLI.parents[1],
             )
@@ -223,8 +222,68 @@ class UpgradeCliTests(unittest.TestCase):
         self.assertEqual(result["status"], "complete")
         self.assertEqual(target.read_bytes(), desired)
 
+    def test_interrupted_retry_cannot_reuse_the_first_attempts_intent(self):
+        import sbtd_upgrade
+        from onboard_contracts import ContractError
+
+        for start_retry in (False, True):
+            with self.subTest(start_retry=start_retry):
+                plan, failed, pending, target, desired = self._user_created_desired_after_intent()
+                target.unlink()
+                vault = Path(plan["payload"]["backup_root"])
+                save = sbtd_upgrade._save_once
+
+                def stop_before_intent(path, document, root):
+                    if path.name.startswith("intent-"):
+                        raise KeyboardInterrupt
+                    return save(path, document, root)
+
+                def execute_retry(_runner, _argv, **_options):
+                    return sbtd_upgrade._apply_upgrade_local(
+                        plan, confirmed=plan["plan_id"], receipt=failed, package_root=CLI.parents[1],
+                    )
+
+                interrupt = (
+                    mock.patch.object(sbtd_upgrade, "_write_resource", side_effect=KeyboardInterrupt)
+                    if start_retry else mock.patch.object(sbtd_upgrade, "_save_once", stop_before_intent)
+                )
+                with (
+                    mock.patch.object(sbtd_upgrade, "_run_isolated", execute_retry),
+                    interrupt,
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=failed)
+
+                (latest,) = [
+                    document for path in vault.glob("upgrade-receipt-*.json")
+                    if (document := json.loads(path.read_bytes()))["payload"]["sequence"] == 1
+                ]
+                target.write_bytes(desired)
+                with self.assertRaises(ContractError) as denied:
+                    sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=latest)
+                self.assertEqual(denied.exception.code, "state-conflict")
+                for receipt in (pending, failed, latest):
+                    recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+                    steps = recovery["payload"]["steps"]
+                    if start_retry:
+                        (step,) = steps
+                        self.assertEqual((step["status"], step["reason"]), ("blocked", "unattributed-outcome"))
+                        with self.assertRaises(ContractError):
+                            sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+                    else:
+                        self.assertEqual(steps, [])
+                    self.assertEqual(target.read_bytes(), desired)
+
+                target.unlink()
+                succeeded = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=latest)
+                self.assertEqual(succeeded["status"], "complete")
+                recovery = sbtd_upgrade.plan_recovery(plan, failed)
+                (step,) = recovery["payload"]["steps"]
+                self.assertEqual((step["target"], step["action"], step["status"]),
+                                 (str(target), "remove", "actionable"))
+
     def test_pending_written_skill_with_cache_blocks_recovery(self):
-        """U25: unknown intent-backed outcomes cannot disappear from recovery."""
+        """A proven write still cannot authorize recovery over a changed tree."""
         import sbtd_upgrade
         from onboard_contracts import ContractError
 
@@ -259,7 +318,7 @@ class UpgradeCliTests(unittest.TestCase):
             cache.write_bytes(b"user generated cache")
             recovery = sbtd_upgrade.plan_recovery(plan, pending)
             self.assertEqual(recovery["payload"]["status"], "blocked")
-            self.assertEqual(recovery["payload"]["steps"][0]["reason"], "unattributed-outcome")
+            self.assertEqual(recovery["payload"]["steps"][0]["reason"], "live-drift")
             with self.assertRaises(ContractError):
                 sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
             self.assertEqual(cache.read_bytes(), b"user generated cache")
@@ -303,7 +362,7 @@ class UpgradeCliTests(unittest.TestCase):
     def test_undecided_profile_stays_blocked_even_after_disk_alignment(self):
         """U19: sealed consent cannot be supplied by later matching bytes."""
         import sbtd_upgrade
-        import sbtd_upgrade_hosts
+        from onboard_contracts import ContractError
 
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary).resolve()
@@ -315,17 +374,13 @@ class UpgradeCliTests(unittest.TestCase):
                 "schema_version": 1,
                 "shell_profiles": [{"path": str(profile), "shell": "bash", "bin": str(base / "bin")}],
             }
-            plan = sbtd_upgrade.plan_upgrade(scope, vault)
-            self.assertEqual(plan["payload"]["status"], "blocked")
-            self.assertEqual(sbtd_upgrade.verify_upgrade(plan)["status"], "blocked")
-            resource = sbtd_upgrade_hosts.build_host_resources({
-                **scope, "decisions": {str(profile): "replace"},
-            })[0]
-            profile.write_bytes(sbtd_upgrade_hosts.render_resource(resource))
-            self.assertEqual(sbtd_upgrade.verify_upgrade(plan)["status"], "blocked")
+            with self.assertRaises(ContractError) as caught:
+                sbtd_upgrade.plan_upgrade(scope, vault)
+            self.assertEqual(caught.exception.code, "invalid-scope")
+            self.assertEqual(profile.read_bytes(), b"# user profile\n")
 
-    def test_inherited_provider_alias_refuses_before_any_target_write(self):
-        """U21: existing foreign-only Codex config aliases an OMP dependency."""
+    def test_foreign_only_provider_alias_is_not_rewritten(self):
+        """U21: a foreign-only Codex config is not a Graft write target."""
         from tests.test_sbtd_upgrade_inventory import case_variant
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -360,6 +415,7 @@ class UpgradeCliTests(unittest.TestCase):
             scope = base / "scope.json"
             scope.write_text(json.dumps({
                 "schema_version": 1, "hosts": hosts,
+                "agents_targets": [str(base / "AGENTS.md")],
                 "decisions": {str(provider): "replace"},
             }), encoding="utf-8")
             vault = base / "vault"
@@ -373,15 +429,17 @@ class UpgradeCliTests(unittest.TestCase):
             )
             self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
             plan = json.loads(planned.stdout)["plan"]
+            self.assertFalse(any(
+                row["kind"] in {"mcp", "shell"} for row in plan["payload"]["resources"]
+            ))
             applied = subprocess.run(
                 [sys.executable, "-B", str(CLI), "upgrade", "--phase", "apply",
                  "--plan", str(plan_path), "--confirm-plan", plan["plan_id"], "--yes", "--json"],
                 capture_output=True, text=True, timeout=120, check=False,
             )
-            self.assertEqual(
-                json.loads(applied.stdout).get("reason"), "inherited-dependency-conflict",
-                applied.stdout + applied.stderr,
-            )
+            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+            self.assertEqual(json.loads(applied.stdout)["status"], "complete")
+            self.assertTrue((base / "AGENTS.md").is_file())
             self.assertEqual(provider.read_bytes(), original)
             self.assertFalse(consumer.exists())
 
@@ -531,7 +589,7 @@ class UpgradeCliTests(unittest.TestCase):
                 scope=None, backup_root=None, output=None,
             )
 
-            def in_process(runner, argv):
+            def in_process(runner, argv, **_options):
                 return sbtd_upgrade._apply_upgrade_local(
                     plan, confirmed=plan["plan_id"], receipt=None,
                     package_root=package,
@@ -653,6 +711,127 @@ class UpgradeCliTests(unittest.TestCase):
             self.assertEqual(json.loads(verify.stdout)["reason"], "invalid-input")
             self.assertFalse((root / "AGENTS.md").exists())
 
+    def test_retry_and_recovery_share_one_writer_through_receipt_publication(self):
+        import sbtd_upgrade
+        from tests.test_sbtd_upgrade_inventory import build_runtime_package
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            # Keep the real executor and staging checks without unrelated Skill payloads.
+            package = build_runtime_package(root)
+            cli = package / "scripts/onboard.py"
+            self.enterContext(
+                mock.patch.object(sbtd_upgrade, "_trusted_package_root", return_value=package)
+            )
+            vault = require_private_directory(root / "vault", create=True)
+
+            def prepare(name):
+                target = root / name / "AGENTS.md"
+                target.parent.mkdir()
+                plan = sbtd_upgrade.plan_upgrade(
+                    {"schema_version": 1, "agents_targets": [str(target)]}, vault,
+                    package_root=package,
+                )
+                path = root / f"{name}.json"
+                path.write_text(json.dumps(plan), encoding="utf-8")
+                return target, plan, (
+                    "upgrade", "--phase", "apply", "--plan", str(path),
+                    "--confirm-plan", plan["plan_id"], "--yes",
+                )
+
+            def invoke(args, code=0, reason=None):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(cli), *args, "--json"],
+                    cwd=root, capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                document = json.loads(result.stdout)
+                if reason is not None:
+                    self.assertEqual(document["reason"], reason)
+                return document
+
+            target, plan, initial_args = prepare("original")
+            independent, other, independent_args = prepare("independent")
+            abandoned = sbtd_upgrade._upgrade_lock_path(vault, plan["plan_id"])
+            abandoned.mkdir(mode=0o700)
+            invoke(initial_args, 2, "upgrade-plan-busy")
+            self.assertEqual(list(vault.iterdir()), [abandoned])
+            self.assertFalse(target.exists())
+            abandoned.rmdir()  # The test owns this deliberately abandoned lock.
+            checksum = plan["payload"]["baseline"]["source"]["state"]["checksum"]
+            stage = vault / "self" / f"package-{checksum}"
+            runner_path = stage / "scripts/sbtd_upgrade.py"
+            publish = sbtd_upgrade.rename_directory_exclusive
+            winners = []
+
+            def publish_competing_plan(candidate, destination):
+                self.assertEqual(destination, stage)
+                self.assertTrue((candidate / "scripts/sbtd_upgrade.py").is_file())
+                self.assertFalse(stage.exists(), "an incomplete copy was published")
+                concurrent = invoke(independent_args)
+                self.assertEqual(concurrent["status"], "complete")
+                self.assertEqual(concurrent["payload"]["plan_id"], other["plan_id"])
+                self.assertEqual(concurrent["payload"]["resources"][0]["target"], str(independent))
+                self.assertEqual(concurrent["payload"]["executor"]["runner"], str(runner_path))
+                self.assertTrue(independent.is_file())
+                self.assertFalse(target.exists(), "the competing plan touched an unselected target")
+                winners.append(stage.stat())
+                publish(candidate, destination)
+
+            with mock.patch.object(sbtd_upgrade, "rename_directory_exclusive", publish_competing_plan):
+                receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            (winner,) = winners
+            self.assertTrue(os.path.samestat(stage.stat(), winner))
+            self.assertEqual(receipt["status"], "complete")
+            self.assertEqual(receipt["payload"]["executor"]["runner"], str(runner_path))
+            self.assertEqual(list(stage.parent.iterdir()), [stage])
+
+            stale_cache = runner_path.with_name("fixture-cache.pyc")
+            stale_cache.write_bytes(b"inert fixture cache")
+            invoke((*initial_args, "--receipt", receipt["receipt_path"]), 3, "self-stage-conflict")
+            self.assertEqual(stale_cache.read_bytes(), b"inert fixture cache")
+            stale_cache.unlink()
+            isolated = sbtd_upgrade._run_isolated
+
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            recovery_path = root / "recovery.json"
+            recovery_path.write_text(json.dumps(recovery), encoding="utf-8")
+            early_recovery = ("recovery", "--phase", "apply", "--upgrade-recovery-plan", str(recovery_path),
+                              "--confirm-recovery", recovery["recovery_id"])
+
+            def hold_retry(runner, argv, *, handoff):
+                invoke(early_recovery, 2, "upgrade-plan-busy")
+                self.assertTrue(target.is_file())
+                self.assertTrue(independent.is_file())
+                document = isolated(runner, argv, handoff=handoff)
+                self.assertTrue(Path(document["receipt_path"]).is_file())
+                invoke(early_recovery, 2, "upgrade-plan-busy")
+                return document
+
+            with mock.patch.object(sbtd_upgrade, "_run_isolated", hold_retry):
+                retried = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"], receipt=receipt)
+            self.assertEqual(retried["status"], "complete")
+            self.assertEqual(retried["payload"]["previous_receipt_id"], receipt["receipt_id"])
+            retry_args = (*initial_args, "--receipt", retried["receipt_path"])
+            recovery = sbtd_upgrade.plan_recovery(plan, retried)
+
+            def hold_recovery(runner, argv, *, handoff):
+                invoke(retry_args, 2, "upgrade-plan-busy")
+                self.assertTrue(target.is_file())
+                document = isolated(runner, argv, handoff=handoff)
+                self.assertFalse(target.exists())
+                self.assertTrue(Path(document["receipt_path"]).is_file())
+                invoke(retry_args, 2, "upgrade-plan-busy")
+                return document
+
+            with mock.patch.object(sbtd_upgrade, "_run_isolated", hold_recovery):
+                restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            invoke(retry_args, 2, "upgrade-plan-closed")
+            self.assertFalse(target.exists())
+            self.assertTrue(independent.is_file())
+            self.assertEqual(list(vault.glob("upgrade-execution-*.lock")), [])
+
     def test_installed_copy_retries_and_recovers_without_original_source(self):
         """U03/U07/U09: a real installed package owns the public lifecycle."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -660,6 +839,9 @@ class UpgradeCliTests(unittest.TestCase):
             source = root / "bootstrap"
             shutil.copytree(CLI.parents[1], source, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             skills = root / "skills"
+            if os.name == "nt":
+                # Packages inherit a current-user ACE, not the temp directory's OWNER RIGHTS ACE.
+                require_private_directory(skills, create=True)
             old = skills / "sbtd-workflow-onboard"
             old.mkdir(parents=True)
             original = b"---\nname: sbtd-workflow-onboard\n---\nold installed payload\n"
@@ -684,13 +866,77 @@ class UpgradeCliTests(unittest.TestCase):
                 "shell_profiles": [{"path": str(profile), "shell": "bash", "bin": str(root / "bin")}],
             }), encoding="utf-8")
             plan_path = vault / "plan.json"
+            # Observe the rejected ACE while its original descriptor is still alive.
+            diagnostic = root / "acl-flags.txt"
+            if os.name == "nt":
+                import ast
+                from textwrap import dedent
+
+                module = source / "scripts/sbtd_migration_files.py"
+                code = module.read_text(encoding="utf-8")
+                check = next(node for node in ast.parse(code).body
+                             if isinstance(node, ast.FunctionDef) and node.name == "_win32_acl_private")
+                labels = {
+                    "status != 0": "descriptor-read-failed",
+                    "not owner.value or not api.IsValidSid(owner) or not api.EqualSid(owner, me)": "owner-check",
+                    "not dacl.value or not api.IsValidAcl(dacl)": "dacl-validity",
+                    "header.AceType != _ACCESS_ALLOWED_ACE_TYPE": "ace-type",
+                    "not api.IsValidSid(sid)": "ace-sid-validity",
+                    "not any((api.EqualSid(sid, candidate) for candidate in (me, *trusted)))": "ace-trustee",
+                }
+                conditions = {ast.dump(ast.parse(expr, mode="eval").body): label for expr, label in labels.items()}
+                lines = code.splitlines(keepends=True)
+                matched = []
+                for node in ast.walk(check):
+                    if not isinstance(node, ast.If) or (label := conditions.get(ast.dump(node.test))) is None:
+                        continue
+                    reject, = node.body
+                    self.assertIsInstance(reject, ast.Return)
+                    self.assertIs(reject.value.value, False)
+                    if label == "ace-trustee":
+                        index = reject.lineno - 1
+                        probe = "_fixture_acl_flags(api, sid, header.AceFlags)"
+                        lines[index] = " " * reject.col_offset + probe + "\n" + lines[index]
+                    matched.append(label)
+                self.assertCountEqual(matched, labels.values())
+                recorder = dedent(f"""
+                    def _fixture_acl_flags(api, sid, flags):
+                        caller = sys._getframe(2)
+                        if caller.f_code is not _bind_replacement_tree.__code__:
+                            return
+                        values = caller.f_locals
+                        if values["path"] == Path({str(old)!r}) and values["relative"] == "." and values["created"] is None:
+                            ow = ctypes.c_void_p()
+                            if not api.ConvertStringSidToSidW("S-1-3-4", ctypes.byref(ow)):
+                                return
+                            try:
+                                is_ow = bool(api.EqualSid(sid, ow))
+                                inherited = bool(flags & 0x10)  # INHERITED_ACE, not propagation flags.
+                                Path({str(diagnostic)!r}).write_text(
+                                    f"ow={{is_ow}} inherited={{inherited}}", encoding="ascii")
+                            except OSError:
+                                pass  # A missing observation must not change the refusal.
+                            finally:
+                                api.LocalFree(ow)
+                """)
+                module.write_text("".join(lines) + recorder, encoding="utf-8")
 
             def invoke(package, *arguments):
                 result = subprocess.run(
                     [sys.executable, "-B", str(package / "scripts/onboard.py"), *arguments, "--json"],
                     capture_output=True, text=True, timeout=900, check=False,
                 )
-                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                if os.name == "nt":
+                    detail = "ACL observation unavailable"
+                    if result.returncode and package == source and arguments[:3] == ("upgrade", "--phase", "apply"):
+                        pair = diagnostic.read_bytes() if diagnostic.is_file() else None
+                        allowed = {f"ow={ow} inherited={inh}".encode("ascii")
+                                   for ow in (False, True) for inh in (False, True)}
+                        if pair in allowed:
+                            detail = pair.decode("ascii")
+                else:
+                    detail = result.stderr + result.stdout
+                self.assertEqual(result.returncode, 0, detail)
                 return json.loads(result.stdout)
 
             plan = invoke(source, "upgrade", "--phase", "plan", "--scope", str(scope),
@@ -698,9 +944,8 @@ class UpgradeCliTests(unittest.TestCase):
             installed = invoke(source, "upgrade", "--phase", "apply", "--plan", str(plan_path),
                                "--confirm-plan", plan["plan_id"], "--yes")
             self.assertEqual(installed["status"], "complete")
-            configured = config.read_text(encoding="utf-8")
-            self.assertIn(str(old / "scripts/sbtd_graft_entry.py").replace("\\", "\\\\"), configured)
-            self.assertNotIn(str(source), configured)
+            self.assertFalse(config.exists())
+            self.assertFalse(profile.exists())
             shutil.rmtree(source)  # Only the test-owned bootstrap, never user source.
             retry = invoke(old, "upgrade", "--phase", "apply", "--plan", str(plan_path),
                            "--confirm-plan", plan["plan_id"], "--yes",

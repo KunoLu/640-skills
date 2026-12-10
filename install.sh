@@ -9,8 +9,6 @@ PROJECTS_ONLY=0
 PROJECT_ROOTS=()
 ACTION=""
 SKIP_PROJECT_AGENTS=0
-GRAFT_RETIRE_LEGACY=0
-GRAFT_LEGACY_BINDINGS=""
 NO_MCP=0
 DRY_RUN=0
 YES=0
@@ -20,6 +18,9 @@ GLOBAL_SKILLS_DIR=""
 CHECK_JSON=""
 AGENT_CLI_JSON=""
 PROJECTS_JSON=""
+OMP_WRITER=""
+OMP_RULES_PLAN=""
+OMP_CAVEMAN_PLAN=""
 
 usage() {
   cat <<'EOF'
@@ -55,13 +56,8 @@ Options:
       Override the global AGENTS.md target.
   --global-skills-dir <path>
       Override global skills directory.
-  --graft-retire-legacy
-      Explicitly retire exact owned fixed-project Graft MCP entries for the
-      selected roots after preview, preserving originals; not TEMP cleanup.
-  --graft-legacy-bindings <path>
-      Private old-runtime contract for an explicitly authorized MCP cutover.
   --no-mcp
-      Skip MCP configuration.
+      Skip the installer's generic MCP menu. Not forwarded to Onboard.
   --dry-run
       Print commands and MCP writes without making changes.
   --yes
@@ -74,8 +70,10 @@ Options:
       Forward directly to scripts/onboard.py migration without onboarding.
   recovery --phase <phase> [recovery options]
       Forward directly to scripts/onboard.py recovery without onboarding.
-  cleanup-legacy --phase <plan|apply> [cleanup options]
-      Forward directly to scripts/onboard.py; no normal onboarding.
+  cleanup-legacy --phase <plan|apply|rollback> [cleanup options]
+      Plan accepts --retirement-evidence <descriptor-in-private-vault>. Rollback requires
+      --plan <plan-file>, --cleanup-receipt <matching-receipt> and
+      --confirm-cleanup <plan-id> to restore. No normal onboarding.
   upgrade --phase <plan|apply|verify|authorize-link> [upgrade options]
       Forward the selected upgrade phase. Link authorization is a separate opt-in.
   -h, --help
@@ -309,27 +307,12 @@ find_python() {
   fi
 }
 
-assert_plan_action_support() {
-  local probe='
-import runpy
-import sys
-from pathlib import Path
-
-script = Path(sys.argv[1]).resolve()
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(script.parent))
-module = runpy.run_path(str(script), run_name="_sbtd_installer_capability_probe")
-build_parser = module.get("build_parser")
-if not callable(build_parser):
-    raise SystemExit("onboard.py does not expose build_parser().")
-parser = build_parser()
-for action in ("init", "reset"):
-    args = parser.parse_args(["plan", "--action", action])
-    if args.mode != "plan" or getattr(args, "action", None) != action:
-        raise SystemExit("plan does not support both --action init and --action reset.")
-'
-  if ! printf '%s\n' "$probe" | "$PYTHON_BIN" -IB - "$SOURCE_ROOT/scripts/onboard.py"; then
-    die "The selected SBTD Onboard source must support plan --action init and plan --action reset. Use a current sbtd-workflow-onboard directory or pass --source-root to a compatible source. No onboarding actions were run."
+assert_source_compatibility() {
+  local installer_root
+  installer_root="$(resolve_existing_dir "$(dirname "${BASH_SOURCE[0]}")")" ||
+    die "Unable to resolve the root installer directory."
+  if ! "$PYTHON_BIN" -IB "$installer_root/installer_source_check.py" "$SOURCE_ROOT/scripts/onboard.py" "$@"; then
+    die "The selected Onboard source is not compatible with this action. Pass --source-root for a current package. No onboarding or workflow actions were run."
   fi
 }
 
@@ -357,6 +340,7 @@ forward_workflow_mode() {
   done
   validate_source_root "$source"
   find_python
+  assert_source_compatibility "$mode" ${forwarded[@]+"${forwarded[@]}"}
   exec "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" "$mode" ${forwarded[@]+"${forwarded[@]}"}
 }
 
@@ -402,15 +386,6 @@ onboard_common_args() {
   if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
     args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
   fi
-  if [[ "$GRAFT_RETIRE_LEGACY" -eq 1 ]]; then
-    args+=(--graft-retire-legacy)
-  fi
-  if [[ -n "$GRAFT_LEGACY_BINDINGS" ]]; then
-    args+=(--graft-legacy-bindings "$GRAFT_LEGACY_BINDINGS")
-  fi
-  if [[ "$NO_MCP" -eq 1 ]]; then
-    args+=(--no-mcp)
-  fi
   if (( ${#args[@]} > 0 )); then
     printf '%s\0' "${args[@]}"
   fi
@@ -438,6 +413,9 @@ refresh_check_json() {
   local args=()
   read_common_args
   args=(${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"})
+  if [[ -n "${CHECK_JSON:-}" && -f "$CHECK_JSON" ]]; then
+    rm -f "$CHECK_JSON"
+  fi
   CHECK_JSON="$(mktemp "${TMPDIR:-/tmp}/sbtd-onboard-check.XXXXXX")"
   # check exits 4 on a Ponytail provider conflict while still printing valid
   # JSON; assert_ponytail_provider_clear turns that state into a clear error.
@@ -445,7 +423,8 @@ refresh_check_json() {
   local rc=0
   "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" check ${args[@]+"${args[@]}"} --json > "$CHECK_JSON" || rc=$?
   if [[ "$rc" -ne 0 && "$rc" -ne 4 ]]; then
-    return "$rc"
+    printf 'Onboard check failed with exit code %s.\n' "$rc" >&2
+    exit "$rc"
   fi
 }
 
@@ -660,15 +639,8 @@ elif mode == "tool-installed":
     print("true" if find_tool(args[0]).get("installed") else "false")
 elif mode == "tool-flag":
     print("true" if find_tool(args[0]).get(args[1]) else "false")
-elif mode == "skill-installed":
-    print("true" if find_skill(args[0]).get("installed") else "false")
-elif mode == "missing-external-skills":
-    missing = [
-        item.get("name")
-        for item in data.get("skills", [])
-        if item.get("group") == "referenced" and not item.get("installed")
-    ]
-    print(",".join(missing))
+elif mode == "skill-maintenance-state":
+    print(find_skill(args[0]).get("maintenanceState", "unknown"))
 elif mode == "ponytail-provider":
     print(data.get("ponytailProvider", {}).get("provider", "unknown"))
 elif mode == "maestro-env-json":
@@ -787,19 +759,6 @@ parse_args() {
         GLOBAL_SKILLS_DIR="${1#*=}"
         shift
         ;;
-      --graft-retire-legacy)
-        GRAFT_RETIRE_LEGACY=1
-        shift
-        ;;
-      --graft-legacy-bindings)
-        [[ $# -ge 2 ]] || die "--graft-legacy-bindings requires a value"
-        GRAFT_LEGACY_BINDINGS="$2"
-        shift 2
-        ;;
-      --graft-legacy-bindings=*)
-        GRAFT_LEGACY_BINDINGS="${1#*=}"
-        shift
-        ;;
       --no-mcp)
         NO_MCP=1
         shift
@@ -831,12 +790,6 @@ parse_args() {
   if [[ "$PROJECTS_ONLY" -eq 1 && -n "$ACTION" ]]; then
     die "--init-projects is a standalone mode and cannot be combined with --action."
   fi
-  if [[ "$PROJECTS_ONLY" -eq 1 && "$GRAFT_RETIRE_LEGACY" -eq 1 ]]; then
-    die "--init-projects cannot retire global Graft MCP entries."
-  fi
-  if [[ -n "$GRAFT_LEGACY_BINDINGS" && "$GRAFT_RETIRE_LEGACY" -ne 1 ]]; then
-    die "--graft-legacy-bindings requires --graft-retire-legacy."
-  fi
 }
 
 resolve_interactive_inputs() {
@@ -857,6 +810,10 @@ resolve_interactive_inputs() {
     ACTION="init-projects"
     PROJECTS_ROOT="$INIT_PROJECTS"
   else
+    if [[ "$PLATFORM" == oh-my-pi && "$NO_MCP" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+      OMP_WRITER="$SOURCE_ROOT/scripts/sbtd_installer_omp.py"
+      assert_source_compatibility omp-mcp "$OMP_WRITER"
+    fi
     refresh_agent_cli_json
     if [[ -n "$ACTION" ]]; then
       case "$ACTION" in
@@ -905,94 +862,7 @@ assert_ponytail_provider_clear() {
   fi
 }
 
-# Graft is optional: the read-only `install-graft --json` probe (no --yes,
-# zero writes) is the single source of the real plan — frozen package, actual
-# npm prefix, telemetry target/changes. Only needs-confirmation leads to a
-# prompt and the confirmed `install-graft --yes`; blocked/operational states
-# degrade to a warning and onboarding continues without Graft. A confirmed
-# install failure still aborts the installer with the handler's non-zero exit.
-ensure_graft_cli() {
-  printf '\n'
-  color '1;36' 'Graft CLI (optional)'
-  printf '\n'
-
-  local probe_file probe_rc=0 probe_out status installed reason prompt
-  probe_file="$(mktemp "${TMPDIR:-/tmp}/sbtd-onboard-graft-plan.XXXXXX")"
-  printf '+ %s\n' "$(command_string "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" install-graft --json)"
-  "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" install-graft --json >"$probe_file" || probe_rc=$?
-  probe_out="$("$PYTHON_BIN" - "$probe_file" <<'PY'
-import json
-import sys
-
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except (OSError, ValueError):
-    print("unknown\tfalse\tprobe did not return valid JSON")
-    raise SystemExit(0)
-
-status = data.get("status") or "unknown"
-reason = str(data.get("reason") or "").replace("\t", " ").replace("\n", " ")
-installed = (data.get("before") or {}).get("installed") is True
-print(f"{status}\t{str(installed).lower()}\t{reason}")
-if status != "needs-confirmation":
-    raise SystemExit(0)
-plan = data.get("plan") or {}
-telemetry = plan.get("telemetry") or {}
-changes = telemetry.get("changes") or {}
-change_text = ", ".join(f"{key}={value}" for key, value in changes.items()) or "none"
-if installed:
-    print("  Existing CLI: verified; only persist telemetry opt-out (no package install)")
-else:
-    print(f"  Package: {plan.get('package') or '@nanonets/graft@0.29.0'} (frozen pin; never latest)")
-    print(f"  Target: npm global prefix {plan.get('prefix') or '<unresolved>'}")
-    print("  Requires: Node.js >= 20 and npm native lifecycle scripts for the pinned allow list")
-print(f"  Telemetry: set {change_text} in {telemetry.get('path') or '<unknown>'} (unknown keys preserved)")
-PY
-)"
-  rm -f "$probe_file"
-
-  IFS=$'\t' read -r status installed reason <<< "$probe_out"
-  case "$status" in
-    already-installed)
-      printf 'Graft CLI is already installed and usable; skipping.\n'
-      return 0
-      ;;
-    blocked)
-      warn "Graft CLI is blocked: ${reason:-unknown reason}. Skipping the optional Graft CLI; existing GitNexus/Graft configuration and data are left untouched."
-      return 0
-      ;;
-    needs-confirmation)
-      prompt="Install the optional Graft CLI now?"
-      if [[ "$installed" == "true" ]]; then
-        printf 'Graft telemetry opt-out plan:\n'
-        prompt="Persist telemetry opt-out for the existing Graft CLI now?"
-      else
-        printf 'Graft CLI install plan:\n'
-      fi
-      printf '%s\n' "$probe_out" | sed 1d
-      if ! prompt_yes_no "$prompt" "n"; then
-        printf 'Graft optional changes declined; continuing without changes.\n'
-        return 0
-      fi
-      if [[ "$installed" == "true" ]]; then
-        run_onboard install-graft --telemetry-only --yes
-      else
-        run_onboard install-graft --yes
-      fi
-      refresh_check_json
-      ;;
-    *)
-      warn "Graft CLI probe returned status '${status}' (exit $probe_rc): ${reason:-no reason given}. Skipping the optional Graft CLI."
-      return 0
-      ;;
-  esac
-}
-
-install_missing_runtime_and_skills() {
-  printf '\n'
-  color '1;36' 'Preflight check'
-  printf '\n'
-  print_check
+install_missing_runtime() {
   refresh_check_json
   assert_ponytail_provider_clear
 
@@ -1013,26 +883,22 @@ install_missing_runtime_and_skills() {
     fi
     refresh_check_json
   fi
+}
 
-  ensure_graft_cli
-
-  if [[ "$(json_python skill-installed caveman)" != "true" ]]; then
-    if prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
-      run_onboard install-caveman --yes
-      refresh_check_json
+install_missing_caveman() {
+  # Existing payload repairs belong to guarded init/reset, not the wrapper.
+  if [[ "$(json_python skill-maintenance-state caveman)" == "missing" ]] &&
+    prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
+    if [[ -n "$OMP_CAVEMAN_PLAN" && "$DRY_RUN" -eq 0 ]]; then
+      run_installer_step omp_caveman "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_CAVEMAN_PLAN" --yes ||
+        die "Optional Caveman setup did not complete."
+      return
     fi
-  fi
-
-  local missing_external
-  missing_external="$(json_python missing-external-skills)"
-  if [[ -n "$missing_external" ]]; then
-    printf '\nRequired global external skills are missing: %s\n' "$missing_external"
-    local args=(--skills "$missing_external" --scope global --source auto --yes)
+    local args=(--yes)
     if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
       args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
     fi
-    run_onboard install-external-skills ${args[@]+"${args[@]}"}
-    refresh_check_json
+    run_onboard install-caveman "${args[@]}"
   fi
 }
 
@@ -1130,6 +996,61 @@ PY
 )
 }
 
+run_installer_step() {
+  local kind="$1" target="$2"
+  shift 2
+  read_common_args
+  "$PYTHON_BIN" -ESB -X utf8 - "$SOURCE_ROOT/scripts/onboard.py" "$kind" "$target" \
+    "$@" ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} <<'PY'
+import sys
+
+# Python 3.10 has no -P; stdin can prepend a cwd spelling even under -E.
+if not getattr(sys.flags, "safe_path", sys.flags.isolated):
+    del sys.path[0]
+
+import os
+import site
+from runpy import run_path
+
+# Restore conventional installed packages after the bootstrap imports.
+os.environ.pop("PYTHONUSERBASE", None)
+if os.environ.get("PYTHONNOUSERSITE"):
+    site.ENABLE_USER_SITE = False
+site.main()
+sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
+
+script, kind, target, *args = sys.argv[1:]
+module = run_path(script, run_name="_sbtd_installer_preflight")
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
+    raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
+name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
+handler = module.get(name)
+if not callable(handler):
+    raise SystemExit(f"onboard.py does not expose {name}().")
+if kind == "mcp":
+    server_name, *args = args
+    options = {}
+    if args and args[0].startswith("omp-rules:"):
+        options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
+    raise SystemExit(handler(target, args, server_name=server_name, **options))
+raise SystemExit(handler(target, args))
+PY
+}
+
+preflight_mcp_scope() {
+  if [[ "$NO_MCP" -eq 1 || "$DRY_RUN" -eq 1 || "$PLATFORM" == kimi ]]; then
+    return 0
+  fi
+  local target=-
+  if [[ "$PLATFORM" == oh-my-pi ]]; then
+    target="$HOME/.omp/agent/mcp.json"
+  fi
+  if ! OMP_RULES_PLAN="$(run_installer_step mcp_scope "$target" --action "$ACTION")"; then
+    if [[ -n "$OMP_RULES_PLAN" ]]; then printf '%s\n' "$OMP_RULES_PLAN"; fi
+    die "$(platform_label "$PLATFORM") MCP configuration was not changed. Resolve the selected Onboard preflight above."
+  fi
+}
+
 configure_stdio_mcp() {
   local name="$1"
   local command="$2"
@@ -1159,6 +1080,10 @@ PY
       done
       cmd+=(-- "$command")
       cmd+=(${args[@]+"${args[@]}"})
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        run_installer_step mcp - "$name" --action "$ACTION" ||
+          die "Codex MCP configuration was not changed. Resolve the selected Onboard preflight above."
+      fi
       run_cmd "${cmd[@]}"
       ;;
     claude)
@@ -1169,6 +1094,10 @@ PY
         cmd+=(--env "$pair")
       done
       cmd+=("$name" -- "$command")
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        run_installer_step mcp - "$name" --action "$ACTION" ||
+          die "Claude Code MCP configuration was not changed. Resolve the selected Onboard preflight above."
+      fi
       cmd+=(${args[@]+"${args[@]}"})
       run_cmd "${cmd[@]}"
       ;;
@@ -1200,33 +1129,19 @@ configure_omp_stdio() {
     printf '+ write Oh My Pi MCP server %s to %s\n' "$name" "$target"
     return 0
   fi
+  local checked
+  local preflight_args=("$name")
+  if [[ -n "$OMP_RULES_PLAN" ]]; then preflight_args+=("omp-rules:$OMP_RULES_PLAN"); fi
+  if ! checked="$(run_installer_step mcp "$target" "${preflight_args[@]}" --action "$ACTION")"; then
+    if [[ -n "$checked" ]]; then printf '%s\n' "$checked"; fi
+    die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
+  fi
 
-  "$PYTHON_BIN" - "$target" "$name" "$command" "$args_json" "$env_json" <<'PY'
-import json
-import pathlib
-import sys
-
-target = pathlib.Path(sys.argv[1]).expanduser()
-name = sys.argv[2]
-command = sys.argv[3]
-args = json.loads(sys.argv[4])
-env = json.loads(sys.argv[5])
-
-if target.exists():
-    data = json.loads(target.read_text(encoding="utf-8"))
-else:
-    data = {}
-servers = data.setdefault("mcpServers", {})
-servers[name] = {
-    "type": "stdio",
-    "command": command,
-    "args": args,
-    "env": env,
-}
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-print(f"wrote {name} MCP server to {target}")
-PY
+  if ! "$PYTHON_BIN" -IB -X utf8 "$OMP_WRITER" \
+      "$target" "$checked" "$name" "$command" "$args_json" "$env_json"; then
+    die "Oh My Pi MCP setup did not complete."
+  fi
+  OMP_RULES_PLAN=""
 }
 
 select_and_configure_mcp() {
@@ -1306,6 +1221,10 @@ show_plan_and_execute() {
   printf 'Bundled and external Skills: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 ]] && printf 'not touched' || printf 'required global')"
   printf 'External Skill source: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 ]] && printf 'not touched' || printf 'auto (vendored stable; upstream is explicit opt-in)')"
   printf 'MCP: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 || "$NO_MCP" -eq 1 ]] && printf 'skip' || printf 'configure interactively')"
+  if [[ -n "$OMP_RULES_PLAN" ]]; then
+    printf 'OMP global AGENTS: create %s from the global template when first configuring MCP, if confirmed setup or the menu creates the root.\n' \
+      "$HOME/.omp/agent/AGENTS.md"
+  fi
 
   if [[ "$YES" -eq 0 ]]; then
     prompt_yes_no "Proceed with onboard $ACTION?" "n" || die "Installation cancelled."
@@ -1313,6 +1232,21 @@ show_plan_and_execute() {
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '\nDry run: skipped onboard %s writes.\n' "$ACTION"
+  elif [[ -n "$OMP_RULES_PLAN" ]]; then
+    local report proof
+    if ! report="$(run_installer_step omp_setup "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_RULES_PLAN" --yes)"; then
+      printf '%s\n' "$report"
+      die "Onboard setup did not complete."
+    fi
+    proof="${report##*$'\n'}"
+    if [[ "$proof" != omp-rules:* ]]; then
+      printf '%s\n' "$report"
+      die "Onboard setup did not return the first-run OMP destination proof."
+    fi
+    printf '%s\n' "${report%$'\n'*}"
+    OMP_RULES_PLAN="${proof#omp-rules:}"
+    # The MCP menu consumes its first-write proof; optional Skills still need the setup binding.
+    OMP_CAVEMAN_PLAN="$OMP_RULES_PLAN"
   else
     run_onboard "$ACTION" ${common[@]+"${common[@]}"} --yes
   fi
@@ -1373,21 +1307,32 @@ main() {
   initialize_user_input
   validate_source_root "$SOURCE_ROOT"
   find_python
-  if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
-    assert_plan_action_support
-  fi
+  assert_source_compatibility setup
   print_logo
   resolve_interactive_inputs
   refresh_projects_json
+  run_installer_step setup "$ACTION" ||
+    die "Onboard setup preflight failed. No installation or configuration changes were started."
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
+    printf '\nOnboard preflight:\n'
+    read_common_args
+    run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION"
+    preflight_mcp_scope
+    printf '\n'
+    color '1;36' 'Preflight check'
+    printf '\n'
+    print_check
     ensure_target_agent_cli
-    install_missing_runtime_and_skills
-    select_and_configure_mcp
+    install_missing_runtime
   else
     printf '\nProject-only mode: skipped all global tool, Skill, Agent CLI, and MCP checks/installations.\n'
   fi
   configure_project_optional_items
   show_plan_and_execute
+  if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
+    select_and_configure_mcp
+    install_missing_caveman
+  fi
   final_checks
 }
 

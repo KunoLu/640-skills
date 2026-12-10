@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import filecmp
 import hashlib
 import json
@@ -18,37 +19,47 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
 if __name__ == "__main__":
     # Installed source directories can themselves be sealed deployment inputs.
     # CLI imports must not mutate those inputs by adding bytecode caches.
     sys.dont_write_bytecode = True
+    # The selected script's siblings must win even when PYTHONSAFEPATH is set.
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if not sys.path or sys.path[0] != scripts_dir:
+        sys.path.insert(0, scripts_dir)
 
 if TYPE_CHECKING:
     from sbtd_identity import IdentityResult
-from graft_runtime import check_graft, install_graft
+    from sbtd_installer_omp import RulesMirrorPlan
 from onboard_arguments import (
     SingleValueAction,
     WorkflowArgumentParser,
     _add_migration_context,
     _check_migration_context,
     add_cleanup_legacy_parser,
+    add_project_check_parser,
     add_migration_parser,
+    add_retirement_options,
     add_recovery_parser,
     add_upgrade_parser,
     validate_cleanup_legacy_args,
     validate_developer_name,
     validate_migration_args,
+    validate_project_check_args,
     validate_recovery_args,
+    validate_retirement_args,
     validate_upgrade_args,
 )
 from onboard_contracts import canonical_json_bytes
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
-from sbtd_project import StateInspection, TaskDataError, inspect_project_state
+from sbtd_project import StateInspection, TaskDataError, _inspect_project_state, open_regular_file, project_metadata_path
+from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SKILL_ENTRY_DIR = Path(__file__).absolute().parents[1]
@@ -662,6 +673,110 @@ def resolve_project_roots(
     return roots
 
 
+def project_git_environment(
+    environment: dict[str, str] | None = None, *, smoke: bool = False
+) -> dict[str, str]:
+    """Keep the ordinary caller's index and config, but not repository redirection."""
+    source = os.environ if environment is None else environment
+    if smoke:
+        return {
+            **{key: value for key, value in source.items() if not key.upper().startswith("GIT_")},
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_ALLOW_PROTOCOL": "",
+        }
+    return {
+        key: value for key, value in source.items()
+        if not key.upper().startswith("GIT_")
+        or key.upper() in {
+            "GIT_INDEX_FILE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+        }
+        or key.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+
+
+def _native_git_location(
+    root: Path, path: str | None = None, *, git: Path | None = None,
+    other_roots: tuple[Path, ...] | None = None,
+) -> tuple[Path, Path]:
+    """Return a native image and alias directory, or recheck a fixed image."""
+    from onboard_contracts import _path_contains
+
+    scopes = (root, *(other_roots or ()))
+
+    def project_path(candidate: Path) -> bool:
+        return any(
+            (other_roots is not None and candidate.parts[:len(scope.parts)] == scope.parts)
+            or _path_contains(str(scope), str(candidate))
+            for scope in scopes
+        )
+
+    name = "git.exe" if os.name == "nt" else "git"
+    native = {
+        b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+    }
+
+    def accepted(candidate: Path, *, pinned: bool = False) -> Path | None:
+        try:
+            image = candidate.resolve(strict=True)
+            # A pin names the already resolved image, not a new PATH alias.
+            if pinned and str(image) != str(candidate):
+                return None
+            if project_path(image) or not os.access(image, os.X_OK):
+                return None
+            if not image.is_file():
+                return None
+            with image.open("rb") as stream:
+                header = stream.read(4)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if os.name == "nt":
+            if image.suffix.lower() != ".exe" or not header.startswith(b"MZ"):
+                return None
+        elif header not in native:
+            return None
+        return image
+
+    if git is None and os.environ.get("SBTD_PROJECT_SMOKE") == "1":
+        pinned = os.environ.get("SBTD_SMOKE_GIT")
+        git = Path(pinned) if pinned else None
+    if git is not None:
+        image = accepted(git, pinned=True)
+        if image is None:
+            raise FileNotFoundError("the pinned Git executable is not a trusted native Git")
+        return image, image.parent
+
+    search = os.environ.get("PATH", "") if path is None else path
+    directories = search.split(os.pathsep)
+    if os.name == "posix":
+        directories.extend(("/usr/bin", "/bin"))
+    for directory in directories:
+        folder = Path(directory)
+        if not folder.is_absolute() or project_path(folder):
+            continue
+        image = accepted(folder / name)
+        if image is not None:
+            return image, folder
+    raise FileNotFoundError("a native Git installation outside the project is required")
+
+
+
+
+def native_git_argv(
+    root: Path, *arguments: str, path: str | None = None, git: Path | None = None,
+) -> tuple[str, ...]:
+    executable, _ = _native_git_location(root, path, git=git)
+    return (
+        str(executable), "--no-pager", "--no-optional-locks",
+        "-c", "core.fsmonitor=false", "-C", str(root), *arguments,
+    )
+
+
 def subprocess_command(command: tuple[str, ...]) -> tuple[str, ...] | str:
     """Return an executable form of ``command`` for ``subprocess.run``.
 
@@ -1264,20 +1379,21 @@ def project_dependencies(package_data: dict[str, object] | None) -> dict[str, ob
     return dependencies
 
 
-def is_react_project(project_root: Path | None) -> bool:
-    dependencies = project_dependencies(project_package_json(project_root))
+def is_react_project(project_root: Path | None, *, contained: bool = False) -> bool:
+    dependencies = project_dependencies(project_package_json(project_root, contained=contained))
     return any(marker in dependencies for marker in REACT_PROJECT_DEPENDENCY_MARKERS)
 
 
-def has_shadcn_components_config(project_root: Path | None) -> bool:
-    return bool(project_root and (project_root / "components.json").is_file())
+def has_shadcn_components_config(project_root: Path | None, *, contained: bool = False) -> bool:
+    marker = project_metadata_path(project_root, "components.json", contained=contained)
+    return marker is not None and marker.is_file()
 
 
-def should_check_react_bits_tier(project_root: Path | None) -> bool:
+def should_check_react_bits_tier(project_root: Path | None, *, contained: bool = False) -> bool:
     return bool(
         project_root
-        and is_react_project(project_root)
-        and has_shadcn_components_config(project_root)
+        and is_react_project(project_root, contained=contained)
+        and has_shadcn_components_config(project_root, contained=contained)
     )
 
 
@@ -1411,20 +1527,20 @@ def check_maestro_cli(java_check: dict[str, object]) -> dict[str, object]:
     return result
 
 
-def project_package_json(project_root: Path | None) -> dict[str, object] | None:
-    if not project_root:
-        return None
-    package_json = project_root / "package.json"
-    if not package_json.is_file():
+def project_package_json(project_root: Path | None, *, contained: bool = False) -> dict[str, object] | None:
+    package_json = project_metadata_path(project_root, "package.json", contained=contained)
+    if package_json is None:
         return None
     try:
-        return json.loads(package_json.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        with open_regular_file(package_json, "project package metadata") as handle:
+            data = json.loads(handle.read().decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (TaskDataError, UnicodeError, json.JSONDecodeError):
         return None
 
 
-def check_playwright_project(project_root: Path | None) -> dict[str, object]:
-    package_data = project_package_json(project_root)
+def check_playwright_project(project_root: Path | None, *, contained: bool = False) -> dict[str, object]:
+    package_data = project_package_json(project_root, contained=contained)
     config_paths: list[str] = []
     e2e_paths: list[str] = []
     if project_root:
@@ -1434,13 +1550,12 @@ def check_playwright_project(project_root: Path | None) -> dict[str, object]:
             "playwright.config.mts",
             "playwright.config.cts",
         ):
-            candidate = project_root / name
-            if candidate.is_file():
-                config_paths.append(str(candidate))
+            marker = project_metadata_path(project_root, name, contained=contained)
+            if marker is not None and marker.is_file():
+                config_paths.append(str(project_root / name))
         for name in ("tests/e2e", "e2e", "playwright-report", "test-results"):
-            candidate = project_root / name
-            if candidate.exists():
-                e2e_paths.append(str(candidate))
+            if project_metadata_path(project_root, name, contained=contained) is not None:
+                e2e_paths.append(str(project_root / name))
 
     dependencies: dict[str, object] = {}
     scripts: dict[str, object] = {}
@@ -1488,8 +1603,8 @@ def check_playwright_project(project_root: Path | None) -> dict[str, object]:
     }
 
 
-def check_react_bits_project(project_root: Path) -> dict[str, object]:
-    applicable = should_check_react_bits_tier(project_root)
+def check_react_bits_project(project_root: Path, *, contained: bool = False) -> dict[str, object]:
+    applicable = should_check_react_bits_tier(project_root, contained=contained)
     result: dict[str, object] = {
         "applicable": applicable,
         "projectRoot": str(project_root),
@@ -1507,26 +1622,45 @@ def check_react_bits_project(project_root: Path) -> dict[str, object]:
 
 
 def build_project_check(
-    project_root: Path, skip_agents: bool = False
+    project_root: Path, skip_agents: bool = False, *, migration_context: tuple[Path, Path] | None = None
 ) -> dict[str, object]:
+    sbtd = None
+    if migration_context is not None:
+        sbtd = inspect_project_setup(project_root, skip_agents, migration_context=migration_context)
+        if sbtd["status"] != "success":
+            return {"projectRoot": str(project_root), "sbtd": sbtd}
+
     from sbtd_language_tooling import detect_project_languages
+    contained = migration_context is not None or os.environ.get("SBTD_PROJECT_SMOKE") == "1"
 
     return {
         "projectRoot": str(project_root),
-        "playwright": check_playwright_project(project_root),
-        "reactBits": check_react_bits_project(project_root),
-        "sbtd": inspect_project_setup(project_root, skip_agents),
-        "languages": detect_project_languages(project_root),
+        "playwright": check_playwright_project(project_root, contained=contained),
+        "reactBits": check_react_bits_project(project_root, contained=contained),
+        "sbtd": sbtd if sbtd is not None else inspect_project_setup(project_root, skip_agents),
+        "languages": detect_project_languages(project_root, contained=contained),
     }
 
 
 def build_projects_check_results(args: argparse.Namespace) -> dict[str, object]:
     project_roots = resolve_project_roots(args, required=True)
+    manifest = getattr(args, "migration_manifest", None)
+    receipt = getattr(args, "migration_apply_receipt", None)
+    context = None
+    if manifest is not None or receipt is not None:
+        if not manifest or not receipt:
+            raise SystemExit("check-projects requires both migration evidence paths")
+        raw_root = Path(args.projects_root)
+        if len(project_roots) != 1 or not raw_root.is_absolute() or str(raw_root) != str(project_roots[0]):
+            raise SystemExit("migration check-projects requires one canonical project root")
+        if getattr(args, "skip_project_agents", False):
+            raise SystemExit("migration check-projects cannot skip project rules")
+        context = (Path(manifest), Path(receipt))
     return {
         "mode": "check-projects",
         "projects": [
             build_project_check(
-                project_root, bool(getattr(args, "skip_project_agents", False))
+                project_root, bool(getattr(args, "skip_project_agents", False)), migration_context=context
             )
             for project_root in project_roots
         ],
@@ -1540,34 +1674,32 @@ def print_projects_check_results(results: dict[str, object], as_json: bool) -> N
     print("Project checks:")
     for item in results["projects"]:
         print(f"- project root: {item['projectRoot']}")
-        playwright = item["playwright"]
-        print(
-            "  Playwright CLI: "
-            + (
-                "installed"
-                if playwright["installed"]
-                else "missing"
-                if playwright["applicable"]
-                else "not-needed"
+        if "playwright" in item:
+            playwright = item["playwright"]
+            print(
+                "  Playwright CLI: "
+                + (
+                    "installed"
+                    if playwright["installed"]
+                    else "missing"
+                    if playwright["applicable"]
+                    else "not-needed"
+                )
             )
-        )
-        react_bits = item["reactBits"]
-        print(
-            "  React Bits tier selection: "
-            + ("required" if react_bits["applicable"] else "not-needed")
-        )
+            react_bits = item["reactBits"]
+            print(
+                "  React Bits tier selection: "
+                + ("required" if react_bits["applicable"] else "not-needed")
+            )
         sbtd = item["sbtd"]
         print(f"  SBTD state: {sbtd['status']}")
         print(f"  Reason: {sbtd['reason']}")
         if sbtd["nextStep"]:
             print(f"  Next step: {sbtd['nextStep']}")
-        languages = item.get("languages") or []
-        names = (
-            ", ".join(str(entry["display"]) for entry in languages)
-            if languages
-            else "none detected"
-        )
-        print(f"  Languages: {names}")
+        if "languages" in item:
+            languages = item["languages"]
+            names = ", ".join(str(entry["display"]) for entry in languages) if languages else "none detected"
+            print(f"  Languages: {names}")
 
 
 def check_skill(
@@ -2189,8 +2321,6 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
                 item["maintenanceBlockedReason"] = maintenance["blockedReason"]
 
     tools = [check_cli_tool(spec) for spec in CLI_TOOLS]
-    graft_check = check_graft()
-    tools.append(graft_check)
     java_check = check_java_for_maestro()
     maestro_check = check_maestro_cli(java_check)
     tools.append(java_check)
@@ -2238,7 +2368,6 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
             ),
         },
         "runtime": runtime,
-        "graft": graft_check,
         "tools": tools,
         "skills": skills,
         "manualChecks": manual_checks,
@@ -2481,21 +2610,10 @@ def print_check_results(results: dict[str, object], as_json: bool) -> None:
                 print(f"  project: {item['projectInstall']}")
             print(f"  advice: {item['advice']}")
 
-    graft = results["graft"]
-    assert isinstance(graft, dict)
-    print("\nOptional Graft CLI:")
-    print(f"- graft: {graft['status']}")
-    if graft.get("reason"):
-        print(f"  reason: {graft['reason']}")
-    if graft.get("nextStep"):
-        print(f"  next: {graft['nextStep']}")
-    wiring = results.get("graftWiring")
-    if isinstance(wiring, dict):
-        print(f"\nGraft wiring: {wiring.get('status')}")
-        if wiring.get("reason"):
-            print(f"  reason: {wiring['reason']}")
-        if wiring.get("nextStep"):
-            print(f"  next: {wiring['nextStep']}")
+    if "graftRetirement" in results:
+        from sbtd_onboard_retirement import print_report
+
+        print_report(results)
 
     print("\nSkills:")
     for item in results["skills"]:
@@ -2548,7 +2666,7 @@ def print_check_results(results: dict[str, object], as_json: bool) -> None:
         if missing["skills"]:
             print("- skills: " + ", ".join(missing["skills"]))
         print(
-            "Resolve prerequisites for the selected operation only; missing npm and optional Graft do not block unrelated safe work."
+            "Resolve prerequisites for the selected operation only; missing npm does not block unrelated safe work."
         )
     else:
         print("\nMissing summary: none")
@@ -2565,13 +2683,18 @@ def backup_path(target: Path) -> Path:
     index = 1
     while True:
         candidate = target.with_name(f"{target.name}.{today}-{index}")
-        if not candidate.exists():
+        if not filesystem_entry_exists(candidate):
             return candidate
         index += 1
 
 
 def remove_existing_target(target: Path) -> None:
-    if target.is_dir() and not target.is_symlink():
+    from sbtd_migration_files import _is_reparse
+
+    info = target.lstat()
+    if _is_reparse(info) and not stat.S_ISLNK(info.st_mode):
+        raise OSError(f"Refusing to remove a reparse point: {target}")
+    if stat.S_ISDIR(info.st_mode):
         shutil.rmtree(target)
     else:
         target.unlink()
@@ -2637,6 +2760,9 @@ def missing_file_lines(source_text: str, target_text: str) -> list[str]:
     if target_lines:
         target_lines[0] = target_lines[0].removeprefix("\ufeff")
     existing_lines = set(target_lines)
+    if "# ---------- Graft ----------" in existing_lines:
+        # The rc.2 heading describes the same rules. Never rewrite it just for the label.
+        existing_lines.add("# ---------- 历史 Graft 数据 ----------")
     missing_lines: list[str] = []
     pending_separator = False
 
@@ -2655,13 +2781,17 @@ def missing_file_lines(source_text: str, target_text: str) -> list[str]:
     return missing_lines
 
 
-def ensure_file_contains(source: Path, target: Path) -> str:
+def ensure_file_contains(
+    source: Path, target: Path, *, before_write: Callable[[Path], None] | None = None,
+) -> str:
     source_text = source.read_text(encoding="utf-8")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.exists():
         if not source_text.endswith("\n"):
             source_text += "\n"
+        if before_write is not None:
+            before_write(target)
         target.write_text(source_text, encoding="utf-8")
         return "created"
 
@@ -2673,6 +2803,8 @@ def ensure_file_contains(source: Path, target: Path) -> str:
     prefix = "" if not existing or existing.endswith("\n") else "\n"
     separator = "\n" if existing.strip() else ""
     addition = "\n".join(missing_lines) + "\n"
+    if before_write is not None:
+        before_write(target)
     target.write_text(
         f"{existing}{prefix}{separator}{addition}",
         encoding="utf-8",
@@ -2680,31 +2812,237 @@ def ensure_file_contains(source: Path, target: Path) -> str:
     return "updated"
 
 
-def copy_operation(operation: Operation) -> str:
+def _publish_rules_file(staged: Path, target: Path, flags: int) -> None:
+    from sbtd_migration_files import rename_entry_exclusive
+
+    if not flags:
+        rename_entry_exclusive(staged, target)
+        return
+
+    # Immutable/append-only flags can forbid renaming. Replay through the
+    # staged file's descriptor after publication, never through a new pathname.
+    import ctypes
+
+    apply_flags = ctypes.CDLL(None, use_errno=True).fchflags
+    apply_flags.argtypes = [ctypes.c_int, ctypes.c_uint]
+    apply_flags.restype = ctypes.c_int
+    fd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        rename_entry_exclusive(staged, target)
+        if apply_flags(fd, flags):
+            saved_errno = ctypes.get_errno()
+            if saved_errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise OSError(saved_errno, os.strerror(saved_errno), target)
+    finally:
+        os.close(fd)
+
+
+def copy_operation(
+    operation: Operation, *, reset: _ResetSkillCommit | None = None, omp_rules: RulesMirrorPlan | None = None,
+) -> str:
     if operation.same_location:
         return "skipped-same-location"
+    sealed_states = reset.sealed_states if reset is not None else None
+    if omp_rules is not None:
+        # Every target in the approved first-run tree was absent. Never
+        # back up, skip as already valid, or withdraw a new occupant there.
+        target = operation.target
+        directory = operation.kind == "dir"
+
+        def prepare(staged: Path) -> None:
+            if directory:
+                shutil.copytree(operation.source, staged)
+            else:
+                shutil.copy2(operation.source, staged)
+
+        def authorize() -> None:
+            if reset is not None:
+                if not directory:
+                    _require_project_agents_clear(target, reset.project_rules)
+                reset.require_observation_clear(target)
+            if directory and sealed_states is not None:
+                _require_reset_skill_state(target, sealed_states)
+
+        omp_rules.publish_setup(target, prepare, authorize, directory=directory)
+        return "copied"
     if (
         operation.kind == "dir"
         and operation.skip_when_valid
+        and (sealed_states is None or str(operation.target) not in sealed_states)
         and external_skill_target_is_valid(
             operation.target.parent, operation.target.name
         )
     ):
         return "skipped-already-valid"
+    if reset is not None and operation.kind != "dir":
+        reset.require_observation_clear(operation.target)
+    if operation.kind == "file":
+        from sbtd_migration_files import _copy_file_fresh
+        from sbtd_upgrade_paths import same_directory
+
+        project_rules = reset.project_rules if reset is not None else ()
+        target = operation.target
+        anchor = target.parent.resolve()
+        anchor.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".sbtd-rules-stage-", dir=anchor) as directory:
+            staged = Path(directory) / "AGENTS.md"
+            flags = 0
+            if _require_project_agents_clear(target, project_rules):
+                _copy_file_fresh(operation.source, staged)
+                if hasattr(os, "chflags"):
+                    flags = operation.source.lstat().st_flags
+            else:
+                shutil.copy2(operation.source, staged)
+            _require_project_agents_clear(target, project_rules)
+            if reset is not None:
+                reset.require_observation_clear(target)
+            if not same_directory(target.parent.resolve(), anchor):
+                raise _ResetSkillStateChanged("the rules parent changed before publication")
+            # The backup vacated this name. Never overwrite a new occupant.
+            _publish_rules_file(staged, anchor / target.name, flags)
+        return "copied"
     operation.target.parent.mkdir(parents=True, exist_ok=True)
     if operation.kind == "ensure-file-block":
-        return ensure_file_contains(operation.source, operation.target)
-    if operation.kind == "file":
-        shutil.copy2(operation.source, operation.target)
-        return "copied"
-    if operation.target.exists():
-        remove_existing_target(operation.target)
-        action = "overwritten-without-backup"
-    else:
-        action = "copied"
+        return ensure_file_contains(
+            operation.source, operation.target, before_write=reset.require_observation_clear if reset else None,
+        )
+    # An absent target must still use exclusive creation; the withdrawal
+    # callback rechecks sealed existing targets after observing dependencies.
+    expected = sealed_states.get(str(operation.target)) if sealed_states is not None else None
+    detach_link = reset is not None and str(operation.target) in reset.ordinary_skill_links
+    if sealed_states is not None and (expected is None or expected[0]["type"] == "absent"):
+        _require_reset_skill_state(operation.target, sealed_states)
+    exists = detach_link or (expected[0]["type"] != "absent" if expected is not None else operation.target.exists())
+    if exists:
+        _replace_bundled_skill(operation, reset=reset, detach_link=detach_link)
+        return "overwritten-without-backup"
+    if reset is not None:
+        reset.require_observation_clear(operation.target)
     shutil.copytree(operation.source, operation.target)
-    return action
+    return "copied"
 
+
+
+def _replace_bundled_skill(
+    operation: Operation, *, reset: _ResetSkillCommit | None, detach_link: bool,
+) -> None:
+    """Hold the exact original until the tested candidate is live at its bound name."""
+    from uuid import uuid4
+
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import (
+        _lstat, _rename_posix_entry, _require_same_observation, _search_directory_flags, rename_entry_exclusive,
+    )
+    from sbtd_onboard_retirement import confirmed_skill_state
+
+    target = operation.target
+    parent = target.parent.resolve()
+    live = parent / target.name
+    staged = parent / f".sbtd-bundled-stage-{uuid4().hex}"
+    held = parent / f".sbtd-bundled-held-{uuid4().hex}"
+    if reset is not None:
+        reset.require_observation_clear(target)
+    original = None if detach_link else confirmed_skill_state(live, relocating=True)
+    link = live.readlink() if detach_link else None
+    before = live.lstat()
+    if not before.st_ino:
+        raise _ResetSkillStateChanged(f"Bundled Skill identity is unproved: {target}")
+
+    def require_original(path: Path) -> None:
+        _require_same_observation(before, _lstat(path), identity_only=True)
+        if (path.readlink() != link if detach_link else confirmed_skill_state(path, relocating=True) != original):
+            raise _ResetSkillStateChanged(f"Bundled Skill original changed: {path}")
+
+    def move(source: Path, destination: Path) -> None:
+        if os.name == "nt":
+            rename_entry_exclusive(source, destination)
+        else:
+            _rename_posix_entry(Path(source.name), Path(destination.name), from_fd=parent_fd, to_fd=parent_fd)
+
+    with ExitStack() as stack:
+        original_pin = stack.enter_context(ExitStack())
+        original_fd = None
+        if os.name == "nt":
+            from sbtd_retirement_permissions import _file
+
+            _, parent_fd = stack.enter_context(_file(parent, 0, share=3, directory=True))
+            if stat.S_ISDIR(before.st_mode) and not detach_link:
+                _, original_fd = original_pin.enter_context(_file(live, directory=True))
+        else:
+            parent_fd = os.open(parent, _search_directory_flags())
+            stack.callback(os.close, parent_fd)
+            if stat.S_ISDIR(before.st_mode) and not detach_link:
+                original_fd = os.open(live.name, _search_directory_flags(), dir_fd=parent_fd)
+                original_pin.callback(os.close, original_fd)
+        if original_fd is not None:
+            _require_same_observation(before, os.fstat(original_fd), identity_only=True)
+        parent_identity = os.fstat(parent_fd)
+
+        def require_parent() -> None:
+            _require_same_observation(parent_identity, _lstat(target.parent.resolve()), identity_only=True)
+
+        def check_live_tree() -> None:
+            # Editing a descendant need not change the root directory's stat.
+            require_parent()
+            require_original(live)
+
+        require_parent()
+        candidate = None
+        staged_identity = None
+        try:
+            shutil.copytree(operation.source, staged)
+            staged_identity = staged.lstat()
+            candidate = confirmed_skill_state(staged, relocating=True)
+            failures = compare_tree(operation.source, staged)
+            if failures:
+                raise _ResetSkillStateChanged("Bundled Skill staging did not verify: " + ", ".join(failures[:20]))
+            with _skill_withdrawal(target, reset=reset, before_authorize=None if detach_link else check_live_tree):
+                require_parent()
+                _require_same_observation(before, _lstat(live))
+                move(live, held)
+                published = False
+                try:
+                    require_parent()
+                    if reset is not None:
+                        reset.require_observation_clear(target, destructive_setup=True)
+                    require_original(held)
+                    if reset is not None:
+                        reset.check_registrations(target, held, None)
+                    require_parent()
+                    _require_same_observation(staged_identity, _lstat(staged))
+                    move(staged, live)
+                    published = True
+                    if confirmed_skill_state(live, relocating=True) != candidate:
+                        raise _ResetSkillStateChanged(f"Bundled Skill publication did not verify: {target}")
+                    require_parent()
+                    require_original(held)
+                except (ContractError, OSError, RuntimeError, ValueError) as error:
+                    try:
+                        require_parent()
+                        if published or original_fd is None:
+                            require_original(held)
+                        else:
+                            # Return the pinned directory, including edits made before publication.
+                            _require_same_observation(os.fstat(original_fd), _lstat(held), identity_only=True)
+                        if published:
+                            if confirmed_skill_state(live, relocating=True) != candidate:
+                                raise _ResetSkillStateChanged("the published Skill changed and was left in place")
+                            require_parent()
+                            move(live, staged)
+                        move(held, live)
+                    except (ContractError, OSError, RuntimeError, ValueError) as restore_error:
+                        raise _ResetSkillStateChanged(f"{error}; original retained at {held}: {restore_error}") from error
+                    raise
+                original_pin.close()
+                if detach_link:
+                    held.unlink()
+                elif original is not None and not _cleanup_external_path(held, original[0], parent, before):
+                    raise _ResetSkillStateChanged(f"Bundled Skill updated; original retained at {held}")
+        finally:
+            if not _external_path_absent(staged) and (
+                candidate is None or not _cleanup_external_path(staged, candidate[0], parent, staged_identity)
+            ):
+                print(f"Bundled Skill staging retained at {staged}", file=sys.stderr)
 
 
 GITIGNORE_MUST_TRACK_PROBES = (
@@ -2763,10 +3101,7 @@ GITIGNORE_MUST_IGNORE_PROBES = (
     "ai/tasks/archive/2026-Q1/example/reports/raw.json",
     "ai/tasks/archive/undated/example/reports",
     "ai/tasks/archive/undated/example/reports/raw.json",
-    "graft",
-    "graft/index.json",
-    ".graft",
-    ".graft/state.json",
+    *HISTORY_IGNORE_PROBES,
     ".env",
     ".env.local",
     ".impeccable/config.local.json",
@@ -2791,11 +3126,90 @@ class GitignoreVerdict:
     origin: str
 
 
+def _smoke_git_config_scope(root: Path, *, git: Path | None = None) -> bool:
+    """Reject linked config files before Git loads repository settings for smoke."""
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _canonical, _lstat, read_file
+    from sbtd_upgrade_paths import path_contains
+
+    def pointer(path: Path, prefix: str = "") -> str:
+        line = read_file(path).decode("utf-8").rstrip("\r\n")
+        if not line.startswith(prefix) or not line[len(prefix):] or any(c in line for c in "\r\n\0"):
+            raise ValueError("invalid Git administration pointer")
+        return line[len(prefix):]
+
+    def destination(base: Path, value: str) -> Path:
+        # Standard gitfiles can ascend from a verified directory. Never collapse
+        # a name followed by "..": a link there could change Git's destination.
+        path = Path(value)
+        entered = False
+        for part in path.parts:
+            if part == "..":
+                if entered:
+                    raise ValueError("ambiguous Git administration pointer")
+            elif part != path.anchor:
+                entered = True
+        return _canonical(Path(os.path.abspath(base / path)))
+
+    try:
+        dotgit = _canonical(root / ".git")
+        info = _lstat(dotgit)
+        if info is None:
+            # A non-Git fixture must not become an implicit child of another checkout.
+            return all(_lstat(parent / ".git") is None for parent in root.parents)
+        if stat.S_ISDIR(info.st_mode):
+            admin = dotgit
+        elif stat.S_ISREG(info.st_mode):
+            admin = destination(root, pointer(dotgit, "gitdir: "))
+            if not path_contains(admin, root):
+                registered = destination(admin, pointer(_canonical(admin / "gitdir")))
+                if not registered.samefile(dotgit):
+                    return False
+        else:
+            return False
+        common = admin
+        if _lstat(_canonical(admin / "commondir")) is not None:
+            common = destination(admin, pointer(admin / "commondir"))
+            if not path_contains(common, root) and (
+                stat.S_ISDIR(info.st_mode) or admin.parent.name != "worktrees"
+                or not common.samefile(admin.parent.parent)
+            ):
+                return False
+        image, _ = _native_git_location(root, git=git)
+        # Check both shared and worktree-specific configuration before the smoke query.
+        for path in dict.fromkeys((common / "config", common / "config.worktree",
+                                   admin / "config.worktree", common / "info/exclude")):
+            file_info = _lstat(_canonical(path))
+            if file_info is not None and (not stat.S_ISREG(file_info.st_mode) or file_info.st_nlink != 1):
+                return False
+            if file_info is not None and path != common / "info/exclude":
+                # Parse just this already-checked file. Do not discover the
+                # checkout, consult operator config, or open any include target.
+                with open_regular_file(path, "Git smoke config") as config:
+                    checked = subprocess.run(
+                        (str(image), "config", "--no-includes", "--file", "-", "--name-only",
+                         "--get-regexp", r"^(include\.path|includeif\..*\.path)$"),
+                        stdin=config, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        cwd=image.parent,
+                        env={**project_git_environment(smoke=True), "PATH": str(image.parent)},
+                        check=False, timeout=10,
+                    )
+                if checked.returncode != 1:  # 1 alone means no include directive matched.
+                    return False
+        return True
+    except (ContractError, TaskDataError, OSError, RuntimeError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def gitignore_verdicts(
     project_root: Path,
     probes: tuple[str, ...],
     *,
     env: dict[str, str] | None = None,
+    native_git: bool = False,
+    smoke: bool = False,
+    git: Path | None = None,
+    repository_only: bool = False,
 ) -> dict[str, GitignoreVerdict] | str:
     """Resolve every probe in one `git check-ignore` pass.
 
@@ -2813,9 +3227,69 @@ def gitignore_verdicts(
     ignored -- inverting the verdict for the exact case this check exists to
     catch.
     """
+    config_args: tuple[str, ...] = ()
+    if smoke:
+        if not _smoke_git_config_scope(project_root, git=git) or not os.path.lexists(project_root / ".git"):
+            return GITIGNORE_PROBE_ERROR
+        # This is evidence about the selected checkout. Do not follow arbitrary
+        # includes or let a user file outside the checkout establish protection.
+        # In a linked worktree the administrative root may differ from the
+        # checkout. Its info/exclude must still be the real repository file,
+        # not an operator's external file reached through a link.
+        roots = run_project_command(
+            ("git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+             "--git-path", "info/exclude"),
+            project_root, timeout=60, env=env, smoke=True, git=git,
+        )
+        if roots is None or roots.returncode:
+            return GITIGNORE_PROBE_ERROR
+        locations = roots.stdout.removesuffix("\n").split("\n")
+        if len(locations) != 3:
+            return GITIGNORE_PROBE_ERROR
+        top, common, local_excludes = map(Path, locations)
+        from onboard_contracts import ContractError
+        from sbtd_migration_files import _canonical
+        from sbtd_upgrade_paths import path_contains
+        try:
+            if not top.samefile(project_root) or str(local_excludes) != str(common / "info/exclude"):
+                return GITIGNORE_PROBE_ERROR
+            _canonical(local_excludes)
+        except (ContractError, OSError, RuntimeError):
+            return GITIGNORE_PROBE_ERROR
+        config = run_project_command(
+            ("git", "config", "--no-includes", "--null", "--get-regexp",
+             r"^(include\.path|includeif\..*\.path|core\.excludesfile)$"),
+            project_root, timeout=60, env=env, smoke=True, git=git,
+        )
+        if config is None or config.returncode not in (0, 1):
+            return GITIGNORE_PROBE_ERROR
+        excludes = os.devnull
+        for record in config.stdout.split("\0"):
+            if not record:
+                continue
+            key, separator, value = record.partition("\n")
+            if key.lower() != "core.excludesfile" or not separator or not value or value.startswith(("~", "%(")):
+                return GITIGNORE_PROBE_ERROR
+            candidate = project_root / value
+            if ".." in candidate.parts or not candidate.is_relative_to(project_root):
+                return GITIGNORE_PROBE_ERROR
+            try:
+                physical = candidate.resolve()
+                if not physical.is_relative_to(project_root) or (
+                    os.name == "nt" and not path_contains(physical, project_root)
+                ):
+                    return GITIGNORE_PROBE_ERROR
+            except (ContractError, OSError, RuntimeError):
+                return GITIGNORE_PROBE_ERROR
+            excludes = str(physical)
+        config_args = ("-c", f"core.excludesFile={excludes}")
+    elif repository_only:
+        # An explicit empty file also suppresses Git's implicit XDG ignore file.
+        config_args = ("-c", f"core.excludesFile={os.devnull}")
     result = run_project_command(
         (
-            "git",
+            str(git) if git is not None else "git",
+            *config_args,
             "check-ignore",
             "--no-index",
             "-v",
@@ -2827,6 +3301,9 @@ def gitignore_verdicts(
         timeout=60,
         stdin_text="".join(f"{probe}\0" for probe in probes),
         env=env,
+        native_git=native_git,
+        smoke=smoke,
+        git=git,
     )
     if result is None or result.returncode == 128:
         return GITIGNORE_PROBE_UNAVAILABLE
@@ -2949,14 +3426,29 @@ def legacy_external_skill_names_for(canonical_name: str) -> list[str]:
         if replacement_name == canonical_name
     ]
 
+
+def external_transaction_aliases(selected: list[str]) -> list[str]:
+    return list(dict.fromkeys(alias for name in selected for alias in legacy_external_skill_names_for(name)))
+
 def filesystem_entry_exists(path: Path) -> bool:
-    return path.exists() or path.is_symlink()
+    return os.path.lexists(path)
+
+
+def _plain_skill_entry(path: Path, kind: int) -> bool:
+    from sbtd_migration_files import _is_reparse
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_IFMT(info.st_mode) == kind and not _is_reparse(info)
+
 
 def legacy_external_skill_identity_error(target: Path, legacy_name: str) -> str | None:
-    if not target.is_dir() or target.is_symlink():
+    if not _plain_skill_entry(target, stat.S_IFDIR):
         return f"legacy target is not a regular Skill directory: {target}"
     skill_md = target / "SKILL.md"
-    if not skill_md.is_file() or skill_md.is_symlink():
+    if not _plain_skill_entry(skill_md, stat.S_IFREG):
         return f"legacy target has no regular SKILL.md: {target}"
     actual_name = read_skill_frontmatter_name(skill_md)
     if actual_name != legacy_name:
@@ -3706,11 +4198,15 @@ def _external_prepare_cleanup_state(
 
 
 def stage_external_skills(
-    selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path
+    selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, *, fresh_root: bool = False,
 ) -> Path:
     target_dir = _external_directory_path(target_dir, allow_absent=True)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".sbtd-external-staging-", dir=target_dir))
+    if fresh_root:
+        target_dir.mkdir()
+        staging = target_dir
+    else:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".sbtd-external-staging-", dir=target_dir))
     identity: os.stat_result | None = None
     copied: dict[str, os.stat_result] = {}
     writing_notices: str | None = None
@@ -3746,7 +4242,7 @@ def stage_external_skills(
         if (
             expected is None
             or identity is None
-            or not _cleanup_external_path(staging, expected, target_dir, identity)
+            or not _cleanup_external_path(staging, expected, staging.parent, identity)
         ):
             raise ExternalCleanupError(exc, staging) from exc
         raise
@@ -3811,11 +4307,158 @@ def _record_external_cleanup(
     )
 
 
+_SealedSkillStates = dict[str, tuple[dict[str, object], str | None]]
+
+
+class _ResetSkillStateChanged(RuntimeError):
+    pass
+
+
+def _external_commit_result(
+    name: str, target: Path, source_info: dict[str, object], *, existed: bool,
+) -> dict[str, object]:
+    return {
+        "name": name,
+        "repo": source_info["repo"],
+        "target": str(target),
+        "status": "replaced" if existed else "installed",
+        "phase": "commit",
+        "replacedExisting": existed,
+        "sourceUsed": source_info["sourceUsed"],
+        "sourceRevision": source_info["sourceRevision"],
+        "stableSet": source_info.get("stableSet"),
+        "fallbackReason": source_info.get("fallbackReason"),
+    }
+
+
+@dataclass(frozen=True)
+class _ResetSkillCommit:
+    check_registrations: Callable[[Path, Path | None, Path | None], None]
+    sealed_states: _SealedSkillStates | None
+    project_rules: tuple[Path, ...] = ()
+    ordinary_skill_links: frozenset[str] = frozenset()
+    launcher_bindings: tuple[dict[str, object], ...] = ()
+    check_observation_overlap: Callable[..., None] | None = None
+
+    def require_observation_clear(self, *targets: Path, destructive_setup: bool = False) -> None:
+        if self.check_observation_overlap is None:
+            return
+        from onboard_contracts import ContractError
+
+        try:
+            self.check_observation_overlap(*targets, destructive_setup=destructive_setup)
+        except (ContractError, OSError, RuntimeError, ValueError) as exc:
+            reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
+            raise _ResetSkillStateChanged(reason) from exc
+
+    def require_clear(self, target: Path) -> None:
+        from onboard_contracts import ContractError
+
+        if self.sealed_states is not None:
+            _require_reset_skill_state(target, self.sealed_states)
+        self.require_observation_clear(target)
+        # Dependency reads are last: an overlap scan cannot veto a new reference outside this tree.
+        try:
+            self.check_registrations(target, None, None)
+        except _ResetSkillStateChanged:
+            raise  # The init guard already reported the domain the operator must select.
+        except (ContractError, OSError, RuntimeError, ValueError) as exc:
+            reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
+            raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
+
+
+def _require_project_agents_clear(target: Path, project_rules: tuple[Path, ...]) -> bool:
+    if not project_rules:
+        return False
+    from onboard_contracts import ContractError
+    from sbtd_onboard_retirement import project_agents_fenced
+    from sbtd_upgrade_paths import path_contains
+
+    try:
+        physical = target.resolve()
+        projects = [
+            rule for rule in project_rules
+            if str(target) == str(rule) or path_contains(physical, rule) or path_contains(physical, rule.resolve())
+        ]
+        if not projects:
+            return False
+        fenced = any(project_agents_fenced(rule) for rule in projects)
+    except (ContractError, OSError, RuntimeError, ValueError) as exc:
+        raise _ResetSkillStateChanged(f"Could not recheck project AGENTS.md at {target}") from exc
+    if fenced:
+        raise _ResetSkillStateChanged(
+            f"Refusing to replace project AGENTS.md at {target}: the rules contain a Graft fence. "
+            "Use --skip-project-agents or preview and confirm retirement separately."
+        )
+    return True
+
+
+def _preflight_project_agents(operations: list[Operation], project_rules: tuple[Path, ...]) -> None:
+    for op in operations:
+        if op.kind == "file" and not op.same_location:
+            _require_project_agents_clear(op.target, project_rules)
+
+
+def _require_skill_withdrawal_clear(
+    target: Path, *, reset: _ResetSkillCommit | None = None,
+) -> None:
+    if reset is not None:
+        reset.require_clear(target)
+        return
+
+    from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import require_launcher_retirements
+
+    try:
+        require_launcher_retirements((), target=target, environ=os.environ)
+    except (ContractError, OSError, RuntimeError, ValueError) as exc:
+        raise _ResetSkillStateChanged(
+            f"Refusing to withdraw {target}: the affected Codex or OMP domain is not proven clear. "
+            "Preserve the Skill and preview retirement with the explicitly selected domains."
+        ) from exc
+
+
+@contextmanager
+def _skill_withdrawal(
+    target: Path, *, reset: _ResetSkillCommit | None, before_authorize: Callable[[], None] | None = None,
+):
+    bindings = reset.launcher_bindings if reset is not None else ()
+    with ExitStack() if bindings else nullcontext() as gates:
+        if bindings:
+            from onboard_contracts import ContractError
+            from sbtd_launcher_retirement import lock_launcher_retirements
+
+            try:
+                lock_launcher_retirements(bindings, (str(target),), gates)
+            except (ContractError, OSError) as exc:
+                reason = exc.message if isinstance(exc, ContractError) else "retirement locks cannot be acquired"
+                raise _ResetSkillStateChanged(f"Refusing to withdraw {target}: {reason}") from exc
+        if before_authorize is not None:
+            before_authorize()
+        _require_skill_withdrawal_clear(target, reset=reset)
+        yield
+
+
+def _require_reset_skill_state(target: Path, sealed_states: _SealedSkillStates) -> dict[str, object]:
+    from onboard_contracts import ContractError
+    from sbtd_onboard_retirement import confirmed_skill_state
+
+    expected = sealed_states.get(str(target))
+    try:
+        if expected is not None and confirmed_skill_state(target) == expected:
+            return expected[0]
+    except (ContractError, OSError, RuntimeError):
+        pass
+    raise _ResetSkillStateChanged(f"confirmed reset Skill state changed or cannot be checked: {target}")
+
+
 def commit_external_skill_transaction(
     selected: list[str],
     resolved: dict[str, dict[str, object]],
     target_dir: Path,
     staging: Path,
+    *,
+    reset: _ResetSkillCommit | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     from sbtd_migration_files import directory_snapshot
 
@@ -3850,7 +4493,9 @@ def commit_external_skill_transaction(
             raise ExternalCleanupError(exc, retained[0], *retained[1:]) from exc
         raise
     try:
-        results, transaction = _commit_external_skills(selected, resolved, target_dir, staging, rollback, published)
+        results, transaction = _commit_external_skills(
+            selected, resolved, target_dir, staging, rollback, rollback_identity, published, reset,
+        )
     except Exception as exc:  # noqa: BLE001 - do not claim an unknown transaction was unwritten.
         retained = [str(path) for path in (staging, rollback) if filesystem_entry_exists(path)]
         return [{"name": name, "phase": "transaction", "status": "failed", "error": str(exc)} for name in selected], {
@@ -3875,15 +4520,17 @@ def commit_external_skill_transaction(
 
 def _commit_external_skills(
     selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, staging: Path,
-    rollback: Path, published: set[str],
+    rollback: Path, rollback_identity: os.stat_result, published: set[str],
+    reset: _ResetSkillCommit | None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
-    from sbtd_migration_files import rename_directory_exclusive, snapshot
+    from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import lock_launcher_retirements
+    from sbtd_migration_files import _lstat, _require_same_observation, rename_directory_exclusive, snapshot
 
-    legacy_names: list[str] = []
-    for name in selected:
-        for legacy_name in legacy_external_skill_names_for(name):
-            if legacy_name not in legacy_names:
-                legacy_names.append(legacy_name)
+    sealed_states = reset.sealed_states if reset is not None else None
+
+    legacy_names = external_transaction_aliases(selected)
+    targets = [target_dir / name for name in (*selected, *legacy_names)]
     identity_conflicts = [
         {
             "name": legacy_name,
@@ -3916,14 +4563,52 @@ def _commit_external_skills(
     committed: dict[Path, tuple[dict, os.stat_result]] = {}
     results: list[dict[str, object]] = []
     rollback_errors: list[str] = []
+    locks = ExitStack()
+
+    def require_publication_clear(target: Path) -> None:
+        if reset is None:
+            return
+        reset.require_observation_clear(target, destructive_setup=target in moved)
+        if original := moved.get(target):
+            held, expected, identity = original
+            in_rollback = held.parent == rollback
+            if in_rollback:
+                _require_same_observation(rollback_identity, _lstat(rollback), identity_only=True)
+            _require_same_observation(identity, _lstat(held), identity_only=True)
+            if snapshot(held) != expected:
+                raise _ResetSkillStateChanged(f"withdrawn external Skill changed: {held}")
+            reset.check_registrations(target, held, rollback if in_rollback else None)
+
     try:
-        for name in (*selected, *legacy_names):
-            target = target_dir / name
-            if not filesystem_entry_exists(target):
+        check_skill_replacement_targets(targets)
+        if sealed_states is not None:
+            # Staging can take time. Reject drift anywhere in the sealed batch
+            # before withdrawing any live directory; recheck each withdrawal.
+            for name in dict.fromkeys((*sealed_states, *map(str, targets))):
+                _require_reset_skill_state(Path(name), sealed_states)
+        if reset is not None and reset.launcher_bindings:
+            try:
+                lock_launcher_retirements(reset.launcher_bindings, tuple(map(str, targets)), locks)
+            except (ContractError, OSError) as exc:
+                raise _ResetSkillStateChanged("Cannot lock the selected external Skill retirements") from exc
+        for target in targets:
+            expected = sealed_states[str(target)][0] if sealed_states is not None else None
+            identity = _lstat(target)
+            if sealed_states is None and identity is None:
                 continue
-            identity = target.lstat()
-            before = snapshot(target)
-            backup = rollback / name
+            before = expected if expected is not None else snapshot(target)
+            absent = before["type"] == "absent"
+            if reset is not None and (identity is None) != absent:
+                raise _ResetSkillStateChanged(f"confirmed reset Skill state changed: {target}")
+            if not absent:
+                _require_skill_withdrawal_clear(target, reset=reset)
+            try:
+                _require_same_observation(identity, _lstat(target))
+            except ContractError as exc:
+                raise _ResetSkillStateChanged(f"external Skill changed before withdrawal: {target}") from exc
+            if absent:
+                continue
+            backup = rollback / target.name
             if _readonly_posix_directory(target):
                 backup = _set_aside_sibling(target)
             else:
@@ -3938,6 +4623,7 @@ def _commit_external_skills(
             before = snapshot(staging / name)
             if before["type"] != "directory":
                 raise RuntimeError(f"staged External Skill is not a real directory: {staging / name}")
+            require_publication_clear(target)
             try:
                 _publish_external_stage(staging / name, target)
             except ExternalCleanupError:
@@ -3948,23 +4634,11 @@ def _commit_external_skills(
             committed[target] = (before, identity)
             if not os.path.samestat(identity, target.lstat()):
                 raise RuntimeError(f"published External Skill changed: {target}")
-            source_info = resolved[name]
-            result = {
-                "name": name,
-                "repo": source_info["repo"],
-                "target": str(target),
-                "status": "replaced" if existed[name] else "installed",
-                "phase": "commit",
-                "replacedExisting": existed[name],
-                "sourceUsed": source_info["sourceUsed"],
-                "sourceRevision": source_info["sourceRevision"],
-                "stableSet": source_info.get("stableSet"),
-                "fallbackReason": source_info.get("fallbackReason"),
-            }
-            results.append(result)
+            results.append(_external_commit_result(name, target, resolved[name], existed=existed[name]))
 
         for legacy_name in legacy_names:
             if target_dir / legacy_name in moved:
+                require_publication_clear(target_dir / legacy_name)
                 results.append(
                     {
                         "name": legacy_name,
@@ -4034,21 +4708,31 @@ def _commit_external_skills(
             for name in selected
         ]
         retain_rollback = bool(rollback_errors)
+        attempted_rollback = bool(moved or committed)
+        status = "rolled-back" if attempted_rollback else "aborted-before-commit"
+        if retain_rollback:
+            status = "rollback-failed"
+        elif retained_paths:
+            status += "-cleanup-incomplete"
         return results, {
-            "status": ("rollback-failed" if retain_rollback else
-                       "rolled-back-cleanup-incomplete" if retained_paths else "rolled-back"),
-            "rolledBack": True,
+            "status": status,
+            "rolledBack": attempted_rollback and not retain_rollback,
             "rollbackErrors": rollback_errors,
             "rollbackPath": str(rollback) if retain_rollback else None,
             **({"retainedPaths": retained_paths} if retained_paths else {}),
         }
+    finally:
+        locks.close()
 
 
 def remove_legacy_external_targets(
     target_dir: Path,
     selected: list[str],
     extra_legacy_names: list[str] | None = None,
+    *,
+    reset: _ResetSkillCommit | None = None,
 ) -> list[dict[str, object]]:
+    sealed_states = reset.sealed_states if reset is not None else None
     results: list[dict[str, object]] = []
     legacy_names: list[str] = []
     for name in selected:
@@ -4061,23 +4745,26 @@ def remove_legacy_external_targets(
 
     for legacy_name in legacy_names:
         target = target_dir / legacy_name
-        if not filesystem_entry_exists(target):
-            continue
-        identity_error = legacy_external_skill_identity_error(target, legacy_name)
-        if identity_error is not None:
-            results.append(
-                {
-                    "name": legacy_name,
-                    "replacement": canonical_external_skill_name(legacy_name),
-                    "target": str(target),
-                    "status": "failed",
-                    "phase": "preflight-legacy-identity",
-                    "error": identity_error,
-                }
-            )
-            continue
         try:
-            remove_existing_target(target)
+            if not filesystem_entry_exists(target):
+                if sealed_states is not None:
+                    _require_reset_skill_state(target, sealed_states)
+                continue
+            identity_error = legacy_external_skill_identity_error(target, legacy_name)
+            if identity_error is not None:
+                results.append(
+                    {
+                        "name": legacy_name,
+                        "replacement": canonical_external_skill_name(legacy_name),
+                        "target": str(target),
+                        "status": "failed",
+                        "phase": "preflight-legacy-identity",
+                        "error": identity_error,
+                    }
+                )
+                continue
+            with _skill_withdrawal(target, reset=reset):
+                remove_existing_target(target)
             results.append(
                 {
                     "name": legacy_name,
@@ -4087,7 +4774,7 @@ def remove_legacy_external_targets(
                     "phase": "remove-legacy",
                 }
             )
-        except Exception as exc:  # noqa: BLE001 - keep cleanup report per target.
+        except (OSError, _ResetSkillStateChanged) as exc:
             results.append(
                 {
                     "name": legacy_name,
@@ -4177,7 +4864,9 @@ def backup_skill_target(target: Path, backup_dir: Path) -> str | None:
     return str(destination)
 
 
-def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
+def run_external_migration(
+    plan: dict[str, object], *, reset: _ResetSkillCommit | None = None,
+) -> list[dict[str, object]]:
     if plan["status"] != "planned":
         return [
             {
@@ -4186,15 +4875,22 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
             }
         ]
 
+    sealed_states = reset.sealed_states if reset is not None else None
     target_dir = Path(str(plan["targetDir"]))
     remove_legacy = plan.get("removeLegacy")
     if not isinstance(remove_legacy, list):
         raise RuntimeError("external migration removeLegacy must be a list")
-    legacy = [
-        str(name)
-        for name in remove_legacy
-        if filesystem_entry_exists(target_dir / str(name))
-    ]
+    try:
+        legacy = [
+            str(name)
+            for name in remove_legacy
+            if (
+                _require_reset_skill_state(target_dir / str(name), sealed_states)["type"] != "absent"
+                if sealed_states is not None else filesystem_entry_exists(target_dir / str(name))
+            )
+        ]
+    except _ResetSkillStateChanged as exc:
+        return [{"status": "failed", "phase": "preflight", "error": str(exc)}]
     if not legacy:
         return [
             {
@@ -4236,8 +4932,18 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
     if results:
         return results
 
+    try:
+        check_skill_replacement_targets([target_dir / name for name in legacy])
+        if reset is None:
+            for name in legacy:
+                _require_skill_withdrawal_clear(target_dir / name)
+    except (OSError, _ResetSkillStateChanged) as exc:
+        return [{"status": "failed", "phase": "preflight", "error": str(exc)}]
+
     for name in legacy:
         try:
+            if sealed_states is not None:
+                _require_reset_skill_state(target_dir / name, sealed_states)
             backup = backup_skill_target(target_dir / name, backup_dir)
             results.append({"name": name, "status": "backed-up", "backup": backup})
         except Exception as exc:  # noqa: BLE001 - keep migration report per target.
@@ -4248,22 +4954,86 @@ def run_external_migration(plan: dict[str, object]) -> list[dict[str, object]]:
     if any(item["status"] == "failed" for item in results):
         return results
 
-    legacy_removals = remove_legacy_external_targets(target_dir, [], legacy)
+    legacy_removals = remove_legacy_external_targets(target_dir, [], legacy, reset=reset)
     results.extend(legacy_removals)
     return results
 
 
+def check_skill_replacement_targets(targets: list[Path]) -> None:
+    """A replaceable Skill must not contain a host's active configuration."""
+    from onboard_contracts import ContractError, _path_contains
+    from sbtd_omp_sources import active_omp_agent_dir, active_omp_paths
+
+    try:
+        existing = [str(target.resolve()) for target in targets if target.is_dir()]
+        if not existing:
+            return
+        home = user_home()
+        rules = Path(str(active_omp_agent_dir(home=home, environ=os.environ)["agent_dir"]))
+        mcp = Path(str(active_omp_paths(home=home, environ=os.environ)["agent_dir"]))
+        codex = default_codex_home()
+        protected = {str(path.resolve()) for path in (
+            codex, codex / "config.toml", codex / "hooks.json",
+            rules, rules / "mcp.json", rules / ".mcp.json",
+            mcp, mcp / "mcp.json", mcp / ".mcp.json",
+        )}
+    except (ContractError, OSError, RuntimeError, ValueError):
+        raise OSError("Active host configuration paths could not be checked before Skill replacement.") from None
+    for physical in protected:
+        if any(_path_contains(target, physical) for target in existing):
+            raise OSError("A selected Skill replacement overlaps the active host configuration directory.")
+
+
 def execute_external_skill_install(
-    args: argparse.Namespace, selected: list[str], target_dir: Path
+    args: argparse.Namespace, selected: list[str], target_dir: Path,
+    *, reset: _ResetSkillCommit | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     workspace: tempfile.TemporaryDirectory[str] | None = None
     transaction: dict[str, object]
     retained: list[str] = []
+    outcome_unknown = False
     try:
+        targets = [target_dir / name for name in (*selected, *external_transaction_aliases(selected))]
+        check_skill_replacement_targets(targets)
+        if reset is None:
+            for target in targets:
+                _require_skill_withdrawal_clear(target)
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
-        staging = stage_external_skills(selected, resolved, target_dir)
-        results, transaction = commit_external_skill_transaction(selected, resolved, target_dir, staging)
+        omp_rules = getattr(args, "_installer_omp_rules", None)
+        if omp_rules is not None and str(target_dir) != omp_rules.skills_root:
+            from sbtd_installer_omp import RulesScopeChanged
+
+            raise RulesScopeChanged
+        if omp_rules is not None and omp_rules.covers_setup_target(target_dir):
+            from sbtd_installer_omp import RulesScopeChanged
+
+            def prepare(staged: Path) -> None:
+                stage_external_skills(selected, resolved, staged, fresh_root=True)
+
+            def authorize() -> None:
+                if reset is not None:
+                    for target in targets:
+                        reset.require_observation_clear(target)
+                    if reset.sealed_states is not None:
+                        for path in reset.sealed_states:
+                            _require_reset_skill_state(Path(path), reset.sealed_states)
+
+            try:
+                omp_rules.publish_setup(target_dir, prepare, authorize, directory=True)
+            except RulesScopeChanged as error:
+                outcome_unknown = error.published
+                raise
+            results = [
+                _external_commit_result(name, target_dir / name, resolved[name], existed=False)
+                for name in selected
+            ]
+            transaction = {"status": "committed", "rolledBack": False, "rollbackErrors": [], "rollbackPath": None}
+        else:
+            staging = stage_external_skills(selected, resolved, target_dir)
+            results, transaction = commit_external_skill_transaction(
+                selected, resolved, target_dir, staging, reset=reset,
+            )
     except Exception as exc:  # noqa: BLE001 - commit handles its own mutation failures.
         results = [
             {"name": name, "repo": EXTERNAL_SKILL_SOURCES[name]["repo"],
@@ -4272,7 +5042,7 @@ def execute_external_skill_install(
             for name in selected
         ]
         transaction = {
-            "status": "aborted-before-commit", "rolledBack": False,
+            "status": "outcome-unknown" if outcome_unknown else "aborted-before-commit", "rolledBack": False,
             "rollbackErrors": [], "rollbackPath": None,
         }
         if isinstance(exc, ExternalCleanupError):
@@ -4347,6 +5117,17 @@ def migrate_external_skills(args: argparse.Namespace) -> int:
         return 0
 
     identity_failures = external_migration_identity_failures(plan)
+    if not identity_failures:
+        root = Path(str(plan["targetDir"]))
+        canonical = list(plan["requiredCanonical"])
+        names = dict.fromkeys([*canonical, *external_transaction_aliases(canonical), *plan["removeLegacy"]])
+        try:
+            targets = [root / str(name) for name in names]
+            check_skill_replacement_targets(targets)
+            for target in targets:
+                _require_skill_withdrawal_clear(target)
+        except (OSError, _ResetSkillStateChanged) as exc:
+            identity_failures.append({"status": "failed", "phase": "preflight", "error": str(exc)})
     if identity_failures:
         payload["status"] = "failed"
         payload["results"] = identity_failures
@@ -4404,9 +5185,11 @@ def perform_external_skill_install(
     selected: list[str],
     target_dir: Path,
     plan: dict[str, object],
+    *,
+    reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object]:
     """Install one transaction and return its report without printing."""
-    results, transaction = execute_external_skill_install(args, selected, target_dir)
+    results, transaction = execute_external_skill_install(args, selected, target_dir, reset=reset)
     post_check = build_check_results(args)
     return {
         "mode": "install-external-skills",
@@ -4809,8 +5592,11 @@ def missing_required_external_skills(args: argparse.Namespace) -> list[str]:
 
 
 def install_required_external_skills(
-    args: argparse.Namespace, *, overwrite: bool = False
+    args: argparse.Namespace, *, overwrite: bool = False,
+    target_dir: Path | None = None, reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object] | None:
+    omp_rules = getattr(args, "_installer_omp_rules", None)
+    first_run = omp_rules is not None and omp_rules.covers_setup_target(Path(omp_rules.skills_root))
     if overwrite:
         selected = list(EXTERNAL_SKILL_SOURCES)
         if not args.json:
@@ -4819,7 +5605,7 @@ def install_required_external_skills(
                 + ", ".join(selected)
             )
     else:
-        selected = missing_required_external_skills(args)
+        selected = list(EXTERNAL_SKILL_SOURCES) if first_run else missing_required_external_skills(args)
         if not selected:
             return None
         if not args.json:
@@ -4832,18 +5618,20 @@ def install_required_external_skills(
         skills=None if overwrite else ",".join(selected),
         scope="global",
         source="auto",
-        global_skills_dir=getattr(args, "global_skills_dir", None),
+        global_skills_dir=str(target_dir) if target_dir is not None else getattr(args, "global_skills_dir", None),
         replace=False,
         yes=True,
         json=args.json,
         expand_dependencies=overwrite,
+        _installer_omp_rules=omp_rules,
     )
     selected = parse_skill_names(install_args)
-    target_dir = resolve_install_skills_dir(install_args)
+    if target_dir is None:
+        target_dir = resolve_install_skills_dir(install_args)
     plan = external_install_plan(install_args, selected, target_dir)
     if not args.json:
         print_external_install_plan(plan, False)
-    payload = perform_external_skill_install(install_args, selected, target_dir, plan)
+    payload = perform_external_skill_install(install_args, selected, target_dir, plan, reset=reset)
     if not args.json:
         print_external_skill_install_result(payload, False)
     return payload
@@ -5273,12 +6061,6 @@ def copy_caveman_entry(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def remove_caveman_entry(target: Path) -> None:
-    if target.is_symlink() or not target.is_dir():
-        target.unlink()
-    else:
-        shutil.rmtree(target)
-
 
 def caveman_payload_symlink_error(global_skills_dir: Path) -> str | None:
     """Return a fail-closed reason when any caveman family payload is a symlink.
@@ -5361,16 +6143,76 @@ def caveman_maintenance_plan(global_skills_dir: Path) -> dict[str, object]:
     return plan
 
 
-def restore_caveman_family(global_skills_dir: Path, backup_dir: Path | None) -> str | None:
+_CavemanEntry = tuple[dict[str, object], dict[str, tuple[int, ...]]]
+
+
+def _caveman_entry_state(path: Path) -> _CavemanEntry:
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _require_same_observation, directory_snapshot, snapshot
+
     try:
-        for target in caveman_family_dirs(global_skills_dir):
-            remove_caveman_entry(target)
-        if backup_dir:
-            for source in backup_dir.iterdir():
-                copy_caveman_entry(source, global_skills_dir / source.name)
-    except (OSError, shutil.Error) as exc:
-        return str(exc)
-    return None
+        root = path.lstat()
+        if stat.S_ISDIR(root.st_mode):
+            state, entries = directory_snapshot(path)
+        else:
+            state, entries = snapshot(path), []
+        members = {"": root, **{row["path"]: (path / row["path"]).lstat() for row in entries}}
+        _require_same_observation(root, path.lstat())
+    except ContractError as exc:
+        raise _ResetSkillStateChanged(f"Caveman entry cannot be checked: {path}: {exc.message}") from exc
+    # Rename can change the root's ctime. Child identity and metadata must
+    # still match even when the complete contents have the same checksum.
+    return state, {
+        name: (
+            info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, *((info.st_ctime_ns,) if name else ()),
+        )
+        for name, info in members.items()
+    }
+
+
+def _require_caveman_entry_state(path: Path, expected: _CavemanEntry) -> None:
+    if _caveman_entry_state(path) != expected:
+        raise _ResetSkillStateChanged(f"Caveman entry changed: {path}")
+
+
+def _restore_caveman_family(
+    moved: dict[Path, tuple[Path, _CavemanEntry]], published: dict[Path, _CavemanEntry],
+) -> str | None:
+    from sbtd_migration_files import rename_directory_exclusive
+
+    errors: list[str] = []
+    changed: set[Path] = set()
+    for target, expected in reversed(published.items()):
+        try:
+            _require_caveman_entry_state(target, expected)
+            held = _set_aside_sibling(target)
+        except (OSError, _ResetSkillStateChanged) as exc:
+            changed.add(target)
+            errors.append(f"Cannot withdraw {target}: {exc}")
+            continue
+        try:
+            _require_caveman_entry_state(held, expected)
+        except (OSError, _ResetSkillStateChanged) as exc:
+            changed.add(target)
+            try:
+                rename_directory_exclusive(held, target)
+            except OSError as restore_exc:
+                errors.append(f"Concurrent change retained at {held}: {restore_exc}")
+            errors.append(str(exc))
+            continue
+        if not _cleanup_external_path(held, expected[0], held.parent):
+            errors.append(f"Cannot discard attempt output retained at {held}")
+    for target, (original, expected) in reversed(moved.items()):
+        if target in changed:
+            errors.append(f"Original for {target} retained at {original}")
+            continue
+        try:
+            _require_caveman_entry_state(original, expected)
+            rename_directory_exclusive(original, target)
+        except (OSError, _ResetSkillStateChanged) as exc:
+            errors.append(f"Original for {target} retained at {original}: {exc}")
+    return "; ".join(errors) or None
 
 def caveman_family_has_sibling_symlink(global_skills_dir: Path) -> bool:
     if not global_skills_dir.is_dir():
@@ -5430,7 +6272,20 @@ def caveman_family_nested_symlink_reason(global_skills_dir: Path) -> str | None:
 
 
 
-def install_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
+def _require_reset_caveman_states(
+    skills_dir: Path, current: list[Path], sealed_states: _SealedSkillStates,
+) -> None:
+    paths = {str(path) for path in current}
+    paths.update(str(skills_dir / name) for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
+    paths.update(path for path in sealed_states if is_caveman_family_name(Path(path).name))
+    for path in sorted(paths):
+        _require_reset_skill_state(Path(path), sealed_states)
+
+
+def install_caveman_payload(
+    global_skills_dir: Path, *, reset: _ResetSkillCommit | None = None,
+    first_run: Callable[[list[Path]], None] | None = None,
+) -> dict[str, object]:
     result = caveman_maintenance_plan(global_skills_dir)
     result["status"] = "pending"
     result["sourceRepo"] = CAVEMAN_SOURCE_REPO
@@ -5455,10 +6310,19 @@ def install_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
         )
         return result
 
-
+    if first_run is not None and result["state"] != "missing":
+        return {**result, "status": "failed", "error": "First-run Caveman approval cannot replace a Skill."}
     try:
-        return _install_caveman_payload_staged(global_skills_dir, result)
-    except (OSError, shutil.Error) as exc:
+        target_family = caveman_family_dirs(global_skills_dir)
+        sealed_states = reset.sealed_states if reset is not None else None
+        if sealed_states is not None:
+            _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
+        check_skill_replacement_targets(target_family)
+        if reset is None:
+            for target in target_family:
+                _require_skill_withdrawal_clear(target)
+        return _install_caveman_payload_staged(global_skills_dir, result, reset, first_run)
+    except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
         # Staging-directory creation/cleanup, staged reads and the source scan
         # sit outside the transactional backup/replace block; keep the
         # structured JSON contract instead of surfacing a traceback.
@@ -5468,8 +6332,13 @@ def install_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
 
 
 def _install_caveman_payload_staged(
-    global_skills_dir: Path, result: dict[str, object]
+    global_skills_dir: Path, result: dict[str, object], reset: _ResetSkillCommit | None,
+    first_run: Callable[[list[Path]], None] | None,
 ) -> dict[str, object]:
+    from onboard_contracts import ContractError
+    from sbtd_launcher_retirement import lock_launcher_retirements
+
+    sealed_states = reset.sealed_states if reset is not None else None
     with tempfile.TemporaryDirectory(prefix="sbtd-caveman-stage-") as temp_dir:
         stage_root = Path(temp_dir)
         repository = stage_root / "repository"
@@ -5509,6 +6378,10 @@ def _install_caveman_payload_staged(
                 "Pinned caveman family does not match the reviewed payload"
             )
             return result
+        if first_run is not None:
+            first_run(source_family)
+            return {**result, "status": "success", "afterState": "current",
+                    "familySkills": [source.name for source in source_family]}
 
         try:
             global_skills_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -5519,6 +6392,9 @@ def _install_caveman_payload_staged(
             return result
 
         target_family = caveman_family_dirs(global_skills_dir)
+        if sealed_states is not None:
+            _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
+        check_skill_replacement_targets(target_family)
         symlink_error = caveman_payload_symlink_error(global_skills_dir)
         if symlink_error is not None or any(
             target.is_symlink() for target in target_family
@@ -5529,6 +6405,12 @@ def _install_caveman_payload_staged(
                 or "Refusing to replace a symlinked caveman skill directory"
             )
             return result
+        original_states = {}
+        observation_error = None
+        try:
+            original_states = {target: _caveman_entry_state(target) for target in target_family}
+        except (OSError, _ResetSkillStateChanged) as exc:
+            observation_error = exc
         latest_plan = caveman_maintenance_plan(global_skills_dir)
         if latest_plan["state"] == "unknown-drift":
             result.update(latest_plan)
@@ -5545,6 +6427,12 @@ def _install_caveman_payload_staged(
                 )
             )
             return result
+        if observation_error is not None:
+            raise observation_error
+
+        if reset is None:
+            for target in target_family:
+                _require_skill_withdrawal_clear(target)
 
         # Back up whenever a family payload exists at mutation time. Anything
         # computed before the clone cannot see a family that appeared during
@@ -5560,9 +6448,13 @@ def _install_caveman_payload_staged(
                         dir=global_skills_dir.parent,
                     )
                 )
-                for target in target_family:
-                    copy_caveman_entry(target, backup_dir / target.name)
-            except (OSError, shutil.Error) as exc:
+                for target, before in original_states.items():
+                    _require_caveman_entry_state(target, before)
+                    backup = backup_dir / target.name
+                    copy_caveman_entry(target, backup)
+                    if _caveman_entry_state(backup)[0] != before[0]:
+                        raise _ResetSkillStateChanged(f"Caveman backup differs from {target}")
+            except (OSError, _ResetSkillStateChanged) as exc:
                 result["status"] = "failed"
                 result["error"] = (
                     f"Unable to back up caveman workflow skill payload: {exc}"
@@ -5571,52 +6463,85 @@ def _install_caveman_payload_staged(
                     result["backup"] = str(backup_dir)
                 return result
 
-        mutation_started = False
+        moved: dict[Path, tuple[Path, _CavemanEntry]] = {}
+        published: dict[Path, _CavemanEntry] = {}
+        family_locks = ExitStack()
         try:
-            mutation_started = True
-            for target in target_family:
-                remove_caveman_entry(target)
-            for source in source_family:
-                copy_caveman_entry(source, global_skills_dir / source.name)
-        except (OSError, shutil.Error) as exc:
-            restore_error = (
-                restore_caveman_family(global_skills_dir, backup_dir)
-                if mutation_started
-                else None
-            )
+            with tempfile.TemporaryDirectory(prefix=".sbtd-caveman-payload-", dir=global_skills_dir) as staged:
+                staging = Path(staged)
+                for source in source_family:
+                    copy_caveman_entry(source, staging / source.name)
+                candidates = {
+                    staging / source.name: _caveman_entry_state(staging / source.name)
+                    for source in source_family
+                }
+                if classify_caveman_state(staging) != "current":
+                    raise _ResetSkillStateChanged("Caveman staged payload did not verify")
+                if sealed_states is not None:
+                    _require_reset_caveman_states(global_skills_dir, caveman_family_dirs(global_skills_dir), sealed_states)
+                if reset is not None and reset.launcher_bindings:
+                    lock_launcher_retirements(reset.launcher_bindings, tuple(map(str, original_states)), family_locks)
+                for target, before in original_states.items():
+                    _require_caveman_entry_state(target, before)
+                    _require_skill_withdrawal_clear(target, reset=reset)
+                    held = _set_aside_sibling(target)
+                    moved[target] = held, before
+                    _require_caveman_entry_state(held, before)
+                for source, expected in candidates.items():
+                    target = global_skills_dir / source.name
+                    _require_caveman_entry_state(source, expected)
+                    if reset is not None:
+                        reset.require_observation_clear(target, destructive_setup=target in moved)
+                        if target in moved:
+                            held, before = moved[target]
+                            _require_caveman_entry_state(held, before)
+                            reset.check_registrations(target, held, None)
+                    _publish_external_stage(source, target)
+                    published[target] = expected
+                    _require_caveman_entry_state(target, expected)
+            after_state = classify_caveman_state(global_skills_dir)
+            result["afterState"] = after_state
+            if after_state != "current":
+                raise _ResetSkillStateChanged("Caveman workflow skill payload did not verify after sync")
+            # An old family member may have no successor to trigger its publication guard.
+            if reset is not None:
+                for target, (held, before) in moved.items():
+                    if target not in published:
+                        reset.require_observation_clear(target, destructive_setup=True)
+                        _require_caveman_entry_state(held, before)
+                        reset.check_registrations(target, held, None)
+        except (ContractError, OSError, ExternalCleanupError, _ResetSkillStateChanged) as exc:
+            restore_error = _restore_caveman_family(moved, published)
             result["status"] = "failed"
             result["error"] = f"Unable to sync caveman workflow skill payload: {exc}"
             if restore_error:
                 result["restoreError"] = restore_error
-            if backup_dir:
-                result["backup"] = str(backup_dir)
-            return result
-
-        after_state = classify_caveman_state(global_skills_dir)
-        if after_state != "current":
-            restore_error = (
-                restore_caveman_family(global_skills_dir, backup_dir)
-                if mutation_started
-                else None
-            )
-            result["status"] = "failed"
-            result["error"] = "Caveman workflow skill payload did not verify after sync"
-            result["afterState"] = after_state
-            if restore_error:
-                result["restoreError"] = restore_error
-            if backup_dir:
-                result["backup"] = str(backup_dir)
-            return result
-
-        result["status"] = "success"
-        result["afterState"] = after_state
-        result["familySkills"] = [source.name for source in source_family]
+        else:
+            retained = []
+            for held, expected in moved.values():
+                try:
+                    _require_caveman_entry_state(held, expected)
+                except (OSError, _ResetSkillStateChanged):
+                    retained.append(str(held))
+                    continue
+                if not _cleanup_external_path(held, expected[0], held.parent):
+                    retained.append(str(held))
+            if retained:
+                result["status"] = "failed"
+                result["error"] = "Caveman payload updated; original entries retained at " + ", ".join(retained)
+            else:
+                result["status"] = "success"
+                result["familySkills"] = [source.name for source in source_family]
+        finally:
+            family_locks.close()
         if backup_dir:
             result["backup"] = str(backup_dir)
         return result
 
 
-def maintain_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
+def maintain_caveman_payload(
+    global_skills_dir: Path, *, reset: _ResetSkillCommit | None = None,
+) -> dict[str, object]:
     plan = caveman_maintenance_plan(global_skills_dir)
     if plan["state"] == "unknown-drift":
         return {
@@ -5634,7 +6559,7 @@ def maintain_caveman_payload(global_skills_dir: Path) -> dict[str, object]:
         }
     if plan["plannedAction"] == "none":
         return {**plan, "status": "skipped"}
-    return install_caveman_payload(global_skills_dir)
+    return install_caveman_payload(global_skills_dir, reset=reset)
 
 
 def print_caveman_maintenance_details(maintenance: dict[str, object]) -> None:
@@ -5648,7 +6573,9 @@ def print_caveman_maintenance_details(maintenance: dict[str, object]) -> None:
             print(f"- {label}: {value}")
 
 
-def install_caveman(args: argparse.Namespace) -> int:
+def install_caveman(
+    args: argparse.Namespace, *, first_run: Callable[[list[Path]], None] | None = None,
+) -> int:
     try:
         global_skills_dir = resolve_global_skills_dir(args.global_skills_dir)[0]
     except (OSError, RuntimeError) as exc:
@@ -5709,7 +6636,7 @@ def install_caveman(args: argparse.Namespace) -> int:
         )
         return 2
     try:
-        result = install_caveman_payload(global_skills_dir)
+        result = install_caveman_payload(global_skills_dir, first_run=first_run)
     except Exception as exc:  # noqa: BLE001 - preserve the install JSON/text failure contract.
         result = {
             **maintenance,
@@ -6128,14 +7055,32 @@ def run_project_command(
     timeout: int = 900,
     stdin_text: str | None = None,
     env: dict[str, str] | None = None,
+    *,
+    native_git: bool = False,
+    smoke: bool = False,
+    git: Path | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     try:
+        if native_git or smoke:
+            env = project_git_environment(env, smoke=smoke)
+            pinned = git
+            if pinned is None and smoke:
+                value = env.get("SBTD_SMOKE_GIT")
+                pinned = Path(value) if value else None
+            argv = native_git_argv(cwd, *command[1:], path=env.get("PATH", ""), git=pinned)
+            if smoke and env.get("SBTD_SMOKE_GIT", argv[0]) != argv[0]:
+                return None
+            cwd = Path(argv[0]).parent
+            env.update(PATH=str(cwd), GIT_TERMINAL_PROMPT="0")
+        else:
+            argv = subprocess_command(command)
         return subprocess.run(
-            subprocess_command(command),
+            argv,
             cwd=str(cwd),
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8" if native_git or smoke else None,
             errors="replace",
             timeout=timeout,
             input=stdin_text,
@@ -6168,8 +7113,125 @@ def project_status_exit_code(status: object) -> int:
     return 0
 
 
-def project_scaffold_conflict(project_root: Path, skip_agents: bool) -> str | None:
+@contextmanager
+def _open_shadow_git_file(path: Path, *, private_root: Path) -> Iterator[BinaryIO]:
+    if os.name == "nt":
+        from sbtd_migration_files import _create_private_windows_file
+
+        with _create_private_windows_file(path) as (_, fd), os.fdopen(fd, "wb", closefd=False) as target:
+            yield target
+    else:
+        from sbtd_migration_files import _require_darwin_acl_absent, _require_private_darwin_parents
+
+        if sys.platform == "darwin":
+            _require_private_darwin_parents(path, private_root)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as target:
+            if sys.platform == "darwin":
+                _require_darwin_acl_absent(target.fileno())
+            yield target
+
+
+def _git_scratch_parent(excluded: tuple[Path, ...], scratch: Path | None = None) -> Path | None:
+    from onboard_contracts import _path_contains
+
+    if scratch is None:
+        # Do not use gettempdir(): its write probe could touch a selected checkout.
+        fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp" if os.name == "nt" else Path("/tmp")
+        candidates = tuple(Path(value) for key in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(key)))
+        candidates += (fallback,)
+    else:
+        candidates = (scratch,)
+    for candidate in candidates:
+        if not candidate.is_absolute():
+            continue
+        try:
+            parent = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        if parent.is_dir() and not any(_path_contains(str(path), str(parent)) for path in excluded):
+            return parent
+    return None
+
+
+@contextmanager
+def _shadow_git_index(
+    project_root: Path, scratch: Path | None = None, *,
+    git: Path | None = None, selected_roots: tuple[Path, ...] = (),
+) -> Iterator[Path | None]:
+    """Read tracked state without letting Git touch the live index or its split bases."""
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _private_sibling, require_private_directory
+
+    if not os.path.lexists(project_root / ".git"):
+        yield None
+        return
+
+    discovered = run_project_command(
+        ("git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+         "--absolute-git-dir", "--git-common-dir"),
+        project_root, timeout=60, smoke=True, git=git,
+    )
+    if discovered is None or discovered.returncode != 0:
+        yield None
+        return
+    discovered_paths = discovered.stdout.removesuffix("\n").split("\n")
+    if len(discovered_paths) != 3:
+        raise OSError("Git returned ambiguous index locations")
+    top, git_dir, common = map(Path, discovered_paths)
+    if not all(path.is_absolute() for path in (top, git_dir, common)) or not top.samefile(project_root):
+        raise OSError("Git index locations do not belong to the selected checkout")
+    git_dir = git_dir.resolve(strict=True)
+    parent = _git_scratch_parent((top, git_dir, common, *selected_roots), scratch)
+    if parent is None:
+        raise ContractError("privacy-unproven", "Git shadow index requires scratch outside the selected checkouts")
+    if scratch is not None:
+        require_private_directory(parent, darwin_acl=True)
+
+    # GIT_INDEX_FILE alone still lets Git freshen split-index bases in $GIT_DIR.
+    # Keep both index layers private; common config and objects are only read.
+    shadow = _private_sibling(parent, "sbtd-smoke-index-", darwin_acl=True)
+    # The system temp parent may be shared. Only an explicit scratch root
+    # must itself be private; otherwise the proof begins at the fresh shadow.
+    private_root = shadow if scratch is None else parent
+    try:
+        with _open_shadow_git_file(shadow / "commondir", private_root=private_root) as target:
+            target.write((common.as_posix() + "\n").encode("utf-8"))
+
+        def copy_index_input(relative: str) -> None:
+            source = git_dir / relative
+            try:
+                if not source.parent.resolve(strict=True).is_relative_to(git_dir):
+                    raise OSError("Git index input escapes the worktree Git directory")
+                source.lstat()
+            except FileNotFoundError:
+                return
+            target = shadow / relative
+            if target.parent != shadow:
+                require_private_directory(target.parent, create=True, darwin_acl=True)
+            with (
+                open_regular_file(source, "Git shadow index input") as raw,
+                _open_shadow_git_file(target, private_root=private_root) as copy,
+            ):
+                shutil.copyfileobj(raw, copy)
+
+        for relative in ("HEAD", "index", "config.worktree", "info/sparse-checkout"):
+            copy_index_input(relative)
+        if (shadow / "index").exists():
+            for source in git_dir.iterdir():
+                if re.fullmatch(r"sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})", source.name):
+                    copy_index_input(source.name)
+        yield shadow
+    finally:
+        shutil.rmtree(shadow)
+
+
+def project_scaffold_conflict(
+    project_root: Path, skip_agents: bool, *, smoke_scratch: Path | None = None, git: Path | None = None,
+) -> str | None:
     """Reject unsafe destinations and newly hiding existing reserved data."""
+    from onboard_contracts import ContractError
+
     names = (".gitignore",) if skip_agents else (".gitignore", "AGENTS.md")
     try:
         for name in names:
@@ -6191,7 +7253,7 @@ def project_scaffold_conflict(project_root: Path, skip_agents: bool) -> str | No
             )
         )
         existing: list[str] = []
-        for relative in (".sbtd", "docs/handoffs", "graft", ".graft"):
+        for relative in (".sbtd", "docs/handoffs", *HISTORY_DIRS):
             if f"/{relative}" not in missing:
                 continue
             if "/" in relative:
@@ -6206,25 +7268,48 @@ def project_scaffold_conflict(project_root: Path, skip_agents: bool) -> str | No
             existing.append(relative)
         if not existing:
             return None
-        verdicts = gitignore_verdicts(project_root, tuple(existing))
+        verdicts = gitignore_verdicts(
+            project_root, tuple(existing), smoke=smoke_scratch is not None, git=git,
+        )
         if isinstance(verdicts, str) or any(
             not verdicts[path].ignored for path in existing
         ):
             return "Adding ignore rules would newly hide existing reserved data or its protection is unverified."
-        tracked = run_project_command(
-            ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60
-        )
+        if smoke_scratch is not None:
+            with _shadow_git_index(project_root, smoke_scratch, git=git) as shadow:
+                tracked = None if shadow is None else run_project_command(
+                    ("git", f"--git-dir={shadow}", f"--work-tree={project_root}", "ls-files", "-z", "--", *existing),
+                    project_root, timeout=60, smoke=True, git=git,
+                )
+        else:
+            tracked = run_project_command(
+                ("git", "ls-files", "-z", "--", *existing), project_root, timeout=60
+            )
         if tracked is None or tracked.returncode != 0 or tracked.stdout:
             return "Existing reserved data is tracked or its tracked state could not be verified."
-    except (OSError, UnicodeError):
+    except (ContractError, OSError, RuntimeError, TaskDataError, UnicodeError):
         return "Project installation targets could not be safely inspected."
     return None
 
 
-def inspect_project_setup(project_root: Path, skip_agents: bool) -> StateInspection:
-    inspection = inspect_project_state(project_root)
+def inspect_project_setup(
+    project_root: Path, skip_agents: bool, *, migration_context: tuple[Path, Path] | None = None
+) -> StateInspection:
+    git = None
+    if migration_context is None and os.environ.get("SBTD_PROJECT_SMOKE") == "1":
+        try:
+            git, _ = _native_git_location(project_root)
+        except OSError:
+            from sbtd_project import unavailable_project_git
+            return unavailable_project_git()
+    inspection, git = _inspect_project_state(project_root, migration_context=migration_context, git=git)
     if inspection["status"] == "success":
-        conflict = project_scaffold_conflict(project_root, skip_agents)
+        scratch = None
+        if os.environ.get("SBTD_PROJECT_SMOKE") == "1":
+            scratch = Path(os.environ.get("TMPDIR", ""))
+        elif migration_context is not None:
+            scratch = migration_context[0].parent
+        conflict = project_scaffold_conflict(project_root, skip_agents, smoke_scratch=scratch, git=git)
         if conflict:
             inspection.update(
                 status="needs-user",
@@ -6296,7 +7381,7 @@ def _developer_result(
     from sbtd_identity import DeveloperStore, IdentityResult
 
     try:
-        store = DeveloperStore(root, read_only=not create)
+        store = DeveloperStore(root, read_only=not create, git_policy="operator")
         if create:
             return store.ensure(requested, confirmed=True, protect=protect)
         return store.plan(requested)
@@ -6559,16 +7644,14 @@ def build_operations(mode: str, args: argparse.Namespace) -> list[Operation]:
         )
         omp_agents_path, omp_agents_explicit = omp_agents_target()
         if omp_agents_explicit or detect_omp_root() is not None:
-            omp_agents = omp_agents_path.resolve()
-            if omp_agents != global_agents.resolve():
-                operations.append(
-                    Operation(
-                        "omp global AGENTS.md",
-                        GLOBAL_AGENTS_TEMPLATE,
-                        omp_agents,
-                        "file",
-                    )
+            operations.append(
+                Operation(
+                    "omp global AGENTS.md",
+                    GLOBAL_AGENTS_TEMPLATE,
+                    omp_agents_path.resolve(),
+                    "file",
                 )
+            )
 
 
         skills_root = scoped_skills_root(args)
@@ -6611,7 +7694,8 @@ def dedupe_file_operations(operations: list[Operation]) -> list[Operation]:
     unique: list[Operation] = []
     for operation in operations:
         if operation.kind == "file":
-            target = operation.target.resolve()
+            # Backup and publication replace the directory entry, not its symlink referent.
+            target = operation.target.parent.resolve() / operation.target.name
             if target in seen:
                 continue
             seen.add(target)
@@ -6639,11 +7723,12 @@ def build_bundled_skill_migration_plan(
         legacy_targets: list[Path] = []
         for legacy_name in legacy_names:
             legacy_target = skills_root / legacy_name
-            if not legacy_target.exists():
+            if not filesystem_entry_exists(legacy_target):
                 continue
             actual_name = (
                 read_skill_frontmatter_name(legacy_target / "SKILL.md")
-                if legacy_target.is_dir()
+                if _plain_skill_entry(legacy_target, stat.S_IFDIR)
+                and _plain_skill_entry(legacy_target / "SKILL.md", stat.S_IFREG)
                 else None
             )
             if actual_name != legacy_name:
@@ -6684,10 +7769,13 @@ def build_bundled_skill_migration_plan(
     }
 
 
-def run_bundled_skill_migration(plan: dict[str, object]) -> list[dict[str, object]]:
+def run_bundled_skill_migration(
+    plan: dict[str, object], *, reset: _ResetSkillCommit | None = None,
+) -> list[dict[str, object]]:
     if plan.get("status") == "skipped":
         return []
 
+    sealed_states = reset.sealed_states if reset is not None else None
     results: list[dict[str, object]] = []
     for raw_item in cast(list[dict[str, object]], plan.get("migrations") or []):
         canonical_name = str(raw_item["canonicalName"])
@@ -6708,8 +7796,11 @@ def run_bundled_skill_migration(plan: dict[str, object]) -> list[dict[str, objec
 
         for legacy_target in legacy_targets:
             try:
-                remove_existing_target(legacy_target)
-            except OSError as exc:
+                with _skill_withdrawal(legacy_target, reset=reset):
+                    if error := legacy_external_skill_identity_error(legacy_target, legacy_target.name):
+                        raise _ResetSkillStateChanged(error)
+                    remove_existing_target(legacy_target)
+            except (OSError, _ResetSkillStateChanged) as exc:
                 results.append(
                     {
                         "name": legacy_target.name,
@@ -6808,8 +7899,6 @@ def build_plan_payload(
     if global_skills_dir and mode in {"plan", "init", "reset"}:
         payload["cavemanMaintenance"] = caveman_maintenance_plan(global_skills_dir)
         payload["contentAlignment"] = check_content_alignment(global_skills_dir)
-    if mode != "init-projects":
-        payload["graft"] = check_graft()
     return payload
 
 
@@ -6822,25 +7911,10 @@ def print_plan(payload: dict[str, object]) -> None:
         print(f"Skills-only content alignment: {payload['contentAlignment']['status']}")
         if payload["contentAlignment"]["status"] != "aligned":
             print("  Existing valid Skills may be retained; use upgrade for confirmed content alignment.")
-    for label, key in (("Optional Graft CLI", "graft"), ("Graft wiring", "graftWiring")):
-        details = payload.get(key)
-        if isinstance(details, dict):
-            print(f"{label}: {details.get('status')}")
-            if details.get("reason"):
-                print(f"  reason: {details['reason']}")
-            if details.get("nextStep"):
-                print(f"  next: {details['nextStep']}")
-            if key == "graftWiring" and details.get("status") == "planned":
-                for operation in details.get("sharedOperations", []):
-                    print(f"  host resource: {operation['target']}")
-                if details.get("retireLegacy"):
-                    print("  retire only exact owned fixed-root MCP entries for:")
-                    for root in details.get("roots", []):
-                        print(f"    {root}")
-                    for binding in details.get("bindings", []):
-                        if "legacy" in binding:
-                            print(f"  approved old runtime: {json.dumps(binding['legacy'], sort_keys=True)}")
-                    print("  preserve originals; no runtime-directory or backup deletion")
+    if "graftRetirement" in payload:
+        from sbtd_onboard_retirement import print_report
+
+        print_report(payload)
     for item in payload["operations"]:
         if item["sameLocation"]:
             exists = "same source and target"
@@ -6923,10 +7997,6 @@ def print_plan(payload: dict[str, object]) -> None:
         print_sbtd_project_setup_report(cast(dict[str, object], sbtd_init_plan))
 
 
-def operation_allows_existing_target(operation: Operation) -> bool:
-    return operation.kind == "ensure-file-block"
-
-
 def operation_result(
     operation: Operation,
     status: str,
@@ -6995,6 +8065,451 @@ def ensure_confirmed(args: argparse.Namespace, mode: str) -> None:
         )
 
 
+def _setup_directory_effects(
+    skills_root: Path,
+    operations: list[Operation],
+    bundled_plan: dict[str, object],
+    migration_plan: dict[str, object],
+    caveman_plan: dict[str, object] | None,
+    *,
+    overwrite: bool,
+) -> dict[Path, str]:
+    effects = ({op.target: "install" for op in operations if op.kind == "dir" and not op.same_location}
+               if overwrite else {})
+    required = (external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES)) if overwrite else [
+        name for name in EXTERNAL_SKILL_SOURCES if not external_skill_target_is_valid(skills_root, name)
+    ])
+    effects.update((skills_root / name, "remove") for name in (
+        *external_transaction_aliases(required), *cast(list[str], migration_plan["removeLegacy"]),
+    ))
+    effects.update((skills_root / name, "install") for name in required)
+    for item in cast(list[dict[str, list[str]]], bundled_plan["migrations"]):
+        effects.update((Path(path), "remove") for path in item["legacyTargets"])
+    if caveman_plan is not None:
+        effects.update(_caveman_directory_effects(skills_root, caveman_plan))
+    return effects
+
+
+def _caveman_directory_effects(skills_root: Path, plan: dict[str, object]) -> dict[Path, str]:
+    if plan["plannedAction"] not in {"repair", "upgrade"}:
+        return {}
+    return {
+        **dict.fromkeys(caveman_family_dirs(skills_root), "remove"),
+        **dict.fromkeys((skills_root / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF]), "install"),
+    }
+
+
+def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> None:
+    from sbtd_upgrade_paths import paths_overlap
+
+    # An onboarding write can itself turn a missing or current family into a
+    # repair candidate. Check both existing entries and pinned destinations.
+    family = [
+        *caveman_family_dirs(skills_root),
+        *(skills_root / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF]),
+    ]
+    for target in targets:
+        physical = target.resolve()
+        if any(paths_overlap(entry, path) for entry in family for path in (target, physical)):
+            raise RuntimeError(f"Onboard target overlaps the Caveman Skill family: {target}. Select disjoint paths.")
+
+
+# Advertise the current mutation guards to the root installers, not to old plans.
+INSTALLER_WRITE_CONTRACT = 3
+INSTALLER_OMP_WRITE_CONTRACT = 6
+
+
+def installer_setup_preflight(action: str, argv: list[str]) -> int:
+    """Current-source installer contract; validate only required setup inputs."""
+    from importlib import import_module
+    from onboard_contracts import ContractError
+
+    args = build_parser().parse_args([action, *argv])
+    project_only = action == "init-projects"
+    try:
+        modules = {
+            "sbtd_launcher_retirement": "require_launcher_retirements",
+            "sbtd_language_tooling": "detect_project_languages" if project_only else "check_language_tooling",
+        }
+        if not project_only:
+            modules["sbtd_onboard_retirement"] = "preview"
+        if not project_only or not args.skip_project_agents:
+            modules["sbtd_retirement"] = "inspect_retirement"
+        for name, required in modules.items():
+            source = SKILL_DIR / "scripts" / f"{name}.py"
+            module = import_module(name) if source.is_file() else None
+            if not callable(getattr(module, required, None)):
+                raise RuntimeError(f"the selected package lacks a usable {source.name}")
+            if name == "sbtd_onboard_retirement" and getattr(module, "INSTALLER_WRITE_CONTRACT", None) != INSTALLER_WRITE_CONTRACT:
+                raise RuntimeError("the selected package lacks the current setup observation contract")
+        operations = build_operations(action, args)
+        if action != "reset":
+            # The wrapper's reset plan checks the write set after retirement suppression.
+            project_rules = tuple(root / "AGENTS.md" for root in resolve_project_roots(args))
+            _preflight_project_agents(operations, project_rules)
+        if project_only:
+            return 0
+
+        skills_root = scoped_skills_root(args)
+        _check_installer_caveman_overlap(skills_root, [
+            op.target for op in operations if not op.same_location
+        ])
+        failures = external_migration_identity_failures(build_external_migration_plan(args))
+        if failures:
+            print("External mattpocock migration blocked before installation:", file=sys.stderr)
+            for item in failures:
+                print(f"- {item['target']}: {item['error']}", file=sys.stderr)
+            return 2
+        selected = (
+            external_skill_dependency_closure(list(EXTERNAL_SKILL_SOURCES))
+            if action == "reset" else missing_required_external_skills(args)
+        )
+        if selected:
+            # Stable source resolution reads and verifies inputs; it does not stage files.
+            resolve_external_install_sources(selected, "stable", SKILL_DIR)
+    except (ContractError, ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError) as error:
+        print(f"Onboard setup preflight: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def installer_mcp_scope_preflight(menu_target: str, argv: list[str]) -> int:
+    """Check setup's original write set before its Skill targets change."""
+    return _installer_mcp_preflight(menu_target, argv, server_name=None)
+
+
+def installer_omp_setup(menu_target: str, argv: list[str]) -> int:
+    """Run confirmed setup with the same first-run mirror that was displayed."""
+    from onboard_contracts import ContractError
+    from sbtd_installer_omp import RulesMirrorPlan, RulesScopeChanged
+
+    action, token, *options = argv
+    parser = build_parser()
+    args = parser.parse_args([action, *options])
+    validate_retirement_args(args, parser=parser)
+    if action == "init":
+        _check_migration_context(parser, args)
+    try:
+        approved = RulesMirrorPlan.from_token(token)
+        if (
+            args.platform != "oh-my-pi" or action not in {"init", "reset"} or not args.yes
+            or approved.target != str(Path(menu_target).absolute())
+            or approved.identities[-3:] != [None, None, None]
+        ):
+            raise RulesScopeChanged
+    except (RuntimeError, TypeError, ValueError) as error:
+        print(f"OMP rules mirror setup: {error}. No setup changes were started.", file=sys.stderr)
+        return 2
+    args._installer_omp_rules = approved
+    code = run(action, args)
+    if code == 0:
+        try:
+            approved.require_current()
+            approved.bind_setup_skills()
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            print(f"OMP rules mirror setup: {error}. MCP configuration was not started.", file=sys.stderr)
+            return 2
+        print(f"omp-rules:{approved.token()}")
+    return code
+
+
+def installer_omp_caveman(menu_target: str, argv: list[str]) -> int:
+    """Continue the same first-run scope after the separately confirmed MCP decision."""
+    from onboard_contracts import ContractError
+    from sbtd_installer_omp import RulesMirrorPlan, RulesScopeChanged
+    from sbtd_onboard_retirement import require_setup_observation_domains_clear
+
+    action, token, *options = argv
+    args = build_parser().parse_args([action, *options])
+    skills_root = scoped_skills_root(args)
+    try:
+        approved = RulesMirrorPlan.from_token(token)
+        if args.platform != "oh-my-pi" or action not in {"init", "reset"} or not args.yes:
+            raise RulesScopeChanged
+        if approved.target != str(Path(menu_target).absolute()):
+            raise RulesScopeChanged
+        approved.require_scope(action, _installer_global_agents(build_operations(action, args)), skills_root)
+        bound = approved.covers_setup_target(skills_root)
+        if bound:
+            approved.require_skills_root(skills_root)
+    except (ContractError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"OMP optional Caveman setup: {error}. No Caveman changes were started.", file=sys.stderr)
+        return 2
+
+    args.agent = args.platform
+    # Keep the same selection throughout the optional action, including the
+    # path resolver run by install-caveman itself.
+    args.global_skills_dir = str(skills_root)
+    if not bound:
+        return install_caveman(args)
+    projects = list(map(str, resolve_project_roots(args)))
+    home = user_home()
+
+    def publish(sources: list[Path]) -> None:
+        expected: dict[str, _CavemanEntry] = {}
+
+        def prepare(directory: Path) -> None:
+            for source in sources:
+                staged = directory / source.name
+                copy_caveman_entry(source, staged)
+                expected[source.name] = _caveman_entry_state(staged)
+            verify_family(directory)
+            approved.require_skills_root(skills_root)
+            if classify_caveman_state(skills_root) != "missing":
+                raise _ResetSkillStateChanged("First-run Caveman approval cannot replace a Skill.")
+
+        def authorize(target: Path) -> None:
+            try:
+                require_setup_observation_domains_clear(target, args=args, projects=projects, home=home, environ=os.environ)
+            except ContractError as error:
+                raise _ResetSkillStateChanged(error.message) from error
+
+        def verify(target: Path) -> None:
+            _require_caveman_entry_state(target, expected[target.name])
+
+        def verify_family(directory: Path) -> None:
+            if classify_caveman_state(directory) != "current":
+                raise _ResetSkillStateChanged("Caveman workflow Skill payload did not verify")
+
+        approved.publish_optional_skills(skills_root, [source.name for source in sources], prepare,
+                                         authorize, verify, verify_family)
+
+    return install_caveman(args, first_run=publish)
+
+
+def _installer_mirror_target(physical_target: Path) -> Path | None:
+    from sbtd_upgrade_paths import path_contains
+
+    selected, explicit = omp_agents_target()
+    if explicit:
+        return None
+    selected = selected.resolve()
+    sibling = physical_target.with_name("AGENTS.md")
+    return sibling if path_contains(selected, sibling) and path_contains(sibling, selected) else None
+
+
+def _installer_global_agents(operations: list[Operation]) -> Path:
+    return next(op.target for op in operations if op.label == "codex global AGENTS.md")
+
+
+def installer_mcp_preflight(
+    menu_target: str, argv: list[str], *, server_name: str, case_insensitive_omp: bool = False,
+    omp_rules_plan: str | None = None,
+) -> int:
+    """Check only the generic installer menu action, in Onboard's import context."""
+    return _installer_mcp_preflight(
+        menu_target, argv, server_name=server_name, case_insensitive_omp=case_insensitive_omp,
+        omp_rules_plan=omp_rules_plan,
+    )
+
+
+def _installer_mcp_preflight(
+    menu_target: str, argv: list[str], *, server_name: str | None, case_insensitive_omp: bool = False,
+    omp_rules_plan: str | None = None,
+) -> int:
+    from onboard_contracts import ContractError
+    from sbtd_installer_omp import (
+        RulesMirrorPlan, RulesScopeChanged, destination_identity, print_destination_preflight,
+        resolve_destination, verify_file,
+    )
+    from sbtd_migration_files import _lstat
+    from sbtd_upgrade_paths import path_contains, paths_overlap
+
+    args = build_parser().parse_args(["plan", *argv])
+    scope_only = server_name is None
+    if args.platform == "codex" and not scope_only:
+        try:
+            from sbtd_cleanup_targets import _codex_home
+            from sbtd_migration_files import _canonical
+
+            target = _canonical(_codex_home(Path.home(), os.environ) / "config.toml")
+        except (ContractError, ImportError, OSError, RuntimeError, ValueError):
+            print("The Codex MCP destination is not physical. No configuration was written.", file=sys.stderr)
+            return 2
+        try:
+            from sbtd_retirement import _toml_document
+
+            # The menu creates nonempty TOML even when a rootless preflight
+            # had no config to read. Check the same reader used by plan/check.
+            _toml_document(b"[mcp_servers]\n")
+        except (ContractError, ImportError, TypeError):
+            print(
+                "Prepare the selected Onboard Python dependencies first: no usable TOML reader (tomllib or tomlkit).",
+                file=sys.stderr,
+            )
+            return 2
+    elif args.platform == "codex":
+        target = default_codex_home() / "config.toml"
+    elif args.platform == "claude":
+        override = os.environ.get("CLAUDE_CONFIG_DIR")
+        target = (Path(override).absolute() if override else user_home()) / ".claude.json"
+    else:
+        target = Path(menu_target).absolute()
+    omp = args.platform == "oh-my-pi"
+    direct_write = omp and not scope_only
+    try:
+        physical_target = resolve_destination(target) if omp else target.resolve()
+        omp_identity = destination_identity(physical_target) if direct_write else None
+    except (ContractError, OSError, RuntimeError, ValueError):
+        print("The MCP destination cannot be resolved safely. No configuration was written.", file=sys.stderr)
+        return 2
+    skills_root = scoped_skills_root(args)
+    try:
+        _check_installer_caveman_overlap(skills_root, [target, physical_target])
+    except (ContractError, OSError, RuntimeError, ValueError) as error:
+        print(f"{error} No configuration was written.", file=sys.stderr)
+        return 2
+    action = args.action or "init"
+    if action == "reset" and any(
+        path_contains(target, project) or path_contains(physical_target, project)
+        for project in resolve_project_roots(args)
+    ):
+        print("The MCP destination overlaps a selected reset project. No configuration was written.",
+              file=sys.stderr)
+        return 2
+
+    operations = build_operations(action, args)
+    mirror = None
+    approved = None
+    try:
+        if omp and scope_only and _lstat(target.parent.parent) is None:
+            sibling = _installer_mirror_target(physical_target)
+            if sibling is not None:
+                agents = _installer_global_agents(operations)
+                physical_agents = agents.parent.resolve() / agents.name
+                # Setup already creates a coalesced global target itself.
+                if not (path_contains(sibling, physical_agents) and path_contains(physical_agents, sibling)):
+                    identity = destination_identity(physical_target)
+                    if identity[-3:] != [None, None, None] or _lstat(sibling) is not None:
+                        raise RulesScopeChanged
+                    approved = RulesMirrorPlan(
+                        str(target), str(physical_target), identity, action, str(agents), str(skills_root),
+                    )
+                    mirror = Operation("omp global AGENTS.md", GLOBAL_AGENTS_TEMPLATE, sibling, "file")
+        elif omp_rules_plan is not None:
+            approved = RulesMirrorPlan.from_token(omp_rules_plan)
+            sibling = _installer_mirror_target(physical_target)
+            if sibling is None or omp_identity is None:
+                raise RulesScopeChanged
+            approved.require_scope(action, _installer_global_agents(operations), skills_root)
+            approved.require_destination(target, physical_target, omp_identity)
+            # The originally absent root must not add an implicit setup write.
+            operations = [
+                op for op in operations
+                if op.label != "omp global AGENTS.md" or str(op.target) != str(sibling)
+            ]
+            mirror = Operation("omp global AGENTS.md", GLOBAL_AGENTS_TEMPLATE, sibling, "file")
+    except (ContractError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"OMP rules mirror preflight: {error}. No configuration was written.", file=sys.stderr)
+        return 2
+    directory_effects = _setup_directory_effects(
+        skills_root, operations, build_bundled_skill_migration_plan(action, args),
+        build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
+        overwrite=action == "reset",
+    )
+    if action == "init" or mirror is not None:
+        writes = [
+            op.target for op in operations
+            if not op.same_location and (
+                action != "init" or op.kind != "dir"
+                or operation_plan_entry(op)["plannedActionOnInit"] != "skipped-already-valid"
+            )
+        ]
+    if mirror is not None:
+        rules = mirror.target
+        try:
+            _check_installer_caveman_overlap(skills_root, [rules])
+            selected_rules = (root / "AGENTS.md" for root in resolve_project_roots(args))
+            for path in (*directory_effects, *writes, *selected_rules):
+                if paths_overlap(rules, path) or paths_overlap(rules, path.resolve()):
+                    raise RuntimeError(f"OMP rules destination {str(rules)!r} overlaps {str(path)!r}")
+                if (
+                    approved is not None and approved.covers_setup_target(path)
+                    and str(path) != approved.agents_target and not path_contains(path, skills_root)
+                ):
+                    raise RulesScopeChanged
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            print(f"{error}. No configuration was written.", file=sys.stderr)
+            return 2
+    if action == "init":
+        for path in (*directory_effects, *writes):
+            try:
+                overlap = (
+                    paths_overlap(target, path) or paths_overlap(physical_target, path)
+                    or paths_overlap(physical_target, path.resolve())
+                )
+            except (ContractError, OSError, RuntimeError, ValueError):
+                print("Cannot establish the MCP installation write scope. No configuration was written.", file=sys.stderr)
+                return 2
+            if overlap:
+                print(
+                    f"The MCP destination {str(target)!r} overlaps installation target {str(path)!r}. "
+                    "No configuration was written.",
+                    file=sys.stderr,
+                )
+                return 2
+    else:
+        from sbtd_onboard_retirement import preview, print_report
+
+        view, _, _ = preview(
+            args, action="reset", operations=operations if mirror is None else [*operations, mirror],
+            skills_root=skills_root,
+            home=user_home(), environ=os.environ, plan_entries=(), directory_effects=directory_effects,
+            menu_target=target,
+        )
+        if view["blocked"]:
+            print_report({"graftRetirement": view})
+            return 2
+
+    if scope_only:
+        if approved is not None:
+            print(approved.token())
+        return 0
+
+    if omp_identity is not None and omp_identity[-1] is None:
+        print_destination_preflight(
+            physical_target, omp_identity, None, rules_source=mirror.source if mirror is not None else None,
+        )
+        return 0
+    fold = case_insensitive_omp and direct_write
+    try:
+        from sbtd_cleanup_legacy import _omp_launch_environment
+        from sbtd_retirement import _OmpObservation, _watch
+
+        if omp_identity is None:
+            try:
+                physical_target.lstat()
+            except FileNotFoundError:
+                return 0
+        home_paths = _omp_launch_environment(user_home(), os.environ)
+        roots = tuple(resolve_project_roots(args))
+        codex = args.platform == "codex"
+        observation = None if codex else _OmpObservation(home_paths, roots, physical_target.parent, False)
+        with open_regular_file(physical_target, "selected MCP configuration") as stream:
+            if omp_identity is not None:
+                verify_file(stream.fileno(), omp_identity[-1])
+            raw = stream.read()
+            recognized, observed = _watch(
+                raw, "codex-mcp" if codex else "omp-mcp", set(),
+                observation=observation, codex_environ=home_paths, codex_cwds=tuple(map(str, roots)),
+                observe_named=True, mcp_slot=server_name, mcp_case_insensitive=fold,
+            )
+    except (ContractError, TaskDataError, ImportError, OSError, RuntimeError, ValueError):
+        print("The selected MCP configuration cannot be inspected. No configuration was written.", file=sys.stderr)
+        return 2
+
+    if recognized or observed:
+        print(
+            "The MCP menu cannot replace an existing legacy registration. "
+            "Use the separate retirement workflow first. No configuration was written.",
+            file=sys.stderr,
+        )
+        return 2
+    if omp_identity is not None:
+        print_destination_preflight(physical_target, omp_identity, raw, powershell=fold)
+    return 0
+
+
 def run(mode: str, args: argparse.Namespace) -> int:
     # One process may run several modes; a note left by an earlier run would
     # make a later one report checks it never skipped.
@@ -7044,30 +8559,23 @@ def run(mode: str, args: argparse.Namespace) -> int:
 
         return run_cleanup_legacy(args)
     if mode in {"init", "init-projects"} and getattr(args, "migration_manifest", None):
-        from sbtd_graft_deployment import run_migration_init
+        from sbtd_deployment import run_migration_init
 
         return run_migration_init(mode, args)
     if mode == "check":
         results = build_check_results(args)
-        if (
-            getattr(args, "platform", None) in {"codex", "omp", "oh-my-pi"}
-            or getattr(args, "graft_hooks", False)
-            or getattr(args, "graft_retire_legacy", False)
-            or getattr(args, "graft_legacy_bindings", None)
-        ):
-            from sbtd_graft_deployment import plan_normal_wiring
+        from sbtd_onboard_retirement import preview
 
-            results["graftWiring"] = plan_normal_wiring(
-                mode, args,
-                installation_targets=[
-                    op.target for op in build_operations(mode, args) if not op.same_location
-                ],
-            )
+        retirement, _, _ = preview(
+            args, action="check", operations=(), skills_root=scoped_skills_root(args),
+            home=user_home(), environ=os.environ, plan_entries=(),
+        )
+        results["graftRetirement"] = retirement
         developer_plan = build_developer_plan(args)
         if developer_plan is not None:
             results["developerPlan"] = developer_plan
         print_check_results(results, args.json)
-        if cast(dict[str, object], results.get("graftWiring", {})).get("status") == "blocked":
+        if retirement["blocked"]:
             return 2
         if developer_plan is not None:
             if not args.json:
@@ -7113,17 +8621,6 @@ def run(mode: str, args: argparse.Namespace) -> int:
         return install_agent_cli(args)
     if mode == "install-rtk":
         return install_rtk(args)
-    if mode == "install-graft":
-        payload, code = install_graft(
-            confirmed=bool(args.yes),
-            telemetry_only=bool(args.telemetry_only),
-        )
-        if args.json:
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-        else:
-            print("Graft installation:")
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return code
     if mode == "install-caveman":
         return install_caveman(args)
     if mode == "install-java":
@@ -7139,6 +8636,21 @@ def run(mode: str, args: argparse.Namespace) -> int:
     if mode == "promote-external-skills-stable":
         return promote_external_skills_stable(args)
 
+    if getattr(args, "retirement_only", False):
+        from sbtd_onboard_retirement import run_retirement_only
+
+        return run_retirement_only(args, skills_root=scoped_skills_root(args), home=user_home(), environ=os.environ)
+
+    if mode == "reset" and getattr(args, "confirm_retirement", None) is not None:
+        with ExitStack() as withdrawal_locks:
+            return _run_setup(mode, args, withdrawal_locks=withdrawal_locks)
+    return _run_setup(mode, args)
+
+
+def _run_setup(
+    mode: str, args: argparse.Namespace, *, withdrawal_locks: ExitStack | None = None,
+) -> int:
+
     if mode in {"init", "reset"} and not args.json:
         print_check_results(build_check_results(args), False)
         print("")
@@ -7149,6 +8661,27 @@ def run(mode: str, args: argparse.Namespace) -> int:
     # Use the selected action to plan targets, never to dispatch writes.
     planned_action = (getattr(args, "action", None) or "init") if mode == "plan" else mode
     operations = build_operations(planned_action, args)
+    omp_rules = getattr(args, "_installer_omp_rules", None)
+    omp_agents = None
+    omp_skills = False
+    if omp_rules is not None:
+        from onboard_contracts import ContractError
+        from sbtd_installer_omp import RulesScopeChanged
+
+        try:
+            agents = _installer_global_agents(operations)
+            omp_rules.require_scope(planned_action, agents, global_skills_dir)
+            if _installer_mirror_target(Path(omp_rules.physical)) is None or any(
+                op.label == "omp global AGENTS.md" for op in operations
+            ):
+                raise RulesScopeChanged
+            omp_rules.require_current()
+            if omp_rules.covers_setup_target(agents):
+                omp_agents = agents
+            omp_skills = omp_rules.covers_setup_target(global_skills_dir)
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            print(f"OMP rules mirror setup: {error}. No setup changes were started.", file=sys.stderr)
+            return 2
     bundled_migration_plan = build_bundled_skill_migration_plan(planned_action, args)
     external_migration_plan = (
         {
@@ -7170,17 +8703,141 @@ def run(mode: str, args: argparse.Namespace) -> int:
     )
     if mode == "plan":
         plan_payload["plannedAction"] = planned_action
-    from sbtd_graft_deployment import plan_normal_wiring
-
-    wiring_plan = plan_normal_wiring(
-        planned_action, args,
-        installation_targets=[op.target for op in operations if not op.same_location],
-    )
-    if wiring_plan["status"] != "skipped":
-        plan_payload["graftWiring"] = wiring_plan
+    retirement = execution = None
+    reset: _ResetSkillCommit | None = None
+    sealed_states: _SealedSkillStates | None = None
     developer_plan = build_developer_plan(args)
+    bound_init = planned_action == "init" and any(
+        getattr(args, name, None) for name in ("retirement_binding", "retirement_domain", "confirm_retirement")
+    )
+    ordinary_init = planned_action == "init" and not bound_init
+    caveman_plan = cast(dict[str, object], plan_payload.get("cavemanMaintenance", {}))
+    caveman_refusal: dict[str, object] | None = None
+    directory_effects = (
+        _setup_directory_effects(
+            global_skills_dir, operations, bundled_migration_plan, external_migration_plan,
+            None if ordinary_init else caveman_plan, overwrite=planned_action == "reset",
+        ) if planned_action in {"init", "reset"} else {}
+    )
+    if planned_action in {"init", "reset"}:
+        retirement_home = user_home()
+    if mode in {"plan", "reset"} or bound_init:
+        from sbtd_onboard_retirement import preview
+
+        retirement, execution, suppressed = preview(
+            args, action=planned_action, operations=operations, skills_root=global_skills_dir,
+            home=retirement_home, environ=os.environ, plan_entries=plan_payload["operations"],
+            directory_effects=directory_effects, baseline=plan_payload["contentAlignment"].get("baseline"),
+            developer_plan=developer_plan,
+        )
+        plan_payload["graftRetirement"] = retirement
+        if retirement.get("confirmationId") is not None:
+            sealed_states = {
+                str(row["target"]): (
+                    cast(dict[str, object], row["before"]), cast(str | None, row["identityPermissions"]),
+                )
+                for row in cast(list[dict[str, object]], retirement.get("extraDirectoryEffects", []))
+            }
+        if suppressed:
+            operations = [op for index, op in enumerate(operations) if index not in suppressed]
+            plan_payload["operations"] = [
+                row for index, row in enumerate(plan_payload["operations"]) if index not in suppressed
+            ]
     if developer_plan is not None:
         plan_payload["developerPlan"] = developer_plan
+
+    bindings = retirement.get("launcherRetirements", []) if retirement else []
+    selected_projects = resolve_project_roots(args)
+    if bindings:
+        from sbtd_onboard_retirement import bound_project_rules
+
+        project_rules = bound_project_rules(bindings)
+    else:
+        project_rules = tuple(root / "AGENTS.md" for root in selected_projects)
+
+    observation_guard = None
+    if planned_action in {"init", "reset"}:
+        from functools import partial
+        from sbtd_onboard_retirement import require_setup_observation_domains_clear
+
+        projects = list(map(str, selected_projects))
+        if execution is not None:
+            selections = execution[0]["selections"]
+            projects = selections.get("observation_roots", selections["projects"])
+        observation_guard = partial(
+            require_setup_observation_domains_clear, args=args, projects=projects, home=retirement_home,
+            environ=os.environ, bindings=bindings, rootless_codex_init=ordinary_init and not projects,
+        )
+
+    def project_agents_error() -> str | None:
+        try:
+            _preflight_project_agents(operations, project_rules)
+        except _ResetSkillStateChanged as exc:
+            reason = str(exc)
+            plan_payload["projectAgentsSafety"] = {"status": "blocked", "reason": reason}
+            print(reason, file=sys.stderr)
+            return reason
+        return None
+
+    preflight_error = project_agents_error() if mode != "reset" else None
+    if planned_action in {"init", "init-projects"}:
+        from onboard_contracts import ContractError
+        from sbtd_launcher_retirement import live_launchers, require_launcher_retirements
+        from sbtd_onboard_retirement import require_selected_execution_dependencies_clear
+
+        def check_init_registrations(target: Path, held: Path | None, rollback: Path | None) -> None:
+            if planned_action == "init-projects":
+                require_launcher_retirements(
+                    bindings, target=target, environ=os.environ, after_withdrawal=held is not None,
+                )
+                return
+            if not bindings and held is None:
+                _require_skill_withdrawal_clear(target)
+            else:
+                require_launcher_retirements(
+                    bindings, target=target, environ=os.environ, after_withdrawal=held is not None,
+                )
+                if any(row["target"] == str(target) for row in bindings):
+                    return
+                if held is not None and live_launchers(held):
+                    raise ContractError("launcher-scope-unproven", "the withdrawn Skill contains an unbound launcher")
+            require_selected_execution_dependencies_clear(
+                target, held, args=args, projects=projects, home=retirement_home,
+                environ=os.environ,
+            )
+
+        reset = _ResetSkillCommit(
+            check_init_registrations,
+            sealed_states, project_rules, launcher_bindings=tuple(bindings),
+            check_observation_overlap=observation_guard,
+        )
+        if preflight_error is None and planned_action == "init" and not (retirement and retirement["blocked"]):
+            try:
+                if retirement is None:
+                    reset.require_observation_clear(*directory_effects, *(
+                        op.target for op, row in zip(operations, plan_payload["operations"], strict=True)
+                        if not op.same_location and (
+                            op.kind != "dir" or row["plannedActionOnInit"] != "skipped-already-valid"
+                        )
+                    ))
+                for row in cast(list[dict[str, object]], plan_payload["operations"]):
+                    if row.get("plannedActionOnInit") == "overwritten-without-backup":
+                        reset.require_clear(Path(str(row["target"])))
+                for target in directory_effects:
+                    reset.require_clear(target)
+            except _ResetSkillStateChanged as exc:
+                preflight_error = str(exc)
+                plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": preflight_error}
+                print(preflight_error, file=sys.stderr)
+            if ordinary_init and preflight_error is None:
+                try:
+                    for target in _caveman_directory_effects(global_skills_dir, caveman_plan):
+                        reset.require_clear(target)
+                except (_ResetSkillStateChanged, OSError) as exc:
+                    caveman_refusal = {
+                        **caveman_plan, "plannedAction": "blocked", "status": "failed", "error": str(exc),
+                    }
+                    plan_payload["cavemanMaintenance"] = caveman_refusal
     if mode in {"init", "reset"}:
         plan_payload["requiredExternalInstall"] = None
     plan_json_emitted = False
@@ -7203,14 +8860,22 @@ def run(mode: str, args: argparse.Namespace) -> int:
             print_developer_plan(developer_plan)
     if mode == "plan":
         emit_plan_json()
-        if wiring_plan["status"] == "blocked":
+        if preflight_error or (retirement and retirement["blocked"]):
             return 2
         if developer_plan is not None:
             return developer_plan_exit_code(developer_plan)
         return 0
 
     ensure_confirmed(args, mode)
-    if wiring_plan["status"] == "blocked":
+    if preflight_error or (retirement and retirement["blocked"]):
+        emit_plan_json()
+        return 2
+    confirmation = getattr(args, "confirm_retirement", None)
+    if confirmation != (retirement.get("confirmationId") if retirement else None):
+        result = {"status": "blocked", "writes": False, "reason": "Supply the exact displayed --confirm-retirement with --yes."}
+        plan_payload["retirementResult"] = result
+        if not args.json:
+            print("Retirement: " + json.dumps(result, ensure_ascii=False))
         emit_plan_json()
         return 2
     if developer_plan is not None:
@@ -7271,20 +8936,39 @@ def run(mode: str, args: argparse.Namespace) -> int:
             )
             emit_plan_json()
             return 4
-        from sbtd_graft_deployment import legacy_bindings_unchanged
+        if mode == "reset":
+            from sbtd_onboard_retirement import apply_reset, require_reset_launcher_dependencies_clear
 
-        if not legacy_bindings_unchanged(wiring_plan):
-            plan_payload["graftWiring"] = {
-                **wiring_plan,
-                "status": "blocked",
-                "reason": "the approved legacy bindings changed before installation",
-            }
-            plan_payload["backups"] = []
-            emit_plan_json()
-            print("Legacy binding approval changed; no installation writes were performed.", file=sys.stderr)
-            return 2
+            # Preview omitted any selectively retired fence from the template
+            # writes. Recheck the remaining files before retirement or install.
+            if project_agents_error() is not None:
+                emit_plan_json()
+                return 2
+
+            assert retirement is not None and execution is not None
+            inputs, retirement_id = execution
+            if retirement_id is not None:
+                result, code = apply_reset(retirement, execution, confirmation, withdrawal_locks=withdrawal_locks)
+                plan_payload["retirementResult"] = result
+                if not args.json:
+                    print("Retirement: " + json.dumps(result, ensure_ascii=False))
+                if code:
+                    emit_plan_json()
+                    return code
+            ordinary_skill_links = inputs.get("ordinary_skill_links", {})
+            check_registrations = partial(
+                require_reset_launcher_dependencies_clear,
+                selections=inputs["selections"], home=retirement_home, environ=inputs["environ"],
+                bindings=bindings, ordinary_skill_links=ordinary_skill_links,
+            )
+            reset = _ResetSkillCommit(
+                check_registrations, sealed_states, project_rules,
+                frozenset(ordinary_skill_links), tuple(bindings), observation_guard,
+            )
         external_install = install_required_external_skills(
-            args, overwrite=mode == "reset"
+            args, overwrite=mode == "reset",
+            target_dir=global_skills_dir if sealed_states is not None else None,
+            reset=reset,
         )
         plan_payload["requiredExternalInstall"] = external_install
 
@@ -7298,43 +8982,103 @@ def run(mode: str, args: argparse.Namespace) -> int:
             )
             emit_plan_json()
             return 4
+        if sealed_states is not None and external_install is not None:
+            # Only this transaction's proven removals may advance an alias from
+            # its original state to absent for the later legacy pass.
+            for row in cast(list[dict[str, object]], external_install["results"]):
+                if row["phase"] == "remove-legacy-after-commit" and row["status"] == "removed":
+                    sealed_states[str(row["target"])] = ({"type": "absent", "checksum": None}, None)
 
     active_operations = [op for op in operations if not op.same_location]
-    conflicts = [
-        op
-        for op in active_operations
-        if op.target.exists() and not operation_allows_existing_target(op)
-    ]
+    # External Skill work can take time. Check the whole remaining set again
+    # before moving any rules, not just the first file visited by the loop.
+    if project_agents_error() is not None:
+        plan_payload["backups"] = []
+        emit_plan_json()
+        return 3
 
-    backups: list[tuple[Path, Path]] = []
-    backup_by_target: dict[Path, Path] = {}
-    backed_up: set[Path] = set()
-    for op in conflicts:
+    from onboard_contracts import ContractError
+    from sbtd_migration_files import _require_same_observation, rename_entry_exclusive
+    from sbtd_upgrade_paths import same_directory
+
+    backups: dict[Path, tuple[Path, os.stat_result | None]] = {}
+
+    def backup_rows() -> list[dict[str, str]]:
+        return [{"target": str(target), "backup": str(held)} for target, (held, _) in backups.items()]
+
+    def restore_rules_original(target: Path) -> Path | None:
+        record = backups.get(target)
+        if record is None:
+            return None
+        held, identity = record
+        physical_parent = held.parent
+        try:
+            if identity is None:
+                raise _ResetSkillStateChanged("the moved original could not be verified")
+            if not same_directory(target.parent.resolve(), physical_parent):
+                raise _ResetSkillStateChanged("the rules parent no longer resolves to the backed-up location")
+            _require_same_observation(identity, held.lstat())
+            rename_entry_exclusive(held, physical_parent / target.name)
+        except (ContractError, OSError, RuntimeError) as exc:
+            print(f"Original for {target} not restored; inspect {held}: {exc}", file=sys.stderr)
+            return held
+        del backups[target]
+        return None
+
+    for op in active_operations:
         if op.kind != "file":
             continue
-        target = op.target.resolve()
-        if target in backed_up or not op.target.exists():
-            continue
-        backup = backup_path(op.target)
-        op.target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(op.target), str(backup))
-        backups.append((op.target, backup))
-        backup_by_target[op.target] = backup
-        backup_by_target[target] = backup
-        backed_up.add(target)
+        if op.target == omp_agents:
+            continue  # First-run rules are create-only, not candidates for backup.
+        try:
+            parent = op.target.parent.resolve()
+            live = parent / op.target.name
+            if not op.target.exists():
+                if filesystem_entry_exists(live):
+                    raise _ResetSkillStateChanged("the rules target is an unresolved link")
+                continue
+            before = op.target.lstat()
+            if not before.st_ino:
+                raise _ResetSkillStateChanged("the rules original has no usable identity")
+            backup = backup_path(live)
+            _require_project_agents_clear(op.target, project_rules)
+            if reset is not None:
+                reset.require_observation_clear(op.target)
+            if not same_directory(op.target.parent.resolve(), parent):
+                raise _ResetSkillStateChanged("the rules parent changed before backup")
+            _require_same_observation(before, op.target.lstat())
+            rename_entry_exclusive(live, backup)
+            backups[op.target] = (backup, None)
+            held = backup.lstat()
+            # Rename can change ctime; the next use must match the held observation.
+            if (held.st_mode, held.st_size, held.st_mtime_ns) != (before.st_mode, before.st_size, before.st_mtime_ns):
+                raise _ResetSkillStateChanged("the rules original changed during backup")
+            _require_same_observation(before, held, identity_only=True)
+            backups[op.target] = (backup, held)
+        except (ContractError, OSError, RuntimeError) as exc:
+            print(f"Could not back up {op.target}: {exc}", file=sys.stderr)
+            for original in reversed(tuple(backups)):
+                restore_rules_original(original)
+            plan_payload["backups"] = backup_rows()
+            emit_plan_json()
+            return 3
 
     operation_results: list[dict[str, object]] = []
     for op in active_operations:
+        backup = backups[op.target][0] if op.target in backups else None
         try:
-            action = copy_operation(op)
-            failures = verify_operation(op)
+            if op.target == omp_agents or (omp_skills and op.kind == "dir"):
+                action = copy_operation(op, reset=reset, omp_rules=omp_rules)
+            else:
+                action = copy_operation(op, reset=reset)
+            failures = [] if action == "overwritten-without-backup" else verify_operation(op)
             if failures:
                 operation_results.append(
                     operation_result(
                         op,
                         "failed",
                         action,
-                        backup=backup_by_target.get(op.target),
+                        backup=restore_rules_original(op.target),
                         reason="verification failed: " + ", ".join(failures[:20]),
                     )
                 )
@@ -7346,7 +9090,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                     op,
                     status,
                     action,
-                    backup=backup_by_target.get(op.target),
+                    backup=backup,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - report each file operation failure with context.
@@ -7355,7 +9099,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
                     op,
                     "failed",
                     "error",
-                    backup=backup_by_target.get(op.target),
+                    backup=restore_rules_original(op.target),
                     reason=str(exc),
                 )
             )
@@ -7369,13 +9113,14 @@ def run(mode: str, args: argparse.Namespace) -> int:
         # `--json` keeps stdout to a single document, and that document carries
         # `backups`, so the prose list would only corrupt the payload here.
         print("Backups:")
-        for original, backup in backups:
+        for original, (backup, _) in backups.items():
             print(f"- {original} -> {backup}")
 
     if not args.json:
         print_operation_report(operation_results)
 
     if failed_operations:
+        plan_payload["backups"] = backup_rows()
         print("Verification failed:", file=sys.stderr)
         for item in failed_operations:
             print(
@@ -7405,14 +9150,11 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 "writes are kept and reported.",
                 file=sys.stderr,
             )
-            plan_payload["backups"] = [
-                {"target": str(target), "backup": str(backup)}
-                for target, backup in backups
-            ]
+            plan_payload["backups"] = backup_rows()
             emit_plan_json()
             return developer_exit
 
-    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan)
+    bundled_migration_results = [] if omp_skills else run_bundled_skill_migration(bundled_migration_plan, reset=reset)
     failed_bundled_migrations = [
         item for item in bundled_migration_results if item["status"] == "failed"
     ]
@@ -7428,7 +9170,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
         emit_plan_json()
         return 4
 
-    migration_results = run_external_migration(external_migration_plan)
+    migration_results = [] if omp_skills else run_external_migration(external_migration_plan, reset=reset)
     failed_migrations = [
         item for item in migration_results if item["status"] == "failed"
     ]
@@ -7446,9 +9188,15 @@ def run(mode: str, args: argparse.Namespace) -> int:
         "status": "skipped",
         "scope": "workflow-skill-payload-only",
     }
-    if mode in {"init", "reset"}:
+    if caveman_refusal is not None:
+        caveman_maintenance = caveman_refusal
+    elif omp_skills:
+        # There was no Caveman family in the approved tree. A newly arrived
+        # family is not authorized for maintenance by this first-run setup.
+        caveman_maintenance = {**caveman_plan, "status": "skipped"}
+    elif mode in {"init", "reset"}:
         try:
-            caveman_maintenance = maintain_caveman_payload(global_skills_dir)
+            caveman_maintenance = maintain_caveman_payload(global_skills_dir, reset=reset)
         except Exception as exc:  # noqa: BLE001 - optional payload maintenance must not abort init/reset.
             caveman_maintenance = {
                 "state": "abnormal",
@@ -7459,31 +9207,19 @@ def run(mode: str, args: argparse.Namespace) -> int:
                 "status": "failed",
                 "error": str(exc),
             }
-        if not args.json:
-            print("\nCaveman maintenance:")
-            print(
-                f"- state: {caveman_maintenance['state']}, "
-                f"action: {caveman_maintenance['plannedAction']}, "
-                f"status: {caveman_maintenance['status']}"
-            )
-            print_caveman_maintenance_details(caveman_maintenance)
+    if mode in {"init", "reset"} and not args.json:
+        print("\nCaveman maintenance:")
+        print(
+            f"- state: {caveman_maintenance['state']}, "
+            f"action: {caveman_maintenance['plannedAction']}, "
+            f"status: {caveman_maintenance['status']}"
+        )
+        print_caveman_maintenance_details(caveman_maintenance)
 
     sbtd_report = build_sbtd_project_setup(mode, args)
-    from sbtd_graft_deployment import execute_normal_wiring
-
-    wiring_result, wiring_exit = execute_normal_wiring(
-        wiring_plan, template_written=not bool(getattr(args, "skip_project_agents", False)),
-    )
     language_tooling = run_language_tooling_step(mode, args)
     if language_tooling is not None:
         plan_payload["languageTooling"] = language_tooling
-    if wiring_plan["status"] != "skipped":
-        plan_payload["graftWiring"] = wiring_result
-        if wiring_exit:
-            wiring_status = "blocked" if wiring_exit == 2 else "failed"
-            for project in cast(list[dict[str, object]], sbtd_report["projects"]):
-                project.update(status=wiring_status, reason="host wiring did not complete", nextStep="Inspect the preserved wiring results and originals.")
-            sbtd_report["status"] = wiring_status
     if args.json:
         # One run, one root object. The plan was held back above so it can be
         # merged here; flushing it earlier made stdout two concatenated
@@ -7498,10 +9234,7 @@ def run(mode: str, args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     **plan_payload,
-                    "backups": [
-                        {"target": str(target), "backup": str(backup)}
-                        for target, backup in backups
-                    ],
+                    "backups": backup_rows(),
                     "sbtdProjectSetup": sbtd_report,
                     "cavemanMaintenance": caveman_maintenance,
                     "unverifiedChecks": list(UNVERIFIED_CHECKS),
@@ -7512,15 +9245,8 @@ def run(mode: str, args: argparse.Namespace) -> int:
         )
     else:
         print_sbtd_project_setup_report(sbtd_report)
-        if wiring_plan["status"] != "skipped":
-            print("Host wiring: " + str(wiring_result["status"]))
-            if wiring_result.get("hooks") == "configured-needs-host-trust":
-                print("Hooks configured only: enable supported Codex hooks and trust their exact hashes in the host before use.")
-            print("Host-event acceptance is separate from file and graph verification.")
         if language_tooling is not None:
             print_language_tooling(language_tooling)
-    if wiring_exit:
-        return wiring_exit
     setup_exit = project_status_exit_code(sbtd_report["status"])
     if setup_exit:
         return setup_exit
@@ -7559,11 +9285,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for mode in ("check", "plan", "init", "reset", "init-projects"):
         sub = subparsers.add_parser(mode)
-        if mode == "plan":
-            sub.add_argument(
-                "--action", choices=("init", "reset"), action=SingleValueAction,
-                help="Preview targets for this action without writing (default: init).",
-            )
+        add_retirement_options(sub, mode)
         if mode in {"init", "init-projects"}:
             _add_migration_context(sub)
             sub.add_argument(
@@ -7571,21 +9293,6 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="Apply the displayed omp LSP/ast-grep configuration writes after user confirmation; without it they are reported and skipped.",
             )
-        sub.add_argument("--graft-hooks", action="store_true", help="Separately authorize the displayed Codex hooks; does not grant host trust.")
-        sub.add_argument(
-            "--no-mcp", action="store_true",
-            help="Skip user-level Graft MCP wiring; selected project graph setup remains local.",
-        )
-        sub.add_argument(
-            "--graft-retire-legacy",
-            action="store_true",
-            help="Explicitly replace exact owned fixed-project MCP entries for the selected roots; retain originals. Does not authorize environment or backup deletion.",
-        )
-        sub.add_argument(
-            "--graft-legacy-bindings",
-            action=SingleValueAction,
-            help="Private version-1 JSON contract naming observed old runtime paths for --graft-retire-legacy across runtime changes.",
-        )
         sub.add_argument(
             "--projects-root",
             required=mode == "init-projects",
@@ -7601,7 +9308,7 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument(
             "--skip-project-agents",
             action="store_true",
-            help="Skip the project AGENTS template; explicitly selected Graft wiring still maintains its managed fence.",
+            help="Skip the project AGENTS template.",
         )
         sub.add_argument(
             "--global-agents-path", help="Override Codex global AGENTS.md path."
@@ -7620,33 +9327,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="Target Agent platform: codex, claude, kimi, oh-my-pi, or omp.",
         )
 
-    project_check = subparsers.add_parser("check-projects")
-    project_check.add_argument(
-        "--projects-root",
-        required=True,
-        help="Comma-separated absolute project root paths.",
-    )
-    project_check.add_argument(
-        "--json", action="store_true", help="Print machine-readable project checks."
-    )
-    project_check.add_argument(
-        "--skip-project-agents",
-        action="store_true",
-        help="Exclude project AGENTS.md from installation-target checks.",
-    )
-    graft_install = subparsers.add_parser("install-graft")
-    graft_install.add_argument(
-        "--yes", action="store_true",
-        help="Confirm the pinned global package/native-script and telemetry-disable plan.",
-    )
-    graft_install.add_argument(
-        "--telemetry-only", action="store_true",
-        help="Persist only telemetry opt-out; refuse package installation if the verified CLI is no longer present.",
-    )
-    graft_install.add_argument(
-        "--json", action="store_true", help="Print one machine-readable installation result."
-    )
-
+    add_project_check_parser(subparsers)
 
     install = subparsers.add_parser("install-external-skills")
     install.add_argument(
@@ -7909,6 +9590,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    validate_retirement_args(args, parser=parser)
+    if args.mode == "check-projects":
+        validate_project_check_args(args, parser=parser)
     if args.mode == "migration":
         validate_migration_args(args, parser=parser)
     elif args.mode == "recovery":

@@ -37,11 +37,14 @@ from pathlib import Path
 
 import yaml
 
+from sbtd_project import _is_windows_reparse_point, project_metadata_path
+from sbtd_retirement_paths import HISTORICAL_GRAPH_STATE
+
 # Directories never entered by the bounded source scan.
 _SCAN_SKIP_DIRS = frozenset(
     {
         ".git",
-        ".graft",
+        HISTORICAL_GRAPH_STATE,
         ".sbtd",
         ".trail",
         ".venv",
@@ -152,18 +155,28 @@ _OMP_CONFIG_PARTS = (".omp", "agent", "config.yml")
 _OMP_LSP_PARTS = (".omp", "agent", "lsp.yml")
 
 
-def _scan_extensions(root: Path, wanted: frozenset[str]) -> set[str]:
-    """Bounded scan for source extensions under root; never follows links."""
+def _scan_extensions(root: Path, wanted: frozenset[str], *, contained: bool) -> set[str]:
+    """Bounded scan; bound Windows smoke also skips reparse points."""
     found: set[str] = set()
     visited = 0
     stack = [root]
+    reject_reparse = contained and os.name == "nt"
     while stack and visited < _SCAN_ENTRY_CAP and found != wanted:
         try:
-            with os.scandir(stack.pop()) as entries:
+            directory = stack.pop()
+            if reject_reparse and _is_windows_reparse_point(directory.lstat()):
+                continue
+            with os.scandir(directory) as entries:
                 for entry in entries:
                     visited += 1
                     if visited > _SCAN_ENTRY_CAP:
                         break
+                    if reject_reparse:
+                        try:
+                            if _is_windows_reparse_point(entry.stat(follow_symlinks=False)):
+                                continue
+                        except OSError:
+                            continue
                     if entry.is_dir(follow_symlinks=False):
                         if entry.name not in _SCAN_SKIP_DIRS:
                             stack.append(Path(entry.path))
@@ -176,7 +189,7 @@ def _scan_extensions(root: Path, wanted: frozenset[str]) -> set[str]:
     return found
 
 
-def detect_project_languages(root: Path) -> list[dict[str, object]]:
+def detect_project_languages(root: Path, *, contained: bool = False) -> list[dict[str, object]]:
     """Languages detected at a project root, with the matching evidence."""
     root = Path(root)
     detected: list[dict[str, object]] = []
@@ -187,11 +200,14 @@ def detect_project_languages(root: Path) -> list[dict[str, object]]:
         for spec in LANGUAGE_SPECS
         for extension in spec["extensions"]  # type: ignore[index]
     )
-    found_extensions = _scan_extensions(root, all_extensions)
+    found_extensions = _scan_extensions(root, all_extensions, contained=contained)
     for spec in LANGUAGE_SPECS:
         for clause in spec["clauses"]:  # type: ignore[index]
             markers = tuple(clause.get("markers", ()))
-            present = [name for name in markers if (root / name).is_file()]
+            present = [
+                name for name in markers
+                if (path := project_metadata_path(root, name, contained=contained)) is not None and path.is_file()
+            ]
             if len(present) != len(markers):
                 continue
             extensions = tuple(clause.get("extensions", ()))

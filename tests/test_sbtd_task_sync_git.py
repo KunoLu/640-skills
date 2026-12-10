@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sbtd-workflow-onboard/scripts"))
 
+from onboard import native_git_argv
 from sbtd_task_state import TaskStateError, TaskStore
 from sbtd_task_sync import TaskSync
 
@@ -87,6 +92,164 @@ class SyncGitTests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-m", "CRLF 任务")
         self.assertEqual(TaskSync(self.store).check("sync").differences, ())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX Git remote helper")
+    def test_opted_in_remote_can_find_a_user_transport_outside_checkout(self):
+        self.git("init", "-b", "main")
+        revision = "4" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            helpers = Path(directory).resolve()
+            transport = helpers / "git-remote-sbtdtest"
+            transport.write_text(
+                "#!/bin/sh\nwhile IFS= read -r command; do\n"
+                "  case \"$command\" in\n"
+                "    capabilities) printf '\\n';;\n"
+                f"    list) printf '{revision} refs/heads/main\\n\\n';;\n"
+                "    *) exit 0;;\n  esac\ndone\n", encoding="utf-8",
+            )
+            transport.chmod(0o700)
+            for entry in (str(helpers), os.path.relpath(helpers)):
+                with (self.subTest(path_entry=entry),
+                      mock.patch.dict(os.environ, PATH=entry + os.pathsep + os.environ["PATH"])):
+                    result = self.store._git("ls-remote", "--heads", "sbtdtest::local")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), revision + "\trefs/heads/main")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX native Git PATH")
+    def test_task_sync_prefers_caller_native_git(self):
+        self.git("init", "-b", "main")
+        self.store.create("sync", body="任务", mode="lite", confirmed=True)
+        self.git("add", ".")
+        self.git("commit", "-m", "任务")
+        helpers = Path(self.tmp.name).resolve() / "bin"
+        helpers.mkdir()
+        preferred = helpers / "git"
+        shutil.copyfile(native_git_argv(self.store.root)[0], preferred)
+        preferred.chmod(0o700)
+        real_run = subprocess.run
+        version = real_run((str(preferred), "--version"), capture_output=True, check=False)
+        if version.returncode != 0:
+            self.skipTest("installed Git cannot run as a relocated native fixture")
+        selected = []
+
+        def observe(argv, **kwargs):
+            selected.append(Path(argv[0]))
+            return real_run(argv, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, PATH=str(helpers) + os.pathsep + os.environ["PATH"]),
+            mock.patch.object(subprocess, "run", side_effect=observe),
+        ):
+            self.assertEqual(TaskSync(self.store).check("sync").method, "B")
+        self.assertEqual(set(selected), {preferred})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX operator Git shim")
+    def test_ordinary_task_sync_honors_shim_but_bounded_store_uses_native_git(self):
+        self.git("init", "-b", "main")
+        self.store.create("sync", body="任务", mode="lite", confirmed=True)
+        self.git("add", ".")
+        self.git("commit", "-m", "任务")
+        with tempfile.TemporaryDirectory() as raw:
+            tools = Path(raw).resolve()
+            shim = tools / "git"
+            witness = tools / "calls"
+            native = shlex.quote(native_git_argv(self.store.root)[0])
+            shim.write_text(f'#!/bin/sh\npwd -P >> "$TEST_GIT_WITNESS"\nexec {native} "$@"\n', encoding="utf-8")
+            shim.chmod(0o700)
+            with mock.patch.dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                                 TEST_GIT_WITNESS=str(witness)):
+                self.assertEqual(TaskSync(self.store).check("sync").method, "B")
+                self.assertTrue(witness.is_file())
+                before = witness.read_bytes()
+                self.assertEqual(set(before.decode().splitlines()), {str(Path.cwd().resolve())})
+                sealed = TaskStore(self.store.root, read_only=True, git_policy="bounded")
+                self.assertEqual(sealed.current_binding(), "main")
+                self.assertEqual(witness.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX empty PATH component")
+    def test_unbound_migration_uses_operator_git_from_current_directory(self):
+        from sbtd_migration import _project_revision
+
+        self.git("init", "-b", "main")
+        self.git("commit", "--allow-empty", "-m", "baseline")
+        native = native_git_argv(self.store.root)[0]
+        head = subprocess.check_output([native, "-C", str(self.store.root), "rev-parse", "HEAD"], text=True).strip()
+        tools = Path(self.tmp.name).resolve() / "operator-bin"
+        tools.mkdir()
+        shim, witness = tools / "git", tools / "used"
+        shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(witness))}\n'
+                        f'exec {shlex.quote(native)} "$@"\n')
+        shim.chmod(0o700)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(tools)
+        with mock.patch.dict(os.environ, PATH=os.pathsep + os.environ["PATH"]):
+            self.assertEqual(_project_revision(self.store.root), ("main", head))
+            observed = witness.read_bytes()
+            self.assertIn(b"rev-parse --verify HEAD", observed)
+            self.assertEqual(_project_revision(self.store.root, git=Path(native)), ("main", head))
+            self.assertEqual(witness.read_bytes(), observed)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX operator Git shim")
+    def test_operator_checkout_git_index_protects_tracked_local_state(self):
+        self.git("init", "-b", "main")
+        tools = self.root / "operator-bin"
+        tools.mkdir()
+        native = native_git_argv(self.root)[0]
+        index = str(tools / "selected-index")
+        shim = tools / "git"
+        shim.write_text(f'#!/bin/sh\nexport GIT_INDEX_FILE={shlex.quote(index)}\nexec {shlex.quote(native)} "$@"\n')
+        shim.chmod(0o700)
+        local = self.root / ".sbtd"
+        local.mkdir(exist_ok=True)
+        marker = local / "already-tracked"
+        marker.write_text("preserve")
+        subprocess.run([native, "-C", str(self.root), "add", "-f", "--", ".sbtd/already-tracked"],
+                       env={**os.environ, "GIT_INDEX_FILE": index}, check=True)
+        with mock.patch.dict(os.environ, PATH=os.path.relpath(tools) + os.pathsep + os.environ["PATH"]):
+            with self.assertRaises(TaskStateError):
+                self.store.create("refused", body="任务", confirmed=True)
+        self.assertEqual(marker.read_text(), "preserve")
+        self.assertFalse((local / "active-task.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX local SSH transport fixture")
+    def test_task_sync_uses_repository_transport_without_git_environment_overrides(self):
+        self.git("init", "-b", "main")
+        self.store.create("sync", body="任务", mode="lite", confirmed=True)
+        self.git("add", ".")
+        self.git("commit", "-m", "任务")
+        helpers = Path(self.tmp.name).resolve()
+        remote = helpers / "remote.git"
+        self.git("clone", "--bare", str(self.root), str(remote))
+        self.git("remote", "add", "origin", "ssh://fixture.invalid/project")
+        denied = helpers / "ssh"
+        denied.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        denied.chmod(0o700)
+        transport = helpers / "fixture-ssh"
+        git = shlex.quote(native_git_argv(self.store.root)[0])
+        askpass = helpers / "fixture-askpass"
+        transport.write_text(
+            "#!/bin/sh\n"
+            '[ -z "${GIT_TERMINAL_PROMPT+x}${GIT_ASKPASS+x}${GIT_SSH_VARIANT+x}" ] || exit 1\n'
+            f'exec {git} upload-pack {shlex.quote(str(remote))}\n',
+            encoding="utf-8",
+        )
+        transport.chmod(0o700)
+        self.git("config", "core.sshCommand", shlex.quote(str(transport)))
+        self.git("config", "ssh.variant", "ssh")
+        global_config = helpers / "operator.gitconfig"
+        global_config.write_text("[protocol \"ssh\"]\n\tallow = never\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {
+            "PATH": str(helpers) + os.pathsep + os.environ["PATH"],
+            "GIT_CONFIG_GLOBAL": str(global_config),
+            "GIT_SSH_COMMAND": shlex.quote(str(denied)),
+            "GIT_SSH_VARIANT": "plink",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": str(askpass),
+        }):
+            result = TaskSync(self.store).check("sync")
+        self.assertEqual(result.method, "A")
+        self.assertEqual(result.differences, ())
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.git("rev-parse", "HEAD"))
 
     def test_remote_missing_task_is_unknown_not_a_failed_check(self):
         self.git("init", "-b", "main")

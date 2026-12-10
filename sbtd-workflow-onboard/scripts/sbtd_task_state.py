@@ -20,10 +20,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
-from onboard import gitignore_verdicts
+from onboard import GITIGNORE_PROBE_UNAVAILABLE, gitignore_verdicts, native_git_argv
 from sbtd_project import (
     TaskDataError,
     open_regular_file,
@@ -36,6 +36,8 @@ from sbtd_task_document import TaskDocument
 # Terminal states finish a task without success semantics; cancelled never
 # counts as done and never carries a completion time.
 TERMINAL_STATUSES = frozenset(("done", "cancelled"))
+
+GitPolicy = Literal["bounded", "operator"]
 
 
 class TaskStateError(TaskDataError):
@@ -68,7 +70,9 @@ class TaskTransfer:
 
 
 class TaskStore:
-    def __init__(self, root: Path, *, read_only: bool = False) -> None:
+    def __init__(
+        self, root: Path, *, read_only: bool = False, git_policy: GitPolicy = "operator", git: Path | None = None,
+    ) -> None:
         try:
             self.root = root.resolve(strict=True)
         except (OSError, RuntimeError):
@@ -76,6 +80,9 @@ class TaskStore:
         if not self.root.is_dir():
             raise TaskStateError("project root is not a directory")
         self.read_only = read_only
+        self.git_policy = git_policy
+        self._git_image = git
+
 
     def _path(self, relative: str) -> Path:
         parts = PurePosixPath(relative).parts
@@ -98,23 +105,120 @@ class TaskStore:
                 raise TaskStateError("task parent path is not a directory")
         return current
 
-    @staticmethod
-    def _git_environment() -> dict[str, str]:
+    def _git_environment(self) -> dict[str, str]:
         environment = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith("GIT_")
+            if not key.upper().startswith("GIT_")
         }
         environment.update(
             LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull
         )
+        if self.git_policy == "operator" and "PATH" in environment:
+            # check-ignore runs in the checkout. Anchor PATH in the caller's
+            # directory without folding ".." across symlink components.
+            cwd = Path.cwd()
+            search = []
+            for entry in environment["PATH"].split(os.pathsep):
+                if not entry and os.name != "posix":
+                    continue
+                path = Path(entry)
+                base = Path(os.path.abspath(path.drive)) if path.drive and not path.root else cwd
+                search.append(str(base / path))
+            environment["PATH"] = os.pathsep.join(search)
         return environment
+
+    def _ensure_git(self) -> Path:
+        if self._git_image is None:
+            try:
+                self._git_image = Path(native_git_argv(self.root)[0])
+            except FileNotFoundError as error:
+                raise TaskStateError("Git binding cannot be inspected safely") from error
+        return self._git_image
+
+    @staticmethod
+    def _operator_git(environment: dict[str, str]) -> str | None:
+        image = shutil.which("git", path=environment.get("PATH", os.defpath))
+        # Windows may return a caller-relative match; check-ignore changes cwd.
+        return str(Path(image).absolute()) if image is not None else None
+
+    def _operator_uses_native_git(self) -> bool:
+        selected = self._operator_git(self._git_environment())
+        # Test the selected name before following links: a Windows batch entry uses cmd.exe.
+        if selected is None or (os.name == "nt" and Path(selected).suffix.casefold() != ".exe"):
+            return False
+        image = self._ensure_git()
+        try:
+            actual, pinned = os.stat(selected), image.stat()
+        except (OSError, ValueError):
+            return False
+        return bool(pinned.st_ino and stat.S_ISREG(pinned.st_mode) and os.path.samestat(actual, pinned))
+
+    def _ignore_case_modes(self, *, live: bool = False) -> tuple[bool, ...]:
+        """Return the possible case modes without inheriting operator config."""
+        from onboard import _smoke_git_config_scope
+
+        image = self._ensure_git()
+        if not _smoke_git_config_scope(self.root, git=image):
+            if live:
+                raise TaskStateError("handoff Git configuration cannot be inspected safely")
+            return False, True
+        if any(os.environ.get(key) for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")):
+            return False, True
+        checkout = self
+        if self.git_policy == "operator":
+            if not self._operator_uses_native_git():
+                # A wrapper can supply its own case mode. Never use it for proof.
+                return False, True
+            checkout = TaskStore(self.root, read_only=True, git_policy="bounded", git=image)
+        result = checkout._git("config", "--no-includes", "--type=bool", "--get", "core.ignoreCase")
+        case = result.stdout.rstrip("\r\n")
+        if result.returncode == 0 and case in {"true", "false"}:
+            return (case == "true",)
+        if result.returncode == 1 and not result.stdout and not result.stderr:
+            # System and global config are disabled; absent does not mean false.
+            return False, True
+        raise TaskStateError("checkout ignore case behavior cannot be verified")
+
+    def _ignore_verdicts(self, paths: tuple[str, ...], *, ignore_case: bool | None = None):
+        environment = self._git_environment()
+        if ignore_case is not None:
+            environment.update(
+                GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.ignoreCase",
+                GIT_CONFIG_VALUE_0="true" if ignore_case else "false",
+            )
+        if self.git_policy != "bounded":
+            image = self._operator_git(environment)
+            if image is None:
+                return GITIGNORE_PROBE_UNAVAILABLE
+            return gitignore_verdicts(self.root, paths, env=environment, git=Path(image), repository_only=True)
+        return gitignore_verdicts(
+            self.root, paths, env=environment, native_git=True, git=self._ensure_git(),
+            repository_only=True,
+        )
 
     def _git(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         try:
+            environment = self._git_environment()
+            if not arguments or arguments[0] not in {"fetch", "ls-remote"}:
+                environment["GIT_TERMINAL_PROMPT"] = "0"
+            if self.git_policy != "bounded":
+                image = self._operator_git(environment)
+                if image is None:
+                    raise TaskStateError("Git binding cannot be inspected safely")
+                argv = (image, "-C", str(self.root), *arguments)
+                cwd = None
+            else:
+                argv = native_git_argv(
+                    self.root, *arguments, path=environment.get("PATH", ""), git=self._ensure_git(),
+                )
+                cwd = Path(argv[0]).parent
+                # Do not discover or load an ancestor's repository settings.
+                environment.update(GIT_CEILING_DIRECTORIES=str(self.root.parent), PATH=str(cwd))
             result = subprocess.run(
-                ["git", "-C", str(self.root), *arguments],
-                env=self._git_environment(),
+                argv,
+                cwd=cwd,
+                env=environment,
                 capture_output=True,
                 timeout=15,
                 check=False,
@@ -177,7 +281,7 @@ class TaskStore:
             # No Git repository exists, so no tracked-state claim is made.
             # A final explicit root rule is a conservative future-Git safeguard.
             return bool(lines) and lines[-1] in ("/.sbtd", "/.sbtd/")
-        verdicts = gitignore_verdicts(self.root, paths, env=self._git_environment())
+        verdicts = self._ignore_verdicts(paths)
         if isinstance(verdicts, str):
             raise TaskStateError("local protection cannot be verified by Git")
         return all(verdicts[relative].ignored for relative in paths)

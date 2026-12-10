@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+﻿[CmdletBinding(PositionalBinding=$false)]
 param(
   [string]$Platform = "",
   [string]$SourceRoot = "./sbtd-workflow-onboard",
@@ -9,8 +9,6 @@ param(
   [switch]$SkipProjectAgents,
   [string]$GlobalAgentsPath = "",
   [string]$GlobalSkillsDir = "",
-  [switch]$GraftRetireLegacy,
-  [string]$GraftLegacyBindings = "",
   [switch]$NoMcp,
   [switch]$DryRun,
   [switch]$Yes,
@@ -25,18 +23,15 @@ param(
 $ErrorActionPreference = "Stop"
 $script:ProjectRoots = @()
 $script:ProjectsOnly = -not [string]::IsNullOrWhiteSpace($InitProjects)
+$script:OmpWriter = $null
+$script:OmpRulesPlan = $null
+$script:OmpCavemanPlan = $null
 
 if ($ProjectsRoot -and $InitProjects) {
   throw "Use either -ProjectsRoot or -InitProjects, not both."
 }
 if ($script:ProjectsOnly -and $Action) {
   throw "-InitProjects is a standalone mode and cannot be combined with -Action."
-}
-if ($script:ProjectsOnly -and $GraftRetireLegacy) {
-  throw "-InitProjects cannot retire global Graft MCP entries."
-}
-if ($GraftLegacyBindings -and -not $GraftRetireLegacy) {
-  throw "-GraftLegacyBindings requires -GraftRetireLegacy."
 }
 
 function Show-Usage {
@@ -71,13 +66,8 @@ Options:
       Override the global AGENTS.md target.
   -GlobalSkillsDir <path>
       Override global skills directory.
-  -GraftRetireLegacy
-      Explicitly retire exact owned fixed-project Graft MCP entries for the
-      selected roots after preview, preserving originals; not TEMP cleanup.
-  -GraftLegacyBindings <path>
-      Private old-runtime contract for an explicitly authorized MCP cutover.
   -NoMcp
-      Skip MCP configuration.
+      Skip the installer's generic MCP menu. Not forwarded to Onboard.
   -DryRun
       Print commands and MCP writes without making changes.
   -Yes
@@ -91,6 +81,8 @@ Options:
   -WorkflowMode <migration|recovery|cleanup-legacy|upgrade>
       Forward directly to scripts/onboard.py without onboarding. Remaining
       arguments are passed through unchanged, except --source-root.
+      Installer options such as -DryRun are rejected, not applied to the
+      forwarded command. -GlobalSkillsDir is supported only for cleanup-legacy.
       PowerShell-bound --yes and --help are forwarded explicitly; the `--`
       end-of-options marker is not supported on this forwarding path.
 "@
@@ -287,29 +279,13 @@ function Find-Python {
   Stop-WithMessage "python or py is required to run $SourceRoot\scripts\onboard.py"
 }
 
-function Assert-PlanActionSupport {
-  $probe = @'
-import runpy
-import sys
-from pathlib import Path
-
-script = Path(sys.argv[1]).resolve()
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(script.parent))
-module = runpy.run_path(str(script), run_name="_sbtd_installer_capability_probe")
-build_parser = module.get("build_parser")
-if not callable(build_parser):
-    raise SystemExit("onboard.py does not expose build_parser().")
-parser = build_parser()
-for action in ("init", "reset"):
-    args = parser.parse_args(["plan", "--action", action])
-    if args.mode != "plan" or getattr(args, "action", None) != action:
-        raise SystemExit("plan does not support both --action init and --action reset.")
-'@
-  $arguments = $PythonPrefix + @("-IB", "-", (Get-OnboardPy))
-  $probe | & $PythonExe @arguments
+function Assert-SourceCompatibility {
+  param([string]$Mode, [string[]]$Forwarded = @())
+  $guard = Join-Path $PSScriptRoot "installer_source_check.py"
+  $arguments = $PythonPrefix + @("-IB", $guard, (Get-OnboardPy), $Mode) + $Forwarded
+  & $PythonExe @arguments
   if ($LASTEXITCODE -ne 0) {
-    Stop-WithMessage "The selected SBTD Onboard source must support plan --action init and plan --action reset. Use a current sbtd-workflow-onboard directory or pass -SourceRoot to a compatible source. No onboarding actions were run."
+    Stop-WithMessage "The selected Onboard source is not compatible with this action. Pass -SourceRoot for a current package. No onboarding or workflow actions were run."
   }
 }
 
@@ -361,6 +337,7 @@ function Invoke-WorkflowMode {
   }
   Validate-SourceRoot $source
   Find-Python
+  Assert-SourceCompatibility $WorkflowMode $forwarded
   $arguments = $PythonPrefix + @((Get-OnboardPy), $WorkflowMode) + $forwarded
   & $PythonExe @arguments
   exit $LASTEXITCODE
@@ -391,9 +368,6 @@ function Get-CommonArgs {
   if ($SkipProjectAgents) { $args += "--skip-project-agents" }
   if ($GlobalAgentsPath) { $args += @("--global-agents-path", $GlobalAgentsPath) }
   if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
-  if ($GraftRetireLegacy) { $args += "--graft-retire-legacy" }
-  if ($GraftLegacyBindings) { $args += @("--graft-legacy-bindings", $GraftLegacyBindings) }
-  if ($NoMcp) { $args += "--no-mcp" }
   return $args
 }
 
@@ -422,13 +396,19 @@ function Invoke-Onboard {
 }
 
 function Update-Check {
-  $script:CheckJsonPath = [System.IO.Path]::GetTempFileName()
+  # Exit 4 is a Ponytail provider conflict with valid JSON. The caller reports
+  # that conflict. Every other non-zero exit stops, even when the JSON parses.
   $arguments = $PythonPrefix + @((Get-OnboardPy), "check") + (Get-CommonArgs) + @("--json")
   if ($DryRun) {
     Write-Host ("+ " + (@($PythonExe) + $arguments -join " "))
   }
-  & $PythonExe @arguments | Set-Content -LiteralPath $CheckJsonPath -Encoding UTF8
-  $script:Check = Get-Content -LiteralPath $CheckJsonPath -Raw | ConvertFrom-Json
+  $lines = @(& $PythonExe @arguments)
+  $checkExit = $LASTEXITCODE
+  if ($checkExit -ne 0 -and $checkExit -ne 4) {
+    [Console]::Error.WriteLine("Onboard check failed with exit code $checkExit.")
+    exit $checkExit
+  }
+  $script:Check = ($lines -join "`n") | ConvertFrom-Json
 }
 
 function Update-AgentCliCheck {
@@ -520,12 +500,6 @@ function Tool-Installed {
   return [bool]($item -and $item.installed)
 }
 
-function Skill-Installed {
-  param([string]$Name)
-  $item = Skill-ByName $Name
-  return [bool]($item -and $item.installed)
-}
-
 function Resolve-ProjectsRoot {
   param([string]$Value)
   $resolved = @()
@@ -566,6 +540,10 @@ function Resolve-InteractiveInputs {
     $script:ProjectsRoot = $InitProjects
   }
   else {
+    if ($Platform -eq "oh-my-pi" -and -not $NoMcp -and -not $DryRun) {
+      $script:OmpWriter = Join-Path $SourceRoot "scripts/sbtd_installer_omp.py"
+      Assert-SourceCompatibility "omp-mcp" @($script:OmpWriter)
+    }
     Update-AgentCliCheck
     if (-not $Action) {
       $script:Action = Select-One "Onboard action:" @("init", "reset")
@@ -615,104 +593,7 @@ function Assert-PonytailProviderClear {
   }
 }
 
-# Graft is optional: the read-only `install-graft --json` probe (no --yes,
-# zero writes) is the single source of the real plan — frozen package, actual
-# npm prefix, telemetry target/changes. Only needs-confirmation leads to a
-# prompt and the confirmed `install-graft --yes`; blocked/operational states
-# degrade to a warning and onboarding continues without Graft. A confirmed
-# install failure still aborts the installer via Invoke-External.
-function Ensure-GraftCli {
-  Write-Host ""
-  Write-Colored "Graft CLI (optional)" Cyan
-
-  $probeArguments = $PythonPrefix + @((Get-OnboardPy), "install-graft", "--json")
-  Write-Host ("+ " + (@($PythonExe) + $probeArguments -join " "))
-  $probeOutput = & $PythonExe @probeArguments
-  $probeExit = $LASTEXITCODE
-  $probe = $null
-  try {
-    $probe = ($probeOutput -join "`n") | ConvertFrom-Json
-  }
-  catch {
-    $probe = $null
-  }
-  if ($null -eq $probe) {
-    Write-Warn "Graft CLI probe did not return a readable plan (exit $probeExit); skipping the optional Graft CLI."
-    return
-  }
-
-  $status = [string]$probe.status
-  $reason = [string]$probe.reason
-  if ($status -eq "already-installed") {
-    Write-Host "Graft CLI is already installed and usable; skipping."
-    return
-  }
-  if ($status -eq "blocked") {
-    if (-not $reason) { $reason = "unknown reason" }
-    Write-Warn "Graft CLI is blocked: $reason. Skipping the optional Graft CLI; existing GitNexus/Graft configuration and data are left untouched."
-    return
-  }
-  if ($status -ne "needs-confirmation") {
-    if (-not $reason) { $reason = "no reason given" }
-    Write-Warn "Graft CLI probe returned status '$status' (exit $probeExit): $reason. Skipping the optional Graft CLI."
-    return
-  }
-
-  $plan = $probe.plan
-  $package = "@nanonets/graft@0.29.0"
-  if ($plan -and $plan.PSObject.Properties["package"] -and $plan.package) {
-    $package = [string]$plan.package
-  }
-  $prefix = "<unresolved>"
-  if ($plan -and $plan.PSObject.Properties["prefix"] -and $plan.prefix) {
-    $prefix = [string]$plan.prefix
-  }
-  $telemetryPath = "<unknown>"
-  $changeText = "none"
-  if ($plan -and $plan.PSObject.Properties["telemetry"] -and $plan.telemetry) {
-    if ($plan.telemetry.PSObject.Properties["path"] -and $plan.telemetry.path) {
-      $telemetryPath = [string]$plan.telemetry.path
-    }
-    if ($plan.telemetry.PSObject.Properties["changes"] -and $plan.telemetry.changes) {
-      $pairs = @()
-      foreach ($property in $plan.telemetry.changes.PSObject.Properties) {
-        $pairs += ("{0}={1}" -f $property.Name, $property.Value)
-      }
-      if ($pairs.Count -gt 0) { $changeText = $pairs -join ", " }
-    }
-  }
-  $telemetryOnly = $probe.PSObject.Properties["before"] -and $probe.before -and $probe.before.PSObject.Properties["installed"] -and $probe.before.installed
-  $prompt = "Install the optional Graft CLI now?"
-  if ($telemetryOnly) {
-    Write-Host "Graft telemetry opt-out plan:"
-    Write-Host "  Existing CLI: verified; only persist telemetry opt-out (no package install)"
-    $prompt = "Persist telemetry opt-out for the existing Graft CLI now?"
-  }
-  else {
-    Write-Host "Graft CLI install plan:"
-    Write-Host "  Package: $package (frozen pin; never latest)"
-    Write-Host "  Target: npm global prefix $prefix"
-    Write-Host "  Requires: Node.js >= 20 and npm native lifecycle scripts for the pinned allow list"
-  }
-  Write-Host "  Telemetry: set $changeText in $telemetryPath (unknown keys preserved)"
-  if (-not (Prompt-YesNo $prompt "n")) {
-    Write-Host "Graft optional changes declined; continuing without changes."
-    return
-  }
-  if ($telemetryOnly) {
-    Invoke-Onboard "install-graft" @("--telemetry-only", "--yes")
-  }
-  else {
-    Invoke-Onboard "install-graft" @("--yes")
-  }
-  Update-Check
-}
-
-
-function Install-MissingRuntimeAndSkills {
-  Write-Host ""
-  Write-Colored "Preflight check" Cyan
-  Show-Check -AllowProviderConflict
+function Install-MissingRuntime {
   Update-Check
   Assert-PonytailProviderClear
 
@@ -733,26 +614,20 @@ function Install-MissingRuntimeAndSkills {
     }
     Update-Check
   }
+}
 
-  Ensure-GraftCli
-
-  if (-not (Skill-Installed "caveman")) {
+function Install-MissingCaveman {
+  # Existing payload repairs belong to guarded init/reset, not the wrapper.
+  if ((Skill-ByName "caveman").maintenanceState -eq "missing") {
     if (Prompt-YesNo "caveman skill is missing. Install it as a user-level global skill?" "n") {
-      Invoke-Onboard "install-caveman" @("--yes")
-      Update-Check
+      if ($script:OmpCavemanPlan -and -not $DryRun) {
+        Invoke-InstallerStep omp_caveman (Join-Path $HOME ".omp/agent/mcp.json") @($Action, $script:OmpCavemanPlan, "--yes")
+        return
+      }
+      $args = @("--yes")
+      if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
+      Invoke-Onboard "install-caveman" $args
     }
-  }
-
-  $missingExternal = @($script:Check.skills | Where-Object {
-    ($_.group -eq "referenced") -and (-not $_.installed)
-  } | ForEach-Object { $_.name })
-  if ($missingExternal.Count -gt 0) {
-    Write-Host ""
-    Write-Host ("Required global external skills are missing: " + ($missingExternal -join ","))
-    $args = @("--skills", ($missingExternal -join ","), "--scope", "global", "--source", "auto", "--yes")
-    if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
-    Invoke-Onboard "install-external-skills" $args
-    Update-Check
   }
 }
 
@@ -919,6 +794,67 @@ function Convert-EnvObjectToHash {
   return $envHash
 }
 
+function Invoke-InstallerStep {
+  param([string]$Kind, [string]$Target, [string[]]$Extra = @())
+  $probe = @'
+import sys
+
+# Python 3.10 has no -P; stdin can prepend a cwd spelling even under -E.
+if not getattr(sys.flags, "safe_path", sys.flags.isolated):
+    del sys.path[0]
+
+import os
+import site
+from runpy import run_path
+
+# Restore conventional installed packages after the bootstrap imports.
+os.environ.pop("PYTHONUSERBASE", None)
+if os.environ.get("PYTHONNOUSERSITE"):
+    site.ENABLE_USER_SITE = False
+site.main()
+sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
+
+script, kind, target, *args = sys.argv[1:]
+module = run_path(script, run_name="_sbtd_installer_preflight")
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
+    raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
+name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
+handler = module.get(name)
+if not callable(handler):
+    raise SystemExit(f"onboard.py does not expose {name}().")
+if kind == "mcp":
+    server_name, *args = args
+    options = {}
+    if args and args[0].startswith("omp-rules:"):
+        options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
+    raise SystemExit(handler(target, args, server_name=server_name, case_insensitive_omp=True, **options))
+raise SystemExit(handler(target, args))
+'@
+  $probeArgs = $PythonPrefix + @("-ESB", "-X", "utf8", "-", (Get-OnboardPy), $Kind, $Target) + $Extra + (Get-CommonArgs)
+  $result = $probe | & $PythonExe @probeArgs
+  if ($LASTEXITCODE -ne 0) {
+    $diagnostics = $result | Where-Object { $_ -notlike "omp-json:*" }
+    if ($diagnostics) { Write-Host ($diagnostics -join [Environment]::NewLine) }
+    if ($Kind -eq "setup") {
+      Stop-WithMessage "Onboard setup preflight failed. No installation or configuration changes were started."
+    }
+    if ($Kind -eq "omp_setup") {
+      Stop-WithMessage "Onboard setup did not complete."
+    }
+    if ($Kind -eq "omp_caveman") {
+      Stop-WithMessage "Optional Caveman setup did not complete."
+    }
+    Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
+  }
+  $result
+}
+
+function Test-McpScope {
+  if ($NoMcp -or $DryRun -or $Platform -eq "kimi") { return }
+  $target = if ($Platform -eq "oh-my-pi") { Join-Path $HOME ".omp/agent/mcp.json" } else { "-" }
+  $script:OmpRulesPlan = Invoke-InstallerStep mcp_scope $target @("--action", $Action)
+}
+
 function Configure-StdioMcp {
   param(
     [string]$Name,
@@ -938,6 +874,9 @@ function Configure-StdioMcp {
         $cmdArgs += @("--env", "$key=$($ServerEnv[$key])")
       }
       $cmdArgs += @("--", $Command) + $Args
+      if (-not $DryRun) {
+        Invoke-InstallerStep mcp "-" @($Name, "--action", $Action)
+      }
       Invoke-External "codex" $cmdArgs
     }
     "claude" {
@@ -950,6 +889,9 @@ function Configure-StdioMcp {
         $cmdArgs += @("--env", "$key=$($ServerEnv[$key])")
       }
       $cmdArgs += @($Name, "--", $Command) + $Args
+      if (-not $DryRun) {
+        Invoke-InstallerStep mcp "-" @($Name, "--action", $Action)
+      }
       Invoke-External "claude" $cmdArgs
     }
     "kimi" {
@@ -983,9 +925,13 @@ function Configure-OmpStdio {
     Write-Host "+ write Oh My Pi MCP server $Name to $target"
     return
   }
+  $extra = @($Name)
+  if ($script:OmpRulesPlan) { $extra += "omp-rules:$script:OmpRulesPlan" }
+  $checked = @(Invoke-InstallerStep mcp $target ($extra + @("--action", $Action)))
 
-  if (Test-Path -LiteralPath $target) {
-    $config = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+  if ($checked.Count -gt 1) {
+    $raw = [Convert]::FromBase64String($checked[1].Substring("omp-json:".Length))
+    $config = [System.Text.Encoding]::UTF8.GetString($raw).TrimStart([char]0xFEFF) | ConvertFrom-Json
   }
   else {
     $config = [pscustomobject]@{}
@@ -1000,9 +946,25 @@ function Configure-OmpStdio {
     env = $ServerEnv
   }
   $config.mcpServers | Add-Member -MemberType NoteProperty -Name $Name -Value $server -Force
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-  $config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $target -Encoding UTF8
-  Write-Host "wrote $Name MCP server to $target"
+  $previousConsoleEncoding = [Console]::OutputEncoding
+  $previousOutputEncoding = $OutputEncoding
+  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $OutputEncoding = [Console]::OutputEncoding
+  $writeArgs = $PythonPrefix + @(
+    "-IB", "-X", "utf8", $script:OmpWriter, $target, $checked[0], $Name, "--powershell"
+  )
+  try {
+    ($config | ConvertTo-Json -Depth 20) | & $PythonExe @writeArgs
+    $writerExitCode = $LASTEXITCODE
+  }
+  finally {
+    [Console]::OutputEncoding = $previousConsoleEncoding
+    $OutputEncoding = $previousOutputEncoding
+  }
+  if ($writerExitCode -ne 0) {
+    Stop-WithMessage "Oh My Pi MCP setup did not complete."
+  }
+  $script:OmpRulesPlan = $null
 }
 
 function Select-AndConfigureMcp {
@@ -1080,6 +1042,9 @@ function Show-PlanAndExecute {
   Write-Host ("Bundled and external Skills: " + ($(if ($script:ProjectsOnly) { "not touched" } else { "required global" })))
   Write-Host ("External Skill source: " + ($(if ($script:ProjectsOnly) { "not touched" } else { "auto (vendored stable; upstream is explicit opt-in)" })))
   Write-Host ("MCP: " + ($(if ($script:ProjectsOnly -or $NoMcp) { "skip" } else { "configure interactively" })))
+  if ($script:OmpRulesPlan) {
+    Write-Host "OMP global AGENTS: create $(Join-Path $HOME '.omp/agent/AGENTS.md') from the global template when first configuring MCP, if confirmed setup or the menu creates the root."
+  }
 
   if (-not $Yes) {
     if (-not (Prompt-YesNo "Proceed with onboard $onboardMode?" "n")) {
@@ -1090,6 +1055,19 @@ function Show-PlanAndExecute {
   if ($DryRun) {
     Write-Host ""
     Write-Host "Dry run: skipped onboard $onboardMode writes."
+  }
+  elseif ($script:OmpRulesPlan) {
+    $target = Join-Path $HOME ".omp/agent/mcp.json"
+    $report = @(Invoke-InstallerStep omp_setup $target @($Action, $script:OmpRulesPlan, "--yes"))
+    $proof = $report[-1]
+    if ($proof -cnotlike 'omp-rules:*') {
+      $report | Write-Output
+      Stop-WithMessage "Onboard setup did not return the first-run OMP destination proof."
+    }
+    for ($i = 0; $i -lt $report.Count - 1; $i++) { Write-Output $report[$i] }
+    $script:OmpRulesPlan = $proof.Substring("omp-rules:".Length)
+    # The MCP menu consumes its first-write proof; optional Skills still need the setup binding.
+    $script:OmpCavemanPlan = $script:OmpRulesPlan
   }
   else {
     Invoke-Onboard $onboardMode ($common + @("--yes"))
@@ -1134,6 +1112,18 @@ function Final-Checks {
 }
 
 if ($WorkflowMode) {
+  # Check here: inside Invoke-WorkflowMode, PSBoundParameters belongs to the function.
+  foreach ($name in @("Platform", "ProjectsRoot", "InitProjects", "Action", "SkipProjectAgents",
+                      "GlobalAgentsPath", "NoMcp", "DryRun", "NoColor")) {
+    if ($PSBoundParameters.ContainsKey($name)) {
+      Stop-WithMessage "-$name is an installer option and cannot be used with -WorkflowMode."
+    }
+  }
+  if ($PSBoundParameters.ContainsKey("GlobalSkillsDir")) {
+    if ($WorkflowMode -ne "cleanup-legacy" -or [string]::IsNullOrWhiteSpace($GlobalSkillsDir)) {
+      Stop-WithMessage "-GlobalSkillsDir requires cleanup-legacy and a nonempty directory in workflow mode."
+    }
+  }
   Invoke-WorkflowMode
 }
 if ($WorkflowArgs.Count -gt 0) {
@@ -1146,16 +1136,21 @@ if ($Help) {
 
 Validate-SourceRoot $SourceRoot
 Find-Python
-if (-not $script:ProjectsOnly) {
-  Assert-PlanActionSupport
-}
+Assert-SourceCompatibility setup
 Show-Logo
 Resolve-InteractiveInputs
 Update-ProjectsCheck
+$onboardMode = if ($script:ProjectsOnly) { "init-projects" } else { $Action }
+Invoke-InstallerStep setup $onboardMode
 if (-not $script:ProjectsOnly) {
+  Write-Host "`nOnboard preflight:"
+  Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))
+  Test-McpScope
+  Write-Host ""
+  Write-Colored "Preflight check" Cyan
+  Show-Check -AllowProviderConflict
   Ensure-TargetAgentCli
-  Install-MissingRuntimeAndSkills
-  Select-AndConfigureMcp
+  Install-MissingRuntime
 }
 else {
   Write-Host ""
@@ -1163,4 +1158,8 @@ else {
 }
 Configure-ProjectOptionalItems
 Show-PlanAndExecute
+if (-not $script:ProjectsOnly) {
+  Select-AndConfigureMcp
+  Install-MissingCaveman
+}
 Final-Checks

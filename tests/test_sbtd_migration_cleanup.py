@@ -32,9 +32,14 @@ from sbtd_migration_files import (
     snapshot,
 )
 from sbtd_migration_plan import plan_migration
-from sbtd_migration_verify import verify_migration
+from sbtd_migration_verify import (
+    ONBOARD_CLI_SMOKE_BOUND_SCHEMA,
+    onboard_cli_smoke_command,
+    onboard_cli_smoke_producer,
+    verify_migration,
+)
 from test_sbtd_migration_apply import legacy_project
-from test_sbtd_migration_verify import _file_ref, _tree_bytes
+from test_sbtd_migration_verify import _tree_bytes
 
 
 def _fake_prepare_trellis_uninstall(root: Path) -> dict[str, Any]:
@@ -61,19 +66,22 @@ def _fake_prepare_trellis_uninstall(root: Path) -> dict[str, Any]:
 
 
 def _fake_execute_trellis_uninstall(
-    root: Path, prepared: dict[str, Any], backup_root: Path
+    root: Path, prepared: dict[str, Any], backup_root: Path, *, windows_transition=None,
 ) -> dict[str, Any]:
     target = Path(root) / ".trellis"
     before = snapshot(target)
-    private = Path(backup_root)
-    backup_dir = require_private_directory(
-        private / prepared["prepared_id"], create=True
-    )
-    backup_ref = backup_reference(
-        {"path": str(target), "state": before},
-        backup_dir / "trellis",
-        private_root=private,
-    )
+    if windows_transition is None:
+        private = Path(backup_root)
+        backup_dir = require_private_directory(
+            private / prepared["prepared_id"], create=True
+        )
+        backup_ref = backup_reference(
+            {"path": str(target), "state": before},
+            backup_dir / "trellis",
+            private_root=private,
+        )
+    else:
+        backup_ref = windows_transition.backup_ref
     shutil.rmtree(target)  # Test double only; production never deletes .trellis.
     after = snapshot(target)
     return {
@@ -94,10 +102,20 @@ def _fake_execute_trellis_uninstall(
 
 @contextmanager
 def _fake_vendor_adapter(*, prepare=None, execute=None):
-    def guarded_execute(root, prepared, backup_root, *, before_execute=None):
+    def guarded_execute(
+        root, prepared, backup_root, *, before_execute=None, before_launch=None, verify_darwin_footprint=None,
+        windows_transition=None, darwin_private_root=None,
+    ):
+        if verify_darwin_footprint is not None:
+            verify_darwin_footprint()
         if before_execute is not None:
             before_execute()
-        return (execute or _fake_execute_trellis_uninstall)(root, prepared, backup_root)
+        if before_launch is not None:
+            before_launch()
+        return (execute or _fake_execute_trellis_uninstall)(
+            root, prepared, backup_root,
+            **({"windows_transition": windows_transition} if windows_transition is not None else {}),
+        )
 
     with (
         mock.patch(
@@ -127,6 +145,12 @@ class VerifiedMigration:
             "USERPROFILE": str(self.home),
             "CODEX_HOME": str(self.home / ".codex"),
             "AGENT_SKILLS_DIR": str(self.home / ".agent/skills"),
+            "PI_CODING_AGENT_DIR": "",
+            "PI_CONFIG_DIR": ".omp",
+            "OMP_PROFILE": "default",
+            "PI_PROFILE": "default",
+            "PI_CONFIG_FILES": "",
+            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
         }
         self.manifest: dict[str, Any] = {}
         self.manifest_path = self.evidence / "manifest.json"
@@ -135,7 +159,7 @@ class VerifiedMigration:
         self.verification_path = self.evidence / "verification.json"
         self.verification: dict[str, Any] = {}
 
-    def build(self) -> None:
+    def prepare(self, *, deployment_mode: str | None) -> None:
         with mock.patch.dict(os.environ, self.environment):
             self.manifest = plan_migration(
                 list(self.roots),
@@ -143,6 +167,7 @@ class VerifiedMigration:
                 "fixture-custodian",
                 None,
                 tool_versions=runtime_versions(),
+                deployment_mode=deployment_mode,
             )
             self.manifest_path.write_bytes(canonical_json_bytes(self.manifest))
             applied, apply_code = apply_migration(
@@ -150,109 +175,24 @@ class VerifiedMigration:
             )
             if apply_code != 0:
                 raise AssertionError(f"apply failed: {applied}")
-            apply_receipt = applied["migration"]["apply_receipt"]
-            self.apply_path = next(
-                path
-                for path in self.evidence.glob("*.json")
-                if json.loads(path.read_text()).get("apply_id")
-                == apply_receipt["apply_id"]
-            )
+            self.apply_id = applied["migration"]["apply_receipt"]["apply_id"]
+            self.apply_path = self.evidence / f"apply-{self.apply_id}.json"
 
-            moment = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            report_refs = {}
-            for index, root in enumerate(self.roots):
-                report_path = self.evidence / f"smoke-{index}.json"
-                summary = self.evidence / f"smoke-{index}.md"
-                summary.write_text("合成 cleanup 夹具；不证明真实 host 部署。\n", encoding="utf-8")
-                raw = {
-                    "repositoryKey": "fixture/project",
-                    "projectRoot": str(root),
-                    "sourceRef": "non-git",
-                    "sourceCommit": None,
-                    "worktreeState": "unknown",
-                    "sourceRevision": "unknown",
-                    "evidenceSource": "developer-local",
-                    "trigger": "manual",
-                    "environmentAlignment": "verified",
-                    "evidencePublication": "local-only",
-                    "e2eMode": "smoke-only",
-                    "mockStrategy": "none",
-                    "startedAt": moment,
-                    "finishedAt": moment,
-                    "command": ["fixture"],
-                    "stdout": "synthetic contract data",
-                    "stderr": "",
-                    "exitCode": 0,
-                    "timedOut": False,
-                }
-                report_path.write_text(json.dumps(raw))
-                report = {
-                    "testType": "api",
-                    "path": str(report_path),
-                    "summaryMd": str(summary),
-                    "sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
-                    "status": "passed",
-                    "mode": "smoke-only",
-                }
-                envelope = {
-                    "schemaVersion": 1,
-                    "runId": f"fixture-smoke-{index}",
-                    "createdAt": moment,
-                    "evidenceSource": "developer-local",
-                    "trigger": "manual",
-                    "repository": {
-                        "repositoryKey": "fixture/project",
-                        "sourceRef": "non-git",
-                        "sourceCommit": None,
-                        "worktreeState": "unknown",
-                    },
-                    "sourceRevision": "unknown",
-                    "environmentAlignment": "verified",
-                    "e2eMode": "smoke-only",
-                    "mockStrategy": "none",
-                    "featureSources": [],
-                    "reports": [report],
-                    "evidencePublication": "local-only",
-                    "secretsRedacted": True,
-                }
-                evidence_path = self.evidence / f"smoke-{index}.evidence.json"
-                evidence_path.write_text(json.dumps(envelope))
-                report_refs[root] = [
-                    _file_ref(evidence_path),
-                    _file_ref(report_path),
-                    _file_ref(summary),
-                ]
-            deployment = seal_document(
-                "deployment_evidence",
-                {
-                    "manifest_id": self.manifest["manifest_id"],
-                    "apply_id": apply_receipt["apply_id"],
-                    "previous_deployment_id": None,
-                    "status": "succeeded",
-                    "projects": [
-                        {
-                            "root": str(root),
-                            "source_ref": None,
-                            "head": None,
-                            "status": "succeeded",
-                            "reason": "",
-                            "nextStep": "",
-                            "private_results": [],
-                            "shared_operation_ids": [],
-                            "report_refs": report_refs[root],
-                        }
-                        for root in self.roots
-                    ],
-                    "shared_results": [],
-                    "started_at": moment,
-                    "finished_at": moment,
-                },
-            )
-            save_document(
-                self.deployment_path,
-                deployment,
-                private_root=self.evidence,
-            )
+    def build(self, *, shared_deployment=False) -> None:
+        self.prepare(deployment_mode="init" if shared_deployment else "init-projects")
+        with mock.patch.dict(os.environ, self.environment):
+            if shared_deployment:
+                from sbtd_deployment import execute_migration_deployment, load_deployment_context
+
+                context = load_deployment_context(
+                    self.manifest_path, self.apply_path, self.deployment_path,
+                    previous_path=None, mode="init", roots=self.roots, hooks_authorized=False,
+                )
+                deployed, code = execute_migration_deployment(context)
+                if code != 0:
+                    raise AssertionError(f"deployment failed: {deployed}")
+            else:
+                self.save_synthetic_deployment(self.apply_id)
             verified, verify_code = verify_migration(
                 self.manifest_path,
                 self.apply_path,
@@ -266,6 +206,76 @@ class VerifiedMigration:
                 self.verification,
                 private_root=self.evidence,
             )
+
+    def save_synthetic_deployment(self, apply_id: str, *, reconciliation=None) -> None:
+        """Consumer-only fixture for cleanup and recovery, not executed smoke."""
+        moment = datetime.now(timezone.utc).isoformat()
+        manifest_id = self.manifest["manifest_id"]
+        versions = self.manifest["payload"]["tool_versions"]
+        if reconciliation is not None:
+            versions = reconciliation["runtime_versions"]
+        version = versions["onboard"]
+        context_paths = (self.manifest_path, self.apply_path)
+        context_bytes = (self.manifest_path.read_bytes(), self.apply_path.read_bytes())
+        projects = []
+        for index, root in enumerate(self.roots):
+            stem = self.evidence / f"{self.deployment_path.stem}-check-projects-{index}"
+            report_path = stem.with_suffix(".json")
+            summary = stem.with_suffix(".md")
+            projection = {
+                "mode": "check-projects",
+                "projects": [{"projectRoot": str(root), "sbtd": {"status": "success"}}],
+            }
+            command = onboard_cli_smoke_command(root, context_paths=context_paths)
+            document = {
+                "schema": ONBOARD_CLI_SMOKE_BOUND_SCHEMA,
+                "projectRoot": str(root),
+                "sourceRef": "non-git",
+                "sourceCommit": None,
+                "startedAt": moment,
+                "finishedAt": moment,
+                "command": command,
+                "exitCode": 0,
+                "status": "passed",
+                "mockStrategy": "none",
+                "onboardVersion": version,
+                "projection": projection,
+                "projectionSha256": hashlib.sha256(canonical_json_bytes(projection)).hexdigest(),
+                "manifestId": manifest_id,
+                "applyId": apply_id,
+                "producer": onboard_cli_smoke_producer(
+                    command, version, manifest_id, apply_id, context_bytes=context_bytes,
+                ),
+            }
+            report = save_document(report_path, document, private_root=self.evidence)
+            summary.write_text("合成 cleanup 夹具；不证明真实部署。\n", encoding="utf-8")
+            projects.append({
+                "root": str(root),
+                "source_ref": None,
+                "head": None,
+                "status": "succeeded",
+                "reason": "",
+                "nextStep": "",
+                "private_results": [],
+                "shared_operation_ids": [],
+                "report_refs": [report, {"path": str(summary), "state": snapshot(summary)}],
+            })
+        payload = {
+            "manifest_id": manifest_id,
+            "apply_id": apply_id,
+            "previous_deployment_id": None,
+            "status": "succeeded",
+            "projects": projects,
+            "shared_results": [],
+            "started_at": moment,
+            "finished_at": moment,
+        }
+        if reconciliation is not None:
+            payload["reconciliation"] = reconciliation
+        save_document(
+            self.deployment_path, seal_document("deployment_evidence", payload),
+            private_root=self.evidence,
+        )
 
     def cleanup(
         self,
@@ -282,7 +292,7 @@ class VerifiedMigration:
             if fake_vendor
             else nullcontext()
         )
-        with vendor:
+        with mock.patch.dict(os.environ, self.environment), vendor:
             return cleanup_migration(
                 self.manifest_path,
                 self.apply_path,
@@ -388,6 +398,95 @@ class CleanupMigrationTests(unittest.TestCase):
                 fixture.cleanup(confirm_cleanup=fixture.verification["verification_id"])
             self.assertEqual(_tree_bytes(fixture.base), before)
             self.assertEqual(list(fixture.evidence.glob("cleanup-*.json")), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin vault ACLs")
+    def test_cleanup_vendor_proves_manifest_vault_above_its_backup_base(self):
+        from functools import partial
+
+        import sbtd_trellis_uninstall as vendor
+        from tests.test_sbtd_native_cleanup_privacy import _darwin_acl
+        from tests.test_sbtd_trellis_uninstall import AdapterFixture, FakeRunner, _plan_payload
+
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as tool_directory:
+            fixture = self.build(Path(directory).resolve())
+            tool = AdapterFixture(Path(tool_directory))
+            plan = _plan_payload(
+                deletions=[{"path": ".trellis/.version", "missing": False}], modifications=[], pruned_dirs=[],
+            )
+            runner = FakeRunner(plan)
+            execute = vendor.execute_trellis_uninstall
+            batch = fixture.vault / fixture.manifest["manifest_id"]
+            attempted = []
+            before = snapshot(fixture.root)
+
+            def execute_with_drift(root, prepared, backup_root, **options):
+                attempted.append(backup_root / prepared["prepared_id"])
+                # The nested base is already allocated and private. Only its
+                # manifest-level ancestor loses native proof before backup.
+                with _darwin_acl(batch, "everyone deny writeextattr"):
+                    return execute(root, prepared, backup_root, runner=runner, **options)
+
+            with (
+                mock.patch.object(vendor, "prepare_trellis_uninstall", partial(
+                    vendor.prepare_trellis_uninstall, which=tool.which, runner=runner,
+                )),
+                mock.patch.object(vendor, "execute_trellis_uninstall", side_effect=execute_with_drift),
+            ):
+                refusal, code = fixture.cleanup(fake_vendor=False, confirm_cleanup=fixture.verification["verification_id"])
+            self.assertNotEqual(code, 0, refusal)
+            (destination,) = attempted
+            self.assertFalse(destination.exists())
+            self.assertEqual(snapshot(fixture.root), before)
+            self.assertEqual(runner.uninstall_calls(), [])
+            (project,) = refusal["migration"]["cleanup_receipt"]["payload"]["projects"]
+            (row,) = project["private_results"]
+            self.assertEqual(row["error"], "privacy-unproven")
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin vendor cutover")
+    def test_cleanup_vendor_rechecks_retained_asset_at_launch(self):
+        from functools import partial
+
+        import sbtd_trellis_uninstall as vendor
+        from tests.test_sbtd_trellis_uninstall import AdapterFixture, FakeRunner, _plan_payload
+
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as tool_directory:
+            fixture = self.build(Path(directory).resolve())
+            tool = AdapterFixture(Path(tool_directory))
+            plan = _plan_payload(deletions=[], modifications=[], pruned_dirs=[])
+            runner = FakeRunner(plan)
+            tree = fixture.root / ".trellis"
+            before = snapshot(tree)
+            retained = fixture.root / ".sbtd/developer"
+            saved = retained.read_bytes() + b"\n# synthetic operator note\n"
+            replays = 0
+
+            def replay(command, **kwargs):
+                nonlocal replays
+                result = runner(command, **kwargs)
+                if command[1] == "--input-type=module":
+                    replays += 1
+                    if replays == 2:
+                        retained.write_bytes(saved)
+                return result
+
+            with (
+                mock.patch.object(vendor, "prepare_trellis_uninstall", partial(
+                    vendor.prepare_trellis_uninstall, which=tool.which, runner=runner,
+                )),
+                mock.patch.object(vendor, "execute_trellis_uninstall", partial(
+                    vendor.execute_trellis_uninstall, runner=replay,
+                )),
+            ):
+                refused, code = fixture.cleanup(
+                    fake_vendor=False, confirm_cleanup=fixture.verification["verification_id"],
+                )
+            self.assertEqual((code, refused["status"]), (5, "failed"), refused)
+            (project,) = refused["migration"]["cleanup_receipt"]["payload"]["projects"]
+            (row,) = project["private_results"]
+            self.assertEqual((row["error"], row["after"]), ("state-conflict", before))
+            self.assertEqual(retained.read_bytes(), saved)
+            self.assertEqual(snapshot(tree), before)
+            self.assertEqual(runner.uninstall_calls(), [])
 
     def test_a_retained_asset_changed_after_verification_blocks_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -520,7 +619,7 @@ class CleanupMigrationTests(unittest.TestCase):
                 snapshot(skill),
                 sbtd_migration_plan._ownership_pins()["skills"]["trellis-workflow"],
             )
-            fixture.build()
+            fixture.build(shared_deployment=True)
             envelope, code = fixture.cleanup(
                 confirm_cleanup=fixture.verification["verification_id"]
             )
@@ -549,7 +648,7 @@ class CleanupMigrationTests(unittest.TestCase):
             )
             from sbtd_migration_files import remove_reference as real_remove
 
-            fixture.build()
+            fixture.build(shared_deployment=True)
 
             def refuse_skill(path, expected, *, scope):
                 if Path(path) == skill:
@@ -810,7 +909,7 @@ class CleanupMigrationTests(unittest.TestCase):
             (skill / "SKILL.md").write_text(
                 "---\nname: trellis-channel\n---\n# different 1.0.x bytes\n"
             )
-            fixture.build()
+            fixture.build(shared_deployment=True)
             first, code = fixture.cleanup(
                 confirm_cleanup=fixture.verification["verification_id"]
             )

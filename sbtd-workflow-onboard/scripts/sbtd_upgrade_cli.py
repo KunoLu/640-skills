@@ -9,6 +9,8 @@ from onboard_contracts import ContractError
 from sbtd_cleanup_targets import strict_json_object
 from sbtd_migration_files import read_file, save_document, snapshot
 
+INSTALLER_WRITE_CONTRACT = 3
+
 
 def _input_path(value: str) -> Path:
     try:
@@ -68,13 +70,13 @@ def _failure(args: Any, error: Exception, mode: str) -> int:
     reason = getattr(error, "code", "invalid-input")
     details = getattr(error, "details", None)
     batch = details.get("batch") if isinstance(details, dict) else None
-    if reason == "foreign-content-conflict" and mode == "recovery" and isinstance(details, dict):
+    if reason == "foreign-content-conflict" and isinstance(details, dict):
         evidence_id = details.get("retained_evidence_id")
         if (isinstance(evidence_id, str) and len(evidence_id) == 64
                 and all(char in "0123456789abcdef" for char in evidence_id)):
             return _emit(args, {"mode": mode, "phase": args.phase, "status": "blocked",
                                 "reason": reason, "retained_evidence_id": evidence_id,
-                                "nextStep": f"Inspect recovery-preflight-{evidence_id}.json in the plan's private backup root; preserve retained objects."}, 2)
+                                "nextStep": f"Inspect {mode}-preflight-{evidence_id}.json in the plan's private backup root; preserve retained objects."}, 2)
         if details.get("retained_evidence_unavailable") is True:
             return _emit(args, {"mode": mode, "phase": args.phase, "status": "blocked",
                                 "reason": reason, "nextStep": "Private preflight evidence could not be saved. Preserve the vault and retained objects; inspect vault write access."}, 3)
@@ -87,6 +89,10 @@ def _failure(args: Any, error: Exception, mode: str) -> int:
                             "reason": reason, "batch": batch,
                             "nextStep": "Inspect the bound checkpoint and backup root, reconcile unknown mutation, then re-plan recovery; originals are preserved."},
                      3)
+    if mode == "upgrade" and args.phase == "apply" and reason == "state-conflict" and args.receipt:
+        return _emit(args, {"mode": mode, "phase": args.phase, "status": "blocked", "reason": reason,
+                            "nextStep": "Preserve the target, plan, latest receipt and private backup vault. "
+                                        "Verify read-only and reconcile ownership before any further write."}, code)
     return _emit(args, {"mode": mode, "phase": args.phase, "status": "blocked",
                         "reason": reason,
                         "nextStep": "Check input paths, private vault, declared dependencies and the selected phase; preserve originals."},
@@ -98,6 +104,8 @@ def _validate_supplied_paths(args: Any, names: tuple[str, ...]) -> None:
         value = getattr(args, name, None)
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError("a supplied path must not be blank")
+
+
 
 
 def run_upgrade(args: Any) -> int:
@@ -119,7 +127,9 @@ def run_upgrade(args: Any) -> int:
         )
 
         if args.phase == "plan":
-            plan = plan_upgrade(_load(args.scope), _input_path(args.backup_root))
+            scope = _load(args.scope)
+            # retirement_evidence belongs in the scope object. The parent parser owns that field.
+            plan = plan_upgrade(scope, _input_path(args.backup_root))
             output = _save(plan, args.output)
             result = {"mode": "upgrade", "phase": "plan", "plan": plan, "plan_path": output}
             status = plan["payload"].get("status", "planned")

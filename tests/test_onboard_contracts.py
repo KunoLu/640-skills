@@ -1343,6 +1343,17 @@ class EnvelopeTests(unittest.TestCase):
             with self.subTest(name=name):
                 contracts.validate_document(self.family[name], "recovery_envelope")
 
+    def test_verify_envelope_can_downgrade_but_not_mask_a_project(self) -> None:
+        envelope = copy.deepcopy(self.family["migration_envelope_verify"])
+        downgrade = {"status": "not-verified", "reason": "Observation unavailable", "nextStep": "Verify again."}
+        envelope.update(downgrade)
+        contracts.validate_document(envelope, "migration_envelope")
+        envelope["projects"][0].update(downgrade)
+        contracts.validate_document(envelope, "migration_envelope")
+        envelope.update(status="verified", reason="", nextStep="")
+        with self.assertRaisesRegex(ContractError, "masks a worse project outcome"):
+            contracts.validate_document(envelope, "migration_envelope")
+
     def test_blocked_envelope_has_honest_null_ids_and_empty_artifact(self) -> None:
         envelope = contracts.make_envelope(
             "migration",
@@ -2395,7 +2406,7 @@ class IndependentReviewRegressionTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             contracts.seal_document("apply_receipt", payload)
 
-    def test_known_partial_write_remains_recoverable_but_noop_does_not(self) -> None:
+    def test_unattributed_failed_cleanup_never_authorizes_an_inverse(self) -> None:
         for outcome in ("failed", "blocked"):
             cleanup_payload = copy.deepcopy(self.cleanup["payload"])
             result = cleanup_payload["projects"][0]["private_results"][0]
@@ -2414,13 +2425,9 @@ class IndependentReviewRegressionTests(unittest.TestCase):
                 "cleanup_receipt": cleanup,
                 "recovery_plan": plan,
             }
-            with self.subTest(outcome=outcome):
-                self.assertEqual(
-                    contracts.validate_declared_bindings(self.manifest, documents)[
-                        "recovery_plan"
-                    ],
-                    plan,
-                )
+            with self.subTest(outcome=outcome), self.assertRaises(ContractError) as refused:
+                contracts.validate_declared_bindings(self.manifest, documents)
+            self.assertEqual(refused.exception.code, "binding-violation")
 
             result["after"] = copy.deepcopy(result["before"])
             cleanup = contracts.seal_document("cleanup_receipt", cleanup_payload)

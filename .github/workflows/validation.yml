@@ -57,7 +57,20 @@ jobs:
         if: matrix.shard == 1
         run: |
           python -m pip install 'tomlkit==0.13.2'
-          python -B -m unittest tests.test_sbtd_codex_wiring tests.test_sbtd_followup_section_gate
+          python -B -m unittest tests.test_sbtd_omp_sources tests.test_sbtd_retirement
+
+      - name: Select Python 3.10 for the installer preflight check
+        if: matrix.shard == 1
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.10"
+
+      - name: Verify Bash preflight import isolation on Python 3.10
+        if: matrix.shard == 1
+        run: >-
+          PYTHONPATH=tests python -B -m unittest
+          test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_preflight_excludes_project_import_paths
+          test_rc3_installer_boundaries.InstallerBoundaryTests.test_isolated_omp_writer_reports_unicode_after_publication
 
       - name: Preserve native results and Chinese summary
         if: always()
@@ -155,9 +168,13 @@ jobs:
       - name: Require byte-identical rebuild of committed artifacts (D1)
         run: test -z "$(git status --porcelain)"
 
-  macos-bash-installer:
+  macos-shards:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     defaults:
       run:
         shell: bash
@@ -180,21 +197,48 @@ jobs:
           python -m compileall -q sbtd-workflow-onboard/scripts tests
           /bin/bash -n install.sh
 
-      - name: Run native macOS suite without repeated selectors
+      - name: Run disjoint native macOS shard
         run: >-
           python -B tests/run_ci.py --platform macos
+          --shard ${{ matrix.shard }} --shards 2
           --output "${{ runner.temp }}/validation"
 
       - name: Preserve native results and Chinese summary
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: macos-${{ env.VALIDATION_SHA }}-attempt-${{ github.run_attempt }}
+          name: macos-${{ matrix.shard }}-${{ env.VALIDATION_SHA }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/validation
           if-no-files-found: error
 
       - name: Verify the checkout stayed clean
         run: test -z "$(git status --porcelain)"
+
+  macos-bash-installer:
+    needs: macos-shards
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every native macOS shard
+        env:
+          RESULT: ${{ needs.macos-shards.result }}
+        run: test "$RESULT" = success
+      - name: Set up Python for report verification
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.10"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.VALIDATION_SHA }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: macos-*-${{ env.VALIDATION_SHA }}-attempt-*
+          path: ${{ runner.temp }}/validation
+          merge-multiple: false
+      - name: Prove complete non-overlapping macOS coverage
+        run: >-
+          python -B tests/run_ci.py --platform macos --shards 2
+          --output "${{ runner.temp }}/validation" --verify-reports
 
   windows-shards:
     runs-on: windows-latest
@@ -211,6 +255,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ env.VALIDATION_SHA }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -218,7 +263,7 @@ jobs:
           python-version: "3.12.10"
 
       - name: Install declared Onboard dependencies
-        run: python -m pip install -r sbtd-workflow-onboard/requirements.txt
+        run: python -I -m pip install --no-user -r sbtd-workflow-onboard/requirements.txt
 
       - name: Check Python syntax
         run: python -m compileall -q sbtd-workflow-onboard/scripts tests
@@ -226,8 +271,13 @@ jobs:
       - name: Run disjoint native Windows shard
         run: >-
           python -B tests/run_ci.py --platform windows
-          --shard ${{ matrix.shard }} --shards 4
+          --shard ${{ matrix.shard }} --shards 5 --windows-standard-user-shard
           --output "${{ runner.temp }}/validation"
+
+      - name: Run the ACL reconciliation shard under a local standard user
+        if: ${{ !cancelled() && matrix.shard == 4 }}
+        shell: pwsh
+        run: ./tests/run_ci_windows_standard.ps1
 
       - name: Preserve native results and Chinese summary
         if: always()
@@ -263,7 +313,7 @@ jobs:
           merge-multiple: false
       - name: Prove complete non-overlapping Windows coverage
         run: >-
-          python -B tests/run_ci.py --platform windows --shards 4
+          python -B tests/run_ci.py --platform windows --shards 5 --windows-standard-user-shard
           --output "${{ runner.temp }}/validation" --verify-reports
 
   runtime-e2e-macos:

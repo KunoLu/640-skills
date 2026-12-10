@@ -42,20 +42,30 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
 import onboard_contracts as contracts
 from sbtd_migration_files import (
+    _DarwinCutoverObservation,
+    _canonical,
+    _lstat,
+    _mkdir_private_darwin,
+    _snapshot_darwin_observed,
     backup_reference,
     read_file,
     require_private_directory,
     save_document,
     snapshot,
 )
+
+INSTALLER_WRITE_CONTRACT = 3
 
 TRELLIS_PACKAGE_NAME = "@mindfoldhq/trellis"
 SUPPORTED_TRELLIS_VERSIONS = ("0.6.17",)
@@ -194,6 +204,10 @@ def _now() -> str:
 
 def _digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(contracts.canonical_json_bytes(payload)).hexdigest()
+
+
+def _transition_footprint_digest(payload: Mapping[str, Any]) -> str:
+    return _digest({key: payload.get(key) for key in ("resources", "tool", "scope", "skipped_missing")})
 
 
 def _scrubbed_environ(environ: Mapping[str, str]) -> dict[str, str]:
@@ -631,8 +645,9 @@ def _file_checksum(content: str) -> str:
 
 
 def _resources(
-    root: Path, plan: Mapping[str, Any]
+    root: Path, plan: Mapping[str, Any], *, observe: Callable[[Path], dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    observe = snapshot if observe is None else observe
     resources: list[dict[str, Any]] = []
     skipped: list[str] = []
     seen: set[str] = set()
@@ -644,7 +659,7 @@ def _resources(
             _fail("plan-unsafe", "the vendor plan repeats a managed path")
         seen.add(relative)
         target = _join_root(root, relative)
-        before = snapshot(target)
+        before = observe(target)
         if before["type"] == "absent":
             _fail("plan-unsafe", "the vendor plan mutates an absent path")
         resource = {
@@ -898,10 +913,21 @@ def _checked_prepared(prepared: object) -> dict[str, Any]:
     return dict(prepared)
 
 
-def _private_subdirectory(parent: Path, name: str) -> Path:
+def _private_subdirectory(
+    parent: Path, name: str, *, windows_private: bool = False, darwin_private_root: Path | None = None,
+) -> Path:
     target = parent / name
     try:
-        os.mkdir(target, 0o700)
+        if darwin_private_root is not None:
+            _mkdir_private_darwin(target, darwin_private_root, exist_ok=True)
+            return target
+        if windows_private:
+            from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+
+            with _windows_private_creation(inheritable=False) as (attributes, _):
+                _windows_create_private_directory(target, attributes)
+        else:
+            os.mkdir(target, 0o700)
     except FileExistsError:
         pass
     except OSError:
@@ -910,7 +936,7 @@ def _private_subdirectory(parent: Path, name: str) -> Path:
 
 
 def _measure(
-    resource: Mapping[str, Any], backup: dict[str, Any], path: Path
+    resource: Mapping[str, Any], backup: dict[str, Any], path: Path, *, identify: bool = False,
 ) -> dict[str, Any]:
     record = {
         "resource_id": resource["resource_id"],
@@ -921,6 +947,10 @@ def _measure(
         "backup_ref": backup,
     }
     try:
+        if identify:
+            from sbtd_retirement import _file_identity, _file_stat, _stat_identity
+
+            observed = _file_stat(path)
         after = snapshot(path)
     except contracts.ContractError:
         record["after"] = None
@@ -928,6 +958,13 @@ def _measure(
         return record
     record["after"] = after
     if after == resource["expected_after"]:
+        if identify:
+            if observed is None or _file_identity(path) != _stat_identity(observed):
+                record["status"] = "unknown"
+                return record
+            record["identity_after"] = _stat_identity(observed)
+            record["mode_after"] = f"{stat.S_IMODE(observed.st_mode):04o}"
+            record["posix_owner_after"] = [observed.st_uid, observed.st_gid]
         record["status"] = (
             "scrubbed" if resource["kind"] == "vendor-scrub" else "removed"
         )
@@ -975,6 +1012,66 @@ def _save_evidence(directory: Path, document: Mapping[str, Any]) -> dict[str, An
     return save_document(target, document, private_root=directory)
 
 
+@dataclass(frozen=True)
+class _WindowsTransitionOriginal:
+    """The original acquired for one independently confirmed migration transition."""
+
+    manifest: Mapping[str, Any]
+    transition: Mapping[str, Any]
+    backup_ref: Mapping[str, Any]
+
+
+def _bound_windows_transition_original(
+    selected: _WindowsTransitionOriginal, root: Path, backup_root: Path, payload: Mapping[str, Any],
+) -> tuple[dict[str, Any], Mapping[str, Any], Path]:
+    manifest = contracts.validate_document(selected.manifest, "manifest")
+    transition = contracts.validate_document(selected.transition, "cleanup_transition")
+    manifest_id = manifest["manifest_id"]
+    batch = manifest["payload"]
+    target = str(root / TRELLIS_DIR)
+    rid = contracts.resource_id("directory", target)
+    op_id = contracts.operation_id("cleanup", rid, "whole-resource")
+    effect = next((row for row in transition["payload"]["effects"] if row["resource_id"] == rid), None)
+    resources = payload["resources"]
+    if (
+        transition["payload"]["manifest_id"] != manifest_id
+        or not any(project["root"] == str(root) for project in batch["projects"])
+        or not any(
+            op["operation_id"] == op_id and op["change"] == {"kind": "remove"}
+            for op in contracts._manifest_operations(batch)
+        )
+        or effect is None or effect["target"] != target or effect["operation_ids"] != [op_id]
+        or effect["action"] != "vendor-uninstall" or effect["before"]["type"] != "directory"
+        or len(resources) != 1 or resources[0]["path"] != target
+        or resources[0]["kind"] != "vendor-trellis-dir"
+        or resources[0]["before"] != effect["before"] or resources[0]["expected_after"] != effect["after"]
+        or _transition_footprint_digest(payload) != effect["vendor_digest"]
+    ):
+        _fail("binding-violation", "the vendor cleanup does not match its confirmed Windows transition effect")
+    proof = effect["permissions_before"]
+    if proof["kind"] != "windows-dacl":
+        _fail("tree-permissions-unproven", "the vendor cleanup requires native Windows tree evidence")
+    private_root = Path(batch["backup_root"])
+    base = private_root / manifest_id / "cleanup" / rid
+    ref = {
+        "path": str(base / f"transition-{transition['transition_id']}" / "original"),
+        "state": effect["before"],
+    }
+    if str(backup_root) != str(base) or selected.backup_ref != ref:
+        _fail("binding-violation", "the vendor cleanup original does not belong to its confirmed Windows attempt")
+    return ref, proof, private_root
+
+
+def _bind_darwin_vendor_backup(
+    ref: Mapping[str, Any], vault: Path, *, code: str = "state-conflict",
+    message: str = "a private vendor backup changed before execution",
+) -> _DarwinCutoverObservation:
+    observations: list[_DarwinCutoverObservation] = []
+    if _snapshot_darwin_observed(Path(ref["path"]), private_root=vault, observations=observations) != ref["state"]:
+        _fail(code, message)
+    return observations[0]
+
+
 def execute_trellis_uninstall(
     root: str | Path,
     prepared: Mapping[str, Any],
@@ -983,6 +1080,11 @@ def execute_trellis_uninstall(
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     before_execute: Callable[[], None] | None = None,
+    before_launch: Callable[[], None] | None = None,
+    verify_darwin_footprint: Callable[[], _DarwinCutoverObservation | None] | None = None,
+    identity_paths: frozenset[str] = frozenset(),
+    windows_transition: _WindowsTransitionOriginal | None = None,
+    darwin_private_root: Path | None = None,
 ) -> dict[str, Any]:
     """Back up every prepared resource, then run the vendor uninstaller.
 
@@ -991,12 +1093,25 @@ def execute_trellis_uninstall(
     scope exactly. An ``unavailable`` prepared document is refused before
     anything runs; an ``absent`` one is a verified no-op. Only after every
     potential vendor mutation is preserved inside ``backup_root`` — and every
-    ``skipped_missing`` path is re-proven absent — does the
-    absolute ``tl uninstall -y`` run with the project root as its working
-    when nothing changed, ``partial`` when any resource mutated) — never
-    raised and never claimed harmless. The full outcome, including
-    ANSI-stripped bounded vendor stdout/stderr, is persisted once as the
-    private content-addressed outcome evidence document beside the backups.
+    ``skipped_missing`` path is re-proven absent — does the absolute
+    ``tl uninstall -y`` run in the project root. Recursive Darwin backup
+    verification precedes the final replay; it can bind a caller's primary
+    original with ``verify_darwin_footprint``. The caller's read-only authority
+    guard runs before and after the final planner replay and its footprint scan.
+    Native paths then recheck their bound live and backup observations.
+    ``before_launch`` refreshes bound caller observations after these checks
+    and skipped-path validation. Refusal propagates without starting the vendor.
+    None of these checks make the vendor process atomic with other project writers.
+    Darwin callers with a nested ``backup_root`` bind it to their actual
+    vault with ``darwin_private_root``. The backup layout is unchanged.
+    Failures after launch are measured (``failed`` when nothing changed,
+    ``partial`` when effects are changed or unknown), never claimed harmless.
+    The full outcome, including ANSI-stripped bounded vendor stdout/stderr,
+    is persisted once as private content-addressed evidence beside the backups.
+    Windows v2 migration reuses its independently confirmed native tree
+    original instead of copying it into a second vendor backup.
+    Selected composed scrubs also record the identity and mode measured
+    alongside their expected post-state; an unstable observation is unknown.
     """
     environment = os.environ if environ is None else environ
     checked = _checked_root(root, environment)
@@ -1007,6 +1122,16 @@ def execute_trellis_uninstall(
     prepared_id = document["prepared_id"]
     resources: list[Mapping[str, Any]] = payload["resources"]
     resource_paths = [_bound_resource_path(checked, resource) for resource in resources]
+    native_original = None
+    if windows_transition is not None:
+        if os.name != "nt" or before_execute is None or before_launch is None or payload["status"] != "ready":
+            _fail("scope-conflict", "native original reuse requires a guarded Windows vendor cleanup")
+        native_original = _bound_windows_transition_original(windows_transition, checked, Path(backup_root), payload)
+    if identity_paths and (os.name != "posix" or not identity_paths <= {
+        str(path) for resource, path in zip(resources, resource_paths)
+        if resource["kind"] == "vendor-scrub"
+    }):
+        _fail("scope-conflict", "file identity is only observed for selected vendor scrubs")
     outcome: dict[str, Any] = {
         "status": None,
         "root": str(checked),
@@ -1028,62 +1153,124 @@ def execute_trellis_uninstall(
             _fail("state-conflict", "the project changed after preparation")
         outcome["status"] = "removed"
         return outcome
+
+    def replay_footprint(
+        replay: Mapping[str, Any], *, observe: Callable[[Path], dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        replay_resources, replay_skipped = _resources(checked, replay, observe=observe)
+        if (
+            _scope_fingerprint(replay_resources, replay_skipped) != payload["scope"]
+            or [_bound_resource_path(checked, resource) for resource in replay_resources] != resource_paths
+        ):
+            _fail("scope-conflict", "the vendor plan changed after preparation")
+        return replay_resources
+
+    def check_skipped_paths() -> None:
+        for relative in payload["skipped_missing"]:
+            target = _join_root(checked, _checked_relative(relative))
+            present = (
+                _lstat(_canonical(target)) is not None if darwin_vault is not None or native_original is not None
+                else snapshot(target) != _ABSENT
+            )
+            if present:
+                _fail(
+                    "state-conflict",
+                    "a manifest path recorded as missing reappeared during backup: "
+                    f"{relative}",
+                )
+
+    darwin = sys.platform == "darwin"
+    live_observations: list[_DarwinCutoverObservation] | None = [] if darwin else None
     tool = _recheck_tool(payload["tool"])
-    replay = _run_planner(checked, tool, runner, environment)
-    replay_resources, replay_skipped = _resources(checked, replay)
-    replay_paths = [
-        _bound_resource_path(checked, resource) for resource in replay_resources
-    ]
-    if (
-        _scope_fingerprint(replay_resources, replay_skipped) != payload["scope"]
-        or replay_paths != resource_paths
-    ):
-        _fail("scope-conflict", "the vendor plan changed after preparation")
-    for resource, path in zip(resources, resource_paths):
-        if snapshot(path) != resource["before"]:
+    initial = replay_footprint(
+        _run_planner(checked, tool, runner, environment),
+        observe=(lambda path: _snapshot_darwin_observed(path, observations=live_observations)) if darwin else None,
+    )
+    for resource, path, current in zip(resources, resource_paths, initial):
+        if (current["before"] if darwin else snapshot(path)) != resource["before"]:
             _fail(
                 "state-conflict",
                 f"a prepared uninstall resource changed after preparation: "
                 f"{resource['relative']}",
             )
-    vault = require_private_directory(Path(backup_root))
+    base = require_private_directory(Path(backup_root))
+    darwin_vault = (base if darwin_private_root is None else darwin_private_root) if darwin else None
+    vault = base if darwin_vault is None else darwin_vault
     if vault.is_relative_to(checked) or checked.is_relative_to(vault):
         _fail("scope-violation", "the backup root must not overlap the project root")
-    backup_dir = _private_subdirectory(vault, prepared_id)
-    backups_dir = _private_subdirectory(backup_dir, "resources")
-    backup_refs: list[dict[str, Any]] = []
-    for index, (resource, path) in enumerate(zip(resources, resource_paths)):
-        reference = backup_reference(
-            {"path": str(path), "state": resource["before"]},
-            backups_dir / f"{index:03d}",
-            private_root=vault,
-        )
-        backup_refs.append(reference)
+    if native_original is None:
+        backup_dir = _private_subdirectory(base, prepared_id, darwin_private_root=darwin_vault)
+        backups_dir = _private_subdirectory(backup_dir, "resources", darwin_private_root=darwin_vault)
+        backup_refs = [
+            backup_reference(
+                {"path": str(path), "state": resource["before"]},
+                backups_dir / f"{index:03d}",
+                private_root=vault,
+                darwin_acl=darwin_vault is not None,
+            )
+            for index, (resource, path) in enumerate(zip(resources, resource_paths))
+        ]
+    else:
+        backup_dir = _private_subdirectory(base, prepared_id, windows_private=True)
+        backup_refs = [native_original[0]]
+    if before_execute is not None:
+        before_execute()
+    if darwin_vault is not None:
+        backup_observations = [_bind_darwin_vendor_backup(ref, darwin_vault) for ref in backup_refs]
+        if verify_darwin_footprint is not None and (primary := verify_darwin_footprint()) is not None:
+            backup_observations.append(primary)
+    recheck_native_original: Callable[[], None] | None = None
+    recheck_native_live: Callable[[], None] | None = None
+    observe_native_live: Callable[[Path], dict[str, Any]] | None = None
+    if native_original is not None:
+        from sbtd_windows_cleanup_tree import bind_original, bind_vendor_tree
+
+        ref, proof, private_root = native_original
+        recheck_native_original = bind_original(ref, proof["entries"], private_root=private_root)
+
+        def observe_windows_live(path: Path) -> dict[str, Any]:
+            nonlocal recheck_native_live
+            if path != resource_paths[0]:
+                _fail("scope-conflict", "the vendor plan changed after preparation")
+            recheck_native_live = bind_vendor_tree(path, ref["state"], proof["entries"])
+            return ref["state"]
+
+        observe_native_live = observe_windows_live
+    tool = _recheck_tool(payload["tool"])
     if _checked_root(checked, environment) != checked:
         _fail("scope-conflict", "the project root changed during backup")
-    for resource, path in zip(resources, resource_paths):
-        if snapshot(path) != resource["before"]:
+    final_plan = _run_planner(checked, tool, runner, environment)
+    latest = replay_footprint(final_plan, observe=observe_native_live)
+    for resource, path, current in zip(resources, resource_paths, latest):
+        if (current["before"] if darwin or native_original is not None else snapshot(path)) != resource["before"]:
             _fail(
                 "state-conflict",
                 "a prepared uninstall resource changed during backup",
             )
-    for relative in payload["skipped_missing"]:
-        target = _join_root(checked, _checked_relative(relative))
-        if snapshot(target) != _ABSENT:
-            _fail(
-                "state-conflict",
-                "a manifest path recorded as missing reappeared during backup: "
-                f"{relative}",
-            )
+    if before_execute is not None:
+        before_execute()
+    tool = _recheck_tool(payload["tool"])
+    vendor_environ = _bound_vendor_environ(environment, tool)
     command = [tool["path"], "uninstall", "-y"]
+    if live_observations is not None:
+        # Even the metadata-only backup checks precede the last live checks.
+        for observation in backup_observations:
+            observation.recheck()
+        for observation in live_observations:
+            observation.recheck()
+    elif recheck_native_original is not None:
+        assert recheck_native_live is not None
+        recheck_native_original()
+        recheck_native_live()
+    check_skipped_paths()
+    if before_launch is not None:
+        before_launch()
     outcome["command"] = command
-    outcome["backups"] = {"root": str(backup_dir), "refs": backup_refs}
+    outcome["backups"] = {"root": str(backup_dir if native_original is None else base), "refs": backup_refs}
     exit_code: int | None = None
     start_error: str | None = None
     stdout: str | None = None
     stderr: str | None = None
-    if before_execute is not None:
-        before_execute()
     try:
         completed = runner(
             command,
@@ -1091,7 +1278,7 @@ def execute_trellis_uninstall(
             capture_output=True,
             text=True,
             timeout=_VENDOR_TIMEOUT,
-            env=_bound_vendor_environ(environment, tool),
+            env=vendor_environ,
         )
         exit_code = completed.returncode
         stdout = completed.stdout
@@ -1100,7 +1287,7 @@ def execute_trellis_uninstall(
         start_error = "the vendor uninstall could not complete"
     outcome["exit"] = exit_code
     results = [
-        _measure(resource, backup_refs[index], path)
+        _measure(resource, backup_refs[index], path, identify=str(path) in identity_paths)
         for index, (resource, path) in enumerate(zip(resources, resource_paths))
     ]
     outcome["results"] = results
