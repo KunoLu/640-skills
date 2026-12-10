@@ -1188,6 +1188,12 @@ python scripts/onboard.py recovery --phase apply \
 | 隐式本地包与 GitHub 来源 | Given `npx ./tool` 未封存调用 cwd 或有明确的目录依赖；When reset；Then 与相同 `file:` 来源使用同一保护；GitHub `owner/repo` 与 `github:owner/repo` 不要求本地 cwd，但继续核对子命令；`./owner/repo` 不按远程处理 |
 | 不透明的 Node 启动依赖 | Given 注册使用裸模块预加载、Node 环境文件、后续命令继承的 `NODE_OPTIONS` 或未展开的 OMP 执行路径；When 预览或撤回后复查；Then 无法证明无关就保留原件，不读取 dotenv、不披露选项内容，不把尾随数据当作入口 |
 | 安装生命周期与探针 cwd | Given npm 安装可能执行脚本，或宿主通过 argv／环境指定相对执行路径；When reset 或探针检查；Then 区分脚本执行与只读查询，按实际提供方的有效 cwd 比对两种路径，不能证明基准目录时不使用验证器的 cwd |
+| 修复既有 Skill | Given 无效的 Skill 目录内仍有选定宿主使用的脚本；When `init` 预览或即将发布修复；Then 保留原件与注册；有效目录继续跳过，新目录可创建，无关的数据参数不阻断 |
+| 空范围显式探针 | Given 已选 Codex 或 OMP 但未提供可核验的项目根；When 请求 `upgrade verify --probe`；Then 不启动宿主，返回阻断及原因；不带探针的磁盘核验不变 |
+| 探针账户选择 | Given Codex 注册明确指定 HOME，或 OMP 的绝对 agent 目录拼写近似标准 profile；When 解析启动路径；Then 使用能证明的账户、覆盖目录和提供方 cwd，不读取其他账户或以大小写折叠证明身份 |
+| 条件链后的环境清除 | Given POSIX 条件链可能更改 `NODE_OPTIONS`；When 链结束后无条件清除该变量；Then 后续独立命令不继承已清除的值；仅在条件分支中清除仍不能证明无依赖 |
+| 清理准备的残留物 | Given Windows v2 清理在删除前演练或制作私有原件时失败；When 返回失败收据；Then 记录本次实际保留的路径供人工核对，不把半成品当作可恢复备份 |
+| 部署 smoke 的处置失败 | Given `check-projects` 子进程已结束但临时目录未成功处置；When 返回部署诊断；Then 区分运行与清理阶段，不签发成功证据 |
 | 退役备份的独立核验 | Given 一项退役的原件缺失或漂移；When upgrade 只读核验；Then 将该项报告为阻断，继续观察无关资源，apply 和恢复的原件要求不变 |
 | 最终调和核对 | Given 最终扫描后前驱验证或清理回执已变化；When 调和发布证据；Then 锁内重新核对前驱，不发布成功回执 |
 | 项目保护写入范围 | Given 项目计划不需要新增保护；When 验证仅项目操作；Then 接受合法零写入，拒绝额外的 `.gitignore` 写入 |

@@ -445,6 +445,94 @@ class DeploymentSmokeTests(unittest.TestCase):
             self.assertFalse(any(path.suffix == ".json" for path in evidence.iterdir()))
             self.assertFalse((blocked / "AGENTS.md").exists())
 
+    def test_failed_scratch_cleanup_does_not_sign_a_pass(self):
+        import shutil
+
+        stdout_secret = "STDOUT-SECRET-7c1e"
+        fault_secret = "FAULT-SECRET-91ab"
+        exit_failure = "check-projects did not exit cleanly"
+        disposal = "the check-projects scratch directory could not be removed"
+        replaced = "the check-projects scratch directory was replaced"
+
+        def projection(project: Path) -> str:
+            return json.dumps({
+                "mode": "check-projects",
+                "leak": stdout_secret,
+                "projects": [{"projectRoot": str(project), "sbtd": {"status": "success"}}],
+            })
+
+        def run_case(child, *, cleanup, replace=False):
+            with tempfile.TemporaryDirectory() as raw:
+                base = Path(raw).resolve()
+                project = base / "project"
+                project.mkdir()
+                evidence = _private(base / "evidence")
+                home = _private(base / "home")
+                command = onboard_cli_smoke_command(project)
+                seen = []
+                real_run = subprocess.run
+                real_remove = shutil.rmtree
+
+                def fake_run(argv, **kwargs):
+                    if argv != command:
+                        return real_run(argv, **kwargs)
+                    scratch = Path(kwargs["cwd"])
+                    seen.append(scratch)
+                    (scratch / "operator-marker").write_bytes(b"retain")
+                    if replace:
+                        displaced = scratch.with_name(scratch.name + "-kept")
+                        scratch.rename(displaced)
+                        scratch.mkdir(mode=0o700)
+                        seen.append(displaced)
+                    return child(argv, kwargs, project)
+
+                def remove(path, *args, **kwargs):
+                    if cleanup == "fail":
+                        raise OSError(fault_secret)
+                    return real_remove(path, *args, **kwargs)
+
+                with (
+                    mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}),
+                    mock.patch.object(subprocess, "run", side_effect=fake_run),
+                    mock.patch("sbtd_deployment_smoke.shutil.rmtree", side_effect=remove),
+                ):
+                    with self.assertRaises(ContractError) as caught:
+                        run_project_smoke(project, evidence)
+                error = caught.exception
+                self.assertEqual(error.exit_code, 5)
+                self.assertIsNone(error.__cause__)
+                self.assertNotIn(stdout_secret, error.message)
+                self.assertNotIn(fault_secret, error.message)
+                self.assertNotIn(str(seen[0]), error.message)
+                self.assertFalse(any(path.suffix in {".json", ".md"} for path in evidence.iterdir()))
+                present = seen[0].exists()
+                marker = present and (seen[0] / "operator-marker").is_file()
+                displaced = len(seen) > 1 and seen[1].exists() and (seen[1] / "operator-marker").is_file()
+                return error, present, marker, displaced
+
+        def completed(argv, kwargs, project):
+            return subprocess.CompletedProcess(argv, 0, stdout=projection(project), stderr=stdout_secret)
+
+        def nonzero(argv, kwargs, project):
+            return subprocess.CompletedProcess(argv, 3, stdout=stdout_secret, stderr=stdout_secret)
+
+        with self.subTest(stage="completed-disposal"):
+            error, present, marker, _ = run_case(completed, cleanup="fail")
+            self.assertEqual((error.code, error.message), ("native-operation-failed", disposal))
+            self.assertTrue(present and marker)
+
+        with self.subTest(stage="nonzero-disposal"):
+            error, present, marker, _ = run_case(nonzero, cleanup="fail")
+            self.assertEqual(error.code, "native-operation-failed")
+            self.assertEqual(error.message, f"{exit_failure}; {disposal}")
+            self.assertTrue(present and marker)
+
+        with self.subTest(stage="completed-replaced"):
+            error, present, marker, displaced = run_case(completed, cleanup="ok", replace=True)
+            self.assertEqual((error.code, error.message), ("state-conflict", replaced))
+            self.assertTrue(present and displaced)
+            self.assertFalse(marker)
+
 
 def _migration_arguments(manifest_path: Path, apply_path: Path) -> list[str]:
     return [

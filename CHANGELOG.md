@@ -11,6 +11,9 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 ### Changed
 
+- Ordinary `init` now protects scripts used by selected host registrations when repairing an invalid Skill. An unconditional POSIX `unset NODE_OPTIONS` after a conditional list no longer blocks unrelated replacements.
+- An explicit upgrade probe cannot report alignment without host protocol and load evidence. Codex uses the selected account and the registration’s declared HOME; OMP honors a verified agent-directory override even when its name resembles a profile.
+- Failed Windows cleanup preparation identifies retained objects without treating partial copies as backups. Deployment smoke reports a scratch-directory cleanup failure separately from a `check-projects` launch failure.
 - Reset and host probes distinguish npm/npx options from the child command and its data. They check script-shell and interpreter paths and no longer resolve workspace or Bun entries against the wrong directory.
 - Reset protects ordinary Skills when an npm child entrypoint or explicit `--node-options` preload is unresolved or uses the Skill. Named local package sources resolve from npm’s invocation directory, while remote tarballs need no local cwd. Host probes match scoped registry packages by full name, including when the version range contains spaces.
 - Direct Node registrations and npm lifecycle scripts now protect ordinary Skills at preview and publication. Reset observes explicitly declared `NODE_OPTIONS` without publishing its value, and distinguishes implicit local directory packages from GitHub shorthand.

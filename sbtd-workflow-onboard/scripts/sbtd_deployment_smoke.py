@@ -17,7 +17,7 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 
 import onboard_contracts as contracts
 from onboard_contracts import ContractError, canonical_json_bytes
@@ -62,7 +62,7 @@ _DOCUMENT_KEYS = frozenset(
 )
 
 
-def _fail(code: str, message: str, exit_code: int = 2) -> None:
+def _fail(code: str, message: str, exit_code: int = 2) -> NoReturn:
     raise ContractError(code, message, exit_code=exit_code)
 
 
@@ -461,6 +461,21 @@ def require_retained_batch_trees(payload: Mapping[str, Any]) -> None:
             _fail("state-conflict", "the retained tree no longer matches the sealed deployment state")
 
 
+def _release_smoke_scratch(child_home: Path, home_identity: os.stat_result) -> tuple[str, str] | None:
+    """Remove only the proved scratch directory. Leave a failed disposal for the operator."""
+    try:
+        current = child_home.lstat()
+    except OSError:
+        return "native-operation-failed", "the check-projects scratch directory identity could not be proved"
+    if not os.path.samestat(home_identity, current):
+        return "state-conflict", "the check-projects scratch directory was replaced"
+    try:
+        shutil.rmtree(child_home)
+    except OSError:
+        return "native-operation-failed", "the check-projects scratch directory could not be removed"
+    return None
+
+
 def run_project_smoke(
     root: Path,
     evidence_dir: Path,
@@ -504,35 +519,43 @@ def run_project_smoke(
             context_bytes=(bound.manifest_raw, bound.apply_raw),
         )
     )
-    timed_out = False
+    command_failure = None
     completed = None
     try:
         child_home = _private_sibling(vault, "sbtd-smoke-home-", darwin_acl=True)
         home_identity = child_home.lstat()
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=child_home,
-                env=_child_environment(child_home, git, search_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="strict",
-                timeout=_DEADLINE_SECONDS,
-                check=False,
-            )
-        finally:
-            if not os.path.samestat(home_identity, child_home.lstat()):
-                _fail("state-conflict", "the check-projects scratch directory was replaced", 5)
-            shutil.rmtree(child_home)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    except (OSError, UnicodeError, ValueError, IndexError):
+    except OSError:
         _fail("native-operation-failed", "check-projects could not be started", 5)
-    if timed_out or completed is None:
-        _fail("native-operation-failed", "check-projects did not finish before the deadline", 5)
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=child_home,
+            env=_child_environment(child_home, git, search_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+            timeout=_DEADLINE_SECONDS,
+            check=False,
+        )
+        if completed.returncode:
+            command_failure = "check-projects did not exit cleanly"
+    except subprocess.TimeoutExpired:
+        command_failure = "check-projects did not finish before the deadline"
+    except UnicodeError:
+        command_failure = "check-projects output was not valid UTF-8"
+    except (OSError, ValueError, IndexError):
+        command_failure = "check-projects could not be started"
+    finally:
+        scratch_failure = _release_smoke_scratch(child_home, home_identity)
+    if scratch_failure is not None:
+        code, message = scratch_failure
+        _fail(code, f"{command_failure}; {message}" if command_failure else message, 5)
+    if command_failure:
+        _fail("state-conflict" if completed is not None else "native-operation-failed", command_failure, 5)
+    assert completed is not None
     if _installed_runtime_versions() != versions:
         _fail("state-conflict", "the installed Onboard version changed during check-projects", 5)
     if bound is not None and context_paths is not None:
@@ -543,8 +566,6 @@ def run_project_smoke(
         expected_state = bound.retained_state if bound.retained_state is not None else _ABSENT
         if snapshot(selected / ".trellis") != expected_state:
             _fail("state-conflict", "the retained tree changed during check-projects", 5)
-    if completed.returncode != 0:
-        _fail("state-conflict", "check-projects did not exit cleanly", 5)
     raw = completed.stdout
     if not isinstance(raw, str):
         _fail("invalid-document", "check-projects stdout is not text")

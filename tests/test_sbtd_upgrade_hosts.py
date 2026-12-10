@@ -330,8 +330,9 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                     {"hosts": [host]}, package_root=_package(base), probe=True
                 )
             spawned.Popen.assert_not_called()
-            self.assertEqual(result["hosts"][0]["host"]["checks"]["protocol"]["status"], "not-applicable")
-            self.assertEqual(result["hosts"][0]["host"]["checks"]["host_load"]["status"], "not-applicable")
+            checks = result["hosts"][0]["host"]["checks"]
+            self.assertEqual(checks["protocol"]["status"], "unavailable")
+            self.assertEqual(checks["host_load"]["reason"], "no-proven-project-root")
 
     def test_probe_restores_exact_custom_omp_codex_inheritance(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -526,6 +527,57 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                         result = hosts.verify_hosts({"hosts": [host]}, probe=True)
                         load = result["hosts"][0]["host"]["checks"]["host_load"]
                         self.assertEqual((load["status"], load["reason"]), expected)
+            native_home = base / "native-account"
+            native_root = native_home / ".omp"
+            native = native_root / "profiles" / "work" / "agent" / "mcp.json"
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b"{}\n")
+            native.with_name("config.yml").write_bytes(b"enabledProviders: [codex]\n")
+            (native_home / ".codex").mkdir()
+            (native_home / ".codex" / "config.toml").write_bytes(b'model = "fixture"\n')
+            host.update(config_home=str(native_root), config=str(native), project_roots=[str(project)])
+            folded = native_root / "profiles" / "WORK" / "agent" / "MCP.JSON"
+            with (
+                mock.patch.dict(os.environ, {
+                    "HOME": str(native_home), "USERPROFILE": str(native_home),
+                    "PI_CODING_AGENT_DIR": "relative-session",
+                }, clear=True),
+                mock.patch.object(hosts, "_which", return_value=None),
+                mock.patch.object(hosts, "_spawn", side_effect=AssertionError("unexpected host launch")),
+            ):
+                for path in (native, folded):
+                    if path is folded and not (path.is_file() and path.samefile(native)):
+                        continue
+                    with self.subTest(profile=path.parent.parent.name):
+                        host["config"] = str(path)
+                        result = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                        load = result["hosts"][0]["host"]["checks"]["host_load"]
+                        self.assertEqual((load["status"], load["reason"]), ("unavailable", "host-cli-not-found"))
+
+    def test_probe_uses_exact_override_for_nonprofile_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _omp_host(base, _runtime(base), profile="default")
+            config = Path(host["config"])
+            config.parent.mkdir(parents=True)
+            config.write_bytes(b"{}\n")
+            config.with_name("config.yml").write_bytes(b"enabledProviders: [codex]\n")
+            account = Path(host["config_home"]).parent
+            host["project_roots"] = [str(base / "project")]
+            Path(host["project_roots"][0]).mkdir()
+            env = {"HOME": str(account), "USERPROFILE": str(account), "PI_CODING_AGENT_DIR": str(config.parent)}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(hosts, "_which", return_value=None):
+                report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+            load = report["hosts"][0]["host"]["checks"]["host_load"]
+            self.assertEqual((load["status"], load["reason"]), ("unavailable", "host-cli-not-found"))
+            if os.name == "posix":
+                alias = config.parent.with_name("linked-agent")
+                alias.symlink_to(config.parent, target_is_directory=True)
+                host["config"] = str(alias / "mcp.json")
+                with mock.patch.dict(os.environ, env, clear=True):
+                    entry, = hosts.verify_hosts({"hosts": [host]}, probe=True)["hosts"]
+                self.assertEqual(entry["status"], "blocked")
+                self.assertEqual(entry["disk"]["problems"], [{"path": host["config"], "reason": "unsafe-path"}])
 
     def test_custom_omp_probe_refuses_case_distinct_profile_hardlink(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -567,7 +619,41 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                         result = hosts.verify_hosts({"hosts": [host]}, probe=True)
                         load = result["hosts"][0]["host"]["checks"]["host_load"]
                         self.assertEqual((load["status"], load["reason"]), expected)
+                # Use the same case-sensitive directory for an active config
+                # root, without creating or reconfiguring a second native tree.
+                os.environ["PI_CONFIG_DIR"] = root.name
+                distinct = profiles / "Tools" / "agent"
+                distinct.mkdir(parents=True)
+                selected = distinct / "mcp.json"
+                selected.write_bytes(b"{}\n")
+                (home / ".codex").mkdir()
+                (home / ".codex" / "config.toml").write_bytes(b'model = "fixture"\n')
 
+                def expect(path: Path, status: tuple[str, str], **env: str) -> None:
+                    for name, value in env.items():
+                        os.environ[name] = value
+                    path.with_name("config.yml").write_bytes(b"enabledProviders: [codex]\n")
+                    host["config"] = str(path)
+                    result = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                    load = result["hosts"][0]["host"]["checks"]["host_load"]
+                    self.assertEqual((load["status"], load["reason"]), status)
+
+                allowed = ("unavailable", "host-cli-not-found")
+                refused = ("failed", "unsafe-registered-server")
+                with self.subTest(label="exact-override"):
+                    expect(selected, allowed, PI_CODING_AGENT_DIR=str(distinct))
+                inactive = profiles / "Other" / "agent" / "mcp.json"
+                inactive.parent.mkdir(parents=True)
+                inactive.write_bytes(b"{}\n")
+                with self.subTest(label="inactive-override"):
+                    expect(inactive, refused, PI_CODING_AGENT_DIR=str(distinct))
+                linked = profiles / "TOOLS" / "agent" / "mcp.json"
+                linked.parent.mkdir(parents=True)
+                os.link(selected, linked)
+                with self.subTest(label="hardlink"):
+                    expect(linked, refused, PI_CODING_AGENT_DIR=str(distinct))
+                with self.subTest(label="native-profile"):
+                    expect(config, allowed, PI_CODING_AGENT_DIR="relative-session")
 
     def test_probe_spawns_selected_host_and_refuses_retained_server(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -970,6 +1056,105 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                 write_omp(omp_config, "node", [relative], cwd=removed_cwd)
                 probe(omp, [safe], True)
 
+
+    def test_probe_uses_selected_codex_home_for_tilde_cwd_and_shell_env(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            account = base / "account"
+            safe = account / "safe"
+            safe.mkdir(parents=True)
+            (safe / "tool.js").write_bytes(b"// inert ordinary fixture\n")
+            retired = account / "node_modules" / "@nanonets" / "graft" / "dist" / "cli.js"
+            retired.parent.mkdir(parents=True)
+            retired.write_bytes(b"// inert retired fixture\n")
+            project = base / "project"
+            project.mkdir()
+            executable = base / "inert-host"
+            executable.touch()
+            host = _codex_host(base, _runtime(base))
+            host.update(project_roots=[str(project)], executable=str(executable))
+            config = Path(host["config"])
+            config.parent.mkdir(parents=True)
+            hooks = config.with_name("hooks.json")
+
+            def write(command: str, args: list[str], *, cwd: str | None = None, home: str | None = None) -> None:
+                lines = [
+                    "[mcp_servers.fixture]",
+                    f"command = {json.dumps(command)}",
+                    f"args = {json.dumps(args)}",
+                ]
+                if cwd is not None:
+                    lines.append(f"cwd = {json.dumps(cwd)}")
+                if home is not None:
+                    lines.extend(("[mcp_servers.fixture.env]", f"HOME = {json.dumps(home)}"))
+                config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            def probe(target: dict, refuse: bool) -> None:
+                with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
+                    report = hosts.verify_hosts({"hosts": [target]}, probe=True)
+                reason = report["hosts"][0]["host"]["checks"]["host_load"]["reason"]
+                if refuse:
+                    spawn.assert_not_called()
+                    self.assertEqual(reason, "unsafe-registered-server")
+                else:
+                    self.assertEqual(spawn.call_args.args[0][0], target["executable"])
+                    self.assertEqual(reason, "host-cli-unavailable")
+
+            with mock.patch.dict(os.environ, {"HOME": "relative-home", "USERPROFILE": "relative-home"}, clear=True):
+                for label, command, args, cwd, home, refuse in (
+                    ("tilde-path", "node", ["~/safe/tool.js"], None, None, False),
+                    ("tilde-cwd", "node", ["./tool.js"], "~/safe", None, False),
+                    ("retired-cwd", "node", ["./cli.js"], "~/node_modules/@nanonets/graft/dist", None, True),
+                    ("unknown-cwd", "node", ["./tool.js"], "~root/safe", None, True),
+                    ("shell-home", "sh", ["-c", "node $HOME/tool.js"], None, str(safe), False),
+                    ("shell-home-retired", "sh", ["-c", "node $HOME/cli.js"], None, str(retired.parent), True),
+                    ("login-shell", "sh", ["-l", "-c", "node $HOME/tool.js"], None, str(safe), True),
+                ):
+                    with self.subTest(label=label):
+                        if hooks.is_file():
+                            hooks.unlink()
+                        write(command, args, cwd=cwd, home=home)
+                        probe(host, refuse)
+                config.write_text('model = "fixture"\n', encoding="utf-8")
+                for label, command, refuse in (
+                    ("hook-tilde", "node ~/safe/tool.js", False),
+                    ("hook-retired", "node ~/node_modules/@nanonets/graft/dist/cli.js", True),
+                ):
+                    with self.subTest(label=label):
+                        hooks.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [
+                            {"type": "command", "command": command},
+                        ]}]}}), encoding="utf-8")
+                        probe(host, refuse)
+                hooks.unlink()
+
+            unknown = _codex_host(base, _runtime(base))
+            unknown.update(
+                config_home=str(base / "custom-codex"),
+                config=str(base / "custom-codex" / "config.toml"),
+                project_roots=[str(project)],
+                executable=str(executable),
+            )
+            unknown_config = Path(unknown["config"])
+            unknown_config.parent.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"HOME": str(account), "USERPROFILE": str(account)}, clear=True):
+                with self.subTest(label="unknown-domain-ambient"):
+                    unknown_config.write_text(
+                        '[mcp_servers.fixture]\ncommand = "node"\nargs = ["./tool.js"]\ncwd = "~/safe"\n',
+                        encoding="utf-8",
+                    )
+                    probe(unknown, True)
+                with self.subTest(label="unknown-domain-server-home"):
+                    unknown_config.write_text(
+                        "\n".join((
+                            "[mcp_servers.fixture]",
+                            'command = "sh"',
+                            'args = ["-c", "node $HOME/tool.js"]',
+                            "[mcp_servers.fixture.env]",
+                            f"HOME = {json.dumps(str(safe))}",
+                        )) + "\n",
+                        encoding="utf-8",
+                    )
+                    probe(unknown, False)
 
     def test_probe_refuses_quoted_scoped_range_and_allows_same_basename(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

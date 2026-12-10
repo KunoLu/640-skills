@@ -548,3 +548,106 @@ class WindowsCleanupTreeTests(unittest.TestCase):
                 with open(stream, "rb") as payload:
                     self.assertEqual(payload.read(), b"unrepresentable alternate data")
                 os.unlink(stream)
+
+    def test_windows_original_failure_reports_owned_leftovers_not_backups(self):
+        import sbtd_windows_cleanup_tree as trees
+
+        state, permissions = observe_tree(self.target)
+        live = snapshot(self.target)
+        member = self.member.relative_to(self.target)
+
+        with self.subTest(case="preexisting-directory"):
+            occupied = self.vault / "occupied-directory"
+            occupied.mkdir()
+            foreign = occupied / "foreign.txt"
+            foreign.write_bytes(b"preexisting occupant\n")
+            with self.assertRaises(ContractError) as caught:
+                create_original(self.target, occupied, state, permissions, private_root=self.vault)
+            self.assertEqual(caught.exception.code, "state-conflict")
+            self.assertNotIsInstance(caught.exception, files.RetainedObjectError)
+            self.assertFalse(getattr(caught.exception, "retained_refs", ()))
+            self.assertEqual(foreign.read_bytes(), b"preexisting occupant\n")
+            self.assertEqual(snapshot(self.target), live)
+
+        with self.subTest(case="preexisting-sidecar"):
+            destination = self.vault / "occupied-sidecar"
+            sidecar = destination.with_name(destination.name + ".windows-tree.json")
+            sidecar.write_bytes(b"preexisting sidecar\n")
+            with self.assertRaises(ContractError) as caught:
+                create_original(self.target, destination, state, permissions, private_root=self.vault)
+            self.assertEqual(caught.exception.code, "state-conflict")
+            self.assertNotIsInstance(caught.exception, files.RetainedObjectError)
+            self.assertEqual(sidecar.read_bytes(), b"preexisting sidecar\n")
+            self.assertFalse(destination.exists())
+            self.assertEqual(snapshot(self.target), live)
+
+        real_populate = trees._populate_private_tree
+
+        def fail_after_copy(source, target, members, **kwargs):
+            real_populate(source, target, members, **kwargs)
+            if source is not None:
+                raise OSError("fixture interrupted after the private copy")
+
+        with self.subTest(case="partial-copy"):
+            destination = self.vault / "partial-copy"
+            sidecar = destination.with_name(destination.name + ".windows-tree.json")
+            with (
+                mock.patch.object(trees, "_populate_private_tree", side_effect=fail_after_copy),
+                self.assertRaises(OSError) as caught,
+            ):
+                create_original(self.target, destination, state, permissions, private_root=self.vault)
+            refs = {ref["path"]: ref for ref in caught.exception.retained_refs}
+            self.assertIn(str(destination), refs)
+            self.assertNotIn(str(sidecar), refs)
+            self.assertFalse(sidecar.exists())
+            self.assertEqual(refs[str(destination)]["state"], snapshot(destination))
+            self.assertEqual((destination / member).read_bytes(), self.content)
+            self.assertIn("D:P", native_file_acl(destination / member))
+            self.assertEqual(snapshot(self.target), live)
+            self.assertNotIsInstance(caught.exception, files.RetainedObjectError)
+
+        real_save = trees._save_private_proof
+
+        def fail_after_sidecar(path, document, **kwargs):
+            real_save(path, document, **kwargs)
+            raise OSError("fixture interrupted after the private sidecar")
+
+        with self.subTest(case="copy-and-sidecar"):
+            destination = self.vault / "partial-sidecar"
+            sidecar = destination.with_name(destination.name + ".windows-tree.json")
+            with (
+                mock.patch.object(trees, "_save_private_proof", side_effect=fail_after_sidecar),
+                self.assertRaises(OSError) as caught,
+            ):
+                create_original(self.target, destination, state, permissions, private_root=self.vault)
+            refs = {ref["path"]: ref for ref in caught.exception.retained_refs}
+            self.assertEqual(set(refs), {str(destination), str(sidecar)})
+            self.assertEqual(refs[str(destination)]["state"], snapshot(destination))
+            self.assertEqual(refs[str(sidecar)]["state"], snapshot(sidecar))
+            self.assertEqual((destination / member).read_bytes(), self.content)
+            self.assertIn("D:P", native_file_acl(sidecar))
+            self.assertEqual(snapshot(self.target), live)
+            self.assertNotIsInstance(caught.exception, files.RetainedObjectError)
+
+        collect = trees._collect
+
+        def fail_trial(path, **options):
+            if path.name.startswith(".sbtd-cleanup-proof-"):
+                raise OSError("fixture refused the rehearsal readback")
+            return collect(path, **options)
+
+        with self.subTest(case="rehearsal"):
+            destination = self.vault / "rehearsal-original"
+            with (
+                mock.patch.object(trees, "_collect", side_effect=fail_trial),
+                self.assertRaises(files.RetainedObjectError) as caught,
+            ):
+                create_original(self.target, destination, state, permissions, private_root=self.vault)
+            reference, = caught.exception.retained_refs
+            trial = Path(reference["path"])
+            self.assertTrue(trial.name.startswith(".sbtd-cleanup-proof-"))
+            self.assertEqual(snapshot(trial), reference["state"])
+            self.assertTrue(trial.is_dir())
+            self.assertFalse(destination.exists())
+            self.assertNotEqual(trial, self.target)
+            self.assertEqual(snapshot(self.target), live)

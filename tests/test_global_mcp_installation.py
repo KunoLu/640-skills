@@ -2037,6 +2037,130 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), original)
         self.assertEqual(self.launcher.read_bytes(), before)
 
+    def test_ordinary_init_checks_selected_registration_before_repairing_ordinary_worker(self):
+        import onboard
+
+        self.launcher.unlink()
+        # Only sbtd-task needs repair; an unrelated invalid Skill would
+        # correctly stop a linked-config preview before it reaches our target.
+        (self.launcher.parent.parent / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\n")
+        target = self.skills / "sbtd-task"
+        target.mkdir()
+        marker, preserved = b"---\nname: wrong\n---\nold\n", b"# inert selected script\n"
+        (target / "SKILL.md").write_bytes(marker)
+        worker = target / "worker.py"
+        worker.write_bytes(preserved)
+        before = snapshot(target)
+        outside = self.root / "ordinary.py"
+        outside.write_bytes(b"# inert unrelated script\n")
+
+        def register(host, args):
+            if host == "omp":
+                config = self.home / ".omp/agent/mcp.json"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                raw = canonical_json_bytes({"mcpServers": {"selected": {
+                    "command": sys.executable, "args": args, "type": "stdio",
+                }}})
+            else:
+                config = self.config
+                if config.is_symlink():
+                    config.unlink()
+                raw = (
+                    f"[mcp_servers.selected]\ncommand = {json.dumps(sys.executable)}\n"
+                    f"args = {json.dumps(args)}\n"
+                ).encode()
+            config.write_bytes(raw)
+            return config, raw
+
+        def kept():
+            self.assertEqual(snapshot(target), before)
+            self.assertEqual(worker.read_bytes(), preserved)
+
+        for host in ("codex", "omp"):
+            with self.subTest(host=host, case="plan"):
+                config, raw = register(host, [str(worker)])
+                code, result = self.cli("plan", "--action", "init", "--platform", host)
+                self.assertEqual(code, 2, result)
+                self.assertEqual(result["skillWithdrawal"]["status"], "blocked")
+                self.assertIn("selected registration depends", result["skillWithdrawal"]["reason"])
+                self.assertNotIn("retirementResult", result)
+                self.assertEqual(config.read_bytes(), raw)
+                kept()
+
+        code, blocked = self.cli("init", "--yes", "--platform", "codex")
+        self.assertEqual(code, 2, blocked)
+        self.assertEqual(blocked["skillWithdrawal"]["status"], "blocked")
+        self.assertNotIn("retirementResult", blocked)
+        kept()
+
+        if os.name == "posix":
+            hooks_referent = self.root / "linked-hooks.json"
+            hooks_referent.write_bytes(b'{"hooks":{}}\n')
+            hooks = self.codex / "hooks.json"
+            hooks.symlink_to(hooks_referent)
+            register("codex", [str(worker)])
+            code, sibling = self.cli("plan", "--action", "init", "--platform", "codex")
+            self.assertEqual(code, 2, sibling)
+            self.assertIn("selected registration depends", sibling["skillWithdrawal"]["reason"])
+            self.assertEqual(hooks_referent.read_bytes(), b'{"hooks":{}}\n')
+            kept()
+            hooks.unlink()
+            referent = self.root / "linked-config.toml"
+            linked_raw = (
+                f"[mcp_servers.selected]\ncommand = {json.dumps(sys.executable)}\n"
+                f"args = {json.dumps([str(worker)])}\n"
+            ).encode()
+            referent.write_bytes(linked_raw)
+            self.config.unlink()
+            self.config.symlink_to(referent)
+            code, linked = self.cli("plan", "--action", "init", "--platform", "codex")
+            self.assertEqual(code, 2, linked)
+            self.assertIn("linked and was not read", linked["skillWithdrawal"]["reason"])
+            self.assertNotIn("selected registration depends", linked["skillWithdrawal"]["reason"])
+            self.assertEqual(referent.read_bytes(), linked_raw)
+            kept()
+
+        observed = onboard._ResetSkillCommit.require_observation_clear
+        register("codex", [str(outside)])
+        identity, saved = target.lstat(), []
+
+        def save_after_withdrawal(commit, *paths, **options):
+            observed(commit, *paths, **options)
+            if paths == (target,) and not target.exists() and not saved:
+                saved.append((
+                    f"[mcp_servers.selected]\ncommand = {json.dumps(sys.executable)}\n"
+                    f"args = {json.dumps([str(worker)])}\n"
+                ).encode())
+                self.config.write_bytes(saved[-1])
+
+        argv = ["onboard.py", "init", "--yes", "--json", "--global-skills-dir", str(self.skills), "--platform", "codex"]
+        with (
+            patch.dict(os.environ, self.env, clear=True), patch.object(sys, "argv", argv),
+            patch.object(onboard._ResetSkillCommit, "require_observation_clear", save_after_withdrawal),
+            redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
+        ):
+            code = onboard.main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(code, 3, result)
+        failure, = [row for row in result["operationResults"] if row["target"] == str(target)]
+        self.assertEqual(failure["status"], "failed")
+        self.assertIn("selected registration", failure["reason"])
+        self.assertEqual(saved, [self.config.read_bytes()])
+        self.assertTrue(os.path.samestat(identity, target.lstat()))
+        self.assertEqual((target / "SKILL.md").read_bytes(), marker)
+        self.assertEqual(worker.read_bytes(), preserved)
+        self.assertEqual(list(self.skills.glob(".sbtd-bundled-*")), [])
+
+        config, raw = register("codex", [str(outside), str(worker)])
+        code, repaired = self.cli("init", "--yes", "--platform", "codex")
+        self.assertEqual(code, 0, repaired)
+        self.assertNotIn("skillWithdrawal", repaired)
+        self.assertNotIn("retirementResult", repaired)
+        self.assertEqual(config.read_bytes(), raw)
+        self.assertFalse(worker.exists())
+        self.assertIn(b"name: sbtd-task", (target / "SKILL.md").read_bytes())
+
+
     def test_codex_reset_uses_selected_session_cwd_for_relative_mcp_launcher(self):
         project = self.root / "selected"
         project.mkdir()

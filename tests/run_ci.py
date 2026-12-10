@@ -33,6 +33,8 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_cumulative_retirement_carries_earlier_witness_during_retry",
     "test_sbtd_cleanup_legacy.RetirementArtifactTests.test_composed_retirement_refuses_publication_without_saved_intent",
     "test_global_mcp_installation.GlobalRetirementTests.test_init_refuses_skill_repair_with_unproved_omp_startup_scope",
+    "test_global_mcp_installation.GlobalRetirementTests.test_ordinary_init_checks_selected_registration_before_repairing_ordinary_worker",
+    "test_sbtd_deployment_smoke.DeploymentSmokeTests.test_failed_scratch_cleanup_does_not_sign_a_pass",
     "test_global_mcp_installation.GlobalRetirementTests.test_init_preserves_bundled_skill_edited_during_staging",
     "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_returns_edited_original_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_directory_before_publication",
@@ -106,6 +108,7 @@ POSIX_CUTOVER_CASES = (
 
 MACOS_CASES = (
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_gitnexus_cleanup_preserves_expanded_omp_launcher",
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_v2_original_preparation_failure_reports_retained_batch_originals",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_seals_existing_native_directory_acl_without_requiring_replay",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_binds_skills_under_case_alias_of_home",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_omp_first_run_with_linked_codex_rules_preserves_referent",
@@ -205,6 +208,8 @@ WINDOWS_STANDARD_USER_CASES = (
 
 WINDOWS_CASES = (
     *WINDOWS_STANDARD_USER_CASES,
+    "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_v2_original_preparation_failure_reports_retained_batch_originals",
+    "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_original_failure_reports_owned_leftovers_not_backups",
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_trellis_0617_project_codex_file_effects_preserve_neighbors",
     "test_onboard_external_skills.ExternalSkillInstallTests.test_bundled_legacy_link_is_not_migration_authority",
     "test_sbtd_upgrade_engine.FileIdentityContractTests.test_signed_posix_device_keeps_inode_and_windows_formats",

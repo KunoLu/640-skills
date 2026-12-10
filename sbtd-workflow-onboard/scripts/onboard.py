@@ -4360,6 +4360,8 @@ class _ResetSkillCommit:
         # Dependency reads are last: an overlap scan cannot veto a new reference outside this tree.
         try:
             self.check_registrations(target, None, None)
+        except _ResetSkillStateChanged:
+            raise  # The init guard already reported the domain the operator must select.
         except (ContractError, OSError, RuntimeError, ValueError) as exc:
             reason = exc.message if isinstance(exc, ContractError) else "selected registrations cannot be inspected safely"
             raise _ResetSkillStateChanged(f"Reset refused to withdraw {target}: {reason}") from None
@@ -8779,12 +8781,33 @@ def _run_setup(
 
     preflight_error = project_agents_error() if mode != "reset" else None
     if planned_action in {"init", "init-projects"}:
-        from sbtd_launcher_retirement import require_launcher_retirements
+        from onboard_contracts import ContractError
+        from sbtd_launcher_retirement import live_launchers, require_launcher_retirements
+        from sbtd_onboard_retirement import require_selected_execution_dependencies_clear
+
+        def check_init_registrations(target: Path, held: Path | None, rollback: Path | None) -> None:
+            if planned_action == "init-projects":
+                require_launcher_retirements(
+                    bindings, target=target, environ=os.environ, after_withdrawal=held is not None,
+                )
+                return
+            if not bindings and held is None:
+                _require_skill_withdrawal_clear(target)
+            else:
+                require_launcher_retirements(
+                    bindings, target=target, environ=os.environ, after_withdrawal=held is not None,
+                )
+                if any(row["target"] == str(target) for row in bindings):
+                    return
+                if held is not None and live_launchers(held):
+                    raise ContractError("launcher-scope-unproven", "the withdrawn Skill contains an unbound launcher")
+            require_selected_execution_dependencies_clear(
+                target, held, args=args, projects=projects, home=retirement_home,
+                environ=os.environ,
+            )
 
         reset = _ResetSkillCommit(
-            lambda target, held, rollback: require_launcher_retirements(
-                bindings, target=target, environ=os.environ, after_withdrawal=held is not None,
-            ),
+            check_init_registrations,
             sealed_states, project_rules, launcher_bindings=tuple(bindings),
             check_observation_overlap=observation_guard,
         )
@@ -8799,19 +8822,17 @@ def _run_setup(
                     ))
                 for row in cast(list[dict[str, object]], plan_payload["operations"]):
                     if row.get("plannedActionOnInit") == "overwritten-without-backup":
-                        _require_skill_withdrawal_clear(Path(str(row["target"])), reset=reset if bindings else None)
+                        reset.require_clear(Path(str(row["target"])))
                 for target in directory_effects:
-                    _require_skill_withdrawal_clear(target, reset=reset if bindings else None)
+                    reset.require_clear(target)
             except _ResetSkillStateChanged as exc:
                 preflight_error = str(exc)
                 plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": preflight_error}
                 print(preflight_error, file=sys.stderr)
             if ordinary_init and preflight_error is None:
                 try:
-                    caveman_effects = _caveman_directory_effects(global_skills_dir, caveman_plan)
-                    reset.require_observation_clear(*caveman_effects)
-                    for target in caveman_effects:
-                        _require_skill_withdrawal_clear(target)
+                    for target in _caveman_directory_effects(global_skills_dir, caveman_plan):
+                        reset.require_clear(target)
                 except (_ResetSkillStateChanged, OSError) as exc:
                     caveman_refusal = {
                         **caveman_plan, "plannedAction": "blocked", "status": "failed", "error": str(exc),

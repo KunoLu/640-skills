@@ -440,9 +440,14 @@ def _prove_private_creation(handle: int, user: Any) -> None:
 
 
 @contextlib.contextmanager
-def _create_private_directory(path: Path, creation: tuple[Any, Any]) -> Iterator[None]:
+def _create_private_directory(
+    path: Path, creation: tuple[Any, Any], *, created: list[Path] | None = None,
+) -> Iterator[None]:
     attributes, user = creation
     files._windows_create_private_directory(path, attributes)
+    # Record only a name this call created. FileExistsError never reaches here.
+    if created is not None:
+        created.append(path)
     with win._file(path, share=3, directory=True) as (handle, _):
         _prove_private_creation(handle, user)
         yield
@@ -468,7 +473,9 @@ def create_private_custody_parent(path: Path) -> os.stat_result:
 
 
 @contextlib.contextmanager
-def _create_private_file(path: Path, creation: tuple[Any, Any]) -> Iterator[int]:
+def _create_private_file(
+    path: Path, creation: tuple[Any, Any], *, created: list[Path] | None = None,
+) -> Iterator[int]:
     import msvcrt
 
     attributes, user = creation
@@ -481,6 +488,8 @@ def _create_private_file(path: Path, creation: tuple[Any, Any]) -> Iterator[int]
         if ctypes.get_last_error() in {80, 183}:
             raise FileExistsError("the private Windows file name is occupied")
         _fail("a private Windows cleanup file could not be created", code="privacy-unproven")
+    if created is not None:
+        created.append(path)
     fd = None
     try:
         _prove_private_creation(handle, user)
@@ -494,7 +503,8 @@ def _create_private_file(path: Path, creation: tuple[Any, Any]) -> Iterator[int]
 
 
 def _populate_private_tree(
-    source: Path | None, target: Path, members: Mapping[str, Any],
+    source: Path | None, target: Path, members: Mapping[str, Any], *,
+    created: list[Path] | None = None,
 ) -> None:
     children: dict[str, list[str]] = {}
     for relative in sorted(members.keys() - {_ROOT}):
@@ -502,8 +512,10 @@ def _populate_private_tree(
         children.setdefault(parent or _ROOT, []).append(relative)
 
     def copy_directory(relative: str, creation: tuple[Any, Any]) -> None:
-        path = target / relative
-        with _create_private_directory(path, creation):
+        path = target if relative == _ROOT else target / relative
+        with _create_private_directory(
+            path, creation, created=created if relative == _ROOT else None,
+        ):
             for child in children.get(relative, ()):
                 checksum = members[child]["checksum"]
                 if checksum is None:
@@ -531,8 +543,10 @@ def _populate_private_tree(
         copy_directory(_ROOT, creation)
 
 
-def _save_private_proof(path: Path, document: Mapping[str, Any]) -> None:
-    with files._windows_private_creation() as creation, _create_private_file(path, creation) as fd:
+def _save_private_proof(
+    path: Path, document: Mapping[str, Any], *, created: list[Path] | None = None,
+) -> None:
+    with files._windows_private_creation() as creation, _create_private_file(path, creation, created=created) as fd:
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(canonical_json_bytes(document))
             stream.flush()
@@ -701,14 +715,29 @@ def create_original(
     if files._lstat(destination) is not None or files._lstat(files._canonical(_sidecar(destination))) is not None:
         _fail("the native cleanup original must use a fresh private path", code="state-conflict")
     _stage_and_publish(target, members, source=None, private_root=private_root)
-    with _parents(destination):
-        _populate_private_tree(target, destination, members)
-        _save_private_proof(_sidecar(destination), {"state": state, "members": members})
-    backup_ref = {"path": str(destination), "state": dict(state)}
-    check_original(backup_ref, expected_permissions, private_root=private_root)
-    if _collect(target) != members:
-        _fail("the live Windows tree changed while its private original was prepared", code="state-conflict")
-    return backup_ref
+    # Rehearsal leftovers already ride on RetainedObjectError. A later partial
+    # copy or sidecar is also operation-owned and is not a verified backup.
+    created: list[Path] = []
+    try:
+        with _parents(destination):
+            _populate_private_tree(target, destination, members, created=created)
+            _save_private_proof(
+                _sidecar(destination), {"state": state, "members": members}, created=created,
+            )
+        backup_ref = {"path": str(destination), "state": dict(state)}
+        check_original(backup_ref, expected_permissions, private_root=private_root)
+        if _collect(target) != members:
+            _fail("the live Windows tree changed while its private original was prepared", code="state-conflict")
+        return backup_ref
+    except (ContractError, OSError, RuntimeError) as error:
+        if created:
+            refs = {ref["path"]: ref for ref in getattr(error, "retained_refs", ())}
+            for ref in files.RetainedObjectError(*created).retained_refs:
+                refs.setdefault(ref["path"], ref)
+            # Keep the native failure code while carrying the same evidence
+            # on ordinary IO errors as on a RetainedObjectError.
+            setattr(error, "retained_refs", list(refs.values()))
+        raise
 
 
 def restore_tree(

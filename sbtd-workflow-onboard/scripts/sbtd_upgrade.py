@@ -3979,9 +3979,16 @@ def _host_verdict(
             checks = host.get("checks") if isinstance(host, Mapping) else None
             if isinstance(checks, Mapping):
                 keys = ("binding", "protocol", "host_load", "skills") if collection == "hosts" else ("command_resolution",)
-                required.extend(status(checks.get(key)) for key in keys)
+                for key in keys:
+                    token = status(checks.get(key))
+                    # Only binding may be inapplicable for a supported host probe.
+                    if collection == "hosts" and key != "binding" and token == "not-applicable":
+                        token = None
+                    required.append(token)
             else:
                 required.append(status(host))
+                if probe and collection == "hosts":
+                    required.append(None)  # A summary without check results is not execution evidence.
             if "failed" in required:
                 failed = True
             elif probe and any(token not in {"verified", "not-applicable"} for token in required):

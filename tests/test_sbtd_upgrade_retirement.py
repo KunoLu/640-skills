@@ -1277,6 +1277,15 @@ class RealRetirementUpgradeTests(unittest.TestCase):
                 (outcome,) = verified["payload"]["hosts"]["hosts"]
                 self.assertEqual(outcome["host"]["checks"]["host_load"]["reason"], "host-cli-not-found")
                 spawn.assert_not_called()
+                empty_scope = {**scope, "hosts": [{**host, "project_roots": []}]}
+                empty_plan = sbtd_upgrade.plan_upgrade(empty_scope, vault)
+                self.assertEqual(sbtd_upgrade.verify_upgrade(empty_plan)["status"], "aligned")
+                with mock.patch.object(hosts, "_spawn") as spawn:
+                    empty_probe = sbtd_upgrade.verify_upgrade(empty_plan, probe=True)
+                self.assertEqual(empty_probe["status"], "blocked")
+                (unverified,) = empty_probe["payload"]["hosts"]["hosts"]
+                self.assertEqual(unverified["host"]["checks"]["host_load"]["reason"], "no-proven-project-root")
+                spawn.assert_not_called()
                 self.assertEqual(list(vault.iterdir()), [])
                 preserved = sbtd_upgrade.plan_upgrade({**scope, "decisions": {str(config): "preserve"}}, vault)
                 receipt = sbtd_upgrade.apply_upgrade(preserved, confirmed=preserved["plan_id"])

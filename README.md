@@ -138,7 +138,7 @@ Before applying cleanup for a followup, inspect the saved plan: each affected re
 
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
 
-Ordinary `init` keeps valid Skill directories. If repairing an invalid directory would remove a launcher and the selected domain cannot be proven safe, it stops. Do not delete the directory to force repair; preview `plan --action reset` for the affected Codex or OMP domain. The installers delegate required Skill writes to the guarded operation.
+Ordinary `init` skips valid Skills. Before replacing an invalid Skill directory, it checks whether a selected Codex or OMP registration needs a program, script or loader inside it. If so, it keeps the directory; a path used only as a data argument does not block repair. Do not delete the directory to force repair. Update the affected registration and preview again.
 
 On Windows, a file with a named data stream is not a retirement candidate: the ordinary byte backup cannot restore that stream. A source that is too old to support explicit retirement confirmation is refused before onboarding.
 

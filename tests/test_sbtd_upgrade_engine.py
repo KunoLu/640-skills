@@ -3013,6 +3013,12 @@ class UpgradeEngineTests(unittest.TestCase):
         self.assertEqual(sbtd_upgrade._host_verdict(report, probe=True)[0], "blocked")
         report["hosts"][0]["host"]["checks"]["skills"] = {"status": "failed"}
         self.assertEqual(sbtd_upgrade._host_verdict(report, probe=True)[0], "drift")
+        completed = report["hosts"][0]["host"]
+        report["hosts"][0]["host"] = {"status": "verified"}
+        self.assertEqual(sbtd_upgrade._host_verdict(report, probe=True)[0], "blocked")
+        report["hosts"][0]["host"] = completed
+        report["hosts"][0]["host"]["checks"]["skills"] = {"status": "not-applicable"}
+        self.assertEqual(sbtd_upgrade._host_verdict(report, probe=True)[0], "blocked")
         report["hosts"][0]["host"]["checks"]["skills"] = dict(verified)
         report["shell_profiles"][0]["host"]["checks"]["command_resolution"] = {"status": "unavailable"}
         self.assertEqual(sbtd_upgrade._host_verdict(report, probe=True)[0], "blocked")

@@ -990,6 +990,7 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
         self, *, retained_package: bool, partial_vendor: str | None = None, partial_shared: bool = False,
         check_no_touch: bool = False, check_windows_privacy: bool = False,
         journal_disposal: str | None = None, windows_vendor: str | None = None, darwin_direct_backup: bool = False,
+        preparation_fault: bool = False,
     ) -> None:
         import onboard_contracts as contracts
         from contextlib import nullcontext
@@ -1220,6 +1221,8 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     self.assertIn("vendor-prune-dir", unsupported["reason"])
                     self.assertEqual(snapshot(base), before)
                     if sys.platform.startswith("linux"):
+                        if preparation_fault:
+                            self.fail("Linux cannot reach v2 original preparation; do not treat that as a passing receipt")
                         def no_cleanup(*args):
                             self.fail("unproven Linux metadata must not reach vendor execution")
 
@@ -1281,6 +1284,12 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
                     if os.name == "nt":
                         self.assertEqual({row["permissions_before"]["kind"] for row in declared["effects"]}, {"windows-dacl"})
                     self.assertEqual(snapshot(base), before)
+                    if preparation_fault:
+                        self._assert_v2_original_preparation_failure(
+                            cleanup, checked_path, historical["verification_id"], hop, proof,
+                            built, cleanup_targets, plan_path, receipt_path,
+                        )
+                        return
                     if darwin_direct_backup:
                         self._darwin_direct_skill_backup(
                             lambda confirmation, *extra: cleanup(checked_path, confirmation, *extra),
@@ -2305,6 +2314,77 @@ class CleanupUpgradeIntegrationTests(unittest.TestCase):
             admit()
             self.assertEqual(snapshot(target)["type"], "absent")
             self.assertEqual(snapshot(backup), before)
+
+    @unittest.skipIf(
+        sys.platform.startswith("linux"),
+        "Linux v2 cleanup cannot yet prove complete original metadata",
+    )
+    def test_v2_original_preparation_failure_reports_retained_batch_originals(self) -> None:
+        self._released_batch_cleanup_after_native_hop(retained_package=True, preparation_fault=True)
+
+    def _assert_v2_original_preparation_failure(
+        self, cleanup, checked_path, confirmation, hop, transition, built, cleanup_targets,
+        plan_path, upgrade_receipt,
+    ) -> None:
+        import sbtd_cleanup_upgrade as cleanup_upgrade
+        from sbtd_migration_files import RetainedObjectError
+
+        self.assertGreaterEqual(len(cleanup_targets), 2)
+        before = {path: snapshot(path) for path in cleanup_targets}
+        real = cleanup_upgrade.create_cleanup_original
+        acquired: list[tuple[Path, dict]] = []
+
+        def fail_second(target, destination, state, proof, *, private_root):
+            if acquired:
+                partial = Path(destination).parent / "partial-owned.txt"
+                partial.write_bytes(b"operation-owned leftover\n")
+                raise RetainedObjectError(partial)
+            ref = real(target, destination, state, proof, private_root=private_root)
+            acquired.append((Path(target), ref))
+            return ref
+
+        with mock.patch.object(cleanup_upgrade, "create_cleanup_original", side_effect=fail_second):
+            code, failed = cleanup(
+                checked_path, confirmation, *hop,
+                "--confirm-cleanup-transition", transition["transition_id"],
+            )
+        self.assertEqual((code, failed["status"]), (2, "blocked"), failed)
+        receipt = failed["migration"]["cleanup_receipt"]
+        self.assertEqual(receipt["schema_version"], 2)
+        self.assertEqual(receipt["payload"]["status"], "blocked")
+        self.assertEqual(receipt["payload"]["shared_results"], [])
+        self.assertTrue(all(not row["private_results"] for row in receipt["payload"]["projects"]))
+        self.assertEqual(len(acquired), 1)
+        live, original_ref = acquired[0]
+        original = Path(original_ref["path"])
+        self.assertEqual(snapshot(original), original_ref["state"])
+        self.assertEqual(original_ref["state"], before[live])
+        partials = list(original.parents[3].rglob("partial-owned.txt"))
+        self.assertEqual([path.name for path in partials], ["partial-owned.txt"])
+        partial = partials[0]
+        self.assertEqual(partial.read_bytes(), b"operation-owned leftover\n")
+        _, marker, raw = failed["reason"].partition("; retained=")
+        self.assertEqual(marker, "; retained=")
+        refs = json.loads(raw)
+        by_path = {ref["path"]: ref["state"] for ref in refs}
+        self.assertEqual(by_path[str(original)], original_ref["state"])
+        self.assertEqual(by_path[str(partial)], snapshot(partial))
+        self.assertTrue(all("; retained=" in project["reason"] for project in receipt["payload"]["projects"]))
+        for path, state in before.items():
+            self.assertEqual(snapshot(path), state)
+        receipt_path = built["evidence"] / f"cleanup-{receipt['cleanup_id']}.json"
+        self.assertEqual(receipt_path.read_bytes(), canonical_json_bytes(receipt))
+        code, preview = cleanup(checked_path, None, *hop, "--cleanup-receipt", str(receipt_path))
+        self.assertEqual((code, preview["status"]), (2, "blocked"), preview)
+        self.assertNotIn("unsafe-retry", preview["reason"])
+        resumed = preview["migration"]["cleanup_transition"]
+        code, cleaned = cleanup(
+            checked_path, confirmation, *hop, "--cleanup-receipt", str(receipt_path),
+            "--confirm-cleanup-transition", resumed["transition_id"],
+        )
+        self.assertEqual((code, cleaned["status"]), (0, "cleaned"), cleaned)
+        for path in cleanup_targets:
+            self.assertFalse(path.exists())
 
     def test_late_upgrade_alias_drift_preserves_measured_cleanup_receipt(self) -> None:
         self._run_transition(reconciled=False, late_drift="alias")

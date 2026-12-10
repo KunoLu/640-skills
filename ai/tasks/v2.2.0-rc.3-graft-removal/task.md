@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-10T14:29:31.096265+08:00"
+updated_at: "2026-12-10T16:14:43.012317+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -671,3 +671,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-10T13:47:10.612092+08:00 | in-progress | checking | OMP：0254771 内审六项已逐项修复并验证；提交并推送，等同 SHA CI，不合并。 | reports/launch-0254771-3qz4lRbU/：冻结源码六项均复现，共 39 个失败子用例；最终定点 18/5/9/22/8/19 个子测试通过。首次组合四个失败断言保留；修正纯创建范围和依赖拒绝码后，复跑 3 项、17 个子测试通过。最终组合 47 项、420 个子测试通过，包含五项 P1 的撤回归还。三个原生清单均含关键方法；POSIX export 在 POSIX 验证。Ruff 和 Python 3.10 语法通过；三份生产文件的 112 条 ty 诊断相对基线未变。双语说明和场景更新；版本监控范围不变。 |
 | 2026-12-10T14:24:56.468305+08:00 | checking | in-progress | OMP：处理中间候选同 SHA CI 的四项回归，保留首轮失败记录和原有测试范围。 | d1c629458dfa43dc93f36b69319f70143e71c596；https://github.com/KunoLu/640-skills/actions/runs/48482222568：三个系统的分片出现四个不同方法失败，两个原生 E2E 成功。隔离宿主启动缺少已知 fixture cwd；无 cwd 与普通目录撤回的旧测试预期需要与当前严格契约对齐。 |
 | 2026-12-10T14:29:31.096265+08:00 | in-progress | checking | OMP：首轮 CI 四个失败方法均已收敛；已知启动 cwd 贯通两层探针门禁；保留原始无基准和撤回拒绝场景，补充正向对照。等待补丁同 SHA CI，不合并。 | reports/launch-0254771-3qz4lRbU/ci-repair.xml 与同 stem 中文汇总：51 个方法和 443 个子测试通过，含首轮 4 个方法及六项独立回归。Ruff／3.10 语法通过，ty 同基线。未更改 CI 选择或放宽安全门禁。 |
+| 2026-12-10T15:16:57.429415+08:00 | checking | blocked | OMP：本轮六项修复与 CI 验证结束；按用户要求暂不合并，后续发布等待独立授权。 | be441e4cf5266202c832637d853b4a2fdd2acfd2，同 SHA CI https://github.com/KunoLu/640-skills/actions/runs/48487803031 第 1 次运行 15/15 通过。PR #234 OPEN，autoMergeRequest=null。报告 reports/launch-0254771-3qz4lRbU/ci-final.json 与 ci-final.md；本地 51 项、443 个子测试通过。未合并、未发布。 |
+| 2026-12-10T15:42:28.186689+08:00 | blocked | checking | OMP：收到 be441e4 内审七项返修授权，恢复同分支工作。 | PR #234 在 be441e4，上一轮同 SHA CI 15/15；当前审查退回，未授权合并。 |
+| 2026-12-10T15:42:52.212021+08:00 | checking | in-progress | OMP：按七项独立验收修复，覆盖 init、宿主核验、shell、Windows 原件和 smoke。 | 冻结 be441e4 源码，复用隔离夹具，按项运行验收、保留失败证据并等待新提交三平台 CI。 |
+| 2026-12-10T16:14:43.012317+08:00 | in-progress | checking | OMP：be441e4 七项返修提交候选；按用户确认，本轮仅定向独立复核七项与直接调用方，不因提交变化重开全 PR 审查。等待同 SHA 三平台 CI，不合并。 | reports/final-seven-be441e4-nnVs4r7B：冻结基点七项均有失败对照。逐项验证后，final-acceptance.xml / .md：49 个方法、171 个子测试通过，2 个本机不适用（Windows 原件、大小写敏感卷）。init 专项还验证晚期注册归还原件、既有启动器保留原拒绝原因。Windows 保留引用及大小写敏感测试进入原生 CI。四份定向独立检查覆盖全部七项，未发现约定范围内新发布阻断。Ruff / 3.10 语法通过；ty 257→253，无新增。双语 README / 变更日志 / REFERENCE 已同步；版本监控工具、路径及门禁职责不变。 |

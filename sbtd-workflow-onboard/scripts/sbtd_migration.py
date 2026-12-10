@@ -3123,11 +3123,13 @@ def _cleanup_migration(
     started = _now()
     global_error = None
     failure_exit = 5
+    preparing = False
     try:
         if transition is not None:
             from sbtd_cleanup_upgrade import create_cleanup_original
 
             # Prove the entire batch can be restored before its first removal.
+            preparing = True
             for rid, effect in transition_effects.items():
                 proof = effect["permissions_before"]
                 if proof is None or effect["action"] == "already-complete":
@@ -3147,6 +3149,7 @@ def _cleanup_migration(
                 transition_originals[rid] = create_cleanup_original(
                     Path(effect["target"]), parent / "original", effect["before"], proof, private_root=vault,
                 )
+            preparing = False
         for group in groups:
             first = group[0]
             rid = first["resource_id"]
@@ -3186,6 +3189,14 @@ def _cleanup_migration(
             str(error) if transition is not None and isinstance(error, contracts.ContractError)
             and error.code == "tree-permissions-unproven" else "cleanup resource execution failed"
         )
+        if preparing:
+            # These locators help the operator reconcile preparation. They
+            # are not cleanup results and confer no authority to restore.
+            retained = {ref["path"]: ref for ref in transition_originals.values()}
+            for ref in getattr(error, "retained_refs", ()):
+                retained[ref["path"]] = ref
+            if retained:
+                global_error += "; retained=" + contracts.canonical_json_bytes(list(retained.values())).decode("utf-8")
     projects = _cleanup_projects(
         manifest, verification, results, previous, global_error
     )

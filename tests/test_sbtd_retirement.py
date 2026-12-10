@@ -3913,6 +3913,16 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("sh", ["-c", "export UNRELATED=" + shlex.quote(inside) + "; " + node], False),
             ("sh", ["-c", f'export NODE_OPTIONS="${canary}"; {node}'], True),
             ("sh", ["-c", f"export NODE_OPTIONS; {node}"], True),
+            ("sh", ["-c", f"condition && {literal}; unset NODE_OPTIONS; {node}"], False),
+            ("sh", ["-c", f"condition || {literal}\nunset NODE_OPTIONS\n{node}"], False),
+            ("sh", ["-c", f"condition || {literal}; export {disjoint}; {node}"], False),
+            ("sh", ["-c", f"{literal} &&\nunset NODE_OPTIONS; {node}"], True),
+            ("sh", ["-c", f"{literal}; if condition; then true && unset NODE_OPTIONS; fi; {node}"], True),
+            ("sh", ["-c", f"{literal}; (true; unset NODE_OPTIONS); {node}"], True),
+            ("sh", ["-c", f"{literal} | unset NODE_OPTIONS; {node}"], True),
+            ("sh", ["-c", f"( {literal} ); unset NODE_OPTIONS; {node}"], False),
+            ("sh", ["-c", f"{literal}; unset NODE_OPTIONS && true & {node}"], True),
+            ("sh", ["-c", f"unset NODE_OPTIONS; {literal} && true & {node}"], False),
         ], ordinary_root=root, hidden=(canary,))
 
     def test_npm_install_commands_need_verified_script_suppression(self):

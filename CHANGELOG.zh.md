@@ -11,6 +11,9 @@
 
 ### 变更
 
+- 普通 `init` 修复无效 Skill 时保留选定宿主注册依赖的脚本。POSIX 条件链结束后无条件执行 `unset NODE_OPTIONS`，不再阻断无关目录替换。
+- 显式升级探针缺少宿主协议和加载证据时不能报告对齐。Codex 使用所选账户和注册声明的 HOME；即使目录名像 profile，OMP 也采用已核实的 agent 目录覆盖。
+- Windows 清理准备失败会标明保留对象，不把半成品当作备份。部署 smoke 分开报告临时目录清理失败和 `check-projects` 启动失败。
 - reset 和宿主探针区分 npm/npx 选项、子命令及其数据参数；核对脚本 shell 与解释器入口，不再用错误目录解析 workspace 或 Bun 的相对入口。
 - npm 子入口或显式 `--node-options` 预加载无法确定或依赖普通 Skill 时，reset 保留该 Skill。带包名的本地来源相对于 npm 启动目录解析，远程压缩包无需本地 cwd。宿主探针按完整 scoped 包名匹配，版本范围含空格时也如此。
 - 直接 Node 注册和 npm 生命周期脚本在预览与发布时同样保护普通 Skill。reset 检查显式声明的 `NODE_OPTIONS` 而不披露其内容，并区分隐式本地目录包与 GitHub 简写。

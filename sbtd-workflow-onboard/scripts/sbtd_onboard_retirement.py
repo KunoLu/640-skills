@@ -414,6 +414,42 @@ def _onboard_retirement_view(
     return report, view, paths
 
 
+def _reject_selected_registration_dependencies(
+    target: Path, original: Path, selections, home: Path, environ, launchers, live_launcher,
+    held: Path | None, link,
+) -> None:
+    from sbtd_cleanup_legacy import _retirement
+
+    host = selections["host"]
+    explicit, configs, watched = _observe_registrations(
+        selections, home=home, environ=environ, replacing_launcher=host == "omp" and live_launcher,
+        mutating_directories=link is None,
+    )
+    watched.update(row["path"] for row in explicit)
+    if any(path_contains(Path(name), target) for name in watched):
+        raise ContractError("scope-conflict", "the Skill contains a selected host configuration")
+    roots = (target,)
+    module = _retirement()
+    report = module.inspect_retirement(selections={
+        "configs": [*explicit, *configs],
+        "retiring_launchers": [str(target / path.relative_to(original)) for path in launchers],
+        "replacement_roots": [str(target)],
+        **_launch_context(host, home, environ),
+    }, launcher_was_live=held is not None and (
+        live_launcher or link is not None and module._presence(str(held / LEGACY_LAUNCHER_RELATIVE)) != "absent"
+    ))
+    if report["status"] == "blocked":
+        if report["errors"] and all(error["code"] == "launch-entry-unproven" for error in report["errors"]):
+            raise ContractError("launcher-dependency", "a selected registration's execution dependency is unproven")
+        raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")
+    if any(
+        item["at_risk"] if item["launcher"] is None else
+        module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots)
+        for item in report["items"]
+    ):
+        raise ContractError("launcher-dependency", "a selected registration depends on an executable in this Skill; update the registration and preview reset again")
+
+
 def require_reset_launcher_dependencies_clear(
     target: Path, held: Path | None = None, rollback_root: Path | None = None, *, selections, home: Path, environ,
     bindings=None, ordinary_skill_links=None,
@@ -447,7 +483,6 @@ def require_reset_launcher_dependencies_clear(
         require_launcher_retirements(bindings, target=target, environ=environ, after_withdrawal=held is not None)
         if any(row["target"] == str(target) for row in bindings):
             return
-    from sbtd_cleanup_legacy import _retirement
     original = target if held is None else held
     launchers = () if link is not None else live_launchers(original)
     if held is not None and link is None and bindings is not None and launchers:
@@ -460,37 +495,38 @@ def require_reset_launcher_dependencies_clear(
         if live_launcher:
             raise ContractError("scope-conflict", "select the affected Codex or OMP domain before replacing a live legacy launcher")
         return
-    explicit, configs, watched = _observe_registrations(
-        selections, home=home, environ=environ, replacing_launcher=host == "omp" and live_launcher,
-        mutating_directories=link is None,
+    _reject_selected_registration_dependencies(
+        target, original, selections, home, environ, launchers, live_launcher, held, link,
     )
-    watched.update(row["path"] for row in explicit)
-    if any(path_contains(Path(name), target) for name in watched):
-        raise ContractError("scope-conflict", "the Skill contains a selected host configuration")
-
-    # No evidence or project rules: this read cannot grant new write authority.
-    roots = (target,)
-    module = _retirement()
-    report = module.inspect_retirement(selections={
-        "configs": [*explicit, *configs],
-        "retiring_launchers": [str(target / path.relative_to(original)) for path in launchers],
-        "replacement_roots": [str(target)],
-        **_launch_context(host, home, environ),
-    }, launcher_was_live=held is not None and (
-        live_launcher or link is not None and module._presence(str(held / LEGACY_LAUNCHER_RELATIVE)) != "absent"
-    ))
-    if report["status"] == "blocked":
-        if report["errors"] and all(error["code"] == "launch-entry-unproven" for error in report["errors"]):
-            raise ContractError("launcher-dependency", "a selected registration's execution dependency is unproven")
-        raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")
-    if any(
-        item["at_risk"] if item["launcher"] is None else
-        module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots)
-        for item in report["items"]
-    ):
-        raise ContractError("launcher-dependency", "a selected registration depends on an executable in this Skill; update the registration and preview reset again")
     if link is not None:
         require_link()
+
+
+def require_selected_execution_dependencies_clear(
+    target: Path, held: Path | None, *,
+    args, projects, home: Path, environ,
+) -> None:
+    """Check an init repair in the selected domains, without granting retirement authority."""
+    domains = dict.fromkeys((_selected_host(args), *(getattr(args, "retirement_domain", None) or ())))
+    original = target if held is None else held
+    info = _lstat(original)
+    if info is None or stat.S_ISLNK(info.st_mode) or _is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+        return
+    from sbtd_cleanup_legacy import _domain_paths
+    for host in domains:
+        if host is None:
+            continue
+        if host == "codex" and not projects:
+            configs, linked = _rootless_codex_check_configs(home, environ)
+        else:
+            configs, linked = _domain_paths(host, home, environ), []
+        if configs:
+            _reject_selected_registration_dependencies(
+                target, original, {"host": host, "configs": configs, "projects": projects},
+                home, environ, (), False, held, None,
+            )
+        if linked:
+            raise ContractError("launcher-dependency", "a selected Codex configuration is linked and was not read")
 
 
 def _rootless_codex_check_configs(home: Path, environ: Mapping[str, str]):

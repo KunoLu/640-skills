@@ -2478,9 +2478,17 @@ def _shell_operands(
     expansion = "%!" if cmd else "$`"
     argv: list[str] = []
     command_env = server_env
+    list_env = server_env
     redirect = False
     offset = 0
-    uncertain_flow = False
+    posix_shell = not cmd and not powershell
+    # && and || condition only the next pipeline. ;, &, and a real newline end
+    # that list. A newline after &&, ||, or | is a linebreak, not a separator.
+    # if, subshell, group, and pipe uncertainty survives those separators.
+    chain_conditional = False
+    compound_depth = 0
+    segment_uncertain = False
+    pending_continuation = False
 
     def operands() -> Iterator[_LaunchOperand]:
         nonlocal uncertain_cwd, shell_environ, server_env
@@ -2512,7 +2520,7 @@ def _shell_operands(
                         shell_environ = {} if shell_environ is not None else None
                     if key.rstrip("+") != "NODE_OPTIONS" and not any(ch in key for ch in "$`"):
                         continue
-                    if uncertain_flow or key != "NODE_OPTIONS":
+                    if chain_conditional or compound_depth or segment_uncertain or key != "NODE_OPTIONS":
                         server_env = {"NODE_OPTIONS": _UNPROVEN_ENTRY}
                     elif builtin == "unset":
                         server_env = None
@@ -2554,14 +2562,41 @@ def _shell_operands(
             offset = len(command) if end < 0 else end
             continue
         if char in separators:
+            if posix_shell and char in "\r\n" and pending_continuation:
+                offset += 1
+                continue
             chain = command.startswith(("&&", "||"), offset)
-            uncertain_flow |= not chain and char in "|&()"
+            pipe = posix_shell and not chain and char == "|"
+            background = posix_shell and not chain and char == "&"
+            if pipe or background:
+                segment_uncertain = True
             yield from operands()
-            # Only the right-hand command of a logical list is conditional.
-            uncertain_flow |= chain
+            if posix_shell:
+                if chain:
+                    chain_conditional = True
+                    segment_uncertain = False
+                    pending_continuation = True
+                elif pipe:
+                    segment_uncertain = True
+                    pending_continuation = True
+                elif char in ";\n\r&":
+                    chain_conditional = False
+                    segment_uncertain = False
+                    pending_continuation = False
+                if char == "(":
+                    compound_depth += 1
+                    pending_continuation = False
+                elif char == ")":
+                    compound_depth = max(0, compound_depth - 1)
             if not argv and command_env is not server_env:
                 # A standalone assignment may persist across shell branches.
                 server_env = {"NODE_OPTIONS": _UNPROVEN_ENTRY}
+            if posix_shell and not compound_depth and not chain and char in ";\r\n&":
+                if background:
+                    # The whole asynchronous list ran in a child environment.
+                    server_env = list_env
+                else:
+                    list_env = server_env
             command_env = server_env
             argv.clear()
             redirect = False
@@ -2585,6 +2620,7 @@ def _shell_operands(
             return
         raw = match[0]
         offset = match.end()
+        pending_continuation = False
         bounded_words += 1
         if redirect:
             redirect = False
@@ -2597,9 +2633,12 @@ def _shell_operands(
                     yield None
                     return
                 if not cmd and literal in _SHELL_COMPOUND:
-                    uncertain_flow = True
                     uncertain_cwd = True
                     shell_environ = {} if shell_environ is not None else None
+                    if literal in {"{", "if", "while", "until"}:
+                        compound_depth += 1
+                    elif literal in {"}", "fi", "done"}:
+                        compound_depth = max(0, compound_depth - 1)
                     continue
                 if not cmd and literal in _SHELL_OPAQUE:
                     yield None
@@ -3319,12 +3358,14 @@ def _codex_hook_operands(command: str, environ: Mapping[str, str]) -> Iterator[_
     yield from _shell_operands(command, cmd=os.name == "nt", wrapper_args=True, shell_environ=environ)
 
 
-def _codex_mcp_operands(entry: Mapping[str, Any], context: Mapping[str, str]) -> Iterator[_LaunchOperand]:
+def _codex_mcp_operands(
+    entry: Mapping[str, Any], context: Mapping[str, str], *, wrapper_args: bool = True,
+) -> Iterator[_LaunchOperand]:
     # Codex resolves direct paths in its own account. A child shell expands
     # its body in the process environment, including explicit server overrides.
     args = entry.get("args")
     return _launch_operands(
-        [entry.get("command"), *(args if isinstance(args, list) else ())], wrapper_args=True,
+        [entry.get("command"), *(args if isinstance(args, list) else ())], wrapper_args=wrapper_args,
         direct_environ=context, shell_environ=_mcp_home_paths(entry.get("env"), context),
         server_env=entry.get("env"),
     )

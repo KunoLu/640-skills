@@ -988,7 +988,9 @@ def _omp_scope_context(
                     if _directory_identity(parent) == identity:
                         parts = target_parts[len(parent.parts):]
                         break
-    # An explicit native profile must not consult another profile or an ambient override.
+    # An explicit native profile wins. A failed case-folded shape is not proof;
+    # only the exact active override can still prove that profile-like path.
+    unmatched_profile = False
     if parts is not None and len(parts) == 4 and parts[-1] == "mcp.json":
         expected_dirs = ("profiles", "agent")
         actual_dirs = (parts[0].casefold(), parts[2].casefold())
@@ -996,10 +998,10 @@ def _omp_scope_context(
             try:
                 profile = _checked_profile(parts[1].lower())
             except ContractError:
-                return None, {}
+                profile = None
             if profile is not None and _same_file_entry(target, root / "profiles" / profile / "agent/mcp.json"):
                 return home, {**environ, "OMP_PROFILE": profile, "PI_CODING_AGENT_DIR": ""}
-            return None, {}
+            unmatched_profile = True
     if override is not None and alias_spelling(target) == alias_spelling(override):
         try:
             active = active_omp_paths(home=home, environ=environ)
@@ -1007,6 +1009,8 @@ def _omp_scope_context(
                 return home, environ
         except ContractError:
             return None, {}
+    if unmatched_profile:
+        return None, {}
     if parts is not None and len(parts) == 2 and _same_file_entry(target, root / "agent/mcp.json"):
         return home, {**environ, "OMP_PROFILE": "", "PI_CODING_AGENT_DIR": ""}
     # Reproduce rc.2's explicit custom domain for the isolated probe only.
@@ -1092,6 +1096,20 @@ def _codex_observation_context(
             _fail("launcher-scope-unproven", "the selected upgrade Codex context differs from its retirement receipt")
         matched = sealed_home, sealed
     return matched if matched is not None else (home, current)
+
+
+def _probe_codex_context(host: Mapping[str, Any]) -> Mapping[str, str]:
+    """Selected Codex account only. An unknown domain gets no ambient HOME."""
+    from sbtd_cleanup_legacy import _omp_launch_environment
+
+    environ = os.environ
+    caller = (environ.get("USERPROFILE") if os.name == "nt" else None) or environ.get("HOME")
+    if caller and Path(caller).is_absolute():
+        home, context = _codex_observation_context(host, (), environ)
+        return _omp_launch_environment(home, context) if home is not None else {}
+    config = Path(host["config"])
+    account = config.parent.parent
+    return _omp_launch_environment(account, {}) if _same_file_entry(config, account / ".codex/config.toml") else {}
 
 
 def _omp_observation_context(
@@ -2051,9 +2069,11 @@ def _registration_launches_removed_runtime(
     cursor: bool = False,
     disabled: set[str] | frozenset[str] = frozenset(), forced: set[str] | frozenset[str] = frozenset(),
     extensions: set[str] | frozenset[str] = frozenset(), omp_environ: Mapping[str, str] | None = None,
+    codex_context: Mapping[str, str] | None = None,
     observation: Mapping[str, Any],
 ) -> bool:
     retirement = _retirement()
+    context = codex_context or {}
     servers = retirement._servers(document, omp=omp_json)
     if inherited_codex and "mcp_servers" not in document:
         return False
@@ -2093,8 +2113,8 @@ def _registration_launches_removed_runtime(
                 if any(_removed_operand(op, bases) for op in operands):
                     return True
         else:
-            bases = retirement._launch_cwds(observation.get("codex_cwds", ()) if local else (), entry.get("cwd"), {})
-            operands = retirement._launch_operands([command, *args], server_env=entry.get("env"))
+            bases = retirement._launch_cwds(observation.get("codex_cwds", ()) if local else (), entry.get("cwd"), context)
+            operands = retirement._codex_mcp_operands(entry, context, wrapper_args=False)
             if any(_removed_operand(op, bases) for op in operands):
                 return True
     return False
@@ -2138,6 +2158,7 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
                 ):
                     return True
             return False
+        codex_context = _probe_codex_context(host)
         configs, _ = _registration_observations("codex", None, projects, home=None, environ={})
         for row in (
             {"path": str(config), "role": "codex-mcp"},
@@ -2150,10 +2171,14 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
                 if any(
                     _removed_operand(value, row.get("codex_cwds", ()) if row.get("project_local") else ())
                     for values in commands.values() for command in values
-                    for value in retirement._shell_operands(command, cmd=os.name == "nt")
+                    for value in retirement._shell_operands(
+                        command, cmd=os.name == "nt", shell_environ=codex_context,
+                    )
                 ):
                     return True
-            elif _registration_launches_removed_runtime(retirement._toml_document(raw), omp_json=False, observation=row):
+            elif _registration_launches_removed_runtime(
+                retirement._toml_document(raw), omp_json=False, observation=row, codex_context=codex_context,
+            ):
                 return True
     except (ContractError, OSError):
         return True
@@ -2453,20 +2478,6 @@ def _host_entry(
     if not probe:
         entry["status"] = "unverified"
         entry["host"] = {"status": "unverified"}
-        return entry
-    selected = bool(host["project_roots"] or host["skills_roots"])
-    if not selected:
-        entry["status"] = "unverified"
-        entry["host"] = {
-            "status": "not-applicable",
-            "checks": {
-                "binding": {"status": "not-applicable"},
-                "protocol": {"status": "not-applicable"},
-                "host_load": {"status": "not-applicable"},
-                "skills": {"status": "not-applicable"},
-            },
-            "live_reload": dict(_LIVE_RELOAD),
-        }
         return entry
     try:
         evidence = _probe_selected_host(host, authorizations)
