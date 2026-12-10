@@ -16,7 +16,9 @@ SBTD connects **specifications, behavior, tests and domain language**. Your codi
 
 This repository is a **configuration and Skill source**, not a business application. The main workflow targets **Codex and Oh My Pi (OMP)**; the installers also expose Claude Code and Kimi adapters. Adapter availability is not proof of identical host behavior.
 
-> **Latest stable [v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0) is released.** The catalog contains 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) and [Chinese counterpart](CHANGELOG.zh.md) for the same release history. Code, CI, installation, native checks and actual host acceptance remain separate evidence layers; publishing a tag does not upgrade your environment. See the [delivery plan and acceptance boundaries](docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md).
+> **Latest stable: [v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0).** The catalog contains 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md). The [original v2.0 delivery plan](docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md) is historical, not evidence of rc.3 host acceptance.
+>
+> **Opt-in prerelease: [v2.2.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3).** This guide describes rc.3, which removes Graft and keeps existing host registrations until explicitly retired. It does not add an Antigravity CLI adapter. For stable setup, use the [v2.1.0 guide](https://github.com/KunoLu/640-skills/blob/v2.1.0/README.md).
 
 | [New installation](#install) | [Already installed](#onboard-prompts) | [Start a task](#task-prompts) |
 |---|---|---|
@@ -40,10 +42,12 @@ Do not run init/reset, install other tools, or change AGENTS/MCP configuration y
 Prefer the terminal? With Node/npm available, use the [official Skills CLI](https://github.com/vercel-labs/skills):
 
 ```bash
-npx --yes skills@latest add https://github.com/KunoLu/640-skills \
-  --skill sbtd-workflow-onboard --global --agent codex --yes --copy
+npx --yes skills@latest add 'KunoLu/640-skills#v2.1.0@sbtd-workflow-onboard' \
+  --global --agent codex --yes --copy
 npx skills list --global --agent codex
 ```
+
+For a **fresh rc.3 installation**, substitute `v2.2.0-rc.3` for `v2.1.0`. If Codex or OMP already uses a Graft launcher from an installed Skill, do not overwrite that copy with the bootstrap command. First follow [Graft retirement](#graft-retirement) from a separate rc.3 copy.
 
 `skills@latest` selects the CLI version, **not a Skill release**. An unpinned repository source reads the default branch, not the latest tag. Pinning syntax is `'KunoLu/640-skills#<reviewed-ref>@sbtd-workflow-onboard'`: replace `<reviewed-ref>` with an existing v2 tag or reviewed commit, and follow that revision's documentation. **Do not combine a historical v1 package with the v2 setup prompts below**: its initialization may install or invoke the retired Trellis/GitNexus workflow. For v1 data, use the migration prompt below instead of init/reset.
 
@@ -138,7 +142,7 @@ Before applying cleanup for a followup, inspect the saved plan: each affected re
 
 Root installers never approve retirement by themselves. When retirement is required, they stop and direct you to this plan/confirm sequence. `--no-mcp` only skips the installer's generic MCP menu. It is not forwarded to Onboard and it is not host wiring.
 
-Ordinary `init` skips valid Skills. Before replacing an invalid Skill directory, it checks whether a selected Codex or OMP registration needs a program, script or loader inside it. If so, it keeps the directory; a path used only as a data argument does not block repair. Do not delete the directory to force repair. Update the affected registration and preview again.
+Ordinary `init` skips valid Skills. It will not replace an invalid Skill if a selected Codex or OMP registration still needs a program, script or loader inside it. A recognized rc.2 primary launcher that was already absent does not itself block repair or authorize retirement; other executable dependencies in that registration still count. A data argument alone is not an execution dependency. If repair is blocked, keep the directory, update the registration and preview again.
 
 On Windows, a file with a named data stream is not a retirement candidate: the ordinary byte backup cannot restore that stream. A source that is too old to support explicit retirement confirmation is refused before onboarding.
 

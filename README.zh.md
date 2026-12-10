@@ -16,7 +16,9 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 
 本仓库是**配置与 Skill 的摘录／同步源**，不是真实业务应用。工作流主线面向 **Codex 与 Oh My Pi（OMP）**；安装器也提供 Claude Code、Kimi 适配入口。有适配入口，不等于各宿主行为已取得同等验证。
 
-> **最新正式版 [v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0) 已发布。** 当前 catalog 包含 14 个 bundled Skills 和 19 个 required external Skills。[中文变更日志](CHANGELOG.zh.md)与[英文对应版](CHANGELOG.md)记录相同发布历史。代码、CI、安装、原生检查与真实宿主验收仍是不同证据层级；发布 tag 不会升级你的环境。详见[交付计划与验收边界](docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md)。
+> **最新正式版：[v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0)。** 当前 catalog 包含 14 个 bundled Skills 和 19 个 required external Skills。详见[中文变更日志](CHANGELOG.zh.md)或[英文版](CHANGELOG.md)。[v2.0 原交付计划](docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md)是历史记录，不是 rc.3 宿主验收凭据。
+>
+> **可选预发布版：[v2.2.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3)。** 本指南描述 rc.3：工作流移除 Graft，既有宿主注册须显式退役。本版不新增 Antigravity CLI 适配器。安装正式版请使用 [v2.1.0 指南](https://github.com/KunoLu/640-skills/blob/v2.1.0/README.zh.md)。
 
 | [首次安装](#install) | [已经安装](#onboard-prompts) | [开始任务](#task-prompts) |
 |---|---|---|
@@ -40,10 +42,12 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 偏好终端操作？在已有 Node/npm 的环境中，使用[官方 Skills CLI](https://github.com/vercel-labs/skills)：
 
 ```bash
-npx --yes skills@latest add https://github.com/KunoLu/640-skills \
-  --skill sbtd-workflow-onboard --global --agent codex --yes --copy
+npx --yes skills@latest add 'KunoLu/640-skills#v2.1.0@sbtd-workflow-onboard' \
+  --global --agent codex --yes --copy
 npx skills list --global --agent codex
 ```
+
+**全新安装 rc.3** 时，将命令中的 `v2.1.0` 换成 `v2.2.0-rc.3`。如果 Codex 或 OMP 仍在使用已安装 Skill 里的 Graft 启动器，不要用 bootstrap 命令覆盖原件。先从独立的 rc.3 副本按[退役说明](#graft-retirement)操作。
 
 `skills@latest` 选择的是 CLI 版本，**不是 Skill 发布版本**。未固定 ref 的仓库源读取默认分支，而非最新 tag。固定来源的语法为 `'KunoLu/640-skills#<reviewed-ref>@sbtd-workflow-onboard'`：将 `<reviewed-ref>` 替换为已存在的 v2 tag 或已审阅 commit，并遵循该 revision 的文档。**不要将历史 v1 包与下文 v2 初始化提示词混用**：旧版初始化可能安装或调用已退役的 Trellis／GitNexus 工作流。已有 v1 数据应使用下方迁移提示词，不用 init/reset 代替。
 
@@ -138,7 +142,7 @@ python -B "${RC3_ONBOARD:?}" reset --retirement-only --platform "${PLATFORM:?}" 
 
 根安装器不会自行同意退役。需要退役时，安装器停止并指向上述 plan/confirm 序列。`--no-mcp` 只跳过安装器的通用 MCP 菜单，不转发给 Onboard，也不是宿主接线。
 
-普通 `init` 跳过有效的 Skill。替换无效 Skill 目录前，它会检查选定的 Codex 或 OMP 注册是否依赖目录内的程序、脚本或加载器。有依赖就保留原目录；仅用作数据参数的路径不阻断修复。不要靠删除目录强制修复；请更新受影响的注册，再次预览。
+普通 `init` 跳过有效的 Skill。如果选定的 Codex 或 OMP 注册仍依赖无效 Skill 内的程序、脚本或加载器，就保留该目录。已识别但原先就缺失的 rc.2 主启动器本身不阻断修复，也不授予退役权；同一注册的其他执行依赖仍须核对。仅作为数据参数的路径不算执行依赖。如果修复被阻断，请保留目录，更新注册后重新预览。
 
 Windows 文件带有命名数据流时不作为退役候选：普通字节备份无法恢复该数据流。安装源版本过旧、不支持显式退役确认时，安装器在初始化之前拒绝执行。
 

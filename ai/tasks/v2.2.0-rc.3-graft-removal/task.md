@@ -4,11 +4,11 @@ id: v2.2.0-rc.3-graft-removal
 workflow_mode: strict
 mode_source: user
 mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
-status: "checking"
+status: "done"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-10T17:08:56.877534+08:00"
-completed_at: null
+updated_at: "2026-12-10T20:55:05.496560+08:00"
+completed_at: "2026-12-10T20:55:05.496560+08:00"
 "blocked_reason": null
 ---
 # T3：移除 Graft 与存量安装退役
@@ -677,3 +677,6 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-10T16:14:43.012317+08:00 | in-progress | checking | OMP：be441e4 七项返修提交候选；按用户确认，本轮仅定向独立复核七项与直接调用方，不因提交变化重开全 PR 审查。等待同 SHA 三平台 CI，不合并。 | reports/final-seven-be441e4-nnVs4r7B：冻结基点七项均有失败对照。逐项验证后，final-acceptance.xml / .md：49 个方法、171 个子测试通过，2 个本机不适用（Windows 原件、大小写敏感卷）。init 专项还验证晚期注册归还原件、既有启动器保留原拒绝原因。Windows 保留引用及大小写敏感测试进入原生 CI。四份定向独立检查覆盖全部七项，未发现约定范围内新发布阻断。Ruff / 3.10 语法通过；ty 257→253，无新增。双语 README / 变更日志 / REFERENCE 已同步；版本监控工具、路径及门禁职责不变。 |
 | 2026-12-10T17:02:58.226837+08:00 | checking | in-progress | OMP：按约定的退出条件，只处理首轮候选 CI 报告的第 1、7 项回归；不重开全 PR 审查。 | 99918bc；CI 48502823677。两个 init plan 调用方对既已缺失的历史启动器误报本次撤回；Windows smoke 错误归类夹具在运行前被门禁拒绝。保留原失败报告。 |
 | 2026-12-10T17:08:56.877534+08:00 | in-progress | checking | OMP：第 1、7 项 CI 修正已定向复核；仅保留早已缺失的已识别主入口，其他执行依赖仍逐项核对。提交候选并等 CI，不合并。 | reports/final-seven-be441e4-nnVs4r7B/rc-post-edit.xml：56 项、199 子测试通过，2 项留给原生环境。首轮的 3 个失败方法定点全部通过。Windows smoke 现在要求子进程实际到达故障点；前轮 Windows 原件保留两个用例均原生通过。Ruff、Python 3.10 语法通过，ty 对已知基点无新增。 |
+| 2026-12-10T18:19:29.662542+08:00 | checking | blocked | OMP：约定的七项修复、定向独立复核和候选同 SHA CI 已完成；等用户合并或发布决定，不继续扩展审查。 | b98c44f8aa344519ba9cd5b4fce954994581863c；https://github.com/KunoLu/640-skills/actions/runs/48511594885/attempts/2：15/15 成功。首次 macOS 因托管 runner 未分配而取消，未执行；同 SHA 重跑全绿。原生报告 Linux 3237、macOS 1113、Windows 862 个不同方法，必跑失败为零，Windows 原件及大小写敏感项原生通过。本地最终 56 个方法、199 个子测试通过。证据 reports/final-seven-be441e4-nnVs4r7B/ci-attempt2-native.json。PR #234 OPEN，未启用自动合并、未发布。 |
+| 2026-12-10T20:54:25.047727+08:00 | blocked | checking | OMP：用户已授权源码预发布及已合入分支清理，记录 T3 实际合入结果。 | PR #234 已由管理员按授权合入；候选 b98c44f8aa344519ba9cd5b4fce954994581863c 与 main 12500b0e096d451491fc4dfd1037aace8b288a48 文件树相同。 |
+| 2026-12-10T20:55:05.496560+08:00 | checking | done | OMP：T3 已合并且同提交 main 验证通过；T4 及后续宿主验收不作为本任务成果。 | https://github.com/KunoLu/640-skills/pull/234；https://github.com/KunoLu/640-skills/actions/runs/48532489809，main push 首次 15/15。此事件关闭 T3，不证明已发布、已升级现有环境或完成 agy 适配。 |
