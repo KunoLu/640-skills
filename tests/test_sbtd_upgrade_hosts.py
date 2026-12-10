@@ -627,6 +627,8 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                 ["--yes", "exec", "@nanonets/graft"],
                 ["-y", "x", "--package=@nanonets/graft", "fixture-tool"],
                 ["--package", "@nanonets/graft", "--silent", "exec", "--", "fixture-tool"],
+                ["--yes", "exec", "@nanonets/graft@0.29.0"],
+                ["--package", "@nanonets/graft@0.29.0", "--silent", "exec", "--", "fixture-tool"],
             ):
                 with self.subTest(args=args):
                     config.write_text(f'[mcp_servers.fixture]\ncommand = "npm"\nargs = {json.dumps(args)}\n', encoding="utf-8")
@@ -730,6 +732,17 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                 ("npm", ["--yes", "true", "--tag", "--package=@nanonets/graft", "exec", "ordinary"], True),
                 ("npx", ["--workspace", "--tag", retired], True),
                 ("npx", ["--yes", "true", "--package=@nanonets/graft"], False),
+                ("npm", ["exec", "@nanonets/graft@0.29.0"], True),
+                ("npm", ["--package", "@nanonets/graft@0.29.0", "exec", "ordinary"], True),
+                ("npm", ["--yes", "exec", "@example/graft"], False),
+                ("npm", ["exec", "@example/graft@1.2.3"], False),
+                ("npm", ["--package=@example/graft", "exec", "fixture-tool"], False),
+                ("npm", ["--package", "@example/graft@1.2.3", "exec", "fixture-tool"], False),
+                ("npm", ["exec", "file:" + (base / "@example" / "graft").as_posix()], True),
+                ("npm", ["--package=file:" + (base / "@example" / "tool.tgz").as_posix(), "exec", "fixture-tool"], False),
+                ("npx", ["--package", "file:" + retired, "fixture-tool"], True),
+                ("npx", ["--package", "./tool", "fixture-tool"], False),
+                ("npm", ["exec", "-w", "app", "--package=file:./tool", "--", "fixture-tool"], False),
             ):
                 with self.subTest(command=command, args=args):
                     config.write_text(f'[mcp_servers.fixture]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n')
@@ -742,6 +755,30 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                     else:
                         self.assertEqual(spawn.call_args.args[0][0], host["executable"])
                         self.assertEqual(reason, "host-cli-unavailable")
+            config.write_text('[mcp_servers.fixture]\ncommand = "fixture-tool"\n', encoding="utf-8")
+            hooks = config.with_name("hooks.json")
+            for command, refuse in (
+                ("npm exec @example/graft", False),
+                ("npm exec @example/graft@1.2.3", False),
+                ("npm exec --package=@example/graft fixture-tool", False),
+                ("npm exec @nanonets/graft@0.29.0", True),
+                ("npm exec --package @nanonets/graft fixture-tool", True),
+                ("npm exec file:@example/graft", True),  # Relative local source, not a registry identity.
+            ):
+                with self.subTest(hook=command):
+                    hooks.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [
+                        {"type": "command", "command": command},
+                    ]}]}}), encoding="utf-8")
+                    with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
+                        report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                    reason = report["hosts"][0]["host"]["checks"]["host_load"]["reason"]
+                    if refuse:
+                        spawn.assert_not_called()
+                        self.assertEqual(reason, "unsafe-registered-server")
+                    else:
+                        self.assertEqual(spawn.call_args.args[0][0], host["executable"])
+                        self.assertEqual(reason, "host-cli-unavailable")
+            hooks.unlink()
 
     @unittest.skipIf(os.name == "nt", "fixture uses a POSIX directory symlink")
     def test_probe_does_not_read_through_selected_project_config_parent_link(self) -> None:

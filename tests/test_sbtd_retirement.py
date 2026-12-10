@@ -3604,6 +3604,57 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("npx", ["-w", "selected", "@scope/fixture-tool"], False),
         ])
 
+    def test_ordinary_replacement_requires_known_npm_entry(self):
+        outside = str(self.home / "app.js")
+        root = self.home / "custom-skill"
+        root.mkdir()
+        script = str(root / "worker.js")
+        self._assert_package_dependencies([
+            ("npm", ["--no-audit", "exec", "--", "node", script], True),
+            ("npm", ["--no-audit", "exec", "--", "node", outside, script], False),
+            ("npm", ["exec", "--unmodeled-option", "--", "node", outside], True),
+            ("npx", ["--unmodeled-option", "value", "node", outside], True),
+        ], ordinary_root=root)
+
+    def test_file_operands_follow_their_runtime_grammar(self):
+        root = self.home / "local modules"
+        root.mkdir()
+        module = root / "preload #1.mjs"
+        module.touch()
+        outside = self.home / "app.mjs"
+        self._assert_package_dependencies([
+            ("node", ["--import=" + module.as_uri() + "?v=1#init", str(outside)], True),
+            ("node", ["--loader", module.as_uri(), str(outside)], True),
+            ("node", ["--import", outside.as_uri(), str(outside), module.as_uri()], False),
+            ("npx", ["--package", "file:" + root.as_posix(), "fixture-tool"], True),
+            ("npm", ["exec", "--package=file:./local modules", "--", "fixture-tool"], True),
+            ("npx", ["file:./local modules"], True),
+            ("npx", ["--package", "file:./local%20modules", "fixture-tool"], True),
+            ("npx", ["--package", "file:./other%20modules", "fixture-tool"], False),
+        ], ordinary_root=root)
+        # npm-package-arg 14 preserves percent escapes; older versions decode.
+        literal_root = self.home / "local%20modules"
+        literal_root.mkdir()
+        self._assert_package_dependencies([
+            ("npx", ["--package=file:./local%20modules", "fixture-tool"], True),
+            ("node", ["--import", module.as_uri(), str(outside)], False),
+        ], ordinary_root=literal_root)
+        if os.name == "nt":
+            self._assert_package_dependencies([
+                ("npx", ["--package=file://" + root.as_posix(), "fixture-tool"], True),
+                ("npx", ["--package=file://" + outside.as_posix(), "fixture-tool"], False),
+            ], ordinary_root=root)
+
+    def test_workspace_keeps_local_package_at_invoking_cwd(self):
+        root = self.home / "vendor-tool"
+        root.mkdir()
+        self._assert_package_dependencies([
+            ("npm", ["exec", "-w", "app", "--package=./other-tool", "--", "fixture-tool"], False),
+            ("npm", ["exec", "-w", "app", "--package=./vendor-tool", "--", "fixture-tool"], True),
+            ("npm", ["exec", "-w", "app", "--package=./other-tool", "--", "node", "./entry.js"], True),
+            ("npm", ["exec", "-w", "app", "--package=file:./other-tool", "--", "node", str(self.node)], False),
+        ], ordinary_root=root)
+
     def test_npm_consumes_boolean_and_string_arguments_by_type(self):
         script = str(self.launcher)
         self._assert_package_dependencies([
@@ -3618,14 +3669,17 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("npx", ["--yes", "true", script], False),  # npx inserts -- before the first positional.
         ])
 
-    def _assert_package_dependencies(self, cases):
+    def _assert_package_dependencies(self, cases, *, ordinary_root=None):
         config = self.home / "mcp.json"
+        selections = self._select(config)
+        if ordinary_root is not None:
+            selections.update(retiring_launchers=[], replacement_roots=[str(ordinary_root)])
         for command, args, blocked in cases:
             with self.subTest(command=command, args=args):
                 raw = self._write(config, {"mcpServers": {"selected": {
                     "command": command, "args": args, "cwd": str(self.home),
                 }}})
-                view = render_candidates(inspect_retirement(selections=self._select(config)), purpose="reset")
+                view = render_candidates(inspect_retirement(selections=selections), purpose="reset")
                 self.assertEqual(view["stop"], blocked)
                 self.assertFalse(view["candidates"])
                 self.assertEqual(config.read_bytes(), raw)

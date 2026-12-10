@@ -1181,6 +1181,8 @@ python scripts/onboard.py recovery --phase apply \
 | 确认后的首次 OMP 镜像 | Given 计划绑定了首次镜像且经批准的安装先创建其父目录；When 菜单提交；Then 重新核对已批准目标并保留镜像决定，不覆盖新出现的用户规则 |
 | 显式 OMP 域 | Given 所选自定义域不依赖默认 `.omp`；When 验证继承或探测；Then 只检查所选域及其实际依赖，不因无关默认目录阻断 |
 | 退役的本地输入 | Given 选定 OMP 项目可能从 dotenv 加载不同注册或命令无法识别；When 预览和应用；Then 不使用未证明的输入授权写入，无关清理仍独立判断 |
+| 普通 Skill 的执行入口 | Given 待替换 Skill 不含旧启动器；When npm 入口无法确定，或 Node 的本地文件 URL、npm 本地包指向该 Skill；Then 预览拒绝，撤回后才出现同一注册也须归还原件；普通尾随数据不阻断 |
+| workspace 与探针的包身份 | Given npm 在已知目录启动并选择 workspace；When 本地目录包与待替换树无交集；Then 不将包来源按 workspace 解析，无法确定的相对子入口仍阻断；探针只按完整 registry 包身份识别 `@nanonets/graft`，不误拦其他命名空间的同名包 |
 | 退役备份的独立核验 | Given 一项退役的原件缺失或漂移；When upgrade 只读核验；Then 将该项报告为阻断，继续观察无关资源，apply 和恢复的原件要求不变 |
 | 最终调和核对 | Given 最终扫描后前驱验证或清理回执已变化；When 调和发布证据；Then 锁内重新核对前驱，不发布成功回执 |
 | 项目保护写入范围 | Given 项目计划不需要新增保护；When 验证仅项目操作；Then 接受合法零写入，拒绝额外的 `.gitignore` 写入 |

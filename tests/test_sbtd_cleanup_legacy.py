@@ -799,12 +799,12 @@ class CleanupLegacyTests(unittest.TestCase):
     def test_cleanup_preserves_unproven_launchers_in_selected_domains(self):
         for source in (
             "codex-project", "omp-inherited", "late-alias", "renamed-backing", "late-renamed-alias", "disjoint-module",
-            "workspace-entry",
+            "workspace-entry", "unknown-npm-entry",
         ):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
                 fixture = CleanupLegacyFixture(Path(directory))
                 tree = fixture.project / ".gitnexus"
-                renamed = source in {"renamed-backing", "late-renamed-alias", "disjoint-module", "workspace-entry"}
+                renamed = source in {"renamed-backing", "late-renamed-alias", "disjoint-module", "workspace-entry", "unknown-npm-entry"}
                 launcher = tree / "index" / ("worker.py" if renamed else "sbtd_graft_entry.py")
                 launcher.write_bytes(b"never execute this fixture")
                 chosen = launcher
@@ -829,6 +829,8 @@ class CleanupLegacyTests(unittest.TestCase):
                     command = "python3"
                     if source == "workspace-entry":
                         command, args = "npm", ["exec", "-w", "selected", "--", "node", "./worker.py"]
+                    elif source == "unknown-npm-entry":
+                        command, args = "npm", ["exec", "--unmodeled-option", "--", "node", str(launcher)]
                     config.write_text(f'[mcp_servers.user-owned]\ncommand = "{command}"\nargs = {json.dumps(args)}\n')
                 raw = config.read_bytes()
                 preview, code = fixture.plan()

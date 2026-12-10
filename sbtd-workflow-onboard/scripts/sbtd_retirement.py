@@ -36,6 +36,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from subprocess import list2cmdline
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from onboard_contracts import (
     ContractError,
@@ -146,7 +147,7 @@ _NPM_VALUE_LONG = frozenset({
 # nopt leaves the next option in place for plain String, not for Path or union types.
 _NPM_PLAIN_STRINGS = frozenset({"message", "m", "scope", "shell", "tag", "user-agent"})
 _NPM_SWITCH_LONG = frozenset({
-    "all", "dev", "dry-run", "force", "fund", "global", "help", "ignore-scripts", "json",
+    "all", "audit", "no-audit", "dev", "dry-run", "force", "fund", "global", "help", "ignore-scripts", "json",
     "long", "no", "no-install", "offline", "parseable", "prefer-offline", "prefer-online",
     "production", "quiet", "save", "silent", "usage", "verbose", "version", "workspaces",
     "yes",
@@ -2419,11 +2420,21 @@ class _RegistryOperand(str):
     """An npm registry spec, not a filesystem path."""
 
 
+class _InvocationRelativePackage(_CwdRelativeOperand):
+    """A directory package resolves against the invoking npm process, even with -w."""
 
-_LaunchOperand = str | _CwdRelativeOperand | None
+
+class _UnprovenEntry:
+    """A registered executable input is unknown, not an opaque data argument."""
+
+
+_UNPROVEN_ENTRY = _UnprovenEntry()
+_LaunchOperand = str | _CwdRelativeOperand | _UnprovenEntry | None
 
 
 def _operand_path(operand: _LaunchOperand, *, for_probe: bool = False) -> str | None:
+    if isinstance(operand, _UnprovenEntry):
+        return None
     if isinstance(operand, _CwdRelativeOperand):
         # A host-wide probe cannot assume a registration's working directory.
         return None if for_probe and operand.package_cwd else operand.path
@@ -2813,9 +2824,42 @@ def _rebase_operand(operand: _LaunchOperand, base: _LaunchOperand) -> _LaunchOpe
     return joined if _absolute_launch_path(joined) else _CwdRelativeOperand(joined, package_cwd=True)
 
 
-def _js_entrypoints(args: Iterator[str], name: str, *, wrapper_args: bool) -> tuple[list[str | None], str | None]:
+def _local_file_spec(spec: str, *, npm: bool) -> str | _UnprovenEntry:
+    """Resolve local file: syntax only. Never inspect a URL authority or use this process's cwd."""
+    raw = spec[5:]
+    if npm:
+        # npm-package-arg escapes literal %, # and ? before URL parsing.
+        # Keep those characters in directory names, unlike an ESM module URL.
+        path = re.sub(r"^/{1,3}(?=\.{1,2}(?:/|$))", "", raw)
+        if path.startswith("///"):
+            path = path[2:]
+        elif os.name == "nt" and re.match(r"^//[A-Za-z]:/", path):
+            path = path[2:]
+        if path.startswith(("//", "~")):
+            return _UNPROVEN_ENTRY
+    else:
+        try:
+            parts = urlsplit(spec.replace("\\", "/"))
+            encoded_separator = r"%2f|%5c" if os.name == "nt" else r"%2f"
+            if parts.netloc.lower() not in {"", "localhost"} or re.search(encoded_separator, parts.path, re.I):
+                return _UNPROVEN_ENTRY
+            path = unquote(parts.path, errors="strict")
+        except (UnicodeError, ValueError):
+            return _UNPROVEN_ENTRY
+    if not path or "\x00" in path or path.startswith(("//", "\\\\")):
+        return _UNPROVEN_ENTRY
+    if os.name == "nt":
+        if re.match(r"^/[A-Za-z]:/", path):
+            path = path[1:]
+        # Do not look up the updater's current drive or per-drive cwd.
+        if (Path(path).drive or Path(path).root) and not Path(path).is_absolute():
+            return _UNPROVEN_ENTRY
+    return path if _absolute_launch_path(path) else os.path.join(".", path)
+
+
+def _js_entrypoints(args: Iterator[str], name: str, *, wrapper_args: bool) -> tuple[list[str | _UnprovenEntry | None], str | None]:
     # Bun applies its cwd to preloads as well, including ones preceding the option.
-    paths: list[str | None] = []
+    paths: list[str | _UnprovenEntry | None] = []
     cwd = None
     for arg in args:
         option, equals, value = arg.partition("=")
@@ -2840,7 +2884,12 @@ def _js_entrypoints(args: Iterator[str], name: str, *, wrapper_args: bool) -> tu
         elif arg in {"--port", "--inspect-port"}:
             next(args, None)
         elif option in {"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"}:
-            paths.append((value if equals else next(args, "")) or None)
+            spec = value if equals else next(args, "")
+            esm_option = name in {"node", "nodejs"} and option in {"--import", "--loader", "--experimental-loader"}
+            if esm_option and spec.lower().startswith("file:"):
+                paths.append(_local_file_spec(spec, npm=False))
+            else:
+                paths.append(spec or None)
         elif arg.startswith("-r") and len(arg) > 2:
             paths.append(arg[2:])
         elif arg == "--":
@@ -2922,24 +2971,47 @@ def _launch_operands(
     if name in {"npm", "npx"}:
         invocation = _npm_invocation(argv, npm=name == "npm")
         if invocation is None or depth >= 4:
-            yield None
+            yield _UNPROVEN_ENTRY
             return
-        for spec in invocation.packages:
+
+        def package_source(spec: str) -> Iterator[_LaunchOperand]:
             if _REGISTRY_SPEC.fullmatch(spec):
                 yield _RegistryOperand(spec)
-            else:
-                operand = at_cwd(spec, file_operand=_package_file(spec), rebase=invocation.workspace)
-                yield _rebase_operand(operand, None) if invocation.workspace else operand
+                return
+            local = spec.lower().startswith("file:")
+            paths: list[str | _UnprovenEntry] = [_local_file_spec(spec, npm=True) if local else spec]
+            if local and any(ch in spec for ch in "%?#"):
+                # Older npm-package-arg resolves these as URL components. The
+                # registration does not pin the npm version; protect either target.
+                alternative = _local_file_spec(spec, npm=False)
+                if alternative != paths[0]:
+                    paths.append(alternative)
+            for path in paths:
+                if isinstance(path, _UnprovenEntry):
+                    yield path
+                    continue
+                # Package directories resolve before launching in the workspace.
+                operand = at_cwd(path, file_operand=local or _package_file(path))
+                if isinstance(operand, _CwdRelativeOperand):
+                    yield _InvocationRelativePackage(operand.path)
+                else:
+                    yield _UNPROVEN_ENTRY if operand is None else operand
+
+        for spec in invocation.packages:
+            yield from package_source(spec)
         if invocation.shell:
             shell = at_cwd(invocation.shell, file_operand=_package_file(invocation.shell), rebase=invocation.workspace)
             yield _rebase_operand(shell, None) if invocation.workspace else shell
         if invocation.call:
-            yield None
+            yield _UNPROVEN_ENTRY
             return
         child = invocation.command
         if not child:
             return
         binary = child[0]
+        if not invocation.packages and binary.lower().startswith("file:"):
+            yield from package_source(binary)
+            return
         # With no --package, npm infers the bin from the package spec.
         package_name, version_sep, _ = binary.partition("@")
         if not invocation.packages and version_sep and package_name in {"node", "bun", "deno"}:
@@ -2979,6 +3051,9 @@ def _launch_operands(
     paths, cwd = _js_entrypoints(args, name, wrapper_args=wrapper_args)
     base = at_cwd(cwd, file_operand=True) if cwd else None
     for path in paths:
+        if isinstance(path, _UnprovenEntry):
+            yield path
+            continue
         operand = at_cwd(path, file_operand=True, rebase=cwd is not None) if path else None
         yield _rebase_operand(operand, base) if cwd is not None else operand
 
@@ -2996,7 +3071,7 @@ def _omp_launch_operands(
         if expanded_path == path:
             yield operand
         elif expanded_path is not None and isinstance(operand, _CwdRelativeOperand):
-            yield _CwdRelativeOperand(expanded_path, package_cwd=operand.package_cwd)
+            yield type(operand)(expanded_path, package_cwd=operand.package_cwd)
         elif expanded_path is not None and isinstance(operand, _WrapperArgument):
             yield _WrapperArgument(expanded_path)
         else:
@@ -3031,7 +3106,11 @@ def _codex_dependency(
     unresolved = False
     withdrawing = bool(retiring or replacement_roots)
     for operand in operands:
-        package_relative = isinstance(operand, _CwdRelativeOperand) and operand.package_cwd
+        if replacement_roots and isinstance(operand, _UnprovenEntry):
+            _fail("launch-entry-unproven", "a registered executable dependency cannot be determined before replacement")
+        package_relative = isinstance(operand, _CwdRelativeOperand) and (
+            operand.package_cwd or isinstance(operand, _InvocationRelativePackage)
+        )
         spelling = _operand_path(operand)
         if isinstance(operand, _RegistryOperand):
             continue
@@ -3688,7 +3767,7 @@ def inspect_retirement(
             ):
                 unverified.append({"path": str(config["path"]), "code": error.code, "reason": error.message})
                 continue
-            if error.code not in {"invalid-config", "launch-cwd-unproven"}:
+            if error.code not in {"invalid-config", "launch-cwd-unproven", "launch-entry-unproven"}:
                 raise
             errors.append({"path": str(config["path"]), "code": error.code, "reason": error.message})
     for root in parsed["projects"]:

@@ -1567,10 +1567,17 @@ class GlobalRetirementTests(unittest.TestCase):
         target = self.skills / "sbtd-task"
         target.mkdir()
         worker = target / "worker.js"
-        worker.write_bytes(b"// preserve this operator file\n")
+        preserved = b"// preserve this operator file\n"
+        worker.write_bytes(preserved)
+        module = target / "preload #1.mjs"
+        module.write_bytes(preserved)
         identity = target.lstat()
         other = self.home / "worker.js"
         other.write_bytes(b"// unrelated entry\n")
+        disjoint = self.home / "disjoint-package"
+        disjoint.mkdir()
+        imported = module.as_uri() + "?v=1#init"
+        package = "file:" + target.as_posix()
 
         def register(command, args):
             raw = (f'[mcp_servers.selected]\ncommand = {json.dumps(command)}\n'
@@ -1578,10 +1585,25 @@ class GlobalRetirementTests(unittest.TestCase):
             self.config.write_bytes(raw)
             return raw
 
+        def skill_preserved():
+            self.assertTrue(os.path.samestat(identity, target.lstat()))
+            self.assertEqual(worker.read_bytes(), preserved)
+            self.assertEqual(module.read_bytes(), preserved)
+
         harmless = ("npx", ["node", str(other), str(worker)])
-        register(*harmless)
-        code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
-        self.assertEqual(code, 0, preview)
+        for command, args in (
+            harmless,
+            ("node", ["--import", other.as_uri(), str(other), module.as_uri()]),
+            ("npm", ["--no-audit", "exec", "--", "node", str(other), str(worker)]),
+            ("npx", ["--package", "file:" + disjoint.as_posix(), "ordinary-tool"]),
+        ):
+            with self.subTest(command=command, args=args, blocked=False):
+                raw = register(command, args)
+                code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
+                self.assertEqual(code, 0, preview)
+                self.assertEqual(self.config.read_bytes(), raw)
+                skill_preserved()
+
         observed = onboard._ResetSkillCommit.require_observation_clear
         for command, args in (
             ("npm", ["exec", "--", "node", str(worker), str(other)]),
@@ -1589,12 +1611,18 @@ class GlobalRetirementTests(unittest.TestCase):
             ("npm", ["exec", "--workspace=selected", "--", "node", "./worker.js"]),
             ("bun", [f"--cwd={target}", "./worker.js"]),
             ("npm", ["--yes", "true", "--tag", "--package=" + str(target), "exec", "ordinary-tool"]),
+            ("npm", ["exec", "--unmodeled-option", str(worker), "ordinary-tool"]),
+            ("npm", ["--no-audit", "--unmodeled-option", "exec", "--", "node", str(worker)]),
+            ("node", ["--import=" + imported, str(other)]),
+            ("npm", ["exec", "--package=" + package, "ordinary-tool"]),
+            ("npx", [package]),
         ):
             with self.subTest(command=command, args=args):
                 raw = register(command, args)
                 code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
                 self.assertEqual((code, preview["graftRetirement"]["blocked"]), (2, True))
                 self.assertEqual(self.config.read_bytes(), raw)
+                skill_preserved()
                 register(*harmless)
 
                 def change_registration_after_withdrawal(commit, *paths, **options):
@@ -1612,8 +1640,7 @@ class GlobalRetirementTests(unittest.TestCase):
                     code = onboard.main()
                 self.assertEqual(code, 3, output.getvalue())
                 self.assertEqual(self.config.read_bytes(), raw)
-                self.assertTrue(os.path.samestat(identity, target.lstat()))
-                self.assertEqual(worker.read_bytes(), b"// preserve this operator file\n")
+                skill_preserved()
 
     def test_withdrawn_link_checks_dependencies_of_recognized_registrations(self):
         from onboard_contracts import ContractError

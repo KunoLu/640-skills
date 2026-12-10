@@ -74,6 +74,7 @@ _HOST_SHUTDOWN = 10.0
 _HOST_LOAD_EVIDENCE_SCOPE = "isolated-host/selected-projection"
 _LIVE_RELOAD = {"status": "unverified", "reason": "original-domain-not-authorized"}
 _REMOVED_EXECUTABLES = frozenset({"graft", "sbtd-graft", Path(LEGACY_LAUNCHER_RELATIVE).name})
+_RETIRED_PACKAGE = re.compile(r"@nanonets/graft(?:@[^/\s\\]+)?\Z")
 
 
 def validate_project(root: Path) -> dict[str, Any]:
@@ -131,11 +132,17 @@ def _removed_executable(value: str) -> bool:
 
 
 def _graft_package(value: str) -> bool:
-    return value.casefold().split("@", 2)[:2] == ["", "nanonets/graft"]
+    return _RETIRED_PACKAGE.fullmatch(value.casefold()) is not None
 
 
-def _removed_operand(value: str | None) -> bool:
-    return value is None or _removed_executable(value) or _graft_package(value)
+def _removed_operand(operand: object) -> bool:
+    # _operand_path keeps the registry str subclass. Basename would treat
+    # any scoped name ending in /graft as the retired executable.
+    retirement = _retirement()
+    path = retirement._operand_path(operand, for_probe=True)
+    if isinstance(path, retirement._RegistryOperand):
+        return _graft_package(path)
+    return path is None or _removed_executable(path) or _graft_package(path)
 
 
 def _argv_invokes_removed_runtime(argv: Sequence[str], *, omp_environ: Mapping[str, str] | None = None) -> bool:
@@ -144,7 +151,7 @@ def _argv_invokes_removed_runtime(argv: Sequence[str], *, omp_environ: Mapping[s
         retirement._launch_operands(argv) if omp_environ is None
         else retirement._omp_launch_operands(argv, omp_environ)
     )
-    return any(_removed_operand(retirement._operand_path(operand, for_probe=True)) for operand in operands)
+    return any(_removed_operand(operand) for operand in operands)
 
 
 class _JsonLines:
@@ -2117,7 +2124,7 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
             if row["role"] == "codex-hooks":
                 commands = retirement._hook_commands(retirement._json_document(raw))
                 if any(
-                    _removed_operand(retirement._operand_path(value, for_probe=True))
+                    _removed_operand(value)
                     for values in commands.values() for command in values
                     for value in retirement._shell_operands(command, cmd=os.name == "nt")
                 ):
