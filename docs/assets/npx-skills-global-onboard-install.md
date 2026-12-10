@@ -2,18 +2,18 @@
 
 本图只覆盖官方 `skills` CLI 的 bootstrap。它**不会**执行 `scripts/onboard.py`，也不会安装 Trellis、GitNexus、其余 bundled / external Skills、写入 AGENTS 或初始化项目。
 
-推荐命令：
+正式版示例（Codex）：
 
 ```bash
 npx --yes skills@latest add \
-  KunoLu/640-skills@sbtd-workflow-onboard \
+  'KunoLu/640-skills#v2.1.0@sbtd-workflow-onboard' \
   --global \
-  --agent <唯一 Agent id> \
+  --agent codex \
   --yes \
   --copy
 ```
 
-本仓库示例使用 `--agent codex`。固定来源时使用已审阅的 v2 标签或提交，例如 `'KunoLu/640-skills#v2.2.0-rc.2@sbtd-workflow-onboard'`。不要用 v1 包执行 v2 初始化提示词。私有仓库用本机已认证的 `git+ssh://` source。
+全新测试预发布版时，将来源改为 `'KunoLu/640-skills#v2.2.0-rc.3@sbtd-workflow-onboard'`；这不改变 Latest 正式版。不要覆盖仍被现有 Graft 注册引用的 Skill，应先从独立副本按[退役说明](../../README.zh.md#graft-retirement)核对。不要用 v1 包执行 v2 初始化提示词。私有仓库用本机已认证的 `git+ssh://` source。
 
 实际安装路径**不能预先写死**。用 `npx skills list --global --agent <id>` 和宿主发现结果确认真实路径，再调用已安装的 Skill。
 

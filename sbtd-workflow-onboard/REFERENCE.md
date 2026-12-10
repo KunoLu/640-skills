@@ -36,11 +36,11 @@ AGENTS files are backed up before overwrite. On `reset`, bundled Skill targets a
 
 ## Official Skills CLI Bootstrap
 
-Install only the self-contained Onboard Skill from the public repository:
+For a fresh installation of this prerelease, select its tag explicitly. If an existing registration still uses the installed launcher, keep that installation and follow [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment) from a separate reviewed copy first.
 
 ```bash
 npx --yes skills@latest add \
-  https://github.com/KunoLu/640-skills \
+  'KunoLu/640-skills#v2.2.0-rc.3' \
   --skill sbtd-workflow-onboard \
   --global \
   --agent codex \
@@ -118,7 +118,7 @@ Normal onboarding:
 4. Runs the setup preflight and displays the selected domain's retirement plan **before** repairing the Agent CLI or npm. The plan grants no removal rights. An unsafe retirement or overlapping target stops setup before those repairs.
 5. Checks the generic MCP write scope and global tools, then repairs the selected CLI or runtime if needed. Project-only setup skips these global operations. Ordinary `init` does not retire registrations.
 6. Preserves the existing optional RTK, caveman, Java, and Maestro decisions.
-7. For `init`, installs only missing or invalid required external Skills globally. For `reset`, force-reinstalls every required external Skill from the current stable snapshot.
+7. `init` installs missing required external Skills and repairs invalid copies only when the selected registrations no longer need executables in the directory. A recognized historical primary already missing from the original does not itself prevent repair; other executable dependencies still count. `reset` force-reinstalls required external Skills from the current stable snapshot only after its own replacement gates pass.
 8. Optionally configures selected generic user/global MCP servers. Ordinary `init` does not retire host entries. `reset` retires a proven entry only when the displayed digest, `--yes`, and an existing private `--retirement-backup-root` are all present. See [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment).
 9. Checks project-only Playwright and React Bits conditions for every root.
 10. Writes global AGENTS with backup-then-overwrite. For `init`, copies missing or invalid bundled Skills and skips valid Skill shells. For `reset`, overwrites every bundled Skill without backup.
@@ -433,7 +433,7 @@ Unconfirmed `promote` / `archive` calls return read-only transfer previews. Othe
 - Other logical `task.md` records inside a task directory must each be authorized via `include_tasks`; path nesting is not ownership.
 - Unknown or conflicting blocked history requires an explicit user phase choice; no ingress is fabricated and a blocked task never returns directly to done.
 - Retries reconcile against recorded state and events instead of appending duplicate completion or release events.
-- Windows support, host routing and legacy migration remain later stages; on-demand identity creation is covered by the P1-19 section below. Full validation, real-host proof and release are not claimed here.
+- This task-state library does not itself perform host routing, identity creation or legacy migration. See the separate P1-18/P1-19 and migration sections for those operations; a task-state check is not release or real-host proof.
 
 ## Routing and Handoff Helpers (P1-18)
 

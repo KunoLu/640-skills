@@ -57,8 +57,8 @@ flowchart TD
 
 | 对象 | 项目从未初始化 | 项目已有文件后再跑 |
 |---|---|---|
-| 用户级配置与全局工具 | 不安装、不写入；适用时只读检查已有 runtime | 不写用户级 MCP 或 hooks |
-| Agent `--platform` | 仅平台上下文，不调用或安装 Agent CLI | 同样无全局操作 |
+| 用户级配置与全局工具 | 默认不写；不安装全局工具。仅显式传入 `--language-tooling` 才可写已展示的 `~/.omp/agent/config.yml`、`lsp.yml` 配置项 | 同一独立确认规则；不写用户级 MCP 或 hooks |
+| Agent `--platform` | 仅平台上下文，不调用或安装 Agent CLI | 平台选择本身不授权用户级配置写入 |
 | 项目 `AGENTS.md` | Q4 同意才复制 | Q4 同意则备份后覆盖 |
 | `.gitignore` | 追加缺行 | 行齐全则 skip |
 | 历史项目目录 | 不构建、不删除 | 目录存在不证明宿主已接线；退役见 README 的退役说明 |
