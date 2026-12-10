@@ -3441,6 +3441,7 @@ def _watch(
     codex_cwds: Sequence[str] = (), replacement_roots: Sequence[Path] = (),
     codex_environ: Mapping[str, str] | None = None,
     observe_named: bool = False,
+    absent_repair_primary: str | None = None,
     mcp_slot: str | None = None, mcp_case_insensitive: bool = False,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str | None]]]:
     """Separate producer shapes from dependency observations; keep unknowns alongside path hits."""
@@ -3455,9 +3456,14 @@ def _watch(
             pointed.append((entry, launcher))
 
     def record_recognized(entry: str, launcher: str, executables: Sequence[str]) -> None:
-        recognized.append((entry, launcher))
-        # An unretired registration can also depend on an interpreter or CLI entry in the tree.
-        if replacement_roots and not _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots):
+        if launcher != absent_repair_primary:
+            recognized.append((entry, launcher))
+        # Even if init cannot withdraw the already absent *primary* entry,
+        # inspect every other executable role before accepting the repair.
+        if replacement_roots and (
+            launcher == absent_repair_primary
+            or not _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
+        ):
             for path in executables:
                 if _in_replacement(path, _launcher_paths(path), replacement_roots):
                     pointed.append((entry, path))
@@ -3667,8 +3673,7 @@ def _safe_retired(
     original: bytes, live: bytes, role: str, keys: Sequence[str], retiring: set[str],
     *, replacement: Any = None, replacement_roots: Sequence[Path] = (), codex_cwds: Sequence[str] = (),
 ) -> bytes | None:
-    watch_context = {"replacement_roots": replacement_roots, "codex_cwds": codex_cwds}
-    recognized_live, pointed_live = _watch(live, role, retiring, **watch_context)
+    recognized_live, pointed_live = _watch(live, role, retiring, replacement_roots=replacement_roots, codex_cwds=codex_cwds)
     live_entries = set(recognized_live)
     # Replay cannot introduce an unresolved path. Existing siblings are
     # checked against selected home context by inspection, not stored here.
@@ -3679,7 +3684,7 @@ def _safe_retired(
     def safe(rendered: bytes) -> bool:
         if foreign_hooks is not None and not _same_value(foreign_hooks, _foreign_hook_slots(rendered, hook_keys)):
             return False
-        recognized, pointed = _watch(rendered, role, retiring, **watch_context)
+        recognized, pointed = _watch(rendered, role, retiring, replacement_roots=replacement_roots, codex_cwds=codex_cwds)
         return not (any(launcher is not None or entry not in unresolved_live for entry, launcher in pointed)
                     or set(recognized) - live_entries or any(
             entry in keys or _points_at_retiring(launcher, retiring, replacement_roots=replacement_roots)
@@ -3788,6 +3793,7 @@ def _classify_file(
     codex_environ: Mapping[str, str] | None = None,
     replacement_roots: Sequence[Path] = (),
     live_replacement: bool = False,
+    absent_repair_primary: str | None = None,
 ) -> list[dict[str, Any]]:
     mode = _mode(path)
     live = {"type": "file", "checksum": _sha(raw)}
@@ -3810,7 +3816,9 @@ def _classify_file(
         else:
             proof = {"conflict": True}
     single_write = not (proof and proof.get("producer_originals"))
-    if role == "codex-hooks":
+    if absent_repair_primary is not None:
+        attributed = None  # This init-only observation never consumes ownership evidence.
+    elif role == "codex-hooks":
         attributed = _attribute_hooks(original, raw, single_write=single_write)
     elif role == "agents-fence":
         fence = _retire_fence(original, raw, require_change=True)
@@ -3861,6 +3869,7 @@ def _classify_file(
         raw, role, retiring, observation=observation, codex_cwds=codex_cwds, replacement_roots=replacement_roots,
         codex_environ=codex_environ,
         observe_named=not (retiring or replacement_roots),
+        absent_repair_primary=absent_repair_primary,
     )
     shown = {entry: launcher for entry, launcher in recognized_live}
     shown.update({entry: launcher for entry, launcher in pointed})
@@ -4016,12 +4025,22 @@ def inspect_retirement(
     evidence: Sequence[Mapping[str, Any]] = (),
     allow_unavailable_toml: bool = False,
     launcher_was_live: bool = False,
+    init_repair_original: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only report. A missing file is absent; a link is not.
 
     A withdrawal may carry forward risk observed before the launcher moved.
     """
     parsed = _selections(selections)
+    absent_repair_primary = None
+    if init_repair_original is not None:
+        roots = parsed["replacement_roots"]
+        if evidence or parsed["vault"] or parsed["projects"] or parsed["retiring_launchers"] or len(roots) != 1:
+            _fail("invalid-argument", "an init dependency check cannot authorize retirement")
+        primary = str(Path(roots[0]) / LEGACY_LAUNCHER_RELATIVE)
+        original = str(init_repair_original / LEGACY_LAUNCHER_RELATIVE)
+        if _presence(primary) == "absent" and (original == primary or _presence(original) == "absent"):
+            absent_repair_primary = primary
     if not any(parsed[key] for key in ("configs", "projects", "retiring_launchers", "replacement_roots")) and not evidence:
         return _blank()
     vault = parsed["vault"]
@@ -4054,6 +4073,7 @@ def inspect_retirement(
                 codex_cwds=config["codex_cwds"], replacement_roots=replacement_roots,
                 codex_environ=parsed["codex_environ"],
                 live_replacement=live_replacement, vault=vault,
+                absent_repair_primary=absent_repair_primary,
             ))
         except ContractError as error:
             if (

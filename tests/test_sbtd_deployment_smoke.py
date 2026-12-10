@@ -447,6 +447,7 @@ class DeploymentSmokeTests(unittest.TestCase):
 
     def test_failed_scratch_cleanup_does_not_sign_a_pass(self):
         import shutil
+        from tests.retirement_fixture import retirement_fixture_root
 
         stdout_secret = "STDOUT-SECRET-7c1e"
         fault_secret = "FAULT-SECRET-91ab"
@@ -463,10 +464,10 @@ class DeploymentSmokeTests(unittest.TestCase):
 
         def run_case(child, *, cleanup, replace=False):
             with tempfile.TemporaryDirectory() as raw:
-                base = Path(raw).resolve()
+                base = retirement_fixture_root(raw)
                 project = base / "project"
                 project.mkdir()
-                evidence = _private(base / "evidence")
+                evidence = require_private_directory(base / "evidence", create=True)
                 home = _private(base / "home")
                 command = onboard_cli_smoke_command(project)
                 seen = []
@@ -499,6 +500,7 @@ class DeploymentSmokeTests(unittest.TestCase):
                     with self.assertRaises(ContractError) as caught:
                         run_project_smoke(project, evidence)
                 error = caught.exception
+                self.assertTrue(seen, error.message)  # A preflight refusal isn't disposal evidence.
                 self.assertEqual(error.exit_code, 5)
                 self.assertIsNone(error.__cause__)
                 self.assertNotIn(stdout_secret, error.message)

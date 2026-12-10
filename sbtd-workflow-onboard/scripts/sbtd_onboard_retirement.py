@@ -416,7 +416,7 @@ def _onboard_retirement_view(
 
 def _reject_selected_registration_dependencies(
     target: Path, original: Path, selections, home: Path, environ, launchers, live_launcher,
-    held: Path | None, link,
+    held: Path | None, link, *, init_repair: bool = False,
 ) -> None:
     from sbtd_cleanup_legacy import _retirement
 
@@ -437,7 +437,7 @@ def _reject_selected_registration_dependencies(
         **_launch_context(host, home, environ),
     }, launcher_was_live=held is not None and (
         live_launcher or link is not None and module._presence(str(held / LEGACY_LAUNCHER_RELATIVE)) != "absent"
-    ))
+    ), **({"init_repair_original": original} if init_repair else {}))
     if report["status"] == "blocked":
         if report["errors"] and all(error["code"] == "launch-entry-unproven" for error in report["errors"]):
             raise ContractError("launcher-dependency", "a selected registration's execution dependency is unproven")
@@ -447,7 +447,7 @@ def _reject_selected_registration_dependencies(
         module._points_at_retiring(item["launcher"]["path"], set(), replacement_roots=roots)
         for item in report["items"]
     ):
-        raise ContractError("launcher-dependency", "a selected registration depends on an executable in this Skill; update the registration and preview reset again")
+        raise ContractError("launcher-dependency", "a selected registration depends on an executable in this Skill; update the registration and preview again")
 
 
 def require_reset_launcher_dependencies_clear(
@@ -523,7 +523,7 @@ def require_selected_execution_dependencies_clear(
         if configs:
             _reject_selected_registration_dependencies(
                 target, original, {"host": host, "configs": configs, "projects": projects},
-                home, environ, (), False, held, None,
+                home, environ, (), False, held, None, init_repair=True,
             )
         if linked:
             raise ContractError("launcher-dependency", "a selected Codex configuration is linked and was not read")

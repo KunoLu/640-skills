@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-10T16:14:43.012317+08:00"
+updated_at: "2026-12-10T17:08:56.877534+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -675,3 +675,5 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-10T15:42:28.186689+08:00 | blocked | checking | OMP：收到 be441e4 内审七项返修授权，恢复同分支工作。 | PR #234 在 be441e4，上一轮同 SHA CI 15/15；当前审查退回，未授权合并。 |
 | 2026-12-10T15:42:52.212021+08:00 | checking | in-progress | OMP：按七项独立验收修复，覆盖 init、宿主核验、shell、Windows 原件和 smoke。 | 冻结 be441e4 源码，复用隔离夹具，按项运行验收、保留失败证据并等待新提交三平台 CI。 |
 | 2026-12-10T16:14:43.012317+08:00 | in-progress | checking | OMP：be441e4 七项返修提交候选；按用户确认，本轮仅定向独立复核七项与直接调用方，不因提交变化重开全 PR 审查。等待同 SHA 三平台 CI，不合并。 | reports/final-seven-be441e4-nnVs4r7B：冻结基点七项均有失败对照。逐项验证后，final-acceptance.xml / .md：49 个方法、171 个子测试通过，2 个本机不适用（Windows 原件、大小写敏感卷）。init 专项还验证晚期注册归还原件、既有启动器保留原拒绝原因。Windows 保留引用及大小写敏感测试进入原生 CI。四份定向独立检查覆盖全部七项，未发现约定范围内新发布阻断。Ruff / 3.10 语法通过；ty 257→253，无新增。双语 README / 变更日志 / REFERENCE 已同步；版本监控工具、路径及门禁职责不变。 |
+| 2026-12-10T17:02:58.226837+08:00 | checking | in-progress | OMP：按约定的退出条件，只处理首轮候选 CI 报告的第 1、7 项回归；不重开全 PR 审查。 | 99918bc；CI 48502823677。两个 init plan 调用方对既已缺失的历史启动器误报本次撤回；Windows smoke 错误归类夹具在运行前被门禁拒绝。保留原失败报告。 |
+| 2026-12-10T17:08:56.877534+08:00 | in-progress | checking | OMP：第 1、7 项 CI 修正已定向复核；仅保留早已缺失的已识别主入口，其他执行依赖仍逐项核对。提交候选并等 CI，不合并。 | reports/final-seven-be441e4-nnVs4r7B/rc-post-edit.xml：56 项、199 子测试通过，2 项留给原生环境。首轮的 3 个失败方法定点全部通过。Windows smoke 现在要求子进程实际到达故障点；前轮 Windows 原件保留两个用例均原生通过。Ruff、Python 3.10 语法通过，ty 对已知基点无新增。 |

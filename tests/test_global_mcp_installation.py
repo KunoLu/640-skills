@@ -3284,6 +3284,31 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertEqual(view["targetsToRetire"], [])
                 self.assertEqual(config.read_bytes(), original)
 
+        # The old entry is still absent, but another executable in the same
+        # registration is inside the damaged Skill. This repair must refuse.
+        interpreter = self.launcher.parent / "python"
+        interpreter.write_bytes(b"inert registered interpreter\n")
+        for command, primary, node in (
+            (interpreter, self.launcher, self.root / "node"),
+            (self.launcher, self.root / "archive" / self.launcher.name, interpreter),
+        ):
+            with self.subTest(primary=primary, node=node):
+                config.write_bytes(released_codex_mcp_bytes(b"", {"sbtd-graft": {
+                    "command": str(command),
+                    "args": ["-E", "-s", str(primary), "mcp", "--node", str(node),
+                             "--entry", str(self.root / "cli.js")],
+                }}))
+                code, result = self.cli("plan", "--action", "init", *args)
+                self.assertEqual(code, 2, result)
+                self.assertIn("selected registration depends", result["skillWithdrawal"]["reason"])
+                self.assertEqual(interpreter.read_bytes(), b"inert registered interpreter\n")
+
+        config.write_bytes(original)
+        code, repaired = self.cli("init", "--yes", *args)
+        self.assertEqual(code, 0, repaired)
+        self.assertFalse(self.launcher.exists())
+        self.assertEqual(config.read_bytes(), original)
+
     def test_claude_check_and_plan_accept_nested_project_selection(self):
         self.launcher.unlink()
         parent = self.root / "project"
