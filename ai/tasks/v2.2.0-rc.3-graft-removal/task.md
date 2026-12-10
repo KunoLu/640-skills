@@ -7,7 +7,7 @@ mode_note: rc.3 PRD D11、D13；T2 main CI 通过后接续 T3。
 status: "checking"
 branch: feat/v2.2.0-rc.3-graft-removal
 created_at: '2026-11-27T18:51:31.622028+08:00'
-updated_at: "2026-12-10T11:24:21.472434+08:00"
+updated_at: "2026-12-10T12:17:30.875682+08:00"
 completed_at: null
 "blocked_reason": null
 ---
@@ -661,3 +661,7 @@ v2 恢复的目标是清理发生前的状态，不是更早的迁移 apply 状�
 | 2026-12-10T11:13:30.388346+08:00 | blocked | checking | OMP：用户授权修复 aabcbc9 最终内审 5 项，不合并。 | 子解释器未知入口、npm node-options、带名本地包、远程包无 cwd、退役包版本范围。 |
 | 2026-12-10T11:13:55.134109+08:00 | checking | in-progress | OMP：开始五项消费端回归与修复。 | 基于现有预览、撤回后重查、探针拒启场景；不执行用户注册。 |
 | 2026-12-10T11:24:21.472434+08:00 | in-progress | checking | OMP：aabcbc9 内审五项逐项修复并验证，推送 PR 候选并等待精确 SHA 的 CI；不合并。 | reports/launch-aabcbc9-vXF6vlAC/：前四项基线 14 个失败子用例；五项最终定点 5/7/7/5/6 个子用例通过。组合 27 项、242 个子测试通过，含三项 P1 的真实撤回归还。Linux、macOS、Windows 清单均包含六个关键方法。Ruff 和 Python 3.10 语法通过；两份生产文件 ty 与基线相同，102 条诊断。双语 README、CHANGELOG 及验收契约更新；监控范围未变。 |
+| 2026-12-10T11:55:09.963914+08:00 | checking | blocked | OMP：五项修复已推送且同 SHA CI 全绿；按用户要求暂不合并。 | 9953390540ead750950300ff0f36fe1356d696e7；https://github.com/KunoLu/640-skills/actions/runs/48464136956 首次运行 15/15 成功。PR #234 OPEN，autoMergeRequest=null。本地结果记录不另行推送。 |
+| 2026-12-10T12:02:19.361461+08:00 | blocked | checking | OMP：用户授权修复 9953390 最终内审五项；不合并。 | 直接 Node 未决入口、显式 env.NODE_OPTIONS、npm 生命周期、隐式本地目录包、GitHub 来源。 |
+| 2026-12-10T12:02:44.175526+08:00 | checking | in-progress | OMP：开始逐项核对并修复五项。 | 沿用普通 Skill 预览、撤回归还和探针拒启场景；不执行注册命令。 |
+| 2026-12-10T12:17:30.875682+08:00 | in-progress | checking | OMP：9953390 内审五项已逐项修复并验证；提交推送、等待同 SHA CI，暂不合并。 | reports/launch-9953390-s95CmMPR/：固定源码五项基线共 19 个失败子用例。最终定点 5/9/14/7/13 个子测试通过；组合 35 项、314 个子测试通过，含四项 P1 的撤回归还和探针环境路径保护。三平台清单均含七个关键用例；Ruff、Python 3.10 语法通过；两生产文件的 102 条 ty 诊断相对基线无新增。两份 README、变更日志及验收场景同步；版本监控契约不变。 |

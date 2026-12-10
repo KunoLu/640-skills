@@ -1184,6 +1184,8 @@ python scripts/onboard.py recovery --phase apply \
 | 普通 Skill 的执行入口 | Given 待替换 Skill 不含旧启动器；When npm 入口无法确定，或 Node 的本地文件 URL、npm 本地包指向该 Skill；Then 预览拒绝，撤回后才出现同一注册也须归还原件；普通尾随数据不阻断 |
 | workspace 与探针的包身份 | Given npm 在已知目录启动并选择 workspace；When 本地目录包与待替换树无交集；Then 不将包来源按 workspace 解析，无法确定的相对子入口仍阻断；探针只按完整 registry 包身份识别 `@nanonets/graft`，不误拦其他命名空间的同名包 |
 | npm 子入口与来源分类 | Given 普通 Skill 被 npm 子解释器、显式 `--node-options` 预加载或带包名的本地目录引用；When 预览或撤回后复查；Then 保留该 Skill，不能证明子入口时也不发布；远程 tarball 不需要本地 cwd，独立检查子命令；带空格的 registry 版本范围不改变探针判断的包身份 |
+| 直接 Node 与生命周期 | Given 直接 Node 入口、注册 `env.NODE_OPTIONS` 或 npm 生命周期依赖待替换 Skill，或其执行入口无法证明；When 预览或撤回后复查；Then 保留原件，不披露环境值，不执行注册脚本；非执行查询不因脚本数据阻断 |
+| 隐式本地包与 GitHub 来源 | Given `npx ./tool` 未封存调用 cwd 或有明确的目录依赖；When reset；Then 与相同 `file:` 来源使用同一保护；GitHub `owner/repo` 与 `github:owner/repo` 不要求本地 cwd，但继续核对子命令；`./owner/repo` 不按远程处理 |
 | 退役备份的独立核验 | Given 一项退役的原件缺失或漂移；When upgrade 只读核验；Then 将该项报告为阻断，继续观察无关资源，apply 和恢复的原件要求不变 |
 | 最终调和核对 | Given 最终扫描后前驱验证或清理回执已变化；When 调和发布证据；Then 锁内重新核对前驱，不发布成功回执 |
 | 项目保护写入范围 | Given 项目计划不需要新增保护；When 验证仅项目操作；Then 接受合法零写入，拒绝额外的 `.gitignore` 写入 |

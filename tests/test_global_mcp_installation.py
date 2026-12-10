@@ -1585,9 +1585,19 @@ class GlobalRetirementTests(unittest.TestCase):
         )
         outside_node_options = "--trace-warnings --require " + json.dumps(str(other))
 
-        def register(command, args):
-            raw = (f'[mcp_servers.selected]\ncommand = {json.dumps(command)}\n'
-                   f'args = {json.dumps(args)}\ncwd = {json.dumps(str(self.home))}\n').encode()
+        def register(command, args, env=None, cwd=...):
+            selected_cwd = str(self.home) if cwd is ... else cwd
+            lines = [
+                "[mcp_servers.selected]",
+                f"command = {json.dumps(command)}",
+                f"args = {json.dumps(args)}",
+            ]
+            if selected_cwd is not None:
+                lines.append(f"cwd = {json.dumps(selected_cwd)}")
+            if env:
+                lines.append("[mcp_servers.selected.env]")
+                lines.extend(f"{key} = {json.dumps(value)}" for key, value in env.items())
+            raw = ("\n".join(lines) + "\n").encode()
             self.config.write_bytes(raw)
             return raw
 
@@ -1597,7 +1607,7 @@ class GlobalRetirementTests(unittest.TestCase):
             self.assertEqual(module.read_bytes(), preserved)
 
         harmless = ("npx", ["node", str(other), str(worker)])
-        for case, command, args in (
+        for row in (
             ("existing-outside-script", *harmless),
             ("existing-outside-import", "node", ["--import", other.as_uri(), str(other), module.as_uri()]),
             ("existing-npm-delimiter", "npm", ["--no-audit", "exec", "--", "node", str(other), str(worker)]),
@@ -1607,16 +1617,23 @@ class GlobalRetirementTests(unittest.TestCase):
                 "--node-options", outside_node_options, "exec", "--", "node", "--no-warnings", str(other),
             ]),
             ("local-package-outside", "npx", [outside_package]),
+            ("registration-node-options-outside", "node", [str(other)], {
+                "env": {"NODE_OPTIONS": outside_node_options, "API_TOKEN": "outside-literal"},
+            }),
+            ("lifecycle-view-data", "npm", ["--script-shell", str(worker), "view", str(worker)]),
+            ("lifecycle-list-data", "npm", ["list", str(worker)]),
+            ("implicit-package-with-cwd", "npx", ["./disjoint-package"]),
         ):
+            case, command, args = row[:3]
             with self.subTest(case=case, command=command, args=args, blocked=False):
-                raw = register(command, args)
+                raw = register(command, args, **(row[3] if len(row) == 4 else {}))
                 code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
                 self.assertEqual(code, 0, preview)
                 self.assertEqual(self.config.read_bytes(), raw)
                 skill_preserved()
 
         observed = onboard._ResetSkillCommit.require_observation_clear
-        for case, command, args in (
+        for row in (
             ("existing-direct-script", "npm", ["exec", "--", "node", str(worker), str(other)]),
             ("existing-shell", "npx", ["--shell", str(worker), "ordinary-tool"]),
             ("existing-workspace", "npm", ["exec", "--workspace=selected", "--", "node", "./worker.js"]),
@@ -1634,9 +1651,17 @@ class GlobalRetirementTests(unittest.TestCase):
                 "--node-options", skill_node_options, "exec", "--", "node", str(other),
             ]),
             ("named-file-package", "npx", [skill_package]),
+            ("registration-node-options-inside", "node", [str(other)], {
+                "env": {"NODE_OPTIONS": skill_node_options, "API_TOKEN": "inside-literal"},
+            }),
+            ("lifecycle-run-script-shell", "npm", ["--script-shell", str(worker), "run", "build"]),
+            ("direct-unknown-node-option", "node", ["--unmodeled-node-flag", str(other)]),
+            ("implicit-package-no-cwd", "npx", ["./disjoint-package"], {"cwd": None}),
+            ("implicit-dot-package-no-cwd", "npx", ["."], {"cwd": None}),
         ):
+            case, command, args = row[:3]
             with self.subTest(case=case, command=command, args=args):
-                raw = register(command, args)
+                raw = register(command, args, **(row[3] if len(row) == 4 else {}))
                 code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
                 self.assertEqual((code, preview["graftRetirement"]["blocked"]), (2, True))
                 self.assertEqual(self.config.read_bytes(), raw)

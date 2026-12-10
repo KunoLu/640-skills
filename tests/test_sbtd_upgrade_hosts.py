@@ -780,6 +780,65 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                         self.assertEqual(reason, "host-cli-unavailable")
             hooks.unlink()
 
+    def test_probe_checks_explicit_env_preload_before_spawn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            host = _codex_host(base, _runtime(base))
+            project = base / "project"
+            project.mkdir()
+            host["project_roots"] = [str(project)]
+            host["executable"] = str(base / "inert-host")
+            Path(host["executable"]).touch()
+            config = Path(host["config"])
+            config.parent.mkdir(parents=True)
+            retired = str(base / "node_modules/@nanonets/graft/dist/cli.js")
+            ordinary = str(base / "other.js")
+            secret = "sbtd-env-preload-secret"
+            removed = "--require " + json.dumps(retired)
+            disjoint = "--require " + json.dumps(ordinary)
+
+            def write(command, args, node_options, *, url=None, cwd=None):
+                lines = ["[mcp_servers.fixture]"]
+                if url:
+                    lines.append(f"url = {json.dumps(url)}")
+                    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    return
+                if cwd is not None:
+                    lines.append(f"cwd = {json.dumps(cwd)}")
+                lines.extend((
+                    f"command = {json.dumps(command)}",
+                    f"args = {json.dumps(args)}",
+                    "[mcp_servers.fixture.env]",
+                    f"NODE_OPTIONS = {json.dumps(node_options)}",
+                    f"API_TOKEN = {json.dumps(secret)}",
+                ))
+                config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            cases = (
+                ("removed", "node", removed, None, None, True),
+                ("disjoint", "node", disjoint, None, None, False),
+                ("relative-removed", "node", "--require ./cli.js", None, str(Path(retired).parent), True),
+                ("relative-disjoint", "node", "--require ./cli.js", None, str(project), False),
+                ("relative-unbased", "node", "--require ./cli.js", None, None, True),
+                ("remote", "", "", "https://example.invalid/mcp", None, False),
+                ("noop-echo", "echo", removed, None, None, False),
+                ("non-node", "fixture-tool", removed, None, None, False),
+            )
+            for label, command, node_options, url, cwd, refuse in cases:
+                with self.subTest(label=label):
+                    write(command, [ordinary], node_options, url=url, cwd=cwd)
+                    with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
+                        report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                    reason = report["hosts"][0]["host"]["checks"]["host_load"]["reason"]
+                    self.assertNotIn(secret, json.dumps(report))
+                    if refuse:
+                        spawn.assert_not_called()
+                        self.assertEqual(reason, "unsafe-registered-server")
+                    else:
+                        self.assertEqual(spawn.call_args.args[0][0], host["executable"])
+                        self.assertEqual(reason, "host-cli-unavailable")
+
+
     def test_probe_refuses_quoted_scoped_range_and_allows_same_basename(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()

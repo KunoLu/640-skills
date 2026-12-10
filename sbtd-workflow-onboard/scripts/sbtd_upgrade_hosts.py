@@ -136,7 +136,7 @@ def _graft_package(value: str) -> bool:
     return _RETIRED_PACKAGE.fullmatch(value.casefold()) is not None
 
 
-def _removed_operand(operand: object) -> bool:
+def _removed_operand(operand: object, *, cwd: str | None = None) -> bool:
     # _operand_path keeps the registry str subclass. Basename would treat
     # any scoped name ending in /graft as the retired executable.
     # A typed registry operand is the canonical namespace+name. npm syntax
@@ -145,16 +145,24 @@ def _removed_operand(operand: object) -> bool:
     path = retirement._operand_path(operand, for_probe=True)
     if isinstance(path, retirement._RegistryOperand):
         return path.casefold() == _RETIRED_REGISTRY_NAME
+    if isinstance(path, retirement._EnvironmentPreload) and not Path(path).is_absolute():
+        # Do not resolve the registered process's preload against the verifier's cwd.
+        if cwd is None or not Path(cwd).is_absolute():
+            return True
+        path = os.path.normpath(os.path.join(cwd, path))
     return path is None or _removed_executable(path) or _graft_package(path)
 
 
-def _argv_invokes_removed_runtime(argv: Sequence[str], *, omp_environ: Mapping[str, str] | None = None) -> bool:
+def _argv_invokes_removed_runtime(
+    argv: Sequence[str], *, omp_environ: Mapping[str, str] | None = None, server_env: Any = None,
+    cwd: str | None = None,
+) -> bool:
     retirement = _retirement()
     operands = (
-        retirement._launch_operands(argv) if omp_environ is None
-        else retirement._omp_launch_operands(argv, omp_environ)
+        retirement._launch_operands(argv, server_env=server_env) if omp_environ is None
+        else retirement._omp_launch_operands(argv, omp_environ, server_env=server_env)
     )
-    return any(_removed_operand(operand) for operand in operands)
+    return any(_removed_operand(operand, cwd=cwd) for operand in operands)
 
 
 class _JsonLines:
@@ -2073,8 +2081,11 @@ def _registration_launches_removed_runtime(
         command, args = entry.get("command", ""), entry.get("args", [])
         if not isinstance(command, str) or not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
             return True
+        # Some inherited providers ignore entry.cwd. Only use it for native Codex.
+        cwd = entry.get("cwd") if not omp_json and not inherited_codex else None
         if retirement._mcp_launcher(name, entry, omp=omp_json) or _argv_invokes_removed_runtime(
-            (command, *args), omp_environ=omp_environ,
+            (command, *args), omp_environ=omp_environ, server_env=entry.get("env"),
+            cwd=cwd if isinstance(cwd, str) else None,
         ):
             return True
     return False

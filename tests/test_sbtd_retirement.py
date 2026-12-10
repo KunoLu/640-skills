@@ -3726,17 +3726,129 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("npx", ["--yes", "true", script], False),  # npx inserts -- before the first positional.
         ])
 
-    def _assert_package_dependencies(self, cases, *, ordinary_root=None, with_cwd=True):
+    def test_direct_node_unknown_execution_protects_ordinary_skill(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        inside = str(root / "worker.js")
+        outside = str(self.home / "app.js")
+        self._assert_package_dependencies([
+            ("node", ["--unknown-execution", outside], True),
+            ("node", ["--no-deprecation", inside], True),
+            ("node", ["--no-deprecation", outside, inside], False),
+            ("node", ["--trace-warnings", outside], False),
+            ("node", ["--trace-warnings", inside], True),
+        ], ordinary_root=root)
+
+    def test_registration_env_node_options_are_load_dependencies(self):
+        root = self.home / "local modules"
+        root.mkdir()
+        inside = (root / "private-preload-canary.js").as_posix()
+        outside = (self.home / "app.js").as_posix()
+        entry = str(self.home / "entry.js")
+        self._assert_package_dependencies([
+            ("node", [entry], True),
+            ("npm", ["view", "fixture-tool"], True),
+            ("env", ["node", entry], True),
+            ("env", ["-i", "node", entry], False),
+        ], ordinary_root=root, env={"NODE_OPTIONS": '--require "' + inside + '"'})
+        self._assert_package_dependencies([
+            ("node", [entry], False),
+            ("npm", ["list"], False),
+        ], ordinary_root=root, env={"NODE_OPTIONS": "--require=" + outside})
+        self._assert_package_dependencies([
+            ("node", [entry], True),
+        ], ordinary_root=root, env={"NODE_OPTIONS": '--require "unfinished'})
+        if os.name == "posix":
+            self._assert_package_dependencies([
+                ("sh", ["-c", 'NODE_OPTIONS= node app.js; node app.js'], True),
+                ("sh", ["-c", 'NODE_OPTIONS= node app.js'], False),
+            ], ordinary_root=root, env={"NODE_OPTIONS": '--require "' + inside + '"'})
+
+    def test_npm_lifecycle_preserves_shell_preloads_and_opaque_script(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        shell = str(root / "run.sh")
+        preload = (root / "preload.js").as_posix()
+        outside_shell = str(self.home / "safe-shell")
+        outside_preload = (self.home / "app.js").as_posix()
+        self._assert_package_dependencies([
+            ("npm", ["run", "build"], True),
+            ("npm", ["start"], True),
+            ("npm", ["test"], True),
+            ("npm", ["--script-shell", shell, "run", "build"], True),
+            ("npm", ["--node-options=--require=" + preload, "start"], True),
+            ("npm", ["--script-shell", outside_shell, "test"], True),
+            ("npm", ["--node-options=--require=" + outside_preload, "run", "lint"], True),
+            ("npm", ["view", "fixture-tool"], False),
+            ("npm", ["--script-shell", shell, "run"], False),
+            ("npm", ["run-script", "--json"], False),
+            ("npm", ["list"], False),
+            ("npm", ["ls"], False),
+            ("npm", ["--script-shell", shell, "view", "fixture-tool"], False),
+            ("npm", ["--node-options=--require=" + preload, "list"], False),
+        ], ordinary_root=root)
+
+    def test_implicit_npx_directory_needs_proven_invocation_cwd(self):
+        root = self.home / "local-tool"
+        root.mkdir()
+        self._assert_package_dependencies([
+            ("npx", ["./local-tool"], True),
+            ("npx", ["."], True),
+        ], ordinary_root=root, with_cwd=False)
+        self._assert_package_dependencies([
+            ("npx", ["."], True),
+            ("npx", ["./local-tool"], True),
+        ], ordinary_root=root, cwd=root)
+        self._assert_package_dependencies([
+            ("npx", ["."], False),
+            ("npx", ["./other-tool"], False),
+            ("npx", ["./local-tool"], True),
+        ], ordinary_root=root, cwd=self.home)
+
+    def test_github_shorthand_is_remote_and_dot_slash_is_local(self):
+        root = self.home / "owner" / "repo"
+        root.mkdir(parents=True)
+        inside = str(root / "worker.js")
+        outside = str(self.home / "app.js")
+        self._assert_package_dependencies([
+            ("npx", ["owner/repo"], False),
+            ("npx", ["github:owner/repo"], False),
+            ("npm", ["exec", "--package=github:owner/repo", "--", "node", outside], False),
+            ("npm", ["exec", "--package=owner/repo", "--", "node", inside], True),
+            ("npx", ["--package", "github:owner/repo", "node", "./worker.js"], True),
+            ("npx", ["./owner/repo"], True),
+        ], ordinary_root=root, with_cwd=False)
+        self._assert_package_dependencies([
+            ("npx", ["./owner/repo"], True),
+            ("npx", ["owner/repo"], False),
+            ("npx", ["github:owner/repo"], False),
+            ("npm", ["exec", "--package=github:owner/repo", "--", "node", "./owner/repo/worker.js"], True),
+            ("npm", ["exec", "--package=owner/repo", "--", "node", "./app.js"], False),
+        ], ordinary_root=root, cwd=self.home)
+        elsewhere = self.home / "elsewhere"
+        elsewhere.mkdir()
+        self._assert_package_dependencies([
+            ("npx", ["./owner/repo"], False),
+            ("npm", ["exec", "--package=github:owner/repo", "--", "node", inside], True),
+        ], ordinary_root=root, cwd=elsewhere)
+
+    def _assert_package_dependencies(self, cases, *, ordinary_root=None, with_cwd=True, cwd=None, env=None):
         config = self.home / "mcp.json"
         selections = self._select(config)
         if ordinary_root is not None:
             selections.update(retiring_launchers=[], replacement_roots=[str(ordinary_root)])
         for command, args, blocked in cases:
             with self.subTest(command=command, args=args):
-                raw = self._write(config, {"mcpServers": {"selected": {
-                    "command": command, "args": args, **({"cwd": str(self.home)} if with_cwd else {}),
-                }}})
-                view = render_candidates(inspect_retirement(selections=selections), purpose="reset")
+                entry = {"command": command, "args": args}
+                if with_cwd:
+                    entry["cwd"] = str(self.home if cwd is None else cwd)
+                if env is not None:
+                    entry["env"] = env
+                raw = self._write(config, {"mcpServers": {"selected": entry}})
+                report = inspect_retirement(selections=selections)
+                if env is not None:
+                    self.assertNotIn("private-preload-canary", json.dumps(report))
+                view = render_candidates(report, purpose="reset")
                 self.assertEqual(view["stop"], blocked)
                 self.assertFalse(view["candidates"])
                 self.assertEqual(config.read_bytes(), raw)
