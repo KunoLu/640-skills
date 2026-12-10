@@ -480,6 +480,8 @@ def require_reset_launcher_dependencies_clear(
         live_launcher or link is not None and module._presence(str(held / LEGACY_LAUNCHER_RELATIVE)) != "absent"
     ))
     if report["status"] == "blocked":
+        if report["errors"] and all(error["code"] == "launch-entry-unproven" for error in report["errors"]):
+            raise ContractError("launcher-dependency", "a selected registration's execution dependency is unproven")
         raise ContractError("scope-conflict", "selected registrations cannot be inspected safely")
     if any(
         item["at_risk"] if item["launcher"] is None else
@@ -622,7 +624,9 @@ def preview(
         if action in {"init", "reset"} and not include_rules and selected_projects:
             selections["observation_roots"] = list(map(str, selected_projects))
         if withdrawing:
-            selections["replacement_roots"] = sorted(map(str, directories))
+            # A fresh install has no original to withdraw. All destinations still
+            # participate in the overlap, sealed-state and create-only guards.
+            selections["replacement_roots"] = [str(target) for target in directories if _lstat(target) is not None]
         destructive_setup = watch_installation and (host == "omp" or "omp" in selected_domains) and any(
             _lstat(target) is not None for target in (*directories, *(operations[i].target for i in write_targets))
         )

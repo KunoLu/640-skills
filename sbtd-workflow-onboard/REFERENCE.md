@@ -1186,6 +1186,8 @@ python scripts/onboard.py recovery --phase apply \
 | npm 子入口与来源分类 | Given 普通 Skill 被 npm 子解释器、显式 `--node-options` 预加载或带包名的本地目录引用；When 预览或撤回后复查；Then 保留该 Skill，不能证明子入口时也不发布；远程 tarball 不需要本地 cwd，独立检查子命令；带空格的 registry 版本范围不改变探针判断的包身份 |
 | 直接 Node 与生命周期 | Given 直接 Node 入口、注册 `env.NODE_OPTIONS` 或 npm 生命周期依赖待替换 Skill，或其执行入口无法证明；When 预览或撤回后复查；Then 保留原件，不披露环境值，不执行注册脚本；非执行查询不因脚本数据阻断 |
 | 隐式本地包与 GitHub 来源 | Given `npx ./tool` 未封存调用 cwd 或有明确的目录依赖；When reset；Then 与相同 `file:` 来源使用同一保护；GitHub `owner/repo` 与 `github:owner/repo` 不要求本地 cwd，但继续核对子命令；`./owner/repo` 不按远程处理 |
+| 不透明的 Node 启动依赖 | Given 注册使用裸模块预加载、Node 环境文件、后续命令继承的 `NODE_OPTIONS` 或未展开的 OMP 执行路径；When 预览或撤回后复查；Then 无法证明无关就保留原件，不读取 dotenv、不披露选项内容，不把尾随数据当作入口 |
+| 安装生命周期与探针 cwd | Given npm 安装可能执行脚本，或宿主通过 argv／环境指定相对执行路径；When reset 或探针检查；Then 区分脚本执行与只读查询，按实际提供方的有效 cwd 比对两种路径，不能证明基准目录时不使用验证器的 cwd |
 | 退役备份的独立核验 | Given 一项退役的原件缺失或漂移；When upgrade 只读核验；Then 将该项报告为阻断，继续观察无关资源，apply 和恢复的原件要求不变 |
 | 最终调和核对 | Given 最终扫描后前驱验证或清理回执已变化；When 调和发布证据；Then 锁内重新核对前驱，不发布成功回执 |
 | 项目保护写入范围 | Given 项目计划不需要新增保护；When 验证仅项目操作；Then 接受合法零写入，拒绝额外的 `.gitignore` 写入 |

@@ -113,6 +113,7 @@ rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`�
 预览与发布使用同一规则：所选注册实际执行的程序、脚本或加载器位于待替换目录时，拒绝替换。普通数据参数仅位于该目录内不构成依赖。请调整注册或排除该替换，再重新预览。
 对于 npm/npx 注册，指定的脚本 shell、子解释器的入口和预加载文件都属于执行依赖。Bun 入口按实际 `--cwd` 解析。相对入口依赖无法确认的 workspace 目录时，改用绝对入口并重新预览；检查不会运行包管理器来发现 workspace。
 直接 Node 入口、子解释器入口或包生命周期脚本无法确定时，reset 保留 Skill。检查会识别注册中显式 `env.NODE_OPTIONS` 和 npm `--node-options` 的预加载，不读取 dotenv 或操作人的环境。无事件名的 `npm run` 只列出脚本；实际执行事件时，如需证明 Skill 无关，请将注册改为可直接核对的入口。
+Node 预加载包名无法静态定位时，可改用明确的文件路径。`--env-file` 和 `--env-file-if-exists` 可能配置启动行为，检查会保留 Skill，不打开文件。POSIX `export NODE_OPTIONS` 会影响后续命令；npm 安装生命周期不是只读查询。OMP 执行路径中的未决占位符也不按普通数据放行。
 隐式本地目录（`npx ./tool`）与带包名的本地来源（`name@file:…`）都按 npm 启动目录解析。HTTPS 压缩包和 GitHub 来源（`owner/repo` 或 `github:owner/repo`）不需要本地 cwd；`./owner/repo` 仍是本地路径。Node ESM 预加载遵循文件 URL 转义；若 npm 版本对 `file:` 转义的解释不同，reset 保护两种可能指向的路径。
 
 退役先于 Skill 安装执行。即使后续安装失败，也要保留 `retirementResult` 及其指向的私有计划、回执和备份。

@@ -3832,7 +3832,140 @@ Set-Acl -LiteralPath $path -AclObject $acl
             ("npm", ["exec", "--package=github:owner/repo", "--", "node", inside], True),
         ], ordinary_root=root, cwd=elsewhere)
 
-    def _assert_package_dependencies(self, cases, *, ordinary_root=None, with_cwd=True, cwd=None, env=None):
+    def test_node_bare_module_preloads_are_unknown_like_options(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        inside = str(root / "preload.js")
+        outside = str(self.home / "app.js")
+        self._assert_package_dependencies([
+            ("node", ["-r", "bare-mod", outside], True),
+            ("node", ["-rbare-mod", outside], True),
+            ("node", ["--import", "bare-mod", outside], True),
+            ("node", ["--require=bare-mod", outside], True),
+            ("npm", ["exec", "--", "node", "-r", "bare-mod", outside], True),
+            ("npx", ["node", "--import", "bare-mod", outside], True),
+            ("node", ["-r", "node:fs", outside], False),
+            ("node", ["--import", "node:module", outside], False),
+            ("npm", ["exec", "--", "node", "--import", "node:fs", outside], False),
+            ("node", ["--require", outside, outside], False),
+            ("node", ["-r", inside, outside], True),
+            ("node", [outside, "--require", "bare-mod"], False),
+            ("node", ["--import", "./preload.js", outside], False),
+        ], ordinary_root=root)
+        self._assert_package_dependencies([
+            ("node", ["--import", "./preload.js", outside], True),
+        ], ordinary_root=root, cwd=root)
+        self._assert_package_dependencies([
+            ("node", [outside], True),
+            ("npm", ["exec", "--", "node", outside], True),
+        ], ordinary_root=root, env={"NODE_OPTIONS": "--require bare-mod"})
+        self._assert_package_dependencies([
+            ("node", [outside], False),
+            ("npx", ["node", outside], False),
+        ], ordinary_root=root, env={"NODE_OPTIONS": "--require node:fs --import " + outside})
+
+    def test_node_env_file_is_unopened_startup_input(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        outside = str(self.home / "app.js")
+        dotenv = self.home / "secret.env"
+        missing = self.home / "missing.env"
+        canary = "dotenv-secret-canary"
+        payload = f"NODE_OPTIONS=--require {canary}\n".encode()
+        dotenv.write_bytes(payload)
+        banned = {os.path.normcase(os.path.normpath(path)) for path in (dotenv, missing)}
+        real_open = os.open
+
+        def guarded(path, flags, *args, **kwargs):
+            if os.path.normcase(os.path.normpath(os.fspath(path))) in banned:
+                raise AssertionError("retirement must not read dotenv")
+            return real_open(path, flags, *args, **kwargs)
+
+        cases = [
+            ("node", ["--env-file", str(dotenv), outside], True),
+            ("node", ["--env-file-if-exists", str(dotenv), outside], True),
+            ("node", ["--env-file=" + str(dotenv), outside], True),
+            ("node", ["--env-file-if-exists=" + str(missing), outside], True),
+            ("node", [outside, "--env-file", str(dotenv)], False),
+        ]
+        with patch.object(os, "open", guarded):
+            self._assert_package_dependencies(cases, ordinary_root=root, hidden=(canary,))
+        self.assertEqual(dotenv.read_bytes(), payload)
+        self.assertFalse(missing.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell export")
+    def test_posix_export_node_options_persists_without_disclosure(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        canary = "private-preload-canary"
+        inside = '--require "' + (root / (canary + ".js")).as_posix() + '"'
+        outside = '--require "' + (self.home / "app.js").as_posix() + '"'
+        literal = "export NODE_OPTIONS=" + shlex.quote(inside)
+        disjoint = "NODE_OPTIONS=" + shlex.quote(outside)
+        node = "node " + shlex.quote((self.home / "app.js").as_posix())
+        self._assert_package_dependencies([
+            ("sh", ["-c", f"{literal}; {node}"], True),
+            ("sh", ["-c", f"export {disjoint} && {node}"], False),
+            ("sh", ["-c", f"condition && {literal}; {node}"], True),
+            ("sh", ["-c", f"{literal}; unset NODE_OPTIONS; {node}"], False),
+            ("sh", ["-c", f"{literal}; {disjoint} {node}"], False),
+            ("sh", ["-c", f"{literal}; {disjoint} {node}; {node}"], True),
+            ("sh", ["-c", "export UNRELATED=" + shlex.quote(inside) + "; " + node], False),
+            ("sh", ["-c", f'export NODE_OPTIONS="${canary}"; {node}'], True),
+            ("sh", ["-c", f"export NODE_OPTIONS; {node}"], True),
+        ], ordinary_root=root, hidden=(canary,))
+
+    def test_npm_install_commands_need_verified_script_suppression(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        shell = str(root / "run.sh")
+        preload = (root / "preload.js").as_posix()
+        outside_shell = str(self.home / "safe-shell")
+        outside_preload = (self.home / "app.js").as_posix()
+        self._assert_package_dependencies([
+            ("npm", ["ci"], True),
+            ("npm", ["install"], True),
+            ("npm", ["rebuild"], True),
+            ("npm", ["--ignore-scripts", "ci"], False),
+            ("npm", ["install", "--ignore-scripts"], False),
+            ("npm", ["rebuild", "--ignore-scripts=true"], False),
+            ("npm", ["ci", "--ignore-scripts=false"], True),
+            ("npm", ["--script-shell", shell, "ci"], True),
+            ("npm", ["--node-options=--require=" + preload, "install"], True),
+            ("npm", ["--ignore-scripts", "--script-shell", shell, "ci"], False),
+            ("npm", ["--ignore-scripts", "--node-options=--require=" + preload, "install"], False),
+            ("npm", ["--ignore-scripts", "--script-shell", outside_shell, "rebuild"], False),
+            ("npm", ["--ignore-scripts", "--node-options=--require=" + outside_preload, "ci"], False),
+            ("npm", ["install", "--ignore-scripts", "./ordinary-skill"], True),
+            ("npm", ["--ignore-scripts", "--unknown-option=x", "ci"], True),
+            ("npm", ["ci", "--ignore-scripts", "--no-ignore-scripts"], True),
+            ("npm", ["exec", "--", "node", outside_preload, "--ignore-scripts"], False),
+            ("npm", ["view", "fixture-tool"], False),
+            ("npm", ["list"], False),
+            ("npm", ["outdated"], False),
+            ("npm", ["--script-shell", shell, "view", "fixture-tool"], False),
+            ("npm", ["--node-options=--require=" + preload, "ping"], False),
+        ], ordinary_root=root)
+
+    def test_omp_unresolved_execution_paths_block_ordinary_replacement(self):
+        root = self.home / "ordinary-skill"
+        root.mkdir()
+        outside = str(self.home / "app.py")
+        absolute_bin = str(self.home / "${UNBOUND_BIN}")
+        absolute_script = str(self.home / "${UNBOUND_SCRIPT}.py")
+        self._assert_package_dependencies([
+            ("python", [absolute_bin, outside], True),
+            ("./${UNBOUND_BIN}", [outside], True),
+            (absolute_bin, [outside], True),
+            ("python", [absolute_script], True),
+            ("python", ["./${UNBOUND_SCRIPT}.py"], True),
+            ("node", [absolute_script, outside], True),
+            ("python", [outside, "${UNBOUND_DATA}"], False),
+            ("python", [outside, "./${UNBOUND_DATA}.txt"], False),
+        ], ordinary_root=root)
+
+
+    def _assert_package_dependencies(self, cases, *, ordinary_root=None, with_cwd=True, cwd=None, env=None, hidden=()):
         config = self.home / "mcp.json"
         selections = self._select(config)
         if ordinary_root is not None:
@@ -3846,8 +3979,11 @@ Set-Acl -LiteralPath $path -AclObject $acl
                     entry["env"] = env
                 raw = self._write(config, {"mcpServers": {"selected": entry}})
                 report = inspect_retirement(selections=selections)
+                rendered = json.dumps(report)
                 if env is not None:
-                    self.assertNotIn("private-preload-canary", json.dumps(report))
+                    self.assertNotIn("private-preload-canary", rendered)
+                for secret in hidden:
+                    self.assertNotIn(secret, rendered)
                 view = render_candidates(report, purpose="reset")
                 self.assertEqual(view["stop"], blocked)
                 self.assertFalse(view["candidates"])
@@ -3865,7 +4001,7 @@ Set-Acl -LiteralPath $path -AclObject $acl
         cases = [
             ("node-input-type-eval", "node", ["--input-type", "module", "-e", "0"], True, None),
             ("node-input-type-script", "node", ["--input-type=module", str(ordinary)], False, None),
-            ("node-env-file-is-data", "node", ["--env-file", str(self.launcher), str(ordinary)], False, None),
+            ("node-env-file-is-data", "node", ["--env-file", str(self.launcher), str(ordinary)], True, None),
             ("node-env-file-then-script", "node", ["--env-file", str(ordinary), str(self.launcher)], True, str(self.launcher)),
             ("node-conditions-data", "node", ["--conditions", "development", str(ordinary)], False, None),
             ("node-conditions-short-script", "node", ["-C", "development", str(self.launcher)], True, str(self.launcher)),

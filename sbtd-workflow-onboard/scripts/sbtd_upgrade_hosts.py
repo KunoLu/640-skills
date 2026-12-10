@@ -136,33 +136,26 @@ def _graft_package(value: str) -> bool:
     return _RETIRED_PACKAGE.fullmatch(value.casefold()) is not None
 
 
-def _removed_operand(operand: object, *, cwd: str | None = None) -> bool:
-    # _operand_path keeps the registry str subclass. Basename would treat
-    # any scoped name ending in /graft as the retired executable.
-    # A typed registry operand is the canonical namespace+name. npm syntax
-    # stays with the emitter; this probe does not parse a version or alias.
+def _removed_operand(operand: object, cwds: Sequence[str] = ()) -> bool:
     retirement = _retirement()
-    path = retirement._operand_path(operand, for_probe=True)
-    if isinstance(path, retirement._RegistryOperand):
+    path = retirement._operand_path(operand)
+    if path is None:
+        return True
+    if isinstance(operand, retirement._RegistryOperand):
         return path.casefold() == _RETIRED_REGISTRY_NAME
-    if isinstance(path, retirement._EnvironmentPreload) and not Path(path).is_absolute():
-        # Do not resolve the registered process's preload against the verifier's cwd.
-        if cwd is None or not Path(cwd).is_absolute():
+    if isinstance(operand, retirement._CwdRelativeOperand):
+        if not cwds:
             return True
-        path = os.path.normpath(os.path.join(cwd, path))
-    return path is None or _removed_executable(path) or _graft_package(path)
+        for base in cwds:
+            candidate = os.path.join(base, path)
+            if not retirement._absolute_launch_path(candidate) or _removed_executable(os.path.normpath(candidate)):
+                return True
+        return False
+    return _removed_executable(path) or _graft_package(path)
 
 
-def _argv_invokes_removed_runtime(
-    argv: Sequence[str], *, omp_environ: Mapping[str, str] | None = None, server_env: Any = None,
-    cwd: str | None = None,
-) -> bool:
-    retirement = _retirement()
-    operands = (
-        retirement._launch_operands(argv, server_env=server_env) if omp_environ is None
-        else retirement._omp_launch_operands(argv, omp_environ, server_env=server_env)
-    )
-    return any(_removed_operand(operand, cwd=cwd) for operand in operands)
+def _argv_invokes_removed_runtime(argv: Sequence[str]) -> bool:
+    return any(_removed_operand(operand) for operand in _retirement()._launch_operands(argv))
 
 
 class _JsonLines:
@@ -2057,6 +2050,7 @@ def _registration_launches_removed_runtime(
     cursor: bool = False,
     disabled: set[str] | frozenset[str] = frozenset(), forced: set[str] | frozenset[str] = frozenset(),
     extensions: set[str] | frozenset[str] = frozenset(), omp_environ: Mapping[str, str] | None = None,
+    observation: Mapping[str, Any],
 ) -> bool:
     retirement = _retirement()
     servers = retirement._servers(document, omp=omp_json)
@@ -2081,13 +2075,27 @@ def _registration_launches_removed_runtime(
         command, args = entry.get("command", ""), entry.get("args", [])
         if not isinstance(command, str) or not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
             return True
-        # Some inherited providers ignore entry.cwd. Only use it for native Codex.
-        cwd = entry.get("cwd") if not omp_json and not inherited_codex else None
-        if retirement._mcp_launcher(name, entry, omp=omp_json) or _argv_invokes_removed_runtime(
-            (command, *args), omp_environ=omp_environ, server_env=entry.get("env"),
-            cwd=cwd if isinstance(cwd, str) else None,
-        ):
+        if retirement._mcp_launcher(name, entry, omp=omp_json):
             return True
+        # Only a project-local source has an exhaustive set of session bases.
+        # A shared OMP file can have both native and inherited interpretations.
+        local = observation.get("project_local") is True
+        if omp_json or inherited_codex:
+            for key in ("omp_cwds", "omp_claude_cwds", "omp_cursor_cwds", "omp_gemini_cwds"):
+                if key not in observation:
+                    continue
+                operands, declared = retirement._omp_registration_launch(
+                    entry, omp_environ or {}, Path(observation["path"]).parent,
+                    inherited_codex=inherited_codex, ignore_cwd=key != "omp_cwds", wrapper_args=False,
+                )
+                bases = retirement._launch_cwds(observation[key] if local else (), declared, {})
+                if any(_removed_operand(op, bases) for op in operands):
+                    return True
+        else:
+            bases = retirement._launch_cwds(observation.get("codex_cwds", ()) if local else (), entry.get("cwd"), {})
+            operands = retirement._launch_operands([command, *args], server_env=entry.get("env"))
+            if any(_removed_operand(op, bases) for op in operands):
+                return True
     return False
 
 
@@ -2125,6 +2133,7 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
                     cursor=bool({"omp_cursor_cwds", "omp_gemini_cwds"} & row.keys())
                     and not {"omp_cwds", "omp_claude_cwds"} & row.keys(),
                     forced=forced, extensions=row["probe_disabled_extensions"], omp_environ=omp_environ,
+                    observation=row,
                 ):
                     return True
             return False
@@ -2138,12 +2147,12 @@ def _retained_server_would_launch(host: Mapping[str, Any]) -> bool:
             if row["role"] == "codex-hooks":
                 commands = retirement._hook_commands(retirement._json_document(raw))
                 if any(
-                    _removed_operand(value)
+                    _removed_operand(value, row.get("codex_cwds", ()) if row.get("project_local") else ())
                     for values in commands.values() for command in values
                     for value in retirement._shell_operands(command, cmd=os.name == "nt")
                 ):
                     return True
-            elif _registration_launches_removed_runtime(retirement._toml_document(raw), omp_json=False):
+            elif _registration_launches_removed_runtime(retirement._toml_document(raw), omp_json=False, observation=row):
                 return True
     except (ContractError, OSError):
         return True

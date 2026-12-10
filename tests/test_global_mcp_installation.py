@@ -1562,6 +1562,7 @@ class GlobalRetirementTests(unittest.TestCase):
 
     def test_reset_preview_and_cutover_refuse_hidden_skill_launch_operands(self):
         import onboard
+        import shlex
 
         self.launcher.unlink()  # An ordinary Skill must be protected too.
         target = self.skills / "sbtd-task"
@@ -1584,9 +1585,18 @@ class GlobalRetirementTests(unittest.TestCase):
             "--require " + json.dumps(str(worker)) + " --import " + json.dumps(module.as_uri())
         )
         outside_node_options = "--trace-warnings --require " + json.dumps(str(other))
+        env_file = self.home / "startup.env"
+        env_file.write_text("NODE_OPTIONS=--require " + str(worker) + "\n", encoding="utf-8")
+        omp_config = self.home / ".omp" / "agent" / "mcp.json"
 
-        def register(command, args, env=None, cwd=...):
+        def register(command, args, env=None, cwd=..., host="codex"):
             selected_cwd = str(self.home) if cwd is ... else cwd
+            if host == "omp":
+                entry = {"command": command, "args": args, "cwd": selected_cwd, "type": "stdio"}
+                raw = canonical_json_bytes({"mcpServers": {"selected": entry}})
+                omp_config.parent.mkdir(parents=True, exist_ok=True)
+                omp_config.write_bytes(raw)
+                return raw
             lines = [
                 "[mcp_servers.selected]",
                 f"command = {json.dumps(command)}",
@@ -1658,31 +1668,42 @@ class GlobalRetirementTests(unittest.TestCase):
             ("direct-unknown-node-option", "node", ["--unmodeled-node-flag", str(other)]),
             ("implicit-package-no-cwd", "npx", ["./disjoint-package"], {"cwd": None}),
             ("implicit-dot-package-no-cwd", "npx", ["."], {"cwd": None}),
+            ("bare-node-preload", "node", ["--require", "fixture-module", str(other)]),
+            ("node-env-file", "node", ["--env-file", str(env_file), str(other)]),
+            ("install-lifecycle", "npm", ["--script-shell", str(worker), "ci"]),
+            *([("exported-options", "sh", ["-c", "export NODE_OPTIONS=" + shlex.quote(skill_node_options)
+                                          + "; node " + shlex.quote(str(other))])] if os.name == "posix" else []),
+            ("omp-interpolated-script", "node", [str(target.parent / "${NOT_A_HOME}" / "worker.js")], {"host": "omp"}),
         ):
             case, command, args = row[:3]
             with self.subTest(case=case, command=command, args=args):
-                raw = register(command, args, **(row[3] if len(row) == 4 else {}))
-                code, preview = self.cli("plan", "--action", "reset", "--platform", "codex")
+                options = row[3] if len(row) == 4 else {}
+                host = options.get("host", "codex")
+                config = omp_config if host == "omp" else self.config
+                if host == "omp":
+                    self.config.unlink(missing_ok=True)  # Observe the native OMP registration only.
+                raw = register(command, args, **options)
+                code, preview = self.cli("plan", "--action", "reset", "--platform", host)
                 self.assertEqual((code, preview["graftRetirement"]["blocked"]), (2, True))
-                self.assertEqual(self.config.read_bytes(), raw)
+                self.assertEqual(config.read_bytes(), raw)
                 skill_preserved()
-                register(*harmless)
+                register(*harmless, host=host)
 
                 def change_registration_after_withdrawal(commit, *paths, **options):
                     observed(commit, *paths, **options)
                     if paths == (target,) and not target.exists():
-                        self.config.write_bytes(raw)
+                        config.write_bytes(raw)
 
                 with (
                     patch.dict(os.environ, self.env, clear=True),
                     patch.object(sys, "argv", ["onboard.py", "reset", "--yes", "--json",
-                                               "--global-skills-dir", str(self.skills), "--platform", "codex"]),
+                                               "--global-skills-dir", str(self.skills), "--platform", host]),
                     patch.object(onboard._ResetSkillCommit, "require_observation_clear", change_registration_after_withdrawal),
                     redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()),
                 ):
                     code = onboard.main()
                 self.assertEqual(code, 3, output.getvalue())
-                self.assertEqual(self.config.read_bytes(), raw)
+                self.assertEqual(config.read_bytes(), raw)
                 skill_preserved()
 
     def test_withdrawn_link_checks_dependencies_of_recognized_registrations(self):
@@ -2932,24 +2953,52 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(code, 0, document)
         self.assertFalse(document["graftRetirement"]["blocked"])
 
-    def test_reset_only_blocks_unbound_omp_interpolation_when_a_launcher_is_live(self):
+    def test_reset_blocks_unbound_omp_interpolation_when_replacement_is_planned(self):
         config = self.home / ".omp/agent/mcp.json"
         config.parent.mkdir(parents=True)
+        secret = "${FIXTURE_INTERPRETER}"
         original = canonical_json_bytes({"mcpServers": {"ordinary": {
-            "command": "${FIXTURE_INTERPRETER}", "args": ["ordinary.py"],
+            "command": secret, "args": ["ordinary.py"],
         }}})
         config.write_bytes(original)
-        for live in (True, False):
-            with self.subTest(live=live):
-                if not live:
-                    self.launcher.unlink()
-                code, result = self.cli("plan", "--action", "reset", "--platform", "omp")
-                view = result["graftRetirement"]
-                self.assertEqual((code, view["blocked"]), (2, True) if live else (0, False), view)
-                (item,) = view["items"]
-                self.assertEqual((item["entry"], item["at_risk"], item["write_authority"]), ("ordinary", live, False))
-                self.assertEqual(view["targetsToRetire"], [])
-                self.assertEqual(config.read_bytes(), original)
+        package = self.launcher.parent.parent
+        package_identity = package.lstat()
+
+        def assert_no_mutation(view):
+            self.assertNotIn(secret, json.dumps(view))
+            self.assertFalse(any(item.get("write_authority") for item in view.get("items", [])))
+            self.assertEqual(view.get("targetsToRetire", []), [])
+            self.assertIsNone(view.get("confirmationId"))
+            self.assertEqual(config.read_bytes(), original)
+
+        code, result = self.cli("plan", "--action", "reset", "--platform", "omp")
+        view = result["graftRetirement"]
+        self.assertEqual((code, view["blocked"]), (2, True), view)
+        (error,) = [row for row in view["errors"] if row["code"] == "launch-entry-unproven"]
+        self.assertEqual(error.get("entry"), "ordinary")
+        assert_no_mutation(view)
+        self.assertTrue(self.launcher.is_file())
+
+        self.launcher.unlink()
+        self.assertTrue(package.is_dir())
+        self.assertTrue(os.path.samestat(package_identity, package.lstat()))
+        code, result = self.cli("plan", "--action", "reset", "--platform", "omp")
+        view = result["graftRetirement"]
+        self.assertEqual((code, view["blocked"]), (2, True), view)
+        (error,) = [row for row in view["errors"] if row["code"] == "launch-entry-unproven"]
+        self.assertEqual(error.get("entry"), "ordinary")
+        assert_no_mutation(view)
+        self.assertTrue(os.path.samestat(package_identity, package.lstat()))
+        self.assertFalse(self.launcher.exists())
+
+        shutil.rmtree(package)
+        self.assertFalse(package.exists())
+        code, result = self.cli("plan", "--action", "reset", "--platform", "omp")
+        view = result["graftRetirement"]
+        self.assertEqual((code, view["blocked"]), (0, False), view)
+        assert_no_mutation(view)
+        self.assertFalse(any(row.get("code") == "launch-entry-unproven" for row in view.get("errors", [])))
+
 
     def test_reset_observes_native_and_claude_launches_from_the_same_omp_file(self):
         selected = self.root / "selected"

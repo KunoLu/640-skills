@@ -745,7 +745,8 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                 ("npm", ["exec", "-w", "app", "--package=file:./tool", "--", "fixture-tool"], False),
             ):
                 with self.subTest(command=command, args=args):
-                    config.write_text(f'[mcp_servers.fixture]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n')
+                    config.write_text(f'[mcp_servers.fixture]\ncommand = {json.dumps(command)}\n'
+                                      f'args = {json.dumps(args)}\ncwd = {json.dumps(str(base))}\n')
                     with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
                         report = hosts.verify_hosts({"hosts": [host]}, probe=True)
                     reason = report["hosts"][0]["host"]["checks"]["host_load"]["reason"]
@@ -837,6 +838,130 @@ class HostPlatformNormalizationTests(unittest.TestCase):
                     else:
                         self.assertEqual(spawn.call_args.args[0][0], host["executable"])
                         self.assertEqual(reason, "host-cli-unavailable")
+
+
+    def test_probe_relative_argv_and_env_use_provider_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            retired = base / "node_modules" / "@nanonets" / "graft" / "dist" / "cli.js"
+            retired.parent.mkdir(parents=True)
+            safe = base / "safe"
+            safe.mkdir()
+            ordinary = str(base / "other.js")
+            secret = "sbtd-cwd-preload-secret"
+            removed_cwd = str(retired.parent)
+            safe_cwd = str(safe)
+            executable = base / "inert-host"
+            executable.touch()
+            codex = _codex_host(base, _runtime(base))
+            omp = _omp_host(base, _runtime(base))
+            codex_config = Path(codex["config"])
+            omp_config = Path(omp["config"])
+            omp_settings = omp_config.with_name("config.yml")
+            codex_config.parent.mkdir(parents=True)
+            omp_config.parent.mkdir(parents=True)
+
+            def clear(*paths: Path) -> None:
+                for path in paths:
+                    if path.is_file():
+                        path.unlink()
+
+            def write_codex(path: Path, command: str, args: list[str], *, cwd: str | None = None, node_options: str | None = None) -> None:
+                lines = ["[mcp_servers.fixture]", f"command = {json.dumps(command)}", f"args = {json.dumps(args)}"]
+                if cwd is not None:
+                    lines.append(f"cwd = {json.dumps(cwd)}")
+                if node_options is not None:
+                    lines.extend((
+                        "[mcp_servers.fixture.env]",
+                        f"NODE_OPTIONS = {json.dumps(node_options)}",
+                        f"API_TOKEN = {json.dumps(secret)}",
+                    ))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            def write_omp(path: Path, command: str, args: list[str], *, cwd: str | None = None, node_options: str | None = None) -> None:
+                server: dict[str, object] = {"command": command, "args": args}
+                if cwd is not None:
+                    server["cwd"] = cwd
+                if node_options is not None:
+                    server["env"] = {"NODE_OPTIONS": node_options, "API_TOKEN": secret}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"mcpServers": {"fixture": server}}) + "\n", encoding="utf-8")
+
+            def probe(host: dict, projects: list[Path], refuse: bool) -> None:
+                host["project_roots"] = [str(item) for item in projects]
+                host["executable"] = str(executable)
+                with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
+                    report = hosts.verify_hosts({"hosts": [host]}, probe=True)
+                reason = report["hosts"][0]["host"]["checks"]["host_load"]["reason"]
+                self.assertNotIn(secret, json.dumps(report))
+                if refuse:
+                    spawn.assert_not_called()
+                    self.assertEqual(reason, "unsafe-registered-server")
+                else:
+                    spawn.assert_called_once()
+                    self.assertEqual(spawn.call_args.args[0][0], host["executable"])
+                    self.assertEqual(reason, "host-cli-unavailable")
+
+            relative = "./cli.js"
+            for platform, host, write, config in (
+                ("codex", codex, write_codex, codex_config),
+                ("omp", omp, write_omp, omp_config),
+            ):
+                for kind, command, args, options in (
+                    ("argv", "node", [relative], None),
+                    ("env", "node", [ordinary], "--require ./cli.js"),
+                ):
+                    for label, cwd, refuse in (
+                        ("retired-cwd", removed_cwd, True),
+                        ("safe-cwd", safe_cwd, False),
+                        ("unproven", None, True),
+                    ):
+                        with self.subTest(platform=platform, kind=kind, label=label):
+                            clear(omp_settings, safe / ".codex" / "config.toml", safe / ".omp" / "mcp.json", safe / ".claude" / ".mcp.json")
+                            if platform == "omp":
+                                omp_config.write_text("{}\n", encoding="utf-8")
+                            write(config, command, args, cwd=cwd, node_options=options)
+                            probe(host, [safe], refuse)
+
+            with self.subTest(label="data-not-path"):
+                clear(omp_settings)
+                write_codex(codex_config, "node", [ordinary, relative], cwd=removed_cwd)
+                probe(codex, [safe], False)
+
+            for platform, host, write, config, nested in (
+                ("codex", codex, write_codex, codex_config, ".codex/config.toml"),
+                ("omp", omp, write_omp, omp_config, ".omp/mcp.json"),
+            ):
+                for label, project, refuse in (
+                    ("session-retired", retired.parent, True),
+                    ("session-safe", safe, False),
+                ):
+                    with self.subTest(platform=platform, label=label):
+                        clear(omp_settings, safe / ".codex" / "config.toml", safe / ".omp" / "mcp.json")
+                        if platform == "codex":
+                            codex_config.write_text('model = "fixture"\n', encoding="utf-8")
+                        else:
+                            omp_config.write_text("{}\n", encoding="utf-8")
+                        local = project / nested
+                        write(local, "node", [relative])
+                        probe(host, [project], refuse)
+
+            with self.subTest(label="inherited-codex-command"):
+                clear(safe / ".codex" / "config.toml", safe / ".omp" / "mcp.json", safe / ".claude" / ".mcp.json")
+                codex_config.write_text('[mcp_servers.fixture]\ncommand = "./cli.js"\n', encoding="utf-8")
+                probe(codex, [safe], True)
+                omp_config.write_text("{}\n", encoding="utf-8")
+                omp_settings.write_text("enabledProviders: [codex]\n", encoding="utf-8")
+                probe(omp, [safe], False)
+
+            with self.subTest(label="claude-ignores-declared-cwd"):
+                clear(omp_settings, safe / ".codex" / "config.toml", safe / ".omp" / "mcp.json")
+                omp_config.write_text("{}\n", encoding="utf-8")
+                write_omp(safe / ".claude" / ".mcp.json", "node", [relative], cwd=removed_cwd)
+                probe(omp, [safe], False)
+                write_omp(omp_config, "node", [relative], cwd=removed_cwd)
+                probe(omp, [safe], True)
 
 
     def test_probe_refuses_quoted_scoped_range_and_allows_same_basename(self) -> None:

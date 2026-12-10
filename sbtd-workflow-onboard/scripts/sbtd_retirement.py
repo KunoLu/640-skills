@@ -139,6 +139,9 @@ _JS_INTERPRETER = frozenset({"node", "nodejs", "bun", "deno"})
 _NPM_EXEC_COMMANDS = frozenset({"exec", "exe", "x"})
 _NPM_RUN_COMMANDS = frozenset({"run", "run-script", "ru", "rum", "urn"})
 _NPM_SCRIPT_COMMANDS = _NPM_RUN_COMMANDS | {"start", "stop", "restart", "test", "t", "tst"}
+_NPM_INSTALL_COMMANDS = frozenset({"ci", "clean-install", "install-clean", "ic", "install", "i", "add", "rebuild", "rb"})
+_NPM_QUERY_COMMANDS = frozenset({"view", "v", "show", "info", "ls", "list", "ll", "la", "search", "find", "help",
+                                 "help-search", "explain", "why", "prefix", "root", "outdated", "ping", "whoami"})
 _NESTED_EXECUTABLES = _JS_INTERPRETER | _SHELLS | {"npm", "npx", "env", "exec", "command", "call"}
 _NPM_SHORT_OPTIONS = frozenset("?BCDEHLOPSacdfghlmnpqsvwy")
 _NPM_VALUE_LONG = frozenset({
@@ -163,7 +166,8 @@ _NPX_FORCED_VALUES = frozenset({
 _NPM_NAME_SPEC = re.compile(r"((?:@[\w~-][\w.~-]*/)?[\w~-][\w.~-]*)(?:@(.*))?\Z", re.ASCII)
 _NPM_TARBALL_SUFFIXES = (".tgz", ".tar.gz", ".tar")
 _POSIX_PLUS_FLAGS = re.compile(r"\+[abCcefhiklmnpqrstuvxBHIPT]+")
-_NODE_DATA_OPTIONS = frozenset({"--env-file", "--env-file-if-exists", "--conditions", "--input-type"})
+_NODE_ENV_FILES = frozenset({"--env-file", "--env-file-if-exists"})
+_NODE_DATA_OPTIONS = frozenset({"--conditions", "--input-type"})
 _NODE_SWITCHES = frozenset({
     "-c", "--check", "--enable-source-maps", "--no-warnings", "--trace-warnings",
     "--no-deprecation",
@@ -2345,38 +2349,49 @@ def _omp_launch_args(args: Sequence[Any]) -> Iterator[str]:
         yield arg
 
 
-def _omp_dependency(
-    entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *,
-    inherited_codex: bool, replacement_roots: Sequence[Path], session_cwds: Sequence[Path], ignore_cwd: bool,
-) -> tuple[str | None, bool]:
-    """Resolve launch operands without loading environment files or running a shell."""
-    if _mcp_remote(entry, omp_json=not inherited_codex):
-        return None, False
+def _omp_registration_launch(
+    entry: Mapping[str, Any], environ: Mapping[str, str], config_dir: Path, *,
+    inherited_codex: bool, ignore_cwd: bool, wrapper_args: bool,
+) -> tuple[Iterator[_LaunchOperand], Any]:
+    """Shared provider semantics for withdrawal and the isolated host probe."""
     args = entry.get("args")
     argv = [entry.get("command"), *(args if isinstance(args, list) else ())]
     # Claude passes the actual session cwd rather than consuming entry.cwd.
     cwd = None if ignore_cwd else entry.get("cwd")
-    shell_environ = _mcp_home_paths(entry.get("env"), observation.environ)
+    shell_environ = _mcp_home_paths(entry.get("env"), environ)
     if inherited_codex:
         # The released provider bases relative cwd and commands at config.toml;
         # relative args without an explicit cwd still depend on the session.
         if isinstance(cwd, str) and cwd:
-            cwd = os.path.normpath(observation.config_dir / cwd)
+            cwd = os.path.normpath(config_dir / cwd)
         command = argv[0]
         if isinstance(command, str) and command and not _abs(command):
-            argv[0] = os.path.normpath(Path(cwd or observation.config_dir) / command)
-        operands = _launch_operands(argv, wrapper_args=True, shell_environ=shell_environ, server_env=entry.get("env"))
+            argv[0] = os.path.normpath(Path(cwd or config_dir) / command)
+        operands = _launch_operands(argv, wrapper_args=wrapper_args, shell_environ=shell_environ, server_env=entry.get("env"))
     else:
-        operands = _omp_launch_operands(argv, observation.environ, wrapper_args=True,
-                                       shell_environ=shell_environ, server_env=entry.get("env"))
+        operands = _omp_launch_operands(argv, environ, wrapper_args=wrapper_args,
+                                        shell_environ=shell_environ, server_env=entry.get("env"))
         if isinstance(cwd, str):
-            expanded = _omp_path(cwd, observation.environ)
-            if expanded is None:
-                session_cwds = ()
-            cwd = expanded
+            expanded = _omp_path(cwd, environ)
+            cwd = _UNPROVEN_ENTRY if expanded is None else expanded
+    return operands, cwd
+
+
+def _omp_dependency(
+    entry: Mapping[str, Any], retiring: set[str], observation: _OmpObservation, *,
+    inherited_codex: bool, replacement_roots: Sequence[Path], session_cwds: Sequence[Path], ignore_cwd: bool,
+    entry_name: str | None = None,
+) -> tuple[str | None, bool]:
+    if _mcp_remote(entry, omp_json=not inherited_codex):
+        return None, False
+    operands, cwd = _omp_registration_launch(
+        entry, observation.environ, observation.config_dir,
+        inherited_codex=inherited_codex, ignore_cwd=ignore_cwd, wrapper_args=True,
+    )
     return _codex_dependency(
         operands, retiring, {}, cwds=tuple(map(str, session_cwds)), cwd=cwd,
         replacement_roots=replacement_roots,
+        entry_name=entry_name,
         # Standalone cleanup observes stored launchers without write authority.
         observe_named=not (retiring or replacement_roots),
     )
@@ -2465,9 +2480,10 @@ def _shell_operands(
     command_env = server_env
     redirect = False
     offset = 0
+    uncertain_flow = False
 
     def operands() -> Iterator[_LaunchOperand]:
-        nonlocal uncertain_cwd, shell_environ
+        nonlocal uncertain_cwd, shell_environ, server_env
         if not argv:
             return
         # A leading cmd @ suppresses echo only; it does not change the command.
@@ -2481,16 +2497,45 @@ def _shell_operands(
         ):
             uncertain_cwd = True
             return
+        if not cmd and not powershell:
+            # Builtins modify the persistent shell environment, not just the
+            # prefix environment of this command. Never expose their arguments.
+            start = (2 if argv[1:2] == ["--"] else 1) if nested else 0
+            builtin = nested or command
+            if builtin in {"export", "unset", "declare", "typeset", "readonly"}:
+                flags = {arg for arg in argv[start + 1:] if arg.startswith("-")}
+                if "-p" in flags or (builtin == "unset" and "-f" in flags):
+                    return
+                for arg in argv[start + 1:]:
+                    key, equals, value = arg.partition("=")
+                    if key in _HOME_PATH_VARS or "$" in key:
+                        shell_environ = {} if shell_environ is not None else None
+                    if key.rstrip("+") != "NODE_OPTIONS" and not any(ch in key for ch in "$`"):
+                        continue
+                    if uncertain_flow or key != "NODE_OPTIONS":
+                        server_env = {"NODE_OPTIONS": _UNPROVEN_ENTRY}
+                    elif builtin == "unset":
+                        server_env = None
+                    elif equals:
+                        server_env = {"NODE_OPTIONS": value}
+                    else:
+                        # An unassigned export can expose an earlier shell-local value.
+                        server_env = {"NODE_OPTIONS": _UNPROVEN_ENTRY}
+                return
         for operand in _launch_operands(
             argv, wrapper_args=wrapper_args, depth=depth, uncertain_cwd=uncertain_cwd,
             shell_environ=shell_environ, server_env=command_env,
         ):
             # Never treat a remaining expansion as part of a literal path.
             path = _operand_path(operand)
-            yield None if path is not None and any(mark in path for mark in expansion) else operand
+            if path is not None and not isinstance(path, _EnvironmentPreload) and any(mark in path for mark in expansion):
+                yield None if isinstance(operand, _WrapperArgument) else _UNPROVEN_ENTRY
+            else:
+                yield operand
         if command in _SHELL_DYNAMIC_CONTEXT or (cmd and command == "call"):
             uncertain_cwd = True
             shell_environ = {} if shell_environ is not None else None
+            server_env = {"NODE_OPTIONS": _UNPROVEN_ENTRY}
 
     if len(command) > 65536:
         yield None
@@ -2509,7 +2554,11 @@ def _shell_operands(
             offset = len(command) if end < 0 else end
             continue
         if char in separators:
+            chain = command.startswith(("&&", "||"), offset)
+            uncertain_flow |= not chain and char in "|&()"
             yield from operands()
+            # Only the right-hand command of a logical list is conditional.
+            uncertain_flow |= chain
             if not argv and command_env is not server_env:
                 # A standalone assignment may persist across shell branches.
                 server_env = {"NODE_OPTIONS": _UNPROVEN_ENTRY}
@@ -2519,7 +2568,7 @@ def _shell_operands(
             if char in "(){}":
                 uncertain_cwd = True
                 shell_environ = {} if shell_environ is not None else None
-            offset += 1
+            offset += 2 if chain else 1
             continue
         if char in "<>":
             op = _REDIRECTION.match(command, offset)
@@ -2532,7 +2581,7 @@ def _shell_operands(
             continue
         match = words.match(command, offset)
         if match is None:
-            yield None
+            yield _UNPROVEN_ENTRY if "NODE_OPTIONS" in command else None
             return
         raw = match[0]
         offset = match.end()
@@ -2548,6 +2597,7 @@ def _shell_operands(
                     yield None
                     return
                 if not cmd and literal in _SHELL_COMPOUND:
+                    uncertain_flow = True
                     uncertain_cwd = True
                     shell_environ = {} if shell_environ is not None else None
                     continue
@@ -2763,6 +2813,8 @@ def _npm_invocation(argv: Sequence[Any], *, npm: bool) -> _NpmInvocation | None:
         return None
     parsed = _NpmInvocation([], [])
     subcommand = None if npm else "exec"
+    ignore_scripts = False
+    unknown_option = False
     index = 1
     option_end = len(argv) if npm else _npx_option_end(argv)
     while index < len(argv):
@@ -2780,7 +2832,7 @@ def _npm_invocation(argv: Sequence[Any], *, npm: bool) -> _NpmInvocation | None:
         if not arg.startswith("-"):
             if subcommand is None:
                 subcommand = arg
-                if arg not in _NPM_EXEC_COMMANDS and arg not in _NPM_SCRIPT_COMMANDS:
+                if arg in _NPM_QUERY_COMMANDS:
                     return _NpmInvocation([], [])
             else:
                 parsed.command.append(arg)
@@ -2812,7 +2864,7 @@ def _npm_invocation(argv: Sequence[Any], *, npm: bool) -> _NpmInvocation | None:
             elif name in {"workspace", "w"}:
                 parsed.workspace = True
             continue
-        if _npm_is_switch(name, npm=npm):
+        if _npm_is_switch(name, npm=npm) or name == "no-ignore-scripts":
             # Loglevel shorthands inject their own value. npx puts a delimiter
             # before a separate literal true/false, unlike npm's Boolean parser.
             boolean = name not in {"d", "q", "s", "quiet", "silent", "verbose"}
@@ -2822,15 +2874,30 @@ def _npm_invocation(argv: Sequence[Any], *, npm: bool) -> _NpmInvocation | None:
                 index += 1
             if name == "workspaces" and value not in {"false", "null"}:
                 parsed.workspace = True
+            if name in {"ignore-scripts", "no-ignore-scripts"}:
+                ignore_scripts = (name == "ignore-scripts" and value in {"", "true"}) or (
+                    name == "no-ignore-scripts" and value == "false"
+                )
             continue
         if not attached:
             return None  # Unknown arity must not shift the executable boundary.
+        unknown_option = True
+    if subcommand in _NPM_INSTALL_COMMANDS:
+        if ignore_scripts and not unknown_option:
+            # No lifecycle shell, but a named install source can still be local.
+            return _NpmInvocation(parsed.command if subcommand in {"i", "add", "install"} else [], [])
+        parsed.call = True
+        return parsed
     if subcommand in _NPM_SCRIPT_COMMANDS and (subcommand not in _NPM_RUN_COMMANDS or parsed.command):
         # npm executes a package-defined script (and possibly pre/post scripts).
         # Do not read its manifest or treat the event name and its data as argv.
         parsed.call = True
         return parsed
-    return parsed if subcommand in _NPM_EXEC_COMMANDS else _NpmInvocation([], [])
+    if subcommand in _NPM_EXEC_COMMANDS:
+        return parsed
+    if subcommand is None or subcommand in _NPM_QUERY_COMMANDS or subcommand in _NPM_RUN_COMMANDS:
+        return _NpmInvocation([], [])
+    return None  # An unclassified npm operation is not proof of a read-only query.
 
 
 def _package_file(value: str) -> bool:
@@ -2971,6 +3038,10 @@ def _js_entrypoints(
         elif name in {"bun", "deno"} and option in {"-c", "--config"}:
             if name == "deno" and not equals:
                 next(args, None)
+        elif name in {"node", "nodejs"} and option in _NODE_ENV_FILES:
+            if not equals:
+                next(args, None)
+            paths.append(_UNPROVEN_ENTRY)  # The unopened file can itself configure Node startup.
         elif name in {"node", "nodejs"} and (option in _NODE_DATA_OPTIONS or arg == "-C"):
             if not equals:
                 next(args, None)
@@ -2989,9 +3060,9 @@ def _js_entrypoints(
             esm_option = name in {"node", "nodejs"} and option in {"--import", "--loader", "--experimental-loader"}
             if esm_option and spec.lower().startswith("file:"):
                 paths.append(_local_file_spec(spec, npm=False))
-            elif options_only and spec.startswith("node:"):
+            elif name in {"node", "nodejs"} and spec.startswith("node:"):
                 continue  # A builtin module is not a local preload.
-            elif options_only and not (_absolute_launch_path(spec) or spec.startswith(("./", "../", ".\\", "..\\"))):
+            elif name in {"node", "nodejs"} and not (_absolute_launch_path(spec) or spec.startswith(("./", "../", ".\\", "..\\"))):
                 paths.append(_UNPROVEN_ENTRY)  # Bare modules need the runtime's module resolution.
             else:
                 paths.append(spec or None)
@@ -3026,6 +3097,8 @@ def _launch_operands(
                rebase: bool = False) -> _LaunchOperand:
         if operand_environ is not None:
             if (resolved := _codex_path(value, operand_environ)) is None:
+                if not wrapper_argument and _OMP_VAR.search(value):
+                    return _UNPROVEN_ENTRY
                 return None
             value = resolved
         if value and not _absolute_launch_path(value) and not wrapper_argument and (
@@ -3232,6 +3305,8 @@ def _omp_launch_operands(
         expanded_path = _omp_path(path, environ)
         if expanded_path == path:
             yield operand
+        elif expanded_path is None and not isinstance(operand, _WrapperArgument):
+            yield _UNPROVEN_ENTRY  # Failed interpolation of an executable, not a data argument.
         elif expanded_path is not None and isinstance(operand, _CwdRelativeOperand):
             yield type(operand)(expanded_path, package_cwd=operand.package_cwd)
         elif expanded_path is not None and isinstance(operand, _WrapperArgument):
@@ -3255,22 +3330,29 @@ def _codex_mcp_operands(entry: Mapping[str, Any], context: Mapping[str, str]) ->
     )
 
 
+def _launch_cwds(cwds: Sequence[str], cwd: Any, context: Mapping[str, str]) -> Sequence[str]:
+    if cwd is None or cwd == "":
+        return cwds
+    directory = _codex_path(cwd, context) if isinstance(cwd, str) else None
+    if directory is None:
+        return ()
+    return (directory,) if _absolute_launch_path(directory) else tuple(os.path.join(root, directory) for root in cwds)
+
+
 def _codex_dependency(
     operands: Iterator[_LaunchOperand], retiring: set[str], context: Mapping[str, str], *,
     cwds: Sequence[str], replacement_roots: Sequence[Path], cwd: Any = None,
     observe_named: bool = False,
+    entry_name: str | None = None,
 ) -> tuple[str | None, bool]:
-    if isinstance(cwd, str) and cwd:
-        directory = _codex_path(cwd, context)
-        cwds = () if directory is None else (directory,) if _absolute_launch_path(directory) else tuple(
-            os.path.join(root, directory) for root in cwds
-        )
+    cwds = _launch_cwds(cwds, cwd, context)
     values = []
     unresolved = False
     withdrawing = bool(retiring or replacement_roots)
     for operand in operands:
         if replacement_roots and isinstance(operand, _UnprovenEntry):
-            _fail("launch-entry-unproven", "a registered executable dependency cannot be determined before replacement")
+            raise ContractError("launch-entry-unproven", "a registered executable dependency cannot be determined before replacement",
+                                details={"entry": entry_name} if entry_name is not None else None)
         package_relative = isinstance(operand, _CwdRelativeOperand) and (
             operand.package_cwd or isinstance(operand, _InvocationRelativeOperand)
         )
@@ -3405,6 +3487,7 @@ def _watch(
                 candidate, unknown = _omp_dependency(
                     plain, retiring, observation, inherited_codex=not omp, replacement_roots=replacement_roots,
                     session_cwds=cwds, ignore_cwd=ignore_cwd,
+                    entry_name=key,
                 )
                 unresolved |= unknown
                 if candidate and _points_at_retiring(
@@ -3430,6 +3513,7 @@ def _watch(
         launcher, unresolved = _codex_dependency(
             operands, retiring, context, cwds=codex_cwds, cwd=plain.get("cwd"),
             replacement_roots=replacement_roots, observe_named=observe_named,
+            entry_name=key,
         )
         record(key, launcher, unresolved)
     return recognized, pointed
@@ -3939,7 +4023,9 @@ def inspect_retirement(
                 continue
             if error.code not in {"invalid-config", "launch-cwd-unproven", "launch-entry-unproven"}:
                 raise
-            errors.append({"path": str(config["path"]), "code": error.code, "reason": error.message})
+            details = error.details or {}
+            errors.append({"path": str(config["path"]), "code": error.code, "reason": error.message,
+                           **({"entry": details["entry"]} if error.code == "launch-entry-unproven" and "entry" in details else {})})
     for root in parsed["projects"]:
         agents = root / "AGENTS.md"
         raw = _inspect_path(agents, errors)
@@ -4071,6 +4157,7 @@ def render_candidates(report: Mapping[str, Any], *, purpose: str) -> dict[str, A
             blocked.append({
                 "path": error.get("path"),
                 "target": error.get("path"),
+                **({"entry": error["entry"], "launcher": None} if "entry" in error else {}),
                 "status": "blocked",
                 "classification": "blocked",
                 "verification": "unproven",
