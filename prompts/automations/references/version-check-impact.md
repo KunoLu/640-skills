@@ -24,7 +24,7 @@
 <a id="installation"></a>
 ## 安装、catalog、stable来源与路径保护
 - 使用 Draft 2020-12 校验 `sbtd-workflow-onboard/catalog.json` 符合 `catalog.schema.json`，目录 id 唯一，且恰好包含 14 个 bundled entries 和 15 个 external entries。`skill:trellis-workflow`、`skill:trellis-channel` entries 及对应 `templates/skills/trellis-workflow/`、`templates/skills/trellis-channel/` 源目录必须不存在；`skill:sbtd-task` 必须存在，source 必须为 `templates/skills/sbtd-task`，且该目录实际包含 `SKILL.md`、`references/state.md`、`handoff.md`、`methods.md`、`presentation.md`、`strict.md`、`tooling.md`、`task-data.schema.json`、`LICENSE` 和 `NOTICE`。`templates/agents/AGENTS.global.md`、`AGENTS.project.md` 与 `templates/skills/lessons-record/` 必须是 v2 canonical 内容：共同 / default / lite / strict 路由、`.sbtd/developer` 身份来源，以及仅在明确授权迁移时读取旧 `.trellis/.developer`；`docs/prd/` 不得残留 sbtd-task、AGENTS 或 lessons-record 候选副本。每个 bundled Skill local source 必须位于 Onboard Skill 根目录内且实际存在，每个 external Skill source 必须包含合法的上游 repo、受限相对 subpath 和 canonical alias。验证 External Skill 默认 `auto` 与显式 `stable` 均只使用受管 stable set 且不访问网络，只有显式 `upstream` 才直接获取当前上游并在失败时直接报错。仅在 external canonical rename 命中且允许的隔离验证条件满足时，在本轮临时 global Skill 目录中同时预置 predecessor 与更早 legacy alias，执行 reset 等价的 stable install / migration，断言 replacement `SKILL.md` 存在、每个 predecessor 均不存在，且 JSON 结果记录 `removed`；若 canonical 已存在，也必须验证 legacy-only cleanup 同样删除 predecessor。若本机存在 `AGENTS.md`，同步核对其“本地同步规则”表：仓库管理且要求全局同步的 bundled Skill 必须具有正确的 source / target 映射，包含 `web-ui-autotest-generator`，同时保持 `AGENTS.project.md` 不在普通 sync 范围内；sync 不得把 Ponytail stable 路径或 i-have-adhd stable 路径列为 cp/rsync 目标，必须用已同步 Onboard 的 `install-external-skills --skills ponytail-audit,i-have-adhd --scope global --source auto` 安装并校验 2 个 `SKILL.md`；缺失时以 README 中已记录的 `web-ui-autotest-generator` 映射为准，不得因 `AGENTS.md` 缺失失败。
-- 核对外部 Skill 的 `manualOnly` 明确分为 6 个自动/原语和 9 个纯手动，`installScope` 均为 `user-global`。退役只校验固定指纹资产和隔离测试，不刷新历史哈希或对真实环境执行清理。
+- 核对受管技能 `manualOnly`：9 内置 + 6 外部可自动／原语调用，共 15；5 内置和 9 外部纯手动，所有技能仍按 `user-global` 安装。比对手动技能的 `disable-model-invocation: true` 与 `agents/openai.yaml` 的 `policy.allow_implicit_invocation: false`，验证整树复制及 hash 覆盖 `REFERENCE.md`、`references/`、策略文件和脚本。既有合法 Skill 壳的 `init` 跳过不算策略对齐。退役只校验固定指纹资产和隔离测试，不刷新历史哈希或对真实环境执行清理。
 
 - 验证 OMP 全局 AGENTS 契约，不依赖根 `AGENTS.md` 是否存在：以 `README.md`、`README.zh.md`、`sbtd-workflow-onboard/SKILL.md` 和 `sbtd-workflow-onboard/REFERENCE.md` 为准。若用户主目录已存在 `.omp`（POSIX `~/.omp`，Windows `%USERPROFILE%\.omp`），sync / `init` / `reset` 必须把同一 `AGENTS.global.md` 覆盖写入 `~/.omp/agent/AGENTS.md`；不得创建缺失的 `.omp`，`check --json` 也不得通过 `omp plugin list` 产生副作用。`--global-agents-path` 只覆盖 Codex 目标；若该路径或项目 `AGENTS.md` 与 OMP/Codex 目标解析为同一文件，只保留一条写入操作。
 
@@ -124,6 +124,7 @@
 <a id="reports"></a>
 ## Web、Mobile与执行报告
 - 报告兼容性评估另包含 `sbtd-workflow-onboard/templates/skills/project-validation/references/run-summary.zh-CN.md.template`：Agent 执行汇总采用固定中文章节及结果表，Web UI 覆盖率模板仅作附录；核对 native/raw 与同 stem 汇总、失败复跑和源码／部署证据边界，不因上游工具升级改写历史报告或把排版当成新测试。遵守现有允许写入范围，不修改 live automation。
+- 改动验证工具的输出或报告行为时，核对 `project-validation/scripts/run_validation.py` 有界输出：通过仅显示简短汇总；失败完整日志只落私有目录，上下文只留失败用例、核心堆栈与路径。有界输出不能替代命名原生报告和同 stem 中文汇总。Web／Mobile 视觉验收须查看真实 PNG／关键帧，记录图片路径或实际缺失原因；不以 DOM、源码或报告生成状态代替。
 
 <a id="ci-native"></a>
 ## CI调度、原生平台与文件权限

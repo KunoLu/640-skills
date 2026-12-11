@@ -39,3 +39,13 @@ jobs:
             test-results
           retention-days: 14
 
+      - name: Upload generated HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-html-report
+          path: tests/e2e/reports/.playwright-html-current/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+

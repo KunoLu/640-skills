@@ -1,8 +1,12 @@
 # Coverage Rubric
 
-Use this rubric to review generated Web UI automation tests.
+评审生成的 Web UI 自动化测试时使用本规则。机器字段名保持稳定。
 
-Human-readable final reports should be written in Chinese by default. Keep machine-readable JSON field names stable, and translate explanations, gaps, and repair suggestions in `tests/e2e/reports/summary.md`.
+## 视觉验收
+
+执行或评审可见 UI 时，打开真实渲染的 PNG、关键帧或同等实际画面，目视检查裁切、断行和越界。保留截图路径；无法采集时保留实际原因。不得用 DOM 或源码替代画面验收。路径和报告字段以 [输出契约](output-contract.md) 为准。覆盖率评分不能代替画面验收。
+
+Human-readable execution summaries stay Chinese and follow the installed project-validation run-summary template. Explain coverage gaps in `tests/e2e/reports/summary.md`. That file is the coverage appendix, not the named execution report.
 
 ## Coverage Levels
 
@@ -110,7 +114,7 @@ Generated tests should pass these gates:
 - No production credentials.
 - Test data is deterministic and isolated.
 - Tests can run through `npm run test:e2e` or an equivalent command.
-- Failing tests produce screenshot/trace/video or Playwright report artifacts.
+- A failing or visually relevant run keeps a real PNG, key frame, or equivalent frame. Open it for clipping, broken wrapping, and overflow, and retain the screenshot path or the actual cause. DOM or source code does not replace that inspection. Trace and video may accompany the frame. They do not replace it.
 - Coverage gaps are documented.
 
 ## Scoring Guidance

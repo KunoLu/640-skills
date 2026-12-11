@@ -1,0 +1,7 @@
+interface:
+  display_name: "SBTD Workflow Onboard"
+  short_description: "Inspect and set up selected SBTD environments"
+  default_prompt: "Use $sbtd-workflow-onboard to preview setup for my selected projects."
+
+policy:
+  allow_implicit_invocation: false

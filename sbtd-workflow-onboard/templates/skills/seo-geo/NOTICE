@@ -20,11 +20,20 @@ Local modifications Copyright 2026 KunoLu:
 
 - Adapted the SKILL.md frontmatter for this repository's model-invoked Skill
   discovery by folding the upstream trigger list into the description.
+  This records that earlier adaptation. The current frontmatter is the later
+  manual-only lock below, not model-invoked discovery.
 - Removed trailing whitespace from the copied example, reference, and Python
   source files identified by their in-file modification notices. These edits
   do not change the substantive content or runtime behavior.
 - Bundled the Skill into sbtd-workflow-onboard and added the local LICENSE and
   this NOTICE file for standalone distribution.
+- On 2026-12-11, locked manual invocation with `disable-model-invocation: true`,
+  moved command blocks, platform notes, and static templates from SKILL.md into
+  `references/commands.md`, `references/platforms.md`, and
+  `references/static-templates.md`, and added `agents/openai.yaml` with
+  `allow_implicit_invocation: false`. Upstream command and template substance
+  is preserved in those extracts. The whitespace notices in the copied scripts
+  remain in place.
 
 KunoLu claims copyright only in these local modifications, not in unchanged
 upstream content. All upstream attribution and Apache License 2.0 rights and

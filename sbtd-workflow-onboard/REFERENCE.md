@@ -48,7 +48,7 @@ npx --yes skills@latest add \
   --copy
 ```
 
-Use an authenticated `git+ssh://` source for a private repository. The source must expose `sbtd-workflow-onboard/SKILL.md`; the official CLI recursively discovers that Skill and copies the complete directory, including `REFERENCE.md`, `catalog.json`, `catalog.schema.json`, `scripts/`, `templates/`, and `assets/`.
+Use an authenticated `git+ssh://` source for a private repository. The source must expose `sbtd-workflow-onboard/SKILL.md`; the official CLI recursively discovers that Skill and copies the complete directory, including `REFERENCE.md`, `agents/openai.yaml`, `catalog.json`, `catalog.schema.json`, `scripts/`, `templates/`, and `assets/`. The root `SKILL.md` is the only public discovery entry point; do not promote internal templates to the repository root.
 
 The official CLI is a package bootstrap only. It does not run Onboard, install the catalog's bundled/external Skills, write AGENTS files, install Trellis/GitNexus, or initialize projects. After bootstrap, invoke the installed Skill and use its `scripts/onboard.py` interface. The repository root `install.sh` and `install.ps1` remain the complete interactive installation interfaces for a cloned checkout.
 
@@ -160,7 +160,7 @@ python scripts/onboard.py check-agent-cli --platform codex
 python scripts/onboard.py install-agent-cli --platform codex --yes
 ```
 
-Normal onboarding may check the CLI version read-only before collecting the remaining inputs. Before any CLI or npm repair, run `check-projects` and then `plan --action init` or `plan --action reset` with the selected platform, roots and AGENTS scope. If the plan cannot prove retirement or directory overlap safe, stop before the install command above. Project-only initialization skips global repair. Oh My Pi is accepted only when `omp --version` succeeds.
+Normal onboarding may check the CLI version read-only before collecting the remaining inputs. Before any CLI or npm repair, run `check-projects` if projects were selected, then `plan --action init` or `plan --action reset` with the selected platform, roots and AGENTS scope. For global-only setup, skip `check-projects`, not `plan`. If the plan cannot prove retirement or directory overlap safe, stop before the install command above. Project-only initialization skips global repair. Oh My Pi is accepted only when `omp --version` succeeds.
 
 ## Optional structural search
 
@@ -207,6 +207,15 @@ The 14 bundled Skills are always global during normal init/reset:
 13. `book-release-readiness`
 14. `seo-geo`
 
+Five bundled Skills are manual-only: `sbtd-workflow-onboard`, `knowledge-base-integration`, `web-ui-autotest-generator`, `maestro-mobile-e2e`, and `seo-geo`. Catalog `manualOnly` records policy; each shipped Skill implements it with `disable-model-invocation: true` and `policy.allow_implicit_invocation: false` in `agents/openai.yaml`. All five remain installed. The managed automatic pool is 9 bundled plus 6 external, exactly 15. Invoke a manual Skill explicitly with your host's supported syntax.
+
+Copies, recursive verification and upgrade inventory cover entire bundled directories, including nested references, policy files and scripts; no per-file catalog registration is needed. `init` can skip a valid older Skill shell, so do not infer that it updated a policy file. Preview a supported upgrade for existing copies; disk alignment does not prove a running host session reloaded them.
+
+### Bundled payload acceptance scenarios
+
+- **Scenario: 新装完整技能目录** — Given 选定的隔离 Skills 根没有内置技能，When 执行正常 `init`，Then 14 个内置目录均安装，`REFERENCE.md`、`references/`、`agents/openai.yaml` 与 `scripts/` 文件原样复制。
+- **Scenario: 子文件参与升级盘点** — Given 已安装目录与固定包一致，When 改变或移除引用、手动锁元数据或脚本，Then 升级盘点列出对应文件差异，不报告该技能对齐；盘点不自行写入。
+
 The retired `trellis-workflow` and `trellis-channel` bundled Skills were removed from the catalog and the template tree in the same atomic change that added `sbtd-task` (source `templates/skills/sbtd-task`); no alias or compatibility copy is installed. User-global copies of the retired directories are deliberately left untouched by this change — their retirement cleanup is owned by the confirmed legacy cleanup path (see [Cleanup runtime](#cleanup-runtime)).
 
 The Onboard rename is a bundled migration: normal `plan` reports any detected legacy target, and normal `init` / `reset` removes it only after the canonical `sbtd-workflow-onboard/SKILL.md` exists with matching frontmatter. Project-only `init-projects` never inspects or modifies global Skill directories.
@@ -229,6 +238,8 @@ All 15 referenced external Skills are also required globally. Nine are manual-on
 
 An enabled official plugin is `provider=conflict`: `check` exits non-zero and `init` / `reset` block before writing stable copies; the root installers stop with the same guidance. The remedy is manual — disable or remove the plugin with the platform's own CLI, then rerun. An installed-but-disabled plugin is reported without blocking. When any platform CLI cannot be queried or its output cannot be parsed (and no enabled plugin was proven on the other platform), `provider=unknown`: Onboard neither fabricates a clean state nor blocks on unproven conflict.
 
+### Workflow Gate Activation
+
 The runtime gate contracts become active only after normal `init` / `reset` successfully writes the global rules and installs the required bundled / external Skills. The public Skills CLI bootstrap and `init-projects` do not activate these runtime gates by themselves. Installed global `AGENTS.md`, project rules, bundled `sbtd-task`, and bundled reviewer Skills jointly own the execution contract.
 
 The `Book Gate Plan` uses objective predicates and explicit lifecycle states and is produced up front by `strict` tasks. `default` / `lite` tasks select methods by actual risk and explicit deliverables and never fake a chosen method's evidence; project requirements remain binding. Every completed external `grill-with-docs` session invokes bundled `book-ddd-distilled-modeling` in all modes. For strict tasks, persisted/shared data, shared / persistent / cross-request / cross-process caches, async/cross-service flows, ownership, migrations, or recovery invoke `book-ddia-data-design`; existing-behavior bugs or uncertain existing code invoke `book-legacy-change-safety`; any existing-production-code edit invokes `book-refactoring-pass`; production-path runtime/deployment changes invoke `book-release-readiness` after all applicable testing-tool gates and project validation. Matched strict gates emit blocking visible statuses until passed; unmatched scenarios remain on demand.
@@ -240,6 +251,8 @@ python scripts/onboard.py install-external-skills --all --scope global --source 
 ```
 
 `--scope project` is rejected. Direct normal `init` and `reset` ensure every external Skill exists globally before template writes; the root installers perform the same guarantee before invoking the final mode.
+
+Pass `--source stable` for offline snapshots or explicitly pass `--source upstream` to evaluate upstream. An upstream failure is not permission to fall back.
 
 Migrate all recognized legacy mattpocock directories in a specific global Skill root:
 
@@ -811,6 +824,22 @@ With `--skip-project-agents`, a preserved rules file is not an install target. W
 
 **When domains share a live launcher, split retirement from installation.** In each known affected configuration domain, preview `plan --action reset --retirement-only` with that domain's `--platform`, private evidence and backup root. Run `reset --retirement-only` with the identical selection, `--yes`, and `--confirm-retirement` set to that preview's `graftRetirement.confirmationId`. The operation retires the displayed registrations or fences but leaves the Skill and launcher in place. Save `retirementResult.plan_path` and `retirementResult.receipt_path` for each domain.
 
+
+For example, after separately retiring the Codex and OMP domains from a reviewed rc.3 copy, bind both receipts for final withdrawal:
+
+```bash
+# Use the absolute live Skills root, not the reviewed source checkout.
+bindings=(--retirement-binding "${CODEX_PLAN:?}" "${CODEX_RECEIPT:?}"
+          --retirement-binding "${OMP_PLAN:?}" "${OMP_RECEIPT:?}")
+python -B scripts/onboard.py plan --action reset --platform codex --retirement-domain omp \
+  --global-skills-dir "${INSTALLED_SKILLS:?}" --projects-root /abs/one "${bindings[@]}" --json
+# Inspect the new preview and set RETIREMENT_ID to its graftRetirement.confirmationId.
+python -B scripts/onboard.py reset --platform codex --retirement-domain omp \
+  --global-skills-dir "${INSTALLED_SKILLS:?}" --projects-root /abs/one "${bindings[@]}" --confirm-retirement "${RETIREMENT_ID:?}" --yes --json
+```
+
+Use these bindings only for final withdrawal of a live launcher, not for a fence-only or already dangling registration. The preview never writes. `--yes` alone does not authorize retirement.
+
 For the final replacement, repeat `--retirement-binding PLAN RECEIPT` once per affected domain on the preview and execution. `--retirement-domain codex|omp` explicitly selects a currently effective domain for observation; it does not approve deleting registrations there. Inspect `graftRetirement.launcherRetirements` and confirm the **new** preview ID. The check does not search other accounts or profiles. Missing proof, a rolled-back receipt, or a still-active dependency means the launcher stays.
 
 `--retirement-evidence` points to a private JSON descriptor, not a directory to scan. Its envelope has exactly `schema_version: 1`, `payload`, and `descriptor_id`. The payload is `{"schema":"sbtd-retirement-evidence/1","items":[...]}`. Each item is one of `{"kind":"operation-results","path":"..."}`, `{"kind":"manifest-deployment","manifest":"...","deployment":"..."}`, or `{"kind":"upgrade-plan-apply","plan":"...","receipt":"..."}`. Replace each path with an absolute regular file inside the selected vault. Compute `descriptor_id` as SHA-256 of the payload's canonical UTF-8 JSON bytes (`canonical_json_bytes` in `onboard_contracts.py`). This digest detects changes; it does not prove who wrote a live entry. Never manufacture an old write receipt.
@@ -956,6 +985,20 @@ Project paths, repeated for every selected root:
 
 Generic bundled/external workflow Skills are never installed under `<project-root>/.agent/skills` by this onboard flow.
 
+## Dashboard launch
+
+Explicitly invoke the `sbtd-workflow-onboard` Skill before requesting `sbtd dashboard` or `sbtd ui`. Ask whether the user wants to open the SBTD Workflow statistics page on this machine. The keywords alone do not authorize dependency installation, `serve`, or opening a browser. If the user declines, they can ask again in the explicitly invoked Skill.
+
+After explicit consent, locate the source checkout and read the `R2.0a: serve` section of `sbtd-runtime/docs/install-and-use.md`. Onboard installs no `sbtd-runtime/` sibling, so stop and explain if the checkout is unavailable. Explain dependency installation before running the documented commands from its root:
+
+```bash
+python3 -m pip install -r sbtd-runtime/requirements-serve.txt
+PYTHONPATH=sbtd-runtime python3 -m serve
+```
+
+Keep `serve` in the foreground. Use only documented options; Ctrl-C exits. Exit 2 for an existing instance means no browser was reopened or ticket reissued. Ask the user to stop the original and restart; do not silently stop it. `--no-open` or failed browser open writes `$SBTD_RUNTIME_HOME/pairing-ticket`; report the location only. Never read or print the ticket.
+
+
 ## Shared Python Commands
 
 ```bash
@@ -975,6 +1018,12 @@ Global-only onboarding is still supported by omitting `--projects-root` and expl
 ```bash
 python scripts/onboard.py init --platform codex --skip-project-agents --yes
 ```
+
+## Reporting
+
+Normal `check`, `init`, and `reset` report global runtime/tools/Skills plus a `projectChecks` entry for each selected root. `check-projects` and `init-projects` report only project-local checks and writes. Aggregate SBTD status priority is `failed`, `blocked`, `needs-user`, `bootstrap-required`, `success`, `skipped`. Keep each root’s path, status, reason and next step separate. Blocking preflight stops the whole installation batch.
+
+Every external Skill install result reports `requestedSource`, `sourceUsed`, `sourceRevision`, `stableSet`, `fallbackReason`, and the transaction result where applicable. `init` / `reset --json` emit one document: `requiredExternalInstall` contains the full result (including `transaction.rollbackPath` and `rollbackErrors` on failed recovery) or `null` when unnecessary. Retain it on early failure. `retiredSkills` is a report, not removal consent. Read-only RTK authenticity verification uses private probe HOME/cwd (`verificationScope=isolated-probe`); it neither creates nor reads the user’s history database.
 
 ## Verification
 

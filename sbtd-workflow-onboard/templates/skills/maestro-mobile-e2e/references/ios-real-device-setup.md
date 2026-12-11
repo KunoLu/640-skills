@@ -2,6 +2,10 @@
 
 Use this reference only when running or debugging Maestro on iOS real devices and the current failure matches the lesson index.
 
+## Visual evidence
+
+Open a real rendered PNG, key frame, or equivalent actual frame. Inspect it for clipping, broken wrapping, and overflow. Retain the screenshot path, or the actual cause when capture is impossible. Do not substitute DOM or source code for that inspection. A command JSON hierarchy can explain a missing node. It cannot prove the rendered screen.
+
 ## Metadata
 
 - Date: 2026-06-24
@@ -37,7 +41,7 @@ Maestro CLI, Xcode signing, the driver project, device connectivity, app build a
 3. Check Apple signing separately for the app and for the Maestro driver. Correct app signing does not prove driver provisioning is correct.
 4. Check real-device UDID, iOS version, installed app bundle id, and whether the installed app is the current build.
 5. Verify the Maestro driver HTTP port is reachable from the Mac. If not, use `iproxy` or `pymobiledevice3 usbmux forward`.
-6. Before treating an assertion failure as an app bug, inspect screenshot, command JSON hierarchy, Maestro log, and XCTest runner log.
+6. Before treating an assertion failure as an app bug, open the retained PNG or key frame and inspect clipping, wrapping, and overflow. Also read the command JSON hierarchy, Maestro log, and XCTest runner log. Hierarchy text is not a substitute for the frame. If no frame was captured, record the screenshot path gap and the actual cause.
 
 ## Jar Patch Protocol
 

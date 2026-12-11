@@ -1502,6 +1502,43 @@ class RealPackageCoverageTests(unittest.TestCase):
             document["baseline"]["runtime"]["implementation"],
         )
 
+    def test_upgrade_installs_recursive_payload_and_detects_nested_drift(self):
+        from sbtd_migration_files import require_private_directory
+        from sbtd_upgrade import apply_upgrade, plan_upgrade, verify_upgrade
+
+        with tempfile.TemporaryDirectory(prefix="sbtd-upgrade-bundled-") as temporary:
+            base = Path(temporary).resolve()
+            root = base / "skills"
+            vault = require_private_directory(base / "vault", create=True)
+            scope = {"schema_version": 1, "skills_roots": [str(root)]}
+            plan = plan_upgrade(scope, vault)
+            receipt = apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertEqual(verify_upgrade(plan, receipt=receipt)["status"], "aligned")
+
+            changes = {
+                "sbtd-workflow-onboard": "REFERENCE.md",
+                "gherkin-bdd": "references/scenarios.md",
+                "seo-geo": "agents/openai.yaml",
+                "project-validation": "scripts/run_validation.py",
+            }
+            for name, relative in changes.items():
+                with (root / name / relative).open("a", encoding="utf-8", newline="\n") as handle:
+                    handle.write("\n# local drift\n")
+            resources = by_name(inventory.build_inventory(scope))
+            self.assertLessEqual(changes.keys(), resources.keys())
+            for name, resource in resources.items():
+                with self.subTest(skill=name):
+                    if name not in changes:
+                        self.assertEqual(resource["classification"], "current")
+                        continue
+                    self.assertEqual(resource["classification"], "unknown-drift")
+                    self.assertEqual(
+                        [change["path"] for change in resource["details"]["changed"]],
+                        [changes[name]],
+                    )
+                    self.assertTrue((root / name / changes[name]).read_bytes().endswith(b"\n# local drift\n"))
+
 
 class ReviewRegressionTests(InventoryTests):
     def manifest_path(self) -> Path:
