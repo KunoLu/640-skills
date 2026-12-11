@@ -30,7 +30,12 @@ SCRIPTS = ROOT / "sbtd-workflow-onboard" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import sbtd_upgrade_inventory as inventory
-from onboard_contracts import ContractError, canonical_json_bytes
+from onboard_contracts import (
+    ContractError,
+    canonical_json_bytes,
+    catalog_entry_error,
+    catalog_entry_fields_valid,
+)
 
 ONBOARD_PY = SCRIPTS / "onboard.py"
 _REFERENCE_MODULE = None
@@ -99,7 +104,7 @@ def build_package(root: Path) -> Path:
     gamma_scripts.mkdir()
     (gamma_scripts / "tool.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
 
-    reference = reference_onboard()
+
     manifest = {
         "schemaVersion": 1,
         "stableSet": "2026-01-01.1",
@@ -119,7 +124,7 @@ def build_package(root: Path) -> Path:
                 "repository": "upstream",
                 "sourceSubpath": f"vendor/{name}",
                 "stablePath": f"skills/{name}",
-                "treeSha256": reference.external_tree_sha256(stable / "skills" / name),
+                "treeSha256": inventory.payload_directory_state(stable / "skills" / name)["checksum"],
             }
             for name in EXTERNAL
         },
@@ -221,17 +226,20 @@ def build_runtime_package(root: Path) -> Path:
     real_stable = SCRIPTS.parent / "assets" / "external-skills" / "stable"
     stable = package / "assets" / "external-skills" / "stable"
     manifest = json.loads((real_stable / "MANIFEST.json").read_text(encoding="utf-8"))
+    # Synthetic payloads cover the historical v1 package format without fabricating v2 provenance.
+    manifest["schemaVersion"] = 1
     for repository in manifest["repositories"].values():
+        del repository["upstreamBaseTag"], repository["syncedAt"]
         for license_file in repository["licenseFiles"]:
             destination = stable / license_file["stablePath"]
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(real_stable / license_file["stablePath"], destination)
-    reference = reference_onboard()
     for name, record in manifest["skills"].items():
+        del record["overlayId"], record["upstreamTreeSha256"]
         target = stable / record["stablePath"]
         target.mkdir(parents=True)
         (target / "SKILL.md").write_text(skill_md(name), encoding="utf-8")
-        record["treeSha256"] = reference.external_tree_sha256(target)
+        record["treeSha256"] = inventory.payload_directory_state(target)["checksum"]
     (stable / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
     return package
 
@@ -2214,6 +2222,326 @@ class ReviewRegressionTests(InventoryTests):
             ),
         )
 
+
+
+AUTO_SKILLS = {
+    "sbtd-task",
+    "gherkin-bdd",
+    "book-ddd-distilled-modeling",
+    "book-ddia-data-design",
+    "book-legacy-change-safety",
+    "book-refactoring-pass",
+    "book-release-readiness",
+    "project-validation",
+    "lessons-record",
+    "grilling",
+    "domain-modeling",
+    "codebase-design",
+    "tdd",
+    "impeccable",
+    "shadcn",
+}
+MANUAL_SKILLS = {
+    "sbtd-workflow-onboard",
+    "knowledge-base-integration",
+    "web-ui-autotest-generator",
+    "maestro-mobile-e2e",
+    "seo-geo",
+    "diagnosing-bugs",
+    "grill-me",
+    "grill-with-docs",
+    "handoff",
+    "writing-for-agents",
+    "to-spec",
+    "to-tickets",
+    "ponytail-audit",
+    "i-have-adhd",
+}
+
+
+class CatalogFieldContractTests(unittest.TestCase):
+    def test_helper_accepts_old_entry_and_rejects_bad_metadata(self) -> None:
+        old = {
+            "id": "skill:tdd",
+            "kind": "external-skill",
+            "source": {
+                "repo": "https://github.com/mattpocock/skills.git",
+                "subpath": "skills/engineering/tdd",
+                "aliases": ["tdd"],
+            },
+            "targetRole": "external-skill",
+        }
+        self.assertTrue(catalog_entry_fields_valid(old))
+        self.assertTrue(
+            catalog_entry_fields_valid(
+                {**old, "manualOnly": False, "installScope": "user-global"}
+            )
+        )
+        self.assertTrue(
+            catalog_entry_fields_valid({**old, "installScope": "workspace"})
+        )
+        for bad in (
+            {**old, "manualOnly": 0},
+            {**old, "manualOnly": "false"},
+            {**old, "installScope": "global"},
+            {**old, "note": "extra"},
+            {key: value for key, value in old.items() if key != "targetRole"},
+        ):
+            with self.subTest(bad=sorted(bad)):
+                self.assertFalse(catalog_entry_fields_valid(bad))
+
+    def test_helper_reserves_omp_command_declaration(self) -> None:
+        command = {
+            "id": "omp-command:home",
+            "kind": "omp-command",
+            "source": "templates/commands/home.md",
+            "targetRole": "omp-command",
+        }
+        self.assertTrue(catalog_entry_fields_valid(command))
+        self.assertFalse(catalog_entry_fields_valid({**command, "id": "skill:home"}))
+        self.assertIn(
+            "does not match kind",
+            catalog_entry_error({**command, "id": "skill:home"}) or "",
+        )
+        self.assertIn(
+            "target role",
+            catalog_entry_error({**command, "targetRole": "skill"}) or "",
+        )
+        self.assertIn(
+            "relative path",
+            catalog_entry_error({**command, "source": "/tmp/home.md"}) or "",
+        )
+        scoped = {**command, "installScope": ["user-global"]}
+        self.assertFalse(catalog_entry_fields_valid(scoped))
+        self.assertIn("invalid fields", catalog_entry_error(scoped) or "")
+        scoped["installScope"] = {"scope": "user-global"}
+        self.assertIsNotNone(catalog_entry_error(scoped))
+
+    def test_shipped_catalog_marks_fifteen_auto_skills(self) -> None:
+        catalog = json.loads((SCRIPTS.parent / "catalog.json").read_text(encoding="utf-8"))
+        skills = [
+            entry
+            for entry in catalog["entries"]
+            if entry["kind"] in {"bundled-skill", "external-skill"}
+        ]
+        templates = [
+            entry
+            for entry in catalog["entries"]
+            if entry["kind"] not in {"bundled-skill", "external-skill"}
+        ]
+        auto = {
+            entry["id"].removeprefix("skill:")
+            for entry in skills
+            if entry["manualOnly"] is False
+        }
+        manual = {
+            entry["id"].removeprefix("skill:")
+            for entry in skills
+            if entry["manualOnly"] is True
+        }
+        self.assertEqual(auto, AUTO_SKILLS)
+        self.assertEqual(manual, MANUAL_SKILLS)
+        self.assertEqual(len(auto), 15)
+        self.assertTrue(all(entry["installScope"] == "user-global" for entry in skills))
+        self.assertTrue(
+            all("manualOnly" not in entry and "installScope" not in entry for entry in templates)
+        )
+        self.assertFalse(any(entry["kind"] == "omp-command" for entry in catalog["entries"]))
+
+
+class CatalogMetadataTests(InventoryTests):
+    def rewrite(self, mutate) -> None:
+        path = self.pkg / "catalog.json"
+        catalog = json.loads(path.read_text(encoding="utf-8"))
+        mutate(catalog)
+        path.write_text(json.dumps(catalog), encoding="utf-8")
+
+    def test_absent_metadata_keeps_baseline_identity(self) -> None:
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        before = self.build(scope)
+        for entry in before["baseline"]["catalog"]["entries"]:
+            self.assertEqual(set(entry), {"id", "kind", "targetRole", "source"})
+        original = (self.pkg / "catalog.json").read_bytes()
+
+        def annotate(catalog: dict) -> None:
+            for entry in catalog["entries"]:
+                if entry["kind"] in {"bundled-skill", "external-skill"}:
+                    entry["manualOnly"] = entry["id"] == f"skill:{SELF_NAME}"
+                    entry["installScope"] = "user-global"
+
+        self.rewrite(annotate)
+        annotated = self.build(scope)
+        self.assertNotEqual(
+            annotated["baseline"]["baseline_id"], before["baseline"]["baseline_id"]
+        )
+        recognized = {
+            entry["id"]: entry for entry in annotated["baseline"]["catalog"]["entries"]
+        }
+        self.assertIs(recognized[f"skill:{SELF_NAME}"]["manualOnly"], True)
+        self.assertIs(recognized["skill:alpha-skill"]["manualOnly"], False)
+        self.assertEqual(recognized["skill:alpha-skill"]["installScope"], "user-global")
+        self.assertNotIn("manualOnly", recognized["agent:codex-global"])
+        self.assertEqual(
+            [row["id"] for row in annotated["resources"]],
+            [row["id"] for row in before["resources"]],
+        )
+        (self.pkg / "catalog.json").write_bytes(original)
+        restored = self.build(scope)
+        self.assertEqual(
+            restored["baseline"]["baseline_id"], before["baseline"]["baseline_id"]
+        )
+        self.assertEqual(
+            restored["baseline"]["catalog"]["entries"],
+            before["baseline"]["catalog"]["entries"],
+        )
+
+    def test_workspace_scope_is_recognized_without_new_resources(self) -> None:
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        before_ids = [row["id"] for row in self.build(scope)["resources"]]
+
+        def mark(catalog: dict) -> None:
+            catalog["entries"][0]["installScope"] = "workspace"
+
+        self.rewrite(mark)
+        document = self.build(scope)
+        marked = document["baseline"]["catalog"]["entries"][0]
+        self.assertEqual(marked["installScope"], "workspace")
+        self.assertNotIn("manualOnly", marked)
+        self.assertEqual([row["id"] for row in document["resources"]], before_ids)
+
+    def test_omp_command_declaration_is_not_installed(self) -> None:
+        command = self.pkg / "templates/commands/home.md"
+        command.parent.mkdir()
+        command.write_bytes(b"# home\n")
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        before_names = set(by_name(self.build(scope)))
+
+        def add(catalog: dict) -> None:
+            catalog["entries"].append(
+                {
+                    "id": "omp-command:home",
+                    "kind": "omp-command",
+                    "source": "templates/commands/home.md",
+                    "targetRole": "omp-command",
+                    "manualOnly": True,
+                    "installScope": "user-global",
+                }
+            )
+
+        self.rewrite(add)
+        document = self.build(scope)
+        declared = next(
+            entry
+            for entry in document["baseline"]["catalog"]["entries"]
+            if entry["id"] == "omp-command:home"
+        )
+        self.assertEqual(
+            declared["source"],
+            {
+                "path": "templates/commands/home.md",
+                "sha256": hashlib.sha256(b"# home\n").hexdigest(),
+            },
+        )
+        self.assertIs(declared["manualOnly"], True)
+        self.assertFalse(
+            any(
+                row["id"].startswith("omp-command:home@")
+                for row in document["resources"]
+            )
+        )
+        self.assertEqual(set(by_name(document)), before_names)
+
+    def test_omp_command_directory_or_missing_file_is_untrusted(self) -> None:
+        directory = self.pkg / "templates/commands"
+        directory.mkdir()
+        (directory / "home.md").write_bytes(b"# home\n")
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        original = (self.pkg / "catalog.json").read_bytes()
+        for source in ("templates/commands", "templates/commands/missing.md"):
+            with self.subTest(source=source):
+                (self.pkg / "catalog.json").write_bytes(original)
+
+                def add(catalog: dict, source: str = source) -> None:
+                    catalog["entries"].append(
+                        {
+                            "id": "omp-command:home",
+                            "kind": "omp-command",
+                            "source": source,
+                            "targetRole": "omp-command",
+                        }
+                    )
+
+                self.rewrite(add)
+                self.assert_code("source-untrusted", scope)
+
+    def test_unknown_or_mistyped_catalog_field_is_untrusted(self) -> None:
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        original = (self.pkg / "catalog.json").read_bytes()
+        mutations = (
+            lambda entry: entry.__setitem__("note", "extra"),
+            lambda entry: entry.__setitem__("manualOnly", 1),
+            lambda entry: entry.__setitem__("installScope", "global"),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                (self.pkg / "catalog.json").write_bytes(original)
+
+                def apply(catalog: dict, mutate=mutate) -> None:
+                    mutate(catalog["entries"][0])
+
+                self.rewrite(apply)
+                self.assert_code("source-untrusted", scope)
+
+    def test_lexical_catalog_paths_are_untrusted_not_unsafe(self) -> None:
+        """Lexical escapes fail closed before any filesystem classification."""
+        scope = self.scope(skills_roots=[str(self.skills_root)])
+        original = (self.pkg / "catalog.json").read_bytes()
+        cases = (
+            ("skill:alpha-skill", "source", "../outside"),
+            ("skill:alpha-skill", "source", "/tmp/outside"),
+            ("skill:alpha-skill", "source", "C:/outside"),
+            ("skill:alpha-skill", "source", "templates/skills/../alpha-skill"),
+            ("skill:gamma-skill", "subpath", "../outside"),
+            ("skill:gamma-skill", "subpath", "/tmp/outside"),
+            ("skill:gamma-skill", "repo", "https://"),
+            ("skill:gamma-skill", "repo", "https://host/path?secret=1"),
+        )
+        for entry_id, field, value in cases:
+            with self.subTest(entry_id=entry_id, field=field, value=value):
+                (self.pkg / "catalog.json").write_bytes(original)
+
+                def apply(
+                    catalog: dict,
+                    entry_id: str = entry_id,
+                    field: str = field,
+                    value: str = value,
+                ) -> None:
+                    entry = next(item for item in catalog["entries"] if item["id"] == entry_id)
+                    if field == "source":
+                        entry["source"] = value
+                    else:
+                        entry["source"][field] = value
+
+                self.rewrite(apply)
+                error = self.assert_code("source-untrusted", scope)
+                expected = (
+                    "valid HTTPS repository URL" if field == "repo" else "relative path"
+                )
+                self.assertIn(expected, error.message)
+                self.assertNotIn("unsafe-path", error.message)
+
+    def test_extra_stable_mirror_directory_is_untrusted(self) -> None:
+        extra = self.pkg / "assets/external-skills/stable/skills/retired-skill"
+        extra.mkdir()
+        (extra / "SKILL.md").write_text(skill_md("retired-skill"), encoding="utf-8")
+        self.assert_code(
+            "source-untrusted", self.scope(skills_roots=[str(self.skills_root)])
+        )
+
+    def test_linked_mirror_sibling_is_unsafe(self) -> None:
+        skills = self.pkg / "assets/external-skills/stable/skills"
+        (skills / "retired-skill").symlink_to(skills / "gamma-skill", target_is_directory=True)
+        self.assert_code("unsafe-path", self.scope(skills_roots=[str(self.skills_root)]))
 
 if __name__ == "__main__":
     unittest.main()

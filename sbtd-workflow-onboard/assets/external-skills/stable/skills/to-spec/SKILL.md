@@ -1,6 +1,6 @@
 ---
 name: to-spec
-description: "Turn the current conversation into a spec and publish it to the project issue tracker: no interview, just synthesis of what you've already discussed."
+description: "Manual-only (/to-spec or $to-spec). Never auto-invoke. Turn agreed requirements into a spec for the project issue tracker."
 disable-model-invocation: true
 ---
 

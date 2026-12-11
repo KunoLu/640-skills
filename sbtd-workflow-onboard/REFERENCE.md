@@ -9,7 +9,7 @@
 
 `catalog.json` is the runtime source of truth for these paths, all bundled Skill ids, and every external Skill repository/subpath/alias. `catalog.schema.json` defines its Draft 2020-12 contract; `examples/catalog.minimal.json` is the minimal valid shape. The root installers require both catalog files, and `scripts/onboard.py` rejects duplicate ids, absolute or escaping paths, malformed HTTPS repository URLs, invalid kind/id/target-role combinations, wrong local source types, missing sources, and bundled Skill frontmatter identity mismatches before processing a command.
 
-> **v2 delivery boundaries:** canonical payload is 14 bundled / 19 external Skills. Project setup uses SBTD checks without Trellis initialization. Managed host-entry retirement, task libraries, developer identity, migration plan/apply/verify/reconcile, cleanup/recovery and root-installer forwarding have separate records. A source checkout, an installed copy, or this document is not release, deployment, or host-acceptance proof. Published tags and their evidence establish release and platform status. Existing legacy data is preserved. Antigravity CLI support is not claimed here.
+> **Delivery boundaries:** canonical payload is 14 bundled / 15 external Skills. Project setup uses SBTD checks without Trellis initialization. Managed host-entry retirement, task libraries, developer identity, migration plan/apply/verify/reconcile, cleanup/recovery and root-installer forwarding have separate records. A checkout, installed copy, or this document is not release, deployment, or host-acceptance proof. Published tags and their evidence establish release and platform status. Existing legacy data is preserved. Antigravity CLI support is not claimed here.
 
 The P1-01 argument/codec modules and `onboard-contracts.schema.json` provide the exchange contracts. P1-12 exposes migration plan/apply/verify. Historical Codex/OMP deployment producers no longer emit Graft operations; a sealed plan that still contains them fails closed. Cleanup and recovery are implemented by their owning tasks. Contract validation checks declared structures and relationships; filesystem safety, authorization and actual operations remain stage-owned.
 
@@ -117,7 +117,7 @@ Normal onboarding:
 3. Resolves all project roots and AGENTS scope, then runs complete `check-projects` before any installation or configuration write.
 4. Runs the setup preflight and displays the selected domain's retirement plan **before** repairing the Agent CLI or npm. The plan grants no removal rights. An unsafe retirement or overlapping target stops setup before those repairs.
 5. Checks the generic MCP write scope and global tools, then repairs the selected CLI or runtime if needed. Project-only setup skips these global operations. Ordinary `init` does not retire registrations.
-6. Preserves the existing optional RTK, caveman, Java, and Maestro decisions.
+6. Preserves the existing optional RTK, Java, and Maestro decisions. It does not install, upgrade, or delete retired Skills.
 7. `init` installs missing required external Skills and repairs invalid copies only when the selected registrations no longer need executables in the directory. A recognized historical primary already missing from the original does not itself prevent repair; other executable dependencies still count. `reset` force-reinstalls required external Skills from the current stable snapshot only after its own replacement gates pass.
 8. Optionally configures selected generic user/global MCP servers. Ordinary `init` does not retire host entries. `reset` retires a proven entry only when the displayed digest, `--yes`, and an existing private `--retirement-backup-root` are all present. See [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment).
 9. Checks project-only Playwright and React Bits conditions for every root.
@@ -211,22 +211,21 @@ The retired `trellis-workflow` and `trellis-channel` bundled Skills were removed
 
 The Onboard rename is a bundled migration: normal `plan` reports any detected legacy target, and normal `init` / `reset` removes it only after the canonical `sbtd-workflow-onboard/SKILL.md` exists with matching frontmatter. Project-only `init-projects` never inspects or modifies global Skill directories.
 
-All 19 referenced external Skills are also required globally:
+All 15 referenced external Skills are also required globally. Nine are manual-only; installation does not enable automatic invocation for them.
 
 | Skill | Repository |
 |---|---|
 | `diagnosing-bugs`, `tdd`, `grill-me`, `grill-with-docs`, `grilling`, `domain-modeling`, `codebase-design`, `handoff`, `writing-for-agents`, `to-spec`, `to-tickets` | `https://github.com/mattpocock/skills.git` |
 | `impeccable` | `https://github.com/pbakaus/impeccable.git` |
-| `ui-ux-pro-max` | `https://github.com/nextlevelbuilder/ui-ux-pro-max-skill.git` |
 | `shadcn` | `https://github.com/shadcn-ui/ui.git`, subpath `skills/shadcn` |
-| `ponytail`, `ponytail-review`, `ponytail-audit`, `ponytail-debt` | `https://github.com/DietrichGebert/ponytail.git`, subpaths `skills/<name>` |
+| `ponytail-audit` | `https://github.com/DietrichGebert/ponytail.git`, subpath `skills/ponytail-audit` |
 | `i-have-adhd` | `https://github.com/ayghri/i-have-adhd.git`, subpath `skills/i-have-adhd` |
 
 ### Ponytail Provider Boundary
 
-The four Ponytail Skills are ordinary required external Skills: no install confirmation, no optional group, and a missing or invalid copy is installed or repaired from the vendored stable set with the same transaction semantics as every other required Skill. Onboard is the stable skill-only provider and never installs, enables, disables, trusts, or removes the official Ponytail plugin; `ponytail-gain` and `ponytail-help` belong only to that plugin and are never Onboard-managed.
+`ponytail-audit` is the required, manual-only Ponytail Skill. Normal `init` and `reset` install or repair it from stable with the same transaction as every other required external Skill. Onboard never installs, enables, disables, trusts, or removes the official Ponytail plugin.
 
-`check --json` reports `ponytailProvider` with `provider` (`onboard-stable` / `conflict` / `unknown`), `skillStatus` (`complete` / `partial` / `missing` / `invalid`), `pluginStatus` (`installed-enabled` / `installed-disabled` / `missing` / `cli-unavailable`), per-platform detail, and `nextStep`. Detection is read-only: Codex uses `codex plugin list --json`; OMP uses `omp plugin list --json` only when `~/.omp` already exists, because merely starting an unconfigured OMP CLI may create that directory. A missing `~/.omp` reports OMP as `not-configured` without invoking the CLI. Codex matches only canonical `ponytail@ponytail` (or name `ponytail` with marketplace `ponytail`); OMP matches name `ponytail` only when its source / install spec normalizes to the official `github.com/DietrichGebert/ponytail` repository. Same-named third-party packages never count.
+`check --json` reports `ponytailProvider` with `provider` (`onboard-stable` / `conflict` / `unknown`), `skillStatus` (`complete` / `missing` / `invalid`), `pluginStatus` (`installed-enabled` / `installed-disabled` / `missing` / `cli-unavailable`), per-platform detail, and `nextStep`. Detection is read-only: Codex uses `codex plugin list --json`; OMP uses `omp plugin list --json` only when `~/.omp` already exists, because merely starting an unconfigured OMP CLI may create that directory. A missing `~/.omp` reports OMP as `not-configured` without invoking the CLI. Codex matches only canonical `ponytail@ponytail` (or name `ponytail` with marketplace `ponytail`); OMP matches name `ponytail` only when its source / install spec normalizes to the official `github.com/DietrichGebert/ponytail` repository. Same-named third-party packages never count.
 
 An enabled official plugin is `provider=conflict`: `check` exits non-zero and `init` / `reset` block before writing stable copies; the root installers stop with the same guidance. The remedy is manual — disable or remove the plugin with the platform's own CLI, then rerun. An installed-but-disabled plugin is reported without blocking. When any platform CLI cannot be queried or its output cannot be parsed (and no enabled plugin was proven on the other platform), `provider=unknown`: Onboard neither fabricates a clean state nor blocks on unproven conflict.
 
@@ -262,13 +261,13 @@ Preparation and commit are separate phases. Every selected Skill is resolved, co
 
 No automatic source fallback occurs. Stable manifest, containment, checksum, license, or snapshot validation failures are fatal for `auto` and `stable`; upstream acquisition or validation failures are fatal for `upstream`. Target-side staging, permission, disk, commit, and rollback failures are always fatal. A local commit failure attempts to restore all prior targets; if any restore step fails, the transaction reports and retains the rollback directory path instead of deleting the only remaining backup copy.
 
-For a standalone installation, `SBTD-NOTICES/` travels inside the selected Skill. Stable installs copy that repository's manifest-listed license and notice bytes; explicit upstream installs take those files from the acquired revision. Supplemental MIT texts apply only to the Phosphor metadata in `ui-ux-pro-max` and the original work behind `impeccable/reference/{ios,android}.md`. Impeccable's Apache license and its own attribution notice remain separate. A source that already uses the reserved directory is rejected rather than overwritten.
+For a standalone installation, `SBTD-NOTICES/` travels inside the selected Skill. Stable installs copy that repository's manifest-listed license and notice bytes; explicit upstream installs take those files from the acquired revision. Impeccable carries its Apache license and notice, alongside the supplemental MIT license for the originals behind `reference/{ios,android}.md`. A source already using the reserved directory is rejected rather than overwritten.
 
-The manifest digest still verifies the unmodified mirror. Explicit upgrade compares the target with the complete standalone installation, including notices. An existing bare mirror is not silently adopted: review the reported drift and choose preserve or replace. Recovery restores the previous complete directory, including any original notices.
+The final manifest digest verifies the mirror after overlays, before installation notices. Explicit upgrade compares the target with the complete standalone installation, including notices. An existing bare mirror is not silently adopted: review the reported drift and choose preserve or replace. Recovery restores the previous complete directory.
 
 #### 许可随分发单元交付：验收场景
 
-- **Scenario: 完整 Onboard 包** — Given 包含固定技能快照，When 使用官方 Skills CLI 复制整个 Onboard 包，Then Phosphor 元数据与 Impeccable 两份平台文档原作均有明确归属及对应 MIT 全文；Matt 与 SEO 的既有声明保持原样。
+- **Scenario: 完整 Onboard 包** — Given 固定的 Impeccable 快照，When 安装完整 Onboard 包，Then 两份平台文档的原作及 MIT 全文可查阅，本地改动与上游 Apache 许可分别标注。
 - **Scenario: 独立安装及重装** — Given 只选择一个 External Skill，When 安装或重装后单独分发该目录，Then 无需访问 Onboard 父目录即可读取该技能适用的版权、许可证和通知；不把其他技能的许可证当成该技能的许可。
 - **Scenario: 升级与保留冲突** — Given 目标存在旧的独立安装或与受管内容冲突，When 运行显式升级，Then 获准替换的目标随新内容取得相应许可；选择保留的目标及其原有通知不变。
 - **Scenario: 写入失败** — Given 目标已有内容与通知，When 安装事务在移动原目录后失败，Then 按既有恢复契约同时保全原内容和原通知，不留下新旧混合的安装单元。
@@ -288,7 +287,16 @@ The manifest digest still verifies the unmodified mirror. Explicit upgrade compa
 
 `init` / `reset --json` embed the required installation report under `requiredExternalInstall` in the single root document, including when installation fails before template writes. Per-Skill source metadata and `transaction` recovery fields remain available; the field is `null` when no required installation ran. Existing root plan fields and exit-code semantics are unchanged.
 
-The vendored stable set lives at `assets/external-skills/stable/`. Its `MANIFEST.json` is the single source of truth for stable-set id, upstream repository, full commit SHA, upstream subpath, local stable path, tree SHA-256, and license/NOTICE files. The snapshots are upstream content copied unchanged. Do not hand-edit them. A vendored Skill's verification scope is its distributed subtree: upstream repository-root development tests that cannot collect standalone inside the subtree are an environment mismatch, not a product regression (2026-10-26 Windows migration, M15); full upstream test suites run only in a full upstream checkout. CI checks the stable set with the installer-owned `stable_external_skill_source()` validation, never a second digest algorithm.
+#### Stable mirror replay
+
+`assets/external-skills/stable/MANIFEST.json` is the only lock. It pins each full commit and the date it was synced. `upstreamBaseTag` is a reference, not a claim that the tag resolves to the same commit. `upstreamTreeSha256` covers the pristine subtree; `treeSha256` covers the distributed tree. `overlayId` names the exact edits in `OVERLAYS.json`, or is `null` for an unmodified Skill.
+
+- **Scenario: 锁定镜像可重放** — Given 锁定提交的原样目录、Manifest 和补丁声明，When 在暂存目录执行 `apply_external_overlays.py --apply`，Then 产物匹配最终树指纹，重复执行不改写。
+- **Scenario: 拒绝漂移** — Given 原样树或最终树偏离锁定指纹，When 执行 `--apply`，Then 命令拒绝，并且不改写其他技能。`--check` 只读校验最终树和逆向重放。
+
+Run `python scripts/apply_external_overlays.py --check` on the distributed tree. To reproduce it, stage the manifest, overlay declarations, manifest-listed license files and pristine subtrees at their `stablePath` values. Run `python scripts/apply_external_overlays.py --apply --stable-root <staging-root>`. Do not hand-edit mirrored files. Validate upstream repo-wide tests only in the full upstream checkout, not in a vendored subtree.
+
+The declarations apply to stable mirrors, not explicit `--source upstream` evaluation. Use an isolated Skill root to evaluate raw upstream invocation policy.
 
 Promote a reviewed repository revision explicitly:
 
@@ -296,6 +304,7 @@ Promote a reviewed repository revision explicitly:
 python scripts/onboard.py promote-external-skills-stable \
   --repository <manifest-repository-id> \
   --revision <full-40-character-commit-sha> \
+  --upstream-base-tag <reference-tag> \
   --stable-set <yyyy-mm-dd.index> \
   --yes
 ```
@@ -310,6 +319,7 @@ python scripts/onboard.py promote-external-skills-stable \
   --repository <new-repository-id> \
   --repo <upstream-https-url> \
   --revision <full-40-character-commit-sha> \
+  --upstream-base-tag <reference-tag> \
   --stable-set <yyyy-mm-dd.index> \
   --license <spdx-license-id> \
   --license-file "LICENSE=licenses/<new-repository-id>-LICENSE" \
@@ -322,11 +332,51 @@ Legacy aliases remain recognized for migration: `diagnose` → `diagnosing-bugs`
 
 ## Skills That Keep Their Existing Scope
 
-- `caveman`: user-level global and still requires its existing explicit installation decision when missing. Replacement and backup cover only `caveman`, `caveman-*`, `cavecrew`, and `cavecrew-*`; broader `caveman*` / `cavecrew*` prefix matching is detection-only for the fail-closed symlink guard, which also covers nested symlinks at any depth inside an abnormal core. A known version requires the complete mutable family directory set and payload fingerprints to match a reviewed snapshot, using the existing generated-cache exclusions. Matching the core alone never authorizes replacement: partial, mixed, or customized payloads are reported as unknown drift, and an abnormal core cannot authorize replacing unrecognized companions. The staged source must match the pinned full family, and the live target is rechecked before replacement. Known older payloads are backed up before upgrade; replaceable non-symlink abnormal cores may be repaired when no unknown companion exists. Human `plan`, `install-caveman`, `init`, and `reset` reports include refusal reasons, retained backup paths, and restore errors. Caveman maintenance remains optional and does not turn a successful required installation into failure. Hooks, statusline, plugins, and extensions remain user-managed. Monitoring only reports drift; changing the maintenance baseline requires reviewing the complete family and installer / hook behavior and updating ref, revision, core hash, family fingerprints, and tests together. The external Skill owns manual style and intensity; the global AGENTS template owns automatic lifecycle with a monotonic eligibility latch. Only a new primary goal resets it, and protected replies preserve automatic state.
+- Retired Skill directories are not maintained here. See [Retired Skills](#retired-skills).
 - React Bits Free/Starter/Pro/Ultimate: project-only and conditional.
 - Project Playwright CLI / `@playwright/test`: project-only and conditional.
 
 Java 17+ and Maestro CLI remain local development environment prerequisites, not project dependencies. They keep their existing conditional confirmation flow.
+
+<a id="retired-skills"></a>
+
+## Retired Skills
+
+`check`, `plan`, `init`, `reset`, and each selected upgrade Skills root report `retiredSkills`. Those commands do not delete the directories. Removal uses the existing `cleanup-legacy --phase plan|apply|rollback` commands, a private vault, and confirmation of the current `plan_id`. See [Cleanup runtime](#cleanup-runtime).
+
+The closed name set is exact. A missing name is omitted. A name outside the set is not opened and is not a row.
+
+- Published external copies: `ui-ux-pro-max`, `ponytail`, `ponytail-review`, `ponytail-debt`. `ponytail-audit` stays required and is not in this set.
+- Reviewed Caveman family, the same 14 directory names at each reviewed snapshot through `v5.1.0`: `cavecrew`, `caveman`, `caveman-commit`, `caveman-compress`, `caveman-discover`, `caveman-evidence-review`, `caveman-explore`, `caveman-help`, `caveman-learn`, `caveman-manage`, `caveman-optimize`, `caveman-review`, `caveman-setup`, `caveman-stats`.
+
+`megacave`, `ultracave`, and every other name are outside the set.
+
+```json
+"retiredSkills": {
+  "roots": ["<absolute skills root>"],
+  "candidates": [{"kind": "skill-directory", "name": "<closed-set name>", "path": "<absolute path>"}],
+  "blocked": [{"kind": "skill-directory", "name": "<closed-set name>", "path": "<absolute path>", "reason": "<non-empty>"}],
+  "outsideClosedSet": "not-inspected"
+}
+```
+
+A candidate is a direct child whose bytes match a reviewed published fingerprint, including `SBTD-NOTICES/` when that fingerprint includes notices. Regular Python bytecode files (`.pyc` and `.pyo`) and `__pycache__` directories containing only those files do not affect ownership. The full tree still must pass path and permission checks; its snapshot, backup, and rollback include the caches. A user-installed, edited, unknown, or symlinked copy of a closed-set name is `blocked` and kept. A symlink is not followed. An empty `__pycache__` or one containing user files also blocks cleanup. `init` and `reset` do not install or upgrade a retired name. They still install `ponytail-audit`.
+
+An enabled official Ponytail plugin remains `ponytailProvider.provider=conflict` and still blocks `check`, `init`, and `reset` before any stable write. A retired `ponytail` directory does not clear that conflict. See [Ponytail Provider Boundary](#ponytail-provider-boundary).
+
+The sealed cleanup plan keeps the same closed-set rows at `payload.shared.skills.candidates` and `payload.shared.skills.blocked`. It omits every name outside the set. `plan` does not mutate targets. `apply` requires `--confirm-cleanup` equal to the current `plan_id` and writes backups only inside the selected private vault before removal. `rollback` requires that plan and its matching apply receipt. Unconfirmed apply and unmatched rollback leave the Skills root unchanged.
+
+If your own same-named Skill blocks the batch, locate it in `payload.shared.skills.blocked` in the private plan. Verify that it is yours, then use its original manager to relocate it or move the whole directory to a safe location outside the selected Skills root. Do not delete unknown content or remove files to make the fingerprint match. Run `cleanup-legacy --phase plan` again, review the remaining candidates, and confirm the fresh `plan_id` before applying. If the directory cannot be moved safely, leave the batch blocked.
+
+场景（CLI 回归测试见 `PublishedSkillRetirementTests`）：
+
+- Given 已发布的技能仅新增常规 Python 字节码缓存，When 预览、确认退役并凭回执回滚，Then 技能可退役，私有备份及恢复后的目录保留完整缓存字节。
+- Given 同名技能为用户自装，或 `__pycache__` 为空、含用户文件或存在链接，When 预览或尝试执行该清理批次，Then 整批阻断，原目录保留；移开已确认归己的冲突后须生成并确认新计划。
+
+On Windows, cleanup additionally proves that it can replay the tree's native permissions. A tree without that proof is preserved.
+[Fingerprint provenance](assets/retired-skill-fingerprints.json) records the reviewed commits and tree hashes.
+
+Selected upgrade reports `retiredSkills` only for Skills roots included in that upgrade scope. Other directories are not probed.
 
 ## Project Checks
 
@@ -648,6 +698,8 @@ python <installed-onboard.py> migration --phase reconcile --manifest <private-ma
 
 Batch `migration --phase cleanup` consumes its bound verification and confirmed `verification_id`. It never adds fresh targets to an immutable manifest. Standalone `cleanup-legacy --phase plan|apply|rollback` seals a fresh candidate set and requires confirmation of its `plan_id`. Rollback additionally requires the matching apply receipt. Neither ID establishes ownership on its own.
 
+Retired Skill removal uses that same standalone command and private vault. The read-only report is [Retired Skills](#retired-skills). Batch cleanup does not add those names to an old manifest.
+
 Batch cleanup does not redeploy. It may retain changed or absent deployment-discovery inputs only when a closed dependency check proves they do not influence cleanup: project-root identity, actual vendor footprints, all declared operation targets, ownership/source references and the backup scope remain protected. Both observations must be ordinary files or absent; new discovery paths, profile/tool binding changes, symlinks, unknown kinds and unproven dependencies still reject. Receipt-proven input changes keep their existing rules. Accepted unrelated observations are recorded as `deployment_only_inputs`, not as fresh deployment acceptance. Apply, deploy, reconcile, verify and recovery do not inherit this exception. Retained assets and root/branch/HEAD are rechecked at the last mutation gate and before acceptance publication.
 
 After a verification whose `status` is `verified`, the Agent proactively offers cleanup: it displays the batch-sealed candidates from the verification's per-project `cleanup_candidates` and `shared_cleanup_candidates`, and runs `cleanup-legacy --phase plan` so the actual fresh candidate list is displayed as well — the combined confirmation happens only after both lists are shown, and items that were not detected are not listed. A user who declines is told that `sbtd cleanup`, `清理工作流` or the same explicit intent re-triggers the flow later. The trigger authorizes read-only detection and planning only; the explicit yes after the displayed scope authorizes execution, and one confirmation covers the displayed combined scope of batch-sealed and freshly planned candidates. Run the batch cleanup first; if it changed originals sealed by the fresh plan, regenerate that plan and display the remaining work. During the same confirmed cleanup run, the original consent also covers a plan that only removes overlap targets proven completed by the bound batch receipt, provided the remaining targets and effects are unchanged. This ordinary reduction needs no second yes; added targets or changed effects require renewed consent. Unexplained disappearance, user edits and conflicting/failed evidence still stop the flow for reconciliation. Use the current plan's id even when consent carries forward. The Agent reads `verification_id` / `plan_id` from the CLI JSON output itself; the user never pastes a hash. Normal `init` / `reset` never performs this cleanup. Entry selection is batch evidence first: only missing batch evidence falls back to a fresh plan for the retired `.trellis` / Skill targets as well, while stale, conflicting or failed batch evidence is preserved and resolved first — never used as a fallback reason to bypass a gate.
@@ -775,7 +827,7 @@ Run the root installers from their complete checkout: `installer_source_check.py
 
 If a write is refused because the package is mixed or obsolete, select a complete compatible source rather than copying a newer entrypoint into an old installation. Setup, standalone cleanup, migration (including reconcile), upgrade, and recovery require the components used by that route. `upgrade --phase verify --probe` may write and is not a disk-only check. `--no-mcp` does not waive setup's write checks.
 
-Before optional CLI or MCP writes, the installers validate the required Skill payloads and check for overlapping Caveman targets. A Codex MCP menu write needs a supported TOML reader; an empty menu with no configuration to read does not. `--no-mcp` only skips that menu. Source compatibility does not authenticate the source or grant retirement consent.
+Before optional CLI or MCP writes, the installers validate the required Skill payloads. They do not delete a retired Skill directory. A selected write that would overlap a closed-set name stops before that write; removal stays on confirmed `cleanup-legacy`. A Codex MCP menu write needs a supported TOML reader; an empty menu with no configuration to read does not. `--no-mcp` only skips that menu. Source compatibility does not authenticate the source or grant retirement consent.
 
 Standalone cleanup:
 
@@ -973,7 +1025,7 @@ Windows 工具检测契约（同次迁移 M03/M04/M05 的固化）：`.CMD`/`.BA
 
 可选 shell profile 仍校验 `path`、`shell`（`bash`／`zsh`／`powershell`）及绝对 `bin` 的输入。升级不改写其内容，不追加 PATH，也不执行 profile 进行验证。宿主协议与 Skills 探针使用独立的显式授权。
 
-`decisions` 以计划中的绝对目标路径为键，值为 `replace` 或 `preserve`。缺失受管资产进入安装；当前内容跳过；未知内容必须选择后重新计划，先展示额外文件及替换影响。身份不符、不安全路径或候选重叠不能靠 `replace` 放行。保留差异属于例外，不是完全对齐。个人 Skills、Caveman 未知定制、插件、hooks、账号与凭据不在默认升级范围。
+`decisions` 以计划中的绝对目标路径为键，值为 `replace` 或 `preserve`。缺失受管资产进入安装；当前内容跳过；未知内容必须选择后重新计划，先展示额外文件及替换影响。身份不符、不安全路径或候选重叠不能靠 `replace` 放行。保留差异属于例外，不是完全对齐。个人 Skills、闭集外目录、插件、hooks、账号与凭据不在默认升级范围。闭集内退役目录只进入 `retiredSkills` 报告，upgrade apply 不删除它们。
 
 缺失的宿主 MCP 配置或 shell profile 不会因列入 scope 而被创建。已完成退役的缺失配置，只有与原确认计划、写入回执及当前状态均匹配时才可恢复。
 
@@ -1167,7 +1219,7 @@ python scripts/onboard.py recovery --phase apply \
 | OMP 空白目录覆盖 | Given 独立退役的 agent 目录覆盖值仅含空白；When 根据会话配置确定目标；Then 按未设置该变量处理，其余归属和确认要求不变 |
 | Windows 私有证据 | Given 私有 vault 的访问规则不向文件继承；When 退役创建备份或日志；Then 新文件本身必须先具备可验证的私有权限，否则不写入原件或日志内容 |
 | 目录恢复发布 | Given 前驱已在预检通过后变化；When 恢复准备发布新目录或替换目录；Then 在发布前重新核验，不能证明前驱状态时不发布 |
-| Caveman 原件保全 | Given 安装失败且暂存原目录内的文件已变化；When 回退安装；Then 不把已变目录移回有效路径，报告恢复失败并保留原件 |
+| 退役目录回滚 | Given 已确认的 cleanup-legacy apply 已把闭集候选备份到私有 vault；When rollback 使用同一 plan 与匹配 receipt；Then 原件字节回到原路径，闭集外目录保持不动 |
 | 安装器只读预检 | Given Python 从项目目录启动；When 根安装器加载预检；Then 只从受信的解释器和包路径导入，在修复 CLI 前展示退役计划 |
 | 首次 OMP 菜单 | Given 正常初始化时尚无 OMP 根；When 操作者确认菜单首次创建该根；Then 在已核对的目标补齐规则镜像，不覆盖其他人已写入的规则 |
 | 独立清理的会话范围 | Given OMP 会话可能将相对覆盖值解析到不同路径；When 预览或消费清理计划；Then 未证明范围前不签发或消费退役确认 |
@@ -1228,3 +1280,19 @@ python scripts/onboard.py recovery --phase apply \
 | 升级源与首次 OMP 安装 | Given 旧流程源仅支持只读检查，或首次安装已绑定的父目录发生变化；When 请求升级写入或继续安装 Skill 与规则；Then 不向旧引擎或替代目录写入，独立的只读检查不因此获得写权限 |
 | 厂商卸载最后一次核验 | Given Windows 正在核验现场，或 Linux 独立清理正在核验备份；When 保留资产的授权或现场文件发生变化；Then 不启动厂商卸载，保留变化后的现场及原件 |
 | Darwin 升级及 v2 目录清理 | Given 即将发布退役编辑或移除文件、目录；When 备份及必要原生权限证明无法覆盖最终变更；Then 不丢弃仍可恢复的原件，不为未完成的变更签发成功回执 |
+
+### 退役技能清理场景
+
+本仓库以 Markdown 场景映射可观察行为，不生成 `.feature`。场景正文中文，结构关键词英文。字段名与 [Retired Skills](#retired-skills) 一致。
+
+| Scenario | Given / When / Then |
+|---|---|
+| 只读报告 | Given 选定 Skills 根上有指纹匹配的闭集目录，以及闭集外目录；When `check`、`plan`、`init`、`reset` 或所选 upgrade Skills 根返回 JSON；Then 该根给出 `retiredSkills.candidates` 与 `retiredSkills.blocked`，`outsideClosedSet` 为 `not-inspected`，不逐条列出闭集外目录，且这些命令不删除目录 |
+| 用户自装与改动副本 | Given 闭集名称存在，但字节不是已发布安装指纹；When 上述命令或 `cleanup-legacy --phase plan`；Then 该项只进入 `blocked`，`reason` 含 `fingerprint`，磁盘不变 |
+| 符号链接 | Given 闭集名称本身或其内部路径是 symlink；When plan；Then 该项 `blocked`，`reason` 含 `link`，不跟随链接 |
+| 未确认不写入 | Given plan 只有候选、没有 blocked；When apply 未带当前 `plan_id`；Then 目标与 vault 均无新写入 |
+| 确认后私有备份再删除 | Given 操作者确认当前 `plan_id`；When `cleanup-legacy --phase apply --plan <vault-plan> --confirm-cleanup <plan_id>`；Then 私有 vault 先保存原件，再移除候选；闭集外目录保持原样 |
+| 匹配回执才回滚 | Given apply receipt 与该 plan 匹配；When `cleanup-legacy --phase rollback` 确认同一 `plan_id`；Then 原件字节回到原路径。无匹配回执时不恢复 |
+| 闭集外不探测 | Given Skills 根还有 `megacave`、`ultracave` 或其他未知目录；When 任一上述报告或 cleanup-legacy plan；Then 这些名称不是单独一行，只由 `outsideClosedSet: not-inspected` 总述，并保持原样 |
+| Provider 冲突仍守 audit | Given 官方 Ponytail plugin 已启用；When `check`、`init` 或 `reset`；Then `ponytailProvider.provider` 为 `conflict`，写入 stable 副本前阻断。退役的 `ponytail` 目录不解除冲突，也不代替 `ponytail-audit` |
+| 不补装退役名称 | Given 闭集名称缺失；When `init` 或 `reset`；Then 不安装这些名称，仍按既有事务安装 `ponytail-audit` |

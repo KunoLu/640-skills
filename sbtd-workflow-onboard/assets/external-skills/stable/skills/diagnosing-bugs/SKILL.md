@@ -1,6 +1,7 @@
 ---
 name: diagnosing-bugs
-description: Diagnosis loop for hard bugs and performance regressions. Use when the user says "diagnose"/"debug this", or reports something broken/throwing/failing/slow.
+description: "Manual-only (/diagnosing-bugs or $diagnosing-bugs). Never auto-invoke. Diagnose hard bugs and performance regressions."
+disable-model-invocation: true
 ---
 
 # Diagnosing Bugs

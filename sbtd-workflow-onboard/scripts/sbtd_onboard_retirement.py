@@ -31,6 +31,35 @@ from sbtd_retirement_paths import LEGACY_LAUNCHER_RELATIVE
 INSTALLER_WRITE_CONTRACT = 3
 
 
+def retired_skills_report(*roots: Path) -> dict[str, Any]:
+    """Present Skill findings without authorizing writes or changing a sealed plan."""
+    from sbtd_retirement import RETIRED_SKILL_SCOPE, inspect_retired_skills
+
+    observed = [inspect_retired_skills(root) for root in roots]
+    return {
+        "roots": [str(root) for root in roots],
+        "scope": RETIRED_SKILL_SCOPE,
+        "outsideClosedSet": "not-inspected",
+        "candidates": [item for report in observed for item in report["candidates"]],
+        "blocked": [item for report in observed for item in report["blocked"]],
+        "nextStep": "Run cleanup-legacy --phase plan to review removal separately.",
+    }
+
+
+def print_retired_skills(payload: Mapping[str, Any]) -> None:
+    report = payload.get("retiredSkills")
+    if not report or not (report["candidates"] or report["blocked"]):
+        return
+    print("\nRetired Skills (read-only):")
+    print(report["scope"])
+    for item in report["candidates"]:
+        print(f"- Candidate: {item['path']}")
+    for item in report["blocked"]:
+        print(f"- Preserved: {item['path']}: {item['reason']}")
+    if report["candidates"]:
+        print(f"  {report['nextStep']}")
+
+
 def _skill_seal(value: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 

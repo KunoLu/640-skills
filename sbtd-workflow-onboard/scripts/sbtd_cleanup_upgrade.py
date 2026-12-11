@@ -855,6 +855,7 @@ def restore_cleanup_tree(
     backup_ref: Mapping[str, Any], target: Path, proof: Mapping[str, Any],
     *, scope: Path, private_root: Path, before_publish: Callable[[], None], on_commit: Callable[[str], None],
 ) -> None:
+    """Restore a sealed, natively replayable tree for batch or standalone cleanup."""
     check_cleanup_original(backup_ref, proof, private_root=private_root)
     _require_absent_cleanup_destination(target)
     try:

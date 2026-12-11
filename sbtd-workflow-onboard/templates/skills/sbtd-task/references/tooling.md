@@ -8,7 +8,7 @@ Prefer RTK for ordinary terminal output where appropriate. Missing RTK falls bac
 
 Report-producing tests use native/project report-safe commands unless wrapper execution and side effects are proven. If report files are missing, stale, unchanged or show cache replay, rerun natively; cached text is not evidence. Report RTK used/skipped-for-report/fallback-native with the reason.
 
-Onboard owns installation, update/reset, canonical Skills, paths and source integrity. An ordinary task is not permission to install runtimes/global packages, overwrite global rules, migrate user data or change an external provider. Preserve the managed stable external set and licenses, the Ponytail provider-conflict boundary, optional Caveman installation/known-family maintenance, and explicit style activation; do not fork mirrors or silently switch to upstream/latest. Check is read-only, not repair.
+Onboard owns installation, update/reset, canonical Skills, paths and source integrity. An ordinary task is not permission to install runtimes/global packages, overwrite global rules, migrate user data or change an external provider. Preserve the managed stable external set and licenses, and the Ponytail provider-conflict boundary for `ponytail-audit`. Report retired Skill copies; do not repair or delete them from an ordinary task. Do not fork mirrors or silently switch to upstream/latest. Check is read-only, not repair.
 
 Public Skills bootstrap installs Onboard only; project-only does not inspect/install/configure global tools/Skills/MCP/HOME. Configuration files or package shells alone do not prove a host session or MCP works. Resolve actual active HOME/Skill roots rather than hardcoding default paths; preserve unrelated entries, comments and user modifications.
 

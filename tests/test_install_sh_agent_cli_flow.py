@@ -122,18 +122,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             fi
             npm_installed=false
             agent_installed=false
-            caveman_installed=true
-            caveman_state=current
             external_installed=true
             [ -f "$FAKE_STATE_DIR/npm" ] && npm_installed=true
             [ -f "$FAKE_STATE_DIR/agent" ] && agent_installed=true
-            if [ -f "$FAKE_STATE_DIR/caveman-missing" ]; then
-              caveman_installed=false
-              caveman_state=missing
-            elif [ -f "$FAKE_STATE_DIR/caveman-abnormal" ]; then
-              caveman_installed=false
-              caveman_state=abnormal
-            fi
             [ -f "$FAKE_STATE_DIR/external-missing" ] && external_installed=false
 
             case "$mode" in
@@ -167,17 +158,13 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                   fi
                   rtk_installed=true
                   [ -f "$FAKE_STATE_DIR/rtk-missing" ] && rtk_installed=false
-                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":%s},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"caveman","installed":%s,"maintenanceState":"%s"},{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$rtk_installed" "$caveman_installed" "$caveman_state" "$external_installed"
+                  printf '{"runtime":{"npm":{"installed":%s}},"tools":[{"name":"rtk","installed":%s},{"name":"trellis","installed":true},{"name":"java","installed":true},{"name":"maestro","installed":true}],"skills":[{"name":"diagnosing-bugs","group":"referenced","installed":%s}],"manualChecks":[]}\n' "$npm_installed" "$rtk_installed" "$external_installed"
                   if [ -f "$FAKE_STATE_DIR/check-json-exit" ]; then
                     exit "$(tr -d '[:space:]' < "$FAKE_STATE_DIR/check-json-exit")"
                   fi
                 else
                   printf 'preflight check\n'
                 fi
-                ;;
-              install-caveman)
-                rm -f "$FAKE_STATE_DIR/caveman-missing"
-                printf 'caveman installed\n'
                 ;;
               install-external-skills)
                 rm -f "$FAKE_STATE_DIR/external-missing"
@@ -864,7 +851,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertNotIn("install-agent-cli", modes)
 
     def test_reset_uses_the_same_early_target_agent_gate(self) -> None:
-        for state in ("npm", "agent", "caveman-missing", "external-missing"):
+        for state in ("npm", "agent", "external-missing"):
             (self.state_dir / state).touch()
 
         skills = self.root / "selected-skills"
@@ -875,10 +862,9 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertEqual(modes[0], "check-agent-cli")
         self.assertLess(modes.index("check-agent-cli"), modes.index("check"))
         self.assertNotIn("install-external-skills", modes)
-        self.assertLess(modes.index("reset"), modes.index("install-caveman"))
-        for mode in ("reset", "install-caveman"):
-            args = next(line for line in self.invocation_args() if line.split()[1:2] == [mode])
-            self.assertIn(f"--global-skills-dir {skills}", args)
+        self.assertNotIn("install-caveman", modes)
+        reset_args = next(line for line in self.invocation_args() if line.split()[1:2] == ["reset"])
+        self.assertIn(f"--global-skills-dir {skills}", reset_args)
 
     def test_final_plan_forwards_selected_action_before_separate_execution(self) -> None:
         for action, dry_run in (("init", False), ("reset", False), ("reset", True)):
@@ -1053,7 +1039,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def test_bash_legacy_external_identity_precedes_optional_writes(self) -> None:
         self.assert_legacy_external_identity_precedes_optional_writes(self.run_installer)
 
-    def assert_caveman_overlap_before_optional_writes(self, run) -> None:
+    def assert_retired_skill_overlap_before_optional_writes(self, run) -> None:
         skills = self.root / "skills"
         rules = skills / "caveman" / "AGENTS.md"
         completed = run(
@@ -1061,13 +1047,13 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             global_skills_dir=skills, global_agents_path=rules,
         )
         self.assertNotEqual(completed.returncode, 0, completed.stdout)
-        self.assertIn("overlaps the Caveman Skill family", completed.stderr)
+        self.assertIn("overlaps a retired Skill", completed.stderr)
         self.assertEqual(self.modes(), ["check-agent-cli"])
         self.assertFalse(skills.exists())
         self.assertFalse((self.state_dir / "agent").exists())
 
-    def test_bash_caveman_overlap_precedes_cli_or_mcp_writes(self) -> None:
-        self.assert_caveman_overlap_before_optional_writes(self.run_installer)
+    def test_bash_retired_skill_overlap_precedes_cli_or_mcp_writes(self) -> None:
+        self.assert_retired_skill_overlap_before_optional_writes(self.run_installer)
 
     def assert_project_fence_precedes_optional_writes(self, run, environment) -> None:
         from tests.test_sbtd_retirement import RC2_GRAFT_FENCE
@@ -1657,7 +1643,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(config.parent),
             AGENT_SKILLS_DIR=str(home / "unselected-skills"), FAKE_RESET_REAL_PLAN="1",
         )
-        for state in ("caveman-missing", "external-missing", "playwright-applicable"):
+        for state in ("external-missing", "playwright-applicable"):
             (self.state_dir / state).touch()
         return skills, config
 
@@ -2002,7 +1988,7 @@ exit $LASTEXITCODE
 
     def test_powershell_init_and_reset_delegate_existing_skill_repairs(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
-        for state in ("npm", "agent", "caveman-abnormal", "external-missing"):
+        for state in ("npm", "agent", "external-missing"):
             (self.state_dir / state).touch()
         for action in ("init", "reset"):
             with self.subTest(action=action):
@@ -2715,9 +2701,9 @@ exit $LASTEXITCODE
             lambda **options: self.run_powershell_installer(runtime, environment, **options),
         )
 
-    def test_powershell_caveman_overlap_precedes_cli_or_mcp_writes(self) -> None:
+    def test_powershell_retired_skill_overlap_precedes_cli_or_mcp_writes(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
-        self.assert_caveman_overlap_before_optional_writes(
+        self.assert_retired_skill_overlap_before_optional_writes(
             lambda **options: self.run_powershell_installer(runtime, environment, **options),
         )
 

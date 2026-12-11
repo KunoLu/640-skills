@@ -22,6 +22,70 @@ from sbtd_migration_files import require_private_directory
 
 
 class UpgradeCliTests(unittest.TestCase):
+    def test_upgrade_reports_retired_skills_without_selecting_them_for_writes(self):
+        import jsonschema
+
+        from tests.retirement_fixture import retirement_fixture_root
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = retirement_fixture_root(directory)
+            skills = root / "skills"
+            fixture = (
+                ROOT / "tests/fixtures/retired-skill-trees/caveman-evidence-review"
+            )
+            retired = skills / fixture.name
+            shutil.copytree(fixture, retired)
+            scope = root / "scope.json"
+            scope.write_text(
+                json.dumps({"schema_version": 1, "skills_roots": [str(skills)]}),
+                encoding="utf-8",
+            )
+            vault = require_private_directory(root / "vault", create=True)
+            plan_path = vault / "plan.json"
+            command = [sys.executable, "-B", str(CLI), "upgrade", "--json"]
+            planned = subprocess.run(
+                command
+                + [
+                    "--phase",
+                    "plan",
+                    "--scope",
+                    str(scope),
+                    "--backup-root",
+                    str(vault),
+                    "--output",
+                    str(plan_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+            preview = json.loads(planned.stdout)
+            self.assertEqual(
+                [row["path"] for row in preview["retiredSkills"]["candidates"]],
+                [str(retired)],
+            )
+            self.assertNotIn(
+                str(retired),
+                {row["target"] for row in preview["plan"]["payload"]["resources"]},
+            )
+            verified = subprocess.run(
+                command + ["--phase", "verify", "--plan", str(plan_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(verified.returncode, 2, verified.stdout + verified.stderr)
+            reporting = json.loads(verified.stdout)
+            schema = json.loads(
+                (CLI.parent.parent / "upgrade.schema.json").read_bytes()
+            )
+            jsonschema.validate(reporting, schema)
+            self.assertEqual(reporting["retiredSkills"], preview["retiredSkills"])
+            self.assertEqual(
+                (retired / "SKILL.md").read_bytes(), (fixture / "SKILL.md").read_bytes()
+            )
+
     @unittest.skipUnless(os.name == "posix", "isolated POSIX user-site fixture")
     def test_plan_rejects_dependencies_unavailable_to_isolated_executor(self):
         """U32: parent-only imports cannot authorize plan or apply."""

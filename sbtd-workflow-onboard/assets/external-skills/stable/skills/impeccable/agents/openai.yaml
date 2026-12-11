@@ -1,0 +1,6 @@
+# SBTD local addition (2026-12-11): declare Codex invocation policy for Impeccable.
+interface:
+  display_name: "Impeccable"
+  short_description: "Design and verify frontend work"
+policy:
+  allow_implicit_invocation: true

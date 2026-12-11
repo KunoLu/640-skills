@@ -32,8 +32,9 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from codecs import BOM_UTF8
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import cache
 from graphlib import CycleError, TopologicalSorter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from subprocess import list2cmdline
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -53,6 +54,108 @@ REPORT_SCHEMA = "sbtd-retirement/1"
 RECEIPT_SCHEMA = "sbtd-retirement-receipt/1"
 _INTENT_SCHEMA = "sbtd-retirement-intent/1"
 DESCRIPTOR_SCHEMA = "sbtd-retirement-evidence/1"
+_RETIRED_SKILL_ASSET = (
+    Path(__file__).resolve().parents[1] / "assets/retired-skill-fingerprints.json"
+)
+RETIRED_SKILL_SCOPE = "Only exact published Skill identities are in scope; all other directories are preserved."
+
+
+@cache
+def published_retired_skill_fingerprints() -> dict[str, frozenset[str]]:
+    with _RETIRED_SKILL_ASSET.open(encoding="utf-8") as handle:
+        table = json.load(handle)
+    pins = {name: set(hashes) for name, hashes in table["external"].items()}
+    for release in table["caveman"].values():
+        for name, digest in release["trees"].items():
+            pins.setdefault(name, set()).add(digest)
+    return {name: frozenset(hashes) for name, hashes in pins.items()}
+
+
+def inspect_retired_skills(skills_root: Path) -> dict[str, list[dict[str, Any]]]:
+    """Prove published ownership separately from the exact cleanup snapshot."""
+    from sbtd_migration_files import _canonical, directory_snapshot, read_file
+
+    candidates: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    try:
+        _canonical(skills_root)
+        pins = published_retired_skill_fingerprints()
+        with os.scandir(skills_root) as entries:
+            names = sorted(entry.name for entry in entries if entry.name in pins)
+    except FileNotFoundError:
+        return {"candidates": candidates, "blocked": blocked}
+    except (ContractError, OSError) as error:
+        reason = (
+            error.message
+            if isinstance(error, ContractError)
+            else "Skills root could not be listed safely"
+        )
+        blocked.append({"path": str(skills_root), "reason": f"{reason}; preserved"})
+        return {"candidates": candidates, "blocked": blocked}
+
+    for name in names:
+        path = skills_root / name
+        item = {"kind": "skill-directory", "name": name, "path": str(path)}
+        try:
+            state, entries = directory_snapshot(path)
+            if state["type"] == "absent":
+                continue
+            paths = [(PurePosixPath(entry["path"]), entry) for entry in entries]
+            # Project only regular bytecode and its cache-only directories out
+            # of ownership. The unfiltered snapshot still seals cleanup and rollback.
+            bytecode = {
+                relative
+                for relative, entry in paths
+                if entry["type"] == "file" and relative.suffix in {".pyc", ".pyo"}
+            }
+            non_cache_parents = {
+                relative.parent for relative, _ in paths if relative not in bytecode
+            }
+            cache_parents = {relative.parent for relative in bytecode}
+            ignored = bytecode | {
+                parent
+                for parent in cache_parents - non_cache_parents
+                if parent.name == "__pycache__"
+            }
+            parents = {
+                relative.parent for relative, _ in paths if relative not in ignored
+            }
+            digest = hashlib.sha256()
+            for relative, entry in paths:
+                if relative in ignored:
+                    continue
+                if entry["type"] == "directory":
+                    # Release hashes do not encode directories; reject empty additions.
+                    if relative not in parents:
+                        raise ContractError(
+                            "ownership-conflict", "extra empty directory in Skill tree"
+                        )
+                    continue
+                encoded_path = entry["path"].encode("utf-8")
+                content = read_file(
+                    path / entry["path"],
+                    {"type": "file", "checksum": entry["checksum"]},
+                )
+                digest.update(len(encoded_path).to_bytes(8, "big"))
+                digest.update(encoded_path)
+                digest.update(len(content).to_bytes(8, "big"))
+                digest.update(content)
+            fingerprint = digest.hexdigest()
+            if fingerprint not in pins[name]:
+                raise ContractError(
+                    "ownership-conflict", "tree does not match a published fingerprint"
+                )
+            candidates.append(dict(item, fingerprint=fingerprint, before=state))
+        except (ContractError, OSError, UnicodeError) as error:
+            reason = (
+                error.message
+                if isinstance(error, ContractError)
+                else "Skill tree could not be read safely"
+            )
+            blocked.append(dict(item, reason=f"{reason}; preserved"))
+    return {"candidates": candidates, "blocked": blocked}
+
+
 _PURPOSES = frozenset({"check", "plan", "reset", "upgrade", "cleanup"})
 _EXECUTABLE = frozenset({"reset", "upgrade", "cleanup"})
 _ROLES = frozenset({"codex-mcp", "codex-hooks", "omp-mcp"})

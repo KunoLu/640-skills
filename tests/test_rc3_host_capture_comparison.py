@@ -392,5 +392,29 @@ class WriteCaptureRuleComparisonTests(unittest.TestCase):
         self.assertEqual(released_bodies.keys(), write_capture.TEMPLATE_EDITS.keys())
         for relative, expected in released_bodies.items():
             with self.subTest(relative=relative):
-                current = (write_capture.ROOT / write_capture.PACKAGE / relative).read_bytes()
-                self.assertEqual(write_capture.digest(write_capture.rule_body(current, relative, "rc3")), expected)
+                current = (
+                    write_capture.ROOT / write_capture.PACKAGE / relative
+                ).read_bytes()
+                if relative == write_capture.TASK_TOOLING:
+                    # Reverse only the exact v2.3.0-rc.1 retirement paragraph.
+                    # Keep the released body pin and the rc.2/rc.3 allowlist intact.
+                    lines = current.splitlines(keepends=True)
+                    self.assertEqual(
+                        write_capture.digest(lines[10]),
+                        "9fbf8cfbeed64ef58fb11c8bb3cccc2e2bf01fd370d44689dbb793844fa11275",
+                    )
+                    lines[10] = (
+                        b"Onboard owns installation, update/reset, canonical Skills, paths and source integrity. "
+                        b"An ordinary task is not permission to install runtimes/global packages, overwrite global "
+                        b"rules, migrate user data or change an external provider. Preserve the managed stable "
+                        b"external set and licenses, the Ponytail provider-conflict boundary, optional Caveman "
+                        b"installation/known-family maintenance, and explicit style activation; do not fork mirrors "
+                        b"or silently switch to upstream/latest. Check is read-only, not repair.\n"
+                    )
+                    current = b"".join(lines)
+                self.assertEqual(
+                    write_capture.digest(
+                        write_capture.rule_body(current, relative, "rc3")
+                    ),
+                    expected,
+                )

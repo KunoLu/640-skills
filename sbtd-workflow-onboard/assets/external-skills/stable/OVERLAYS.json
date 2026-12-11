@@ -1,0 +1,213 @@
+{
+  "diagnosing-bugs.v1": {
+    "skill": "diagnosing-bugs",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: Diagnosis loop for hard bugs and performance regressions. Use when the user says \"diagnose\"/\"debug this\", or reports something broken/throwing/failing/slow.\n",
+          "after": "description: \"Manual-only (/diagnosing-bugs or $diagnosing-bugs). Never auto-invoke. Diagnose hard bugs and performance regressions.\"\ndisable-model-invocation: true\n"
+        }
+      ],
+      "agents/openai.yaml": [
+        {
+          "before": "  short_description: \"Diagnose hard bugs and regressions\"\n",
+          "after": "  short_description: \"Diagnose hard bugs and regressions\"\npolicy:\n  allow_implicit_invocation: false\n"
+        }
+      ]
+    }
+  },
+  "tdd.v1": {
+    "skill": "tdd",
+    "files": {
+      "agents/openai.yaml": [
+        {
+          "before": "  short_description: \"Test-driven red-green-refactor\"\n",
+          "after": "  short_description: \"Test-driven red-green-refactor\"\npolicy:\n  allow_implicit_invocation: true\n"
+        }
+      ]
+    }
+  },
+  "grill-me.v1": {
+    "skill": "grill-me",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: A relentless interview to sharpen a plan or design.\n",
+          "after": "description: \"Manual-only (/grill-me or $grill-me). Never auto-invoke. Sharpen a plan through a structured interview.\"\n"
+        }
+      ]
+    }
+  },
+  "grill-with-docs.v1": {
+    "skill": "grill-with-docs",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: A relentless interview to sharpen a plan or design, which also creates docs (ADR's and glossary) as we go.\n",
+          "after": "description: \"Manual-only (/grill-with-docs or $grill-with-docs). Never auto-invoke. Sharpen a design through an interview and record decisions and domain language.\"\n"
+        },
+        {
+          "before": "Call the Skill tool twice, for \"grilling\" and \"domain-modeling\".",
+          "after": "Call the Skill tool twice, for \"grilling\" and \"domain-modeling\". Record agreed domain language in `GLOSSARY.md`. After a complete session, run `book-ddd-distilled-modeling` as a separate boundary review."
+        }
+      ]
+    }
+  },
+  "grilling.v1": {
+    "skill": "grilling",
+    "files": {
+      "agents/openai.yaml": [
+        {
+          "before": "  short_description: \"Stress-test thinking a round of questions at a time\"\n",
+          "after": "  short_description: \"Stress-test thinking a round of questions at a time\"\npolicy:\n  allow_implicit_invocation: true\n"
+        }
+      ]
+    }
+  },
+  "domain-modeling.v1": {
+    "skill": "domain-modeling",
+    "files": {
+      "agents/openai.yaml": [
+        {
+          "before": "  short_description: \"Build and sharpen a domain model\"\n",
+          "after": "  short_description: \"Build and sharpen a domain model\"\npolicy:\n  allow_implicit_invocation: true\n"
+        }
+      ]
+    }
+  },
+  "codebase-design.v1": {
+    "skill": "codebase-design",
+    "files": {
+      "agents/openai.yaml": [
+        {
+          "before": "  short_description: \"Vocabulary for deep-module design\"\n",
+          "after": "  short_description: \"Vocabulary for deep-module design\"\npolicy:\n  allow_implicit_invocation: true\n"
+        }
+      ]
+    }
+  },
+  "handoff.v1": {
+    "skill": "handoff",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: Compact the current conversation into a handoff document for another agent to pick up.\n",
+          "after": "description: \"Manual-only (/handoff or $handoff). Never auto-invoke. Summarize a single-repository exploration for the next session.\"\n"
+        },
+        {
+          "before": "Write a handoff document summarising the current conversation so a fresh agent can continue the work. Save to the temporary directory of the user's OS (`$TMPDIR`, else `/tmp`; `%TEMP%` on Windows) - not the current workspace.\n\nStart the document with the date and time you wrote it, and tell the next agent that every claim was true then but may have moved on: check any state (branches, PRs, issues) before acting on it.\n\nInclude a \"suggested skills\" section in the document, naming which skills the next agent should call the Skill tool for.\n\nDo not duplicate content already captured in other artifacts (specs, plans, ADRs, issues, commits, diffs). Reference them by path or URL instead.\n\nRedact any sensitive information, such as API keys, passwords, or personally identifiable information.\n\nIf the user passed arguments, treat them as a description of what the next session will focus on and tailor the doc accordingly.\n",
+          "after": "Use this Skill for temporary exploration in a single repository without an active SBTD task. For a registered single-repository SBTD task, use `sbtd_handoff.py` instead; it owns the resumable record in `docs/handoffs/`.\n\nSave the temporary handoff to the OS temporary directory (`$TMPDIR` on Unix, `%TEMP%` on Windows), outside the workspace. Show a summary of at most 35 lines, including headings and blank lines. Use only the four sections below. Redact secrets and personal data. Link to existing evidence instead of copying it. Use the user's arguments to focus the next session.\n\n## Current & Next SBTD Gate\n\nRecord the date, current gate, next gate, and any blocker. For exploration without a gate, say so. Recheck changing facts on resume.\n\n## Goals\n\nState the outcome and the next action.\n\n## Verified Decisions\n\nRecord settled decisions and their evidence. Note unverified items explicitly and name any required next Skill here.\n\n## Exact File Paths\n\nList the handoff path and exact paths to evidence and instructions. Quote every literal import-like path in backticks, for example `@AGENTS.md`.\n"
+        }
+      ]
+    }
+  },
+  "writing-for-agents.v1": {
+    "skill": "writing-for-agents",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: Writing documents for agents. Use when creating or editing skills, or modifying AGENTS.md or CLAUDE.md.\n",
+          "after": "description: \"Manual-only (/writing-for-agents or $writing-for-agents). Never auto-invoke. Write or improve documentation that agents consume.\"\ndisable-model-invocation: true\n"
+        }
+      ],
+      "agents/openai.yaml": [
+        {
+          "before": "  short_description: \"Write documents agents consume\"\n",
+          "after": "  short_description: \"Write documents agents consume\"\npolicy:\n  allow_implicit_invocation: false\n"
+        }
+      ]
+    }
+  },
+  "to-spec.v1": {
+    "skill": "to-spec",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: \"Turn the current conversation into a spec and publish it to the project issue tracker: no interview, just synthesis of what you've already discussed.\"\n",
+          "after": "description: \"Manual-only (/to-spec or $to-spec). Never auto-invoke. Turn agreed requirements into a spec for the project issue tracker.\"\n"
+        }
+      ]
+    }
+  },
+  "to-tickets.v1": {
+    "skill": "to-tickets",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: Break a plan, spec, or the current conversation into a set of tracer-bullet tickets, each declaring its blocking edges, published to the configured tracker (edges as text in one file per ticket locally, or native blocking links on a real tracker).\n",
+          "after": "description: \"Manual-only (/to-tickets or $to-tickets). Never auto-invoke. Split a plan or spec into independently verifiable tickets.\"\n"
+        }
+      ]
+    }
+  },
+  "impeccable.v1": {
+    "skill": "impeccable",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "---\nname: impeccable",
+          "after": "---\n# SBTD local modification (2026-12-11): prioritize existing design systems and add a rendered-image verification gate.\nname: impeccable"
+        },
+        {
+          "before": "This skill gives you the tools and permission",
+          "after": "Follow the repository’s existing design system and component library before this Skill’s defaults.\n\nThis skill gives you the tools and permission"
+        },
+        {
+          "before": "Utilities: `\"${CLAUDE_SKILL_DIR}/scripts/impeccable\" pin <pin|unpin> <command>` creates or removes a standalone shortcut (relay stderr on error). For `hooks` or `doctor` (including questions about stale artifacts), load `reference/<name>.md`. Never repair `CONTEXT_STALE` drift as a side effect of design work (items marked `auto` fix on write).",
+          "after": "Utilities: `\"${CLAUDE_SKILL_DIR}/scripts/impeccable\" pin <pin|unpin> <command>` creates or removes a standalone shortcut (relay stderr on error). For `hooks` or `doctor` (including questions about stale artifacts), load `reference/<name>.md`. Never repair `CONTEXT_STALE` drift as a side effect of design work (items marked `auto` fix on write).\n\n## Rendered evidence gate\n\nFor UI changes, render real PNG screenshots of affected states or capture key frames for motion. Inspect the images with Vision for clipping, truncation, or misalignment before claiming visual acceptance. Record the image paths or why capture was blocked.\n"
+        }
+      ],
+      "agents/openai.yaml": [
+        {
+          "before": null,
+          "after": "# SBTD local addition (2026-12-11): declare Codex invocation policy for Impeccable.\ninterface:\n  display_name: \"Impeccable\"\n  short_description: \"Design and verify frontend work\"\npolicy:\n  allow_implicit_invocation: true\n"
+        }
+      ]
+    }
+  },
+  "shadcn.v1": {
+    "skill": "shadcn",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: Manages shadcn components and projects — adding, searching, fixing, debugging, styling, and composing UI, including chat interfaces. Provides project context, component docs, and usage examples. Applies when working with shadcn/ui, component registries, presets, --preset codes, or any project with a components.json file. Also triggers for \"shadcn init\", \"create an app with --preset\", \"switch to --preset\", and for building a design system or applying a DESIGN.md or brand spec to shadcn/ui, including with UI SDK (`--base ui-sdk`).\n",
+          "after": "description: \"Use only when the project contains components.json or the user explicitly mentions shadcn or --preset.\"\n"
+        }
+      ],
+      "agents/openai.yaml": [
+        {
+          "before": null,
+          "after": "interface:\n  display_name: \"shadcn/ui\"\n  short_description: \"Manage shadcn components and presets\"\npolicy:\n  allow_implicit_invocation: true\n"
+        }
+      ]
+    }
+  },
+  "ponytail-audit.v1": {
+    "skill": "ponytail-audit",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: >\n  Quality audit of a whole repo: bugs, security holes, what breaks under real\n  load, risky code without tests, slow paths, and what to delete, merge or\n  split. Ranked, each finding explained in plain English. One-shot report,\n  changes nothing. Use for \"audit this codebase\", \"review the whole repo\",\n  \"find bloat\", \"what can I delete\", /ponytail-audit.\n",
+          "after": "description: \"Manual-only (/ponytail-audit or $ponytail-audit). Never auto-invoke. Audit a whole repository for concrete issues without making changes.\"\ndisable-model-invocation: true\n"
+        }
+      ],
+      "agents/openai.yaml": [
+        {
+          "before": null,
+          "after": "interface:\n  display_name: \"Ponytail Audit\"\n  short_description: \"Audit a repository without making changes\"\npolicy:\n  allow_implicit_invocation: false\n"
+        }
+      ]
+    }
+  },
+  "i-have-adhd.v1": {
+    "skill": "i-have-adhd",
+    "files": {
+      "SKILL.md": [
+        {
+          "before": "description: 'Shape output for a reader with ADHD: lead with the next action, number multi-step work, restate state across turns, suppress tangents, give specific time estimates, make wins visible. Invoke with /i-have-adhd; stays on until \"stop adhd mode\".'\n",
+          "after": "description: \"Manual-only (/i-have-adhd or $i-have-adhd). Never auto-invoke. Use action-first, structured replies until the user says \\\"stop adhd mode\\\".\"\n"
+        }
+      ]
+    }
+  }
+}

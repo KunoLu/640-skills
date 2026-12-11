@@ -44,7 +44,6 @@ BOUND_SCOPE_CASES = (
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_skill_before_publication",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_rechecks_withdrawn_external_alias_before_disposal",
     "test_global_mcp_installation.GlobalRetirementTests.test_omp_reset_restores_external_original_if_dotenv_appears_after_withdrawal",
-    "test_onboard_caveman_maintenance.CavemanMaintenanceTests.test_reset_caveman_failure_restores_only_attempt_owned_targets",
     "test_global_mcp_installation.GlobalRetirementTests.test_ordinary_reset_rechecks_withdrawn_skill_link_before_publication",
     "test_sbtd_handoff.HandoffTests.test_private_handoff_requires_both_git_views",
     "test_sbtd_handoff.HandoffTests.test_selected_index_must_be_bound_before_private_save",
@@ -66,7 +65,6 @@ BOUND_SCOPE_CASES = (
     "test_global_mcp_installation.GlobalRetirementTests.test_withdrawn_link_checks_dependencies_of_recognized_registrations",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_preserves_bundled_skill_registered_during_final_tree_check",
     "test_global_mcp_installation.GlobalRetirementTests.test_bundled_skill_restores_exact_original_on_publication_read_failure",
-    "test_onboard_caveman_maintenance.CavemanMaintenanceTests.test_first_run_omp_optional_caveman_uses_only_the_bound_skills_root",
     "test_sbtd_migration_history_regressions.HandoffIgnoreReplayTests.test_inherited_ignore_case_requires_protection_in_both_modes",
     "test_sbtd_handoff.HandoffTests.test_ambiguous_ignore_case_never_authorizes_a_private_handoff",
     "test_sbtd_upgrade_engine.UpgradeEngineTests.test_launcher_replacement_keeps_recoverable_native_original",
@@ -90,8 +88,6 @@ BOUND_SCOPE_CASES = (
     "test_sbtd_retirement.RetirementProofTests.test_rootless_omp_observes_only_launcher_operands_without_authority",
 )
 POSIX_CUTOVER_CASES = (
-    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_optional_caveman_after_mcp_uses_setup_binding",
-    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_optional_caveman_after_mcp_refuses_changed_skills_root",
     "test_install_sh_agent_cli_flow.BashInstallerAgentCliFlowTests.test_bash_upgrade_refuses_v1_engine_before_writes",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_external_staging_keeps_parent_binding",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_bash_omp_bundled_staging_keeps_parent_binding",
@@ -107,6 +103,7 @@ POSIX_CUTOVER_CASES = (
 )
 
 MACOS_CASES = (
+    "test_sbtd_cleanup_legacy.PublishedSkillRetirementTests.test_published_members_are_backed_up_after_confirmation_and_restore_exactly",
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_gitnexus_cleanup_preserves_expanded_omp_launcher",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_v2_original_preparation_failure_reports_retained_batch_originals",
     "test_global_mcp_installation.GlobalRetirementTests.test_reset_seals_existing_native_directory_acl_without_requiring_replay",
@@ -208,14 +205,13 @@ WINDOWS_STANDARD_USER_CASES = (
 
 WINDOWS_CASES = (
     *WINDOWS_STANDARD_USER_CASES,
+    "test_sbtd_cleanup_legacy.PublishedSkillRetirementTests.test_published_members_are_backed_up_after_confirmation_and_restore_exactly",
     "test_sbtd_cleanup_upgrade_integration.CleanupUpgradeIntegrationTests.test_v2_original_preparation_failure_reports_retained_batch_originals",
     "test_sbtd_windows_cleanup_tree.WindowsCleanupTreeTests.test_windows_original_failure_reports_owned_leftovers_not_backups",
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_trellis_0617_project_codex_file_effects_preserve_neighbors",
     "test_onboard_external_skills.ExternalSkillInstallTests.test_bundled_legacy_link_is_not_migration_authority",
     "test_sbtd_upgrade_engine.FileIdentityContractTests.test_signed_posix_device_keeps_inode_and_windows_formats",
     "test_sbtd_task_state.TaskStoreTests.test_windows_case_distinct_git_images_are_not_the_same_file",
-    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_uses_setup_binding",
-    "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_optional_caveman_after_mcp_refuses_changed_skills_root",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_isolated_omp_writer_reports_unicode_after_publication",
     "test_rc3_installer_boundaries.InstallerBoundaryTests.test_powershell_omp_menu_decodes_writer_output_and_restores_console_encoding",
     "test_sbtd_retirement.RetirementProofTests.test_windows_disposal_refuses_changed_permissions_even_with_unchanged_stamp",

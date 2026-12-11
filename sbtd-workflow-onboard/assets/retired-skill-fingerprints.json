@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 1,
+  "external": {
+    "ponytail": {
+      "0bad474975ff44dbcafb3b3f078c48186722ae19d587b05bca3096ca83b8d062": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846",
+        "form": "mirror"
+      },
+      "2def2440c82313497653e6294c50e58b59f2db26fd4515ef76ed14b5a87dfbe0": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846",
+        "form": "installed-with-notices"
+      },
+      "1f70d9e01f5e924aa2328546e32c349df1842ff9ed0979445a31000151c6e5c5": {
+        "commit": "0aec5d3c9493a2010ad2a52b4894ccf7e0869224",
+        "upstreamRevision": "356918eba965ee1eac64bd3a7f0dd02108350de5",
+        "form": "mirror"
+      }
+    },
+    "ponytail-debt": {
+      "cf0269d6176c3591c5fa5d39b38e5ebfac88b8ed1a3a449cf33c190772f24ae8": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846",
+        "form": "mirror"
+      },
+      "0aafb188a927aaf45efc184d0cc661611e6cc42e68cfb9e65ec289bd898c6e76": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846",
+        "form": "installed-with-notices"
+      },
+      "f9926b4440b0ce1c92008a0a2baff465bd4fdfacf3cbaf7652fe575dacc5345c": {
+        "commit": "0aec5d3c9493a2010ad2a52b4894ccf7e0869224",
+        "upstreamRevision": "356918eba965ee1eac64bd3a7f0dd02108350de5",
+        "form": "mirror"
+      }
+    },
+    "ponytail-review": {
+      "1b908dce7bf348c77530462ad51d75d0d2761b10b4de910dc0d8743e6e8ae5c5": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846",
+        "form": "mirror"
+      },
+      "8ae0539d82d5bb9e2e687a6628ceaf062b987eb087fb7c0d71aa1dfb7a0ed29c": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846",
+        "form": "installed-with-notices"
+      },
+      "ff27a5ed24b6b4cf3959eb98fdba17e936861e76e81d1d3054dec3ed804d25b9": {
+        "commit": "0aec5d3c9493a2010ad2a52b4894ccf7e0869224",
+        "upstreamRevision": "356918eba965ee1eac64bd3a7f0dd02108350de5",
+        "form": "mirror"
+      }
+    },
+    "ui-ux-pro-max": {
+      "061d8392057f534c54cca2544e6d0274340db578d727d0f940f0f7d28555895b": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "6ae86f61f520d6ca229d2f40e070410638c908c5",
+        "form": "mirror"
+      },
+      "3ea4b03beed1b5b72dfb7aa9d36060286548933a0702342ba080974a71056097": {
+        "commit": "170dc77a44b4064defbe1d220d65bec926960d26",
+        "upstreamRevision": "6ae86f61f520d6ca229d2f40e070410638c908c5",
+        "form": "installed-with-notices"
+      },
+      "93f67a282405730a1e225e8dc3c772950c25eef3e467e3d2fc2eb42da6165486": {
+        "commit": "0aec5d3c9493a2010ad2a52b4894ccf7e0869224",
+        "upstreamRevision": "7f69fed6a2717900085f1bc3b263721f8ba025e2",
+        "form": "mirror"
+      },
+      "387700a9b6b1a33746acb60184003eb9da08c3bdbf799b7586386e1a49e2e929": {
+        "commit": "12c9286121275e8d54f075ed95b0d4ea888b55f0",
+        "upstreamRevision": "14ddef5c05e52d7c253b8f0129de7bcd1045ae5b",
+        "form": "mirror"
+      },
+      "bea2ecac7e8d09ee77f77e9d8b9833164adb6fdada9957ecff54e1043d302b58": {
+        "commit": "1b93e9cba201e487d67d81cd728fe420bd6c5a25",
+        "upstreamRevision": "e4f45473691e4b389519ee4bc359a3d6df666c26",
+        "form": "mirror"
+      },
+      "24d28a3307496fc715328d823ac8877b582dd0a685c5dc1c14287cc21f5fbb04": {
+        "commit": "4eb8b2adfa108265f6f66a138bd89675766db1bc",
+        "upstreamRevision": "28b3b8dee8c976df4fa3e94aed4e092ad43fcb03",
+        "form": "mirror"
+      },
+      "86b62c5a2494e35ff2af0a356369db9d11f8b8a692aa1f62007e42a5cbf7048d": {
+        "commit": "6789ba0d50ed3e95a39f92bea41792ef1c75d00f",
+        "upstreamRevision": "3da52ff1cab1be91848072ec1be5f493d730fd5f",
+        "form": "mirror"
+      }
+    }
+  },
+  "caveman": {
+    "v2.5.0": {
+      "revision": "f9a039a93d249f3fcdb47a9e02544cd1ce37ba4a",
+      "trees": {
+        "cavecrew": "673643f8c42f06f0904eb975a56923583c2cd47ce4bf5a5ac1e5e49b8e4b2c66",
+        "caveman": "cfe5ad82c6b43421624d20dd30dc83100bb9516f889b0b2a8bb2cdd0dbd2a6be",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "3d618a06313658b3f108bf82c2f97591643e7fee83cb5990c30e5a044e9a0587",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "81c49c489e8d94ffb4cf47e05632235a88d125c4a05e6d2cf64bc0535aa87895",
+        "caveman-help": "63b42410962891586b7a5317391e39b8b0a90370144be4d7281e43c68b140947",
+        "caveman-learn": "9c1442a0b61945e1bc37240d9a494be4658768e56e61b76943fb0cbc18d805cd",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "652eaffb8f6c635431ed238fa7ae2126e138ad7b1d26fae7390f8edc1af17bb0"
+      }
+    },
+    "v2.6.0": {
+      "revision": "b82c0ad42c2bedc1f2cd78e414dadfaffbaaeec3",
+      "trees": {
+        "cavecrew": "673643f8c42f06f0904eb975a56923583c2cd47ce4bf5a5ac1e5e49b8e4b2c66",
+        "caveman": "26b5e133a79a0251dad5e57acaa22ef601731fe59fb4637f9f150d7dfc250bad",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "3d618a06313658b3f108bf82c2f97591643e7fee83cb5990c30e5a044e9a0587",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "81c49c489e8d94ffb4cf47e05632235a88d125c4a05e6d2cf64bc0535aa87895",
+        "caveman-help": "63b42410962891586b7a5317391e39b8b0a90370144be4d7281e43c68b140947",
+        "caveman-learn": "9c1442a0b61945e1bc37240d9a494be4658768e56e61b76943fb0cbc18d805cd",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "652eaffb8f6c635431ed238fa7ae2126e138ad7b1d26fae7390f8edc1af17bb0"
+      }
+    },
+    "v4.0.0": {
+      "revision": "060461c0826452f9fe1805dd4fe3311657d8686b",
+      "trees": {
+        "cavecrew": "2ba088a27199b7c41b9f9765bf6e8d6f580a645ce0094051f8f5d5733d6cb4de",
+        "caveman": "7d9d77c6a276780f9295d377bb8dfb1fb5be5c16ccb5043e0d1b2acef23508ed",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "5df0633f56ffc50b76891c6aa0bd0b4f091dc2a468081a7a9edc35ed7762a7f1",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "8fa46ff537d60dba875442db7530918fe4790cfddfb2d60d23e3a82ba6c95a94",
+        "caveman-help": "346cdf9f89e8be8e8006f2ec01836dd87f365f7b70853dc871aedff58f5c50ad",
+        "caveman-learn": "2c2f56c8792c975a5b250348f970f24eb2654a364fd1162fb08c35625502fda9",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "00a8e24bd1544e07bf2e372700015746dc7ba3937b1d161bcf9377b2147921e4"
+      }
+    },
+    "v4.0.1": {
+      "revision": "d262ab3882952a59312ff3537cd86d894523c5ab",
+      "trees": {
+        "cavecrew": "2ba088a27199b7c41b9f9765bf6e8d6f580a645ce0094051f8f5d5733d6cb4de",
+        "caveman": "7d9d77c6a276780f9295d377bb8dfb1fb5be5c16ccb5043e0d1b2acef23508ed",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "bf58594d45b03e559935a94a56528835f199808c282a6d7f29105e9599321db5",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "8fa46ff537d60dba875442db7530918fe4790cfddfb2d60d23e3a82ba6c95a94",
+        "caveman-help": "346cdf9f89e8be8e8006f2ec01836dd87f365f7b70853dc871aedff58f5c50ad",
+        "caveman-learn": "2c2f56c8792c975a5b250348f970f24eb2654a364fd1162fb08c35625502fda9",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "00a8e24bd1544e07bf2e372700015746dc7ba3937b1d161bcf9377b2147921e4"
+      }
+    },
+    "v4.1.0": {
+      "revision": "1e91f1306d602d4ca23618701b1185575ae1869b",
+      "trees": {
+        "cavecrew": "48e438e5e261b1f81b085d0f8b0f6ddd81f4fa22e4f081ba7ea79af0009d506d",
+        "caveman": "7d9d77c6a276780f9295d377bb8dfb1fb5be5c16ccb5043e0d1b2acef23508ed",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "baf7216885149af15f4615dab97239ae8faf9a7a9ae7bac404faaa29311e565e",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "8fa46ff537d60dba875442db7530918fe4790cfddfb2d60d23e3a82ba6c95a94",
+        "caveman-help": "346cdf9f89e8be8e8006f2ec01836dd87f365f7b70853dc871aedff58f5c50ad",
+        "caveman-learn": "d0296a52470f2679aed96f9ec68a2c82784eff3337acf576459cd214b4487813",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "00a8e24bd1544e07bf2e372700015746dc7ba3937b1d161bcf9377b2147921e4"
+      }
+    },
+    "v4.2.0": {
+      "revision": "70f4f34e834893ea9af9f4fc6022266bd56d18b1",
+      "trees": {
+        "cavecrew": "48e438e5e261b1f81b085d0f8b0f6ddd81f4fa22e4f081ba7ea79af0009d506d",
+        "caveman": "7d9d77c6a276780f9295d377bb8dfb1fb5be5c16ccb5043e0d1b2acef23508ed",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "70eded5dee7307cc4e7cd80c076c14c91fd75899d67145f638deaaa8de90814d",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "8fa46ff537d60dba875442db7530918fe4790cfddfb2d60d23e3a82ba6c95a94",
+        "caveman-help": "346cdf9f89e8be8e8006f2ec01836dd87f365f7b70853dc871aedff58f5c50ad",
+        "caveman-learn": "60f4cc4dddad50efaa96b1fed7f93538ef2cfcbecd4fa77d60c669254da860c6",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "00a8e24bd1544e07bf2e372700015746dc7ba3937b1d161bcf9377b2147921e4"
+      }
+    },
+    "v5.0.0": {
+      "revision": "4df9715b97f1e7bfb2d5ca8a25a3a4526a8f977e",
+      "trees": {
+        "cavecrew": "24fce491b1816ded677305bd87be9f479138db1b77f669d6e5f45c6b136b55d0",
+        "caveman": "7d9d77c6a276780f9295d377bb8dfb1fb5be5c16ccb5043e0d1b2acef23508ed",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "6a14941a80a8ed4455f7c708cbd73925df52b0e3817c9b0516d23439d05725b1",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "2d8fa24e95f883ca3dedb0f35c3d0d0173abc7f9c89922b7178688ebfff80fea",
+        "caveman-help": "346cdf9f89e8be8e8006f2ec01836dd87f365f7b70853dc871aedff58f5c50ad",
+        "caveman-learn": "60f4cc4dddad50efaa96b1fed7f93538ef2cfcbecd4fa77d60c669254da860c6",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "c02cffa4a6dae29deacd5b5e744a893a90bed00be5544c13b308486bd3040b00"
+      }
+    },
+    "v5.1.0": {
+      "revision": "35c0b3066f039a5e49f07faec2585270da15e37f",
+      "trees": {
+        "cavecrew": "24fce491b1816ded677305bd87be9f479138db1b77f669d6e5f45c6b136b55d0",
+        "caveman": "7d9d77c6a276780f9295d377bb8dfb1fb5be5c16ccb5043e0d1b2acef23508ed",
+        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
+        "caveman-compress": "6a14941a80a8ed4455f7c708cbd73925df52b0e3817c9b0516d23439d05725b1",
+        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
+        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
+        "caveman-explore": "2d8fa24e95f883ca3dedb0f35c3d0d0173abc7f9c89922b7178688ebfff80fea",
+        "caveman-help": "346cdf9f89e8be8e8006f2ec01836dd87f365f7b70853dc871aedff58f5c50ad",
+        "caveman-learn": "60f4cc4dddad50efaa96b1fed7f93538ef2cfcbecd4fa77d60c669254da860c6",
+        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
+        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
+        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
+        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
+        "caveman-stats": "c02cffa4a6dae29deacd5b5e744a893a90bed00be5544c13b308486bd3040b00"
+      }
+    }
+  }
+}

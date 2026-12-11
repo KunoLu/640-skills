@@ -6,7 +6,7 @@
 > `web-ui-autotest-generator` 作为 Web UI Playwright 测试资产生成、选择器审计和覆盖率报告的可选专项分支。
 > `shadcn Skill` 作为 shadcn/ui 项目组件、registry、preset 和 CLI 工作流的可选辅助，必须先确认项目存在 `components.json`、使用或准备初始化 shadcn/ui，或任务明确涉及 shadcn registry / preset / CLI。
 > `React Bits Pro Skill` 仅作为 React / shadcn UI 项目的可选前端组件与 blocks 集成辅助，必须先确认技术栈、项目内 Skill 安装状态和可读取的 license key。
-> `ponytail` / `ponytail-review` / `ponytail-audit` / `ponytail-debt` 作为 required external Skills 由 Onboard stable set 统一安装和管理：缺失即补装、失败即阻断；官方 Ponytail plugin 与 Onboard stable provider 不得同时启用，检测到已启用 plugin 时 check / init / reset 阻断并交由人工处理。Ponytail 版本基线只以 `assets/external-skills/stable/MANIFEST.json` 为事实源，不纳入下方版本监控表。
+> `ponytail-audit` 作为 required external Skill 由 Onboard stable set 统一安装和管理：缺失即补装、失败即阻断；官方 Ponytail plugin 与 Onboard stable provider 不得同时启用，检测到已启用 plugin 时 check / init / reset 阻断并交由人工处理。Ponytail 版本基线只以 `assets/external-skills/stable/MANIFEST.json` 为事实源。
 > `i-have-adhd` 同为 required external Skill 由 Onboard stable set 统一安装和管理：缺失即补装、失败即阻断；版本基线只以 `assets/external-skills/stable/MANIFEST.json` 为事实源，不纳入下方版本监控表。
 > 本仓库当前可复用模板和本地安装 / 重置自动化集中在 `sbtd-workflow-onboard/`，旧 `agents/` 和 `skills/` 顶层目录已移除。
 > SBTD 自身发布状态与使用示例以[中文变更日志](CHANGELOG.zh.md)、[英文 CHANGELOG](CHANGELOG.md)、[中文 README](README.zh.md)和[英文 README](README.md)为准；首次 v2 初始化、已有环境 init/reset、v1→v2 迁移采用各自提示词和确认门。两份变更日志逐项同义。SBTD 发布和文档同步都不改写下表的外部工具监控基线。
@@ -21,7 +21,6 @@
 |---|---|---:|---|---|---|
 | Codex | openai/codex | v0.177.1 | stable-only | 是 | 核心 Coding Agent |
 | OMP | can1357/oh-my-pi | v19.4.11 | stable-only | 是 | Oh My Pi Coding Agent / `@oh-my-pi/pi-coding-agent` |
-| Caveman Skill Installer | JuliusBrussee/caveman | v5.1.0 | stable-only | 是 | 仅监控 `v*` installer / skill tags，忽略 `bin-v*` engine binary releases；`更新` 只回写 ENTRYPOINT 的 Caveman 版本记录（本表与“当前版本汇总”），不得改 `CAVEMAN_PINNED_REF` / revision / hash。payload 维护由正常 `init` / `reset` 按受管 family 的完整目录集合与内容指纹判定 `current` / `outdated`，已知旧版备份后升级；非 symlink 异常核心在不存在未知 companion 时修复，嵌套或顶层 symlink 一律 fail-closed 只报告；替换 / 备份仅限 `caveman`、`caveman-*`、`cavecrew`、`cavecrew-*`，更宽的 `caveman*` / `cavecrew*` 前缀仅用于 symlink 侦测。 |
 | Chrome DevTools MCP | ChromeDevTools/chrome-devtools-mcp | latest | stable-only | 否 | Web 运行时诊断 / MCP 浏览器检查 |
 | Playwright | microsoft/playwright | v1.66.0 | stable-only | 是 | Web E2E / 回归测试 / Playwright MCP |
 | Maestro | mobile-dev-inc/Maestro | cli-2.13.0 | stable-only | 是 | Android / iOS / Hybrid App E2E |
@@ -172,11 +171,10 @@ grill-me / grill-with-docs（内部使用 grilling，涉及项目语言时使用
   → to-tickets as executable Markdown tasks
   → sbtd-task strict workflow（适用时）
   → 结构证据：实际源码 / LSP / contract；可用时 ast-grep 或 rg。空结果或 exit 0 不证明无影响
-  → ponytail（首次实现编辑前选择最小正确实现）
+  → 在已定范围上选择最小正确实现
   → Codex implementation
   → tdd / codebase-design（行为风险需要回归测试或测试面设计时）
   → 定点 smoke / targeted tests
-  → ponytail-review（非平凡 diff 的删繁 findings，经 Code Readability 裁决）
   → Code Readability Review（有修改则重跑受影响验证）
   → project tests
   → Chrome DevTools MCP（需要 Web 运行时诊断时）
@@ -311,7 +309,6 @@ handoff
 |---|---|---:|
 | Coding Agent | Codex | v0.177.1 |
 | Coding Agent | OMP | v19.4.11 |
-| Agent Output | Caveman Skill Installer | v5.1.0 |
 | 任务路由 | sbtd-task | bundled |
 | Web 诊断 | Chrome DevTools MCP | latest |
 | Web 回归测试 | Playwright | v1.66.0 |

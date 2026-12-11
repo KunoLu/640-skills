@@ -919,7 +919,6 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "to-spec",
             "to-tickets",
             "impeccable",
-            "ui-ux-pro-max",
             "shadcn",
         )
         for name in external_names:
@@ -1417,6 +1416,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             encoding="utf-8",
         )
         ponytail = global_skills / "ponytail"
+        ponytail.mkdir()
         valid_ponytail = "---\nname: ponytail\n---\nstale-but-valid-external\n"
         (ponytail / "SKILL.md").write_text(valid_ponytail, encoding="utf-8")
         (ponytail / "keep-init.txt").write_text("keep-external\n", encoding="utf-8")
@@ -1439,9 +1439,13 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--global-agents-path",
             str(self.root / "global-AGENTS.md"),
             "--yes",
+            "--json",
         )
 
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        retired = json.loads(completed.stdout)["retiredSkills"]
+        self.assertFalse(retired["candidates"])
+        self.assertEqual([row["name"] for row in retired["blocked"]], ["ponytail"])
         self.assertEqual(
             (bundled / "SKILL.md").read_text(encoding="utf-8"), valid_bundled
         )
@@ -1484,6 +1488,10 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                 f"stale-{name}\n",
                 encoding="utf-8",
             )
+        historical = ROOT / "tests/fixtures/retired-skill-trees/ponytail-debt/SKILL.md"
+        retired = global_skills / "ponytail-debt" / "SKILL.md"
+        retired.parent.mkdir()
+        retired.write_bytes(historical.read_bytes())
 
         completed = self.run_onboard(
             "reset",
@@ -1494,10 +1502,15 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--global-agents-path",
             str(self.root / "global-AGENTS.md"),
             "--yes",
+            "--json",
             timeout=120,
         )
 
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        report = json.loads(completed.stdout)["retiredSkills"]
+        self.assertEqual([row["name"] for row in report["candidates"]], ["ponytail-debt"])
+        self.assertEqual(retired.read_bytes(), historical.read_bytes())
+        self.assertFalse((global_skills / "caveman").exists())
         self.assertFalse((bundled / "drop-reset.txt").exists())
         bundled_template = (
             ROOT
@@ -1574,7 +1587,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             entry for entry in catalog["entries"] if entry["kind"] == "external-skill"
         ]
         self.assertEqual(len(bundled_entries), 14)
-        self.assertEqual(len(external_entries), 19)
+        self.assertEqual(len(external_entries), 15)
         entry_ids = {entry["id"] for entry in catalog["entries"]}
         self.assertNotIn("skill:trellis-workflow", entry_ids)
         self.assertNotIn("skill:trellis-channel", entry_ids)

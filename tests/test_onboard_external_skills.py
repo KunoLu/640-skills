@@ -183,8 +183,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
         for name, expected in (
             ("impeccable", ("stable/licenses/impeccable-LICENSE", "stable/licenses/impeccable-NOTICE.md",
                             "notices/platform-design-skills-LICENSE")),
-            ("ui-ux-pro-max", ("stable/licenses/ui-ux-pro-max-skill-LICENSE",
-                               "notices/phosphor-core-NOTICE", "notices/phosphor-core-LICENSE")),
+            ("ponytail-audit", ("stable/licenses/ponytail-LICENSE",)),
         ):
             target = self.skills_dir / name / "SBTD-NOTICES"
             for attempt in ("install", "reinstall"):
@@ -1495,6 +1494,89 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 else:
                     self.assertNotIn("retirementResult", payload)
 
+    def test_stable_manifest_v2_rejects_inconsistent_unmodified_pin(self) -> None:
+        onboard = self.load_onboard_module()
+        stable_root = self.root / "stable"
+        shutil.copytree(onboard.EXTERNAL_STABLE_ROOT, stable_root)
+        manifest_path = stable_root / "MANIFEST.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        pin = manifest["skills"]["tdd"]
+        overlay_path = stable_root / "OVERLAYS.json"
+        overlays = json.loads(overlay_path.read_bytes())
+        del overlays[pin["overlayId"]]
+        overlay_path.write_text(json.dumps(overlays), encoding="utf-8")
+        pin["overlayId"] = None
+        pin["upstreamTreeSha256"] = pin["treeSha256"]
+
+        with (
+            mock.patch.object(onboard, "EXTERNAL_STABLE_ROOT", stable_root),
+            mock.patch.object(onboard, "EXTERNAL_STABLE_MANIFEST", manifest_path),
+        ):
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            onboard.load_external_stable_manifest()
+            manifest["skills"]["tdd"]["upstreamTreeSha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "tdd.*unmodified"):
+                onboard.load_external_stable_manifest()
+
+    def test_overlay_replay_changes_pristine_trees_once_and_refuses_late_drift(self) -> None:
+        from apply_external_overlays import run
+
+        onboard = self.load_onboard_module()
+        stable = self.root / "overlay-stage"
+        license_path = stable / "licenses/LICENSE"
+        license_path.parent.mkdir(parents=True)
+        license_path.write_text("fixture license", encoding="utf-8")
+        repository = {
+            "url": "https://example.invalid/workflow/skills.git",
+            "revision": "a" * 40,
+            "license": "MIT",
+            "licenseFiles": [{"source": "LICENSE", "stablePath": "licenses/LICENSE"}],
+            "upstreamBaseTag": "v1.0.0",
+            "syncedAt": "2026-12-11",
+        }
+        manifest = {
+            "schemaVersion": 2, "stableSet": "fixture", "promotedAt": "2026-12-11",
+            "repositories": {"fixture": repository}, "skills": {},
+        }
+        overlays = {}
+        for name in ("alpha", "omega"):
+            source = stable / "skills" / name
+            skill = self.write_valid_skill(source, name, "Upstream instruction.") / "SKILL.md"
+            original = skill.read_bytes()
+            expected = original.replace(b"Upstream instruction.", b"Local instruction.")
+            self.assertNotEqual(original, expected)
+            upstream_hash = onboard.external_tree_sha256(source)
+            skill.write_bytes(expected)
+            manifest["skills"][name] = {
+                "repository": "fixture", "sourceSubpath": f"skills/{name}",
+                "stablePath": f"skills/{name}", "upstreamTreeSha256": upstream_hash,
+                "overlayId": f"{name}.v1", "treeSha256": onboard.external_tree_sha256(source),
+            }
+            skill.write_bytes(original)
+            overlays[f"{name}.v1"] = {
+                "skill": name,
+                "files": {"SKILL.md": [{"before": "Upstream instruction.", "after": "Local instruction."}]},
+            }
+        (stable / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (stable / "OVERLAYS.json").write_text(json.dumps(overlays), encoding="utf-8")
+        alpha = stable / "skills/alpha/SKILL.md"
+        omega = stable / "skills/omega/SKILL.md"
+        pristine = omega.read_bytes()
+        omega.write_bytes(pristine + b"\nlocal drift")
+        with self.assertRaisesRegex(RuntimeError, "omega.*pinned digest"):
+            run(stable, apply=True)
+        self.assertIn(b"Upstream instruction.", alpha.read_bytes())
+
+        omega.write_bytes(pristine)
+        self.assertEqual(run(stable, apply=True), (2, 2))
+        self.assertIn(b"Local instruction.", alpha.read_bytes())
+        self.assertIn(b"Local instruction.", omega.read_bytes())
+        timestamp = alpha.stat().st_mtime_ns
+        self.assertEqual(run(stable, apply=True), (2, 0))
+        self.assertEqual(alpha.stat().st_mtime_ns, timestamp)
+        self.assertEqual(run(stable, apply=False), (2, 0))
+
     def test_stable_manifest_paths_cannot_escape_the_declared_root(self) -> None:
         onboard = self.load_onboard_module()
         stable_root = self.root / "stable"
@@ -1544,12 +1626,8 @@ class ExternalSkillInstallTests(unittest.TestCase):
         manifest_path = stable_root / "MANIFEST.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         original_stable_set = manifest["stableSet"]
-        outside = self.root / "outside-ui-ux-pro-max"
-        shutil.copytree(
-            onboard.EXTERNAL_STABLE_ROOT / "skills" / "ui-ux-pro-max",
-            outside,
-        )
-        manifest["skills"]["ui-ux-pro-max"]["sourceSubpath"] = str(outside)
+        outside = self.write_valid_skill(self.root / "outside-shadcn", "shadcn")
+        manifest["skills"]["shadcn"]["sourceSubpath"] = str(outside)
         manifest_path.write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
@@ -1558,8 +1636,8 @@ class ExternalSkillInstallTests(unittest.TestCase):
         shutil.copy2(
             onboard.EXTERNAL_STABLE_ROOT
             / "licenses"
-            / "ui-ux-pro-max-skill-LICENSE",
-            fake_repo / "LICENSE",
+            / "shadcn-ui-LICENSE.md",
+            fake_repo / "LICENSE.md",
         )
 
         def fake_clone(_repo, _revision, destination):
@@ -1567,7 +1645,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
             return True, ""
 
         args = argparse.Namespace(
-            repository="ui-ux-pro-max-skill",
+            repository="shadcn-ui",
             revision="2" * 40,
             stable_set="fixture",
             yes=True,
@@ -1590,6 +1668,8 @@ class ExternalSkillInstallTests(unittest.TestCase):
         )
 
     def test_promotion_prunes_retired_stable_skill_directory(self) -> None:
+        from apply_external_overlays import overlay_bytes, read_overlays
+
         onboard = self.load_onboard_module()
         stable_root = self.root / "stable"
         shutil.copytree(onboard.EXTERNAL_STABLE_ROOT, stable_root)
@@ -1600,23 +1680,22 @@ class ExternalSkillInstallTests(unittest.TestCase):
             "retired stable content",
         )
         fake_repo = self.root / "promotion-repo"
-        shutil.copytree(
-            onboard.EXTERNAL_STABLE_ROOT / "skills" / "ui-ux-pro-max",
-            fake_repo / ".claude" / "skills" / "ui-ux-pro-max",
-        )
-        shutil.copy2(
-            onboard.EXTERNAL_STABLE_ROOT
-            / "licenses"
-            / "ui-ux-pro-max-skill-LICENSE",
-            fake_repo / "LICENSE",
-        )
+        source = stable_root / "skills/shadcn"
+        pristine = fake_repo / "skills/shadcn"
+        shutil.copytree(source, pristine)
+        for relative, data in overlay_bytes(source, read_overlays(stable_root)["shadcn"][1], reverse=True).items():
+            if data is None:
+                (pristine / relative).unlink()
+            else:
+                (pristine / relative).write_bytes(data)
+        shutil.copy2(stable_root / "licenses/shadcn-ui-LICENSE.md", fake_repo / "LICENSE.md")
 
         def fake_clone(_repo, _revision, destination):
             shutil.copytree(fake_repo, destination, dirs_exist_ok=True)
             return True, ""
 
         args = argparse.Namespace(
-            repository="ui-ux-pro-max-skill",
+            repository="shadcn-ui",
             revision="2" * 40,
             stable_set="fixture",
             yes=True,
@@ -1895,7 +1974,7 @@ class StableSetCheckoutPortabilityTests(unittest.TestCase):
             (stable_root / "MANIFEST.json").read_text(encoding="utf-8")
         )
         skills = manifest["skills"]
-        self.assertEqual(len(skills), 19)
+        self.assertEqual(len(skills), 15)
         for name, skill in skills.items():
             with self.subTest(skill=name):
                 actual = onboard.external_tree_sha256(
@@ -1906,6 +1985,12 @@ class StableSetCheckoutPortabilityTests(unittest.TestCase):
                     skill["treeSha256"],
                     "stable payload drifted from the pinned manifest digest.",
                 )
+
+    def test_shipped_overlays_validate_both_trees_and_invocation_policies(self) -> None:
+        from apply_external_overlays import run
+
+        path = ONBOARD.parents[1] / "assets/external-skills/stable"
+        self.assertEqual(run(path, apply=False), (15, 0))
 
     def test_gitattributes_disables_text_conversion_for_pinned_payload(self) -> None:
         entries: list[tuple[str, set[str]]] = []

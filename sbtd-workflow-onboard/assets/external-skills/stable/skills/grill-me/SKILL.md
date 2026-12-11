@@ -1,6 +1,6 @@
 ---
 name: grill-me
-description: A relentless interview to sharpen a plan or design.
+description: "Manual-only (/grill-me or $grill-me). Never auto-invoke. Sharpen a plan through a structured interview."
 disable-model-invocation: true
 ---
 

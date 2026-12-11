@@ -16,6 +16,7 @@
 | 安装入口与目录 | `install.sh`、`install.ps1`、`installer_source_check.py`、`sbtd-workflow-onboard/catalog.json`、`sbtd-workflow-onboard/catalog.schema.json`、`sbtd-workflow-onboard/SKILL.md`、`sbtd-workflow-onboard/REFERENCE.md`、`sbtd-workflow-onboard/requirements.txt` |
 | 入口/状态运行模块 | 下表“运行模块”中列出的文件 |
 | 迁移资产 | `sbtd-workflow-onboard/assets/migration-local-ignore.txt`、`migration-paused-agents.txt`、`migration-legacy-ownership.json`（后两项在同一assets目录） |
+| 退役归属证据 | `sbtd-workflow-onboard/assets/retired-skill-fingerprints.json`；仅静态核对精确目录与已发布树哈希，不改指纹或探测真实 Skills 根 |
 | 交换schema | `sbtd-workflow-onboard/onboard-contracts.schema.json`、`sbtd-workflow-onboard/upgrade.schema.json` |
 | 模板/Skill | `sbtd-workflow-onboard/templates/agents/**`、`sbtd-workflow-onboard/templates/skills/**`、`sbtd-workflow-onboard/templates/project/.gitignore`；排除生成缓存及报告，只读被追踪的源文件 |
 | 固定第三方来源 | `sbtd-workflow-onboard/assets/external-skills/stable/MANIFEST.json`、`THIRD_PARTY_NOTICES.md`、`licenses/**`、`skills/**`（后三项相对同一stable目录）；只读与变更涉及的catalog条目对应的镜像/许可证，不默认全文读取或修改镜像 |

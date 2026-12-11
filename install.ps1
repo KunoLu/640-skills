@@ -25,7 +25,6 @@ $script:ProjectRoots = @()
 $script:ProjectsOnly = -not [string]::IsNullOrWhiteSpace($InitProjects)
 $script:OmpWriter = $null
 $script:OmpRulesPlan = $null
-$script:OmpCavemanPlan = $null
 
 if ($ProjectsRoot -and $InitProjects) {
   throw "Use either -ProjectsRoot or -InitProjects, not both."
@@ -483,10 +482,6 @@ function Tool-ByName {
   return @($script:Check.tools | Where-Object { $_.name -eq $Name } | Select-Object -First 1)[0]
 }
 
-function Skill-ByName {
-  param([string]$Name)
-  return @($script:Check.skills | Where-Object { $_.name -eq $Name } | Select-Object -First 1)[0]
-}
 
 function Runtime-Installed {
   param([string]$Name)
@@ -613,21 +608,6 @@ function Install-MissingRuntime {
       Invoke-Onboard "install-rtk" @("--yes")
     }
     Update-Check
-  }
-}
-
-function Install-MissingCaveman {
-  # Existing payload repairs belong to guarded init/reset, not the wrapper.
-  if ((Skill-ByName "caveman").maintenanceState -eq "missing") {
-    if (Prompt-YesNo "caveman skill is missing. Install it as a user-level global skill?" "n") {
-      if ($script:OmpCavemanPlan -and -not $DryRun) {
-        Invoke-InstallerStep omp_caveman (Join-Path $HOME ".omp/agent/mcp.json") @($Action, $script:OmpCavemanPlan, "--yes")
-        return
-      }
-      $args = @("--yes")
-      if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
-      Invoke-Onboard "install-caveman" $args
-    }
   }
 }
 
@@ -818,7 +798,7 @@ script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
 if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
-name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
+name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")
@@ -840,9 +820,6 @@ raise SystemExit(handler(target, args))
     }
     if ($Kind -eq "omp_setup") {
       Stop-WithMessage "Onboard setup did not complete."
-    }
-    if ($Kind -eq "omp_caveman") {
-      Stop-WithMessage "Optional Caveman setup did not complete."
     }
     Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
   }
@@ -1066,8 +1043,7 @@ function Show-PlanAndExecute {
     }
     for ($i = 0; $i -lt $report.Count - 1; $i++) { Write-Output $report[$i] }
     $script:OmpRulesPlan = $proof.Substring("omp-rules:".Length)
-    # The MCP menu consumes its first-write proof; optional Skills still need the setup binding.
-    $script:OmpCavemanPlan = $script:OmpRulesPlan
+    # The MCP menu consumes this first-write proof on its first server write.
   }
   else {
     Invoke-Onboard $onboardMode ($common + @("--yes"))
@@ -1160,6 +1136,5 @@ Configure-ProjectOptionalItems
 Show-PlanAndExecute
 if (-not $script:ProjectsOnly) {
   Select-AndConfigureMcp
-  Install-MissingCaveman
 }
 Final-Checks

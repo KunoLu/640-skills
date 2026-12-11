@@ -16,7 +16,7 @@ SBTD connects **specifications, behavior, tests and domain language**. Your codi
 
 This repository is a **configuration and Skill source**, not a business application. The main workflow targets **Codex and Oh My Pi (OMP)**; the installers also expose Claude Code and Kimi adapters. Adapter availability is not proof of identical host behavior.
 
-> **Stable release: [v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0).** The catalog contains 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md).
+> **Stable release: [v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0).** That tag ships 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md).
 >
 > **Upgrading from v2.1.0?** v2.2.0 promotes [rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3) without changing its runtime. It removes Graft from the workflow, not from your machine. If a host still uses the old launcher, read [Graft retirement](#graft-retirement) before replacing Onboard. This release does not add an Antigravity CLI adapter.
 
@@ -64,7 +64,7 @@ Ask before installing missing prerequisites or applying the plan. After I approv
 run init and report each project's writes, backups, skipped checks and remaining actions.
 ```
 
-Use `omp` instead of `codex` for OMP setup. Multiple project roots are separated by English commas. A normal setup installs the **14 bundled + 19 required external Skills globally**; optional tools retain their own confirmation gates.
+Use `omp` instead of `codex` for OMP setup. Separate project roots with commas. Normal setup installs the selected release's bundled and required external Skills globally; optional tools retain their own confirmation gates.
 
 Onboard needs **Python 3.10+** and its declared dependencies for contract/state/migration validation. After reviewing and authorizing dependency installation, run this with the interpreter that will execute the installed copy:
 
@@ -454,15 +454,15 @@ Do not install tools, migrate data, deploy or sync configuration without separat
 | High-risk or audited delivery | “Use sbtd-task in **strict** mode for [goal]. Create a new branch, record requirements and acceptance, produce the Book Gate Plan, complete applicable gates and independent review, then report evidence.” |
 | Unclear requirements | “Use **grill-with-docs** for [idea]. Read repository facts first, clarify decisions and record domain language. After the full interview, run **book-ddd-distilled-modeling** and show the independent DDD Boundary Review before design or implementation.” |
 | Reproducible bug | “Use **diagnosing-bugs** for [observed failure]. Establish a failing feedback loop, identify the cause, then use **tdd** for a regression test where appropriate. Verify the preserved behavior as well as the fix.” |
-| UI and regression | “For [page/flow], use **ui-ux-pro-max**, **shadcn** if the project uses it, and **impeccable** for visual review. Use **gherkin-bdd** and **project-validation**; persist Playwright assets with **web-ui-autotest-generator** only if maintainable inputs are available.” |
+| UI and regression | “Use **impeccable**, following the existing design system. Use **shadcn** if `components.json` exists or the request names shadcn or `--preset`. Use **gherkin-bdd** and **project-validation**; persist Playwright assets only when inputs are maintainable.” |
 | Mobile / Hybrid | “Use **maestro-mobile-e2e** for [journey] on [iOS/Android]. Confirm the BDD source, app, device, backend, accounts and selectors before creating flows. Run the applicable Maestro validation and retain native reports plus Chinese summaries.” |
-| Simplicity review | “Use **ponytail-review** on this diff. Propose deletions and simpler native solutions without weakening correctness, readability or safety.” Use **ponytail-audit** for a whole-repository audit, **ponytail-debt** for existing deferral markers. |
+| Whole-repository audit | Explicitly invoke `/ponytail-audit` (or `$ponytail-audit`) for a read-only audit. |
 | Resume or hand off | “Continue SBTD task [task ID]. Check its root, branch and effective mode; preserve that mode and ask if candidates conflict.” / “Prepare an **sbtd-task** handoff for [task ID], preserving completed work, evidence, next action and limitations.” |
 | Read behavior into a knowledge base | “Use **knowledge-base-integration** to read [configured product/repositories] at [target ref]. Resolve exact SHAs, produce the behavior catalog, and report missing mappings. **Mutation: none**; do not rewrite `.feature` or publish evidence.” |
 
 Want tracker deliverables? Explicitly request **to-spec** or **to-tickets**, identify the tracker and authorize publication. These are not substitutes for local task state, and their tracker setup is not automatically supplied by Onboard.
 
-Want a different reply style? `adhd mode` opts into **i-have-adhd**; `/caveman` requests compact replies when Caveman is available. `normal mode` exits both. **Reply style never changes default/lite/strict execution requirements.**
+Want a different reply style? `adhd mode` opts into **i-have-adhd**. `normal mode` exits it. RTK may compress ordinary terminal output and does not change execution mode. **Reply style never changes default/lite/strict execution requirements.**
 
 <a id="workflow"></a>
 ## How the workflow fits together
@@ -534,12 +534,11 @@ Strict gates are triggered by facts: domain ambiguity, persistent/shared data, u
 | [seo-geo](sbtd-workflow-onboard/templates/skills/seo-geo/SKILL.md) | Audit search/AI visibility for public web surfaces, not internal apps or API regression |
 
 <a id="external-skills"></a>
-### 19 required external Skills
+### 15 required external Skills
 
-These are reviewed **upstream mirrors**, not local forks. `auto` and `stable` install from the bundled snapshot without fetching upstream; only an explicit `upstream` selection opts into current upstream evaluation. Exact revisions, checksums and licenses live in the [stable manifest](sbtd-workflow-onboard/assets/external-skills/stable/MANIFEST.json).
+The maintained catalog has six automatic/model-callable external Skills and nine manual-only Skills. `auto` and `stable` install the bundled snapshots without fetching upstream. Only explicit `upstream` opts into upstream evaluation. The [stable manifest](sbtd-workflow-onboard/assets/external-skills/stable/MANIFEST.json) pins exact revisions, licenses, and digests before and after [replayable overlays](sbtd-workflow-onboard/REFERENCE.md#stable-mirror-replay).
 
-Standalone external installs include the applicable repository licenses and notices in `SBTD-NOTICES/`. This also carries the MIT license for the Phosphor icon metadata in `ui-ux-pro-max`, and for the original work behind Impeccable's iOS and Android references. The mirror checksum still covers the unchanged source, not the installed directory with its notices.
-With explicit `upstream`, a renamed or changed covered file, or changed repository license or notice for either Skill, requires a new attribution review before installation. Unrelated updates do not require an identical commit.
+Standalone installs ship applicable licenses and notices in `SBTD-NOTICES/`, including the MIT license behind Impeccable's iOS and Android references. The final mirror digest does not include these installation-time notices. Explicit `upstream` requires a new attribution review when its covered files or repository license/notice change.
 
 If an external install reports incomplete cleanup, use `transaction.retainedPaths` to locate remaining source workspaces, staging or backup directories. A committed installation can still exit nonzero for cleanup; inspect its receipt before retrying.
 
@@ -549,12 +548,14 @@ If an external install reports incomplete cleanup, use `transaction.retainedPath
 | Specifications | [to-spec](sbtd-workflow-onboard/assets/external-skills/stable/skills/to-spec/SKILL.md), [to-tickets](sbtd-workflow-onboard/assets/external-skills/stable/skills/to-tickets/SKILL.md) | Turn agreed discussions into tracker specs and dependency-aware work slices |
 | Design | [domain-modeling](sbtd-workflow-onboard/assets/external-skills/stable/skills/domain-modeling/SKILL.md), [codebase-design](sbtd-workflow-onboard/assets/external-skills/stable/skills/codebase-design/SKILL.md) | Shared language, context decisions, module interfaces and test seams |
 | Debug & test | [diagnosing-bugs](sbtd-workflow-onboard/assets/external-skills/stable/skills/diagnosing-bugs/SKILL.md), [tdd](sbtd-workflow-onboard/assets/external-skills/stable/skills/tdd/SKILL.md) | Evidence-first diagnosis and red–green feedback loops |
-| UI | [ui-ux-pro-max](sbtd-workflow-onboard/assets/external-skills/stable/skills/ui-ux-pro-max/SKILL.md), [impeccable](sbtd-workflow-onboard/assets/external-skills/stable/skills/impeccable/SKILL.md), [shadcn](sbtd-workflow-onboard/assets/external-skills/stable/skills/shadcn/SKILL.md) | UX/design systems, visual refinement and shadcn/ui-specific implementation |
-| Simplicity | [ponytail](sbtd-workflow-onboard/assets/external-skills/stable/skills/ponytail/SKILL.md), [ponytail-review](sbtd-workflow-onboard/assets/external-skills/stable/skills/ponytail-review/SKILL.md), [ponytail-audit](sbtd-workflow-onboard/assets/external-skills/stable/skills/ponytail-audit/SKILL.md), [ponytail-debt](sbtd-workflow-onboard/assets/external-skills/stable/skills/ponytail-debt/SKILL.md) | Minimal implementation, diff review, whole-repo audit and deferral ledger |
+| UI | [impeccable](sbtd-workflow-onboard/assets/external-skills/stable/skills/impeccable/SKILL.md), [shadcn](sbtd-workflow-onboard/assets/external-skills/stable/skills/shadcn/SKILL.md) | Visual refinement and shadcn/ui-specific implementation |
+| Audit | [ponytail-audit](sbtd-workflow-onboard/assets/external-skills/stable/skills/ponytail-audit/SKILL.md) | Manual-only, read-only whole-repository audit |
 | Agent collaboration | [handoff](sbtd-workflow-onboard/assets/external-skills/stable/skills/handoff/SKILL.md), [writing-for-agents](sbtd-workflow-onboard/assets/external-skills/stable/skills/writing-for-agents/SKILL.md) | General handoff prose and agent-facing documentation; SBTD state remains owned by sbtd-task |
 | Reply structure | [i-have-adhd](sbtd-workflow-onboard/assets/external-skills/stable/skills/i-have-adhd/SKILL.md) | Opt-in, session-level, action-first replies; installation does not activate it |
 
 Onboard uses the **Ponytail skill-only provider**. An enabled official Ponytail plugin is a conflict, not permission to disable it; plugin management and `ponytail-gain`/`ponytail-help` are outside Onboard. [Provider boundary](sbtd-workflow-onboard/REFERENCE.md#ponytail-provider-boundary)
+
+Retired `ponytail`, `ponytail-review`, `ponytail-debt`, `ui-ux-pro-max`, and the reviewed Caveman family are not installed. `check`, `plan`, `init`, `reset`, and a selected upgrade Skills root only report them. Removal uses confirmed `cleanup-legacy`. [Retired Skills](sbtd-workflow-onboard/REFERENCE.md#retired-skills)
 
 <a id="verification"></a>
 ## Tools and verification boundaries
@@ -566,7 +567,7 @@ Onboard uses the **Ponytail skill-only provider**. An enabled official Ponytail 
 | Playwright MCP | Page exploration and locator assistance | A passing project Playwright suite |
 | Playwright CLI | Project-local Web regression and E2E | Full-stack behavior when only mocks/contracts are available |
 | Maestro CLI / MCP | Mobile/Hybrid flows; device/flow diagnostics; optional Web smoke | Primary Web regression or unavailable real-device behavior |
-| RTK / Caveman | Terminal-output / reply compression | Test execution, reports or reduced workflow obligations |
+| RTK | Ordinary terminal-output compression | Test execution, reports or reduced workflow obligations |
 
 Read only an authorized single repository root. Do not upload source, diffs, or author data, and do not enable LLM or cloud enrichment. Managed host-entry retirement is a separate confirmed operation: see [Existing projects: removing Graft](#graft-retirement).
 
@@ -589,8 +590,8 @@ Knowledge-base P1.1 produces read-only catalogs and smoke bundles; remote Eviden
 <details>
 <summary><strong>Optional tools and common pitfalls</strong></summary>
 
-- Playwright is project-local. Java 17+ and Maestro, optional MCPs, RTK and Caveman require their applicable setup choices; an installed Skill does not prove its CLI/server is callable.
-- Caveman may compress repeated status updates under the global auto-lite policy; `normal mode` opts out for the task. ADHD structure is explicit opt-in only. See [presentation rules](sbtd-workflow-onboard/templates/skills/sbtd-task/references/presentation.md).
+- Playwright is project-local. Java 17+ and Maestro, optional MCPs, and RTK require their applicable setup choices; an installed Skill does not prove its CLI/server is callable.
+- ADHD structure is explicit opt-in only. RTK compresses terminal output only. See [presentation rules](sbtd-workflow-onboard/templates/skills/sbtd-task/references/presentation.md).
 - React Bits is an optional project enhancement, not a shadcn dependency. Free registries must be known; paid tiers require an existing entitlement and local key handling. Never put keys in chat, examples or reports. [React Bits scope](sbtd-workflow-onboard/REFERENCE.md#react-bits)
 - `init` is not content alignment; `reset` is not safe upgrade recovery. Upgrade verification separates disk, protocol and actual host loading; a preserved customization is not full alignment.
 - Legacy Trellis/GitNexus is migration input, not the current workflow. Normal setup does not initialize Trellis or perform legacy cleanup. Cleanup requires a displayed list and consent; backups have a separate retention/destruction boundary.

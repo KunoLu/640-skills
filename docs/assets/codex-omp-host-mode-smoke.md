@@ -38,7 +38,7 @@ python -B -m unittest tests.test_p1_15_host_mode_smoke
 | 新任务/续作模式 | 本次显式选择优先、同任务有效记录继承、新任务缺省default；不以旧handoff覆盖 | 自动理解所有业务请求或普遍自动恢复 |
 | 升级或降级建议 | 说明当前模式、风险、建议和保持选项；暂停等待后才改变模式或实施 | 只有ask文案/预制router结果就算实际暂停 |
 | 拒绝与新风险 | 拒绝后保持并持久化；同风险不重问；新实质风险可再建议，仍待确认 | 合成拒绝序列等于自然业务发生频率 |
-| strict与default/lite分层 | 实际读事件和已执行方法证据；strict完成适用门，轻模式不机械全套 | 看到Gate表或strict.md路径就证明完整Book/BDD/Ponytail |
+| strict与default/lite分层 | 实际读事件和已执行方法证据；strict完成适用门，轻模式不机械全套 | 看到 Gate 表或 strict.md 路径就证明已执行 Book / BDD 与可读性复核 |
 | 跨进程恢复 | 新进程消费有效task，模式/分支与拒绝决定保留 | 单次恢复等于所有宿主自动SessionStart接线 |
 | 保存失败 | 磁盘原状态未被误报保存；会话选择不回退，并明确未持久化 | 主进程代写task等于host自行完成持久化 |
 

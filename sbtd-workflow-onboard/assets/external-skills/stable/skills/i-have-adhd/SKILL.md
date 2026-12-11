@@ -1,6 +1,6 @@
 ---
 name: i-have-adhd
-description: 'Shape output for a reader with ADHD: lead with the next action, number multi-step work, restate state across turns, suppress tangents, give specific time estimates, make wins visible. Invoke with /i-have-adhd; stays on until "stop adhd mode".'
+description: "Manual-only (/i-have-adhd or $i-have-adhd). Never auto-invoke. Use action-first, structured replies until the user says \"stop adhd mode\"."
 disable-model-invocation: true
 license: MIT
 metadata:
