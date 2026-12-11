@@ -1,6 +1,7 @@
 ---
 name: knowledge-base-integration
-description: Use when configuring or running product-level Knowledge Ingest, target-ref Feature catalogs, Evidence Policy decisions, Revision Sets, idempotent smoke, or local/remote knowledge runners across repositories.
+description: "Manual-only (/knowledge-base-integration or $knowledge-base-integration). Never auto-invoke. Run product Knowledge Ingest, Evidence decisions, and knowledge runners."
+disable-model-invocation: true
 ---
 
 # Knowledge Base Integration

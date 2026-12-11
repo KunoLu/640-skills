@@ -13,6 +13,10 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Pin 15 retained external Skills to upstream commits as of `2026-12-11`. Verify their pristine and distributed trees with replayable overlays, lock nine Skills to manual invocation, and add rendered evidence requirements to Impeccable.
 - Stop monitoring Caveman in ENTRYPOINT and the version-check automation. Keep RTK and `ponytail-audit`. Report retired `ponytail`, `ponytail-review`, `ponytail-debt`, `ui-ux-pro-max`, and the exact Caveman family as `retiredSkills`. Only confirmed `cleanup-legacy` removes a verified copy after backing it up in a private vault. The receipt supports rollback.
 - Allow Python bytecode in verified retired Skills without dropping it from backups or rollback. Preserve empty or user-populated cache directories and same-named custom Skills by blocking the batch; show how to relocate a custom copy and plan again.
+- Slim both Chinese AGENTS templates without changing their headings or safety gates. Remove retired skill routing and require a real PNG or screenshot for UI visual acceptance.
+- Keep all 14 bundled Skills and shorten six entry files by moving detail into references. Make Onboard, knowledge integration, Web UI generation, Maestro mobile E2E, and SEO/GEO manual-only; automatic routing remains 9 bundled plus 6 external Skills.
+- Require real PNG or captured frames for visual acceptance on critical Web and Mobile paths. Record the image path or why capture was blocked; DOM and source checks cannot replace image review.
+- Add a bounded `project-validation` runner: one short line on success; failure excerpts and a private full UTF-8/LF log on error. Keep native reports separate.
 
 
 ## v2.2.0 (2026-12-11)

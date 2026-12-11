@@ -516,6 +516,8 @@ Strict gates are triggered by facts: domain ambiguity, persistent/shared data, u
 
 ### 14 bundled Skills
 
+Five bundled Skills require explicit invocation: `sbtd-workflow-onboard`, `knowledge-base-integration`, `web-ui-autotest-generator`, `maestro-mobile-e2e`, and `seo-geo`. They remain installed. Nine bundled plus six external Skills are eligible for automatic routing. `init` can skip an older valid Skill shell; use a reviewed upgrade to align existing copies.
+
 | Skill | Job / when to use it |
 |---|---|
 | [sbtd-workflow-onboard](sbtd-workflow-onboard/SKILL.md) | Check, install, initialize, upgrade, migrate and recover explicitly selected environments |
@@ -572,6 +574,10 @@ Retired `ponytail`, `ponytail-review`, `ponytail-debt`, `ui-ux-pro-max`, and the
 Read only an authorized single repository root. Do not upload source, diffs, or author data, and do not enable LLM or cloud enrichment. Managed host-entry retirement is a separate confirmed operation: see [Existing projects: removing Graft](#graft-retirement).
 
 **Report what actually ran.** Native commands are preferred for report-producing tests. Keep failed runs, named native/raw reports and same-stem **Chinese** summaries. Distinguish `full-stack`, `contract-backed`, `mock-backed`/`app-mocked`, `backend-only`, `smoke-only` and `blocked`; a generated report is not a passing test. Dirty local evidence is not exact PR-head CI proof.
+
+For noisy non-interactive checks, [bounded validation output](sbtd-workflow-onboard/templates/skills/project-validation/references/test-reports.md#bounded-terminal-output) shows a short success summary or failure excerpts and a private full-log path. It does not replace the runner’s formal report.
+
+**Review the real render for UI acceptance.** Inspect a PNG or screenshot for clipping, broken wrapping, and overflow. Source and DOM checks alone cannot pass visual acceptance.
 
 Agent-authored execution summaries use the [fixed Chinese report template](sbtd-workflow-onboard/templates/skills/project-validation/references/run-summary.zh-CN.md.template): conclusion/counts, run metadata, commands, BDD/scope, case results, failures/reruns, API URI coverage, artifacts/status, and limitations. Preserve failed rounds and source/deployment boundaries; unsupported fields need an explicit reason, not fabricated values. Coverage scoring is an appendix, not a substitute for execution results. Historical reports remain unchanged; reformatting retained evidence is a separately labeled preview, not a new test run.
 

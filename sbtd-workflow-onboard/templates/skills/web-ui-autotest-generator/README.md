@@ -23,11 +23,12 @@ tests/e2e/
   specs/                 # Page-level or flow-level test cases
   fixtures/              # Authentication state, test data, and API mocks
   utils/                 # Common helper functions
-  reports/               # Test reports and Chinese summaries
+  reports/               # Named reports and the coverage appendix
+  manifest/              # Committable JSON assets
+    ui-test-manifest.json
+    ui-selector-audit.json
+    ui-test-coverage.json
 playwright.config.ts
-ui-test-manifest.json
-ui-selector-audit.json
-ui-test-coverage.json
 ```
 
 If the target project already uses another UI testing framework, the skill will prioritize the existing system; otherwise, it uses Playwright + TypeScript by default.
@@ -62,28 +63,31 @@ If the target project already uses another UI testing framework, the skill will 
 
 Run the following commands in the root directory of the target Web project, and replace `path/to/web-ui-autotest-generator` with the local path to this skill.
 
+Write governance JSON only under `tests/e2e/manifest/`. A same-named file at the project root is a leftover, not a completed asset. Path and report rules live in [output contract](references/output-contract.md).
+
 Generate the initial page and feature inventory:
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/generate_manifest.py --root . --out ui-test-manifest.json --pretty
+mkdir -p tests/e2e/manifest
+python3 path/to/web-ui-autotest-generator/scripts/generate_manifest.py --root . --out tests/e2e/manifest/ui-test-manifest.json --pretty
 ```
 
 Audit selector stability:
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/audit_selectors.py --root . --out ui-selector-audit.json --pretty
+python3 path/to/web-ui-autotest-generator/scripts/audit_selectors.py --root . --out tests/e2e/manifest/ui-selector-audit.json --pretty
 ```
 
 Check coverage after generating the tests:
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/check_coverage.py --root . --manifest ui-test-manifest.json --selector-audit ui-selector-audit.json --tests-dir tests/e2e --out ui-test-coverage.json --pretty
+python3 path/to/web-ui-autotest-generator/scripts/check_coverage.py --root . --manifest tests/e2e/manifest/ui-test-manifest.json --selector-audit tests/e2e/manifest/ui-selector-audit.json --tests-dir tests/e2e --out tests/e2e/manifest/ui-test-coverage.json --pretty
 ```
 
 Analyze the Playwright JSON failure report:
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/analyze_failures.py --report tests/e2e/reports/results.json --out ui-test-repair-plan.json --pretty
+python3 path/to/web-ui-autotest-generator/scripts/analyze_failures.py --report tests/e2e/reports/results.json --out tests/e2e/manifest/ui-test-repair-plan.json --pretty
 ```
 
 ## Workflow
@@ -119,6 +123,10 @@ Selector priority:
 4. Stable visible text.
 5. Stable component attributes.
 6. Use CSS selectors only when there is no better approach.
+
+## Visual acceptance
+
+When executing or reviewing visible UI, open a real rendered PNG, key frame, or equivalent actual frame and inspect it for clipping, broken wrapping, and overflow. Keep the screenshot path, or the actual cause when capture is impossible. Do not substitute DOM or source code for that inspection.
 
 ## License
 

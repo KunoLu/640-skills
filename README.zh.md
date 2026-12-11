@@ -507,6 +507,8 @@ Strict 门禁由事实触发：领域歧义、持久／共享数据、不明确�
 
 ### 14 个 bundled Skills
 
+五个内置技能须显式调用：`sbtd-workflow-onboard`、`knowledge-base-integration`、`web-ui-autotest-generator`、`maestro-mobile-e2e` 和 `seo-geo`。五个技能仍会安装。9 个内置加 6 个外部技能可自动路由。`init` 可能跳过合法旧技能壳；已有副本应通过经过审阅的升级对齐。
+
 | Skill | 职责／使用时机 |
 |---|---|
 | [sbtd-workflow-onboard](sbtd-workflow-onboard/SKILL.md) | 检查、安装、初始化、升级、迁移与恢复明确选择的环境 |
@@ -563,6 +565,10 @@ Onboard 使用 **Ponytail skill-only provider**。官方 Ponytail plugin 已启�
 只读已授权的单仓根。不上传代码、diff 或作者信息，不启用 LLM／cloud。受管宿主条目的退役是另一次确认操作，见[旧项目：移除 Graft](#graft-retirement)。
 
 **只报告实际执行结果。** 报告型测试优先原生命令；保留失败轮次、命名后的 native／raw 报告及同 stem **中文**汇总。区分 `full-stack`、`contract-backed`、`mock-backed`／`app-mocked`、`backend-only`、`smoke-only` 和 `blocked`；报告已生成不等于测试通过。dirty 本地证据不代表精确 PR head 的 CI 证明。
+
+非交互检查输出过长时，[有界验证输出](sbtd-workflow-onboard/templates/skills/project-validation/references/test-reports.md#bounded-terminal-output)在通过时仅显示短汇总，失败时显示摘录及私有完整日志路径。它不替代 runner 的正式报告。
+
+**UI 视觉验收须看真图。** 查看真实渲染的 PNG 或截图，确认无裁切、断行或越界。源码或 DOM 检查不能单独通过视觉验收。
 
 Agent 编写的执行汇总统一使用[固定中文报告模板](sbtd-workflow-onboard/templates/skills/project-validation/references/run-summary.zh-CN.md.template)：结论与统计、运行信息、命令、BDD／范围、逐例结果、失败与复跑、API URI 覆盖、产物与状态、限制。保留失败轮次及源码／部署边界；无法提供的字段必须写原因，不填造数值。覆盖率评分作为附录，不能替代执行结果。历史报告不改写；已有证据的重新排版须另存并标明预览，不代表新的测试运行。
 

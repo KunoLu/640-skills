@@ -389,6 +389,7 @@ def select_cases(cases, target):
         keep = keep or module in (
             "test_workflow_contracts", "test_sbtd_probe_links",
             "test_sbtd_omp_sources", "test_sbtd_retirement",
+            "test_project_validation_bounded_output",
         )
         if keep:
             selected.append(case)

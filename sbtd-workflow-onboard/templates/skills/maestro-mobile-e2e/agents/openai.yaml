@@ -1,0 +1,7 @@
+interface:
+  display_name: "Maestro Mobile E2E"
+  short_description: "Derive and run Maestro Mobile E2E flows"
+  default_prompt: "Use $maestro-mobile-e2e to derive Maestro flows from BDD scenarios and write a named native report plus a same-stem Chinese summary."
+
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,7 @@
+interface:
+  display_name: "Knowledge Base Integration"
+  short_description: "Run Knowledge Ingest and evidence runners"
+  default_prompt: "Use $knowledge-base-integration to run the requested product Knowledge Ingest, Evidence decision, or knowledge runner."
+
+policy:
+  allow_implicit_invocation: false

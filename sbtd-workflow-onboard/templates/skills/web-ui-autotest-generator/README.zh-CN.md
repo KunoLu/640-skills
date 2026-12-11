@@ -23,11 +23,12 @@ tests/e2e/
   specs/                 # 页面级或流程级测试用例
   fixtures/              # 登录状态、测试数据、接口 mock
   utils/                 # 通用辅助函数
-  reports/               # 测试报告和中文总结
+  reports/               # 命名报告和覆盖率附录
+  manifest/              # 可提交的 JSON 资产
+    ui-test-manifest.json
+    ui-selector-audit.json
+    ui-test-coverage.json
 playwright.config.ts
-ui-test-manifest.json
-ui-selector-audit.json
-ui-test-coverage.json
 ```
 
 如果目标项目已经使用其他 UI 测试框架，skill 会优先沿用现有体系；否则默认使用 Playwright + TypeScript。
@@ -62,28 +63,31 @@ ui-test-coverage.json
 
 在目标 Web 项目根目录中运行以下命令，并把 `path/to/web-ui-autotest-generator` 替换为本 skill 的本地路径。
 
+治理 JSON 只写入 `tests/e2e/manifest/`。项目根目录的同名文件是残留，不是已完成资产。路径和报告规则见 [输出契约](references/output-contract.md)。
+
 生成初始页面和功能清单：
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/generate_manifest.py --root . --out ui-test-manifest.json --pretty
+mkdir -p tests/e2e/manifest
+python3 path/to/web-ui-autotest-generator/scripts/generate_manifest.py --root . --out tests/e2e/manifest/ui-test-manifest.json --pretty
 ```
 
 审计选择器稳定性：
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/audit_selectors.py --root . --out ui-selector-audit.json --pretty
+python3 path/to/web-ui-autotest-generator/scripts/audit_selectors.py --root . --out tests/e2e/manifest/ui-selector-audit.json --pretty
 ```
 
 生成测试后检查覆盖率：
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/check_coverage.py --root . --manifest ui-test-manifest.json --selector-audit ui-selector-audit.json --tests-dir tests/e2e --out ui-test-coverage.json --pretty
+python3 path/to/web-ui-autotest-generator/scripts/check_coverage.py --root . --manifest tests/e2e/manifest/ui-test-manifest.json --selector-audit tests/e2e/manifest/ui-selector-audit.json --tests-dir tests/e2e --out tests/e2e/manifest/ui-test-coverage.json --pretty
 ```
 
 分析 Playwright JSON 失败报告：
 
 ```bash
-python3 path/to/web-ui-autotest-generator/scripts/analyze_failures.py --report tests/e2e/reports/results.json --out ui-test-repair-plan.json --pretty
+python3 path/to/web-ui-autotest-generator/scripts/analyze_failures.py --report tests/e2e/reports/results.json --out tests/e2e/manifest/ui-test-repair-plan.json --pretty
 ```
 
 ## 工作流程
@@ -119,6 +123,10 @@ python3 path/to/web-ui-autotest-generator/scripts/analyze_failures.py --report t
 4. 稳定可见文本。
 5. 稳定组件属性。
 6. 仅在没有更好方式时使用 CSS 选择器。
+
+## 视觉验收
+
+执行或评审可见界面时，打开真实渲染的 PNG、关键帧或同等实际画面，目视检查裁切、断行和越界。保留截图路径；无法采集时写明实际原因。不得用 DOM 或源码代替画面验收。
 
 ## 许可证
 

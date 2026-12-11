@@ -7,7 +7,7 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   workers: process.env.CI ? 1 : undefined,
   reporter: [
-    ['html', { outputFolder: 'tests/e2e/reports/html', open: 'never' }],
+    ['html', { outputFolder: 'tests/e2e/reports/.playwright-html-current', open: 'never' }],
     ['json', { outputFile: 'tests/e2e/reports/results.json' }],
     ['junit', { outputFile: 'tests/e2e/reports/junit.xml' }]
   ],

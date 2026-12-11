@@ -9,12 +9,98 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import jsonschema
 import yaml
+from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sbtd-workflow-onboard" / "templates" / "skills"
+AGENTS = SKILLS.parent / "agents"
+
+
+class AgentsTemplateContractTests(unittest.TestCase):
+    def test_templates_keep_heading_slices_and_acceptance_boundaries(self) -> None:
+        headings = {
+            "AGENTS.global.md": [
+                "# SBTD 全局规则",
+                "## 所有任务的共同入口",
+                "## 工程与验证",
+                "## 安全与权限",
+                "## 输出与交接",
+                "## Skill 不可用时",
+            ],
+            "AGENTS.project.md": [
+                "# SBTD 项目规则",
+                "## 所有模式的项目入口",
+                "## 无全局 Skill 的最小 fallback",
+                "## 路径与工具边界",
+                "## 身份、输出和交付",
+            ],
+        }
+        for name, expected in headings.items():
+            with self.subTest(template=name):
+                raw = (AGENTS / name).read_bytes()
+                self.assertLessEqual(len(raw), 6_500)
+                self.assertNotIn(b"\r", raw)
+                self.assertTrue(raw.endswith(b"\n"))
+                text = raw.decode("utf-8")
+                self.assertEqual(re.findall(r"^#{1,2} .+$", text, re.MULTILINE), expected)
+                for retired in ("caveman", "auto-lite", "ui-ux-pro-max"):
+                    self.assertNotIn(retired, text.casefold())
+                self.assertRegex(
+                    " ".join(text.split()),
+                    r"视觉验收须查看真实渲染的 PNG 或截图.*无裁切、断行或越界.*不得仅凭源码或 DOM",
+                )
+                self.assertRegex(text, r"暂停(?:执行)?等用户决定")
+                self.assertIn("`mode_note`", text)
+                self.assertIn("只读三模式均不写 task、active、handoff、developer、ignore", text)
+                self.assertRegex(
+                    text,
+                    r"完整 `grill-with-docs` 后，所有模式必须调用 "
+                    r"`book-ddd-distilled-modeling`.*独立 DDD Boundary Review",
+                )
+
+    def test_global_rules_keep_native_report_fallback_and_bounded_output(self) -> None:
+        text = (AGENTS / "AGENTS.global.md").read_text(encoding="utf-8")
+        self.assertIn("普通命令优先 `rtk`", text)
+        self.assertIn("遇缓存或缺报立即原生复跑", text)
+        self.assertIn("通过只给短汇总", text)
+        self.assertIn("失败完整日志落盘", text)
+        self.assertIn("落盘至私有目录", text)
+        self.assertIn("分享前脱敏", text)
+        self.assertIn("核心堆栈和日志路径", text)
+
+    def test_project_fallback_keeps_binding_and_five_book_gates(self) -> None:
+        text = (AGENTS / "AGENTS.project.md").read_text(encoding="utf-8")
+        self.assertIn("`TaskStore.current_binding()`", text)
+        fallback = text.split("## 无全局 Skill 的最小 fallback\n", 1)[1]
+        fallback = fallback.split("\n## ", 1)[0]
+        self.assertIn("default 调查、实现、定向验证", fallback)
+        self.assertIn("lite 加目标", fallback)
+        self.assertIn("strict 跑适用 before-dev/check/finish-work", fallback)
+        self.assertCountEqual(
+            re.findall(r"^- `(book-[a-z-]+)`：", fallback, re.MULTILINE),
+            (
+                "book-refactoring-pass",
+                "book-legacy-change-safety",
+                "book-ddd-distilled-modeling",
+                "book-ddia-data-design",
+                "book-release-readiness",
+            ),
+        )
+        for boundary in (
+            "仅 legacy 批准时先做行为保持 seam",
+            "适用测试门禁及 `project-validation` 后",
+            "有验收证据才 done",
+            "否则 `completed_at: null`",
+            "禁 `blocked_from`",
+            "CLEAN 父 SHA／对应 CI run",
+            "仅文件核对无审查时",
+            "同流程重计划展示剩余项",
+        ):
+            self.assertIn(boundary, fallback)
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -410,8 +496,8 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn(expected, notice)
 
         frontmatter_notice = (
-            "# Modified by KunoLu in 2026: adapted upstream frontmatter "
-            "for model-invoked discovery; see NOTICE."
+            "# Modified by KunoLu in 2026: locked manual invocation and disclosed "
+            "command, platform, and template blocks; see NOTICE."
         )
         self.assertIn(
             frontmatter_notice,
@@ -706,6 +792,122 @@ class WorkflowContractTests(unittest.TestCase):
                 source = (onboard_root / entry["source"]).resolve()
                 self.assertTrue(source.is_relative_to(onboard_root.resolve()))
                 self.assertTrue(source.exists())
+                if entry["kind"] == "bundled-skill":
+                    name = entry["id"].removeprefix("skill:")
+                    self.assertEqual(source, onboard_root if name == onboard_root.name else SKILLS / name)
+                    self.assertTrue((source / "SKILL.md").is_file())
+        self.assertEqual(
+            {child.name for child in SKILLS.iterdir() if child.is_dir()},
+            {
+                entry["id"].removeprefix("skill:")
+                for entry in catalog["entries"]
+                if entry["kind"] == "bundled-skill" and entry["source"] != "."
+            },
+        )
+
+    def test_manual_locks_match_catalog_and_keep_exactly_fifteen_automatic_skills(self) -> None:
+        package = SKILLS.parents[1]
+        stable = package / "assets/external-skills/stable/skills"
+        manual_bundled = {
+            "sbtd-workflow-onboard", "knowledge-base-integration", "web-ui-autotest-generator",
+            "maestro-mobile-e2e", "seo-geo",
+        }
+        entries = json.loads((package / "catalog.json").read_bytes())["entries"]
+        actual = {"bundled-skill": set(), "external-skill": set()}
+        for entry in entries:
+            kind = entry["kind"]
+            if kind not in actual:
+                continue
+            name = entry["id"].removeprefix("skill:")
+            directory = package / entry["source"] if kind == "bundled-skill" else stable / name
+            with self.subTest(skill=name):
+                manual = entry["manualOnly"]
+                if kind == "bundled-skill":
+                    self.assertIs(manual, name in manual_bundled)
+                content = (directory / "SKILL.md").read_bytes().decode("utf-8")
+                frontmatter = yaml.safe_load(content.split("---", 2)[1])
+                self.assertEqual(frontmatter["name"], name)
+                self.assertIs(frontmatter.get("disable-model-invocation", False), manual)
+                metadata = directory / "agents/openai.yaml"
+                if manual or metadata.exists():
+                    raw = metadata.read_bytes()
+                    data = yaml.safe_load(raw.decode("utf-8"))
+                    self.assertIs(data["policy"]["allow_implicit_invocation"], not manual)
+                    if name in manual_bundled:
+                        self.assertNotIn("\r", content)
+                        self.assertNotIn(b"\r", raw)
+                        self.assertTrue(raw.endswith(b"\n"))
+                        for field in ("display_name", "short_description", "default_prompt"):
+                            self.assertTrue(data["interface"][field].strip())
+                if not manual:
+                    actual[kind].add(name)
+        self.assertEqual(tuple(map(len, actual.values())), (9, 6))
+        self.assertEqual(len(set.union(*actual.values())), 15)
+
+    def test_slimmed_skill_entries_link_to_existing_references(self) -> None:
+        package = SKILLS.parents[1]
+        limits = {
+            "sbtd-workflow-onboard": 150, "project-validation": 150,
+            "web-ui-autotest-generator": 150, "gherkin-bdd": 120,
+            "maestro-mobile-e2e": 120, "seo-geo": 120,
+        }
+        markdown = MarkdownIt().enable("table")
+        anchors: dict[Path, set[str]] = {}
+
+        for name, limit in limits.items():
+            root = package if name == package.name else SKILLS / name
+            entry = root / "SKILL.md"
+            references = [root / "REFERENCE.md"] if root == package else sorted(
+                (root / "references").rglob("*.md")
+            )
+            self.assertTrue(references, name)
+            self.assertLessEqual(len(entry.read_bytes().splitlines()), limit, name)
+            linked_reference = False
+            for document in [entry, *references]:
+                for token in markdown.parse(document.read_text(encoding="utf-8")):
+                    for inline in token.children or ():
+                        if inline.type not in {"link_open", "image"}:
+                            continue
+                        address = inline.attrGet("href" if inline.type == "link_open" else "src") or ""
+                        link = urlsplit(address)
+                        if link.scheme or link.netloc:
+                            continue
+                        with self.subTest(document=document.relative_to(ROOT), link=address):
+                            target = (document.parent / unquote(link.path)).resolve() if link.path else document
+                            self.assertTrue(target.is_relative_to(ROOT))
+                            self.assertTrue(target.exists())
+                            linked_reference |= document == entry and target in references
+                            if link.fragment and target.suffix == ".md":
+                                if target not in anchors:
+                                    text = target.read_text(encoding="utf-8")
+                                    tokens = markdown.parse(text)
+                                    headings = (
+                                        tokens[i + 1].content for i, node in enumerate(tokens)
+                                        if node.type == "heading_open"
+                                    )
+                                    anchors[target] = {
+                                        re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+                                        for heading in headings
+                                    } | set(re.findall(r'<a id="([^"]+)"', text))
+                                self.assertIn(unquote(link.fragment), anchors[target])
+            self.assertTrue(linked_reference, name)
+
+    def test_web_and_mobile_acceptance_require_review_of_real_pixels(self) -> None:
+        for name, reference, words in (
+            ("web-ui-autotest-generator", "output-contract.md",
+             ("真实", "PNG", "关键帧", "裁切", "断行", "越界", "截图路径", "DOM", "源码")),
+            ("maestro-mobile-e2e", "report-contract.md",
+             ("PNG", "key frame", "clipping", "wrapping", "overflow", "screenshot path", "DOM", "source code")),
+        ):
+            for relative in ("SKILL.md", f"references/{reference}"):
+                with self.subTest(skill=name, document=relative):
+                    text = (SKILLS / name / relative).read_text(encoding="utf-8")
+                    for word in words:
+                        self.assertIn(word.casefold(), text.casefold())
+
+    def test_task_frontmatter_still_allows_extensions(self) -> None:
+        schema = json.loads((SKILLS / "sbtd-task/references/task-data.schema.json").read_bytes())
+        self.assertIs(schema["$defs"]["taskFrontmatter"]["additionalProperties"], True)
 
     def test_catalog_schema_rejects_escaping_source_paths(self) -> None:
         schema = json.loads(

@@ -4,4 +4,4 @@ interface:
   default_prompt: "使用 $web-ui-autotest-generator 分析这个 Web 项目，并生成可维护的 Playwright UI 测试和中文覆盖率报告。"
 
 policy:
-  allow_implicit_invocation: true
+  allow_implicit_invocation: false

@@ -1541,14 +1541,8 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                 name,
             )
 
-    def test_init_installs_complete_sbtd_task_bundle_without_retired_skills(
-        self,
-    ) -> None:
-        """Package-layer proof for the catalog cutover: a fresh isolated init
-        must install sbtd-task as the full canonical directory -- entry,
-        references, schema and licenses, byte-identical to the declared source
-        -- while the retired trellis-workflow/trellis-channel Skills are gone
-        from the catalog, the package templates and every installed copy."""
+    def test_init_installs_complete_bundled_trees_without_retired_skills(self) -> None:
+        """A fresh isolated init consumes whole catalog Skill directories."""
         global_skills = self.root / "global-skills"
         self._seed_required_external_skills(global_skills)
         global_agents = self.root / "global-AGENTS.md"
@@ -1618,19 +1612,21 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             Path("references") / "presentation.md",
         ):
             self.assertIn(required, canonical_files)
-        installed = global_skills / "sbtd-task"
-        installed_files = sorted(
-            path.relative_to(installed)
-            for path in installed.rglob("*")
-            if path.is_file()
-        )
-        self.assertEqual(installed_files, canonical_files)
-        for relative in canonical_files:
-            self.assertEqual(
-                (installed / relative).read_bytes(),
-                (canonical / relative).read_bytes(),
-                str(relative),
-            )
+        package = ROOT / "sbtd-workflow-onboard"
+        for entry in bundled_entries:
+            name = entry["id"].removeprefix("skill:")
+            source = package / entry["source"]
+            installed = global_skills / name
+            with self.subTest(skill=name):
+                expected = {path.relative_to(source) for path in source.rglob("*") if path.is_file()}
+                actual = {path.relative_to(installed) for path in installed.rglob("*") if path.is_file()}
+                self.assertEqual(actual, expected)
+                for relative in expected:
+                    self.assertEqual(
+                        (installed / relative).read_bytes(),
+                        (source / relative).read_bytes(),
+                        str(relative),
+                    )
 
         installed_onboard_templates = (
             global_skills / "sbtd-workflow-onboard" / "templates" / "skills"

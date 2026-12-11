@@ -1,0 +1,7 @@
+interface:
+  display_name: "SEO/GEO"
+  short_description: "Optimize a site for search and AI citation"
+  default_prompt: "Use $seo-geo to audit this site for traditional search and AI citation."
+
+policy:
+  allow_implicit_invocation: false
