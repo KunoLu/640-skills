@@ -59,8 +59,8 @@ flowchart TD
 | 既有行为与重构 | 按触发使用 `book-legacy-change-safety`、`book-refactoring-pass` | 先保留行为证据；safety-seam-only不是行为修改豁免 |
 | 用户可见行为 | `gherkin-bdd`及项目现有规范/测试 | 缺契约不编造；本配置源仓不生成.feature，真实业务项目按自己的规范 |
 | 测试先行与可测试接口 | `tdd`、`codebase-design` | 对真实消费边界做有意义的红绿证明，不写源码措辞或mock回声测试 |
-| 简洁实现与复核 | `ponytail`；非平凡生产diff按需 `ponytail-review` | 保留真实seam与可读性，不为短代码删除安全边界；audit/debt只在对应请求触发 |
-| UI与组件 | `ui-ux-pro-max`；匹配项目时用 `shadcn`、`impeccable` | 尊重现有设计系统；React Bits须技术栈、需求、授权及许可证条件成立 |
+| 简洁实现与复核 | 非平凡生产 diff 做可读性复核；全仓审计显式调用 `ponytail-audit` | 保留真实 seam 与安全边界，不为短代码牺牲可读性 |
+| UI 与组件 | `impeccable`；符合项目条件时用 `shadcn` | 尊重现有设计系统；React Bits 须满足技术栈、需求、授权及许可证条件 |
 | Web运行诊断 | Chrome DevTools MCP / Playwright MCP | 只作为诊断、探索或定位证据，不替代原生回归 |
 | 可重复Web回归 | 项目Playwright CLI；需要可维护资产时用 `web-ui-autotest-generator` | 确认真实环境、账号、contract及报告位置；不以mock冒充full-stack |
 | Mobile / Hybrid | `maestro-mobile-e2e`与项目Maestro CLI | Java/设备/app/backend等前置真实可用；MCP可选，不替代runner |

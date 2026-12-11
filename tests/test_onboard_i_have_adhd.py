@@ -21,9 +21,9 @@ sys.path.insert(0, str(ONBOARD.parent))
 CATALOG = ROOT / "sbtd-workflow-onboard" / "catalog.json"
 STABLE = ROOT / "sbtd-workflow-onboard" / "assets" / "external-skills" / "stable"
 
-I_HAVE_ADHD_REVISION = "1ecea1993b7fce257ffbd686c070948b5e07eda6"
+I_HAVE_ADHD_REVISION = "658a9d0ff51e087300d864d8fa3569426337f997"
 I_HAVE_ADHD_REVIEWED_SHA256 = (
-    "88955c019bbb1419ff4b49dbb1f80a867467de6233d7865af2e06a7d7b76c7d3"
+    "484e9f7e4bbabd29a699d5a10bc0646582bda2a232c4230909f32fd32e6ad22b"
 )
 
 I_HAVE_ADHD_LICENSE_SHA256 = (
@@ -64,7 +64,7 @@ class IHaveAdhdStableContractTests(unittest.TestCase):
             },
         )
         self.assertEqual(entry["targetRole"], "external-skill")
-        self.assertEqual(len(entries), 19)
+        self.assertEqual(len(entries), 15)
 
     def test_stable_manifest_repository_entry(self) -> None:
         manifest = json.loads((STABLE / "MANIFEST.json").read_text(encoding="utf-8"))
@@ -84,7 +84,7 @@ class IHaveAdhdStableContractTests(unittest.TestCase):
         self.assertEqual(skill["sourceSubpath"], "skills/i-have-adhd")
         self.assertEqual(skill["stablePath"], "skills/i-have-adhd")
         self.assertRegex(skill["treeSha256"], r"^[0-9a-f]{64}$")
-        self.assertEqual(len(manifest["skills"]), 19)
+        self.assertEqual(len(manifest["skills"]), 15)
 
     def test_snapshot_matches_reviewed_baseline(self) -> None:
         snapshot = (STABLE / "skills" / "i-have-adhd" / "SKILL.md").read_bytes()
@@ -100,8 +100,6 @@ class IHaveAdhdStableContractTests(unittest.TestCase):
     def test_referenced_membership_and_check_classification(self) -> None:
         module = self.load_onboard_module()
         self.assertIn("i-have-adhd", module.REFERENCED_SKILLS)
-        self.assertIn("caveman", module.INTERACTION_SKILLS)
-        self.assertNotIn("i-have-adhd", module.INTERACTION_SKILLS)
         source = module.EXTERNAL_SKILL_SOURCES["i-have-adhd"]
         self.assertEqual(source["repo"], "https://github.com/ayghri/i-have-adhd.git")
         self.assertEqual(source["subpath"], "skills/i-have-adhd")
@@ -134,13 +132,11 @@ class IHaveAdhdStableContractTests(unittest.TestCase):
         external = module.skill_next_step(
             {"name": "i-have-adhd", "sourceRepo": "https://example.invalid/repo.git"}
         )
-        caveman = module.skill_next_step({"name": "caveman"})
         expected_prefix = module.render_shell_command(["python", str(script)])
         if expected_prefix.startswith("& "):
             expected_prefix = expected_prefix[2:]
-        for advice in (external, caveman):
-            self.assertIn(expected_prefix + " ", advice)
-            self.assertNotIn("python scripts/onboard.py", advice)
+        self.assertIn(expected_prefix + " ", external)
+        self.assertNotIn("python scripts/onboard.py", external)
         self.assertIn(
             module.render_shell_command(
                 ["--skills", "i-have-adhd", "--scope", "global", "--source", "auto", "--yes"]

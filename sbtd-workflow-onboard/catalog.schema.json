@@ -72,7 +72,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^(agent|project|skill):[a-z0-9][a-z0-9-]*$"
+          "pattern": "^(agent|project|skill|omp-command):[a-z0-9][a-z0-9-]*$"
         },
         "kind": {
           "type": "string",
@@ -80,7 +80,8 @@
             "agent-template",
             "project-template",
             "bundled-skill",
-            "external-skill"
+            "external-skill",
+            "omp-command"
           ]
         },
         "source": {
@@ -96,6 +97,13 @@
         "targetRole": {
           "type": "string",
           "minLength": 1
+        },
+        "manualOnly": {
+          "type": "boolean"
+        },
+        "installScope": {
+          "type": "string",
+          "enum": ["workspace", "user-global"]
         }
       },
       "allOf": [
@@ -187,6 +195,29 @@
               },
               "targetRole": {
                 "const": "external-skill"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "omp-command"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "properties": {
+              "id": {
+                "pattern": "^omp-command:"
+              },
+              "source": {
+                "$ref": "#/$defs/relativeContainedPath"
+              },
+              "targetRole": {
+                "const": "omp-command"
               }
             }
           }

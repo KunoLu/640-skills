@@ -101,6 +101,7 @@
 - [v2.2.0-rc.3-graft-monitoring](v2.2.0-rc.3-graft-monitoring/task.md)
 - [v2.2.0-rc.3-graft-removal](v2.2.0-rc.3-graft-removal/task.md)
 - [v2.2.0-rc.3-host-baseline](v2.2.0-rc.3-host-baseline/task.md)
+- [v2.3.0-rc.1-external-sync-retirement](v2.3.0-rc.1-external-sync-retirement/task.md)
 - [windows-ci-acl-optimization](windows-ci-acl-optimization/task.md)
 - [windows-migration-fixes-2026-10](windows-migration-fixes-2026-10/task.md)
 - [windows-recovery-acl-overhead](windows-recovery-acl-overhead/task.md)

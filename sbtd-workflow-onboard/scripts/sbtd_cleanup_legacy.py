@@ -62,6 +62,11 @@ from sbtd_migration_files import (
     snapshot,
     write_file,
 )
+from sbtd_retirement import (
+    RETIRED_SKILL_SCOPE,
+    inspect_retired_skills,
+    published_retired_skill_fingerprints,
+)
 from sbtd_project import TaskDataError
 from sbtd_retirement_permissions import WINDOWS_STAGE_PRIVACY_CODE, WINDOWS_STAGE_PRIVACY_REASON
 from sbtd_upgrade_paths import _directory_case_sensitive, path_contains, paths_overlap, same_directory
@@ -118,9 +123,8 @@ _WINDOWS_VENDOR_OVERLAP = (
 )
 _WINDOWS_MIXED_CLEANUP = (
     "Windows mixed cleanup cannot prove rollback for ordinary targets without native ACL evidence. "
-    "Keep the private evidence and retire Graft separately before previewing legacy-only cleanup. "
-    "If reset is blocked, do not bypass it; preserve the targets unless ownership and native "
-    "permissions can be proved for separately authorized manual retirement."
+    "Keep the private evidence and preview the recoverable retirement apart from ordinary targets. "
+    "Do not bypass a blocked reset or cleanup."
 )
 _VENDOR_MODE_UNPROVEN = (
     "Vendor cleanup lacks bound per-target mode evidence. Generate a fresh plan, "
@@ -693,11 +697,12 @@ def _graft_candidate(candidate: Mapping[str, Any]) -> Mapping[str, Any] | None:
 
 
 def _windows_mixed_cleanup(candidates: Sequence[Mapping[str, Any]]) -> bool:
-    return (
-        os.name == "nt"
-        and any(_graft_candidate(item) is not None for item in candidates)
-        and any(_graft_candidate(item) is None for item in candidates)
-    )
+    if os.name != "nt":
+        return False
+    recoverable = {
+        _graft_candidate(item) is not None or "windows_tree_before" in item for item in candidates
+    }
+    return len(recoverable) > 1
 
 
 def _windows_vendor_overlap(plan: Mapping[str, Any]) -> bool:
@@ -1202,10 +1207,40 @@ def _blocked(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _detect_cleanup_skills(skills_root: Path) -> dict[str, Any]:
+    legacy = detect_skill_targets(skills_root, retired=RETIRED_SKILL_NAMES)
+    published = inspect_retired_skills(skills_root)
+    if os.name == "nt":
+        from sbtd_cleanup_upgrade import observe_cleanup_tree
+
+        ready = []
+        for item in published["candidates"]:
+            try:
+                item["windows_tree_before"] = observe_cleanup_tree(
+                    Path(item["path"]),
+                    item["before"],
+                    for_withdrawal=True,
+                )
+                ready.append(item)
+            except (contracts.ContractError, OSError):
+                published["blocked"].append(
+                    {
+                        "kind": item["kind"],
+                        "name": item["name"],
+                        "path": item["path"],
+                        "reason": "Windows tree permissions cannot be preserved and replayed; preserved",
+                    }
+                )
+        published["candidates"] = ready
+    return {key: legacy[key] + published[key] for key in ("candidates", "blocked")}
+
+
 def _seal_candidates(detected: Mapping[str, Any]) -> dict[str, Any]:
     candidates = []
     for item in detected["candidates"]:
-        sealed = dict(item, before=snapshot(Path(item["path"])))
+        sealed = dict(item)
+        if "before" not in sealed:
+            sealed["before"] = snapshot(Path(item["path"]))
         if os.name == "posix" and sealed["before"]["type"] == "directory":
             resources = _vendor_resources(sealed) if sealed["kind"] == "trellis-uninstall" else {item["path"]: sealed}
             sealed["posix_tree_permissions_before"] = {
@@ -1387,9 +1422,7 @@ def plan_cleanup_legacy(
         detected["candidates"] = ready
         projects.append(dict(_seal_candidates(detected), root=str(root)))
     shared = {
-        "skills": _seal_candidates(
-            detect_skill_targets(skills_root, retired=RETIRED_SKILL_NAMES)
-        ),
+        "skills": _seal_candidates(_detect_cleanup_skills(skills_root)),
         "mcp": _seal_candidates(detect_mcp_targets(environ=environ)),
     }
     evidence = _descriptor_evidence(retirement_evidence, vault)
@@ -1466,6 +1499,7 @@ def plan_cleanup_legacy(
         "mode": "cleanup-legacy",
         "phase": "plan",
         "status": status,
+        "outsideClosedSet": "not-inspected",
         **({"reason": notice} if notice else {}),
         "plan_id": plan["plan_id"],
         "projects": [{"root": str(root), "status": status} for root in selected],
@@ -1783,10 +1817,20 @@ def _validate_cleanup_paths(
     if targets is None or skills:
         # The confirmed plan owns this selection; ambient settings cannot redirect it.
         skills_root = _safe_path(Path(payload["skills_root"]))
+        published = published_retired_skill_fingerprints()
         for item in skills:
             if (
-                item["kind"] != "skill-directory" or item["name"] not in RETIRED_SKILL_NAMES
+                item["kind"] != "skill-directory"
+                or (
+                    item["name"] not in RETIRED_SKILL_NAMES
+                    and item.get("fingerprint") not in published.get(item["name"], ())
+                )
                 or Path(item["path"]) != skills_root / item["name"]
+                or (
+                    "windows_tree_before" in item
+                    and (os.name != "nt" or item["name"] not in published)
+                )
+                or (item["name"] in published and os.name == "nt" and not item.get("windows_tree_before"))
             ):
                 _fail("scope-conflict", "unknown shared Skill deletion")
     mcp = [
@@ -1836,10 +1880,15 @@ def _validate_scope(
     def compare(sealed, detected):
         if detected["blocked"]:
             _fail("blocked-target", "current target inspection is blocked")
-        remaining = {
-            item["path"]: {
-                k: v for k, v in item.items() if k not in _COMPARE_SKIP
+
+        def selected_identity(item):
+            return {
+                key: value for key, value in item.items()
+                if key not in _COMPARE_SKIP or key == "before" and "fingerprint" in item
             }
+
+        remaining = {
+            item["path"]: selected_identity(item)
             for item in sealed
             if item["path"] not in done and item["path"] not in progressed
         }
@@ -1848,7 +1897,7 @@ def _validate_scope(
         # keeps the exact sealed comparison, and the pending path is still
         # held to its recorded transition state below.
         if remaining != {
-            item["path"]: item
+            item["path"]: selected_identity(item)
             for item in detected["candidates"]
             if item["path"] not in progressed
         }:
@@ -1861,7 +1910,7 @@ def _validate_scope(
         compare(project["candidates"], detect_project_targets(Path(project["root"])))
     compare(
         payload["shared"]["skills"]["candidates"],
-        detect_skill_targets(Path(payload["skills_root"]), retired=RETIRED_SKILL_NAMES),
+        _detect_cleanup_skills(Path(payload["skills_root"])),
     )
     compare(payload["shared"]["mcp"]["candidates"], detect_mcp_targets(environ=environ))
     for candidate in _all_candidates(plan):
@@ -2735,6 +2784,7 @@ def _recorded_cleanup_rows(
         if (
             row["resource_id"] != f"cleanup-{index:03d}" or row["kind"] != candidate["kind"]
             or row["before"] != candidate["before"] or row["status"] not in {"succeeded", "failed"}
+            or row.get("windows_tree_before") != candidate.get("windows_tree_before")
             or row["status"] == "succeeded" and _retirement()._state(row["after"]) is None
         ):
             _fail("binding-violation", "receipt contains an incomplete or unbound cleanup result")
@@ -3449,6 +3499,7 @@ def _apply_cleanup_locked(
                         descendant_modes_before[path] = _descendant_modes_digest(Path(path))
                     digests[path] = descendant_modes_before[path]
                 vendor_descendant_modes[item["path"]] = digests
+            windows_tree = item.get("windows_tree_before")
             if graft is not None:
                 backup = _retirement().backup_candidate(graft, destination=destination, vault=vault)
                 if os.name == "nt":
@@ -3458,6 +3509,17 @@ def _apply_cleanup_locked(
                     preflight_windows_permissions(Path(item["path"]), retained)
                 elif item["kind"] != "graft-retire" and darwin_metadata is None:
                     preflight_posix_permissions(Path(item["path"]), _posix_owner(graft["posix_owner"]), int(mode, 8))
+            elif windows_tree is not None:
+                from sbtd_cleanup_upgrade import check_cleanup_tree, create_cleanup_original
+
+                target = Path(item["path"])
+                if _lstat(destination) is None:
+                    backup = create_cleanup_original(
+                        target, destination, item["before"], windows_tree, private_root=vault,
+                    )
+                else:
+                    check_cleanup_tree(target, item["before"], windows_tree, for_withdrawal=True)
+                    backup = {"path": str(destination), "state": item["before"]}
             else:
                 backup = backup_reference(
                     {"path": item["path"], "state": item["before"]},
@@ -3469,6 +3531,7 @@ def _apply_cleanup_locked(
             modes_before[item["path"]] = mode
             _preflight_backup({
                 "before": item["before"], "mode_before": mode, "backup_ref": backup,
+                **({"windows_tree_before": windows_tree} if windows_tree is not None else {}),
                 **({"descendant_modes_digest_before": descendant_modes_before[item["path"]]}
                    if item["path"] in descendant_modes_before else {}),
             }, vault, Path(item["path"]), darwin_metadata=darwin_metadata)
@@ -3533,6 +3596,8 @@ def _apply_cleanup_locked(
             row["posix_owner"] = owners_before[str(path)]
         if str(path) in descendant_modes_before:
             row["descendant_modes_digest_before"] = descendant_modes_before[str(path)]
+        if "windows_tree_before" in item:
+            row["windows_tree_before"] = item["windows_tree_before"]
         if native:
             row["windows_acl_digest"] = graft["windows_acl_digest"]
         standalone = item["kind"] == "graft-retire"
@@ -3582,7 +3647,10 @@ def _apply_cleanup_locked(
                     break
                 continue
             if item["kind"] == "trellis-uninstall":
-                from sbtd_trellis_uninstall import _bind_darwin_vendor_backup, execute_trellis_uninstall
+                from sbtd_trellis_uninstall import (
+                    _bind_darwin_vendor_backup,
+                    execute_trellis_uninstall,
+                )
 
                 row["vendor_descendant_modes_before"] = vendor_descendant_modes[str(path)]
                 vendor_paths = _vendor_resources(item)
@@ -3673,6 +3741,13 @@ def _apply_cleanup_locked(
                             current_modes[resource_path] = transition["mode_after"]
                         else:
                             current_modes.pop(resource_path, None)
+            elif "windows_tree_before" in item:
+                from sbtd_cleanup_upgrade import remove_cleanup_tree
+
+                remove_cleanup_tree(
+                    path, item["before"], item["windows_tree_before"], row["backup_ref"],
+                    scope=path.parent, private_root=vault, before_withdrawal=recheck_backup,
+                )
             elif item["kind"] in {"directory-remove", "skill-directory"}:
                 expected = item.get("posix_tree_permissions_before", {}).get(str(path))
                 provenance = None if darwin_metadata is None else darwin_metadata[str(path)]["provenance"]
@@ -4092,6 +4167,11 @@ def _preflight_backup(
         _fail("scope-conflict", "restore backup is outside the private vault")
     if backup.get("state") != row["before"]:
         _fail("backup-conflict", "restore backup does not match the recorded original")
+    if "windows_tree_before" in row:
+        from sbtd_cleanup_upgrade import check_cleanup_original
+
+        check_cleanup_original(backup, row["windows_tree_before"], private_root=vault)
+        return None
     if observations is not None:
         observed = _snapshot_darwin_observed(backup_path, observations=observations)
         if observed != row["before"]:
@@ -4229,7 +4309,10 @@ def _preflight_restore_row(
     kind = candidate.get("kind")
     graft = _graft_candidate(candidate)
     native = os.name == "nt" and graft is not None
-    if os.name == "nt" and not native:
+    native_tree = kind == "skill-directory" and "windows_tree_before" in candidate
+    if "windows_tree_before" in candidate and (os.name != "nt" or not native_tree):
+        _fail("binding-violation", "Windows tree proof belongs only to a published Skill retirement")
+    if os.name == "nt" and not native and not native_tree:
         _fail("windows-rollback-acl-unproven", _WINDOWS_ROLLBACK_ACL_UNPROVEN)
     if row.get("retirement_receipt"):
         if graft is None or graft["path"] not in allowed:
@@ -4359,6 +4442,29 @@ def _restore_retired(
             target=path,
             **({"before_publish": before_publish} if before_publish is not None else {}),
             **intent_options,
+        )
+        return
+    if "windows_tree_before" in row:
+        from sbtd_cleanup_upgrade import (
+            check_restored_cleanup_tree,
+            restore_cleanup_tree,
+        )
+
+        proof = row["windows_tree_before"]
+        restored_identity: list[str] = []
+
+        def recheck() -> None:
+            if before_publish is not None:
+                before_publish()
+
+        restore_cleanup_tree(
+            row["backup_ref"], path, proof, scope=path.parent, private_root=vault,
+            before_publish=recheck, on_commit=restored_identity.append,
+        )
+        if not restored_identity:
+            _fail("post-state-conflict", "Windows rollback has no publication identity")
+        check_restored_cleanup_tree(
+            path, row["backup_ref"], proof, private_root=vault, expected_identity=restored_identity[0],
         )
         return
     if native:
@@ -4492,7 +4598,7 @@ def _prepare_cleanup_rollback(
         _fail("linux-file-acl-unproven", _PREFLIGHT_REFUSALS["linux-file-acl-unproven"])
     directories = {}
     for row, target, _native in rows:
-        if row["before"]["type"] != "directory":
+        if row["before"]["type"] != "directory" or "windows_tree_before" in row:
             continue
         if "descendant_modes_digest_before" not in row:
             _fail("descendant-modes-unproven", _PREFLIGHT_REFUSALS["descendant-modes-unproven"])
@@ -4547,7 +4653,7 @@ def _prepare_cleanup_rollback(
                     target, _posix_owner(row.get("posix_owner")), int(row["mode_before"], 8),
                     **_cleanup_file_options(darwin_metadata, str(target)),
                 )
-            elif row["before"]["type"] == "directory":
+            elif os.name == "posix" and row["before"]["type"] == "directory":
                 _preflight_posix_tree_permissions(
                     target, row["posix_tree_permissions_before"],
                     provenance=None if darwin_metadata is None else darwin_metadata[str(target)]["provenance"],
@@ -4642,7 +4748,7 @@ def run_cleanup_legacy(args: Any) -> int:
             roots = [
                 _argument_path(value.strip()) for value in args.projects_root.split(",")
             ]
-            skills_root, _source = resolve_global_skills_dir(args.global_skills_dir)
+            skills_root, _source = resolve_global_skills_dir(args.global_skills_dir, follow_links=False)
             envelope, code = plan_cleanup_legacy(
                 roots,
                 _argument_path(args.backup_root),
@@ -4678,7 +4784,7 @@ def run_cleanup_legacy(args: Any) -> int:
     ) as error:
         envelope, code = _rejection(
             args.phase,
-            error.message if isinstance(error, contracts.ContractError) and error.code == "launcher-scope-unproven"
+            error.message if isinstance(error, contracts.ContractError) and error.code in {"launcher-scope-unproven", "invalid-path"}
             else "cleanup scope, dependencies or private evidence could not be validated",
         )
     if args.json:
@@ -4686,6 +4792,11 @@ def run_cleanup_legacy(args: Any) -> int:
         print(contracts.canonical_json_bytes(envelope).decode("utf-8"))
     else:
         print(f"Cleanup legacy {args.phase}: {envelope['status']}")
+        if args.phase == "plan":
+            print(RETIRED_SKILL_SCOPE)
+            shared = envelope.get("cleanup_legacy", {}).get("plan", {}).get("payload", {}).get("shared", {})
+            for item in shared.get("skills", {}).get("blocked", []):
+                print(f"- Preserved {item['path']}: {item['reason']}")
         rollback_id = envelope.get("retirement_plan_id") or envelope.get("plan_id")
         receipt = envelope.get("receipt_path") or (
             envelope.get("cleanup_legacy") or {}

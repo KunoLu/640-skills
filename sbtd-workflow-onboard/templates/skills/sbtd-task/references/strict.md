@@ -19,7 +19,7 @@ A required unavailable Skill, environment or evidence item is blocked, not passe
    | `book-release-readiness` | Production runtime/deployment, integration, service/job/queue or migration risk; after applicable testing-tool gates and project validation, before completion/release. |
 
 4. Use TDD for task state, migration, data conversion and high-risk behavior at the agreed consumer interface. Keep tests deterministic and meaningful; a source-wording assertion or mock echo is not behavior proof. Record the actual red cause, then make the smallest correct change and confirm green.
-5. Use `ponytail` and source/LSP/contract impact analysis as applicable. Optional graph output must be cross-checked; unsupported language, stale/empty output or a missing graph does not prove safety. No default install, cloud query or parent-root scan to satisfy a gate.
+5. Use source, LSP and contract impact analysis as applicable. Optional graph output must be cross-checked; unsupported language, stale/empty output or a missing graph does not prove safety. No default install, cloud query or parent-root scan to satisfy a gate.
 
 Advance only when applicable preconditions are genuinely met. A plan or reviewer label is not executed proof.
 
@@ -27,7 +27,7 @@ Advance only when applicable preconditions are genuinely met. A plan or reviewer
 
 1. Compare the requirements, behavior scenarios, design, task record, project rules and actual diff. Resolve disagreements before claiming validation.
 2. Exercise the changed path with a focused smoke and relevant tests. Match the real surface: terminal interaction for CLI/TUI, actual browser/device where relevant; report unavailable environments and use honest narrower evidence rather than a fake full-stack claim.
-3. After the functional smoke, run `ponytail-review` for a nontrivial production diff. Decide each simplification against readability and safety; keep real seams and necessary validation. Apply only task-scoped fixes and rerun affected checks.
+3. After the functional smoke, review a nontrivial production diff for simpler structure. Decide each simplification against readability and safety; keep real seams and necessary validation. Apply only task-scoped fixes and rerun affected checks.
 4. Perform Code Readability Review on modified handwritten code/tests. Do not edit vendor/generated code. If a broad refactor is needed, return to its gate rather than hiding it in cleanup.
 5. Run `project-validation` using project-defined commands. Complete required BDD consistency and applicable Web/Mobile tool gates. Do not use an MCP exploration result as a CLI regression or CI pass.
 6. Retain required named native/raw reports and same-stem Chinese summaries outside runner-managed current directories. Preserve failed runs. Bind evidence to the actual source ref/SHA, worktree, environment and publication state; a new commit invalidates older PR-head evidence until native rerun or sound revalidation. Native report-producing commands are the default when wrapper caching/side effects are unproven.

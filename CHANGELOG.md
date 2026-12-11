@@ -6,6 +6,13 @@ English · [简体中文](CHANGELOG.zh.md)
 
 The Chinese and English changelogs are kept consistent version by version and entry by entry, differing only in language; version numbers, dates, links, commit SHAs, and code identifiers stay identical. Unreleased content is maintained in sync in both files, and historical facts are not rewritten through translation.
 
+## v2.3.0-rc.1 (Unreleased)
+
+### Changed
+
+- Pin 15 retained external Skills to upstream commits as of `2026-12-11`. Verify their pristine and distributed trees with replayable overlays, lock nine Skills to manual invocation, and add rendered evidence requirements to Impeccable.
+- Stop monitoring Caveman in ENTRYPOINT and the version-check automation. Keep RTK and `ponytail-audit`. Report retired `ponytail`, `ponytail-review`, `ponytail-debt`, `ui-ux-pro-max`, and the exact Caveman family as `retiredSkills`. Only confirmed `cleanup-legacy` removes a verified copy after backing it up in a private vault. The receipt supports rollback.
+
 
 ## v2.2.0 (2026-12-11)
 

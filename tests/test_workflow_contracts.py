@@ -384,22 +384,6 @@ class WorkflowContractTests(unittest.TestCase):
                     tracked_files,
                 )
 
-    def test_distributed_icon_metadata_has_its_own_complete_license(self) -> None:
-        package = ROOT / "sbtd-workflow-onboard"
-        catalog = "assets/external-skills/stable/skills/ui-ux-pro-max/data/phosphor-icons-upstream.json"
-        metadata = json.loads((package / catalog).read_bytes())
-        self.assertEqual(metadata["source"]["package"], "@phosphor-icons/core")
-        self.assertEqual(len(metadata["icons"]), 1512)
-        license_path = "assets/external-skills/notices/phosphor-core-LICENSE"
-        notice = (package / "NOTICE").read_text(encoding="utf-8")
-        self.assertIn(catalog, notice)
-        self.assertIn(license_path, notice)
-        # SHA-256 of package/LICENSE from the integrity-verified core@2.1.1 tarball.
-        self.assertEqual(
-            hashlib.sha256((package / license_path).read_bytes()).hexdigest(),
-            "ddbe6082ec3cf979db47e5af549d2849c5d6182b3e005ef91ce1dbb9eb122f11",
-        )
-
     def test_seo_geo_preserves_upstream_provenance_and_scopes_local_modifications(
         self,
     ) -> None:
@@ -687,20 +671,31 @@ class WorkflowContractTests(unittest.TestCase):
                 "skill:writing-for-agents",
                 "skill:to-spec",
                 "skill:to-tickets",
-                "skill:ui-ux-pro-max",
                 "skill:impeccable",
                 "skill:shadcn",
-                "skill:ponytail",
-                "skill:ponytail-review",
                 "skill:ponytail-audit",
-                "skill:ponytail-debt",
                 "skill:i-have-adhd",
             ],
+        )
+        active = {
+            kind: {
+                entry["id"].removeprefix("skill:")
+                for entry in catalog["entries"]
+                if entry["kind"] == kind and entry["manualOnly"] is False
+            }
+            for kind in ("bundled-skill", "external-skill")
+        }
+        self.assertEqual(len(active["bundled-skill"]), 9)
+        self.assertEqual(
+            active["external-skill"],
+            {"grilling", "domain-modeling", "codebase-design", "tdd", "impeccable", "shadcn"},
         )
         onboard_root = ROOT / "sbtd-workflow-onboard"
         for entry in catalog["entries"]:
             with self.subTest(entry=entry["id"]):
                 if entry["kind"] == "external-skill":
+                    self.assertIs(type(entry["manualOnly"]), bool)
+                    self.assertEqual(entry["installScope"], "user-global")
                     self.assertTrue(entry["source"]["repo"].startswith("https://"))
                     self.assertTrue(entry["source"]["subpath"])
                     self.assertIn(
@@ -1039,16 +1034,6 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("read / 读取", design)
         self.assertIn("Runner Adapter", design)
 
-    def test_caveman_auto_lite_has_monotonic_task_state(self) -> None:
-        """Public documentation remains a contract after the rule relocation."""
-        reference = (ROOT / "sbtd-workflow-onboard" / "REFERENCE.md").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn("monotonic eligibility latch", reference)
-        self.assertIn("new primary goal", reference)
-        self.assertIn("protected replies preserve automatic state", reference)
-
     def test_i_have_adhd_required_external_contract(self) -> None:
         """Keep the surviving public install/activation documentation contract."""
         reference = (ROOT / "sbtd-workflow-onboard" / "REFERENCE.md").read_text(
@@ -1059,7 +1044,7 @@ class WorkflowContractTests(unittest.TestCase):
         )
         entrypoint = (ROOT / "ENTRYPOINT.md").read_text(encoding="utf-8")
 
-        self.assertIn("All 19 referenced external Skills", reference)
+        self.assertIn("All 15 referenced external Skills", reference)
         self.assertIn("ayghri/i-have-adhd", reference)
         self.assertIn("- `i-have-adhd`", onboard_skill)
         self.assertIn(

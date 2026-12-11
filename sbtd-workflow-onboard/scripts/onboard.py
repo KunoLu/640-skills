@@ -37,6 +37,15 @@ if __name__ == "__main__":
 if TYPE_CHECKING:
     from sbtd_identity import IdentityResult
     from sbtd_installer_omp import RulesMirrorPlan
+from apply_external_overlays import (
+    check_policy,
+    manifest_overlays,
+    overlay_bytes,
+    parse_lock_json,
+    run as check_external_overlays,
+    valid_base_tag,
+    write_overlay,
+)
 from onboard_arguments import (
     SingleValueAction,
     WorkflowArgumentParser,
@@ -56,9 +65,10 @@ from onboard_arguments import (
     validate_retirement_args,
     validate_upgrade_args,
 )
-from onboard_contracts import canonical_json_bytes
+from onboard_contracts import canonical_json_bytes, catalog_entry_error
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
 from sbtd_project import StateInspection, TaskDataError, _inspect_project_state, open_regular_file, project_metadata_path
+from sbtd_onboard_retirement import print_retired_skills, retired_skills_report
 from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -108,16 +118,15 @@ def validate_relative_catalog_path(value: object, field: str) -> str:
     return value
 
 
-def resolve_local_catalog_source(value: object, entry_id: str) -> Path:
-    relative = validate_relative_catalog_path(
-        value, f"SBTD Onboard catalog source for {entry_id}"
-    )
-    source = (SKILL_DIR / relative).resolve()
+def resolve_local_catalog_source(value: str, entry_id: str) -> Path:
+    from sbtd_migration_files import _canonical
+
+    source = _canonical(SKILL_DIR / value)
     try:
         source.relative_to(SKILL_DIR)
     except ValueError as exc:
         raise RuntimeError(
-            f"SBTD Onboard catalog source escapes the Skill root: {relative}"
+            f"SBTD Onboard catalog source escapes the Skill root: {value}"
         ) from exc
     if not source.exists():
         raise RuntimeError(
@@ -134,27 +143,15 @@ def valid_https_repository_url(value: object) -> bool:
     )
 
 
-CATALOG_KIND_CONTRACTS: dict[str, tuple[str, frozenset[str]]] = {
-    "agent-template": (
-        "agent:",
-        frozenset({"codex-global-agents", "project-agents"}),
-    ),
-    "project-template": ("project:", frozenset({"project-gitignore"})),
-    "bundled-skill": (
-        "skill:",
-        frozenset({"skill", "skill:sbtd-workflow-onboard"}),
-    ),
-    "external-skill": ("skill:", frozenset({"external-skill"})),
-}
-
-
 def load_catalog() -> dict[str, object]:
     try:
         catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"cannot read SBTD Onboard catalog: {exc}") from exc
     if (
-        catalog.get("schemaVersion") != 1
+        not isinstance(catalog, dict)
+        or type(catalog.get("schemaVersion")) is not int
+        or catalog.get("schemaVersion") != 1
         or catalog.get("name") != "sbtd-workflow-onboard"
     ):
         raise RuntimeError("SBTD Onboard catalog identity or schema version is invalid")
@@ -163,67 +160,15 @@ def load_catalog() -> dict[str, object]:
         raise RuntimeError("SBTD Onboard catalog must contain entries")
     seen: set[str] = set()
     for entry in entries:
-        if not isinstance(entry, dict):
-            raise RuntimeError("SBTD Onboard catalog entries must be objects")
-        if set(entry) != {"id", "kind", "source", "targetRole"}:
-            raise RuntimeError("SBTD Onboard catalog entries have invalid fields")
-        entry_id = entry.get("id")
-        entry_kind = entry.get("kind")
-        source_value = entry.get("source")
-        target_role = entry.get("targetRole")
-        if (
-            not isinstance(entry_id, str)
-            or re.fullmatch(r"(agent|project|skill):[a-z0-9][a-z0-9-]*", entry_id)
-            is None
-            or entry_id in seen
-        ):
-            raise RuntimeError(
-                f"SBTD Onboard catalog entry id is invalid or duplicated: {entry_id}"
-            )
-        contract = CATALOG_KIND_CONTRACTS.get(str(entry_kind))
-        if contract is None:
-            raise RuntimeError(f"SBTD Onboard catalog kind is invalid for {entry_id}")
-        expected_prefix, allowed_roles = contract
-        if not entry_id.startswith(expected_prefix):
-            raise RuntimeError(
-                f"SBTD Onboard catalog id does not match kind {entry_kind}: {entry_id}"
-            )
-        if not isinstance(target_role, str) or target_role not in allowed_roles:
-            raise RuntimeError(
-                f"SBTD Onboard catalog target role is invalid for {entry_id}: {target_role}"
-            )
-        if entry_kind == "external-skill":
-            if not isinstance(source_value, dict) or set(source_value) != {
-                "repo",
-                "subpath",
-                "aliases",
-            }:
-                raise RuntimeError(
-                    f"SBTD Onboard external source is invalid for {entry_id}"
-                )
-            repo = source_value.get("repo")
-            subpath = source_value.get("subpath")
-            aliases = source_value.get("aliases")
-            if not valid_https_repository_url(repo):
-                raise RuntimeError(
-                    f"SBTD Onboard external source repo must be a valid HTTPS "
-                    f"repository URL for {entry_id}"
-                )
-            validate_relative_catalog_path(
-                subpath, f"SBTD Onboard external source subpath for {entry_id}"
-            )
-            if (
-                not isinstance(aliases, list)
-                or not aliases
-                or any(not isinstance(alias, str) or not alias for alias in aliases)
-                or len(aliases) != len(set(aliases))
-            ):
-                raise RuntimeError(
-                    f"SBTD Onboard external source is invalid for {entry_id}"
-                )
-        else:
-            source = resolve_local_catalog_source(source_value, entry_id)
-            if entry_kind in {"agent-template", "project-template"}:
+        if error := catalog_entry_error(entry):
+            raise RuntimeError(error)
+        entry_id = entry["id"]
+        entry_kind = entry["kind"]
+        if entry_id in seen:
+            raise RuntimeError(f"SBTD Onboard catalog entry id is duplicated: {entry_id}")
+        if entry_kind != "external-skill":
+            source = resolve_local_catalog_source(entry["source"], entry_id)
+            if entry_kind in {"agent-template", "project-template", "omp-command"}:
                 if not source.is_file():
                     raise RuntimeError(
                         f"SBTD Onboard {entry_kind} source must be a regular file "
@@ -292,75 +237,6 @@ TEMURIN_RELEASES_API_TEMPLATE = (
     "https://api.github.com/repos/adoptium/temurin{major}-binaries/releases/latest"
 )
 MAESTRO_INSTALL_URL = "https://get.maestro.mobile.dev"
-CAVEMAN_SOURCE_REPO = "https://github.com/JuliusBrussee/caveman.git"
-CAVEMAN_PINNED_REF = "v4.0.1"
-CAVEMAN_PINNED_REVISION = "d262ab3882952a59312ff3537cd86d894523c5ab"
-CAVEMAN_CORE_SKILL_SHA256 = "415d43518f2b1a9498c15a445d4657117b129ee5e81b19454ce348439cc6672b"
-CAVEMAN_KNOWN_CORE_SKILL_SHA256 = {
-    "v4.0.1": CAVEMAN_CORE_SKILL_SHA256,
-    "v2.6.0": "c4d7354b4b063d54601fcdd5097a5b1713d1a1a2e386ac39efa438aa1ffef8ce",
-    "v2.5.0": "fec5718a391dd9d8c89746d39e0cc0fa7aa5b50447669a15e44c3244167828c0",
-}
-CAVEMAN_KNOWN_FAMILY_SHA256 = {
-    # Reviewed at CAVEMAN_PINNED_REVISION.
-    "v4.0.1": {
-        "cavecrew": "2ba088a27199b7c41b9f9765bf6e8d6f580a645ce0094051f8f5d5733d6cb4de",
-        "caveman": "7d9d77c6a276780f9295d377bb8dfb1fb5be5c16ccb5043e0d1b2acef23508ed",
-        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
-        "caveman-compress": "bf58594d45b03e559935a94a56528835f199808c282a6d7f29105e9599321db5",
-        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
-        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
-        "caveman-explore": "8fa46ff537d60dba875442db7530918fe4790cfddfb2d60d23e3a82ba6c95a94",
-        "caveman-help": "346cdf9f89e8be8e8006f2ec01836dd87f365f7b70853dc871aedff58f5c50ad",
-        "caveman-learn": "2c2f56c8792c975a5b250348f970f24eb2654a364fd1162fb08c35625502fda9",
-        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
-        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
-        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
-        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
-        "caveman-stats": "00a8e24bd1544e07bf2e372700015746dc7ba3937b1d161bcf9377b2147921e4",
-    },
-    # Reviewed at f9a039a93d249f3fcdb47a9e02544cd1ce37ba4a.
-    "v2.5.0": {
-        "cavecrew": "673643f8c42f06f0904eb975a56923583c2cd47ce4bf5a5ac1e5e49b8e4b2c66",
-        "caveman": "cfe5ad82c6b43421624d20dd30dc83100bb9516f889b0b2a8bb2cdd0dbd2a6be",
-        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
-        "caveman-compress": "3d618a06313658b3f108bf82c2f97591643e7fee83cb5990c30e5a044e9a0587",
-        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
-        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
-        "caveman-explore": "81c49c489e8d94ffb4cf47e05632235a88d125c4a05e6d2cf64bc0535aa87895",
-        "caveman-help": "63b42410962891586b7a5317391e39b8b0a90370144be4d7281e43c68b140947",
-        "caveman-learn": "9c1442a0b61945e1bc37240d9a494be4658768e56e61b76943fb0cbc18d805cd",
-        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
-        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
-        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
-        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
-        "caveman-stats": "652eaffb8f6c635431ed238fa7ae2126e138ad7b1d26fae7390f8edc1af17bb0",
-    },
-    # Reviewed at b82c0ad42c2bedc1f2cd78e414dadfaffbaaeec3.
-    "v2.6.0": {
-        "cavecrew": "673643f8c42f06f0904eb975a56923583c2cd47ce4bf5a5ac1e5e49b8e4b2c66",
-        "caveman": "26b5e133a79a0251dad5e57acaa22ef601731fe59fb4637f9f150d7dfc250bad",
-        "caveman-commit": "68fce6cc3c50050e8ede6df99d4f478582d9b5952782c441acf2477b16d706db",
-        "caveman-compress": "3d618a06313658b3f108bf82c2f97591643e7fee83cb5990c30e5a044e9a0587",
-        "caveman-discover": "0a52f133aef4d3b81e9554cc43132bcf1accedb1154f6ac8e75df24f5f58f537",
-        "caveman-evidence-review": "fc5959727ef2f822d756c7e837abea51be91c32e0ca87758c1b77f68c98d5552",
-        "caveman-explore": "81c49c489e8d94ffb4cf47e05632235a88d125c4a05e6d2cf64bc0535aa87895",
-        "caveman-help": "63b42410962891586b7a5317391e39b8b0a90370144be4d7281e43c68b140947",
-        "caveman-learn": "9c1442a0b61945e1bc37240d9a494be4658768e56e61b76943fb0cbc18d805cd",
-        "caveman-manage": "e6ad788986936cbe49bdf12cf122fa966dd9e20c0ea7716397e0049d9f833d5a",
-        "caveman-optimize": "35dd36fa4b6fe800e9c1db8818b5e79ee18448372f33bd48ee593516d131a947",
-        "caveman-review": "d50a54e5b5a5bae7fcac1a4472cfd34ce47c9a8183d1357928eac4c2bd8322db",
-        "caveman-setup": "546eb697be5b87cec06117c4eb6d3e9eac55331cb860d2743c2d7b6f45c261b4",
-        "caveman-stats": "652eaffb8f6c635431ed238fa7ae2126e138ad7b1d26fae7390f8edc1af17bb0",
-    },
-}
-CAVEMAN_DRIFT_ADVICE = (
-    "Local caveman family payload is newer or customized; "
-    "review it before replacing the pinned baseline."
-)
-# Monitoring the v* installer/skill tag line only reports drift. A baseline
-# bump requires a human review of SKILL.md and installer behavior, then updates
-# ref, revision, hashes, and tests together in one change.
 JAVA_MIN_MAJOR = 17
 BUNDLED_SKILL_LEGACY_NAMES = {
     "sbtd-workflow-onboard": ("kuno-workflow-onboard-skills",),
@@ -445,21 +321,14 @@ MATTPOCOCK_REQUIRED_DEPENDENCIES = {
     "grill-me": ("grilling",),
     "grill-with-docs": ("grilling", "domain-modeling"),
 }
-PONYTAIL_REQUIRED_SKILLS = (
-    "ponytail",
-    "ponytail-review",
-    "ponytail-audit",
-    "ponytail-debt",
-)
+PONYTAIL_REQUIRED_SKILLS = ("ponytail-audit",)
 REFERENCED_SKILLS = (
     *MATTPOCOCK_CANONICAL_SKILLS,
-    "ui-ux-pro-max",
     "impeccable",
     "shadcn",
     *PONYTAIL_REQUIRED_SKILLS,
     "i-have-adhd",
 )
-INTERACTION_SKILLS = ("caveman",)
 if set(EXTERNAL_SKILL_SOURCES) != set(REFERENCED_SKILLS):
     raise RuntimeError(
         "SBTD Onboard catalog external Skills do not match the referenced Skill contract"
@@ -596,30 +465,34 @@ def known_global_skills_dirs() -> tuple[Path, ...]:
     )
 
 
-def installed_global_skills_dir() -> Path | None:
+def installed_global_skills_dir(*, follow_links: bool = True) -> Path | None:
     known_roots = set(known_global_skills_dirs())
     for skill_dir in (SKILL_ENTRY_DIR, SKILL_DIR):
         if skill_dir.name != "sbtd-workflow-onboard":
             continue
         parent = skill_dir.parent.resolve()
         if parent in known_roots and (skill_dir / "SKILL.md").is_file():
-            return parent
+            return parent if follow_links else skill_dir.parent
     return None
 
 
-def resolve_global_skills_dir(value: str | None = None) -> tuple[Path, str]:
-    explicit = expand_path(value)
-    if explicit:
-        return explicit, "argument"
+def resolve_global_skills_dir(
+    value: str | None = None, *, follow_links: bool = True
+) -> tuple[Path, str]:
+    selected = value or os.environ.get("AGENT_SKILLS_DIR")
+    if selected:
+        path = Path(selected).expanduser()
+        source = "argument" if value else "environment"
+        return (path.resolve() if follow_links else path.absolute()), source
 
-    environment = os.environ.get("AGENT_SKILLS_DIR")
-    if environment:
-        return Path(environment).expanduser().resolve(), "environment"
-
-    installed = installed_global_skills_dir()
+    installed = installed_global_skills_dir(follow_links=follow_links)
     if installed:
         return installed, "installed-skill-parent"
 
+    if not follow_links:
+        codex_home = os.environ.get("CODEX_HOME")
+        root = Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
+        return (root / "skills").absolute(), "platform-default"
     return (default_codex_home() / "skills").resolve(), "platform-default"
 
 
@@ -1799,11 +1672,6 @@ def cli_next_step(item: dict[str, object]) -> str:
 
 
 def skill_failure_reason(item: dict[str, object]) -> str:
-    if item["name"] == "caveman":
-        return (
-            "No `caveman/SKILL.md` was found in the checked global skills directory: "
-            + str(item["globalTarget"])
-        )
     targets = [str(item["globalTarget"])]
     if item.get("projectTarget"):
         targets.append(str(item["projectTarget"]))
@@ -1870,11 +1738,6 @@ def shell_prefix() -> str:
 
 def skill_next_step(item: dict[str, object]) -> str:
     name = str(item["name"])
-    if name == "caveman":
-        return (
-            f"{shell_prefix()}After user confirmation, install the Codex skill with "
-            f"`{onboard_command('install-caveman', '--yes')}`, then rerun `check`."
-        )
     if item.get("sourceRepo"):
         return (
             f"{shell_prefix()}Install the required global Skill from the configured repository with "
@@ -2104,7 +1967,7 @@ def is_official_ponytail_plugin(platform_name: str, record: object) -> bool:
         if str(entry.get("name") or "") != "ponytail":
             return False
         expected = normalized_ponytail_repo_identity(
-            str(EXTERNAL_SKILL_SOURCES["ponytail"]["repo"])
+            str(EXTERNAL_SKILL_SOURCES["ponytail-audit"]["repo"])
         )
         for key in ("source", "installSpec", "install", "url", "repository", "spec"):
             value = entry.get(key)
@@ -2194,8 +2057,6 @@ def detect_ponytail_provider(global_skills_dir: Path) -> dict[str, object]:
         skill_status = "complete"
     elif not existing:
         skill_status = "missing"
-    elif valid:
-        skill_status = "partial"
     else:
         skill_status = "invalid"
 
@@ -2243,7 +2104,7 @@ def detect_ponytail_provider(global_skills_dir: Path) -> dict[str, object]:
         next_step = "disable-or-remove-plugin"
     elif skill_status == "missing":
         next_step = "install-required"
-    elif skill_status in {"partial", "invalid"}:
+    elif skill_status == "invalid":
         next_step = "repair-required"
     else:
         next_step = "none"
@@ -2306,19 +2167,6 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
         check_skill(name, "referenced", global_skills_dir, None)
         for name in REFERENCED_SKILLS
     )
-    skills.extend(
-        check_skill(name, "interaction", global_skills_dir, None)
-        for name in INTERACTION_SKILLS
-    )
-    for item in skills:
-        if item["name"] == "caveman":
-            maintenance = caveman_maintenance_plan(global_skills_dir)
-            item["maintenanceState"] = maintenance["state"]
-            item["pinnedRef"] = maintenance["pinnedRef"]
-            item["maintenanceScope"] = maintenance["scope"]
-            item["maintenancePlannedAction"] = maintenance["plannedAction"]
-            if maintenance.get("blockedReason"):
-                item["maintenanceBlockedReason"] = maintenance["blockedReason"]
 
     tools = [check_cli_tool(spec) for spec in CLI_TOOLS]
     java_check = check_java_for_maestro()
@@ -2375,6 +2223,9 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
         "missing": missing,
         "ponytailProvider": detect_ponytail_provider(global_skills_dir),
         "contentAlignment": check_content_alignment(global_skills_dir),
+        "retiredSkills": retired_skills_report(
+            resolve_global_skills_dir(getattr(args, "global_skills_dir", None), follow_links=False)[0]
+        ),
         "languageTooling": language_tooling,
     }
     results["installationReport"] = build_installation_report(results)
@@ -2614,6 +2465,7 @@ def print_check_results(results: dict[str, object], as_json: bool) -> None:
         from sbtd_onboard_retirement import print_report
 
         print_report(results)
+    print_retired_skills(results)
 
     print("\nSkills:")
     for item in results["skills"]:
@@ -2627,15 +2479,6 @@ def print_check_results(results: dict[str, object], as_json: bool) -> None:
                 print(f"  project target: {item['projectTarget']}")
             if item.get("sourceRepo"):
                 print(f"  source repo: {item['sourceRepo']}")
-        if item.get("maintenanceState"):
-            print(
-                f"  maintenance: {item['maintenanceState']}"
-                f" (pinned {item.get('pinnedRef')}, {item.get('maintenanceScope')})"
-            )
-            if item.get("maintenancePlannedAction"):
-                print(f"  planned action: {item['maintenancePlannedAction']}")
-            if item.get("maintenanceBlockedReason"):
-                print(f"  blocked: {item['maintenanceBlockedReason']}")
 
     print("\nManual checks:")
     for item in results["manualChecks"]:
@@ -3563,6 +3406,7 @@ def print_external_install_plan(plan: dict[str, object], as_json: bool) -> None:
     print("External skill install plan")
     print(f"Scope: {plan['scope']}")
     print(f"Requested source: {plan['requestedSource']}")
+    print_retired_skills(plan)
     print(f"Target skills dir: {plan['targetDir']}")
     print(
         "Transactional install: yes, existing targets use a temporary rollback backup"
@@ -3684,24 +3528,28 @@ def external_tree_digest_excluded(relative: Path) -> bool:
     return relative.suffix in EXTERNAL_TREE_DIGEST_EXCLUDED_SUFFIXES
 
 
-def external_tree_sha256(root: Path) -> str:
+def external_tree_sha256(
+    root: Path, *, replacements: dict[str, bytes | None] | None = None,
+) -> str:
     digest = hashlib.sha256()
-    files = [candidate for candidate in root.rglob("*") if candidate.is_file()]
-    # Plain relative POSIX order, stable across operating systems: sorting
-    # Path objects applies normcase folding on Windows, which reorders
-    # case-differing names and would make pinned digests platform-dependent.
-    files.sort(key=lambda candidate: candidate.relative_to(root).as_posix())
-    for path in files:
-        if external_tree_digest_excluded(path.relative_to(root)):
+    files = {}
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if external_tree_digest_excluded(relative):
             continue
         if path.is_symlink():
-            raise RuntimeError(
-                f"external Skill contains an unsupported symlink: {path.relative_to(root)}"
-            )
-        relative = path.relative_to(root).as_posix().encode("utf-8")
+            raise RuntimeError(f"external Skill contains an unsupported symlink: {relative}")
+        if path.is_file():
+            files[relative.as_posix()] = path
+    proposed = replacements or {}
+    # Sort relative POSIX strings, not case-folded Windows Path objects.
+    for name in sorted(files.keys() | proposed.keys() if proposed else files):
+        content = proposed[name] if name in proposed else files[name].read_bytes()
+        if content is None:
+            continue
+        relative = name.encode("utf-8")
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
-        content = path.read_bytes()
         digest.update(len(content).to_bytes(8, "big"))
         digest.update(content)
     return digest.hexdigest()
@@ -3783,13 +3631,12 @@ def external_skill_target_is_valid(skills_root: Path, skill_name: str) -> bool:
 
 def load_external_stable_manifest(relaxed: bool = False) -> dict[str, object]:
     try:
-        manifest = json.loads(EXTERNAL_STABLE_MANIFEST.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        manifest = parse_lock_json(EXTERNAL_STABLE_MANIFEST.read_bytes())
+        manifest_overlays(manifest, EXTERNAL_STABLE_ROOT, allow_unregistered=relaxed)
+    except (OSError, ValueError, TypeError) as exc:
         raise RuntimeError(
             f"cannot read stable External Skills manifest: {exc}"
         ) from exc
-    if manifest.get("schemaVersion") != 1:
-        raise RuntimeError("stable External Skills manifest schemaVersion must be 1")
     repositories = manifest.get("repositories")
     skills = manifest.get("skills")
     if not isinstance(repositories, dict) or not isinstance(skills, dict):
@@ -3815,6 +3662,10 @@ def validate_external_stable_metadata(
         raise RuntimeError(
             "stable External Skills manifest repositories must be an object"
         )
+    if manifest.get("schemaVersion") == 2:
+        skills = cast(dict[str, dict[str, str]], manifest["skills"])
+        if set(repositories) != {entry["repository"] for entry in skills.values()}:
+            raise RuntimeError("stable External Skills repository set does not match the Skill entries")
     for repository_id, repository in repositories.items():
         if not isinstance(repository, dict):
             raise RuntimeError(
@@ -3835,6 +3686,11 @@ def validate_external_stable_metadata(
                 raise RuntimeError(
                     f"stable repository has an invalid license entry: {repository_id}"
                 )
+            if manifest.get("schemaVersion") == 2:
+                if set(license_entry) != {"source", "stablePath"}:
+                    raise RuntimeError(f"stable repository license entry has invalid fields: {repository_id}")
+                for field in ("source", "stablePath"):
+                    validate_relative_catalog_path(license_entry[field], f"license {field} for {repository_id}")
             source = str(license_entry.get("source") or "")
             stable_path = str(license_entry.get("stablePath") or "")
             if not source or not stable_path:
@@ -3891,6 +3747,8 @@ def stable_external_skill_source(
         raise RuntimeError(
             f"stable External Skill repository does not match configured source for {skill_name}"
         )
+    if manifest.get("schemaVersion") == 2 and skill.get("sourceSubpath") != EXTERNAL_SKILL_SOURCES[skill_name]["subpath"]:
+        raise RuntimeError(f"stable External Skill sourceSubpath does not match the catalog for {skill_name}")
     return source, revision, str(manifest.get("stableSet") or "")
 
 
@@ -3999,8 +3857,10 @@ def copy_external_skill(source: Path, target: Path) -> tuple[str, bool, str | No
 
 
 def _install_notices(
-    manifest: dict, name: str, source: Path, upstream: Path | None = None
+    manifest: dict, name: str, source: Path, upstream: Path | None = None, *,
+    stable_root: Path | None = None,
 ) -> dict[str, Path]:
+    stable_root = stable_root if stable_root is not None else EXTERNAL_STABLE_ROOT
     skill = manifest["skills"][name]
     repository = manifest["repositories"][skill["repository"]]
     if repository["url"] != EXTERNAL_SKILL_SOURCES[name]["repo"]:
@@ -4011,17 +3871,17 @@ def _install_notices(
         if key in licenses:
             raise RuntimeError(f"duplicate license destination for {name}: {key}")
         licenses[key] = resolve_contained_relative_path(
-            upstream if upstream is not None else EXTERNAL_STABLE_ROOT,
+            upstream if upstream is not None else stable_root,
             item["source"] if upstream is not None else item["stablePath"],
             f"license for {name}",
         )
     if upstream is not None and name in SUPPLEMENTS:
-        reviewed, _, _ = stable_external_skill_source(manifest, name, EXTERNAL_STABLE_ROOT)
+        reviewed, _, _ = stable_external_skill_source(manifest, name, stable_root)
         inputs, _ = SUPPLEMENTS[name]
         evidence = [(source / rel, reviewed / rel) for rel in inputs]
         for item in repository["licenseFiles"]:
             original = resolve_contained_relative_path(
-                EXTERNAL_STABLE_ROOT, item["stablePath"], f"reviewed attribution for {name}"
+                stable_root, item["stablePath"], f"reviewed attribution for {name}"
             )
             evidence.append((licenses[Path(item["stablePath"]).name], original))
         for acquired, reference in evidence:
@@ -5245,6 +5105,9 @@ def install_external_skills(args: argparse.Namespace) -> int:
     selected = parse_skill_names(args)
     target_dir = resolve_install_skills_dir(args)
     plan = external_install_plan(args, selected, target_dir)
+    plan["retiredSkills"] = retired_skills_report(
+        resolve_global_skills_dir(args.global_skills_dir, follow_links=False)[0]
+    )
     if not args.yes:
         print_external_install_plan(plan, args.json)
         print(
@@ -5286,13 +5149,15 @@ def upsert_stable_third_party_notice(
         notice_path.read_text(encoding="utf-8") if notice_path.is_file() else ""
     )
     marker = f"| `{attribution}` |"
-    if marker in text:
-        text = "\n".join(
-            line for line in text.splitlines() if not line.startswith(marker)
-        )
-    if text and not text.endswith("\n"):
-        text += "\n"
-    notice_path.write_text(text + row + "\n", encoding="utf-8")
+    lines = [line for line in text.splitlines() if not line.startswith(marker)]
+    header = "| Repository | License | Included notices |"
+    if header not in lines:
+        lines.extend([header, "|---|---|---|"])
+    position = lines.index(header) + 1
+    while position < len(lines) and lines[position].startswith("|"):
+        position += 1
+    lines.insert(position, row)
+    notice_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return row
 
 
@@ -5321,6 +5186,13 @@ def promote_external_skills_stable(args: argparse.Namespace) -> int:
     skills = cast(dict[str, object], manifest["skills"])
     existing_repository = repositories.get(args.repository)
     registration = not isinstance(existing_repository, dict)
+    overlays = manifest_overlays(manifest, EXTERNAL_STABLE_ROOT, allow_unregistered=True)
+    overlay_manifest = manifest["schemaVersion"] == 2
+    base_tag = getattr(args, "upstream_base_tag", None)
+    if base_tag is None and isinstance(existing_repository, dict):
+        base_tag = existing_repository.get("upstreamBaseTag")
+    if overlay_manifest and not valid_base_tag(base_tag):
+        raise SystemExit("--upstream-base-tag must identify a reference tag for this repository")
     license_name = ""
     license_file_mappings: list[dict[str, str]]
     if registration:
@@ -5474,6 +5346,13 @@ def promote_external_skills_stable(args: argparse.Namespace) -> int:
                     ignore=external_copy_ignore(".git"),
                 )
                 validate_external_skill_source(name, destination)
+                if overlay_manifest:
+                    entry["upstreamTreeSha256"] = external_tree_sha256(destination)
+                    overlay = overlays.get(name)
+                    entry["overlayId"] = overlay[0] if overlay else None
+                    if overlay:
+                        write_overlay(destination, overlay_bytes(destination, overlay[1]))
+                    check_policy(name, destination, {})
                 entry["treeSha256"] = external_tree_sha256(destination)
 
             payload["prunedStableSkills"] = prune_unmanaged_stable_skill_directories(
@@ -5522,6 +5401,10 @@ def promote_external_skills_stable(args: argparse.Namespace) -> int:
                 )
             candidate_repository = cast(dict[str, object], candidate_repository)
             candidate_repository["revision"] = args.revision
+            if overlay_manifest:
+                candidate_repository["upstreamBaseTag"] = base_tag
+                candidate_repository["syncedAt"] = dt.date.today().isoformat()
+            manifest_overlays(candidate_manifest, candidate_root)
             candidate_manifest["stableSet"] = args.stable_set
             candidate_manifest["promotedAt"] = dt.date.today().isoformat()
             (candidate_root / "MANIFEST.json").write_text(
@@ -5544,9 +5427,14 @@ def promote_external_skills_stable(args: argparse.Namespace) -> int:
                     f"catalog set; missing={missing_names}, extra={extra_names}"
                 )
 
-            validate_external_stable_metadata(candidate_manifest, candidate_root)
+            if overlay_manifest:
+                check_external_overlays(candidate_root, apply=False)
+            else:
+                validate_external_stable_metadata(candidate_manifest, candidate_root)
             for name in EXTERNAL_SKILL_SOURCES:
-                stable_external_skill_source(candidate_manifest, name, candidate_root)
+                source, _, _ = stable_external_skill_source(candidate_manifest, name, candidate_root)
+                if overlay_manifest:
+                    _install_notices(candidate_manifest, name, source, stable_root=candidate_root)
 
             shutil.move(str(EXTERNAL_STABLE_ROOT), str(previous_root))
             try:
@@ -6005,660 +5893,6 @@ def install_rtk(args: argparse.Namespace) -> int:
                 "rtk was installed but did not pass `rtk gain`. Check PATH, release download, and name-collision risk."
             )
     return 0 if after["installed"] else 1
-
-
-def is_caveman_family_name(name: str) -> bool:
-    """Narrow matcher: entries Onboard may back up or replace."""
-    return (
-        name == "caveman"
-        or name.startswith("caveman-")
-        or name == "cavecrew"
-        or name.startswith("cavecrew-")
-    )
-
-
-def is_caveman_family_prefix_name(name: str) -> bool:
-    """Broad, detection-only matcher for the fail-closed symlink guard.
-
-    Anything named `caveman*` / `cavecrew*` (for example `caveman.local`)
-    blocks maintenance when symlinked, but is never selected for mutation.
-    """
-    return name.startswith("caveman") or name.startswith("cavecrew")
-
-
-def caveman_family_dirs(skills_dir: Path) -> list[Path]:
-    if not skills_dir.is_dir():
-        return []
-    return sorted(
-        (
-            entry
-            for entry in skills_dir.iterdir()
-            if (entry.is_dir() or entry.is_symlink() or entry.is_file())
-            and is_caveman_family_name(entry.name)
-        ),
-        key=lambda entry: entry.name,
-    )
-
-
-def caveman_family_fingerprints(skills_dir: Path) -> dict[str, str | None]:
-    fingerprints: dict[str, str | None] = {}
-    for entry in caveman_family_dirs(skills_dir):
-        try:
-            validate_external_skill_source(entry.name, entry)
-        except RuntimeError:
-            fingerprints[entry.name] = None
-        else:
-            fingerprints[entry.name] = external_tree_sha256(entry)
-    return fingerprints
-
-
-def copy_caveman_entry(source: Path, destination: Path) -> None:
-    if source.is_symlink():
-        destination.symlink_to(source.readlink())
-    elif source.is_dir():
-        shutil.copytree(source, destination, symlinks=True)
-    else:
-        shutil.copy2(source, destination)
-
-
-
-def caveman_payload_symlink_error(global_skills_dir: Path) -> str | None:
-    """Return a fail-closed reason when any caveman family payload is a symlink.
-
-    Covers the top-level `caveman` directory, its core `caveman/SKILL.md`
-    (including dangling links), and every sibling `caveman*` / `cavecrew*`
-    entry. Symlinked payloads are reported and never replaced.
-    """
-    skill_dir = global_skills_dir / "caveman"
-    if skill_dir.is_symlink():
-        return "Refusing to replace a symlinked caveman skill directory"
-    if (skill_dir / "SKILL.md").is_symlink():
-        return "Refusing to replace a symlinked caveman/SKILL.md core payload"
-    if caveman_family_has_sibling_symlink(global_skills_dir):
-        return "Refusing to touch a caveman family that contains a symlinked sibling entry"
-    return None
-
-
-def classify_caveman_state(global_skills_dir: Path) -> str:
-    skill_dir = global_skills_dir / "caveman"
-    skill_md = skill_dir / "SKILL.md"
-    if caveman_payload_symlink_error(global_skills_dir) is not None:
-        return "abnormal"
-    try:
-        fingerprints = caveman_family_fingerprints(global_skills_dir)
-    except (OSError, RuntimeError):
-        return "unknown-drift"
-    companions = {
-        name: digest for name, digest in fingerprints.items() if name != "caveman"
-    }
-    if companions and not any(
-        companions
-        == {name: digest for name, digest in family.items() if name != "caveman"}
-        for family in CAVEMAN_KNOWN_FAMILY_SHA256.values()
-    ):
-        return "unknown-drift"
-    if not skill_dir.exists():
-        # Partial family (surviving companions without the core) is drift:
-        # only a fully absent family is an ordinary missing install.
-        return "missing" if not fingerprints else "unknown-drift"
-    if not skill_md.is_file():
-        return "abnormal"
-    try:
-        core_bytes = skill_md.read_bytes()
-    except OSError:
-        return "abnormal"
-    if skill_frontmatter_name_from_bytes(core_bytes) != "caveman":
-        return "abnormal"
-    digest = hashlib.sha256(core_bytes).hexdigest()
-    for ref, core_digest in CAVEMAN_KNOWN_CORE_SKILL_SHA256.items():
-        if digest == core_digest and fingerprints == CAVEMAN_KNOWN_FAMILY_SHA256.get(
-            ref
-        ):
-            return "current" if ref == CAVEMAN_PINNED_REF else "outdated"
-    return "unknown-drift"
-
-
-def caveman_maintenance_plan(global_skills_dir: Path) -> dict[str, object]:
-    state = classify_caveman_state(global_skills_dir)
-    symlink_error = caveman_payload_symlink_error(global_skills_dir)
-    blocked_reason = symlink_error or caveman_family_nested_symlink_reason(
-        global_skills_dir
-    )
-    if state == "abnormal" and blocked_reason is not None:
-        action = "blocked"
-    else:
-        action = {
-            "outdated": "upgrade",
-            "abnormal": "repair",
-        }.get(state, "none")
-    plan: dict[str, object] = {
-        "state": state,
-        "plannedAction": action,
-        "pinnedRef": CAVEMAN_PINNED_REF,
-        "pinnedRevision": CAVEMAN_PINNED_REVISION,
-        "scope": "workflow-skill-payload-only",
-    }
-    if blocked_reason is not None and action == "blocked":
-        plan["blockedReason"] = blocked_reason
-    return plan
-
-
-_CavemanEntry = tuple[dict[str, object], dict[str, tuple[int, ...]]]
-
-
-def _caveman_entry_state(path: Path) -> _CavemanEntry:
-    from onboard_contracts import ContractError
-    from sbtd_migration_files import _require_same_observation, directory_snapshot, snapshot
-
-    try:
-        root = path.lstat()
-        if stat.S_ISDIR(root.st_mode):
-            state, entries = directory_snapshot(path)
-        else:
-            state, entries = snapshot(path), []
-        members = {"": root, **{row["path"]: (path / row["path"]).lstat() for row in entries}}
-        _require_same_observation(root, path.lstat())
-    except ContractError as exc:
-        raise _ResetSkillStateChanged(f"Caveman entry cannot be checked: {path}: {exc.message}") from exc
-    # Rename can change the root's ctime. Child identity and metadata must
-    # still match even when the complete contents have the same checksum.
-    return state, {
-        name: (
-            info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
-            info.st_size, info.st_mtime_ns, *((info.st_ctime_ns,) if name else ()),
-        )
-        for name, info in members.items()
-    }
-
-
-def _require_caveman_entry_state(path: Path, expected: _CavemanEntry) -> None:
-    if _caveman_entry_state(path) != expected:
-        raise _ResetSkillStateChanged(f"Caveman entry changed: {path}")
-
-
-def _restore_caveman_family(
-    moved: dict[Path, tuple[Path, _CavemanEntry]], published: dict[Path, _CavemanEntry],
-) -> str | None:
-    from sbtd_migration_files import rename_directory_exclusive
-
-    errors: list[str] = []
-    changed: set[Path] = set()
-    for target, expected in reversed(published.items()):
-        try:
-            _require_caveman_entry_state(target, expected)
-            held = _set_aside_sibling(target)
-        except (OSError, _ResetSkillStateChanged) as exc:
-            changed.add(target)
-            errors.append(f"Cannot withdraw {target}: {exc}")
-            continue
-        try:
-            _require_caveman_entry_state(held, expected)
-        except (OSError, _ResetSkillStateChanged) as exc:
-            changed.add(target)
-            try:
-                rename_directory_exclusive(held, target)
-            except OSError as restore_exc:
-                errors.append(f"Concurrent change retained at {held}: {restore_exc}")
-            errors.append(str(exc))
-            continue
-        if not _cleanup_external_path(held, expected[0], held.parent):
-            errors.append(f"Cannot discard attempt output retained at {held}")
-    for target, (original, expected) in reversed(moved.items()):
-        if target in changed:
-            errors.append(f"Original for {target} retained at {original}")
-            continue
-        try:
-            _require_caveman_entry_state(original, expected)
-            rename_directory_exclusive(original, target)
-        except (OSError, _ResetSkillStateChanged) as exc:
-            errors.append(f"Original for {target} retained at {original}: {exc}")
-    return "; ".join(errors) or None
-
-def caveman_family_has_sibling_symlink(global_skills_dir: Path) -> bool:
-    if not global_skills_dir.is_dir():
-        return False
-    try:
-        return any(
-            entry.is_symlink()
-            for entry in global_skills_dir.iterdir()
-            if entry.name != "caveman" and is_caveman_family_prefix_name(entry.name)
-        )
-    except OSError:
-        # Cannot prove there is no symlink -> fail closed.
-        return True
-
-def caveman_family_nested_symlink_reason(global_skills_dir: Path) -> str | None:
-    """Return a fail-closed reason when a family payload nests a symlink.
-
-    Recursively covers every path inside the broad ``caveman*`` / ``cavecrew*``
-    prefix entries; a valid core with a nested link already lands in
-    ``unknown-drift`` through the fingerprint scan, so this guard exists to
-    stop an *abnormal* core containing a nested link from being repaired.
-    Top-level links themselves are reported by
-    ``caveman_payload_symlink_error`` and skipped here.
-    """
-    if not global_skills_dir.is_dir():
-        return None
-    try:
-        entries = sorted(global_skills_dir.iterdir())
-    except OSError:
-        # Cannot prove there is no nested symlink -> fail closed.
-        return "Refusing to repair a caveman payload whose entries cannot be read"
-    for entry in entries:
-        if not is_caveman_family_prefix_name(entry.name):
-            continue
-        if entry.is_symlink() or not entry.is_dir():
-            continue
-        walk_errors: list[OSError] = []
-        try:
-            has_nested = any(
-                os.path.islink(os.path.join(dirpath, name))
-                for dirpath, dirnames, filenames in os.walk(
-                    entry, followlinks=False, onerror=walk_errors.append
-                )
-                for name in (*dirnames, *filenames)
-            )
-        except OSError:
-            has_nested = True  # Cannot prove clean -> fail closed.
-        if walk_errors:
-            # Unreadable descendants can hide a symlink -> fail closed.
-            has_nested = True
-        if has_nested:
-            return (
-                "Refusing to repair a caveman payload that contains a nested "
-                f"symlink under {entry.name}"
-            )
-    return None
-
-
-
-def _require_reset_caveman_states(
-    skills_dir: Path, current: list[Path], sealed_states: _SealedSkillStates,
-) -> None:
-    paths = {str(path) for path in current}
-    paths.update(str(skills_dir / name) for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF])
-    paths.update(path for path in sealed_states if is_caveman_family_name(Path(path).name))
-    for path in sorted(paths):
-        _require_reset_skill_state(Path(path), sealed_states)
-
-
-def install_caveman_payload(
-    global_skills_dir: Path, *, reset: _ResetSkillCommit | None = None,
-    first_run: Callable[[list[Path]], None] | None = None,
-) -> dict[str, object]:
-    result = caveman_maintenance_plan(global_skills_dir)
-    result["status"] = "pending"
-    result["sourceRepo"] = CAVEMAN_SOURCE_REPO
-    result["familyScope"] = "caveman, caveman-*, cavecrew, cavecrew-* only"
-
-    symlink_error = caveman_payload_symlink_error(global_skills_dir)
-    if symlink_error is not None:
-        result["status"] = "failed"
-        result["error"] = symlink_error
-        return result
-    if result["state"] == "unknown-drift":
-        result["status"] = "attention-required"
-        result["advice"] = CAVEMAN_DRIFT_ADVICE
-        return result
-    if result["plannedAction"] == "blocked":
-        result["status"] = "failed"
-        result["error"] = str(
-            result.get(
-                "blockedReason",
-                "Refusing to replace a caveman payload containing a symlink",
-            )
-        )
-        return result
-
-    if first_run is not None and result["state"] != "missing":
-        return {**result, "status": "failed", "error": "First-run Caveman approval cannot replace a Skill."}
-    try:
-        target_family = caveman_family_dirs(global_skills_dir)
-        sealed_states = reset.sealed_states if reset is not None else None
-        if sealed_states is not None:
-            _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
-        check_skill_replacement_targets(target_family)
-        if reset is None:
-            for target in target_family:
-                _require_skill_withdrawal_clear(target)
-        return _install_caveman_payload_staged(global_skills_dir, result, reset, first_run)
-    except (OSError, shutil.Error, _ResetSkillStateChanged) as exc:
-        # Staging-directory creation/cleanup, staged reads and the source scan
-        # sit outside the transactional backup/replace block; keep the
-        # structured JSON contract instead of surfacing a traceback.
-        result["status"] = "failed"
-        result["error"] = f"Caveman staging failed: {exc}"
-        return result
-
-
-def _install_caveman_payload_staged(
-    global_skills_dir: Path, result: dict[str, object], reset: _ResetSkillCommit | None,
-    first_run: Callable[[list[Path]], None] | None,
-) -> dict[str, object]:
-    from onboard_contracts import ContractError
-    from sbtd_launcher_retirement import lock_launcher_retirements
-
-    sealed_states = reset.sealed_states if reset is not None else None
-    with tempfile.TemporaryDirectory(prefix="sbtd-caveman-stage-") as temp_dir:
-        stage_root = Path(temp_dir)
-        repository = stage_root / "repository"
-        cloned, clone_error = clone_repo_at_revision(
-            CAVEMAN_SOURCE_REPO, CAVEMAN_PINNED_REVISION, repository
-        )
-        if not cloned:
-            result["status"] = "blocked"
-            result["error"] = clone_error
-            return result
-
-        source_skills_dir = repository / "skills"
-        source_core = source_skills_dir / "caveman" / "SKILL.md"
-        if (
-            not source_core.is_file()
-            or read_skill_frontmatter_name(source_core) != "caveman"
-        ):
-            result["status"] = "blocked"
-            result["error"] = "Pinned caveman source has no valid caveman/SKILL.md"
-            return result
-        if (
-            hashlib.sha256(source_core.read_bytes()).hexdigest()
-            != CAVEMAN_CORE_SKILL_SHA256
-        ):
-            result["status"] = "blocked"
-            result["error"] = (
-                "Pinned caveman source does not match the reviewed core hash"
-            )
-            return result
-        source_family = caveman_family_dirs(source_skills_dir)
-        if (
-            caveman_family_fingerprints(source_skills_dir)
-            != CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF]
-        ):
-            result["status"] = "blocked"
-            result["error"] = (
-                "Pinned caveman family does not match the reviewed payload"
-            )
-            return result
-        if first_run is not None:
-            first_run(source_family)
-            return {**result, "status": "success", "afterState": "current",
-                    "familySkills": [source.name for source in source_family]}
-
-        try:
-            global_skills_dir.parent.mkdir(parents=True, exist_ok=True)
-            global_skills_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            result["status"] = "failed"
-            result["error"] = f"Unable to create global skills directory: {exc}"
-            return result
-
-        target_family = caveman_family_dirs(global_skills_dir)
-        if sealed_states is not None:
-            _require_reset_caveman_states(global_skills_dir, target_family, sealed_states)
-        check_skill_replacement_targets(target_family)
-        symlink_error = caveman_payload_symlink_error(global_skills_dir)
-        if symlink_error is not None or any(
-            target.is_symlink() for target in target_family
-        ):
-            result["status"] = "failed"
-            result["error"] = (
-                symlink_error
-                or "Refusing to replace a symlinked caveman skill directory"
-            )
-            return result
-        original_states = {}
-        observation_error = None
-        try:
-            original_states = {target: _caveman_entry_state(target) for target in target_family}
-        except (OSError, _ResetSkillStateChanged) as exc:
-            observation_error = exc
-        latest_plan = caveman_maintenance_plan(global_skills_dir)
-        if latest_plan["state"] == "unknown-drift":
-            result.update(latest_plan)
-            result["status"] = "attention-required"
-            result["advice"] = CAVEMAN_DRIFT_ADVICE
-            return result
-        if latest_plan["plannedAction"] == "blocked":
-            result.update(latest_plan)
-            result["status"] = "failed"
-            result["error"] = str(
-                latest_plan.get(
-                    "blockedReason",
-                    "Refusing to replace a caveman payload containing a symlink",
-                )
-            )
-            return result
-        if observation_error is not None:
-            raise observation_error
-
-        if reset is None:
-            for target in target_family:
-                _require_skill_withdrawal_clear(target)
-
-        # Back up whenever a family payload exists at mutation time. Anything
-        # computed before the clone cannot see a family that appeared during
-        # staging, so the recomputed `target_family` is the only safe
-        # decision point.
-        backup_dir: Path | None = None
-        if target_family:
-            try:
-                timestamp = dt.datetime.now().strftime("%Y%m%d%H%M%S")
-                backup_dir = Path(
-                    tempfile.mkdtemp(
-                        prefix=f"{global_skills_dir.name}.caveman.bak-{timestamp}-",
-                        dir=global_skills_dir.parent,
-                    )
-                )
-                for target, before in original_states.items():
-                    _require_caveman_entry_state(target, before)
-                    backup = backup_dir / target.name
-                    copy_caveman_entry(target, backup)
-                    if _caveman_entry_state(backup)[0] != before[0]:
-                        raise _ResetSkillStateChanged(f"Caveman backup differs from {target}")
-            except (OSError, _ResetSkillStateChanged) as exc:
-                result["status"] = "failed"
-                result["error"] = (
-                    f"Unable to back up caveman workflow skill payload: {exc}"
-                )
-                if backup_dir:
-                    result["backup"] = str(backup_dir)
-                return result
-
-        moved: dict[Path, tuple[Path, _CavemanEntry]] = {}
-        published: dict[Path, _CavemanEntry] = {}
-        family_locks = ExitStack()
-        try:
-            with tempfile.TemporaryDirectory(prefix=".sbtd-caveman-payload-", dir=global_skills_dir) as staged:
-                staging = Path(staged)
-                for source in source_family:
-                    copy_caveman_entry(source, staging / source.name)
-                candidates = {
-                    staging / source.name: _caveman_entry_state(staging / source.name)
-                    for source in source_family
-                }
-                if classify_caveman_state(staging) != "current":
-                    raise _ResetSkillStateChanged("Caveman staged payload did not verify")
-                if sealed_states is not None:
-                    _require_reset_caveman_states(global_skills_dir, caveman_family_dirs(global_skills_dir), sealed_states)
-                if reset is not None and reset.launcher_bindings:
-                    lock_launcher_retirements(reset.launcher_bindings, tuple(map(str, original_states)), family_locks)
-                for target, before in original_states.items():
-                    _require_caveman_entry_state(target, before)
-                    _require_skill_withdrawal_clear(target, reset=reset)
-                    held = _set_aside_sibling(target)
-                    moved[target] = held, before
-                    _require_caveman_entry_state(held, before)
-                for source, expected in candidates.items():
-                    target = global_skills_dir / source.name
-                    _require_caveman_entry_state(source, expected)
-                    if reset is not None:
-                        reset.require_observation_clear(target, destructive_setup=target in moved)
-                        if target in moved:
-                            held, before = moved[target]
-                            _require_caveman_entry_state(held, before)
-                            reset.check_registrations(target, held, None)
-                    _publish_external_stage(source, target)
-                    published[target] = expected
-                    _require_caveman_entry_state(target, expected)
-            after_state = classify_caveman_state(global_skills_dir)
-            result["afterState"] = after_state
-            if after_state != "current":
-                raise _ResetSkillStateChanged("Caveman workflow skill payload did not verify after sync")
-            # An old family member may have no successor to trigger its publication guard.
-            if reset is not None:
-                for target, (held, before) in moved.items():
-                    if target not in published:
-                        reset.require_observation_clear(target, destructive_setup=True)
-                        _require_caveman_entry_state(held, before)
-                        reset.check_registrations(target, held, None)
-        except (ContractError, OSError, ExternalCleanupError, _ResetSkillStateChanged) as exc:
-            restore_error = _restore_caveman_family(moved, published)
-            result["status"] = "failed"
-            result["error"] = f"Unable to sync caveman workflow skill payload: {exc}"
-            if restore_error:
-                result["restoreError"] = restore_error
-        else:
-            retained = []
-            for held, expected in moved.values():
-                try:
-                    _require_caveman_entry_state(held, expected)
-                except (OSError, _ResetSkillStateChanged):
-                    retained.append(str(held))
-                    continue
-                if not _cleanup_external_path(held, expected[0], held.parent):
-                    retained.append(str(held))
-            if retained:
-                result["status"] = "failed"
-                result["error"] = "Caveman payload updated; original entries retained at " + ", ".join(retained)
-            else:
-                result["status"] = "success"
-                result["familySkills"] = [source.name for source in source_family]
-        finally:
-            family_locks.close()
-        if backup_dir:
-            result["backup"] = str(backup_dir)
-        return result
-
-
-def maintain_caveman_payload(
-    global_skills_dir: Path, *, reset: _ResetSkillCommit | None = None,
-) -> dict[str, object]:
-    plan = caveman_maintenance_plan(global_skills_dir)
-    if plan["state"] == "unknown-drift":
-        return {
-            **plan,
-            "status": "attention-required",
-            "advice": CAVEMAN_DRIFT_ADVICE,
-        }
-    if plan["plannedAction"] == "blocked":
-        return {
-            **plan,
-            "status": "failed",
-            "error": plan.get(
-                "blockedReason", "Refusing to replace a symlinked caveman payload"
-            ),
-        }
-    if plan["plannedAction"] == "none":
-        return {**plan, "status": "skipped"}
-    return install_caveman_payload(global_skills_dir, reset=reset)
-
-
-def print_caveman_maintenance_details(maintenance: dict[str, object]) -> None:
-    for label, value in (
-        ("reason", maintenance.get("error") or maintenance.get("blockedReason")),
-        ("backup", maintenance.get("backup")),
-        ("restore error", maintenance.get("restoreError")),
-        ("advice", maintenance.get("advice")),
-    ):
-        if value:
-            print(f"- {label}: {value}")
-
-
-def install_caveman(
-    args: argparse.Namespace, *, first_run: Callable[[list[Path]], None] | None = None,
-) -> int:
-    try:
-        global_skills_dir = resolve_global_skills_dir(args.global_skills_dir)[0]
-    except (OSError, RuntimeError) as exc:
-        payload = {
-            "mode": "install-caveman",
-            "status": "failed",
-            "error": f"Unable to resolve the global skills directory: {exc}",
-        }
-        print(
-            json.dumps(payload, indent=2, ensure_ascii=False)
-            if args.json
-            else payload["error"]
-        )
-        return 1
-
-    before = check_skill("caveman", "interaction", global_skills_dir, None)
-    maintenance = caveman_maintenance_plan(global_skills_dir)
-    payload: dict[str, object] = {
-        "mode": "install-caveman",
-        "agent": args.agent,
-        "platform": platform.system() or sys.platform,
-        "before": before,
-        "maintenance": maintenance,
-        "globalSkillsDir": str(global_skills_dir),
-        "scope": "workflow-skill-payload-only",
-    }
-    if maintenance["state"] == "current":
-        payload["status"] = "already-installed"
-        print(
-            json.dumps(payload, indent=2, ensure_ascii=False)
-            if args.json
-            else "caveman workflow skill payload is already current."
-        )
-        return 0
-    if not args.yes:
-        payload["status"] = "needs-confirmation"
-        payload["actions"] = [
-            f"stage pinned caveman {CAVEMAN_PINNED_REF} skill payload",
-            f"sync caveman, caveman-*, cavecrew, cavecrew-* into {global_skills_dir}",
-            "preserve plugins, hooks, statusline, and extensions unchanged",
-        ]
-        print(
-            json.dumps(payload, indent=2, ensure_ascii=False)
-            if args.json
-            else "caveman workflow skill payload needs confirmation; rerun with --yes."
-        )
-        if not args.json:
-            print_caveman_maintenance_details(maintenance)
-        return 2
-
-    if maintenance["state"] == "unknown-drift":
-        payload["status"] = "attention-required"
-        payload["advice"] = CAVEMAN_DRIFT_ADVICE
-        print(
-            json.dumps(payload, indent=2, ensure_ascii=False)
-            if args.json
-            else payload["advice"]
-        )
-        return 2
-    try:
-        result = install_caveman_payload(global_skills_dir, first_run=first_run)
-    except Exception as exc:  # noqa: BLE001 - preserve the install JSON/text failure contract.
-        result = {
-            **maintenance,
-            "status": "failed",
-            "error": str(exc),
-        }
-    payload["maintenance"] = result
-    after = check_skill("caveman", "interaction", global_skills_dir, None)
-    payload["after"] = after
-    payload["status"] = (
-        "installed"
-        if result["status"] == "success" and after["installed"]
-        else result["status"]
-    )
-    print(
-        json.dumps(payload, indent=2, ensure_ascii=False)
-        if args.json
-        else f"install-caveman status: {payload['status']}"
-    )
-    if not args.json:
-        print_caveman_maintenance_details(result)
-    return 0 if payload["status"] == "installed" else 1
 
 
 def command_excerpt(
@@ -7897,7 +7131,6 @@ def build_plan_payload(
     if sbtd_init_plan:
         payload["sbtdInit"] = sbtd_init_plan
     if global_skills_dir and mode in {"plan", "init", "reset"}:
-        payload["cavemanMaintenance"] = caveman_maintenance_plan(global_skills_dir)
         payload["contentAlignment"] = check_content_alignment(global_skills_dir)
     return payload
 
@@ -7915,6 +7148,7 @@ def print_plan(payload: dict[str, object]) -> None:
         from sbtd_onboard_retirement import print_report
 
         print_report(payload)
+    print_retired_skills(payload)
     for item in payload["operations"]:
         if item["sameLocation"]:
             exists = "same source and target"
@@ -7926,16 +7160,6 @@ def print_plan(payload: dict[str, object]) -> None:
                 f", reset={item['plannedActionOnReset']}"
             )
         print(f"- {item['label']}: {item['target']} ({exists})")
-    caveman_maintenance = payload.get("cavemanMaintenance")
-    if caveman_maintenance:
-        print("\nCaveman maintenance:")
-        print(
-            f"- state: {caveman_maintenance['state']}, "
-            f"action: {caveman_maintenance['plannedAction']}, "
-            f"pinned: {caveman_maintenance['pinnedRef']}"
-        )
-        print_caveman_maintenance_details(cast(dict[str, object], caveman_maintenance))
-
     bundled_migration_plan = payload.get("bundledMigration")
     if bundled_migration_plan:
         print("\nBundled Skill rename migration:")
@@ -8070,7 +7294,6 @@ def _setup_directory_effects(
     operations: list[Operation],
     bundled_plan: dict[str, object],
     migration_plan: dict[str, object],
-    caveman_plan: dict[str, object] | None,
     *,
     overwrite: bool,
 ) -> dict[Path, str]:
@@ -8085,33 +7308,18 @@ def _setup_directory_effects(
     effects.update((skills_root / name, "install") for name in required)
     for item in cast(list[dict[str, list[str]]], bundled_plan["migrations"]):
         effects.update((Path(path), "remove") for path in item["legacyTargets"])
-    if caveman_plan is not None:
-        effects.update(_caveman_directory_effects(skills_root, caveman_plan))
     return effects
 
 
-def _caveman_directory_effects(skills_root: Path, plan: dict[str, object]) -> dict[Path, str]:
-    if plan["plannedAction"] not in {"repair", "upgrade"}:
-        return {}
-    return {
-        **dict.fromkeys(caveman_family_dirs(skills_root), "remove"),
-        **dict.fromkeys((skills_root / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF]), "install"),
-    }
-
-
-def _check_installer_caveman_overlap(skills_root: Path, targets: list[Path]) -> None:
+def _require_retired_skill_paths_disjoint(skills_root: Path, targets: list[Path]) -> None:
+    from sbtd_retirement import published_retired_skill_fingerprints
     from sbtd_upgrade_paths import paths_overlap
 
-    # An onboarding write can itself turn a missing or current family into a
-    # repair candidate. Check both existing entries and pinned destinations.
-    family = [
-        *caveman_family_dirs(skills_root),
-        *(skills_root / name for name in CAVEMAN_KNOWN_FAMILY_SHA256[CAVEMAN_PINNED_REF]),
-    ]
+    retired = [skills_root / name for name in published_retired_skill_fingerprints()]
     for target in targets:
         physical = target.resolve()
-        if any(paths_overlap(entry, path) for entry in family for path in (target, physical)):
-            raise RuntimeError(f"Onboard target overlaps the Caveman Skill family: {target}. Select disjoint paths.")
+        if any(paths_overlap(entry, path) for entry in retired for path in (target, physical)):
+            raise RuntimeError(f"Onboard target overlaps a retired Skill: {target}. Select a disjoint path.")
 
 
 # Advertise the current mutation guards to the root installers, not to old plans.
@@ -8151,7 +7359,7 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
             return 0
 
         skills_root = scoped_skills_root(args)
-        _check_installer_caveman_overlap(skills_root, [
+        _require_retired_skill_paths_disjoint(skills_root, [
             op.target for op in operations if not op.same_location
         ])
         failures = external_migration_identity_failures(build_external_migration_plan(args))
@@ -8211,70 +7419,6 @@ def installer_omp_setup(menu_target: str, argv: list[str]) -> int:
             return 2
         print(f"omp-rules:{approved.token()}")
     return code
-
-
-def installer_omp_caveman(menu_target: str, argv: list[str]) -> int:
-    """Continue the same first-run scope after the separately confirmed MCP decision."""
-    from onboard_contracts import ContractError
-    from sbtd_installer_omp import RulesMirrorPlan, RulesScopeChanged
-    from sbtd_onboard_retirement import require_setup_observation_domains_clear
-
-    action, token, *options = argv
-    args = build_parser().parse_args([action, *options])
-    skills_root = scoped_skills_root(args)
-    try:
-        approved = RulesMirrorPlan.from_token(token)
-        if args.platform != "oh-my-pi" or action not in {"init", "reset"} or not args.yes:
-            raise RulesScopeChanged
-        if approved.target != str(Path(menu_target).absolute()):
-            raise RulesScopeChanged
-        approved.require_scope(action, _installer_global_agents(build_operations(action, args)), skills_root)
-        bound = approved.covers_setup_target(skills_root)
-        if bound:
-            approved.require_skills_root(skills_root)
-    except (ContractError, OSError, RuntimeError, TypeError, ValueError) as error:
-        print(f"OMP optional Caveman setup: {error}. No Caveman changes were started.", file=sys.stderr)
-        return 2
-
-    args.agent = args.platform
-    # Keep the same selection throughout the optional action, including the
-    # path resolver run by install-caveman itself.
-    args.global_skills_dir = str(skills_root)
-    if not bound:
-        return install_caveman(args)
-    projects = list(map(str, resolve_project_roots(args)))
-    home = user_home()
-
-    def publish(sources: list[Path]) -> None:
-        expected: dict[str, _CavemanEntry] = {}
-
-        def prepare(directory: Path) -> None:
-            for source in sources:
-                staged = directory / source.name
-                copy_caveman_entry(source, staged)
-                expected[source.name] = _caveman_entry_state(staged)
-            verify_family(directory)
-            approved.require_skills_root(skills_root)
-            if classify_caveman_state(skills_root) != "missing":
-                raise _ResetSkillStateChanged("First-run Caveman approval cannot replace a Skill.")
-
-        def authorize(target: Path) -> None:
-            try:
-                require_setup_observation_domains_clear(target, args=args, projects=projects, home=home, environ=os.environ)
-            except ContractError as error:
-                raise _ResetSkillStateChanged(error.message) from error
-
-        def verify(target: Path) -> None:
-            _require_caveman_entry_state(target, expected[target.name])
-
-        def verify_family(directory: Path) -> None:
-            if classify_caveman_state(directory) != "current":
-                raise _ResetSkillStateChanged("Caveman workflow Skill payload did not verify")
-
-        approved.publish_optional_skills(skills_root, [source.name for source in sources], prepare,
-                                         authorize, verify, verify_family)
-
-    return install_caveman(args, first_run=publish)
 
 
 def _installer_mirror_target(physical_target: Path) -> Path | None:
@@ -8355,7 +7499,7 @@ def _installer_mcp_preflight(
         return 2
     skills_root = scoped_skills_root(args)
     try:
-        _check_installer_caveman_overlap(skills_root, [target, physical_target])
+        _require_retired_skill_paths_disjoint(skills_root, [target, physical_target])
     except (ContractError, OSError, RuntimeError, ValueError) as error:
         print(f"{error} No configuration was written.", file=sys.stderr)
         return 2
@@ -8404,7 +7548,7 @@ def _installer_mcp_preflight(
         return 2
     directory_effects = _setup_directory_effects(
         skills_root, operations, build_bundled_skill_migration_plan(action, args),
-        build_external_migration_plan(args), caveman_maintenance_plan(skills_root),
+        build_external_migration_plan(args),
         overwrite=action == "reset",
     )
     if action == "init" or mirror is not None:
@@ -8418,7 +7562,7 @@ def _installer_mcp_preflight(
     if mirror is not None:
         rules = mirror.target
         try:
-            _check_installer_caveman_overlap(skills_root, [rules])
+            _require_retired_skill_paths_disjoint(skills_root, [rules])
             selected_rules = (root / "AGENTS.md" for root in resolve_project_roots(args))
             for path in (*directory_effects, *writes, *selected_rules):
                 if paths_overlap(rules, path) or paths_overlap(rules, path.resolve()):
@@ -8621,8 +7765,6 @@ def run(mode: str, args: argparse.Namespace) -> int:
         return install_agent_cli(args)
     if mode == "install-rtk":
         return install_rtk(args)
-    if mode == "install-caveman":
-        return install_caveman(args)
     if mode == "install-java":
         return install_java(args)
     if mode == "install-maestro":
@@ -8701,6 +7843,10 @@ def _run_setup(
         global_skills_dir_source,
         build_sbtd_project_setup(mode, args),
     )
+    if mode in {"plan", "init", "reset"}:
+        plan_payload["retiredSkills"] = retired_skills_report(
+            resolve_global_skills_dir(args.global_skills_dir, follow_links=False)[0]
+        )
     if mode == "plan":
         plan_payload["plannedAction"] = planned_action
     retirement = execution = None
@@ -8711,12 +7857,10 @@ def _run_setup(
         getattr(args, name, None) for name in ("retirement_binding", "retirement_domain", "confirm_retirement")
     )
     ordinary_init = planned_action == "init" and not bound_init
-    caveman_plan = cast(dict[str, object], plan_payload.get("cavemanMaintenance", {}))
-    caveman_refusal: dict[str, object] | None = None
     directory_effects = (
         _setup_directory_effects(
             global_skills_dir, operations, bundled_migration_plan, external_migration_plan,
-            None if ordinary_init else caveman_plan, overwrite=planned_action == "reset",
+            overwrite=planned_action == "reset",
         ) if planned_action in {"init", "reset"} else {}
     )
     if planned_action in {"init", "reset"}:
@@ -8780,6 +7924,15 @@ def _run_setup(
         return None
 
     preflight_error = project_agents_error() if mode != "reset" else None
+    if planned_action in {"init", "reset"}:
+        try:
+            _require_retired_skill_paths_disjoint(
+                global_skills_dir, [op.target for op in operations if not op.same_location]
+            )
+        except (OSError, RuntimeError) as error:
+            preflight_error = str(error)
+            plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": preflight_error}
+            print(preflight_error, file=sys.stderr)
     if planned_action in {"init", "init-projects"}:
         from onboard_contracts import ContractError
         from sbtd_launcher_retirement import live_launchers, require_launcher_retirements
@@ -8829,15 +7982,6 @@ def _run_setup(
                 preflight_error = str(exc)
                 plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": preflight_error}
                 print(preflight_error, file=sys.stderr)
-            if ordinary_init and preflight_error is None:
-                try:
-                    for target in _caveman_directory_effects(global_skills_dir, caveman_plan):
-                        reset.require_clear(target)
-                except (_ResetSkillStateChanged, OSError) as exc:
-                    caveman_refusal = {
-                        **caveman_plan, "plannedAction": "blocked", "status": "failed", "error": str(exc),
-                    }
-                    plan_payload["cavemanMaintenance"] = caveman_refusal
     if mode in {"init", "reset"}:
         plan_payload["requiredExternalInstall"] = None
     plan_json_emitted = False
@@ -9184,38 +8328,6 @@ def _run_setup(
         emit_plan_json()
         return 4
 
-    caveman_maintenance: dict[str, object] = {
-        "status": "skipped",
-        "scope": "workflow-skill-payload-only",
-    }
-    if caveman_refusal is not None:
-        caveman_maintenance = caveman_refusal
-    elif omp_skills:
-        # There was no Caveman family in the approved tree. A newly arrived
-        # family is not authorized for maintenance by this first-run setup.
-        caveman_maintenance = {**caveman_plan, "status": "skipped"}
-    elif mode in {"init", "reset"}:
-        try:
-            caveman_maintenance = maintain_caveman_payload(global_skills_dir, reset=reset)
-        except Exception as exc:  # noqa: BLE001 - optional payload maintenance must not abort init/reset.
-            caveman_maintenance = {
-                "state": "abnormal",
-                "plannedAction": "repair",
-                "pinnedRef": CAVEMAN_PINNED_REF,
-                "pinnedRevision": CAVEMAN_PINNED_REVISION,
-                "scope": "workflow-skill-payload-only",
-                "status": "failed",
-                "error": str(exc),
-            }
-    if mode in {"init", "reset"} and not args.json:
-        print("\nCaveman maintenance:")
-        print(
-            f"- state: {caveman_maintenance['state']}, "
-            f"action: {caveman_maintenance['plannedAction']}, "
-            f"status: {caveman_maintenance['status']}"
-        )
-        print_caveman_maintenance_details(caveman_maintenance)
-
     sbtd_report = build_sbtd_project_setup(mode, args)
     language_tooling = run_language_tooling_step(mode, args)
     if language_tooling is not None:
@@ -9236,7 +8348,6 @@ def _run_setup(
                     **plan_payload,
                     "backups": backup_rows(),
                     "sbtdProjectSetup": sbtd_report,
-                    "cavemanMaintenance": caveman_maintenance,
                     "unverifiedChecks": list(UNVERIFIED_CHECKS),
                 },
                 indent=2,
@@ -9414,6 +8525,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Full 40-character lowercase upstream commit SHA to promote.",
     )
     promote.add_argument(
+        "--upstream-base-tag",
+        help="Reference upstream tag (not the revision pin); defaults to the existing tag.",
+    )
+    promote.add_argument(
         "--stable-set",
         required=True,
         help="New Onboard stable set identifier, for example 2026-07-11.2.",
@@ -9491,25 +8606,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile", help="Shell profile file to update with ~/.local/bin PATH."
     )
     rtk.add_argument(
-        "--json", action="store_true", help="Print machine-readable results."
-    )
-
-    caveman = subparsers.add_parser("install-caveman")
-    caveman.add_argument(
-        "--agent",
-        default="codex",
-        help="Retained for compatibility; the official caveman installer selects the platform-specific install path.",
-    )
-    caveman.add_argument(
-        "--global-skills-dir",
-        help="Override global skills directory used for post-install verification.",
-    )
-    caveman.add_argument(
-        "--yes",
-        action="store_true",
-        help="Install the caveman Codex skill after user confirmation.",
-    )
-    caveman.add_argument(
         "--json", action="store_true", help="Print machine-readable results."
     )
 

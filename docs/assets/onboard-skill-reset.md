@@ -101,7 +101,8 @@ flowchart TD
 | Agent CLI / npm | 缺失 Agent 按既有授权修复 | 已验证则不重装，不自动升级 |
 | 受管宿主条目 | 不因 reset 预览而删除 | 已证明的退役还须已显示 digest、`--confirm-retirement`、`--yes` 和已有私有 `--retirement-backup-root`；`--no-mcp` 只跳过安装器通用 MCP 菜单，不转发给 Onboard |
 | 历史项目目录 | 不构建、不删除 | 目录存在不证明宿主已接线 |
-| 19 个 required external Skills | 从 stable 事务安装；官方 Ponytail plugin 启用时阻断 | **强制覆盖** 为当前 stable 快照 |
+| 15 个 required external Skills | 从 stable 事务安装；官方 Ponytail plugin 启用时阻断 | **强制覆盖** 为当前 stable 快照 |
+| 退役 Skill 目录 | 不安装 | 只读报告；移除另走已确认的 `cleanup-legacy` |
 | bundled Skills | 复制 | **无备份覆盖** 为当前 Onboard 模板 |
 | 全局 `AGENTS.md` | 复制 Codex 目标；omp 侧 `PI_CODING_AGENT_DIR` 非空时写 `<变量目录>/AGENTS.md`（相对值——含开头的 `~`——按进程当前目录解析，`~/x` 会在当前目录建名为 `~` 的目录；目录缺失时创建）；命名 profile（`OMP_PROFILE` 优先于 `PI_PROFILE`）生效时写 `profiles/<名>/agent/AGENTS.md` 并忽略该变量；否则在 `~/.omp` 已存在时另写 `~/.omp/agent/AGENTS.md`（`PI_CONFIG_DIR` 指定替换 `.omp` 的 home 下子目录名，绝对值也拼到 home 下） | **备份后覆盖**；未设变量且无命名 profile 时不创建缺失的 `~/.omp` |
 | 项目 `AGENTS.md` | 仅 Q4 同意时复制 | 计划确认仅退役受管围栏时保留其余正文，不覆盖模板；其他获准的整文件安装才备份后覆盖 |

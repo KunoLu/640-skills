@@ -25,9 +25,9 @@ SKILL_DIR = ROOT / "sbtd-workflow-onboard"
 STABLE_ROOT = SKILL_DIR / "assets" / "external-skills" / "stable"
 TEMPLATES_DIR = SKILL_DIR / "templates"
 
-PONYTAIL_SKILLS = ("ponytail", "ponytail-review", "ponytail-audit", "ponytail-debt")
+PONYTAIL_SKILLS = ("ponytail-audit",)
 PONYTAIL_REPO = "https://github.com/DietrichGebert/ponytail.git"
-PONYTAIL_REVISION = "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846"
+PONYTAIL_REVISION = "14f133a35df6c6e629faaec19135c0aa79d05665"
 PONYTAIL_STABLE_SET = "2026-08-27.1"
 
 
@@ -50,17 +50,19 @@ class PonytailModuleTests(unittest.TestCase):
 
 
 class PonytailCatalogTests(PonytailModuleTests):
-    def test_catalog_registers_four_required_ponytail_external_skills(self) -> None:
+    def test_catalog_registers_ponytail_audit_as_the_only_ponytail_skill(self) -> None:
         onboard = self.load_onboard_module()
 
         catalog = json.loads((SKILL_DIR / "catalog.json").read_text(encoding="utf-8"))
         catalog_external = sum(
             1 for entry in catalog["entries"] if entry["kind"] == "external-skill"
         )
-        # Literal baseline (18 legacy externals + i-have-adhd): comparing the two
-        # derived counts alone would be tautological and miss a dropped Skill.
-        self.assertEqual(catalog_external, 19)
-        self.assertEqual(len(onboard.EXTERNAL_SKILL_SOURCES), 19)
+        self.assertEqual(catalog_external, 15)
+        self.assertEqual(len(onboard.EXTERNAL_SKILL_SOURCES), 15)
+        self.assertEqual(
+            {name for name in onboard.EXTERNAL_SKILL_SOURCES if name.startswith("ponytail")},
+            set(PONYTAIL_SKILLS),
+        )
         self.assertIn("i-have-adhd", onboard.EXTERNAL_SKILL_SOURCES)
         for name in PONYTAIL_SKILLS:
             source = onboard.EXTERNAL_SKILL_SOURCES[name]
@@ -77,8 +79,8 @@ class PonytailCatalogTests(PonytailModuleTests):
             (STABLE_ROOT / "MANIFEST.json").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["stableSet"], "2026-11-11.1")
-        self.assertEqual(manifest["promotedAt"], "2026-11-12")
+        self.assertEqual(manifest["stableSet"], "2026-12-11.1")
+        self.assertEqual(manifest["promotedAt"], "2026-12-11")
         repository = manifest["repositories"]["ponytail"]
         self.assertEqual(repository["url"], PONYTAIL_REPO)
         self.assertEqual(repository["revision"], PONYTAIL_REVISION)
@@ -155,9 +157,10 @@ class PonytailPromotionSeamTests(PonytailModuleTests):
         for name in PONYTAIL_SKILLS:
             skill_dir = repo / "skills" / name
             skill_dir.mkdir(parents=True, exist_ok=True)
-            (skill_dir / "SKILL.md").write_text(
-                f"---\nname: {name}\ndescription: fixture\n---\n\nfixture\n",
-                encoding="utf-8",
+            overlays = json.loads((STABLE_ROOT / "OVERLAYS.json").read_bytes())
+            before = overlays[f"{name}.v1"]["files"]["SKILL.md"][0]["before"]
+            (skill_dir / "SKILL.md").write_bytes(
+                f"---\nname: {name}\n{before}---\n\nfixture\n".encode()
             )
         (repo / "LICENSE").write_text("MIT License fixture\n", encoding="utf-8")
         return repo
@@ -174,6 +177,7 @@ class PonytailPromotionSeamTests(PonytailModuleTests):
             "repository": "ponytail",
             "repo": PONYTAIL_REPO,
             "revision": PONYTAIL_REVISION,
+            "upstream_base_tag": "v5.3.3",
             "stable_set": PONYTAIL_STABLE_SET,
             "license": "MIT",
             "license_files": ["LICENSE=licenses/ponytail-LICENSE"],
@@ -224,6 +228,7 @@ class PonytailPromotionSeamTests(PonytailModuleTests):
         repository = manifest["repositories"]["ponytail"]
         self.assertEqual(repository["url"], PONYTAIL_REPO)
         self.assertEqual(repository["revision"], PONYTAIL_REVISION)
+        self.assertEqual(repository["upstreamBaseTag"], "v5.3.3")
         self.assertEqual(repository["license"], "MIT")
         self.assertEqual(
             repository["licenseFiles"],
@@ -238,7 +243,9 @@ class PonytailPromotionSeamTests(PonytailModuleTests):
             entry = manifest["skills"][name]
             self.assertEqual(entry["sourceSubpath"], f"skills/{name}")
             self.assertEqual(entry["stablePath"], f"skills/{name}")
-            self.assertTrue((stable_root / "skills" / name / "SKILL.md").is_file())
+            published = (stable_root / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("Manual-only (/ponytail-audit or $ponytail-audit). Never auto-invoke.", published)
+            self.assertNotEqual(entry["upstreamTreeSha256"], entry["treeSha256"])
         self.assertTrue((stable_root / "licenses" / "ponytail-LICENSE").is_file())
         notice_text = (stable_root / "THIRD_PARTY_NOTICES.md").read_text(
             encoding="utf-8"
@@ -267,27 +274,17 @@ class PonytailPromotionSeamTests(PonytailModuleTests):
             "sourceSubpath": "skills/engineering/tdd",
             "stablePath": "skills/stale-retired-skill",
             "treeSha256": "0" * 64,
+            "upstreamTreeSha256": "0" * 64,
+            "overlayId": None,
         }
         manifest_path.write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        fake_repo = self.root / "promotion-repo"
-        shutil.copytree(
-            STABLE_ROOT / "skills" / "ui-ux-pro-max",
-            fake_repo / ".claude" / "skills" / "ui-ux-pro-max",
-        )
-        shutil.copy2(
-            STABLE_ROOT / "licenses" / "ui-ux-pro-max-skill-LICENSE",
-            fake_repo / "LICENSE",
-        )
-
-        def fake_clone(_url, _revision, destination):
-            shutil.copytree(fake_repo, destination, dirs_exist_ok=True)
-            return True, ""
+        fake_repo = self.write_fake_ponytail_repo()
 
         args = self.promotion_args(
-            repository="ui-ux-pro-max-skill",
+            repository="ponytail",
             repo=None,
             license=None,
             license_files=None,
@@ -298,7 +295,7 @@ class PonytailPromotionSeamTests(PonytailModuleTests):
             mock.patch.object(onboard, "EXTERNAL_STABLE_ROOT", stable_root),
             mock.patch.object(onboard, "EXTERNAL_STABLE_MANIFEST", manifest_path),
             mock.patch.object(
-                onboard, "clone_repo_at_revision", side_effect=fake_clone
+                onboard, "clone_repo_at_revision", side_effect=self.fake_clone(fake_repo)
             ),
             contextlib.redirect_stdout(stdout),
         ):
@@ -743,7 +740,7 @@ class PonytailProviderTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def test_check_reports_partial_skill_state(self) -> None:
+    def test_check_does_not_count_retired_skills_towards_missing_audit(self) -> None:
         self.write_fake_plugin_cli("codex", "[]")
         self.write_fake_plugin_cli("omp", "[]")
         self.write_valid_ponytail_skill("ponytail")
@@ -753,13 +750,19 @@ class PonytailProviderTests(unittest.TestCase):
 
         self.assertEqual(returncode, 0)
         provider = payload["ponytailProvider"]
-        self.assertEqual(provider["skillStatus"], "partial")
-        self.assertEqual(provider["nextStep"], "repair-required")
+        self.assertEqual(provider["skillStatus"], "missing")
+        self.assertEqual(provider["nextStep"], "install-required")
+        retired = payload["retiredSkills"]
+        self.assertEqual(retired["outsideClosedSet"], "not-inspected")
+        self.assertEqual({row["name"] for row in retired["blocked"]}, {"ponytail", "ponytail-review"})
+        for row in retired["blocked"]:
+            self.assertIn("fingerprint", row["reason"])
+            self.assertTrue((Path(row["path"]) / "SKILL.md").is_file())
 
     def test_check_reports_invalid_skill_state(self) -> None:
         self.write_fake_plugin_cli("codex", "[]")
         self.write_fake_plugin_cli("omp", "[]")
-        broken = self.skills_dir / "ponytail"
+        broken = self.skills_dir / "ponytail-audit"
         broken.mkdir(parents=True)
         (broken / "SKILL.md").write_text("garbage\n", encoding="utf-8")
 
@@ -774,7 +777,7 @@ class PonytailProviderTests(unittest.TestCase):
         self.write_fake_plugin_cli("codex", "[]")
         self.write_fake_plugin_cli("omp", "[]")
         self.skills_dir.mkdir(parents=True, exist_ok=True)
-        (self.skills_dir / "ponytail").symlink_to(self.skills_dir / "missing-target")
+        (self.skills_dir / "ponytail-audit").symlink_to(self.skills_dir / "missing-target")
 
         returncode, payload = self.run_check()
 

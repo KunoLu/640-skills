@@ -4708,3 +4708,123 @@ def write_json_response(value: Any, stream: Any = None) -> str:
     out = sys.stdout if stream is None else stream
     out.write(text + "\n")
     return text
+
+
+_CATALOG_ENTRY_REQUIRED = frozenset({"id", "kind", "source", "targetRole"})
+_CATALOG_ENTRY_OPTIONAL = frozenset({"manualOnly", "installScope"})
+_CATALOG_INSTALL_SCOPES = frozenset({"workspace", "user-global"})
+_CATALOG_ID = re.compile(r"(agent|project|skill|omp-command):[a-z0-9][a-z0-9-]*")
+_CATALOG_ABS_PREFIX = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/])")
+_CATALOG_PARENT_SEGMENT = re.compile(r"(^|[\\/])\.\.([\\/]|$)")
+_CATALOG_REPOSITORY_URL = re.compile(r"https://[^/?#\s]+/(?:[^/?#\s]+/)*[^/?#\s]+/?")
+_CATALOG_KIND_CONTRACTS: dict[str, tuple[str, frozenset[str]]] = {
+    "agent-template": (
+        "agent:",
+        frozenset({"codex-global-agents", "project-agents"}),
+    ),
+    "project-template": ("project:", frozenset({"project-gitignore"})),
+    "bundled-skill": (
+        "skill:",
+        frozenset({"skill", "skill:sbtd-workflow-onboard"}),
+    ),
+    "external-skill": ("skill:", frozenset({"external-skill"})),
+    "omp-command": ("omp-command:", frozenset({"omp-command"})),
+}
+
+
+def _catalog_relative_path_error(value: object, field: str) -> str | None:
+    if not isinstance(value, str) or not value:
+        return f"{field} must be a non-empty relative path"
+    if (
+        Path(value).is_absolute()
+        or _CATALOG_ABS_PREFIX.match(value) is not None
+        or _CATALOG_PARENT_SEGMENT.search(value) is not None
+    ):
+        return f"{field} must be a relative path contained by its root: {value}"
+    return None
+
+
+def _catalog_external_source_error(value: object, entry_id: str) -> str | None:
+    if not isinstance(value, dict) or set(value) != {"repo", "subpath", "aliases"}:
+        return f"SBTD Onboard external source is invalid for {entry_id}"
+    repo = value.get("repo")
+    if not isinstance(repo, str) or _CATALOG_REPOSITORY_URL.fullmatch(repo) is None:
+        return (
+            "SBTD Onboard external source repo must be a valid HTTPS "
+            f"repository URL for {entry_id}"
+        )
+    subpath_error = _catalog_relative_path_error(
+        value.get("subpath"), f"SBTD Onboard external source subpath for {entry_id}"
+    )
+    if subpath_error is not None:
+        return subpath_error
+    aliases = value.get("aliases")
+    if (
+        not isinstance(aliases, list)
+        or not aliases
+        or any(not isinstance(alias, str) or not alias for alias in aliases)
+    ):
+        return f"SBTD Onboard external source is invalid for {entry_id}"
+    if len(aliases) != len(set(aliases)):
+        return f"SBTD Onboard external source is invalid for {entry_id}"
+    return None
+
+
+def catalog_entry_error(entry: Mapping[str, Any]) -> str | None:
+    """Lexical catalog-entry diagnostic, or None when the entry is valid.
+
+    No filesystem or install check. Duplicate ids across entries are the
+    caller's job. ``installScope`` membership is tested only for ``str`` so a
+    list or dict does not raise. Returned text keeps the onboard diagnostic
+    families: ``relative path``, ``valid HTTPS repository URL``,
+    ``does not match kind``, and ``target role``.
+    """
+    if not isinstance(entry, Mapping):
+        return "SBTD Onboard catalog entries must be objects"
+    keys = set(entry)
+    if (
+        not _CATALOG_ENTRY_REQUIRED
+        <= keys
+        <= _CATALOG_ENTRY_REQUIRED | _CATALOG_ENTRY_OPTIONAL
+    ):
+        return "SBTD Onboard catalog entries have invalid fields"
+    entry_id = entry["id"]
+    kind = entry["kind"]
+    if not isinstance(entry_id, str) or _CATALOG_ID.fullmatch(entry_id) is None:
+        return f"SBTD Onboard catalog entry id is invalid: {entry_id}"
+    if not isinstance(kind, str):
+        return f"SBTD Onboard catalog kind is invalid for {entry_id}"
+    contract = _CATALOG_KIND_CONTRACTS.get(kind)
+    if contract is None:
+        return f"SBTD Onboard catalog kind is invalid for {entry_id}"
+    prefix, roles = contract
+    if not entry_id.startswith(prefix):
+        return f"SBTD Onboard catalog id does not match kind {kind}: {entry_id}"
+    target_role = entry["targetRole"]
+    if not isinstance(target_role, str) or target_role not in roles:
+        return (
+            f"SBTD Onboard catalog target role is invalid for {entry_id}: {target_role}"
+        )
+    source = entry["source"]
+    if kind == "external-skill":
+        source_error = _catalog_external_source_error(source, entry_id)
+        if source_error is not None:
+            return source_error
+    else:
+        path_error = _catalog_relative_path_error(
+            source, f"SBTD Onboard catalog source for {entry_id}"
+        )
+        if path_error is not None:
+            return path_error
+    if "manualOnly" in entry and type(entry["manualOnly"]) is not bool:
+        return "SBTD Onboard catalog entries have invalid fields"
+    if "installScope" in entry:
+        scope = entry["installScope"]
+        if not isinstance(scope, str) or scope not in _CATALOG_INSTALL_SCOPES:
+            return "SBTD Onboard catalog entries have invalid fields"
+    return None
+
+
+def catalog_entry_fields_valid(entry: Mapping[str, Any]) -> bool:
+    """True when ``catalog_entry_error(entry)`` is None."""
+    return catalog_entry_error(entry) is None

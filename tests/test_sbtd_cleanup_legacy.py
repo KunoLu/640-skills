@@ -345,6 +345,206 @@ class CleanupLegacyFixture:
         case.assertEqual(snapshot(self.base), before)
 
 
+class PublishedSkillRetirementTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = retirement_fixture_root(Path(temporary.name))
+        self.home = self.root / "home"
+        self.skills = self.home / "skills"
+        self.skills.mkdir(parents=True)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.vault = require_private_directory(self.root / "vault", create=True)
+        self.environ = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+
+    def materialize(self, name, *, notices=False):
+        fixture = Path(__file__).parent / "fixtures" / "retired-skill-trees" / name
+        target = self.skills / name
+        shutil.copytree(fixture, target)
+        if notices:
+            source = (
+                SCRIPTS.parent
+                / "assets/external-skills/stable/licenses/ponytail-LICENSE"
+            )
+            (target / "SBTD-NOTICES").mkdir()
+            shutil.copyfile(source, target / "SBTD-NOTICES/ponytail-LICENSE")
+        return target
+
+    def plan(self, root=None):
+        return plan_cleanup_legacy(
+            [self.project],
+            self.vault,
+            skills_root=root or self.skills,
+            environ=self.environ,
+        )
+
+    def apply(self, plan, confirmation):
+        return apply_cleanup_legacy(
+            Path(plan["cleanup_legacy"]["plan_path"]),
+            confirm_cleanup=confirmation,
+            environ=self.environ,
+        )
+
+    def test_published_members_are_backed_up_after_confirmation_and_restore_exactly(
+        self,
+    ):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+
+        targets = [
+            self.materialize("ponytail-debt", notices=True),
+            self.materialize("caveman-evidence-review"),
+        ]
+        expected = {str(path): snapshot(path) for path in targets}
+        neighbors = ("megacave", "ultracave", "caveman-user-owned", "unknown-skill")
+        for name in neighbors:
+            neighbor = self.skills / name
+            neighbor.mkdir()
+            (neighbor / "SKILL.md").write_text(f"---\nname: {name}\n---\nLocal\n")
+        before = snapshot(self.skills)
+        planned, code = self.plan()
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        self.assertEqual(planned["outsideClosedSet"], "not-inspected")
+        self.assertEqual(snapshot(self.skills), before)
+        rows = planned["cleanup_legacy"]["plan"]["payload"]["shared"]["skills"][
+            "candidates"
+        ]
+        self.assertEqual({row["path"] for row in rows}, set(expected))
+        self.assertEqual(self.apply(planned, None)[1], 2)
+        self.assertEqual(snapshot(self.skills), before)
+        removed, code = self.apply(planned, planned["plan_id"])
+        self.assertEqual((code, removed["status"]), (0, "cleaned"), removed)
+        receipt = removed["cleanup_legacy"]
+        self.assertTrue(Path(receipt["receipt_path"]).is_file())
+        for row in receipt["receipt"]["payload"]["results"]:
+            backup = Path(row["backup_ref"]["path"])
+            self.assertTrue(backup.is_relative_to(self.vault))
+            self.assertEqual(snapshot(backup), expected[row["path"]])
+            self.assertFalse(Path(row["path"]).exists())
+        self.assertEqual({path.name for path in self.skills.iterdir()}, set(neighbors))
+        restored, code = rollback_cleanup_legacy(
+            Path(planned["cleanup_legacy"]["plan_path"]),
+            confirm_cleanup=planned["plan_id"],
+            cleanup_receipt_path=Path(receipt["receipt_path"]),
+            environ=self.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(snapshot(self.skills), before)
+
+    def test_same_name_user_install_and_edited_published_tree_are_blocked(self):
+        custom = self.skills / "ponytail"
+        custom.mkdir()
+        (custom / "SKILL.md").write_text("---\nname: ponytail\n---\nMy instructions\n")
+        edited = self.materialize("ponytail-debt", notices=True)
+        (edited / "SBTD-NOTICES/ponytail-LICENSE").write_bytes(b"edited")
+        before = snapshot(self.skills)
+        planned, code = self.plan()
+        self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+        blocked = planned["cleanup_legacy"]["plan"]["payload"]["shared"]["skills"][
+            "blocked"
+        ]
+        self.assertEqual(
+            {row["name"] for row in blocked}, {"ponytail", "ponytail-debt"}
+        )
+        for row in blocked:
+            self.assertIn("fingerprint", row["reason"])
+        self.assertEqual(self.apply(planned, planned["plan_id"])[1], 2)
+        self.assertEqual(snapshot(self.skills), before)
+
+    def test_post_preview_drift_blocks_withdrawal(self):
+        target = self.materialize("ponytail-debt")
+        planned, code = self.plan()
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        (target / "mine.txt").write_bytes(b"arrived after preview")
+        before = snapshot(self.skills)
+        result, code = self.apply(planned, planned["plan_id"])
+        self.assertEqual((code, result["status"]), (2, "blocked"), result)
+        self.assertEqual(snapshot(self.skills), before)
+
+    def test_extra_empty_directory_is_not_a_published_tree(self):
+        from sbtd_retirement import inspect_retired_skills
+
+        target = self.materialize("ponytail-debt")
+        (target / "mine").mkdir()
+        report = inspect_retired_skills(self.skills)
+        self.assertFalse(report["candidates"])
+        self.assertEqual([row["path"] for row in report["blocked"]], [str(target)])
+        self.assertIn("empty directory", report["blocked"][0]["reason"])
+        self.assertTrue((target / "mine").is_dir())
+
+    def test_install_caveman_is_no_longer_a_cli_command(self):
+        before = snapshot(self.skills)
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS / "onboard.py"),
+                "install-caveman",
+                "--yes",
+            ],
+            env={**os.environ, **self.environ, "AGENT_SKILLS_DIR": str(self.skills)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(process.returncode, 2)
+        self.assertIn(
+            "invalid arguments; use --help for supported syntax", process.stderr
+        )
+        self.assertNotIn("install-caveman", process.stderr)
+        self.assertIn("install-rtk", process.stderr)
+        self.assertEqual(snapshot(self.skills), before)
+
+    @unittest.skipUnless(os.name == "posix", "symlink fixture")
+    def test_target_nested_and_parent_symlinks_stay_untouched(self):
+        target = self.materialize("ponytail-debt")
+        (target / "nested").mkdir()
+        link = target / "nested" / "redirect"
+        link.symlink_to(self.project)
+        linked_target = self.skills / "ponytail"
+        linked_target.symlink_to(self.project)
+        planned, code = self.plan()
+        self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+        blocked = planned["cleanup_legacy"]["plan"]["payload"]["shared"]["skills"][
+            "blocked"
+        ]
+        self.assertEqual(
+            {row["name"] for row in blocked}, {"ponytail", "ponytail-debt"}
+        )
+        for row in blocked:
+            self.assertIn("link", row["reason"])
+        self.assertEqual(self.apply(planned, planned["plan_id"])[1], 2)
+        parent_link = self.root / "linked-home"
+        parent_link.symlink_to(self.home)
+        env = dict(os.environ, **self.environ)
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS / "onboard.py"),
+                "cleanup-legacy",
+                "--phase",
+                "plan",
+                "--projects-root",
+                str(self.project),
+                "--backup-root",
+                str(self.vault),
+                "--global-skills-dir",
+                str(parent_link / "skills"),
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIn("without links", json.loads(process.stdout)["reason"])
+        for entry in (link, linked_target, parent_link):
+            self.assertTrue(entry.is_symlink())
+        self.assertTrue((target / "SKILL.md").is_file())
+
+
 class CleanupLegacyTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

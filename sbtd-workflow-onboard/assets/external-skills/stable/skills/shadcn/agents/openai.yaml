@@ -1,0 +1,5 @@
+interface:
+  display_name: "shadcn/ui"
+  short_description: "Manage shadcn components and presets"
+policy:
+  allow_implicit_invocation: true

@@ -119,6 +119,7 @@ def run_upgrade(args: Any) -> int:
             ("scope", "backup_root", "output", "plan", "receipt",
              "host", "skill_path", "target_path", "link_authorization"),
         )
+        from sbtd_onboard_retirement import retired_skills_report
         from sbtd_upgrade import (
             apply_upgrade,
             plan_upgrade,
@@ -132,6 +133,7 @@ def run_upgrade(args: Any) -> int:
             plan = plan_upgrade(scope, _input_path(args.backup_root))
             output = _save(plan, args.output)
             result = {"mode": "upgrade", "phase": "plan", "plan": plan, "plan_path": output}
+            result["retiredSkills"] = retired_skills_report(*map(Path, plan["payload"]["scope"]["skills_roots"]))
             status = plan["payload"].get("status", "planned")
             return _emit(args, result, 2 if status == "blocked" else 0)
         plan = _load(args.plan)
@@ -164,6 +166,7 @@ def run_upgrade(args: Any) -> int:
                 plan, receipt=receipt, probe=args.probe,
                 link_authorizations=link_authorizations,
             )
+            result["retiredSkills"] = retired_skills_report(*map(Path, plan["payload"]["scope"]["skills_roots"]))
         status = result.get("status", result.get("payload", {}).get("status"))
         code = 3 if status in {"failed", "partial"} else 0 if status in {"complete", "aligned"} else 2
         return _emit(args, result, code)

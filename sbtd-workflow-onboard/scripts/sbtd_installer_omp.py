@@ -234,45 +234,6 @@ class RulesMirrorPlan:
                 raise RulesScopeChanged(published=True) from error
             raise
 
-    def publish_optional_skills(
-        self, root: Path, names: Sequence[str], prepare: Callable[[Path], None],
-        authorize: Callable[[Path], None], verify: Callable[[Path], None], verify_family: Callable[[Path], None],
-    ) -> None:
-        """Only create missing Skill names in the original first-run Skills root."""
-        self.require_skills_root(root)
-        assert self.skills_identities is not None
-        with ExitStack() as stack:
-            descriptors, _ = _pin_parent(root / names[0], self.skills_identities, stack)
-            parent = descriptors[-1]
-            anchor = root if os.name == "nt" else self._setup_root.parent
-            workspace = _setup_workspace(anchor, descriptors[len(anchor.parts) - 1], stack)
-            prepare(workspace.path)
-            published: dict[Path, list[int]] = {}
-            try:
-                for name in names:
-                    target = root / name
-                    authorize(target)
-                    self.require_skills_root(root)
-                    workspace.require_current()
-                    published[target] = workspace.publish(workspace.path / name, target, parent, directory=True)
-                    self.require_skills_root(root)
-                    verify(target)
-                verify_family(root)
-                self.require_skills_root(root)
-            except (ContractError, OSError, RuntimeError, ValueError) as error:
-                try:
-                    for target, identity in reversed(published.items()):
-                        self.require_skills_root(root)
-                        verify(target)
-                        self.require_skills_root(root)
-                        workspace.require_current()
-                        workspace.retract_directory(target, parent, identity)
-                except (ContractError, OSError, RuntimeError, ValueError) as restore_error:
-                    raise RulesScopeChanged(published=True) from restore_error
-                if isinstance(error, (DestinationChanged, FileExistsError)):
-                    raise RulesScopeChanged from error
-                raise
-
 
 def verify_file(fd: int, expected: list[int] | None) -> None:
     if _identity(os.fstat(fd), directory=False) != expected:
@@ -486,19 +447,6 @@ class _SetupWorkspace:
             raise DestinationChanged
         _rename_posix_parent(self.descriptor, parent, target.name)
         return identity
-
-    def retract_directory(self, target: Path, parent: int, identity: list[int]) -> None:
-        if os.name == "nt":
-            from sbtd_retirement_permissions import _DELETE, _file, _rename_handle
-
-            with _file(target, _DELETE, share=3, directory=True) as (handle, descriptor):
-                if _identity(os.fstat(descriptor), directory=True) != identity:
-                    raise DestinationChanged
-                _rename_handle(handle, self.path / target.name)
-        else:
-            if _identity(_entry_at(parent, target.name), directory=True) != identity:
-                raise DestinationChanged
-            _rename_posix_parent(parent, self.descriptor, target.name)
 
 
 def _setup_workspace(anchor: Path, parent: int, stack: ExitStack) -> _SetupWorkspace:

@@ -25,85 +25,113 @@
       "id": "skill:sbtd-workflow-onboard",
       "kind": "bundled-skill",
       "source": ".",
-      "targetRole": "skill:sbtd-workflow-onboard"
+      "targetRole": "skill:sbtd-workflow-onboard",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:sbtd-task",
       "kind": "bundled-skill",
       "source": "templates/skills/sbtd-task",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:project-validation",
       "kind": "bundled-skill",
       "source": "templates/skills/project-validation",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:web-ui-autotest-generator",
       "kind": "bundled-skill",
       "source": "templates/skills/web-ui-autotest-generator",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:gherkin-bdd",
       "kind": "bundled-skill",
       "source": "templates/skills/gherkin-bdd",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:knowledge-base-integration",
       "kind": "bundled-skill",
       "source": "templates/skills/knowledge-base-integration",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:maestro-mobile-e2e",
       "kind": "bundled-skill",
       "source": "templates/skills/maestro-mobile-e2e",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:lessons-record",
       "kind": "bundled-skill",
       "source": "templates/skills/lessons-record",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:book-refactoring-pass",
       "kind": "bundled-skill",
       "source": "templates/skills/book-refactoring-pass",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:book-legacy-change-safety",
       "kind": "bundled-skill",
       "source": "templates/skills/book-legacy-change-safety",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:book-ddd-distilled-modeling",
       "kind": "bundled-skill",
       "source": "templates/skills/book-ddd-distilled-modeling",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:book-ddia-data-design",
       "kind": "bundled-skill",
       "source": "templates/skills/book-ddia-data-design",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:book-release-readiness",
       "kind": "bundled-skill",
       "source": "templates/skills/book-release-readiness",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:seo-geo",
       "kind": "bundled-skill",
       "source": "templates/skills/seo-geo",
-      "targetRole": "skill"
+      "targetRole": "skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:diagnosing-bugs",
@@ -113,7 +141,9 @@
         "subpath": "skills/engineering/diagnosing-bugs",
         "aliases": ["diagnosing-bugs"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:tdd",
@@ -123,7 +153,9 @@
         "subpath": "skills/engineering/tdd",
         "aliases": ["tdd"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:grill-me",
@@ -133,7 +165,9 @@
         "subpath": "skills/productivity/grill-me",
         "aliases": ["grill-me"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:grill-with-docs",
@@ -143,7 +177,9 @@
         "subpath": "skills/engineering/grill-with-docs",
         "aliases": ["grill-with-docs"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:grilling",
@@ -153,7 +189,9 @@
         "subpath": "skills/productivity/grilling",
         "aliases": ["grilling"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:domain-modeling",
@@ -163,7 +201,9 @@
         "subpath": "skills/engineering/domain-modeling",
         "aliases": ["domain-modeling"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:codebase-design",
@@ -173,7 +213,9 @@
         "subpath": "skills/engineering/codebase-design",
         "aliases": ["codebase-design"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:handoff",
@@ -183,7 +225,9 @@
         "subpath": "skills/productivity/handoff",
         "aliases": ["handoff"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:writing-for-agents",
@@ -193,7 +237,9 @@
         "subpath": "skills/productivity/writing-for-agents",
         "aliases": ["writing-for-agents"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:to-spec",
@@ -203,7 +249,9 @@
         "subpath": "skills/engineering/to-spec",
         "aliases": ["to-spec"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:to-tickets",
@@ -213,17 +261,9 @@
         "subpath": "skills/engineering/to-tickets",
         "aliases": ["to-tickets"]
       },
-      "targetRole": "external-skill"
-    },
-    {
-      "id": "skill:ui-ux-pro-max",
-      "kind": "external-skill",
-      "source": {
-        "repo": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill.git",
-        "subpath": ".claude/skills/ui-ux-pro-max",
-        "aliases": ["ui-ux-pro-max", "ui-ux-pro-max-skill"]
-      },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:impeccable",
@@ -233,7 +273,9 @@
         "subpath": "plugin/skills/impeccable",
         "aliases": ["impeccable"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:shadcn",
@@ -243,27 +285,9 @@
         "subpath": "skills/shadcn",
         "aliases": ["shadcn"]
       },
-      "targetRole": "external-skill"
-    },
-    {
-      "id": "skill:ponytail",
-      "kind": "external-skill",
-      "source": {
-        "repo": "https://github.com/DietrichGebert/ponytail.git",
-        "subpath": "skills/ponytail",
-        "aliases": ["ponytail"]
-      },
-      "targetRole": "external-skill"
-    },
-    {
-      "id": "skill:ponytail-review",
-      "kind": "external-skill",
-      "source": {
-        "repo": "https://github.com/DietrichGebert/ponytail.git",
-        "subpath": "skills/ponytail-review",
-        "aliases": ["ponytail-review"]
-      },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": false,
+      "installScope": "user-global"
     },
     {
       "id": "skill:ponytail-audit",
@@ -273,17 +297,9 @@
         "subpath": "skills/ponytail-audit",
         "aliases": ["ponytail-audit"]
       },
-      "targetRole": "external-skill"
-    },
-    {
-      "id": "skill:ponytail-debt",
-      "kind": "external-skill",
-      "source": {
-        "repo": "https://github.com/DietrichGebert/ponytail.git",
-        "subpath": "skills/ponytail-debt",
-        "aliases": ["ponytail-debt"]
-      },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     },
     {
       "id": "skill:i-have-adhd",
@@ -293,7 +309,9 @@
         "subpath": "skills/i-have-adhd",
         "aliases": ["i-have-adhd"]
       },
-      "targetRole": "external-skill"
+      "targetRole": "external-skill",
+      "manualOnly": true,
+      "installScope": "user-global"
     }
   ]
 }

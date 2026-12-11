@@ -6,6 +6,13 @@
 
 中英文变更日志逐版本、逐条目保持一致，仅语言不同；版本号、日期、链接、提交SHA和代码标识保持一致。未发布内容在两份文件中同步维护，历史事实不因翻译改写。
 
+## v2.3.0-rc.1（未发布）
+
+### 变更
+
+- 将 15 个保留的外部技能锁定至 `2026-12-11` 上游提交。通过可重放 Overlay 校验原样树和分发树，将 9 个技能锁定为纯手动调用，并为 Impeccable 加入渲染证据要求。
+- 停止在 ENTRYPOINT 与版本检查自动化中监控 Caveman。保留 RTK 和 `ponytail-audit`。将退役的 `ponytail`、`ponytail-review`、`ponytail-debt`、`ui-ux-pro-max` 和精确匹配的 Caveman 家族报告为 `retiredSkills`。仅经确认的 `cleanup-legacy` 可以移除验证通过的副本，且先在私有 vault 备份。可凭回执回滚。
+
 
 ## v2.2.0（2026-12-11）
 

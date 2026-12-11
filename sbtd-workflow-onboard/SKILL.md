@@ -13,7 +13,7 @@ The directory remains self-contained: `catalog.json` is the machine-readable sou
 
 ## v2 Delivery and Release Boundaries
 
-The v2 catalog carries 14 bundled / 19 external Skills and on-demand SBTD setup. Migration, cleanup/recovery, and managed host-entry retirement have separate records. A source checkout or successful installation is not release, Windows-native, deployment, or actual-host proof. Check the repository's published tag and release evidence for those claims. This Skill does not claim Antigravity CLI support.
+The catalog carries 14 bundled / 15 external Skills and on-demand SBTD setup. Migration, cleanup/recovery, and managed host-entry retirement have separate records. A source checkout or successful installation is not release, Windows-native, deployment, or actual-host proof. Check the published tag and release evidence. This Skill does not claim Antigravity CLI support.
 
 P1-01 supplies the internal argument and exchange-contract modules (`scripts/onboard_arguments.py`, `scripts/onboard_contracts.py`, `onboard-contracts.schema.json`). P1-12 introduced migration plan/apply/verify. In rc.3, Codex/OMP deployment through `init` no longer emits Graft operations. If an older sealed plan still contains them, regenerate it rather than trying to execute it. Contract fixtures, valid hashes and a copied directory are not evidence that migration or recovery ran.
 
@@ -179,14 +179,14 @@ All referenced external Skills are also required globally. Install every missing
 
 - `diagnosing-bugs`, `tdd`, `grill-me`, `grill-with-docs`, `grilling`
 - `domain-modeling`, `codebase-design`, `handoff`, `writing-for-agents`
-- `to-spec`, `to-tickets`, `ui-ux-pro-max`, `impeccable`
+- `to-spec`, `to-tickets`, `impeccable`
 - `shadcn`
-- `ponytail`, `ponytail-review`, `ponytail-audit`, `ponytail-debt`
+- `ponytail-audit`
 - `i-have-adhd`
 
 Dependencies are still expanded automatically: `tdd` includes `codebase-design`; `grill-me` includes `grilling`; `grill-with-docs` includes `grilling` and `domain-modeling`.
 
-The four Ponytail Skills are required like every other external Skill: `check` only inspects and reports them, while normal `init` / `reset` installs or repairs missing and invalid copies from the vendored stable set without asking, and a failed install fails the run. Onboard uses the stable skill-only provider and never installs, enables, disables, trusts, or removes the official Ponytail plugin. When `check` detects the official Ponytail plugin enabled for Codex or OMP, it reports `ponytailProvider.provider=conflict` and fails; `init` / `reset` block before writing stable copies, and the root installers stop with the same guidance. A plugin that is installed but disabled is reported but does not block. `ponytail-gain` and `ponytail-help` belong only to the official plugin and are never managed by Onboard.
+`ponytail-audit` is required like every other external Skill, but only users can invoke it. Onboard never manages the official Ponytail plugin. An enabled official plugin blocks `check`, `init`, `reset` and the root installers; a disabled plugin does not. See the [provider boundary](REFERENCE.md#ponytail-provider-boundary).
 Before replacing an existing invalid Skill, check the selected registrations. Keep the directory if they still use an executable inside it. A recognized primary launcher already absent from the original is not a withdrawal; the rest of that registration can still block repair.
 
 The mandatory runtime gate contracts are owned by the installed global `AGENTS.md`, project template, bundled `sbtd-task`, and bundled reviewer Skills. They become active only after normal `init` / `reset` successfully writes the global rules and installs the required bundled / external Skills. The public Skills CLI bootstrap and `init-projects` do not activate these runtime gates by themselves; they only install the Onboard Skill or process project-local assets respectively.
@@ -195,9 +195,9 @@ At runtime, a `strict` development task first produces a `Book Gate Plan` with o
 
 External Skill installation uses a validated, stable-first source policy. The default `auto` policy and explicit `stable` policy both resolve every selected Skill from the reviewed vendored set under `assets/external-skills/stable/` without accessing Git or the network. Only explicit `upstream` opts into cloning and validating the current upstream repository group, and upstream failure does not fall back. Manifest, source-subpath, and license paths must stay contained by their declared roots. All selected Skills are staged before any target changes, and target replacement uses a temporary rollback transaction. Source-integrity and target-filesystem failures are fatal; an incomplete restore retains and reports the rollback directory.
 
-The stable set is an unmodified mirror, not a fork. `assets/external-skills/stable/MANIFEST.json` records the exact upstream commit, source subpath, tree digest, and license files. Promote a new repository revision only through `promote-external-skills-stable`; promotion must validate the complete stable set before replacing it.
+`assets/external-skills/stable/MANIFEST.json` pins upstream commits, license files and tree hashes before and after declared overlays. [Stable promotion](REFERENCE.md#stable-mirror-replay) explains replay and verification.
 
-`caveman` remains a user-level global Skill with its existing explicit installation decision. Normal `init` / `reset` preserves a missing copy, but maintains an installed workflow skill payload against the reviewed pinned v* installer / skill baseline: known older payloads are backed up then upgraded, replaceable non-symlink abnormal payloads are repaired, symlinked payloads fail closed and are reported, and newer or customized payloads are reported without replacement. This scope is `caveman*` / `cavecrew*` Skills only; hooks, statusline, plugins, and extensions remain user-managed. ENTRYPOINT monitoring only reports v* tag drift; a human-reviewed change must update the pinned ref, revision, hashes, and tests together. Java 17+ and Maestro CLI remain local-machine prerequisites installed only after their existing conditional confirmation. RTK remains global with its existing confirmation and `rtk gain` verification behavior.
+Retired Skill directories are reported, not installed or upgraded. See [Retired Skills](REFERENCE.md#retired-skills). Java 17+ and Maestro CLI remain local-machine prerequisites installed only after their existing conditional confirmation. RTK remains global with its existing confirmation and `rtk gain` verification behavior.
 
 ## Per-Project Processing
 
@@ -361,6 +361,6 @@ Aggregate SBTD status priority is `failed`, `blocked`, `needs-user`, `bootstrap-
 
 Every External Skill install result must report `requestedSource`, `sourceUsed`, `sourceRevision`, `stableSet`, `fallbackReason`, and transaction status when applicable. Every project result must identify the affected project root. Do not merge failures, bootstrap tasks, Playwright applicability, or React Bits decisions across projects without preserving the root path.
 
-`init` / `reset --json` keep one root document. When required external installation runs, `requiredExternalInstall` contains its complete result, including per-Skill provenance and `transaction.rollbackPath` / `rollbackErrors` on failed recovery; it is `null` when installation was unnecessary. Preserve this result on early failure returns as well as successful runs. Human Caveman reports include refusal reasons, retained backup paths, and restore errors.
+`init` / `reset --json` keep one root document. When required external installation runs, `requiredExternalInstall` contains its complete result, including per-Skill provenance and `transaction.rollbackPath` / `rollbackErrors` on failed recovery; it is `null` when installation was unnecessary. Preserve this result on early failure returns as well as successful runs. `check`, `plan`, `init` and `reset` include `retiredSkills` for the resolved Skills root; that report is not removal consent.
 
 See [REFERENCE.md](REFERENCE.md) for exact overwrite, backup, troubleshooting, and platform details.

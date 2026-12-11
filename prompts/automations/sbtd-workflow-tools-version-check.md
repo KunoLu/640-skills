@@ -31,7 +31,6 @@
 |---|---|---|
 | Codex | `openai/codex` 的CLI release/tag；`rust-vX.Y.Z`映射为ENTRYPOINT风格`vX.Y.Z`，保留原tag用于源码/compare定位。若出现`vX.Y.Z`别名须核对指向；同版本不同commit报告冲突 | 不把SDK、其他产品或未发布main当CLI stable；本机`codex --version`不能替代基线 |
 | OMP | npm 包 `@oh-my-pi/pi-coding-agent`；按下节的npm/tag/包内容三方核对 | 不监控monorepo任意包release，不把裸版本或`omp/`写入基线/标题 |
-| Caveman Skill Installer | `JuliusBrussee/caveman`纯`v<semver>` installer/skill tag线 | 忽略`bin-v*`、`cli-v*`、`pi-v*`等产品线，即使releases/latest指向它们 |
 | Playwright | `microsoft/playwright`正式`v<semver>`发行 | CLI、MCP接口与浏览器依赖影响分别分析，不自动安装或下载浏览器 |
 | Maestro | `mobile-dev-inc/Maestro`的CLI tag；当前`cli-X.Y.Z`去掉`cli-`仅用于semver比较，输出区间保留`cli-X.Y.Z`格式及原tag | 不把Cloud/其他产品版本当CLI；出现新tag命名规则先取官方映射证据，不猜格式 |
 
@@ -44,7 +43,6 @@
 3. 读取该tag的 `packages/coding-agent/package.json`，确认 `name=@oh-my-pi/pi-coding-agent` 且 `version=<package-version>`。
 4. 只分析进入OMP CLI/runtime的变化；npm、tag、包内容不一致则报告冲突，不能推进目标。本机版本若附带记录，仅去掉 `omp/` 作安装观察，不用于报告区间起点或写回。
 
-Caveman目标升级也不修改 `CAVEMAN_PINNED_REF`、`CAVEMAN_PINNED_REVISION`、core hash或 `CAVEMAN_KNOWN_FAMILY_SHA256`。采用新基线必须由独立维护任务审阅完整 `caveman`／`caveman-*`／`cavecrew`／`cavecrew-*` family及安装器/hooks后成套更新。
 
 ### 通道与证据
 

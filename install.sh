@@ -20,7 +20,6 @@ AGENT_CLI_JSON=""
 PROJECTS_JSON=""
 OMP_WRITER=""
 OMP_RULES_PLAN=""
-OMP_CAVEMAN_PLAN=""
 
 usage() {
   cat <<'EOF'
@@ -621,11 +620,6 @@ def find_tool(name):
             return item
     return {}
 
-def find_skill(name):
-    for item in data.get("skills", []):
-        if item.get("name") == name:
-            return item
-    return {}
 
 def find_manual_check(name):
     for item in data.get("manualChecks", []):
@@ -639,8 +633,6 @@ elif mode == "tool-installed":
     print("true" if find_tool(args[0]).get("installed") else "false")
 elif mode == "tool-flag":
     print("true" if find_tool(args[0]).get(args[1]) else "false")
-elif mode == "skill-maintenance-state":
-    print(find_skill(args[0]).get("maintenanceState", "unknown"))
 elif mode == "ponytail-provider":
     print(data.get("ponytailProvider", {}).get("provider", "unknown"))
 elif mode == "maestro-env-json":
@@ -885,23 +877,6 @@ install_missing_runtime() {
   fi
 }
 
-install_missing_caveman() {
-  # Existing payload repairs belong to guarded init/reset, not the wrapper.
-  if [[ "$(json_python skill-maintenance-state caveman)" == "missing" ]] &&
-    prompt_yes_no "caveman skill is missing. Install it as a user-level global skill?" "n"; then
-    if [[ -n "$OMP_CAVEMAN_PLAN" && "$DRY_RUN" -eq 0 ]]; then
-      run_installer_step omp_caveman "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_CAVEMAN_PLAN" --yes ||
-        die "Optional Caveman setup did not complete."
-      return
-    fi
-    local args=(--yes)
-    if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
-      args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
-    fi
-    run_onboard install-caveman "${args[@]}"
-  fi
-}
-
 prompt_env_pairs() {
   ENV_PAIRS_OUT=()
   local key value secret
@@ -1023,7 +998,7 @@ script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
 if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
-name = f"installer_{kind}" if kind in {"omp_setup", "omp_caveman"} else f"installer_{kind}_preflight"
+name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")
@@ -1245,8 +1220,7 @@ show_plan_and_execute() {
     fi
     printf '%s\n' "${report%$'\n'*}"
     OMP_RULES_PLAN="${proof#omp-rules:}"
-    # The MCP menu consumes its first-write proof; optional Skills still need the setup binding.
-    OMP_CAVEMAN_PLAN="$OMP_RULES_PLAN"
+    # The MCP menu consumes this first-write proof on its first server write.
   else
     run_onboard "$ACTION" ${common[@]+"${common[@]}"} --yes
   fi
@@ -1331,7 +1305,6 @@ main() {
   show_plan_and_execute
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
     select_and_configure_mcp
-    install_missing_caveman
   fi
   final_checks
 }
