@@ -76,11 +76,11 @@ Normal `init` / `reset` always target bundled and required external workflow Ski
 
 ## Skill Installation Modes
 
-For a fresh rc.3 installation, select the prerelease explicitly. Keep a live rc.2 launcher in place and use a separate reviewed rc.3 copy for [retirement](REFERENCE.md#codex-and-omp-wiring-and-deployment).
+For a fresh installation, select the v2.2.0 stable tag. Keep any older launcher that a host still depends on and use a separate reviewed v2.2.0 copy for [retirement](REFERENCE.md#codex-and-omp-wiring-and-deployment).
 
 ```bash
 npx --yes skills@latest add \
-  'KunoLu/640-skills#v2.2.0-rc.3' \
+  'KunoLu/640-skills#v2.2.0' \
   --skill sbtd-workflow-onboard \
   --global \
   --agent codex \

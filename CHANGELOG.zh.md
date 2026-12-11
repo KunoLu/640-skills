@@ -7,10 +7,17 @@
 中英文变更日志逐版本、逐条目保持一致，仅语言不同；版本号、日期、链接、提交SHA和代码标识保持一致。未发布内容在两份文件中同步维护，历史事实不因翻译改写。
 
 
+## v2.2.0（未发布）
+
+### 变更
+
+- 将 [v2.2.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3) 晋升为正式版，安装指南改用 `v2.2.0`。相对 rc.3 仅更新发布文档；安装器、运行时及运行时契约标识均不变。
+- **从 v2.1.0 升级：**工作流不再分发 Graft 启动器，也不再配置 Graft MCP 服务和 hooks。保留仍被注册引用的安装，替换前先[预览退役](README.zh.md#graft-retirement)。源码发布不会迁移既有宿主。下方 rc.1 至 rc.3 各节记录完整累计变化。
+
 ## v2.2.0-rc.3（2026-12-10）
 
 本预发布版涵盖所交付工作流的 Graft 退役。[PR #234](https://github.com/KunoLu/640-skills/pull/234) 合入 `12500b0e096d451491fc4dfd1037aace8b288a48`，该提交的 [main CI](https://github.com/KunoLu/640-skills/actions/runs/48532489809) 共 15 项作业全部通过。此前的[宿主基线](ai/tasks/v2.2.0-rc.3-host-baseline/task.md)不等于提供 Antigravity CLI 适配器，也不证明现有宿主已升级。
-这是源码预发布，不标为 Latest；[v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0) 仍是最新正式版。发布不执行安装、同步、迁移、注册退役或备份处置。
+rc.3 发布时未标记为 Latest；当时的最新正式版仍是 [v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0)。该发布未执行安装、同步、迁移、注册退役或备份处置。
 
 ### 变更
 

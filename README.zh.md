@@ -16,9 +16,9 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 
 本仓库是**配置与 Skill 的摘录／同步源**，不是真实业务应用。工作流主线面向 **Codex 与 Oh My Pi（OMP）**；安装器也提供 Claude Code、Kimi 适配入口。有适配入口，不等于各宿主行为已取得同等验证。
 
-> **最新正式版：[v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0)。** 当前 catalog 包含 14 个 bundled Skills 和 19 个 required external Skills。详见[中文变更日志](CHANGELOG.zh.md)或[英文版](CHANGELOG.md)。[v2.0 原交付计划](docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md)是历史记录，不是 rc.3 宿主验收凭据。
+> **正式版：[v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0)。** 当前 catalog 包含 14 个 bundled Skills 和 19 个 required external Skills。详见[中文变更日志](CHANGELOG.zh.md)或[英文版](CHANGELOG.md)。
 >
-> **可选预发布版：[v2.2.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3)。** 本指南描述 rc.3：工作流移除 Graft，既有宿主注册须显式退役。本版不新增 Antigravity CLI 适配器。安装正式版请使用 [v2.1.0 指南](https://github.com/KunoLu/640-skills/blob/v2.1.0/README.zh.md)。
+> **从 v2.1.0 升级？** v2.2.0 将 [rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3) 晋升为正式版，没有改变其运行时。它从工作流移除 Graft，不会从你的机器上卸载 Graft。若宿主仍依赖旧启动器，请先阅读[退役说明](#graft-retirement)，再替换 Onboard。本版不新增 Antigravity CLI 适配器。
 
 | [首次安装](#install) | [已经安装](#onboard-prompts) | [开始任务](#task-prompts) |
 |---|---|---|
@@ -32,7 +32,7 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 将下面的提示词交给 Coding Agent；需要时替换目标 Agent：
 
 ```text
-请从 KunoLu/640-skills 的 v2.1.0 tag 只安装 sbtd-workflow-onboard，
+请从 KunoLu/640-skills 的 v2.2.0 tag 只安装 sbtd-workflow-onboard，
 目标是 Codex 用户级全局 Skills 目录，不是当前项目。
 先解析并确认该 revision 存在；不得静默替换为 main 或 v1 包。
 使用官方 skills CLI 复制整个目录，报告实际来源与目标路径。
@@ -42,12 +42,12 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 偏好终端操作？在已有 Node/npm 的环境中，使用[官方 Skills CLI](https://github.com/vercel-labs/skills)：
 
 ```bash
-npx --yes skills@latest add 'KunoLu/640-skills#v2.1.0@sbtd-workflow-onboard' \
+npx --yes skills@latest add 'KunoLu/640-skills#v2.2.0@sbtd-workflow-onboard' \
   --global --agent codex --yes --copy
 npx skills list --global --agent codex
 ```
 
-**全新安装 rc.3** 时，将命令中的 `v2.1.0` 换成 `v2.2.0-rc.3`。如果 Codex 或 OMP 仍在使用已安装 Skill 里的 Graft 启动器，不要用 bootstrap 命令覆盖原件。先从独立的 rc.3 副本按[退役说明](#graft-retirement)操作。
+此命令用于全新安装。如果 Codex 或 OMP 仍在使用已安装 Skill 中的 Graft 启动器，请保留原件，从独立的 v2.2.0 副本预览退役。
 
 `skills@latest` 选择的是 CLI 版本，**不是 Skill 发布版本**。未固定 ref 的仓库源读取默认分支，而非最新 tag。固定来源的语法为 `'KunoLu/640-skills#<reviewed-ref>@sbtd-workflow-onboard'`：将 `<reviewed-ref>` 替换为已存在的 v2 tag 或已审阅 commit，并遵循该 revision 的文档。**不要将历史 v1 包与下文 v2 初始化提示词混用**：旧版初始化可能安装或调用已退役的 Trellis／GitNexus 工作流。已有 v1 数据应使用下方迁移提示词，不用 init/reset 代替。
 

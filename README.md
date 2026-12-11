@@ -16,9 +16,9 @@ SBTD connects **specifications, behavior, tests and domain language**. Your codi
 
 This repository is a **configuration and Skill source**, not a business application. The main workflow targets **Codex and Oh My Pi (OMP)**; the installers also expose Claude Code and Kimi adapters. Adapter availability is not proof of identical host behavior.
 
-> **Latest stable: [v2.1.0](https://github.com/KunoLu/640-skills/releases/tag/v2.1.0).** The catalog contains 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md). The [original v2.0 delivery plan](docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md) is historical, not evidence of rc.3 host acceptance.
+> **Stable release: [v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0).** The catalog contains 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md).
 >
-> **Opt-in prerelease: [v2.2.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3).** This guide describes rc.3, which removes Graft and keeps existing host registrations until explicitly retired. It does not add an Antigravity CLI adapter. For stable setup, use the [v2.1.0 guide](https://github.com/KunoLu/640-skills/blob/v2.1.0/README.md).
+> **Upgrading from v2.1.0?** v2.2.0 promotes [rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3) without changing its runtime. It removes Graft from the workflow, not from your machine. If a host still uses the old launcher, read [Graft retirement](#graft-retirement) before replacing Onboard. This release does not add an Antigravity CLI adapter.
 
 | [New installation](#install) | [Already installed](#onboard-prompts) | [Start a task](#task-prompts) |
 |---|---|---|
@@ -32,7 +32,7 @@ This repository is a **configuration and Skill source**, not a business applicat
 Paste this into your coding agent; replace the target agent if needed:
 
 ```text
-Install only sbtd-workflow-onboard from the KunoLu/640-skills v2.1.0 tag
+Install only sbtd-workflow-onboard from the KunoLu/640-skills v2.2.0 tag
 into my user-level global Skills directory for Codex, not this project.
 First resolve that revision and verify it exists; do not silently substitute main or a v1 package.
 Use the official skills CLI and copy the full directory. Show the resolved source and target.
@@ -42,12 +42,12 @@ Do not run init/reset, install other tools, or change AGENTS/MCP configuration y
 Prefer the terminal? With Node/npm available, use the [official Skills CLI](https://github.com/vercel-labs/skills):
 
 ```bash
-npx --yes skills@latest add 'KunoLu/640-skills#v2.1.0@sbtd-workflow-onboard' \
+npx --yes skills@latest add 'KunoLu/640-skills#v2.2.0@sbtd-workflow-onboard' \
   --global --agent codex --yes --copy
 npx skills list --global --agent codex
 ```
 
-For a **fresh rc.3 installation**, substitute `v2.2.0-rc.3` for `v2.1.0`. If Codex or OMP already uses a Graft launcher from an installed Skill, do not overwrite that copy with the bootstrap command. First follow [Graft retirement](#graft-retirement) from a separate rc.3 copy.
+Use this command for a fresh installation. If Codex or OMP already uses a Graft launcher from an installed Skill, keep that copy and preview retirement from a separate v2.2.0 checkout.
 
 `skills@latest` selects the CLI version, **not a Skill release**. An unpinned repository source reads the default branch, not the latest tag. Pinning syntax is `'KunoLu/640-skills#<reviewed-ref>@sbtd-workflow-onboard'`: replace `<reviewed-ref>` with an existing v2 tag or reviewed commit, and follow that revision's documentation. **Do not combine a historical v1 package with the v2 setup prompts below**: its initialization may install or invoke the retired Trellis/GitNexus workflow. For v1 data, use the migration prompt below instead of init/reset.
 
