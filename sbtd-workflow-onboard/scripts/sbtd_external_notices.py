@@ -9,10 +9,6 @@ from pathlib import Path
 NOTICE_DIR = "SBTD-NOTICES"
 # Relative source files covered by each attribution, and the notices to distribute.
 SUPPLEMENTS = {
-    "ui-ux-pro-max": (
-        ("data/phosphor-icons-upstream.json",),
-        ("phosphor-core-NOTICE", "phosphor-core-LICENSE"),
-    ),
     "impeccable": (
         ("reference/ios.md", "reference/android.md"),
         ("platform-design-skills-LICENSE",),

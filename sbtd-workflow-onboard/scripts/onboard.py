@@ -67,8 +67,14 @@ from onboard_arguments import (
 )
 from onboard_contracts import canonical_json_bytes, catalog_entry_error
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
-from sbtd_project import StateInspection, TaskDataError, _inspect_project_state, open_regular_file, project_metadata_path
-from sbtd_onboard_retirement import print_retired_skills, retired_skills_report
+from sbtd_project import (
+    StateInspection,
+    TaskDataError,
+    _inspect_project_state,
+    _is_windows_reparse_point,
+    open_regular_file,
+    project_metadata_path,
+)
 from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -119,20 +125,24 @@ def validate_relative_catalog_path(value: object, field: str) -> str:
 
 
 def resolve_local_catalog_source(value: str, entry_id: str) -> Path:
-    from sbtd_migration_files import _canonical
-
-    source = _canonical(SKILL_DIR / value)
-    try:
-        source.relative_to(SKILL_DIR)
-    except ValueError as exc:
+    # Catalog bootstrap must not require the migration runtime.
+    relative = Path(value)
+    if relative.anchor or ".." in relative.parts:
         raise RuntimeError(
             f"SBTD Onboard catalog source escapes the Skill root: {value}"
-        ) from exc
-    if not source.exists():
-        raise RuntimeError(
-            f"SBTD Onboard catalog source is missing for {entry_id}: {source}"
         )
-    return source
+    current = SKILL_DIR
+    for part in relative.parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            raise RuntimeError(
+                f"SBTD Onboard catalog source is missing for {entry_id}: {value}"
+            ) from None
+        if stat.S_ISLNK(info.st_mode) or _is_windows_reparse_point(info):
+            raise RuntimeError(f"SBTD Onboard catalog source contains a link: {value}")
+    return current
 
 
 def valid_https_repository_url(value: object) -> bool:
@@ -2155,6 +2165,8 @@ def check_content_alignment(global_skills_dir: Path) -> dict[str, object]:
 
 
 def build_check_results(args: argparse.Namespace) -> dict[str, object]:
+    from sbtd_onboard_retirement import retired_skills_report
+
     project_roots = resolve_project_roots(args)
     global_skills_dir, global_skills_dir_source = resolve_global_skills_dir(
         getattr(args, "global_skills_dir", None)
@@ -2396,6 +2408,7 @@ def print_check_results(results: dict[str, object], as_json: bool) -> None:
     if as_json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
         return
+    from sbtd_onboard_retirement import print_retired_skills
 
     print("Preflight check")
     print(f"Platform: {results['platform']}")
@@ -3402,6 +3415,7 @@ def print_external_install_plan(plan: dict[str, object], as_json: bool) -> None:
     if as_json:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return
+    from sbtd_onboard_retirement import print_retired_skills
 
     print("External skill install plan")
     print(f"Scope: {plan['scope']}")
@@ -5102,6 +5116,8 @@ def print_external_skill_install_result(
 
 
 def install_external_skills(args: argparse.Namespace) -> int:
+    from sbtd_onboard_retirement import retired_skills_report
+
     selected = parse_skill_names(args)
     target_dir = resolve_install_skills_dir(args)
     plan = external_install_plan(args, selected, target_dir)
@@ -5157,7 +5173,7 @@ def upsert_stable_third_party_notice(
     while position < len(lines) and lines[position].startswith("|"):
         position += 1
     lines.insert(position, row)
-    notice_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    notice_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return row
 
 
@@ -5410,6 +5426,7 @@ def promote_external_skills_stable(args: argparse.Namespace) -> int:
             (candidate_root / "MANIFEST.json").write_text(
                 json.dumps(candidate_manifest, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
+                newline="\n",
             )
 
             candidate_skill_names = set(
@@ -7136,6 +7153,8 @@ def build_plan_payload(
 
 
 def print_plan(payload: dict[str, object]) -> None:
+    from sbtd_onboard_retirement import print_retired_skills
+
     print(f"Mode: {payload['mode']}")
     if "plannedAction" in payload:
         print(f"Planned action: {payload['plannedAction']}")
@@ -7844,6 +7863,8 @@ def _run_setup(
         build_sbtd_project_setup(mode, args),
     )
     if mode in {"plan", "init", "reset"}:
+        from sbtd_onboard_retirement import retired_skills_report
+
         plan_payload["retiredSkills"] = retired_skills_report(
             resolve_global_skills_dir(args.global_skills_dir, follow_links=False)[0]
         )

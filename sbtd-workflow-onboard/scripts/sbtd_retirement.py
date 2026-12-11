@@ -72,7 +72,7 @@ def published_retired_skill_fingerprints() -> dict[str, frozenset[str]]:
 
 
 def inspect_retired_skills(skills_root: Path) -> dict[str, list[dict[str, Any]]]:
-    """Prove exact published bytes and bind the same tree to cleanup's mechanical state."""
+    """Prove published ownership separately from the exact cleanup snapshot."""
     from sbtd_migration_files import _canonical, directory_snapshot, read_file
 
     candidates: list[dict[str, Any]] = []
@@ -100,24 +100,44 @@ def inspect_retired_skills(skills_root: Path) -> dict[str, list[dict[str, Any]]]
             state, entries = directory_snapshot(path)
             if state["type"] == "absent":
                 continue
+            paths = [(PurePosixPath(entry["path"]), entry) for entry in entries]
+            # Project only regular bytecode and its cache-only directories out
+            # of ownership. The unfiltered snapshot still seals cleanup and rollback.
+            bytecode = {
+                relative
+                for relative, entry in paths
+                if entry["type"] == "file" and relative.suffix in {".pyc", ".pyo"}
+            }
+            non_cache_parents = {
+                relative.parent for relative, _ in paths if relative not in bytecode
+            }
+            cache_parents = {relative.parent for relative in bytecode}
+            ignored = bytecode | {
+                parent
+                for parent in cache_parents - non_cache_parents
+                if parent.name == "__pycache__"
+            }
+            parents = {
+                relative.parent for relative, _ in paths if relative not in ignored
+            }
             digest = hashlib.sha256()
-            parents = {PurePosixPath(entry["path"]).parent for entry in entries}
-            for entry in entries:
+            for relative, entry in paths:
+                if relative in ignored:
+                    continue
                 if entry["type"] == "directory":
-                    # Git release trees have no empty directories. The old hash
-                    # does not encode directories, so reject empty additions.
-                    if PurePosixPath(entry["path"]) not in parents:
+                    # Release hashes do not encode directories; reject empty additions.
+                    if relative not in parents:
                         raise ContractError(
                             "ownership-conflict", "extra empty directory in Skill tree"
                         )
                     continue
-                relative = entry["path"].encode("utf-8")
+                encoded_path = entry["path"].encode("utf-8")
                 content = read_file(
                     path / entry["path"],
                     {"type": "file", "checksum": entry["checksum"]},
                 )
-                digest.update(len(relative).to_bytes(8, "big"))
-                digest.update(relative)
+                digest.update(len(encoded_path).to_bytes(8, "big"))
+                digest.update(encoded_path)
                 digest.update(len(content).to_bytes(8, "big"))
                 digest.update(content)
             fingerprint = digest.hexdigest()

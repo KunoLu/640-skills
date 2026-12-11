@@ -400,7 +400,9 @@ class PublishedSkillRetirementTests(unittest.TestCase):
         for name in neighbors:
             neighbor = self.skills / name
             neighbor.mkdir()
-            (neighbor / "SKILL.md").write_text(f"---\nname: {name}\n---\nLocal\n")
+            (neighbor / "SKILL.md").write_text(
+                f"---\nname: {name}\n---\nLocal\n", encoding="utf-8", newline="\n"
+            )
         before = snapshot(self.skills)
         planned, code = self.plan()
         self.assertEqual((code, planned["status"]), (0, "planned"), planned)
@@ -431,15 +433,86 @@ class PublishedSkillRetirementTests(unittest.TestCase):
         self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
         self.assertEqual(snapshot(self.skills), before)
 
+    def test_python_bytecode_is_ignored_for_ownership_but_backed_up_and_restored(self):
+        from sbtd_cleanup_legacy import rollback_cleanup_legacy
+        from sbtd_retirement import published_retired_skill_fingerprints
+
+        target = self.skills / "ui-ux-pro-max"
+        scripts = target / "scripts"
+        cache = scripts / "__pycache__"
+        cache.mkdir(parents=True)
+        (target / "SKILL.md").write_bytes(b"---\nname: ui-ux-pro-max\n---\n")
+        (scripts / "search.py").write_bytes(b"def search():\n    return []\n")
+        (scripts / "search.pyo").write_bytes(b"\0optimized bytecode")
+        (cache / "search.cpython-312.pyc").write_bytes(b"\0bytecode")
+        # Pin this compact release fixture instead of vendoring the retired Skill.
+        pin = "500b5891a0ac80f8334d4828ab2ad32d281655ee540c2290f8b96185eca3029d"
+        before = snapshot(target)
+        self.enterContext(
+            mock.patch.dict(
+                published_retired_skill_fingerprints(), {target.name: frozenset({pin})}
+            )
+        )
+        planned, code = self.plan()
+        self.assertEqual((code, planned["status"]), (0, "planned"), planned)
+        removed, code = self.apply(planned, planned["plan_id"])
+        self.assertEqual((code, removed["status"]), (0, "cleaned"), removed)
+        self.assertFalse(target.exists())
+        receipt = removed["cleanup_legacy"]
+        (result,) = receipt["receipt"]["payload"]["results"]
+        backup = Path(result["backup_ref"]["path"])
+        self.assertTrue(backup.is_relative_to(self.vault))
+        self.assertEqual(snapshot(backup), before)
+        restored, code = rollback_cleanup_legacy(
+            Path(planned["cleanup_legacy"]["plan_path"]),
+            confirm_cleanup=planned["plan_id"],
+            cleanup_receipt_path=Path(receipt["receipt_path"]),
+            environ=self.environ,
+        )
+        self.assertEqual((code, restored["status"]), (0, "rolled-back"), restored)
+        self.assertEqual(snapshot(target), before)
+
+    def test_empty_or_user_populated_python_cache_blocks_entire_batch(self):
+        target = self.materialize("ponytail-debt")
+        self.materialize("caveman-evidence-review")
+        cache = target / "__pycache__"
+        cache.mkdir()
+        for name in (None, "user.txt"):
+            with self.subTest(user_file=name):
+                if name is not None:
+                    (cache / name).write_bytes(b"keep my notes")
+                    (cache / "example.pyc").write_bytes(b"\0bytecode")
+                before = snapshot(self.skills)
+                planned, code = self.plan()
+                self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+                skills = planned["cleanup_legacy"]["plan"]["payload"]["shared"][
+                    "skills"
+                ]
+                self.assertEqual(
+                    [row["name"] for row in skills["candidates"]],
+                    ["caveman-evidence-review"],
+                )
+                self.assertEqual(
+                    [row["path"] for row in skills["blocked"]], [str(target)]
+                )
+                self.assertEqual(self.apply(planned, planned["plan_id"])[1], 2)
+                self.assertEqual(snapshot(self.skills), before)
+
     def test_same_name_user_install_and_edited_published_tree_are_blocked(self):
         custom = self.skills / "ponytail"
         custom.mkdir()
-        (custom / "SKILL.md").write_text("---\nname: ponytail\n---\nMy instructions\n")
+        (custom / "SKILL.md").write_text(
+            "---\nname: ponytail\n---\nMy instructions\n",
+            encoding="utf-8",
+            newline="\n",
+        )
         edited = self.materialize("ponytail-debt", notices=True)
         (edited / "SBTD-NOTICES/ponytail-LICENSE").write_bytes(b"edited")
+        verified = self.materialize("caveman-evidence-review")
         before = snapshot(self.skills)
         planned, code = self.plan()
         self.assertEqual((code, planned["status"]), (2, "blocked"), planned)
+        self.assertIn("outside the selected Skills root", planned["reason"])
         blocked = planned["cleanup_legacy"]["plan"]["payload"]["shared"]["skills"][
             "blocked"
         ]
@@ -450,6 +523,18 @@ class PublishedSkillRetirementTests(unittest.TestCase):
             self.assertIn("fingerprint", row["reason"])
         self.assertEqual(self.apply(planned, planned["plan_id"])[1], 2)
         self.assertEqual(snapshot(self.skills), before)
+
+        moved = [path.rename(self.root / path.name) for path in (custom, edited)]
+        preserved = {path: snapshot(path) for path in moved}
+        fresh, code = self.plan()
+        self.assertEqual((code, fresh["status"]), (0, "planned"), fresh)
+        self.assertNotEqual(fresh["plan_id"], planned["plan_id"])
+        self.assertEqual(self.apply(planned, planned["plan_id"])[1], 2)
+        self.assertTrue(verified.is_dir())
+        removed, code = self.apply(fresh, fresh["plan_id"])
+        self.assertEqual((code, removed["status"]), (0, "cleaned"), removed)
+        self.assertFalse(verified.exists())
+        self.assertEqual({path: snapshot(path) for path in moved}, preserved)
 
     def test_post_preview_drift_blocks_withdrawal(self):
         target = self.materialize("ponytail-debt")
@@ -498,8 +583,8 @@ class PublishedSkillRetirementTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "symlink fixture")
     def test_target_nested_and_parent_symlinks_stay_untouched(self):
         target = self.materialize("ponytail-debt")
-        (target / "nested").mkdir()
-        link = target / "nested" / "redirect"
+        (target / "__pycache__").mkdir()
+        link = target / "__pycache__" / "redirect.pyc"
         link.symlink_to(self.project)
         linked_target = self.skills / "ponytail"
         linked_target.symlink_to(self.project)

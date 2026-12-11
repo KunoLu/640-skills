@@ -2412,7 +2412,7 @@ class CatalogMetadataTests(InventoryTests):
     def test_omp_command_declaration_is_not_installed(self) -> None:
         command = self.pkg / "templates/commands/home.md"
         command.parent.mkdir()
-        command.write_text("# home\n", encoding="utf-8")
+        command.write_bytes(b"# home\n")
         scope = self.scope(skills_roots=[str(self.skills_root)])
         before_names = set(by_name(self.build(scope)))
 
@@ -2435,17 +2435,26 @@ class CatalogMetadataTests(InventoryTests):
             for entry in document["baseline"]["catalog"]["entries"]
             if entry["id"] == "omp-command:home"
         )
-        self.assertEqual(declared["source"], {"path": "templates/commands/home.md", "sha256": hashlib.sha256(b"# home\n").hexdigest()})
+        self.assertEqual(
+            declared["source"],
+            {
+                "path": "templates/commands/home.md",
+                "sha256": hashlib.sha256(b"# home\n").hexdigest(),
+            },
+        )
         self.assertIs(declared["manualOnly"], True)
         self.assertFalse(
-            any(row["id"].startswith("omp-command:home@") for row in document["resources"])
+            any(
+                row["id"].startswith("omp-command:home@")
+                for row in document["resources"]
+            )
         )
         self.assertEqual(set(by_name(document)), before_names)
 
     def test_omp_command_directory_or_missing_file_is_untrusted(self) -> None:
         directory = self.pkg / "templates/commands"
         directory.mkdir()
-        (directory / "home.md").write_text("# home\n", encoding="utf-8")
+        (directory / "home.md").write_bytes(b"# home\n")
         scope = self.scope(skills_roots=[str(self.skills_root)])
         original = (self.pkg / "catalog.json").read_bytes()
         for source in ("templates/commands", "templates/commands/missing.md"):

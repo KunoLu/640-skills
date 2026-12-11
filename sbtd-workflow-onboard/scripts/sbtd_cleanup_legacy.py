@@ -1492,7 +1492,19 @@ def plan_cleanup_legacy(
         else ("planned" if candidates else "nothing-to-clean")
     )
     plan["plan_id"] = _digest(payload)
-    notice = retirement_block or (_LEGACY_ONLY_NOTICE if view.get("stop") and status == "planned" else None)
+    notice = retirement_block
+    if notice is None:
+        if any(
+            item.get("name") in published_retired_skill_fingerprints()
+            for item in shared["skills"]["blocked"]
+        ):
+            notice = (
+                "A retired Skill target blocks the batch. If a conflicting Skill is "
+                "your own, preserve the whole directory outside the selected Skills "
+                "root, then review and confirm a fresh cleanup plan."
+            )
+        elif view.get("stop") and status == "planned":
+            notice = _LEGACY_ONLY_NOTICE
     destination = vault / f"cleanup-legacy-plan-{plan['plan_id']}.json"
     save_document(destination, plan, private_root=vault, darwin_acl=True)
     return {

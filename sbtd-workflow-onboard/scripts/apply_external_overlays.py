@@ -272,7 +272,8 @@ def check_policy(name: str, root: Path, changes: dict[str, bytes | None]) -> Non
 
     skill = text("SKILL.md")
     frontmatter = parse_task_frontmatter(skill, name)
-    metadata = _load_safe_yaml(text("agents/openai.yaml"), name)
+    openai_yaml = text("agents/openai.yaml")
+    metadata = _load_safe_yaml(openai_yaml, name)
     policy = metadata.get("policy") if isinstance(metadata, dict) else None
     manual = name in MANUAL
     implicit = not manual
@@ -303,6 +304,12 @@ def check_policy(name: str, root: Path, changes: dict[str, bytes | None]) -> Non
         if not all((root / path).is_dir() for path in ("reference", "scripts")):
             raise RuntimeError(
                 "impeccable: expected the full reference and scripts trees"
+            )
+        if not re.match(
+            r"# SBTD local addition \(\d{4}-\d{2}-\d{2}\): [^\r\n]+", openai_yaml
+        ):
+            raise RuntimeError(
+                "impeccable: agents/openai.yaml needs a dated addition notice"
             )
         header = skill.split("\n---", 1)[0]
         gate = skill.partition("\n## Rendered evidence gate\n")[2]

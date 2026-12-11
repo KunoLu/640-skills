@@ -360,11 +360,18 @@ The closed name set is exact. A missing name is omitted. A name outside the set 
 }
 ```
 
-A candidate is a direct child whose bytes match a reviewed published fingerprint, including `SBTD-NOTICES/` when that fingerprint includes notices. A user-installed, edited, unknown, or symlinked copy of a closed-set name is `blocked` and kept. A symlink is not followed. `init` and `reset` do not install or upgrade a retired name. They still install `ponytail-audit`.
+A candidate is a direct child whose bytes match a reviewed published fingerprint, including `SBTD-NOTICES/` when that fingerprint includes notices. Regular Python bytecode files (`.pyc` and `.pyo`) and `__pycache__` directories containing only those files do not affect ownership. The full tree still must pass path and permission checks; its snapshot, backup, and rollback include the caches. A user-installed, edited, unknown, or symlinked copy of a closed-set name is `blocked` and kept. A symlink is not followed. An empty `__pycache__` or one containing user files also blocks cleanup. `init` and `reset` do not install or upgrade a retired name. They still install `ponytail-audit`.
 
 An enabled official Ponytail plugin remains `ponytailProvider.provider=conflict` and still blocks `check`, `init`, and `reset` before any stable write. A retired `ponytail` directory does not clear that conflict. See [Ponytail Provider Boundary](#ponytail-provider-boundary).
 
 The sealed cleanup plan keeps the same closed-set rows at `payload.shared.skills.candidates` and `payload.shared.skills.blocked`. It omits every name outside the set. `plan` does not mutate targets. `apply` requires `--confirm-cleanup` equal to the current `plan_id` and writes backups only inside the selected private vault before removal. `rollback` requires that plan and its matching apply receipt. Unconfirmed apply and unmatched rollback leave the Skills root unchanged.
+
+If your own same-named Skill blocks the batch, locate it in `payload.shared.skills.blocked` in the private plan. Verify that it is yours, then use its original manager to relocate it or move the whole directory to a safe location outside the selected Skills root. Do not delete unknown content or remove files to make the fingerprint match. Run `cleanup-legacy --phase plan` again, review the remaining candidates, and confirm the fresh `plan_id` before applying. If the directory cannot be moved safely, leave the batch blocked.
+
+场景（CLI 回归测试见 `PublishedSkillRetirementTests`）：
+
+- Given 已发布的技能仅新增常规 Python 字节码缓存，When 预览、确认退役并凭回执回滚，Then 技能可退役，私有备份及恢复后的目录保留完整缓存字节。
+- Given 同名技能为用户自装，或 `__pycache__` 为空、含用户文件或存在链接，When 预览或尝试执行该清理批次，Then 整批阻断，原目录保留；移开已确认归己的冲突后须生成并确认新计划。
 
 On Windows, cleanup additionally proves that it can replay the tree's native permissions. A tree without that proof is preserved.
 [Fingerprint provenance](assets/retired-skill-fingerprints.json) records the reviewed commits and tree hashes.
