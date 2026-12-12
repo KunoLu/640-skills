@@ -103,7 +103,10 @@
 - [v2.2.0-rc.3-host-baseline](v2.2.0-rc.3-host-baseline/task.md)
 - [v2.3.0-rc.1-agents-skills-slim](v2.3.0-rc.1-agents-skills-slim/task.md)
 - [v2.3.0-rc.1-external-sync-retirement](v2.3.0-rc.1-external-sync-retirement/task.md)
+- [v2.3.0-rc.1-omp-19-4-11-compat](v2.3.0-rc.1-omp-19-4-11-compat/task.md)
 - [windows-ci-acl-optimization](windows-ci-acl-optimization/task.md)
 - [windows-migration-fixes-2026-10](windows-migration-fixes-2026-10/task.md)
 - [windows-recovery-acl-overhead](windows-recovery-acl-overhead/task.md)
 <!-- sbtd-task-index:end -->
+
+PR-1.3 实现提交检查点：[`checking`](v2.3.0-rc.1-omp-19-4-11-compat/task.md)。当前任务状态以链接内的 frontmatter 为准。

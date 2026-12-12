@@ -18,8 +18,8 @@ import onboard_contracts as contracts
 from sbtd_migration_files import read_file, snapshot
 from sbtd_project import (
     TaskDataError,
-    _check_finite,
     _build_safe_loader,
+    _check_finite,
     _reject_json_constant,
     _reject_json_duplicates,
     require_dependency,
@@ -37,6 +37,10 @@ _PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _RESERVED_PROFILE = re.compile(
     r"^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$", re.IGNORECASE
 )
+_NATIVE_EXTENSION_SWITCHES = ("disabledExtensions", "enabledExtensions")
+_NON_NATIVE_EXTENSION_SWITCHES = frozenset({"disabled_extensions", "enabled_extensions"})
+_EXTENSION_SWITCHES = _NON_NATIVE_EXTENSION_SWITCHES.union(_NATIVE_EXTENSION_SWITCHES)
+_USER_SETTINGS_FILES = ("config.yml", "config.yaml", "settings.json")
 
 
 def _fail(code: str, message: str) -> NoReturn:
@@ -205,24 +209,68 @@ def _yaml_settings(raw: bytes) -> dict[str, Any]:
     return value
 
 
-def _provider_settings(
-    agent: Path, read_input: Callable[[Path], bytes | None]
+def _omp_settings_document(raw: bytes, path: Path) -> dict[str, Any]:
+    if path.suffix != ".json":
+        return _yaml_settings(raw)
+    settings = _strict_json(raw, "OMP settings")
+    if not isinstance(settings, dict):
+        _fail("invalid-config", "OMP settings must be an object")
+    return settings
+
+
+def _omp_user_settings(
+    agent: Path, read_input: Callable[[Path], bytes | None], *, seal_alternates: bool = False,
 ) -> dict[str, Any]:
-    yml = agent / "config.yml"
-    yaml_path = agent / "config.yaml"
-    yml_raw = read_input(yml)
-    yaml_raw = read_input(yaml_path)
-    selected_raw = yml_raw if yml_raw is not None else yaml_raw
-    settings = _yaml_settings(selected_raw) if selected_raw is not None else {}
-    result: dict[str, Any] = {
-        "enabled": set(),
-        "disabled": set(),
-        "disabled_extensions": set(),
-    }
+    # A main YAML shadows the entire legacy file, not just matching keys.
+    settings = None
+    for name in _USER_SETTINGS_FILES:
+        path = agent / name
+        raw = read_input(path)
+        if raw is not None and settings is None:
+            settings = _omp_settings_document(raw, path)
+            if not seal_alternates:
+                break
+    return settings if settings is not None else {}
+
+
+def _merge_omp_extension_settings(
+    lower: Mapping[str, Any], higher: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge only the native extension switches; preserve missing vs empty."""
+    merged: dict[str, Any] = {}
+    for key in _NATIVE_EXTENSION_SWITCHES:
+        if key in higher:
+            upper = higher[key]
+            if isinstance(upper, list) and upper and key in lower:
+                prior = lower[key]
+                if not isinstance(prior, list):
+                    _fail("invalid-config", f"OMP {key} must be a list of strings")
+                merged[key] = prior + upper if prior else upper
+            else:
+                merged[key] = upper
+        elif key in lower:
+            merged[key] = lower[key]
+    return merged
+
+
+def _omp_disabled_extensions(settings: Mapping[str, Any]) -> set[str]:
+    disabled = settings.get("disabledExtensions", ())
+    enabled = settings.get("enabledExtensions", ())
+    for key, values in zip(_NATIVE_EXTENSION_SWITCHES, (disabled, enabled), strict=True):
+        if key in settings and (
+            not isinstance(values, list) or any(not isinstance(item, str) for item in values)
+        ):
+            _fail("invalid-config", f"OMP {key} must be a list of strings")
+    effective = set(disabled)
+    effective.difference_update(enabled)
+    return effective
+
+
+def _provider_settings(settings: Mapping[str, Any]) -> dict[str, set[str]]:
+    result = {"disabled_extensions": _omp_disabled_extensions(settings)}
     for source, target in (
         ("enabledProviders", "enabled"),
         ("disabledProviders", "disabled"),
-        ("disabledExtensions", "disabled_extensions"),
     ):
         value = settings.get(source, [])
         if not isinstance(value, list) or any(
@@ -241,21 +289,22 @@ def _guard_dynamic_sources(
     read_input: Callable[[Path, Collection[str] | None], bytes | None],
     environ: Mapping[str, str],
     *,
+    user_settings: Mapping[str, Any],
     claude_user_settings: Path | None,
 ) -> None:
     if environ.get("PI_CONFIG_FILES", "").strip():
         _fail("invalid-config", "OMP configuration overlays cannot be safely analyzed")
     if read_input(agent / ".env", None) is not None:
         _fail("invalid-config", "the active OMP agent environment is dynamic")
-    if read_input(agent / "settings.json", None) is not None:
-        _fail("invalid-config", "legacy OMP settings cannot be safely analyzed")
+    if _NON_NATIVE_EXTENSION_SWITCHES & user_settings.keys():
+        _fail("invalid-config", "OMP user extension settings cannot be safely analyzed")
     if claude_user_settings is not None:
         raw = read_input(claude_user_settings, None)
         if raw is not None:
             settings = _strict_json(raw, "Claude user settings")
             if not isinstance(settings, dict):
                 _fail("invalid-config", "Claude user settings must be an object")
-            if "disabledExtensions" in settings:
+            if _EXTENSION_SWITCHES & settings.keys():
                 _fail(
                     "invalid-config",
                     "Claude user extension settings cannot be safely analyzed",
@@ -278,11 +327,9 @@ def _guard_dynamic_sources(
             )
             if not isinstance(settings, dict):
                 _fail("invalid-config", "OMP project settings must be an object")
-            if {
-                "enabledProviders",
-                "disabledProviders",
-                "disabledExtensions",
-            } & settings.keys():
+            if _EXTENSION_SWITCHES & settings.keys():
+                _fail("invalid-config", "OMP project extension settings cannot be safely analyzed")
+            if {"enabledProviders", "disabledProviders"} & settings.keys():
                 _fail(
                     "invalid-config",
                     "OMP project provider settings cannot be safely analyzed",
@@ -529,7 +576,8 @@ def discover_omp_sources(
     assert isinstance(agent, Path)
     target = paths["target"]
     assert isinstance(target, Path)
-    settings = _provider_settings(agent, read_input)
+    user_settings = _omp_user_settings(agent, read_input, seal_alternates=True)
+    settings = _provider_settings(user_settings)
     _guard_claude_plugin_sources(
         roots, home, environ, paths, read_input, track_scopes=input_scopes is not None,
     )
@@ -548,6 +596,7 @@ def discover_omp_sources(
         agent,
         read_input,
         environ,
+        user_settings=user_settings,
         claude_user_settings=claude_dir / "settings.json" if claude_enabled else None,
     )
 
