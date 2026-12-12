@@ -67,6 +67,139 @@ def _omp_host(base: Path, runtime: dict[str, str], *, profile: str | None = None
     }
 
 
+class OmpExtensionPolicyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.home, self.project = base / "home", base / "project"
+        self.active = self.home / ".omp/agent/mcp.json"
+        self.user = self.active.with_name("config.yml")
+        self.legacy = self.active.with_name("settings.json")
+        self.project_yaml = self.project / ".omp/config.yml"
+        self.project_json = self.project / ".omp/settings.json"
+        self.project_mcp = self.project / ".omp/mcp.json"
+        self.write_settings(self.project_mcp, {"mcpServers": {"a": {"command": "graft"}}})
+
+    @staticmethod
+    def write_settings(path: Path, settings: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(settings) + "\n", encoding="utf-8", newline="\n")
+
+    def observe(self) -> list[dict]:
+        rows, _ = hosts._registration_observations(
+            "omp", self.active, [self.project], home=self.home, environ={}, for_probe=True
+        )
+        return rows
+
+    def project_disabled(self) -> set[str]:
+        row = next(row for row in self.observe() if row["path"] == str(self.project_mcp))
+        return row["probe_disabled_extensions"]
+
+    def test_project_camelcase_layers_preserve_omp_merge_order(self) -> None:
+        self.write_settings(self.user, {"disabledExtensions": ["mcp:a"]})
+        for label, legacy, yaml, expected in (
+            ("inherit", {}, {}, {"mcp:a"}),
+            ("append", {}, {"disabledExtensions": ["mcp:b"]}, {"mcp:a", "mcp:b"}),
+            ("reset", {}, {"disabledExtensions": []}, set()),
+            ("reopen", {}, {"disabledExtensions": ["mcp:b"], "enabledExtensions": ["mcp:a"]}, {"mcp:b"}),
+            ("append-both", {"disabledExtensions": ["mcp:b"]}, {"disabledExtensions": ["mcp:c"]},
+             {"mcp:a", "mcp:b", "mcp:c"}),
+            ("reset-then-append", {"disabledExtensions": []}, {"disabledExtensions": ["mcp:b"]},
+             {"mcp:a", "mcp:b"}),
+            ("append-then-reset", {"disabledExtensions": ["mcp:b"]}, {"disabledExtensions": []}, set()),
+            ("keep-string-whitespace", {}, {
+                "disabledExtensions": [" mcp:b\t", "mcp:c"], "enabledExtensions": [" mcp:c\t"],
+            }, {"mcp:a", " mcp:b\t", "mcp:c"}),
+        ):
+            with self.subTest(label=label):
+                self.write_settings(self.project_json, legacy)
+                self.write_settings(self.project_yaml, yaml)
+                self.assertEqual(self.project_disabled(), expected)
+
+    def test_user_and_project_enabled_lists_merge_or_reset_before_subtraction(self) -> None:
+        self.write_settings(self.user, {
+            "disabledExtensions": ["mcp:a", "mcp:b", "mcp:c"], "enabledExtensions": ["mcp:a"]
+        })
+        self.write_settings(self.project_json, {"enabledExtensions": ["mcp:b"]})
+        self.write_settings(self.project_yaml, {"enabledExtensions": ["mcp:c"]})
+        self.assertEqual(self.project_disabled(), set())
+        self.write_settings(self.project_yaml, {"enabledExtensions": []})
+        self.assertEqual(self.project_disabled(), {"mcp:a", "mcp:b", "mcp:c"})
+        self.write_settings(self.project_json, {"enabledExtensions": []})
+        self.write_settings(self.project_yaml, {"enabledExtensions": ["mcp:c"]})
+        self.assertEqual(self.project_disabled(), {"mcp:b"})
+
+    def test_user_yaml_ignores_legacy_and_legacy_only_is_read(self) -> None:
+        self.write_settings(self.legacy, {"disabledExtensions": ["mcp:a", "mcp:b"], "enabledExtensions": ["mcp:b"]})
+        self.assertEqual(self.project_disabled(), {"mcp:a"})
+        self.assertFalse(self.user.exists())
+        self.write_settings(self.user, {"enabledExtensions": ["mcp:a"]})
+        self.assertEqual(self.project_disabled(), set())
+
+    def test_non_native_extension_switches_do_not_change_effective_policy(self) -> None:
+        self.write_settings(self.user, {"disabledExtensions": ["mcp:a"], "disabled_extensions": ["mcp:b"]})
+        self.write_settings(self.project_yaml, {"disabled_extensions": ["mcp:b"], "enabled_extensions": ["mcp:a"]})
+        for provider in (".claude", ".cursor"):
+            self.write_settings(self.project / provider / "settings.json", {
+                "disabledExtensions": ["mcp:b"], "enabledExtensions": ["mcp:a"],
+            })
+        self.assertEqual(self.project_disabled(), {"mcp:a"})
+
+    def test_malformed_project_extension_values_block_registration_analysis(self) -> None:
+        for path in (self.project_json, self.project_yaml):
+            for key in ("disabledExtensions", "enabledExtensions"):
+                for value in (None, False, 1, "mcp:a", {}, [True], [None], ["mcp:a", {}], [""], ["   "], ["\t"]):
+                    with self.subTest(path=path.name, key=key, value=value):
+                        self.write_settings(path, {key: value})
+                        with self.assertRaisesRegex(ContractError, key) as failure:
+                            self.observe()
+                        self.assertEqual(failure.exception.code, "invalid-config")
+            path.unlink()
+
+    def test_project_yaml_cannot_hide_malformed_legacy_extension_switches(self) -> None:
+        for key in ("disabledExtensions", "enabledExtensions"):
+            for legacy in ("mcp:a", [""], ["   "], ["\t"]):
+                for yaml in ([], ["mcp:b"]):
+                    with self.subTest(key=key, legacy=legacy, yaml=yaml):
+                        self.write_settings(self.project_json, {key: legacy})
+                        self.write_settings(self.project_yaml, {key: yaml})
+                        with self.assertRaisesRegex(ContractError, key) as failure:
+                            self.observe()
+                        self.assertEqual(failure.exception.code, "invalid-config")
+
+    def test_project_provider_switches_keep_precedence_and_project_mcp_gate(self) -> None:
+        inherited = self.home / ".codex/config.toml"
+        inherited.parent.mkdir(parents=True)
+        inherited.write_text("[mcp_servers.a]\ncommand = 'graft'\n", encoding="utf-8", newline="\n")
+        self.write_settings(self.user, {"disabledProviders": ["codex"]})
+        self.write_settings(self.project_json, {"enabledProviders": ["codex"], "mcp": {"enableProjectConfig": False}})
+        self.write_settings(self.project_yaml, {"disabledProviders": [], "mcp": {"other": 1}})
+        self.assertEqual({row["path"] for row in self.observe()}, {str(inherited)})
+        self.write_settings(self.project_yaml, {"disabledProviders": [], "mcp": {"enableProjectConfig": True}})
+        self.assertEqual({row["path"] for row in self.observe()}, {str(inherited), str(self.project_mcp)})
+
+    def test_upgrade_probe_sees_mcp_reenabled_by_project_legacy_settings(self) -> None:
+        base = self.home.parent
+        host = _omp_host(base, _runtime(base))
+        executable = base / "omp-fixture"
+        executable.touch()
+        host.update(config_home=str(self.active.parent.parent), config=str(self.active),
+                    project_roots=[str(self.project)], executable=str(executable))
+        self.write_settings(self.active, {})
+        self.write_settings(self.user, {"disabledExtensions": ["mcp:a", "mcp:b"]})
+        self.write_settings(self.project_yaml, {"enabledExtensions": ["mcp:b"]})
+        with mock.patch.object(hosts, "_spawn", side_effect=OSError("inert test host")) as spawn:
+            before = hosts.verify_hosts({"hosts": [host]}, probe=True)["hosts"][0]["host"]["checks"]["host_load"]
+            self.assertEqual(before["reason"], "host-cli-unavailable")
+            spawn.assert_called_once()
+            spawn.reset_mock()
+            self.write_settings(self.project_json, {"enabledExtensions": ["mcp:a"]})
+            after = hosts.verify_hosts({"hosts": [host]}, probe=True)["hosts"][0]["host"]["checks"]["host_load"]
+            self.assertEqual(after["reason"], "unsafe-registered-server")
+            spawn.assert_not_called()
+
+
 class ScopeValidationTests(unittest.TestCase):
     def test_scope_must_be_a_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as directory, self.assertRaises(ContractError) as caught:

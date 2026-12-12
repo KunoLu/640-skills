@@ -23,16 +23,16 @@ import queue
 import re
 import shutil
 import stat
-import sys
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from functools import partial
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,13 @@ from sbtd_migration_files import (
     snapshot,
 )
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
-from sbtd_upgrade_paths import _directory_identity, alias_spelling, path_contains, relative_to_directory, same_directory
+from sbtd_upgrade_paths import (
+    _directory_identity,
+    alias_spelling,
+    path_contains,
+    relative_to_directory,
+    same_directory,
+)
 from sbtd_upgrade_paths import same_file_entry as _same_file_entry
 
 __all__ = [
@@ -533,7 +539,10 @@ def _copy_mixed_root(
         if copy_reference is None:
             os.mkdir(target, 0o700)
         else:
-            from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+            from sbtd_migration_files import (
+                _windows_create_private_directory,
+                _windows_private_creation,
+            )
 
             with _windows_private_creation(inheritable=False) as (attributes, _):
                 _windows_create_private_directory(target, attributes)
@@ -858,19 +867,19 @@ def _directory_or_absent(path: str) -> str:
     return "directory"
 
 
-def _omp_settings_file(path: Path, inputs: set[str]) -> dict[str, Any] | None:
-    from sbtd_omp_sources import _strict_json, _yaml_settings
-
+def _omp_settings_bytes(path: Path, inputs: set[str]) -> bytes | None:
     if _regular_or_absent(str(path)) == "absent":
         return None
     raw = read_file(path)
     inputs.add(str(path))
-    if path.suffix != ".json":
-        return _yaml_settings(raw)
-    settings = _strict_json(raw, "OMP settings")
-    if not isinstance(settings, dict):
-        _fail("invalid-config", "OMP settings must be an object")
-    return settings
+    return raw
+
+
+def _omp_settings_file(path: Path, inputs: set[str]) -> dict[str, Any] | None:
+    from sbtd_omp_sources import _omp_settings_document
+
+    raw = _omp_settings_bytes(path, inputs)
+    return _omp_settings_document(raw, path) if raw is not None else None
 
 
 def _omp_provider_policy(*layers: Mapping[str, Any]) -> tuple[dict[str, set[str]], bool]:
@@ -879,7 +888,6 @@ def _omp_provider_policy(*layers: Mapping[str, Any]) -> tuple[dict[str, set[str]
     for layer in layers:
         for name, key in (
             ("enabledProviders", "enabled"), ("disabledProviders", "disabled"),
-            ("disabledExtensions", "disabled_extensions"),
         ):
             if name not in layer:
                 continue
@@ -902,8 +910,9 @@ def _omp_project_policy(
     base: Mapping[str, Any], project: Path, home: Path | None, inputs: set[str],
     *, include_cursor_settings: bool = False,
 ) -> tuple[dict[str, set[str]], bool]:
-    # The native settings provider skips its project layer at HOME. Project
-    # config.yml overrides the legacy settings.json, not the agent config.yaml.
+    from sbtd_omp_sources import _merge_omp_extension_settings, _omp_disabled_extensions
+
+    # The native settings provider skips its project layer at HOME.
     native = [] if home is not None and same_directory(project, home) else [
         _omp_settings_file(project / ".omp" / name, inputs) or {}
         for name in ("settings.json", "config.yml")
@@ -921,6 +930,13 @@ def _omp_project_policy(
             {} if "cursor" in disabled else cursor,
         )
         switches["disabled"] = disabled
+    if native and "native" not in disabled:
+        project_extensions = _merge_omp_extension_settings(*native)
+        switches["disabled_extensions"] = _omp_disabled_extensions(
+            _merge_omp_extension_settings(base, project_extensions)
+        )
+    else:
+        switches["disabled_extensions"] = _omp_disabled_extensions(base)
     return switches, enabled_projects
 
 
@@ -1054,7 +1070,10 @@ def _codex_observation_context(
     host: Mapping[str, Any], receipt_domains: Sequence[Mapping[str, Any]], environ: Mapping[str, str],
 ) -> tuple[Path | None, Mapping[str, str]]:
     from sbtd_cleanup_legacy import _codex_home, _home
-    from sbtd_launcher_retirement import launcher_domain_context, retirement_source_context
+    from sbtd_launcher_retirement import (
+        launcher_domain_context,
+        retirement_source_context,
+    )
 
     config = Path(host["config"])
     caller = _home(environ)
@@ -1117,7 +1136,10 @@ def _omp_observation_context(
     *, replacing_launcher: bool = False,
 ) -> tuple[Path | None, Mapping[str, str]]:
     from sbtd_cleanup_legacy import _home
-    from sbtd_launcher_retirement import launcher_domain_context, retirement_source_context
+    from sbtd_launcher_retirement import (
+        launcher_domain_context,
+        retirement_source_context,
+    )
 
     target = Path(host["config"])
     for domain in receipt_domains:
@@ -1129,9 +1151,10 @@ def _omp_observation_context(
                 current_home, current = _omp_scope_context(host, environ=environ)
                 # A receipt can supply another account's otherwise unknown context.
                 # It cannot hide a conflicting or now-unproven current selection.
-                if current_home is not None or same_directory(home, _home(environ)):
-                    if current_home is None or retirement_source_context("omp", current_home, current) != sealed:
-                        _fail("launcher-scope-unproven", "the selected upgrade OMP context differs from its retirement receipt")
+                if (current_home is not None or same_directory(home, _home(environ))) and (
+                    current_home is None or retirement_source_context("omp", current_home, current) != sealed
+                ):
+                    _fail("launcher-scope-unproven", "the selected upgrade OMP context differs from its retirement receipt")
             return home, sealed
     return _omp_scope_context(host, environ=environ)
 
@@ -1290,7 +1313,11 @@ def _guard_omp_plugin_registries(
     project: Path | None, plugin_root: Path, home: Path, environ: Mapping[str, str],
     switches: Mapping[str, set[str]], *, enabled_projects: bool,
 ) -> None:
-    from sbtd_omp_sources import _user_enabled, _workspace_plugin_anchor, omp_config_root
+    from sbtd_omp_sources import (
+        _user_enabled,
+        _workspace_plugin_anchor,
+        omp_config_root,
+    )
 
     disabled = switches["disabled"]
     legacy = "claude-plugins" not in disabled
@@ -1358,7 +1385,11 @@ def _registration_observations(
             add(project / ".codex" / "config.toml", "codex-mcp", project, local=True)
             add(project / ".codex" / "hooks.json", "codex-hooks", project, local=True)
     else:
-        from sbtd_omp_sources import _user_enabled
+        from sbtd_omp_sources import (
+            _omp_disabled_extensions,
+            _omp_user_settings,
+            _user_enabled,
+        )
 
         if omp_target is None:
             _fail("scope-conflict", "OMP observation requires the selected agent directory")
@@ -1367,13 +1398,8 @@ def _registration_observations(
             if home is None or not home.is_absolute():
                 _fail("scope-conflict", "the effective OMP account HOME is not proven")
             plugin_root = _omp_plugin_root_for_replacement(omp_target, projects, home, environ)
-        base: dict[str, Any] | None = {}
         try:
-            for name in ("config.yml", "config.yaml", "settings.json"):
-                settings = _omp_settings_file(omp_target.with_name(name), paths)
-                if settings is not None:
-                    base = settings
-                    break
+            base = _omp_user_settings(omp_target.parent, partial(_omp_settings_bytes, inputs=paths))
         except (ContractError, OSError):
             if not allow_unknown_omp_settings:
                 raise
@@ -1394,11 +1420,14 @@ def _registration_observations(
             policy = None
             if base is not None:
                 try:
-                    policy = (
-                        _omp_project_policy(base, project, home, paths, include_cursor_settings=replacing_launcher or for_probe)
-                        if project is not None
-                        else _omp_provider_policy(base)
-                    )
+                    if project is None:
+                        switches, enabled_projects = _omp_provider_policy(base)
+                        switches["disabled_extensions"] = _omp_disabled_extensions(base)
+                        policy = switches, enabled_projects
+                    else:
+                        policy = _omp_project_policy(
+                            base, project, home, paths, include_cursor_settings=replacing_launcher or for_probe,
+                        )
                 except (ContractError, OSError):
                     if not allow_unknown_omp_settings:
                         raise

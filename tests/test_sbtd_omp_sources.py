@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -80,21 +81,41 @@ class OmpSourceDiscoveryTests(unittest.TestCase):
             }
             self.assertEqual(after, before)
 
-    def test_legacy_agent_settings_are_not_silently_reinterpreted(self):
+    def test_user_settings_use_yaml_or_read_legacy_without_migration(self):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory).resolve()
-            home = base / "home"
-            root = base / "project"
+            home = Path(directory).resolve()
             agent = home / ".omp/agent"
             agent.mkdir(parents=True)
-            root.mkdir()
             legacy = agent / "settings.json"
-            legacy.write_text('{"enabledProviders":["codex"]}', encoding="utf-8")
+            legacy.write_text(
+                '{"disabledExtensions":["mcp:a","mcp:b"],"enabledExtensions":["mcp:a"]}',
+                encoding="utf-8", newline="\n",
+            )
             before = legacy.read_bytes()
-            with self.assertRaises(ContractError) as failure:
-                discover_omp_sources([root], home=home, environ={})
-            self.assertEqual(failure.exception.code, "invalid-config")
+            self.assertEqual(
+                discover_omp_sources([], home=home, environ={})["disabled_extensions"], ["mcp:b"]
+            )
+            self.assertEqual(list(agent.iterdir()), [legacy])
+            config = agent / "config.yml"
+            config.write_text("enabledExtensions: [mcp:b]\n", encoding="utf-8", newline="\n")
+            result = discover_omp_sources([], home=home, environ={})
+            self.assertEqual(result["disabled_extensions"], [])
             self.assertEqual(legacy.read_bytes(), before)
+            self.assertEqual(set(agent.iterdir()), {legacy, config})
+
+    def test_user_extension_switches_reject_malformed_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            agent = home / ".omp/agent"
+            agent.mkdir(parents=True)
+            config = agent / "config.yml"
+            for key in ("disabledExtensions", "enabledExtensions"):
+                for value in (None, False, 1, "mcp:fixture", {}, [1], [True], [None], [""], ["   "], ["\t"]):
+                    with self.subTest(key=key, value=value):
+                        config.write_text(json.dumps({key: value}), encoding="utf-8", newline="\n")
+                        with self.assertRaisesRegex(ContractError, key) as failure:
+                            discover_omp_sources([], home=home, environ={})
+                        self.assertEqual(failure.exception.code, "invalid-config")
 
     def test_native_provider_disabled_blocks_deployment(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -111,47 +132,44 @@ class OmpSourceDiscoveryTests(unittest.TestCase):
                 discover_omp_sources([root], home=home, environ={})
             self.assertEqual(failure.exception.code, "invalid-config")
 
-    def test_project_and_claude_disabled_extensions_block_analysis(self):
-        cases = (
-            (".omp/config.yml", "disabledExtensions: [mcp:fixture]\n"),
-            (".omp/settings.json", '{"disabledExtensions":["mcp:fixture"]}'),
-            (".claude/settings.json", '{"disabledExtensions":["mcp:fixture"]}'),
-        )
-        for relative, content in cases:
-            with (
-                self.subTest(relative=relative),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                base = Path(directory).resolve()
-                home = base / "home"
-                root = base / "project"
-                home.mkdir()
-                target = root / relative
-                target.parent.mkdir(parents=True)
-                target.write_text(content, encoding="utf-8")
-                with self.assertRaises(ContractError) as failure:
-                    discover_omp_sources([root], home=home, environ={})
-                self.assertEqual(failure.exception.code, "invalid-config")
-
-    def test_enabled_claude_user_disabled_extensions_block_analysis(self):
+    def test_project_and_claude_extension_switches_block_static_analysis(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            home = base / "home"
-            root = base / "project"
+            home, root = base / "home", base / "project"
             agent = home / ".omp/agent"
-            claude = home / ".claude"
             agent.mkdir(parents=True)
-            claude.mkdir(parents=True)
-            root.mkdir()
             (agent / "config.yml").write_text(
-                "enabledProviders: [claude]\n", encoding="utf-8"
+                "enabledProviders: [claude]\n", encoding="utf-8", newline="\n"
             )
-            (claude / "settings.json").write_text(
-                '{"disabledExtensions":["mcp:fixture"]}', encoding="utf-8"
-            )
-            with self.assertRaises(ContractError) as failure:
-                discover_omp_sources([root], home=home, environ={})
-            self.assertEqual(failure.exception.code, "invalid-config")
+            for target in (
+                root / ".omp/config.yml",
+                root / ".omp/config.yaml",
+                root / ".omp/settings.json",
+                root / ".claude/settings.json",
+                home / ".claude/settings.json",
+            ):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                for key in ("disabledExtensions", "enabledExtensions", "disabled_extensions", "enabled_extensions"):
+                    with self.subTest(path=target.relative_to(base), key=key):
+                        target.write_text(json.dumps({key: []}), encoding="utf-8", newline="\n")
+                        with self.assertRaisesRegex(ContractError, "extension settings") as failure:
+                            discover_omp_sources([root], home=home, environ={})
+                        self.assertEqual(failure.exception.code, "invalid-config")
+                target.unlink()
+
+    def test_native_user_snake_case_blocks_static_analysis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            agent = home / ".omp/agent"
+            agent.mkdir(parents=True)
+            for key in ("disabled_extensions", "enabled_extensions"):
+                with self.subTest(key=key):
+                    (agent / "config.yml").write_text(
+                        f"{key}: [mcp:fixture]\n", encoding="utf-8", newline="\n"
+                    )
+                    with self.assertRaisesRegex(ContractError, "extension settings") as failure:
+                        discover_omp_sources([], home=home, environ={})
+                    self.assertEqual(failure.exception.code, "invalid-config")
 
     def test_enabled_claude_plugin_sources_block_without_rewriting_them(self):
         for provider in ("claude", "omp"):
