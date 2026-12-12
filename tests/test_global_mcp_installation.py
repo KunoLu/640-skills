@@ -1470,6 +1470,7 @@ class GlobalRetirementTests(unittest.TestCase):
         import onboard
 
         self.launcher.unlink()
+        (self.home / ".omp/agent").mkdir(parents=True)
         observe = onboard._ResetSkillCommit.require_observation_clear
         for name in ("i-have-adhd", "diagnose"):
             with self.subTest(name=name):
@@ -2355,7 +2356,7 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(set(vault.rglob("*")), vault_entries)
 
     @unittest.skipUnless(os.name == "posix", "symlink fixture")
-    def test_reset_suppresses_global_template_alias_to_retiring_project_rules(self):
+    def test_reset_refuses_global_alias_and_suppresses_retiring_project_rules(self):
         project = self.root / "project"
         project.mkdir()
         agents = project / "AGENTS.md"
@@ -2368,15 +2369,21 @@ class GlobalRetirementTests(unittest.TestCase):
             *self.retirement_args(self.historical_result(agents, "markdown", "graft-agents")),
         )
 
+        for flags in ((), ("--global-agents-path", str(alias))):
+            with self.subTest(flags=flags):
+                code, refused = self.cli("plan", "--action", "reset", *args, *flags)
+                self.assertEqual(code, 2, refused)
+                (target,) = refused["globalAgents"]["targets"]
+                self.assertEqual((target["path"], target["state"], target["action"]), (str(alias), "unsafe", "blocked"))
+                self.assertEqual(agents.read_bytes(), RC2_GRAFT_FENCE)
+
+        args += ("--global-agents-path", str(self.codex / "disjoint-rules.md"))
         code, plan = self.cli("plan", "--action", "reset", *args)
         self.assertEqual(code, 0, plan["graftRetirement"])
         view = plan["graftRetirement"]
         self.assertEqual(view["skipTemplateWrites"], [str(agents)])
         self.assertNotIn(str(alias), [row["target"] for row in plan["operations"]])
         self.assertNotIn(str(agents), [row["target"] for row in plan["operations"]])
-        code, explicit = self.cli("plan", "--action", "reset", "--global-agents-path", str(alias), *args)
-        self.assertEqual(code, 0, explicit["graftRetirement"])
-        self.assertEqual(explicit["graftRetirement"]["confirmationId"], view["confirmationId"])
 
         code, reset = self.cli("reset", "--yes", "--confirm-retirement", view["confirmationId"], *args)
         self.assertEqual(code, 0, reset)
@@ -2448,6 +2455,7 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertNotIn("fixture_private_value", stdout)
 
     def test_reset_refuses_nested_preserved_config_before_any_installation(self):
+        (self.home / ".omp/agent").mkdir(parents=True)
         for skill in ("sbtd-workflow-onboard", "writing-for-agents"):
             with self.subTest(skill=skill):
                 target = self.skills / skill
@@ -2457,7 +2465,7 @@ class GlobalRetirementTests(unittest.TestCase):
                 raw = b'[mcp_servers.keep]\ncommand = "user-tool"\n'
                 config.write_bytes(raw)
                 self.env["CODEX_HOME"] = str(domain)
-                code, result = self.cli("reset", "--platform", "codex", "--yes")
+                code, result = self.cli("reset", "--platform", "omp", "--retirement-domain", "codex", "--yes")
                 self.assertEqual(code, 2, result)
                 report = result["graftRetirement"]
                 self.assertEqual(report["items"], [])
@@ -2554,7 +2562,7 @@ class GlobalRetirementTests(unittest.TestCase):
                     patch.object(sys, "argv", argv),
                     patch.object(onboard, "stage_external_skills", side_effect=enable_selected_provider),
                     redirect_stdout(io.StringIO()) as output,
-                    redirect_stderr(io.StringIO()) as errors,
+                    redirect_stderr(io.StringIO()),
                 ):
                     code = onboard.main()
                 result = json.loads(output.getvalue())
@@ -2567,7 +2575,9 @@ class GlobalRetirementTests(unittest.TestCase):
                     self.assertEqual((target / "SKILL.md").read_bytes(), b"---\nname: writing-for-agents\n---\nold\n")
                 else:
                     self.assertEqual(code, 3, result)
-                    self.assertIn("explicitly selected host configuration", errors.getvalue())
+                    (failed,) = result["operationResults"]
+                    self.assertEqual((failed["target"], failed["status"]), (str(config), "failed"))
+                    self.assertIn("explicitly selected host configuration", failed["reason"])
                     self.assertEqual(result["backups"], [])
                 self.assertNotIn("retirementResult", result)
                 self.assertEqual(config.read_bytes(), raw)
@@ -2582,6 +2592,7 @@ class GlobalRetirementTests(unittest.TestCase):
         raw = b'{"mcpServers":{"keep":{"command":"fixture-tool"}}}\n'
         config.write_bytes(raw)
         self.env["CLAUDE_CONFIG_DIR"] = str(domain)
+        (self.home / ".omp/agent").mkdir(parents=True)
         unselected = self.home / ".omp/profiles/unselected/agent/settings.json"
         unselected.parent.mkdir(parents=True)
         unselected.write_bytes(b"inert unselected fixture\n")
@@ -2847,39 +2858,46 @@ class GlobalRetirementTests(unittest.TestCase):
 
     def _reset_with_provider_activation(self, settings, config, flags, *, phase):
         import onboard
+        from sbtd_global_agents import backup_reference, write_file
 
-        backup_path = onboard.backup_path
-        copy_file = shutil.copy2
-
-        def before_backup(path):
-            backup = backup_path(path)
-            if phase == "backup" and path == config:
+        def after_backup(reference, *args, **kwargs):
+            saved = backup_reference(reference, *args, **kwargs)
+            if phase == "backup" and reference["path"] == str(config):
                 settings.write_bytes(b"{}\n")
-            return backup
+            return saved
 
-        def after_staging(source, destination, *args, **kwargs):
-            copied = copy_file(source, destination, *args, **kwargs)
-            staged = Path(destination)
-            if (
-                phase == "publication" and source == onboard.GLOBAL_AGENTS_TEMPLATE
-                and staged.parent.parent == config.parent and staged.parent.name.startswith(".sbtd-rules-stage-")
-            ):
-                self.assertFalse(config.exists())  # The original is held, not recreated by the fixture.
-                settings.write_bytes(b"{}\n")
-            return copied
+        def before_publication(path, *args, before_publish, **kwargs):
+            def enable_provider():
+                if phase == "publication" and path == config:
+                    settings.write_bytes(b"{}\n")
+                before_publish()
+
+            return write_file(path, *args, before_publish=enable_provider, **kwargs)
 
         argv = ["onboard.py", "reset", "--yes", "--json", "--global-skills-dir", str(self.skills), *flags]
         with (
             patch.dict(os.environ, self.env, clear=True),
             patch.object(sys, "argv", argv),
-            patch.object(onboard, "backup_path", side_effect=before_backup),
-            patch.object(shutil, "copy2", side_effect=after_staging),
+            patch.object(onboard.global_rules, "backup_reference", side_effect=after_backup),
+            patch.object(onboard.global_rules, "write_file", side_effect=before_publication),
             redirect_stdout(io.StringIO()) as output,
-            redirect_stderr(io.StringIO()) as error,
+            redirect_stderr(io.StringIO()),
         ):
             code = onboard.main()
         self.assertEqual(settings.read_bytes(), b"{}\n")
-        return code, json.loads(output.getvalue()), error.getvalue()
+        report = json.loads(output.getvalue())
+        self.assertEqual(code, 3, report)
+        (failed,) = report["operationResults"]
+        self.assertEqual((failed["target"], failed["status"]), (str(config), "failed"))
+        self.assertIn("selected host configuration", failed["reason"])
+        (backup,) = report["backups"]
+        self.assertEqual(backup["target"], str(config))
+        self.assertEqual(Path(backup["backup"]).read_bytes(), config.read_bytes())
+        receipt = Path(report["globalAgentsReceipt"])
+        self.assertTrue((receipt.parent / "0.uncertain.json").is_file())
+        self.assertFalse((receipt.parent / "0.written.json").exists())
+        self.assertNotIn("retirementResult", report)
+        return report
 
     def test_reset_rechecks_primary_observation_at_rules_backup_and_publication(self):
         self.launcher.unlink()
@@ -2895,12 +2913,8 @@ class GlobalRetirementTests(unittest.TestCase):
         for phase in ("backup", "publication"):
             with self.subTest(phase=phase):
                 settings.write_bytes(b'{"disabledProviders":["claude"]}\n')
-                code, result, error = self._reset_with_provider_activation(settings, config, flags, phase=phase)
-                self.assertEqual(code, 3, result)
+                result = self._reset_with_provider_activation(settings, config, flags, phase=phase)
                 self.assertFalse(result["graftRetirement"]["blocked"], result)
-                self.assertIn("selected host configuration", error)
-                self.assertEqual(result["backups"], [])
-                self.assertNotIn("retirementResult", result)
                 self.assertEqual(config.read_bytes(), raw)
                 self.assertTrue(os.path.samestat(identity, config.lstat()))
 
@@ -2930,20 +2944,15 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(code, 0, planned)
         confirmation = planned["graftRetirement"]["confirmationId"]
         self.assertIsNotNone(confirmation)
-        code, result, error = self._reset_with_provider_activation(
+        self._reset_with_provider_activation(
             settings, config, (*overlap, "--confirm-retirement", confirmation), phase="publication",
         )
-        self.assertEqual(code, 3, result)
-        self.assertIn("selected host configuration", error)
-        self.assertEqual(result["backups"], [])
-        self.assertNotIn("retirementResult", result)
         self.assertEqual(config.read_bytes(), raw)
         self.assertTrue(os.path.samestat(identity, config.lstat()))
 
-        # Failure of a rules write does not undo disjoint, approved launcher withdrawal.
-        installed = self.launcher.parent.parent / "SKILL.md"
-        self.assertEqual(installed.read_bytes(), (SCRIPTS.parent / "SKILL.md").read_bytes())
-        self.assertFalse(self.launcher.exists())
+        # Rules publish before bundled Skills; refusal leaves the launcher untouched.
+        self.assertEqual(self.launcher.read_bytes(), b"synthetic old launcher; must not execute\n")
+        self.assertFalse((self.launcher.parent.parent / "SKILL.md").exists())
 
     def test_renamed_launcher_reference_blocks_reset_before_installation(self):
         raw = self.set_server(name="renamed")
@@ -3222,6 +3231,7 @@ class GlobalRetirementTests(unittest.TestCase):
         self.assertEqual(override.read_bytes(), harmless)
 
     def test_omp_reset_observes_selected_project_registration_without_authority(self):
+        (self.home / ".omp/agent").mkdir(parents=True)
         selected = self.root / "selected"
         other = self.root / "other"
         other.mkdir()
@@ -3311,6 +3321,7 @@ class GlobalRetirementTests(unittest.TestCase):
 
     def test_claude_check_and_plan_accept_nested_project_selection(self):
         self.launcher.unlink()
+        (self.home / ".claude").mkdir()
         parent = self.root / "project"
         child = parent / "nested"
         child.mkdir(parents=True)
@@ -3494,7 +3505,11 @@ class GlobalRetirementTests(unittest.TestCase):
                 self.assertTrue(scoped["graftRetirement"]["blocked"])
                 code, refused = self.cli("reset", "--platform", "codex", "--yes")
                 self.assertEqual(code, 2, refused)
-                self.assertTrue(refused["graftRetirement"]["blocked"])
+                if domain_alias:
+                    (target,) = refused["globalAgents"]["targets"]
+                    self.assertEqual((target["state"], target["action"]), ("unsafe", "blocked"))
+                else:
+                    self.assertTrue(refused["graftRetirement"]["blocked"])
                 self.assertEqual(self.config.readlink(), other)
                 self.assertEqual(other.read_bytes(), original)
 

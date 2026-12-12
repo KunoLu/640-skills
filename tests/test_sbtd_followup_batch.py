@@ -22,6 +22,7 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -48,7 +49,6 @@ from sbtd_recovery import apply_recovery, plan_recovery
 from tests.test_sbtd_migration_apply import legacy_project
 from tests.test_sbtd_migration_cleanup import VerifiedMigration, _fake_vendor_adapter
 from tests.test_sbtd_migration_verify import _tree_bytes
-
 
 
 def _reader(reference):
@@ -90,10 +90,10 @@ def _focused_installation_templates(case):
     """
     real_catalog = sbtd_deployment._installation_templates
 
-    def focused(roots, *, omp_agents_target=None):
+    def focused(roots, *, platform="codex", omp_agents_target=None):
         return [
             operation
-            for operation in real_catalog(roots, omp_agents_target=omp_agents_target)
+            for operation in real_catalog(roots, platform=platform)
             if operation.kind != "dir"
             or operation.target.name in _FOCUSED_SKILL_DIRECTORIES
         ]
@@ -137,7 +137,10 @@ class FollowupMigration:
         self.followup_evidence = base / "followup-evidence"
         private_dirs = (self.home, self.vault, self.evidence, self.followup_evidence)
         if os.name == "nt":
-            from sbtd_migration_files import _windows_create_private_directory, _windows_private_creation
+            from sbtd_migration_files import (
+                _windows_create_private_directory,
+                _windows_private_creation,
+            )
 
             with _windows_private_creation() as (attributes, _):
                 for path in private_dirs:
@@ -145,6 +148,19 @@ class FollowupMigration:
         else:
             for path in private_dirs:
                 path.mkdir(mode=0o700)
+        native_roots = (self.home / ".codex", self.home / ".omp" / "agent")
+        if os.name == "nt":
+            from sbtd_migration_files import (
+                _windows_create_private_directory,
+                _windows_private_creation,
+            )
+
+            with _windows_private_creation() as (attributes, _):
+                for path in native_roots:
+                    _windows_create_private_directory(path, attributes)
+        else:
+            for path in native_roots:
+                path.mkdir(parents=True, mode=0o700)
         self.environment = {
             "HOME": str(self.home),
             "USERPROFILE": str(self.home),
@@ -443,6 +459,7 @@ class FollowupMigration:
 @contextmanager
 def _deny_darwin_recovery_stage(target):
     from sbtd_recovery import install_reference
+
     from tests.test_sbtd_native_cleanup_privacy import _set_darwin_acl
 
     open_file = os.open
@@ -545,8 +562,9 @@ class FollowupBatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())
             fixture.build()
-            # The Codex predecessor installed its rules, not the absent OMP
-            # domain. The followup must create the real OMP rules target.
+            # The Codex predecessor installed its rules into the existing Codex
+            # root. Followup writes the selected OMP rules file; it does not
+            # create a missing native root.
             self.assertFalse((fixture.root / ".trellis").exists())
             codex_rules = fixture.home / ".codex/AGENTS.md"
             omp_rules = fixture.home / ".omp/agent/AGENTS.md"
@@ -1037,10 +1055,10 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             target = fixture.home / ".agent/skills/sbtd-task"
             catalog = sbtd_deployment._installation_templates
 
-            def earlier_catalog(roots, *, omp_agents_target=None):
+            def earlier_catalog(roots, *, platform="codex", omp_agents_target=None):
                 return [
                     replace(item, source=earlier) if item.target == target else item
-                    for item in catalog(roots, omp_agents_target=omp_agents_target)
+                    for item in catalog(roots, platform=platform)
                 ]
 
             with mock.patch("sbtd_deployment._installation_templates", side_effect=earlier_catalog):
@@ -1436,6 +1454,7 @@ class FollowupPredecessorGateTests(unittest.TestCase):
                     bindings["deployment_evidence_hash"] = hashlib.sha256(raw).hexdigest()
                 elif kind == "verification":
                     bindings["verification_id"] = document["verification_id"]
+            (legacy.home / ".omp" / "agent").mkdir(parents=True, mode=0o700, exist_ok=True)
             with (
                 mock.patch.dict(os.environ, legacy.environment),
                 self.assertRaises(ContractError) as error,
@@ -1458,15 +1477,19 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             self.assertIn("requires a manifest deployment declaration", str(error.exception))
 
     def test_followup_rejects_missing_predecessor_backup(self):
+        from onboard import SKILL_SOURCES
+
         with tempfile.TemporaryDirectory() as directory:
             fixture = FollowupMigration(Path(directory).resolve())
-            # An existing canonical resource yields a real deploy-stage backup.
-            target = fixture.home / ".codex/AGENTS.md"
-            target.parent.mkdir(mode=0o700)
-            original = GLOBAL_AGENTS_TEMPLATE.read_bytes()
-            target.write_bytes(original)
+            # Matching global rules are a no-write and keep no backup.
+            # An existing canonical skill directory still yields a deploy backup.
+            name = "sbtd-task"
+            target = fixture.home / ".agent" / "skills" / name
+            target.parent.mkdir(parents=True, mode=0o700)
+            shutil.copytree(SKILL_SOURCES[name], target)
             if os.name == "posix":
-                target.chmod(0o640)
+                target.chmod(0o750)
+            original = snapshot(target)
             original_mode = stat.S_IMODE(target.stat().st_mode)
             fixture.build()
             operation = next(
@@ -1479,9 +1502,9 @@ class FollowupPredecessorGateTests(unittest.TestCase):
             )
             self.assertIsNotNone(row["backup_ref"])
             backup = Path(row["backup_ref"]["path"])
-            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(snapshot(backup), original)
             self.assertEqual(stat.S_IMODE(backup.stat().st_mode), original_mode)
-            backup.unlink()
+            shutil.rmtree(backup)
             before = snapshot(fixture.base)
             with self.assertRaises(ContractError) as error:
                 fixture.plan_followup()
@@ -1563,7 +1586,10 @@ class FollowupOperationTamperingTests(unittest.TestCase):
                 payload["deployment"]["mode"] = "init-projects"
 
             def legacy_project_wiring(payload):
-                from tests.onboard_contract_fixtures import legacy_graft_operation, legacy_graft_versions
+                from tests.onboard_contract_fixtures import (
+                    legacy_graft_operation,
+                    legacy_graft_versions,
+                )
                 from tests.test_sbtd_migration_rc3_graft import RC2_ONBOARD
 
                 payload["tool_versions"] = legacy_graft_versions(RC2_ONBOARD)

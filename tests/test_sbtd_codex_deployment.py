@@ -40,6 +40,7 @@ class DeploymentContextTests(unittest.TestCase):
             base = Path(directory).resolve()
             root, codex_home = base / "project", base / "codex"
             root.mkdir()
+            codex_home.mkdir(mode=0o700)
             roots = [str(root)]
             payload = {
                 "projects": [
@@ -87,6 +88,7 @@ class DeploymentContextTests(unittest.TestCase):
                 base / "home/.omp/agent",
             )
             root.mkdir()
+            omp_home.mkdir(parents=True, mode=0o700)
             roots = [str(root)]
             payload = {
                 "projects": [
@@ -119,11 +121,6 @@ class DeploymentContextTests(unittest.TestCase):
                 payload["shared_roots"],
                 [
                     {
-                        "kind": "codex-home",
-                        "path": str(codex_home),
-                        "dependent_projects": roots,
-                    },
-                    {
                         "kind": "omp-home",
                         "path": str(omp_home.parent),
                         "skills_root": str(omp_home / "skills"),
@@ -133,8 +130,9 @@ class DeploymentContextTests(unittest.TestCase):
             )
             targets = {operation["target"] for operation in payload["shared_operations"]}
             self.assertIn(str(omp_home / "AGENTS.md"), targets)
+            self.assertNotIn(str(codex_home / "AGENTS.md"), targets)
             self.assertIn(str(omp_home / "skills/sbtd-task"), targets)
-            self.assertFalse(omp_home.parent.exists())
+            self.assertFalse((omp_home / "AGENTS.md").exists())
 
     def test_context_validates_scope_and_unused_private_output_before_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -143,7 +141,7 @@ class DeploymentContextTests(unittest.TestCase):
             home, vault, evidence = (
                 base / name for name in ("home", "vault", "evidence")
             )
-            for path in (home, vault, evidence):
+            for path in (home, vault, evidence, home / ".codex"):
                 path.mkdir(mode=0o700)
             environment = _isolated_home(home, home / ".codex", home / ".agent/skills")
             with mock.patch.dict(os.environ, environment):
@@ -230,9 +228,9 @@ class DeploymentContextTests(unittest.TestCase):
             home, vault, evidence = (
                 base / name for name in ("home", "vault", "evidence")
             )
-            for path in (home, vault, evidence):
-                path.mkdir(mode=0o700)
             active = home / "active-codex"
+            for path in (home, vault, evidence, active):
+                path.mkdir(mode=0o700)
             skills = home / ".agent/skills"
             rules = active / "AGENTS.md"
             environment = _isolated_home(home, active, skills)

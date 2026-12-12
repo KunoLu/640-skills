@@ -107,8 +107,8 @@ class _SignedBatch:
         self.home = base / "home"
         self.vault = base / "vault"
         self.evidence = base / "evidence"
-        for path in (self.home, self.vault, self.evidence):
-            path.mkdir(mode=0o700)
+        for path in (self.home, self.home / ".codex", self.vault, self.evidence):
+            path.mkdir(mode=0o700, parents=True)
         self.environment = {
             "HOME": str(self.home),
             "USERPROFILE": str(self.home),
@@ -124,7 +124,6 @@ class _SignedBatch:
         self.role = role
         if role == "codex-global":
             self.approved = self.home / ".codex" / "AGENTS.md"
-            self.approved.parent.mkdir(parents=True)
             self.approved.write_bytes(b"custom trellis global routing\n")
         else:
             self.approved = self.agents
@@ -188,10 +187,13 @@ class _SignedBatch:
         patches = []
         if block_shared_home:
             original_mkdir = Path.mkdir
-            shared_home = self.home / ".codex"
+            # Live-root gate needs the selected native root. Fail the later
+            # skills scope, after the project write, not that root.
+            skills = Path(self.environment["AGENT_SKILLS_DIR"])
 
             def deny_shared_home(path, *args, **kwargs):
-                if path == shared_home:
+                candidate = Path(path)
+                if candidate == skills or skills in candidate.parents:
                     raise PermissionError("synthetic shared scope failure")
                 return original_mkdir(path, *args, **kwargs)
 
@@ -558,6 +560,8 @@ class ApprovedAgentsDeploymentTests(unittest.TestCase):
                 cleanup_path = batch.evidence / f"cleanup-{cleanup_id}.json"
                 edited = batch.agents.read_bytes() + b"\nOperator notes added after cleanup.\n"
                 batch.agents.write_bytes(edited)
+                # OMP followup plan requires the selected native root. Create it after the predecessor chain so the reserved-output refusal is the failure.
+                (batch.home / ".omp" / "agent").mkdir(parents=True, mode=0o700)
                 followup = plan_migration(
                     [batch.root], batch.vault, "fixture", None, tool_versions=runtime_versions(),
                     deployment_mode="init", deployment_platform="omp",

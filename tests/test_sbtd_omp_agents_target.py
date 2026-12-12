@@ -140,7 +140,7 @@ class OmpAgentDirResolverTests(unittest.TestCase):
 
 
 class BuildOperationsTargetTests(unittest.TestCase):
-    """The init/reset write target follows the same resolution."""
+    """Selected writes follow the resolver. A missing native root is not created."""
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory(prefix="sbtd-omp-build-")
@@ -149,16 +149,19 @@ class BuildOperationsTargetTests(unittest.TestCase):
         self.home = base / "home"
         self.home.mkdir()
         self.codex_home = base / "codex"
+        self.codex_home.mkdir()
         self.project = base / "project"
         self.project.mkdir()
         self.skills = base / "skills"
 
-    def operations(self, **env: str) -> list[onboard.Operation]:
+    def operations(self, platform: str = "codex", **env: str) -> list[onboard.Operation]:
         args = argparse.Namespace(
             projects_root=str(self.project),
             skip_project_agents=False,
             global_agents_path=None,
             global_skills_dir=str(self.skills),
+            platform=platform,
+            sync_detected_hosts=False,
         )
         patched = scrubbed_environ(
             HOME=str(self.home), USERPROFILE=str(self.home), CODEX_HOME=str(self.codex_home)
@@ -169,30 +172,38 @@ class BuildOperationsTargetTests(unittest.TestCase):
 
     @staticmethod
     def omp_targets(ops: list[onboard.Operation]) -> list[Path]:
-        return [op.target for op in ops if op.label == "omp global AGENTS.md"]
+        return [op.target for op in ops if op.label == "global rules oh-my-pi"]
 
-    def test_variable_dir_written_even_when_missing(self) -> None:
+    def test_missing_variable_dir_is_not_created(self) -> None:
         agent_dir = self.home / "explicit-agent"
+        (self.home / ".omp" / "agent").mkdir(parents=True)
         ops = self.operations(PI_CODING_AGENT_DIR=str(agent_dir))
+        self.assertEqual(self.omp_targets(ops), [])
+        self.assertFalse(agent_dir.exists())
+        self.assertFalse((self.home / ".omp" / "agent" / "AGENTS.md").exists())
+
+    def test_selected_variable_dir_is_the_write_target(self) -> None:
+        (self.home / ".omp" / "agent").mkdir(parents=True)
+        agent_dir = self.home / "explicit-agent"
+        agent_dir.mkdir()
+        ops = self.operations("oh-my-pi", PI_CODING_AGENT_DIR=str(agent_dir))
         self.assertEqual(
             self.omp_targets(ops), [(agent_dir / "AGENTS.md").resolve()]
         )
+        self.assertFalse((self.home / ".omp" / "agent" / "AGENTS.md").exists())
 
-    def test_variable_wins_over_existing_default_root(self) -> None:
-        (self.home / ".omp").mkdir()
-        agent_dir = self.home / "explicit-agent"
-        ops = self.operations(PI_CODING_AGENT_DIR=str(agent_dir))
-        self.assertEqual(
-            self.omp_targets(ops), [(agent_dir / "AGENTS.md").resolve()]
-        )
-
-    def test_default_target_when_root_exists(self) -> None:
+    def test_selected_existing_root_missing_file_is_a_write(self) -> None:
         omp_root = self.home / ".omp"
-        omp_root.mkdir()
-        ops = self.operations()
+        (omp_root / "agent").mkdir(parents=True)
+        ops = self.operations("oh-my-pi")
         self.assertEqual(
             self.omp_targets(ops), [(omp_root / "agent" / "AGENTS.md").resolve()]
         )
+
+    def test_unselected_existing_root_missing_file_is_not_a_write(self) -> None:
+        (self.home / ".omp" / "agent").mkdir(parents=True)
+        ops = self.operations()
+        self.assertEqual(self.omp_targets(ops), [])
 
     def test_skipped_when_default_root_missing(self) -> None:
         ops = self.operations()
@@ -202,18 +213,18 @@ class BuildOperationsTargetTests(unittest.TestCase):
         ops = self.operations(PI_CODING_AGENT_DIR="")
         self.assertEqual(self.omp_targets(ops), [])
 
-    def test_profile_targets_profile_agent_dir(self) -> None:
-        ops = self.operations(OMP_PROFILE="work")
-        self.assertEqual(
-            self.omp_targets(ops),
-            [
-                (
-                    self.home / ".omp" / "profiles" / "work" / "agent" / "AGENTS.md"
-                ).resolve()
-            ],
-        )
+    def test_missing_profile_dir_is_not_created(self) -> None:
+        ops = self.operations("oh-my-pi", OMP_PROFILE="work")
+        self.assertEqual(self.omp_targets(ops), [])
+        self.assertFalse((self.home / ".omp").exists())
 
-    def test_config_dir_moves_detected_root_and_target(self) -> None:
+    def test_selected_profile_dir_is_the_write_target(self) -> None:
+        agent = self.home / ".omp" / "profiles" / "work" / "agent"
+        agent.mkdir(parents=True)
+        ops = self.operations("oh-my-pi", OMP_PROFILE="work")
+        self.assertEqual(self.omp_targets(ops), [(agent / "AGENTS.md").resolve()])
+
+    def test_config_dir_moves_detected_root_and_selected_target(self) -> None:
         (self.home / "custom-omp").mkdir()
         patched = scrubbed_environ(
             HOME=str(self.home),
@@ -225,7 +236,11 @@ class BuildOperationsTargetTests(unittest.TestCase):
             self.assertEqual(
                 onboard.detect_omp_root(), (self.home / "custom-omp").resolve()
             )
-        ops = self.operations(PI_CONFIG_DIR="custom-omp")
+        ops = self.operations("oh-my-pi", PI_CONFIG_DIR="custom-omp")
+        self.assertEqual(self.omp_targets(ops), [])
+        self.assertFalse((self.home / "custom-omp" / "agent").exists())
+        (self.home / "custom-omp" / "agent").mkdir()
+        ops = self.operations("oh-my-pi", PI_CONFIG_DIR="custom-omp")
         self.assertEqual(
             self.omp_targets(ops),
             [(self.home / "custom-omp" / "agent" / "AGENTS.md").resolve()],
@@ -243,39 +258,23 @@ class BuildOperationsTargetTests(unittest.TestCase):
         with mock.patch.dict(os.environ, patched, clear=True):
             self.assertEqual(onboard.detect_omp_root(), joined.resolve())
 
-    def omp_operation(self, ops: list[onboard.Operation]) -> onboard.Operation:
-        (operation,) = [op for op in ops if op.label == "omp global AGENTS.md"]
-        return operation
-
-    def test_missing_variable_dir_created_and_written_on_apply(self) -> None:
+    def test_planning_does_not_create_a_missing_variable_dir(self) -> None:
         agent_dir = self.home / "fresh-agent"
+        ops = self.operations("oh-my-pi", PI_CODING_AGENT_DIR=str(agent_dir))
+        self.assertEqual(self.omp_targets(ops), [])
         self.assertFalse(agent_dir.exists())
-        ops = self.operations(PI_CODING_AGENT_DIR=str(agent_dir))
-        operation = self.omp_operation(ops)
-        action = onboard.copy_operation(operation)
-        self.assertEqual(action, "copied")
-        written = agent_dir / "AGENTS.md"
-        self.assertTrue(written.is_file())
-        self.assertEqual(written.read_bytes(), Path(operation.source).read_bytes())
 
-    def test_tilde_value_creates_literal_tilde_directory_under_cwd(self) -> None:
-        # omp 18.19.0 never expands "~": "~/tilde-agent" resolves to a
-        # directory literally named "~" under the process current directory,
-        # and the write creates it there -- never under the user home.
+    def test_tilde_value_is_not_created_under_cwd(self) -> None:
         cwd = Path(self.temp_dir.name).resolve() / "cwd"
         cwd.mkdir()
         previous = os.getcwd()
         try:
             os.chdir(cwd)
-            ops = self.operations(PI_CODING_AGENT_DIR="~/tilde-agent")
-            operation = self.omp_operation(ops)
-            self.assertEqual(
-                operation.target, cwd / "~" / "tilde-agent" / "AGENTS.md"
-            )
-            onboard.copy_operation(operation)
+            ops = self.operations("oh-my-pi", PI_CODING_AGENT_DIR="~/tilde-agent")
+            self.assertEqual(self.omp_targets(ops), [])
         finally:
             os.chdir(previous)
-        self.assertTrue((cwd / "~" / "tilde-agent" / "AGENTS.md").is_file())
+        self.assertFalse((cwd / "~").exists())
         self.assertFalse((self.home / "tilde-agent").exists())
 
 
@@ -288,6 +287,7 @@ class CheckReportTests(unittest.TestCase):
         base = Path(self.temp_dir.name).resolve()
         self.home = base / "home"
         self.home.mkdir()
+        (base / "codex").mkdir()
         self.env = scrubbed_environ(
             HOME=str(self.home),
             USERPROFILE=str(self.home),
@@ -310,33 +310,52 @@ class CheckReportTests(unittest.TestCase):
 
     def test_check_reports_variable_target(self) -> None:
         agent_dir = self.home / "explicit-agent"
+        missing = self.check_paths(PI_CODING_AGENT_DIR=str(agent_dir))
+        self.assertIsNone(missing["ompGlobalAgents"])
+        self.assertIsNone(missing["ompRoot"])
+        self.assertFalse(agent_dir.exists())
+        agent_dir.mkdir()
         paths = self.check_paths(PI_CODING_AGENT_DIR=str(agent_dir))
-        self.assertEqual(
-            paths["ompGlobalAgents"], str(agent_dir / "AGENTS.md")
-        )
+        self.assertEqual(paths["ompGlobalAgents"], str(agent_dir / "AGENTS.md"))
+        # detect_omp_root ignores PI_CODING_AGENT_DIR.
         self.assertIsNone(paths["ompRoot"])
 
     def test_check_reports_default_when_root_exists(self) -> None:
         omp_root = self.home / ".omp"
-        omp_root.mkdir()
+        (omp_root / "agent").mkdir(parents=True)
         paths = self.check_paths()
         self.assertEqual(paths["ompRoot"], str(omp_root))
         self.assertEqual(paths["ompGlobalAgents"], str(omp_root / "agent" / "AGENTS.md"))
 
     def test_check_resolves_symlink_home_when_variable_unset(self) -> None:
         real_home = self.home / "real-home"
-        omp_root = real_home / ".omp"
-        omp_root.mkdir(parents=True)
+        rules = real_home / ".omp" / "agent" / "AGENTS.md"
+        rules.parent.mkdir(parents=True)
+        rules.write_bytes(b"protected omp rules\n")
         link_home = self.home / "link-home"
         try:
             link_home.symlink_to(real_home, target_is_directory=True)
         except OSError as error:
             self.skipTest(f"symlink creation unavailable: {error}")
-        paths = self.check_paths(HOME=str(link_home), USERPROFILE=str(link_home))
-        self.assertEqual(
-            paths["ompGlobalAgents"],
-            str((omp_root / "agent" / "AGENTS.md").resolve()),
+        merged = dict(self.env)
+        merged.update(HOME=str(link_home), USERPROFILE=str(link_home))
+        completed = subprocess.run(
+            (sys.executable, str(ONBOARD), "check", "--json"),
+            check=False,
+            capture_output=True,
+            text=True,
+            env=merged,
+            timeout=120,
         )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertIsNone(payload["paths"]["ompGlobalAgents"])
+        agents = payload["globalAgents"]
+        resolved = str(rules.resolve())
+        self.assertFalse(any(row["path"] == resolved or Path(row["path"]).resolve() == rules.resolve()
+                             for row in agents["targets"]))
+        self.assertTrue(any("not followed" in warning for warning in agents["warnings"]))
+        self.assertEqual(rules.read_bytes(), b"protected omp rules\n")
 
     def test_check_reports_none_when_unconfigured(self) -> None:
         paths = self.check_paths()

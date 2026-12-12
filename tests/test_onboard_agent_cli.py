@@ -161,6 +161,11 @@ class AgentCliCommandTests(unittest.TestCase):
         marker = self.root / "unexpected-probe"
         self.write_executable("graft", f'#!/bin/sh\n: > "{marker}"\nexit 99\n')
         for platform in ("codex", "omp"):
+            # Scheme A: plan blocks unless the selected native root already exists.
+            if platform == "codex":
+                (self.home / ".codex").mkdir(exist_ok=True)
+            else:
+                (self.home / ".omp" / "agent").mkdir(parents=True, exist_ok=True)
             for action in ("plan", "check"):
                 with self.subTest(platform=platform, action=action):
                     completed = self.run_onboard(action, "--platform", platform, "--json")

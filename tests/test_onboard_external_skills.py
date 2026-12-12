@@ -1167,6 +1167,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 original = skills_dir / "diagnosing-bugs" / "SKILL.md"
                 original.parent.mkdir(parents=True)
                 original.write_text("previous payload", encoding="utf-8")
+                (self.home / ".codex").mkdir(exist_ok=True)
                 args = onboard.build_parser().parse_args(
                     [
                         mode,
@@ -1277,9 +1278,10 @@ class ExternalSkillInstallTests(unittest.TestCase):
         self.assertEqual(launcher.read_bytes(), b"historical launcher; never execute\n")
 
     def test_reset_rechecks_skills_and_registrations_after_external_staging(self) -> None:
+        import sbtd_global_agents
+        import sbtd_migration_files
         from onboard_contracts import canonical_json_bytes, operation_id, resource_id
         from sbtd_migration_files import require_private_directory, snapshot
-        import sbtd_migration_files
 
         onboard = self.load_onboard_module()
         cases = (
@@ -1362,20 +1364,30 @@ class ExternalSkillInstallTests(unittest.TestCase):
                 ).encode()
                 stage = onboard.stage_external_skills
                 rename_entry = sbtd_migration_files.rename_entry_exclusive
+                real_publish = sbtd_global_agents._publish
 
-                def change_after_backup(source, destination):
+                def change_after_backup(
+                    source, destination, *, changed=changed, agents=agents, fenced_rules=fenced_rules,
+                ):
                     rename_entry(source, destination)
                     if changed == "fence-after-backup" and source == agents:
                         agents.write_bytes(fenced_rules)
-                    if changed.startswith("fence-after-global-backup") and source == global_agents:
+
+                def publish_with_race(
+                    path, raw, before, stamp, parents, access, *, guard,
+                    global_agents=global_agents, changed=changed, agents=agents,
+                    fenced_rules=fenced_rules, concurrent=concurrent, domain=domain,
+                    global_original=global_original, real_publish=real_publish,
+                ):
+                    if path == global_agents and changed.startswith("fence-after-global-backup"):
                         agents.write_bytes(fenced_rules)
                         if changed.endswith("-occupied"):
                             global_agents.write_bytes(concurrent)
                         elif changed.endswith("-replaced"):
-                            # Leave the original available outside the backup name. A
-                            # byte-identical but foreign inode does not authorize restore.
-                            rename_entry(destination, domain / "fixture-original.md")
-                            destination.write_bytes(global_original)
+                            # A foreign inode with the original bytes is not the backed-up original.
+                            global_agents.rename(domain / "fixture-original.md")
+                            global_agents.write_bytes(global_original)
+                    return real_publish(path, raw, before, stamp, parents, access, guard=guard)
 
                 def change_during_staging(*args):
                     staged = stage(*args)
@@ -1418,6 +1430,7 @@ class ExternalSkillInstallTests(unittest.TestCase):
                             wraps=sbtd_migration_files.rename_directory_exclusive,
                         ) as move,
                         mock.patch.object(sbtd_migration_files, "rename_entry_exclusive", side_effect=change_after_backup),
+                        mock.patch.object(sbtd_global_agents, "_publish", side_effect=publish_with_race),
                         contextlib.redirect_stdout(stdout),
                         contextlib.redirect_stderr(io.StringIO()),
                     ):
@@ -1431,23 +1444,40 @@ class ExternalSkillInstallTests(unittest.TestCase):
                     self.assertEqual(agents.read_bytes(), fenced_rules)
                     if changed.endswith("-occupied"):
                         self.assertEqual(global_agents.read_bytes(), concurrent)
-                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertNotEqual(global_agents.read_bytes(), onboard.GLOBAL_AGENTS_TEMPLATE.read_bytes())
+                        self.assertEqual(list(domain.glob("AGENTS.md.*")), [])
+                        (held_row,) = payload["backups"]
+                        held = Path(held_row["backup"])
+                        self.assertEqual(held_row["target"], str(global_agents))
+                        self.assertTrue(held.is_relative_to(self.home / ".sbtd-global-agents"))
                         self.assertEqual(held.read_bytes(), global_original)
-                        self.assertTrue(os.path.samestat(held.stat(), original_identity))
-                        self.assertEqual(payload["backups"], [{"target": str(global_agents), "backup": str(held)}])
-                    elif changed.endswith("-replaced"):
-                        self.assertFalse(global_agents.exists())
-                        (held,) = list(domain.glob("AGENTS.md.*"))
                         self.assertFalse(os.path.samestat(held.stat(), original_identity))
-                        self.assertEqual(held.read_bytes(), global_original)
+                    elif changed.endswith("-replaced"):
+                        self.assertEqual(global_agents.read_bytes(), global_original)
+                        self.assertFalse(os.path.samestat(global_agents.stat(), original_identity))
+                        self.assertNotEqual(global_agents.read_bytes(), onboard.GLOBAL_AGENTS_TEMPLATE.read_bytes())
                         recovered = domain / "fixture-original.md"
                         self.assertTrue(os.path.samestat(recovered.stat(), original_identity))
-                        self.assertEqual(payload["backups"], [{"target": str(global_agents), "backup": str(held)}])
-                    elif changed == "fence-after-backup":
-                        (held,) = list(domain.glob("AGENTS.md.*"))
+                        self.assertEqual(list(domain.glob("AGENTS.md.*")), [])
+                        (held_row,) = payload["backups"]
+                        held = Path(held_row["backup"])
                         self.assertEqual(held.read_bytes(), global_original)
-                        self.assertTrue(os.path.samestat(held.stat(), original_identity))
+                        self.assertTrue(held.is_relative_to(self.home / ".sbtd-global-agents"))
+                    elif changed == "fence-after-global-backup":
                         self.assertEqual(global_agents.read_bytes(), onboard.GLOBAL_AGENTS_TEMPLATE.read_bytes())
+                        self.assertEqual(list(domain.glob("AGENTS.md.*")), [])
+                        (held_row,) = payload["backups"]
+                        held = Path(held_row["backup"])
+                        self.assertEqual(held.read_bytes(), global_original)
+                        self.assertTrue(held.is_relative_to(self.home / ".sbtd-global-agents"))
+                    elif changed == "fence-after-backup":
+                        self.assertEqual(global_agents.read_bytes(), onboard.GLOBAL_AGENTS_TEMPLATE.read_bytes())
+                        self.assertEqual(list(domain.glob("AGENTS.md.*")), [])
+                        vault_backups = [
+                            Path(row["backup"]) for row in payload["backups"]
+                            if Path(row["backup"]).is_relative_to(self.home / ".sbtd-global-agents")
+                        ]
+                        self.assertEqual([path.read_bytes() for path in vault_backups], [global_original])
                     else:
                         self.assertEqual(global_agents.read_bytes(), global_original)
                         self.assertTrue(os.path.samestat(global_agents.stat(), original_identity))

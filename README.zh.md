@@ -14,7 +14,7 @@
 
 SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent 负责执行，工作流负责把范围、授权和验证说清楚。
 
-本仓库是**配置与 Skill 的摘录／同步源**，不是真实业务应用。工作流主线面向 **Codex 与 Oh My Pi（OMP）**；安装器也提供 Claude Code、Kimi 适配入口。有适配入口，不等于各宿主行为已取得同等验证。
+本仓库是**配置与 Skill 的摘录／同步源**，不是真实业务应用。Onboard 支持 Codex、Oh My Pi（OMP）、Antigravity、Claude Code 与 Kimi。安装器支持不代表各宿主以相同方式加载文件。
 
 > **正式版：[v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0)。** 该标签包含 14 个 bundled Skills 和 19 个 required external Skills。详见[中文变更日志](CHANGELOG.zh.md)或[英文版](CHANGELOG.md)。
 >
@@ -64,7 +64,7 @@ npx skills list --global --agent codex
 逐项目报告实际写入、备份、跳过的检查与剩余操作。
 ```
 
-OMP 初始化将 `codex` 改为 `omp`。多个项目路径用英文逗号分隔。正常初始化会把所选版本的 bundled 和 required external Skills 安装到全局目录；可选工具仍遵守各自的确认门。
+OMP 选 `omp`，Antigravity 选 `agy`。多个项目路径用英文逗号分隔。正常初始化会把 bundled 与 required external Skills 安装到全局目录；可选工具仍须单独确认。
 
 Onboard 的契约、状态与迁移校验需要 **Python 3.10+** 和声明依赖。审阅并授权依赖安装后，使用实际执行已安装副本的解释器运行：
 
@@ -72,9 +72,9 @@ Onboard 的契约、状态与迁移校验需要 **Python 3.10+** 和声明依赖
 python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.txt
 ```
 
-> **先看清写入范围。** 正常 `init`/`reset` 默认写入 Codex 全局规则；omp 全局规则文件的目标遵守 omp 18.19.0 自身的解析：`PI_CODING_AGENT_DIR` 非空时备份并覆盖 `<变量目录>/AGENTS.md`（相对值——包括开头的 `~`——按进程当前目录解析，`~/x` 指当前目录下名为 `~` 的目录；目录缺失时创建）；命名 profile（`OMP_PROFILE` 优先于 `PI_PROFILE`）生效时目标为 `profiles/<名>/agent/AGENTS.md` 并忽略该变量；否则回退 `~/.omp/agent/AGENTS.md` 且仅当 `~/.omp` 已存在才写入，`PI_CONFIG_DIR` 指定替换 `.omp` 的 home 下子目录名（绝对值也同样拼到 home 下，不作为绝对路径使用）。选择 platform 不等于选择全局 AGENTS 目标；`--global-agents-path` 只改变 Codex 目标。不希望全局写入时，使用 project-only 模式。
+> **先看清写入范围。** `init` 或 `reset` 前先启动或初始化所选宿主。即使 CLI 可用，Onboard 仍要求原生配置根已存在。Antigravity 只有 App、有 `~/.gemini/config/` 即可；默认 Skill 目标为 `~/.gemini/config/skills/`。Onboard 不经 npm 安装 `agy`，也不写它的 MCP 配置。需要零全局写入时用 project-only。
 
-若默认 Codex `AGENTS.md` 是指向另一份已选规则文件的符号链接，请在计划中核对两个目标。普通安装会备份链接本身，并分别写入各目标对应的模板；重复选择同一个目录项仍只写一次。
+计划列出已有宿主、路径来源及可能的加载冲突。`--yes` 保留其他宿主的自定义规则，除非加 `--sync-detected-hosts` 或交互确认同步。`--global-agents-path` 独占规则文件，不授权新的 Skill 目标。Onboard 跳过同字节文件，拒绝规则路径上的链接，并在私有 vault 保存原件。用回执和 `rollback-global-agents --receipt <path> --yes` 恢复有写入证明、且未漂移的文件。
 
 [Bootstrap 说明](sbtd-workflow-onboard/REFERENCE.md#official-skills-cli-bootstrap) · [初始化契约](sbtd-workflow-onboard/REFERENCE.md#two-execution-modes) · [路径解析](sbtd-workflow-onboard/REFERENCE.md#paths)
 

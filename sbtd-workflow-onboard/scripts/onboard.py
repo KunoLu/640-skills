@@ -36,7 +36,6 @@ if __name__ == "__main__":
 
 if TYPE_CHECKING:
     from sbtd_identity import IdentityResult
-    from sbtd_installer_omp import RulesMirrorPlan
 from apply_external_overlays import (
     check_policy,
     manifest_overlays,
@@ -47,6 +46,7 @@ from apply_external_overlays import (
     write_overlay,
 )
 from onboard_arguments import (
+    AGENT_PLATFORM_HELP,
     SingleValueAction,
     WorkflowArgumentParser,
     _add_migration_context,
@@ -57,6 +57,7 @@ from onboard_arguments import (
     add_retirement_options,
     add_recovery_parser,
     add_upgrade_parser,
+    normalize_agent_platform,
     validate_cleanup_legacy_args,
     validate_developer_name,
     validate_migration_args,
@@ -65,8 +66,10 @@ from onboard_arguments import (
     validate_retirement_args,
     validate_upgrade_args,
 )
-from onboard_contracts import canonical_json_bytes, catalog_entry_error
+from onboard_contracts import ContractError, canonical_json_bytes, catalog_entry_error
+import sbtd_global_agents as global_rules
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
+from sbtd_installer_omp import DestinationChanged
 from sbtd_project import (
     StateInspection,
     TaskDataError,
@@ -289,18 +292,13 @@ AGENT_CLI_SPECS = {
         "versionArgs": ("--version",),
         "advice": "Install the latest Oh My Pi CLI globally from @oh-my-pi/pi-coding-agent and verify the omp command. Upstream recommends its native or Bun installer, so npm installation must pass the command verification gate.",
     },
-}
-AGENT_PLATFORM_ALIASES = {
-    "codex": "codex",
-    "claude": "claude",
-    "claude-code": "claude",
-    "claudecode": "claude",
-    "kimi": "kimi",
-    "kimi-code": "kimi",
-    "kimicode": "kimi",
-    "oh-my-pi": "oh-my-pi",
-    "ohmypi": "oh-my-pi",
-    "omp": "oh-my-pi",
+    "antigravity": {
+        "label": "Antigravity",
+        "command": "agy",
+        "npmPackage": None,
+        "versionArgs": ("--version",),
+        "advice": "Install Antigravity CLI manually: https://antigravity.google/docs/install/?tab=cli",
+    },
 }
 BUNDLED_SKILLS = tuple(SKILL_SOURCES.keys())
 MATTPOCOCK_CANONICAL_SKILLS = (
@@ -439,25 +437,9 @@ def detect_omp_root() -> Path | None:
 
 
 def omp_agents_target() -> tuple[Path, bool]:
-    """Resolve the OMP user-level AGENTS.md OMP 18.19.0 reads, plus explicitness.
-
-    Explicit means a non-empty PI_CODING_AGENT_DIR or a named profile selected
-    the agent directory; onboard then writes the target even when it does not
-    exist yet. Without an explicit selector the historical rule stands: the
-    target lives under the default config root and onboard writes only when
-    that root already exists, never creating it.
-    """
-    from sbtd_omp_sources import active_omp_agent_dir
-
-    resolved = active_omp_agent_dir(home=user_home(), environ=os.environ)
-    agent_dir = resolved["agent_dir"]
-    assert isinstance(agent_dir, Path)
-    explicit = bool(resolved["override"]) or resolved["profile"] is not None
-    return agent_dir / "AGENTS.md", explicit
-
-
-def omp_global_agents_path(omp_root: Path) -> Path:
-    return omp_root / "agent" / "AGENTS.md"
+    """Historical migration discovery retains the active OMP path and explicit selector."""
+    root, source = global_rules.native_root("oh-my-pi", user_home(), os.environ)
+    return root / "AGENTS.md", source not in {"default", "PI_CONFIG_DIR"}
 
 
 def known_global_skills_dirs() -> tuple[Path, ...]:
@@ -876,16 +858,8 @@ def check_cli_tool(spec: dict[str, str | tuple[str, ...]]) -> dict[str, object]:
     return result
 
 
-def normalize_agent_platform(value: str) -> str:
-    normalized = value.strip().lower().replace("_", "-")
-    platform_name = AGENT_PLATFORM_ALIASES.get(normalized)
-    if not platform_name:
-        allowed = ", ".join(("codex", "claude", "kimi", "oh-my-pi", "omp"))
-        raise SystemExit(
-            f"Unsupported Agent platform: {value}. Allowed values: {allowed}"
-        )
-    return platform_name
-
+def setup_platform(args: argparse.Namespace) -> str:
+    return normalize_agent_platform(getattr(args, "platform", None) or "codex")
 
 def check_agent_cli(platform_value: str) -> dict[str, object]:
     platform_name = normalize_agent_platform(platform_value)
@@ -897,7 +871,7 @@ def check_agent_cli(platform_value: str) -> dict[str, object]:
         command_output((command, *version_args), timeout=10) if path else (None, "")
     )
     version = output.splitlines()[0] if code == 0 and output else None
-    npm_package = str(spec["npmPackage"])
+    npm_package = spec["npmPackage"]
     result: dict[str, object] = {
         "mode": "check-agent-cli",
         "platform": platform_name,
@@ -907,10 +881,10 @@ def check_agent_cli(platform_value: str) -> dict[str, object]:
         "version": version,
         "installed": bool(path and version),
         "npmPackage": npm_package,
-        "installCommand": f"npm install -g {npm_package}@latest",
+        "installCommand": f"npm install -g {npm_package}@latest" if npm_package else None,
         "verifyCommand": command_display((command, *version_args)),
         "advice": spec["advice"],
-        "runtime": check_npm_runtime(),
+        "runtime": check_npm_runtime() if npm_package else None,
     }
     if path and not version:
         result["verificationFailed"] = True
@@ -2168,9 +2142,8 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
     from sbtd_onboard_retirement import retired_skills_report
 
     project_roots = resolve_project_roots(args)
-    global_skills_dir, global_skills_dir_source = resolve_global_skills_dir(
-        getattr(args, "global_skills_dir", None)
-    )
+    global_skills_dir, global_skills_dir_source = scoped_skills_resolution(args)
+    rules = _global_rules_plan(args)
     runtime = check_npm_runtime()
     skills = [
         check_skill(name, "bundled", global_skills_dir, None) for name in BUNDLED_SKILLS
@@ -2204,8 +2177,8 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
         "skills": [item["name"] for item in skills if not item["installed"]],
     }
 
-    omp_root = detect_omp_root()
-    omp_agents, omp_agents_explicit = omp_agents_target()
+    omp_rules = next((row for row in rules.targets if row.platform == "oh-my-pi" and row.parent), None)
+    omp_root = None if getattr(args, "global_agents_path", None) else detect_omp_root()
     from sbtd_language_tooling import check_language_tooling
 
     language_tooling = check_language_tooling(project_roots)
@@ -2217,16 +2190,9 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
             "globalSkillsDirSource": global_skills_dir_source,
             "projectRoots": [str(project_root) for project_root in project_roots],
             "ompRoot": str(omp_root) if omp_root else None,
-            "ompGlobalAgents": (
-                str(omp_agents)
-                if omp_agents_explicit
-                else (
-                    str(omp_global_agents_path(omp_root).resolve())
-                    if omp_root is not None
-                    else None
-                )
-            ),
+            "ompGlobalAgents": str(omp_rules.path) if omp_rules else None,
         },
+        "globalAgents": rules.report(),
         "runtime": runtime,
         "tools": tools,
         "skills": skills,
@@ -2236,7 +2202,7 @@ def build_check_results(args: argparse.Namespace) -> dict[str, object]:
         "ponytailProvider": detect_ponytail_provider(global_skills_dir),
         "contentAlignment": check_content_alignment(global_skills_dir),
         "retiredSkills": retired_skills_report(
-            resolve_global_skills_dir(getattr(args, "global_skills_dir", None), follow_links=False)[0]
+            scoped_skills_resolution(args, follow_links=False)[0]
         ),
         "languageTooling": language_tooling,
     }
@@ -2392,13 +2358,20 @@ def run_language_tooling_step(
     Detection and guidance are always read-only; the pending configuration
     writes run only with the separate ``--language-tooling`` consent flag.
     """
-    if mode not in {"init", "init-projects"}:
+    if mode != "init":
         return None
     from sbtd_language_tooling import apply_language_tooling, check_language_tooling
 
     report = check_language_tooling(resolve_project_roots(args))
     if report["status"] == "skipped":
         return report
+    if getattr(args, "language_tooling", False):
+        root, _ = global_rules.native_root("oh-my-pi", user_home(), os.environ)
+        try:
+            _external_directory_path(root, allow_absent=False)
+        except (ContractError, OSError, RuntimeError):
+            return {**report, "status": "skipped",
+                    "nextStep": f"Start or initialize OMP first; the native configuration root must exist: {root}"}
     return apply_language_tooling(
         report, confirmed=bool(getattr(args, "language_tooling", False))
     )
@@ -2414,6 +2387,7 @@ def print_check_results(results: dict[str, object], as_json: bool) -> None:
     print(f"Platform: {results['platform']}")
     paths = results["paths"]
     print(f"Global skills: {paths['globalSkillsDir']}")
+    global_rules.print_plan(results["globalAgents"])
     alignment = results.get("contentAlignment", {})
     print(f"Skills-only content alignment: {alignment.get('status', 'unverified')}")
     if alignment.get("status") != "aligned":
@@ -2694,33 +2668,11 @@ def _publish_rules_file(staged: Path, target: Path, flags: int) -> None:
 
 
 def copy_operation(
-    operation: Operation, *, reset: _ResetSkillCommit | None = None, omp_rules: RulesMirrorPlan | None = None,
+    operation: Operation, *, reset: _ResetSkillCommit | None = None, native_skills: bool = False,
 ) -> str:
     if operation.same_location:
         return "skipped-same-location"
     sealed_states = reset.sealed_states if reset is not None else None
-    if omp_rules is not None:
-        # Every target in the approved first-run tree was absent. Never
-        # back up, skip as already valid, or withdraw a new occupant there.
-        target = operation.target
-        directory = operation.kind == "dir"
-
-        def prepare(staged: Path) -> None:
-            if directory:
-                shutil.copytree(operation.source, staged)
-            else:
-                shutil.copy2(operation.source, staged)
-
-        def authorize() -> None:
-            if reset is not None:
-                if not directory:
-                    _require_project_agents_clear(target, reset.project_rules)
-                reset.require_observation_clear(target)
-            if directory and sealed_states is not None:
-                _require_reset_skill_state(target, sealed_states)
-
-        omp_rules.publish_setup(target, prepare, authorize, directory=directory)
-        return "copied"
     if (
         operation.kind == "dir"
         and operation.skip_when_valid
@@ -2757,7 +2709,10 @@ def copy_operation(
             # The backup vacated this name. Never overwrite a new occupant.
             _publish_rules_file(staged, anchor / target.name, flags)
         return "copied"
-    operation.target.parent.mkdir(parents=True, exist_ok=True)
+    if native_skills:
+        _external_directory_path(operation.target.parent, allow_absent=False)
+    else:
+        operation.target.parent.mkdir(parents=True, exist_ok=True)
     if operation.kind == "ensure-file-block":
         return ensure_file_contains(
             operation.source, operation.target, before_write=reset.require_observation_clear if reset else None,
@@ -4072,15 +4027,15 @@ def _external_prepare_cleanup_state(
 
 
 def stage_external_skills(
-    selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, *, fresh_root: bool = False,
+    selected: list[str], resolved: dict[str, dict[str, object]], target_dir: Path, *,
+    native_rules: global_rules.RulesPlan | None = None,
 ) -> Path:
     target_dir = _external_directory_path(target_dir, allow_absent=True)
-    if fresh_root:
-        target_dir.mkdir()
-        staging = target_dir
+    if native_rules is not None:
+        _ensure_native_skills_directory(native_rules, target_dir)
     else:
         target_dir.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=".sbtd-external-staging-", dir=target_dir))
+    staging = Path(tempfile.mkdtemp(prefix=".sbtd-external-staging-", dir=target_dir))
     identity: os.stat_result | None = None
     copied: dict[str, os.stat_result] = {}
     writing_notices: str | None = None
@@ -4662,8 +4617,39 @@ def remove_legacy_external_targets(
     return results
 
 
+def scoped_skills_resolution(args: argparse.Namespace, *, follow_links: bool = True) -> tuple[Path, str]:
+    selected = getattr(args, "global_skills_dir", None)
+    host = setup_platform(args)
+    if not selected and host in {"antigravity", "claude"}:
+        root, _ = global_rules.native_root(host, user_home(), os.environ)
+        return root / "skills", "platform-default"
+    path, source = resolve_global_skills_dir(selected, follow_links=follow_links)
+    if source == "platform-default" and host in {"oh-my-pi", "kimi"} and not path.parent.is_dir():
+        return user_home() / ".agents" / "skills", "shared-platform-default"
+    return path, source
+
+
+def _ensure_native_skills_directory(rules: global_rules.RulesPlan, path: Path) -> None:
+    from sbtd_installer_omp import _pin_parent
+
+    rules.require_root()
+    assert rules.root_identity is not None and path.parent == rules.root
+    with ExitStack() as stack:
+        descriptors, _ = _pin_parent(path, rules.root_identity, stack)
+        rules.require_root()
+        try:
+            if os.name == "nt":
+                path.mkdir()
+            else:
+                os.mkdir(path.name, dir_fd=descriptors[-1])
+        except FileExistsError:
+            pass
+        rules.require_root()
+        _external_directory_path(path, allow_absent=False)
+
+
 def scoped_skills_root(args: argparse.Namespace) -> Path:
-    return resolve_global_skills_dir(args.global_skills_dir)[0]
+    return scoped_skills_resolution(args)[0]
 
 
 def external_migration_timestamp() -> str:
@@ -4865,7 +4851,6 @@ def execute_external_skill_install(
     workspace: tempfile.TemporaryDirectory[str] | None = None
     transaction: dict[str, object]
     retained: list[str] = []
-    outcome_unknown = False
     try:
         targets = [target_dir / name for name in (*selected, *external_transaction_aliases(selected))]
         check_skill_replacement_targets(targets)
@@ -4874,40 +4859,14 @@ def execute_external_skill_install(
                 _require_skill_withdrawal_clear(target)
         workspace = tempfile.TemporaryDirectory(prefix="sbtd-onboard-external-sources-")
         resolved = resolve_external_install_sources(selected, args.source, Path(workspace.name))
-        omp_rules = getattr(args, "_installer_omp_rules", None)
-        if omp_rules is not None and str(target_dir) != omp_rules.skills_root:
-            from sbtd_installer_omp import RulesScopeChanged
-
-            raise RulesScopeChanged
-        if omp_rules is not None and omp_rules.covers_setup_target(target_dir):
-            from sbtd_installer_omp import RulesScopeChanged
-
-            def prepare(staged: Path) -> None:
-                stage_external_skills(selected, resolved, staged, fresh_root=True)
-
-            def authorize() -> None:
-                if reset is not None:
-                    for target in targets:
-                        reset.require_observation_clear(target)
-                    if reset.sealed_states is not None:
-                        for path in reset.sealed_states:
-                            _require_reset_skill_state(Path(path), reset.sealed_states)
-
-            try:
-                omp_rules.publish_setup(target_dir, prepare, authorize, directory=True)
-            except RulesScopeChanged as error:
-                outcome_unknown = error.published
-                raise
-            results = [
-                _external_commit_result(name, target_dir / name, resolved[name], existed=False)
-                for name in selected
-            ]
-            transaction = {"status": "committed", "rolledBack": False, "rollbackErrors": [], "rollbackPath": None}
-        else:
-            staging = stage_external_skills(selected, resolved, target_dir)
-            results, transaction = commit_external_skill_transaction(
-                selected, resolved, target_dir, staging, reset=reset,
-            )
+        native_rules = getattr(args, "_native_rules", None)
+        staging = (
+            stage_external_skills(selected, resolved, target_dir, native_rules=native_rules)
+            if native_rules is not None else stage_external_skills(selected, resolved, target_dir)
+        )
+        results, transaction = commit_external_skill_transaction(
+            selected, resolved, target_dir, staging, reset=reset,
+        )
     except Exception as exc:  # noqa: BLE001 - commit handles its own mutation failures.
         results = [
             {"name": name, "repo": EXTERNAL_SKILL_SOURCES[name]["repo"],
@@ -4916,7 +4875,7 @@ def execute_external_skill_install(
             for name in selected
         ]
         transaction = {
-            "status": "outcome-unknown" if outcome_unknown else "aborted-before-commit", "rolledBack": False,
+            "status": "aborted-before-commit", "rolledBack": False,
             "rollbackErrors": [], "rollbackPath": None,
         }
         if isinstance(exc, ExternalCleanupError):
@@ -5486,9 +5445,7 @@ def promote_external_skills_stable(args: argparse.Namespace) -> int:
 
 
 def missing_required_external_skills(args: argparse.Namespace) -> list[str]:
-    global_skills_dir = resolve_global_skills_dir(
-        getattr(args, "global_skills_dir", None)
-    )[0]
+    global_skills_dir = scoped_skills_root(args)
     return [
         name
         for name in EXTERNAL_SKILL_SOURCES
@@ -5500,8 +5457,6 @@ def install_required_external_skills(
     args: argparse.Namespace, *, overwrite: bool = False,
     target_dir: Path | None = None, reset: _ResetSkillCommit | None = None,
 ) -> dict[str, object] | None:
-    omp_rules = getattr(args, "_installer_omp_rules", None)
-    first_run = omp_rules is not None and omp_rules.covers_setup_target(Path(omp_rules.skills_root))
     if overwrite:
         selected = list(EXTERNAL_SKILL_SOURCES)
         if not args.json:
@@ -5510,7 +5465,7 @@ def install_required_external_skills(
                 + ", ".join(selected)
             )
     else:
-        selected = list(EXTERNAL_SKILL_SOURCES) if first_run else missing_required_external_skills(args)
+        selected = missing_required_external_skills(args)
         if not selected:
             return None
         if not args.json:
@@ -5528,7 +5483,7 @@ def install_required_external_skills(
         yes=True,
         json=args.json,
         expand_dependencies=overwrite,
-        _installer_omp_rules=omp_rules,
+        _native_rules=getattr(args, "_native_rules", None),
     )
     selected = parse_skill_names(install_args)
     if target_dir is None:
@@ -5693,6 +5648,14 @@ def ensure_npm(args: argparse.Namespace) -> int:
 
 
 def install_agent_cli(args: argparse.Namespace) -> int:
+    if normalize_agent_platform(args.platform) == "antigravity":
+        advice = AGENT_CLI_SPECS["antigravity"]["advice"]
+        if args.json:
+            print(json.dumps({"mode": "install-agent-cli", "platform": "antigravity",
+                              "status": "manual-install", "advice": advice}))
+        else:
+            print(advice)
+        return 0
     before = check_agent_cli(args.platform)
     payload: dict[str, object] = {
         "mode": "install-agent-cli",
@@ -6877,33 +6840,56 @@ def install_playwright_cli(args: argparse.Namespace) -> int:
     return 0 if after["installed"] else 1
 
 
-def build_operations(mode: str, args: argparse.Namespace) -> list[Operation]:
+def _global_rules_plan(args: argparse.Namespace) -> global_rules.RulesPlan:
+    host = setup_platform(args)
+    explicit = getattr(args, "global_agents_path", None)
+    plan = global_rules.discover(
+        GLOBAL_AGENTS_TEMPLATE.read_bytes(), platform=host, home=user_home(), environ=os.environ,
+        explicit=explicit, sync=getattr(args, "sync_detected_hosts", False),
+    )
+    if not plan.blocked:
+        from sbtd_upgrade_paths import paths_overlap
+
+        skills_root, source = scoped_skills_resolution(args)
+        vault = user_home() / ".sbtd-global-agents"
+        try:
+            if any(
+                paths_overlap(row.path, skills_root) or paths_overlap(row.path, vault)
+                for row in plan.targets if row.action in {"write", "skipped-already-valid"}
+            ) or paths_overlap(skills_root, vault):
+                raise ContractError("scope-conflict", "The global rule, Skill and vault targets must be disjoint.")
+            if skills_root.parent == plan.root or source == "shared-platform-default":
+                _external_directory_path(skills_root, allow_absent=True)
+        except (ContractError, OSError, RuntimeError) as error:
+            plan.targets.append(global_rules.RulesTarget(host, skills_root, source, "unsafe", "blocked", reason=str(error)))
+    if not explicit and (host == "antigravity" or any(row.platform == "antigravity" for row in plan.targets)):
+        plan.warnings.extend(global_rules.skill_warnings(user_home(), (*BUNDLED_SKILLS, *REFERENCED_SKILLS)))
+    return plan
+
+
+def build_operations(
+    mode: str, args: argparse.Namespace, *, rules_plan: global_rules.RulesPlan | None = None,
+) -> list[Operation]:
+    from sbtd_upgrade_paths import paths_overlap
+
     project_roots = resolve_project_roots(args)
     operations: list[Operation] = []
+    protected_rules: list[Path] = []
 
     if mode != "init-projects":
-        global_agents = expand_path(args.global_agents_path) or (
-            default_codex_home() / "AGENTS.md"
+        rules = rules_plan if rules_plan is not None else _global_rules_plan(args)
+        protected_rules = [row.path for row in rules.targets if row.action != "blocked"]
+        if getattr(args, "_sealed_deployment", False):
+            if rules.blocked:
+                reason = next(row.reason for row in rules.targets if row.action == "blocked")
+                raise ContractError("scope-conflict", reason)
+            selected = rules.targets[:1]
+        else:
+            selected = [] if rules.blocked else rules.writes
+        operations.extend(
+            Operation(f"global rules {row.platform}", GLOBAL_AGENTS_TEMPLATE, row.path, "file")
+            for row in selected
         )
-        operations.append(
-            Operation(
-                "codex global AGENTS.md",
-                GLOBAL_AGENTS_TEMPLATE,
-                global_agents,
-                "file",
-            )
-        )
-        omp_agents_path, omp_agents_explicit = omp_agents_target()
-        if omp_agents_explicit or detect_omp_root() is not None:
-            operations.append(
-                Operation(
-                    "omp global AGENTS.md",
-                    GLOBAL_AGENTS_TEMPLATE,
-                    omp_agents_path.resolve(),
-                    "file",
-                )
-            )
-
 
         skills_root = scoped_skills_root(args)
         for name, source in SKILL_SOURCES.items():
@@ -6920,7 +6906,9 @@ def build_operations(mode: str, args: argparse.Namespace) -> list[Operation]:
             )
 
     for project_root in project_roots:
-        if not args.skip_project_agents:
+        if not args.skip_project_agents and not any(
+            paths_overlap(project_root / "AGENTS.md", target) for target in protected_rules
+        ):
             operations.append(
                 Operation(
                     f"project AGENTS.md [{project_root}]",
@@ -7026,7 +7014,6 @@ def run_bundled_skill_migration(
     if plan.get("status") == "skipped":
         return []
 
-    sealed_states = reset.sealed_states if reset is not None else None
     results: list[dict[str, object]] = []
     for raw_item in cast(list[dict[str, object]], plan.get("migrations") or []):
         canonical_name = str(raw_item["canonicalName"])
@@ -7159,6 +7146,8 @@ def print_plan(payload: dict[str, object]) -> None:
     if "plannedAction" in payload:
         print(f"Planned action: {payload['plannedAction']}")
     print(f"Platform: {payload['platform']}")
+    if "globalAgents" in payload:
+        global_rules.print_plan(payload["globalAgents"])
     if "contentAlignment" in payload:
         print(f"Skills-only content alignment: {payload['contentAlignment']['status']}")
         if payload["contentAlignment"]["status"] != "aligned":
@@ -7343,7 +7332,7 @@ def _require_retired_skill_paths_disjoint(skills_root: Path, targets: list[Path]
 
 # Advertise the current mutation guards to the root installers, not to old plans.
 INSTALLER_WRITE_CONTRACT = 3
-INSTALLER_OMP_WRITE_CONTRACT = 6
+INSTALLER_OMP_WRITE_CONTRACT = 7
 
 
 def installer_setup_preflight(action: str, argv: list[str]) -> int:
@@ -7360,6 +7349,7 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
         }
         if not project_only:
             modules["sbtd_onboard_retirement"] = "preview"
+            modules["sbtd_global_agents"] = "discover"
         if not project_only or not args.skip_project_agents:
             modules["sbtd_retirement"] = "inspect_retirement"
         for name, required in modules.items():
@@ -7369,7 +7359,11 @@ def installer_setup_preflight(action: str, argv: list[str]) -> int:
                 raise RuntimeError(f"the selected package lacks a usable {source.name}")
             if name == "sbtd_onboard_retirement" and getattr(module, "INSTALLER_WRITE_CONTRACT", None) != INSTALLER_WRITE_CONTRACT:
                 raise RuntimeError("the selected package lacks the current setup observation contract")
-        operations = build_operations(action, args)
+        rules = None if project_only else _global_rules_plan(args)
+        if rules is not None and rules.blocked:
+            global_rules.print_plan(rules.report())
+            return 2
+        operations = build_operations(action, args, rules_plan=rules)
         if action != "reset":
             # The wrapper's reset plan checks the write set after retirement suppression.
             project_rules = tuple(root / "AGENTS.md" for root in resolve_project_roots(args))
@@ -7405,80 +7399,30 @@ def installer_mcp_scope_preflight(menu_target: str, argv: list[str]) -> int:
     return _installer_mcp_preflight(menu_target, argv, server_name=None)
 
 
-def installer_omp_setup(menu_target: str, argv: list[str]) -> int:
-    """Run confirmed setup with the same first-run mirror that was displayed."""
-    from onboard_contracts import ContractError
-    from sbtd_installer_omp import RulesMirrorPlan, RulesScopeChanged
-
-    action, token, *options = argv
-    parser = build_parser()
-    args = parser.parse_args([action, *options])
-    validate_retirement_args(args, parser=parser)
-    if action == "init":
-        _check_migration_context(parser, args)
-    try:
-        approved = RulesMirrorPlan.from_token(token)
-        if (
-            args.platform != "oh-my-pi" or action not in {"init", "reset"} or not args.yes
-            or approved.target != str(Path(menu_target).absolute())
-            or approved.identities[-3:] != [None, None, None]
-        ):
-            raise RulesScopeChanged
-    except (RuntimeError, TypeError, ValueError) as error:
-        print(f"OMP rules mirror setup: {error}. No setup changes were started.", file=sys.stderr)
-        return 2
-    args._installer_omp_rules = approved
-    code = run(action, args)
-    if code == 0:
-        try:
-            approved.require_current()
-            approved.bind_setup_skills()
-        except (ContractError, OSError, RuntimeError, ValueError) as error:
-            print(f"OMP rules mirror setup: {error}. MCP configuration was not started.", file=sys.stderr)
-            return 2
-        print(f"omp-rules:{approved.token()}")
-    return code
-
-
-def _installer_mirror_target(physical_target: Path) -> Path | None:
-    from sbtd_upgrade_paths import path_contains
-
-    selected, explicit = omp_agents_target()
-    if explicit:
-        return None
-    selected = selected.resolve()
-    sibling = physical_target.with_name("AGENTS.md")
-    return sibling if path_contains(selected, sibling) and path_contains(sibling, selected) else None
-
-
-def _installer_global_agents(operations: list[Operation]) -> Path:
-    return next(op.target for op in operations if op.label == "codex global AGENTS.md")
 
 
 def installer_mcp_preflight(
     menu_target: str, argv: list[str], *, server_name: str, case_insensitive_omp: bool = False,
-    omp_rules_plan: str | None = None,
 ) -> int:
     """Check only the generic installer menu action, in Onboard's import context."""
     return _installer_mcp_preflight(
         menu_target, argv, server_name=server_name, case_insensitive_omp=case_insensitive_omp,
-        omp_rules_plan=omp_rules_plan,
     )
 
 
 def _installer_mcp_preflight(
     menu_target: str, argv: list[str], *, server_name: str | None, case_insensitive_omp: bool = False,
-    omp_rules_plan: str | None = None,
 ) -> int:
     from onboard_contracts import ContractError
     from sbtd_installer_omp import (
-        RulesMirrorPlan, RulesScopeChanged, destination_identity, print_destination_preflight,
+        destination_identity, print_destination_preflight,
         resolve_destination, verify_file,
     )
-    from sbtd_migration_files import _lstat
     from sbtd_upgrade_paths import path_contains, paths_overlap
 
     args = build_parser().parse_args(["plan", *argv])
+    if args.platform == "antigravity":
+        return 0 if server_name is None else 2  # The Antigravity adapter offers no MCP writes.
     scope_only = server_name is None
     if args.platform == "codex" and not scope_only:
         try:
@@ -7531,46 +7475,17 @@ def _installer_mcp_preflight(
               file=sys.stderr)
         return 2
 
-    operations = build_operations(action, args)
-    mirror = None
-    approved = None
-    try:
-        if omp and scope_only and _lstat(target.parent.parent) is None:
-            sibling = _installer_mirror_target(physical_target)
-            if sibling is not None:
-                agents = _installer_global_agents(operations)
-                physical_agents = agents.parent.resolve() / agents.name
-                # Setup already creates a coalesced global target itself.
-                if not (path_contains(sibling, physical_agents) and path_contains(physical_agents, sibling)):
-                    identity = destination_identity(physical_target)
-                    if identity[-3:] != [None, None, None] or _lstat(sibling) is not None:
-                        raise RulesScopeChanged
-                    approved = RulesMirrorPlan(
-                        str(target), str(physical_target), identity, action, str(agents), str(skills_root),
-                    )
-                    mirror = Operation("omp global AGENTS.md", GLOBAL_AGENTS_TEMPLATE, sibling, "file")
-        elif omp_rules_plan is not None:
-            approved = RulesMirrorPlan.from_token(omp_rules_plan)
-            sibling = _installer_mirror_target(physical_target)
-            if sibling is None or omp_identity is None:
-                raise RulesScopeChanged
-            approved.require_scope(action, _installer_global_agents(operations), skills_root)
-            approved.require_destination(target, physical_target, omp_identity)
-            # The originally absent root must not add an implicit setup write.
-            operations = [
-                op for op in operations
-                if op.label != "omp global AGENTS.md" or str(op.target) != str(sibling)
-            ]
-            mirror = Operation("omp global AGENTS.md", GLOBAL_AGENTS_TEMPLATE, sibling, "file")
-    except (ContractError, OSError, RuntimeError, TypeError, ValueError) as error:
-        print(f"OMP rules mirror preflight: {error}. No configuration was written.", file=sys.stderr)
+    rules = _global_rules_plan(args)
+    if rules.blocked:
+        global_rules.print_plan(rules.report())
         return 2
+    operations = build_operations(action, args, rules_plan=rules)
     directory_effects = _setup_directory_effects(
         skills_root, operations, build_bundled_skill_migration_plan(action, args),
         build_external_migration_plan(args),
         overwrite=action == "reset",
     )
-    if action == "init" or mirror is not None:
+    if action == "init":
         writes = [
             op.target for op in operations
             if not op.same_location and (
@@ -7578,22 +7493,6 @@ def _installer_mcp_preflight(
                 or operation_plan_entry(op)["plannedActionOnInit"] != "skipped-already-valid"
             )
         ]
-    if mirror is not None:
-        rules = mirror.target
-        try:
-            _require_retired_skill_paths_disjoint(skills_root, [rules])
-            selected_rules = (root / "AGENTS.md" for root in resolve_project_roots(args))
-            for path in (*directory_effects, *writes, *selected_rules):
-                if paths_overlap(rules, path) or paths_overlap(rules, path.resolve()):
-                    raise RuntimeError(f"OMP rules destination {str(rules)!r} overlaps {str(path)!r}")
-                if (
-                    approved is not None and approved.covers_setup_target(path)
-                    and str(path) != approved.agents_target and not path_contains(path, skills_root)
-                ):
-                    raise RulesScopeChanged
-        except (ContractError, OSError, RuntimeError, ValueError) as error:
-            print(f"{error}. No configuration was written.", file=sys.stderr)
-            return 2
     if action == "init":
         for path in (*directory_effects, *writes):
             try:
@@ -7615,7 +7514,7 @@ def _installer_mcp_preflight(
         from sbtd_onboard_retirement import preview, print_report
 
         view, _, _ = preview(
-            args, action="reset", operations=operations if mirror is None else [*operations, mirror],
+            args, action="reset", operations=operations,
             skills_root=skills_root,
             home=user_home(), environ=os.environ, plan_entries=(), directory_effects=directory_effects,
             menu_target=target,
@@ -7625,14 +7524,10 @@ def _installer_mcp_preflight(
             return 2
 
     if scope_only:
-        if approved is not None:
-            print(approved.token())
         return 0
 
     if omp_identity is not None and omp_identity[-1] is None:
-        print_destination_preflight(
-            physical_target, omp_identity, None, rules_source=mirror.source if mirror is not None else None,
-        )
+        print_destination_preflight(physical_target, omp_identity, None)
         return 0
     fold = case_insensitive_omp and direct_write
     try:
@@ -7721,6 +7616,8 @@ def run(mode: str, args: argparse.Namespace) -> int:
         from sbtd_cleanup_legacy import run_cleanup_legacy
 
         return run_cleanup_legacy(args)
+    if mode == "rollback-global-agents":
+        return global_rules.run_rollback(args, user_home())
     if mode in {"init", "init-projects"} and getattr(args, "migration_manifest", None):
         from sbtd_deployment import run_migration_init
 
@@ -7811,38 +7708,28 @@ def run(mode: str, args: argparse.Namespace) -> int:
 def _run_setup(
     mode: str, args: argparse.Namespace, *, withdrawal_locks: ExitStack | None = None,
 ) -> int:
+    rules = None if mode == "init-projects" else _global_rules_plan(args)
+    if rules is not None and rules.blocked:
+        payload = build_plan_payload(mode, [])
+        payload["globalAgents"] = rules.report()
+        if mode == "plan":
+            payload["plannedAction"] = getattr(args, "action", None) or "init"
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print_plan(payload)
+        return 2
 
     if mode in {"init", "reset"} and not args.json:
         print_check_results(build_check_results(args), False)
         print("")
 
-    global_skills_dir, global_skills_dir_source = resolve_global_skills_dir(
-        getattr(args, "global_skills_dir", None)
+    global_skills_dir, global_skills_dir_source = (
+        (None, None) if rules is None else scoped_skills_resolution(args)
     )
     # Use the selected action to plan targets, never to dispatch writes.
     planned_action = (getattr(args, "action", None) or "init") if mode == "plan" else mode
-    operations = build_operations(planned_action, args)
-    omp_rules = getattr(args, "_installer_omp_rules", None)
-    omp_agents = None
-    omp_skills = False
-    if omp_rules is not None:
-        from onboard_contracts import ContractError
-        from sbtd_installer_omp import RulesScopeChanged
-
-        try:
-            agents = _installer_global_agents(operations)
-            omp_rules.require_scope(planned_action, agents, global_skills_dir)
-            if _installer_mirror_target(Path(omp_rules.physical)) is None or any(
-                op.label == "omp global AGENTS.md" for op in operations
-            ):
-                raise RulesScopeChanged
-            omp_rules.require_current()
-            if omp_rules.covers_setup_target(agents):
-                omp_agents = agents
-            omp_skills = omp_rules.covers_setup_target(global_skills_dir)
-        except (ContractError, OSError, RuntimeError, ValueError) as error:
-            print(f"OMP rules mirror setup: {error}. No setup changes were started.", file=sys.stderr)
-            return 2
+    operations = build_operations(planned_action, args, rules_plan=rules)
     bundled_migration_plan = build_bundled_skill_migration_plan(planned_action, args)
     external_migration_plan = (
         {
@@ -7862,11 +7749,13 @@ def _run_setup(
         global_skills_dir_source,
         build_sbtd_project_setup(mode, args),
     )
+    if rules is not None:
+        plan_payload["globalAgents"] = rules.report()
     if mode in {"plan", "init", "reset"}:
         from sbtd_onboard_retirement import retired_skills_report
 
         plan_payload["retiredSkills"] = retired_skills_report(
-            resolve_global_skills_dir(args.global_skills_dir, follow_links=False)[0]
+            scoped_skills_resolution(args, follow_links=False)[0]
         )
     if mode == "plan":
         plan_payload["plannedAction"] = planned_action
@@ -7955,9 +7844,13 @@ def _run_setup(
             plan_payload["skillWithdrawal"] = {"status": "blocked", "reason": preflight_error}
             print(preflight_error, file=sys.stderr)
     if planned_action in {"init", "init-projects"}:
-        from onboard_contracts import ContractError
-        from sbtd_launcher_retirement import live_launchers, require_launcher_retirements
-        from sbtd_onboard_retirement import require_selected_execution_dependencies_clear
+        from sbtd_launcher_retirement import (
+            live_launchers,
+            require_launcher_retirements,
+        )
+        from sbtd_onboard_retirement import (
+            require_selected_execution_dependencies_clear,
+        )
 
         def check_init_registrations(target: Path, held: Path | None, rollback: Path | None) -> None:
             if planned_action == "init-projects":
@@ -8091,6 +7984,16 @@ def _run_setup(
         return 4
 
     if mode in {"init", "reset"}:
+        assert rules is not None and global_skills_dir is not None
+        native_skills = global_skills_dir.parent == rules.root
+        try:
+            rules.require_root()
+            if native_skills:
+                _external_directory_path(global_skills_dir, allow_absent=True)
+        except (ContractError, RuntimeError, OSError) as exc:
+            print(f"Global rules preflight: {exc}. No setup changes were started.", file=sys.stderr)
+            emit_plan_json()
+            return 2
         ponytail_provider = detect_ponytail_provider(global_skills_dir)
         if ponytail_provider["provider"] == "conflict":
             print(
@@ -8130,9 +8033,11 @@ def _run_setup(
                 check_registrations, sealed_states, project_rules,
                 frozenset(ordinary_skill_links), tuple(bindings), observation_guard,
             )
+        if native_skills:
+            args._native_rules = rules
         external_install = install_required_external_skills(
             args, overwrite=mode == "reset",
-            target_dir=global_skills_dir if sealed_states is not None else None,
+            target_dir=global_skills_dir,
             reset=reset,
         )
         plan_payload["requiredExternalInstall"] = external_install
@@ -8162,14 +8067,55 @@ def _run_setup(
         emit_plan_json()
         return 3
 
-    from onboard_contracts import ContractError
     from sbtd_migration_files import _require_same_observation, rename_entry_exclusive
     from sbtd_upgrade_paths import same_directory
 
     backups: dict[Path, tuple[Path, os.stat_result | None]] = {}
+    global_results: list[dict[str, object]] = []
+    global_backups: list[dict[str, str]] = []
+
+    if rules is not None:
+        def guard_rules_target(target: Path) -> None:
+            try:
+                _require_project_agents_clear(target, project_rules)
+                if reset is not None:
+                    reset.require_observation_clear(target)
+            except _ResetSkillStateChanged as error:
+                raise ContractError("scope-conflict", str(error)) from error
+
+        targets = {op.target: op for op in active_operations if op.source == GLOBAL_AGENTS_TEMPLATE}
+        rules.targets = [row for row in rules.targets if row.action != "write" or row.path in targets]
+        try:
+            receipt, results = global_rules.apply(rules, user_home(), guard_rules_target)
+        except (ContractError, DestinationChanged, OSError) as exc:
+            print(f"Global rules installation blocked: {exc}", file=sys.stderr)
+            emit_plan_json()
+            return 3
+        if receipt is not None:
+            plan_payload["globalAgentsReceipt"] = str(receipt)
+            if not args.json:
+                print(f"Global rules rollback receipt: {receipt}")
+        for row in results:
+            op = targets[Path(row["target"])]
+            backup = Path(row["backup"]) if row["backup"] else None
+            if backup is not None:
+                global_backups.append({"target": str(op.target), "backup": str(backup)})
+            written = row["status"] == "written"
+            global_results.append(operation_result(
+                op, "success" if written else "failed", "copied" if written else "error",
+                backup=backup, reason=row.get("reason"),
+            ))
+        if any(row["status"] == "failed" for row in global_results):
+            plan_payload["operationResults"] = global_results
+            plan_payload["backups"] = global_backups
+            if not args.json:
+                print_operation_report(global_results, "Global rules")
+            emit_plan_json()
+            return 3
+        active_operations = [op for op in active_operations if op.source != GLOBAL_AGENTS_TEMPLATE]
 
     def backup_rows() -> list[dict[str, str]]:
-        return [{"target": str(target), "backup": str(held)} for target, (held, _) in backups.items()]
+        return global_backups + [{"target": str(target), "backup": str(held)} for target, (held, _) in backups.items()]
 
     def restore_rules_original(target: Path) -> Path | None:
         record = backups.get(target)
@@ -8193,8 +8139,6 @@ def _run_setup(
     for op in active_operations:
         if op.kind != "file":
             continue
-        if op.target == omp_agents:
-            continue  # First-run rules are create-only, not candidates for backup.
         try:
             parent = op.target.parent.resolve()
             live = parent / op.target.name
@@ -8228,12 +8172,13 @@ def _run_setup(
             emit_plan_json()
             return 3
 
-    operation_results: list[dict[str, object]] = []
+    operation_results = global_results
     for op in active_operations:
         backup = backups[op.target][0] if op.target in backups else None
         try:
-            if op.target == omp_agents or (omp_skills and op.kind == "dir"):
-                action = copy_operation(op, reset=reset, omp_rules=omp_rules)
+            if op.kind == "dir" and rules is not None and native_skills:
+                rules.require_root()
+                action = copy_operation(op, reset=reset, native_skills=True)
             else:
                 action = copy_operation(op, reset=reset)
             failures = [] if action == "overwritten-without-backup" else verify_operation(op)
@@ -8319,7 +8264,7 @@ def _run_setup(
             emit_plan_json()
             return developer_exit
 
-    bundled_migration_results = [] if omp_skills else run_bundled_skill_migration(bundled_migration_plan, reset=reset)
+    bundled_migration_results = run_bundled_skill_migration(bundled_migration_plan, reset=reset)
     failed_bundled_migrations = [
         item for item in bundled_migration_results if item["status"] == "failed"
     ]
@@ -8335,7 +8280,7 @@ def _run_setup(
         emit_plan_json()
         return 4
 
-    migration_results = [] if omp_skills else run_external_migration(external_migration_plan, reset=reset)
+    migration_results = run_external_migration(external_migration_plan, reset=reset)
     failed_migrations = [
         item for item in migration_results if item["status"] == "failed"
     ]
@@ -8414,12 +8359,17 @@ def build_parser() -> argparse.ArgumentParser:
     add_recovery_parser(subparsers)
     add_cleanup_legacy_parser(subparsers)
     add_upgrade_parser(subparsers)
+    rollback_rules = subparsers.add_parser("rollback-global-agents")
+    rollback_rules.add_argument("--receipt", required=True)
+    rollback_rules.add_argument("--yes", action="store_true")
+    rollback_rules.add_argument("--json", action="store_true")
 
     for mode in ("check", "plan", "init", "reset", "init-projects"):
         sub = subparsers.add_parser(mode)
         add_retirement_options(sub, mode)
         if mode in {"init", "init-projects"}:
             _add_migration_context(sub)
+        if mode == "init":
             sub.add_argument(
                 "--language-tooling",
                 action="store_true",
@@ -8443,7 +8393,11 @@ def build_parser() -> argparse.ArgumentParser:
             help="Skip the project AGENTS template.",
         )
         sub.add_argument(
-            "--global-agents-path", help="Override Codex global AGENTS.md path."
+            "--global-agents-path", help="Exclusive global rules destination; disable other host rule discovery."
+        )
+        sub.add_argument(
+            "--sync-detected-hosts", action="store_true",
+            help="Also approve writes to detected hosts' existing configuration roots.",
         )
         sub.add_argument(
             "--global-skills-dir", help="Override global skills directory."
@@ -8456,7 +8410,8 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sub.add_argument(
             "--platform",
-            help="Target Agent platform: codex, claude, kimi, oh-my-pi, or omp.",
+            type=normalize_agent_platform,
+            help=AGENT_PLATFORM_HELP,
         )
 
     add_project_check_parser(subparsers)
@@ -8588,7 +8543,8 @@ def build_parser() -> argparse.ArgumentParser:
     agent_check.add_argument(
         "--platform",
         required=True,
-        help="Target Agent platform: codex, claude, kimi, oh-my-pi, or omp.",
+        type=normalize_agent_platform,
+        help=AGENT_PLATFORM_HELP,
     )
     agent_check.add_argument(
         "--json", action="store_true", help="Print machine-readable results."
@@ -8598,7 +8554,8 @@ def build_parser() -> argparse.ArgumentParser:
     agent_install.add_argument(
         "--platform",
         required=True,
-        help="Target Agent platform: codex, claude, kimi, oh-my-pi, or omp.",
+        type=normalize_agent_platform,
+        help=AGENT_PLATFORM_HELP,
     )
     agent_install.add_argument(
         "--yes",

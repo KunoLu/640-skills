@@ -124,10 +124,13 @@ class OperatorHandoffPolicyTests(unittest.TestCase):
     def test_operator_index_blocks_plan_and_apply_of_absent_tracked_handoff(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
+            scratch = base / "scratch"
+            scratch.mkdir()
             fixture = plan_fixture.MigrationHistoricBranchHandoffTests()
             home = base / "home"
             environment = project_git_environment(
-                {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "USERPROFILE": str(home)}, smoke=True,
+                {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "USERPROFILE": str(home),
+                 "TMPDIR": str(scratch)}, smoke=True,
             )
             with mock.patch.dict(os.environ, environment, clear=True):
                 project, vault, home, items, sources, head = fixture.fixture(base)

@@ -390,6 +390,7 @@ def select_cases(cases, target):
             "test_workflow_contracts", "test_sbtd_probe_links",
             "test_sbtd_omp_sources", "test_sbtd_retirement",
             "test_project_validation_bounded_output",
+            "test_onboard_agy_platform", "test_onboard_global_agents",
         )
         if keep:
             selected.append(case)

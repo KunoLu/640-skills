@@ -32,7 +32,7 @@ UI 视觉验收须查看真实渲染的 PNG 或截图，确认无裁切、断行
 
 普通需求不授权 init/reset、全局安装、HOME/MCP/hooks 修改、迁移、workflow sync、清理或发布。旧项目只提示显式迁移，不猜清单或扫兄弟仓。先备份、验收迁移，再展示批次封存项与新鲜 plan 实测候选并询问；`sbtd cleanup` 等清理意图只授权只读检测，看到合并清单后须单独确认。批次影响计划封存的原件时重做计划、展示剩余项；仅在目标及效果不变（可减去绑定回执证实已完成项）时沿用同意，其他变化须重确认。未知消失、用户改动或失败证据先停止调和，只用当前 `plan_id`。跨项目全局 MCP 影响单独披露；init/reset 不执行此清理。Git tag 不备份 ignored 数据或 HOME；不自动 stash/reset --hard。备份销毁另定责任、保留期并再次授权。
 
-工具可用以当前实际调用或检查为准，非清单／配置。账号、OAuth/cookies 仅走受控工具；不读取、复制、打印或入库秘密及生产数据，不擅改代理、MCP transport、插件或 hooks。证据优先源码、LSP 和契约，可用时用 ast-grep 或 rg；空结果或 exit 0 不证明无影响。只读已授权单仓，不上传源码、diff 或作者信息，不启用 LLM/cloud，不对共父目录联邦。
+工具可用以当前实际调用或检查为准，非清单／配置。账号、OAuth/cookies 仅走受控工具；不读取、复制、打印或入库秘密及生产数据，不擅改代理、MCP transport、插件或 hooks。证据优先源码、LSP 和契约，可用时用 ast-grep 或 rg；空结果或 exit 0 不证明无影响。只读已授权单仓，不上传源码、diff 或作者信息，不启用 LLM/cloud，不对共父目录联邦；显式 `/home` 纳管的 Home Repo 除外，仍须遵守子仓授权。
 
 只写真正长期 lesson 才用 `lessons-record` 核验 `.sbtd/developer`：正常文件唯一 name 原样匹配 `^[a-z0-9]+$`；仅本地确实缺失且已核实 linked worktree 才只读同仓主 checkout，异常身份不得绕过。允许来源均确实缺失才说明路径并询问；首次写须核对路径、ignore/tracked 及窄授权，只建身份，不 onboard 或猜旧名。缺名不阻碍 default/lite 无关安全工作；strict 必需 lesson 未完成。只写己方块，新 ID 查重，不改历史 ID 或他人块；细节与显式迁移按该 Skill。
 

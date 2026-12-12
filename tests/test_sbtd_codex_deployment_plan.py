@@ -92,6 +92,7 @@ class CodexDeploymentPlanTests(unittest.TestCase):
             home.mkdir(mode=0o700)
             vault.mkdir(mode=0o700)
             active = home / "active-codex"
+            active.mkdir(mode=0o700)
             environment = {
                 "HOME": str(home),
                 "USERPROFILE": str(home),
@@ -140,6 +141,7 @@ class CodexDeploymentPlanTests(unittest.TestCase):
             home.mkdir(mode=0o700)
             vault.mkdir(mode=0o700)
             active = home / "active-codex"
+            active.mkdir(mode=0o700)
             environment = {
                 "HOME": str(home),
                 "USERPROFILE": str(home),

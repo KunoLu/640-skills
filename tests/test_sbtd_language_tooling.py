@@ -359,6 +359,7 @@ class OnboardWiringTests(unittest.TestCase):
         self.assertFalse((self.home / ".omp").exists())
 
     def test_init_step_with_flag_applies_config_writes(self):
+        (self.home / ".omp" / "agent").mkdir(parents=True)
         args = argparse.Namespace(
             projects_root=str(self.project), language_tooling=True
         )
@@ -373,10 +374,11 @@ class OnboardWiringTests(unittest.TestCase):
     def test_other_modes_skip_the_step(self):
         args = argparse.Namespace(projects_root=str(self.project))
         self.assertIsNone(onboard.run_language_tooling_step("check", args))
+        self.assertIsNone(onboard.run_language_tooling_step("init-projects", args))
 
     def test_init_parser_accepts_language_tooling_flag(self):
         parser = onboard.build_parser()
-        args = parser.parse_args(["init-projects", "--projects-root", "/x", "--language-tooling"])
+        args = parser.parse_args(["init", "--projects-root", "/x", "--language-tooling"])
         self.assertTrue(args.language_tooling)
         args = parser.parse_args(["init", "--projects-root", "/x"])
         self.assertFalse(args.language_tooling)

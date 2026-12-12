@@ -1,0 +1,383 @@
+"""Antigravity platform seams: native root, App-only, and non-npm CLI.
+
+Traces 「已选根缺失」 and 「Antigravity App-only」. The public CLI JSON is the
+seam. Isolated HOME only; never the operator's host directories.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ONBOARD = ROOT / "sbtd-workflow-onboard" / "scripts" / "onboard.py"
+INSTALL_SH = ROOT / "install.sh"
+INSTALL_PS1 = ROOT / "install.ps1"
+TEMPLATE = ROOT / "sbtd-workflow-onboard" / "templates" / "agents" / "AGENTS.global.md"
+CLEARED_ENV = (
+    "CODEX_HOME",
+    "AGENT_SKILLS_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "KIMI_CODE_HOME",
+    "PI_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_FILES",
+    "PI_PROFILE",
+    "OMP_PROFILE",
+    "XDG_CONFIG_HOME",
+    "SBTD_HOME_REPO",
+    "SBTD_HOME_REGISTRY",
+    "CODEX_HOME_SOURCE",
+    "ORCA_CODEX_HOME",
+    "ORCA_WORKTREE_ID",
+    "ORCA_WORKSPACE_ID",
+    "ORCA_CLI_COMMAND",
+    "ORCA_DEV_REPO_ROOT",
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_PI_STATUS_OWNED",
+)
+CONTRACT_TARGET_KEYS = {"platform", "path", "source", "state", "action"}
+
+
+def snapshot(path: Path) -> list[tuple[str, str, int, bytes | None]]:
+    """Directory entries without following links."""
+    if not path.exists():
+        return []
+    rows = []
+    for item in sorted(path.rglob("*")):
+        info = item.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            kind, data = "link", None
+        elif stat.S_ISDIR(info.st_mode):
+            kind, data = "dir", None
+        else:
+            kind, data = "file", item.read_bytes()
+        rows.append((item.relative_to(path).as_posix(), kind, info.st_nlink, data))
+    return rows
+
+
+class IsolatedOnboardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="sbtd-agy-global-")
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        runtime = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
+        self.env = {key: value for key, value in os.environ.items() if key.upper() in runtime}
+        for name in CLEARED_ENV:
+            self.env.pop(name, None)
+        self.env.update(
+            HOME=str(self.home),
+            USERPROFILE=str(self.home),
+            PATH=os.pathsep.join((str(self.bin_dir), self.env.get("PATH", "/usr/bin:/bin"))),
+            TMPDIR=str(self.root),
+            TEMP=str(self.root),
+            TMP=str(self.root),
+            PYTHONUTF8="1",
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+
+    def write_executable(self, name: str, body: str) -> Path:
+        target = self.bin_dir / name
+        target.write_text(body, encoding="utf-8")
+        target.chmod(target.stat().st_mode | stat.S_IXUSR)
+        return target
+
+    def run_onboard(self, *args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            (sys.executable, "-B", str(ONBOARD), *args),
+            check=False,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=timeout,
+        )
+
+    def global_agents(self, completed: subprocess.CompletedProcess[str]) -> tuple[dict, dict]:
+        payload = json.loads(completed.stdout)
+        agents = payload["globalAgents"]
+        self.assertIsInstance(agents["blocked"], bool)
+        self.assertIsInstance(agents["targets"], list)
+        self.assertIsInstance(agents["warnings"], list)
+        self.assertTrue(all(isinstance(item, str) for item in agents["warnings"]))
+        for row in agents["targets"]:
+            self.assertTrue(CONTRACT_TARGET_KEYS <= set(row))
+            for key in CONTRACT_TARGET_KEYS:
+                self.assertIsInstance(row[key], str)
+                self.assertTrue(row[key])
+        return agents, payload
+
+    def target(self, agents: dict, platform: str) -> dict:
+        matches = [row for row in agents["targets"] if row["platform"] == platform]
+        self.assertEqual(len(matches), 1, agents["targets"])
+        return matches[0]
+
+
+class AgyPlatformTests(IsolatedOnboardTests):
+    def test_plan_agy_missing_root_blocks_before_global_writes(self) -> None:
+        """已选根缺失: plan agy reports the absent native root and writes nothing."""
+        self.write_executable(
+            "agy",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo agy 1.0.0; exit 0; fi\nexit 1\n",
+        )
+        before = snapshot(self.home)
+        completed = self.run_onboard("plan", "--action", "init", "--platform", "agy", "--json")
+        self.assertEqual(completed.returncode, 2, completed.stderr or completed.stdout)
+        agents, payload = self.global_agents(completed)
+        root = self.home / ".gemini" / "config"
+        row = self.target(agents, "antigravity")
+        self.assertTrue(agents["blocked"])
+        self.assertEqual(row["source"], "default")
+        self.assertEqual(row["state"], "missing-root")
+        self.assertEqual(row["action"], "blocked")
+        self.assertEqual(row["path"], str(root / "AGENTS.md"))
+        self.assertIn(str(root), row["reason"])
+        self.assertIn("initialize", row["reason"].lower())
+        self.assertEqual(snapshot(self.home), before)
+        self.assertNotIn("globalAgentsReceipt", payload)
+
+    def test_alias_yes_explicit_path_and_env_do_not_authorize_a_missing_root(self) -> None:
+        explicit = self.root / "only" / "AGENTS.md"
+        explicit.parent.mkdir()
+        self.env["CODEX_HOME"] = str(self.root / "not-a-gemini-root")
+        before = snapshot(self.home)
+        for args in (
+            ("plan", "--action", "init", "--platform", "antigravity", "--json"),
+            ("init", "--yes", "--platform", "agy", "--json"),
+            ("reset", "--yes", "--platform", "antigravity", "--json"),
+            ("plan", "--action", "reset", "--platform", "agy", "--global-agents-path", str(explicit), "--json"),
+        ):
+            with self.subTest(args=args):
+                completed = self.run_onboard(*args)
+                self.assertEqual(completed.returncode, 2, completed.stderr or completed.stdout)
+                agents, payload = self.global_agents(completed)
+                self.assertTrue(agents["blocked"])
+                self.assertEqual(self.target(agents, "antigravity")["state"], "missing-root")
+                self.assertFalse(explicit.exists())
+                self.assertNotIn("globalAgentsReceipt", payload)
+        self.assertEqual(snapshot(self.home), before)
+
+    def test_app_only_existing_root_is_eligible_without_agy_cli(self) -> None:
+        config = self.home / ".gemini" / "config"
+        config.mkdir(parents=True)
+        self.env["PATH"] = str(self.bin_dir)
+        completed = self.run_onboard("plan", "--action", "init", "--platform", "antigravity", "--json")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        agents, _payload = self.global_agents(completed)
+        row = self.target(agents, "antigravity")
+        self.assertFalse(agents["blocked"])
+        self.assertEqual(row["path"], str(config / "AGENTS.md"))
+        self.assertEqual(row["source"], "default")
+        self.assertEqual(row["state"], "missing")
+        self.assertEqual(row["action"], "write")
+        checked = self.run_onboard("check-agent-cli", "--platform", "agy", "--json")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        report = json.loads(checked.stdout)
+        self.assertEqual(report["platform"], "antigravity")
+        self.assertFalse(report["installed"])
+        self.assertIsNone(report["npmPackage"])
+        self.assertIsNone(report["installCommand"])
+
+        applied = self.run_onboard("init", "--platform", "agy", "--yes", "--json")
+        self.assertEqual(applied.returncode, 0, applied.stderr or applied.stdout)
+        self.assertEqual((config / "AGENTS.md").read_bytes(), TEMPLATE.read_bytes())
+        for name in ("sbtd-workflow-onboard", "tdd"):
+            self.assertTrue((config / "skills" / name / "SKILL.md").is_file())
+        self.assertFalse((self.home / ".agents").exists())
+        self.assertFalse((self.home / ".codex").exists())
+        self.assertFalse((config / "mcp_config.json").exists())
+
+    def test_apply_does_not_recreate_the_native_root_after_a_move(self) -> None:
+        native = self.home / ".gemini" / "config"
+        native.mkdir(parents=True)
+        moved = native.with_name("moved")
+        shim = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import onboard
+
+source = onboard.resolve_external_install_sources
+config, moved, *options = sys.argv[2:]
+def displace(*args, **kwargs):
+    resolved = source(*args, **kwargs)
+    Path(config).rename(moved)
+    return resolved
+onboard.resolve_external_install_sources = displace
+sys.argv[1:] = options
+raise SystemExit(onboard.main())
+"""
+        completed = subprocess.run(
+            (sys.executable, "-B", "-c", shim, str(ONBOARD.parent), str(native), str(moved),
+             "init", "--platform", "agy", "--yes", "--json"),
+            env=self.env, check=False, capture_output=True, text=True, timeout=120,
+        )
+        self.assertNotEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertTrue(moved.is_dir(), completed.stderr or completed.stdout)
+        self.assertFalse(native.exists())
+        self.assertEqual(list(moved.iterdir()), [])
+
+    def test_agy_skills_land_only_in_the_native_config_dir(self) -> None:
+        config = self.home / ".gemini" / "config"
+        config.mkdir(parents=True)
+        hijack = self.home / ".agents" / "skills" / "sbtd-workflow-onboard"
+        hijack.mkdir(parents=True)
+        (hijack / "SKILL.md").write_text("---\nname: sbtd-workflow-onboard\n---\nkeep\n", encoding="utf-8")
+        completed = self.run_onboard("plan", "--action", "init", "--platform", "agy", "--json")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        skill_targets = [
+            row["target"] for row in payload["operations"] if str(row["label"]).startswith("global skill ")
+        ]
+        self.assertTrue(skill_targets)
+        self.assertTrue(all(Path(target).is_relative_to(config / "skills") for target in skill_targets))
+        self.assertFalse(any(".agents" in target for target in skill_targets))
+        self.assertNotIn("mcp_config.json", "\n".join(skill_targets))
+        self.assertEqual((hijack / "SKILL.md").read_text(encoding="utf-8"), "---\nname: sbtd-workflow-onboard\n---\nkeep\n")
+
+    def test_check_and_install_do_not_use_npm_or_write_mcp(self) -> None:
+        marker = self.root / "npm-invoked"
+        if os.name == "nt":
+            self.write_executable("npm.cmd", f"@echo off\n>\"{marker}\" echo invoked\n")
+            self.write_executable("agy.cmd", '@echo off\nif not "%1"=="--version" exit /b 1\necho agy 1.0.0\n')
+        else:
+            self.write_executable("npm", f"#!/bin/sh\n: > \"{marker}\"\necho 10.0.0\n")
+            self.write_executable("agy", "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo agy 1.0.0; exit 0; fi\nexit 1\n")
+        checked = self.run_onboard("check-agent-cli", "--platform", "agy", "--json")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        report = json.loads(checked.stdout)
+        self.assertEqual(report["command"], "agy")
+        self.assertTrue(report["installed"])
+        self.assertIsNone(report["installCommand"])
+        self.assertNotIn("npm", json.dumps(report["advice"]))
+        installed = self.run_onboard("install-agent-cli", "--platform", "antigravity", "--yes", "--json")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        body = json.loads(installed.stdout)
+        self.assertEqual(body["status"], "manual-install")
+        self.assertEqual(body["platform"], "antigravity")
+        self.assertIn("https://antigravity.google/docs/install/?tab=cli", body["advice"])
+        self.assertNotIn("npm", body["advice"])
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.home / ".gemini" / "config" / "mcp_config.json").exists())
+
+    def test_shadow_warnings_do_not_follow_or_rewrite_extra_gemini_files(self) -> None:
+        config = self.home / ".gemini" / "config"
+        config.mkdir(parents=True)
+        shadowed = self.home / ".gemini" / "skills" / "tdd"
+        higher = self.home / ".gemini" / "antigravity-cli" / "skills" / "tdd"
+        shadowed.mkdir(parents=True)
+        higher.mkdir(parents=True)
+        gemini = self.home / ".gemini" / "GEMINI.md"
+        empty = config / "GEMINI.md"
+        gemini.write_bytes(b"extra\n")
+        empty.write_bytes(b"")
+        before = {
+            gemini: gemini.read_bytes(),
+            empty: empty.read_bytes(),
+        }
+        completed = self.run_onboard("plan", "--action", "init", "--platform", "agy", "--json")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        agents, _payload = self.global_agents(completed)
+        warnings = "\n".join(agents["warnings"])
+        self.assertIn(str(shadowed), warnings)
+        self.assertIn(str(higher), warnings)
+        self.assertIn(str(gemini), warnings)
+        self.assertNotIn(str(empty), warnings)
+        self.assertEqual(gemini.read_bytes(), before[gemini])
+        self.assertEqual(empty.read_bytes(), before[empty])
+        self.assertFalse((config / "AGENTS.md").exists())
+
+    def _installer_env(self) -> dict[str, str]:
+        harness = self.root / "harness"
+        for name in ("config", "cache", "data", "state", "dotnet"):
+            (harness / name).mkdir(parents=True, exist_ok=True)
+        environment = dict(self.env)
+        environment.update(
+            REAL_PYTHON=sys.executable,
+            XDG_CONFIG_HOME=str(harness / "config"),
+            XDG_CACHE_HOME=str(harness / "cache"),
+            XDG_DATA_HOME=str(harness / "data"),
+            XDG_STATE_HOME=str(harness / "state"),
+            DOTNET_CLI_HOME=str(harness / "dotnet"),
+            LOCALAPPDATA=str(harness / "data"),
+            APPDATA=str(harness / "config"),
+            POWERSHELL_TELEMETRY_OPTOUT="1",
+            DOTNET_CLI_TELEMETRY_OPTOUT="1",
+        )
+        return environment
+
+    def assert_no_global_rule_or_skill_targets(self) -> None:
+        for relative in (
+            ".gemini", ".codex", ".claude", ".kimi-code", ".omp", ".agents", ".sbtd-global-agents",
+        ):
+            self.assertFalse((self.home / relative).exists(), relative)
+
+    def test_bash_wrapper_blocks_missing_root_and_accepts_an_existing_root(self) -> None:
+        if not Path("/bin/bash").is_file():
+            self.skipTest("requires native /bin/bash")
+        self.write_executable("agy", "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo agy 1.0.0; exit 0; fi\nexit 0\n")
+        self.write_executable("rtk", "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo rtk 1.0.0; exit 0; fi\nif [ \"$1\" = gain ]; then echo none; exit 0; fi\nexit 1\n")
+        self.write_executable("npm", "#!/bin/sh\necho 10.0.0\n")
+        for action in ("init", "reset"):
+            with self.subTest(action=action):
+                blocked = subprocess.run(
+                    ("/bin/bash", str(INSTALL_SH), "--platform", "agy", "--yes", "--no-mcp", "--action", action),
+                    check=False, capture_output=True, text=True, env=self._installer_env(), timeout=120,
+                )
+                combined = blocked.stdout + blocked.stderr
+                self.assertNotEqual(blocked.returncode, 0, combined)
+                self.assertIn(str(self.home / ".gemini" / "config"), combined)
+                self.assertIn("initialize", combined.lower())
+                self.assert_no_global_rule_or_skill_targets()
+        config = self.home / ".gemini" / "config"
+        config.mkdir(parents=True)
+        accepted = subprocess.run(
+            ("/bin/bash", str(INSTALL_SH), "--platform", "agy", "--yes", "--no-mcp", "--dry-run", "--action", "init"),
+            check=False, capture_output=True, text=True, env=self._installer_env(), timeout=180,
+        )
+        accepted_text = accepted.stdout + accepted.stderr
+        self.assertEqual(accepted.returncode, 0, accepted_text)
+        self.assertIn(str(config / "AGENTS.md"), accepted_text)
+        self.assertFalse((config / "AGENTS.md").exists())
+        self.assertFalse((config / "mcp_config.json").exists())
+        self.assertFalse((config / "skills").exists())
+
+    def test_powershell_wrapper_blocks_missing_root_and_accepts_an_existing_root(self) -> None:
+        runtime = os.environ.get("SBTD_TEST_PWSH") or shutil.which("pwsh")
+        if runtime is None:
+            self.skipTest("PowerShell runtime is not available")
+        self.write_executable("agy", "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo agy 1.0.0; exit 0; fi\nexit 0\n")
+        environment = self._installer_env()
+        command = (runtime, "-NoProfile", "-NonInteractive", "-File", str(INSTALL_PS1))
+        for action in ("init", "reset"):
+            with self.subTest(action=action):
+                blocked = subprocess.run(
+                    (*command, "-Platform", "agy", "-Yes", "-NoMcp", "-Action", action),
+                    check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env=environment, timeout=180,
+                )
+                combined = blocked.stdout + blocked.stderr
+                self.assertNotEqual(blocked.returncode, 0, combined)
+                self.assertIn(str(self.home / ".gemini" / "config"), combined)
+                self.assert_no_global_rule_or_skill_targets()
+        config = self.home / ".gemini" / "config"
+        config.mkdir(parents=True)
+        accepted = subprocess.run(
+            (*command, "-Platform", "agy", "-Yes", "-NoMcp", "-DryRun", "-Action", "init"),
+            check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=environment, timeout=180,
+        )
+        accepted_text = accepted.stdout + accepted.stderr
+        self.assertEqual(accepted.returncode, 0, accepted_text)
+        self.assertIn(str(config / "AGENTS.md"), accepted_text)
+        self.assertFalse((config / "AGENTS.md").exists())

@@ -356,6 +356,8 @@ _DOCUMENT_KINDS: dict[str, tuple[str, str | None]] = {
     "recovery_receipt": ("recovery_receipt", "receipt_id"),
     "migration_envelope": ("migration_envelope", None),
     "recovery_envelope": ("recovery_envelope", None),
+    "global_rules_receipt": ("global_rules_receipt", "receipt_id"),
+    "global_rules_write": ("global_rules_write", None),
 }
 
 _STAGE_RECEIPT_PHASES = {
@@ -2440,6 +2442,63 @@ def _check_document_id(value: Mapping[str, Any], kind: str, id_key: str | None) 
         )
 
 
+def _rules_digest(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def _rules_file_access(access: Any) -> None:
+    """Require the permission set this host can seal and replay. No other metadata."""
+    if not isinstance(access, dict) or not isinstance(access.get("mode"), str):
+        _fail("semantic-violation", "global rules file permissions are incomplete")
+    mode = access["mode"]
+    if len(mode) != 4 or any(char not in "01234567" for char in mode):
+        _fail("semantic-violation", "global rules file permissions are incomplete")
+    keys = set(access)
+    if os.name == "nt":
+        if keys != {"mode", "windows_acl_digest"} or not _rules_digest(access.get("windows_acl_digest")):
+            _fail("semantic-violation", "global rules file permissions are incomplete")
+        return
+    if os.name != "posix" or "posix_owner" not in keys:
+        _fail("semantic-violation", "global rules file permissions are incomplete")
+    owner = access["posix_owner"]
+    if (
+        not isinstance(owner, list) or len(owner) != 2
+        or any(type(item) is not int or item < 0 for item in owner)
+    ):
+        _fail("semantic-violation", "global rules file permissions are incomplete")
+    allowed = {"mode", "posix_owner"}
+    if sys.platform == "darwin":
+        allowed.add("darwin_provenance")
+        mark = access.get("darwin_provenance")
+        if "darwin_provenance" not in keys or (mark is not None and not _rules_digest(mark)):
+            _fail("semantic-violation", "global rules file permissions are incomplete")
+    if keys != allowed:
+        _fail("semantic-violation", "global rules file permissions are incomplete")
+
+
+def _rules_access(before: Mapping[str, Any], access: Any) -> None:
+    if before.get("type") == "absent":
+        if access is not None:
+            _fail("semantic-violation", "an absent global rules target has no original permissions")
+        return
+    _rules_file_access(access)
+
+
+def _rules_targets_conflict(paths: list[Path]) -> bool:
+    """True when two spellings name one physical entry, or the check cannot prove they differ."""
+    from sbtd_upgrade_paths import paths_overlap, same_file_entry
+
+    for index, path in enumerate(paths):
+        for other in paths[:index]:
+            try:
+                same = paths_overlap(path, other) or same_file_entry(path, other)
+            except (ContractError, OSError):
+                return True
+            if same:
+                return True
+    return False
+
+
 def validate_document(value: Any, kind: str, *, for_execution: bool = False) -> Any:
     """Schema, semantic-invariant and canonical-ID validation for one document."""
     def_name, id_key = _kind_info(kind)
@@ -2511,7 +2570,29 @@ def validate_document(value: Any, kind: str, *, for_execution: bool = False) -> 
         _check_recovery_plan_payload(value["payload"])
     elif kind == "recovery_receipt":
         _check_recovery_receipt_payload(value["payload"])
-    else:
+    elif kind == "global_rules_receipt":
+        paths: list[Path] = []
+        targets = record["targets"]
+        for item in targets:
+            path = Path(item["target"])
+            if (
+                not path.is_absolute() or ".." in path.parts or path in paths
+                or len(item["parent"]) != len(path.parents)
+                or item["before"]["checksum"] == record["sha256"]
+                or (item["platform"] == "explicit" and len(targets) != 1)
+            ):
+                _fail("semantic-violation", "invalid scope or identity for global rules receipt")
+            _rules_access(item["before"], item.get("access"))
+            paths.append(path)
+        if _rules_targets_conflict(paths):
+            _fail("semantic-violation", "invalid scope or identity for global rules receipt")
+    elif kind == "global_rules_write":
+        if "error" in value:
+            if "access" in value or "stamp" in value:
+                _fail("semantic-violation", "a failed global rules write has no publication proof")
+        else:
+            _rules_file_access(value.get("access"))
+    elif kind != "global_rules_write":
         _check_envelope(value, kind)
     _check_document_id(value, kind, id_key)
     return value

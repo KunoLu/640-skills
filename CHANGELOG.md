@@ -6,6 +6,13 @@ English · [简体中文](CHANGELOG.zh.md)
 
 The Chinese and English changelogs are kept consistent version by version and entry by entry, differing only in language; version numbers, dates, links, commit SHAs, and code identifiers stay identical. Unreleased content is maintained in sync in both files, and historical facts are not rewritten through translation.
 
+## v2.3.0-rc.2 (Unreleased)
+
+### Added
+
+- Support Antigravity (`agy`) setup with an existing native configuration root, including App-only installs. Keep Skills in a single destination and report possible shadowing without writing MCP settings or installing the CLI through npm.
+- Preview global rule destinations for five hosts. Require a pre-existing native root, preserve unapproved custom rules, and support rollback from private multi-file receipts. Exempt explicitly managed `/home` workspaces from the single-repository federation ban without bypassing authorization.
+
 ## v2.3.0-rc.1 (Unreleased)
 
 ### Changed
