@@ -3,7 +3,7 @@
 - Annotated tag / 标注标签: `v2.3.0-rc.1` (unpublished candidate / 未发布候选)
 - Commit / 提交: Code baseline / 代码基线 `c87b4a8fb9fba1e9b8cf7fc1a25a1d9b51173813`. Fill in the final 40-character `main` SHA after `PR-1.4` merges. / `PR-1.4` 合入后填入最终 `main` 的 40 位 SHA。
 - Exact-commit CI / 精确提交 CI: [Baseline `main` run `48947347643`](https://github.com/KunoLu/640-skills/actions/runs/48947347643), 15/15 jobs passed. Verify and record CI for the final SHA after `PR-1.4` merges; the baseline run does not cover that SHA. / 基线 `main` CI 15/15 作业通过。`PR-1.4` 合入后核验并补录最终 SHA 的 CI；基线 run 不覆盖该 SHA。
-- Native scope verified / 原生核验范围: Baseline CI covers Linux, macOS and Windows. Local validation covers isolated `omp/19.4.11` discovery, not authenticated model conversations. See the [acceptance record](task.md). / 基线 CI 覆盖 Linux、macOS 与 Windows。本地验证覆盖隔离 `omp/19.4.11` 发现，不含已认证模型对话。详见[验收记录](task.md)。
+- Native scope verified / 原生范围核验: Baseline CI covers Linux, macOS and Windows. Local validation covers isolated `omp/19.4.11` discovery, not authenticated model conversations. See the [acceptance record](https://github.com/KunoLu/640-skills/blob/v2.3.0-rc.1/ai/tasks/v2.3.0-rc.1-release/task.md). / 基线 CI 覆盖 Linux、macOS 与 Windows。本地验证覆盖隔离 `omp/19.4.11` 发现，不含已认证模型对话。详见[验收记录](https://github.com/KunoLu/640-skills/blob/v2.3.0-rc.1/ai/tasks/v2.3.0-rc.1-release/task.md)。
 
 ## English
 
