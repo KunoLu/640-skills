@@ -870,8 +870,14 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.assertFalse((agent / "mcp.json").exists())
         self.assertFalse((home / ".omp/agent/mcp.json").exists())
         if phase == "rules":
-            self.assertIn("Global rules installation blocked", diagnostics)
-            self.assertIn("changed", diagnostics)
+            if os.name == "nt":
+                self.assertIn("global rules explicit: failed", diagnostics)
+                self.assertIn("reason: rules or parent changed after preview", diagnostics)
+            else:
+                self.assertIn(
+                    "Global rules installation blocked: the selected native configuration root changed",
+                    diagnostics,
+                )
             self.assertEqual(target.read_bytes(), b"Operator rules.")
             self.assertFalse((agent / "AGENTS.md").exists())
             self.assertFalse(list(agent.glob("setup-AGENTS.md.*")))

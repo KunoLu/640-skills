@@ -43,10 +43,10 @@ class GlobalAgentsTests(IsolatedOnboardTests):
             ("antigravity", ".gemini/config", "AGENTS.md", "default", {}),
             ("claude", ".claude", "CLAUDE.md", "default", {}),
             ("kimi", ".kimi-code", "AGENTS.md", "default", {}),
-            ("codex", "from-env", "AGENTS.md", "CODEX_HOME", {"CODEX_HOME": "from-env"}),
-            ("claude", "claude-env", "CLAUDE.md", "CLAUDE_CONFIG_DIR", {"CLAUDE_CONFIG_DIR": "claude-env"}),
-            ("kimi", "kimi-env", "AGENTS.md", "KIMI_CODE_HOME", {"KIMI_CODE_HOME": "kimi-env"}),
-            ("oh-my-pi", "agent-env", "AGENTS.md", "PI_CODING_AGENT_DIR", {"PI_CODING_AGENT_DIR": "agent-env"}),
+            ("codex", "codex env", "AGENTS.md", "CODEX_HOME", {"CODEX_HOME": "codex env"}),
+            ("claude", "claude env", "CLAUDE.md", "CLAUDE_CONFIG_DIR", {"CLAUDE_CONFIG_DIR": "claude env"}),
+            ("kimi", "kimi env", "AGENTS.md", "KIMI_CODE_HOME", {"KIMI_CODE_HOME": "kimi env"}),
+            ("oh-my-pi", "agent env", "AGENTS.md", "PI_CODING_AGENT_DIR", {"PI_CODING_AGENT_DIR": "agent env"}),
             ("oh-my-pi", ".omp/profiles/work/agent", "AGENTS.md", "OMP_PROFILE", {"OMP_PROFILE": "work"}),
             ("oh-my-pi", "named-omp/agent", "AGENTS.md", "PI_CONFIG_DIR", {"PI_CONFIG_DIR": "named-omp"}),
         )
@@ -59,13 +59,14 @@ class GlobalAgentsTests(IsolatedOnboardTests):
                 for name, value in env.items():
                     if name in {"OMP_PROFILE", "PI_CONFIG_DIR"}:
                         self.env[name] = value
-                    elif name == "PI_CODING_AGENT_DIR":
+                    elif name in {"CODEX_HOME", "PI_CODING_AGENT_DIR"}:
+                        # Codex's existing config safety preview also consumes the literal value.
                         self.env[name] = str(root)
                     else:
                         self.env[name] = f"  {self.home / value}  "
                 before = snapshot(self.home)
                 completed, agents, payload = self.plan(platform)
-                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
                 row = self.target(agents, platform)
                 self.assertEqual(row["path"], str(root / filename))
                 self.assertEqual(row["source"], source)

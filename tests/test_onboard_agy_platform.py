@@ -251,25 +251,68 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import onboard
 
-source = onboard.resolve_external_install_sources
-config, moved, *options = sys.argv[2:]
-def displace(*args, **kwargs):
-    resolved = source(*args, **kwargs)
-    Path(config).rename(moved)
-    return resolved
-onboard.resolve_external_install_sources = displace
+config, moved, phase, *options = sys.argv[2:]
+
+def move_root():
+    try:
+        Path(config).rename(moved)
+    except OSError as error:
+        if phase != "after-binding" or sys.platform != "win32" or error.winerror not in (5, 32):
+            raise
+        raise RuntimeError(f"native root rename refused by Windows (WinError {error.winerror})") from error
+
+if phase == "before-binding":
+    confirm = onboard.ensure_confirmed
+    def confirm_then_move(*args, **kwargs):
+        confirm(*args, **kwargs)
+        move_root()
+    onboard.ensure_confirmed = confirm_then_move
+else:
+    source = onboard.resolve_external_install_sources
+    def resolve_then_move(*args, **kwargs):
+        resolved = source(*args, **kwargs)
+        move_root()
+        return resolved
+    onboard.resolve_external_install_sources = resolve_then_move
 sys.argv[1:] = options
 raise SystemExit(onboard.main())
 """
-        completed = subprocess.run(
-            (sys.executable, "-B", "-c", shim, str(ONBOARD.parent), str(native), str(moved),
-             "init", "--platform", "agy", "--yes", "--json"),
-            env=self.env, check=False, capture_output=True, text=True, timeout=120,
-        )
-        self.assertNotEqual(completed.returncode, 0, completed.stderr or completed.stdout)
-        self.assertTrue(moved.is_dir(), completed.stderr or completed.stdout)
-        self.assertFalse(native.exists())
-        self.assertEqual(list(moved.iterdir()), [])
+        changed = "the selected native configuration root changed; initialize or preview again"
+        for phase in ("before-binding", "after-binding"):
+            with self.subTest(phase=phase):
+                original = native.stat()
+                completed = subprocess.run(
+                    (sys.executable, "-B", "-c", shim, str(ONBOARD.parent), str(native), str(moved), phase,
+                     "init", "--platform", "agy", "--yes", "--json"),
+                    env=self.env, check=False, capture_output=True, text=True, timeout=120,
+                )
+                diagnostics = completed.stderr + completed.stdout
+                self.assertEqual(completed.returncode, 2 if phase == "before-binding" else 4, diagnostics)
+                _, payload = self.global_agents(completed)
+                self.assertNotIn("globalAgentsReceipt", payload)
+                result = payload["requiredExternalInstall"]
+                if phase == "before-binding":
+                    self.assertIn(f"Global rules preflight: {changed}", completed.stderr)
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result["transaction"]["status"], "aborted-before-commit", diagnostics)
+                    self.assertTrue(result["results"], diagnostics)
+                    for row in result["results"]:
+                        self.assertEqual((row["status"], row["phase"]), ("failed", "prepare"), diagnostics)
+                        if os.name == "nt":
+                            self.assertRegex(row["error"], r"^native root rename refused by Windows \(WinError (?:5|32)\)$")
+                        else:
+                            self.assertEqual(row["error"], changed)
+                if os.name == "nt" and phase == "after-binding":
+                    self.assertFalse(moved.exists())
+                    live = native
+                else:
+                    self.assertFalse(native.exists())
+                    live = moved
+                self.assertTrue(os.path.samestat(live.stat(), original))
+                self.assertEqual(list(live.iterdir()), [])
+                if phase == "before-binding":
+                    moved.rename(native)
 
     def test_agy_skills_land_only_in_the_native_config_dir(self) -> None:
         config = self.home / ".gemini" / "config"
