@@ -110,7 +110,7 @@ class OmpSourceDiscoveryTests(unittest.TestCase):
             agent.mkdir(parents=True)
             config = agent / "config.yml"
             for key in ("disabledExtensions", "enabledExtensions"):
-                for value in (None, False, 1, "mcp:fixture", {}, [1], [None]):
+                for value in (None, False, 1, "mcp:fixture", {}, [1], [True], [None], [""], ["   "], ["\t"]):
                     with self.subTest(key=key, value=value):
                         config.write_text(json.dumps({key: value}), encoding="utf-8", newline="\n")
                         with self.assertRaisesRegex(ContractError, key) as failure:

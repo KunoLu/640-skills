@@ -108,5 +108,3 @@
 - [windows-migration-fixes-2026-10](windows-migration-fixes-2026-10/task.md)
 - [windows-recovery-acl-overhead](windows-recovery-acl-overhead/task.md)
 <!-- sbtd-task-index:end -->
-
-PR-1.3 实现提交检查点：[`checking`](v2.3.0-rc.1-omp-19-4-11-compat/task.md)。当前任务状态以链接内的 frontmatter 为准。

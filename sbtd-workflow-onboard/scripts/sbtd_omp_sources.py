@@ -233,18 +233,29 @@ def _omp_user_settings(
     return settings if settings is not None else {}
 
 
+def _validate_omp_extension_switches(settings: Mapping[str, Any]) -> None:
+    for key in _NATIVE_EXTENSION_SWITCHES:
+        if key not in settings:
+            continue
+        values = settings[key]
+        if not isinstance(values, list) or any(
+            not isinstance(item, str) or not item.strip() for item in values
+        ):
+            _fail("invalid-config", f"OMP {key} must be a list of non-blank strings")
+
+
 def _merge_omp_extension_settings(
     lower: Mapping[str, Any], higher: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Merge only the native extension switches; preserve missing vs empty."""
+    _validate_omp_extension_switches(lower)
+    _validate_omp_extension_switches(higher)
     merged: dict[str, Any] = {}
     for key in _NATIVE_EXTENSION_SWITCHES:
         if key in higher:
             upper = higher[key]
-            if isinstance(upper, list) and upper and key in lower:
+            if upper and key in lower:
                 prior = lower[key]
-                if not isinstance(prior, list):
-                    _fail("invalid-config", f"OMP {key} must be a list of strings")
                 merged[key] = prior + upper if prior else upper
             else:
                 merged[key] = upper
@@ -254,13 +265,9 @@ def _merge_omp_extension_settings(
 
 
 def _omp_disabled_extensions(settings: Mapping[str, Any]) -> set[str]:
+    _validate_omp_extension_switches(settings)
     disabled = settings.get("disabledExtensions", ())
     enabled = settings.get("enabledExtensions", ())
-    for key, values in zip(_NATIVE_EXTENSION_SWITCHES, (disabled, enabled), strict=True):
-        if key in settings and (
-            not isinstance(values, list) or any(not isinstance(item, str) for item in values)
-        ):
-            _fail("invalid-config", f"OMP {key} must be a list of strings")
     effective = set(disabled)
     effective.difference_update(enabled)
     return effective

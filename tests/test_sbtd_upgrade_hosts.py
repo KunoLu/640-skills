@@ -108,6 +108,9 @@ class OmpExtensionPolicyTests(unittest.TestCase):
             ("reset-then-append", {"disabledExtensions": []}, {"disabledExtensions": ["mcp:b"]},
              {"mcp:a", "mcp:b"}),
             ("append-then-reset", {"disabledExtensions": ["mcp:b"]}, {"disabledExtensions": []}, set()),
+            ("keep-string-whitespace", {}, {
+                "disabledExtensions": [" mcp:b\t", "mcp:c"], "enabledExtensions": [" mcp:c\t"],
+            }, {"mcp:a", " mcp:b\t", "mcp:c"}),
         ):
             with self.subTest(label=label):
                 self.write_settings(self.project_json, legacy)
@@ -146,21 +149,24 @@ class OmpExtensionPolicyTests(unittest.TestCase):
     def test_malformed_project_extension_values_block_registration_analysis(self) -> None:
         for path in (self.project_json, self.project_yaml):
             for key in ("disabledExtensions", "enabledExtensions"):
-                for value in (None, False, 1, "mcp:a", {}, [True], ["mcp:a", {}]):
+                for value in (None, False, 1, "mcp:a", {}, [True], [None], ["mcp:a", {}], [""], ["   "], ["\t"]):
                     with self.subTest(path=path.name, key=key, value=value):
                         self.write_settings(path, {key: value})
                         with self.assertRaisesRegex(ContractError, key) as failure:
                             self.observe()
                         self.assertEqual(failure.exception.code, "invalid-config")
             path.unlink()
-        self.write_settings(self.user, {"disabledExtensions": ["mcp:a"]})
-        self.write_settings(self.project_json, {"enabledExtensions": "mcp:a"})
-        self.write_settings(self.project_yaml, {"enabledExtensions": ["mcp:b"]})
-        with self.assertRaisesRegex(ContractError, "enabledExtensions") as failure:
-            self.observe()
-        self.assertEqual(failure.exception.code, "invalid-config")
-        self.write_settings(self.project_yaml, {"enabledExtensions": []})
-        self.assertEqual(self.project_disabled(), {"mcp:a"})
+
+    def test_project_yaml_cannot_hide_malformed_legacy_extension_switches(self) -> None:
+        for key in ("disabledExtensions", "enabledExtensions"):
+            for legacy in ("mcp:a", [""], ["   "], ["\t"]):
+                for yaml in ([], ["mcp:b"]):
+                    with self.subTest(key=key, legacy=legacy, yaml=yaml):
+                        self.write_settings(self.project_json, {key: legacy})
+                        self.write_settings(self.project_yaml, {key: yaml})
+                        with self.assertRaisesRegex(ContractError, key) as failure:
+                            self.observe()
+                        self.assertEqual(failure.exception.code, "invalid-config")
 
     def test_project_provider_switches_keep_precedence_and_project_mcp_gate(self) -> None:
         inherited = self.home / ".codex/config.toml"
