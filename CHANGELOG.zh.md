@@ -18,6 +18,10 @@
 - Web 与移动端关键路径须查看真实 PNG 或截取帧进行视觉验收。记录图片路径或截图受阻原因；DOM 与源码检查不能替代阅图。
 - 为 `project-validation` 增加有界输出运行器：通过只显示一行短汇总；失败显示摘录并在私有目录保留完整 UTF-8/LF 日志。原生报告独立保留。
 
+### 修复
+
+- 修复 OMP `19.4.11+` 的 Onboard 与 upgrade 探针：原生扩展开关键缺失时继承；非空 `disabledExtensions` 叠加此前的禁用项；显式 `disabledExtensions: []` 重置禁用项；`enabledExtensions` 可局部重开扩展。每个原生开关都必须是由非空白字符串组成的单层列表。静态发现拒绝动态或不支持的扩展配置，不猜测哪些提供方已启用。([#241](https://github.com/KunoLu/640-skills/pull/241), `T1.5b`)
+
 
 ## v2.2.0（2026-12-11）
 

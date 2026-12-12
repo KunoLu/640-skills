@@ -1,0 +1,4 @@
+v2.3.0-rc.1: skill routing, managed retirement, and OMP compatibility / 技能路由、受管退役与 OMP 兼容
+
+See GitHub Release for full EN+ZH notes. / 完整双语说明见 GitHub Release。
+Commit: pending final 40-character main SHA after PR-1.4 merges / 待 PR-1.4 合入后替换为最终主线 40 位 SHA
