@@ -45,6 +45,7 @@ __all__ = [
     "add_retirement_options",
     "add_migration_parser",
     "add_recovery_parser",
+    "add_rollback_global_agents_parser",
     "add_upgrade_parser",
     "parse_workflow_args",
     "validate_retirement_args",
@@ -668,6 +669,14 @@ def validate_recovery_args(
             parser.error("version 2 cleanup recovery needs its exact migration evidence and both native upgrade inputs")
 
 
+def add_rollback_global_agents_parser(subparsers: Any) -> argparse.ArgumentParser:
+    sub = subparsers.add_parser("rollback-global-agents", allow_abbrev=False)
+    sub.add_argument("--receipt", required=True, action=SingleValueAction)
+    sub.add_argument("--yes", action="store_true")
+    sub.add_argument("--json", action="store_true")
+    return sub
+
+
 def _build_parser() -> tuple[
     argparse.ArgumentParser, dict[str, argparse.ArgumentParser]
 ]:
@@ -695,6 +704,7 @@ def _build_parser() -> tuple[
 
     subs["cleanup-legacy"] = add_cleanup_legacy_parser(subparsers)
     subs["upgrade"] = add_upgrade_parser(subparsers)
+    subs["rollback-global-agents"] = add_rollback_global_agents_parser(subparsers)
 
     return parser, subs
 

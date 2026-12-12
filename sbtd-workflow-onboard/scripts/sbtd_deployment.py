@@ -3063,6 +3063,8 @@ def run_migration_init(mode: str, args: Any) -> int:
                 "scope-conflict",
                 "deployment cannot omit a declared project instruction resource",
             )
+        if getattr(args, "sync_detected_hosts", False):
+            _fail("scope-conflict", "--sync-detected-hosts is not allowed for a sealed deployment batch")
         if mode == "init-projects" and any(
             getattr(args, name, None) is not None
             for name in ("global_agents_path", "global_skills_dir")

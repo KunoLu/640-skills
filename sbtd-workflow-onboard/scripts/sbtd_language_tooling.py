@@ -11,8 +11,8 @@ host's language tooling:
 - ``check_language_tooling(roots)`` reports, per detected language,
   whether an omp built-in language server command is actually on PATH,
   whether a language without an omp built-in server (for example Julia)
-  is covered by a custom ``~/.omp/agent/lsp.yml`` entry, and whether
-  ``~/.omp/agent/config.yml`` has ``astGrep.enabled`` set.
+  is covered by a custom ``lsp.yml`` entry in the active OMP agent directory,
+  and whether that directory's ``config.yml`` has ``astGrep.enabled`` set.
 - ``apply_language_tooling(report, confirmed=...)`` performs only the
   configuration writes (enable ``astGrep``, add custom ``lsp.yml``
   entries). Without ``confirmed=True`` it writes nothing and returns the
@@ -37,6 +37,9 @@ from pathlib import Path
 
 import yaml
 
+from onboard_contracts import ContractError
+from sbtd_migration_files import _canonical
+from sbtd_omp_sources import active_omp_agent_dir
 from sbtd_project import _is_windows_reparse_point, project_metadata_path
 from sbtd_retirement_paths import HISTORICAL_GRAPH_STATE
 
@@ -145,14 +148,10 @@ LANGUAGE_SPECS: tuple[dict[str, object], ...] = (
             "install": "julia -e 'import Pkg; Pkg.add(\"LanguageServer\")'",
         },
         "notes": (
-            "omp has no built-in Julia server; a custom entry in the global "
-            "~/.omp/agent/lsp.yml is required.",
+            "omp has no built-in Julia server; a custom entry in the active agent directory's lsp.yml is required.",
         ),
     },
 )
-
-_OMP_CONFIG_PARTS = (".omp", "agent", "config.yml")
-_OMP_LSP_PARTS = (".omp", "agent", "lsp.yml")
 
 
 def _scan_extensions(root: Path, wanted: frozenset[str], *, contained: bool) -> set[str]:
@@ -227,12 +226,14 @@ def detect_project_languages(root: Path, *, contained: bool = False) -> list[dic
     return detected
 
 
-def _omp_config_path(home: Path) -> Path:
-    return home.joinpath(*_OMP_CONFIG_PARTS)
+def _agent_directory(home: Path | None) -> Path:
+    if home is None:
+        from onboard import user_home
 
-
-def _omp_lsp_path(home: Path) -> Path:
-    return home.joinpath(*_OMP_LSP_PARTS)
+        home = user_home()
+    root = active_omp_agent_dir(home=home, environ=os.environ)["agent_dir"]
+    assert isinstance(root, Path)
+    return root
 
 
 def _load_yaml_object(path: Path) -> tuple[dict[str, object], str | None]:
@@ -254,8 +255,8 @@ def _load_yaml_object(path: Path) -> tuple[dict[str, object], str | None]:
     return data, None
 
 
-def _ast_grep_status(home: Path) -> dict[str, object]:
-    path = _omp_config_path(home)
+def _ast_grep_status(agent_dir: Path) -> dict[str, object]:
+    path = agent_dir / "config.yml"
     data, problem = _load_yaml_object(path)
     if problem == "malformed":
         return {"status": "unreadable", "path": str(path)}
@@ -268,9 +269,9 @@ def _ast_grep_status(home: Path) -> dict[str, object]:
     return {"status": "not-configured", "path": str(path)}
 
 
-def _custom_lsp_coverage(home: Path) -> dict[str, list[str]]:
-    """Extensions covered by server entries in the global lsp.yml."""
-    path = _omp_lsp_path(home)
+def _custom_lsp_coverage(agent_dir: Path) -> dict[str, list[str]]:
+    """Extensions covered by server entries in the active lsp.yml."""
+    path = agent_dir / "lsp.yml"
     data, problem = _load_yaml_object(path)
     covered: dict[str, list[str]] = {}
     if problem:
@@ -294,7 +295,6 @@ def check_language_tooling(
     project_roots: list[Path], *, home: Path | None = None
 ) -> dict[str, object]:
     """Read-only omp LSP / ast-grep readiness for the selected projects."""
-    home = Path(home) if home is not None else Path.home()
     projects = [
         {"root": str(root), "languages": detect_project_languages(root)}
         for root in project_roots
@@ -304,6 +304,14 @@ def check_language_tooling(
         for project in projects
         for language in project["languages"]  # type: ignore[index]
     }
+    try:
+        agent_dir = _agent_directory(home)
+    except ContractError as error:
+        return {
+            "status": "failed", "projects": projects, "languages": {},
+            "astGrep": {"status": "unreadable", "path": None},
+            "pendingWrites": [], "guidance": [], "nextStep": str(error),
+        }
     path_env = os.environ.get("PATH")
     languages: dict[str, object] = {}
     for spec in LANGUAGE_SPECS:
@@ -330,7 +338,7 @@ def check_language_tooling(
         if servers:
             entry["ready"] = any(server["available"] for server in servers)
         else:
-            coverage = _custom_lsp_coverage(home)
+            coverage = _custom_lsp_coverage(agent_dir)
             covered = [
                 extension
                 for extension in spec["extensions"]  # type: ignore[index]
@@ -340,7 +348,7 @@ def check_language_tooling(
             entry["customServer"] = spec.get("customServer")
             entry["ready"] = bool(covered)
         languages[name] = entry
-    ast_grep = _ast_grep_status(home)
+    ast_grep = _ast_grep_status(agent_dir)
     pending_writes: list[dict[str, object]] = []
     if detected and ast_grep["status"] != "enabled":
         pending_writes.append(
@@ -381,7 +389,7 @@ def check_language_tooling(
             pending_writes.append(
                 {
                     "action": "add-lsp-server",
-                    "path": str(_omp_lsp_path(home)),
+                    "path": str(agent_dir / "lsp.yml"),
                     "server": custom["name"],  # type: ignore[index]
                     "entry": custom["entry"],  # type: ignore[index]
                     "consentRequired": True,
@@ -499,7 +507,6 @@ def _enable_ast_grep(path: Path) -> None:
             updated.extend(["astGrep:", "  enabled: true"])
         content = ("\n".join(updated) + "\n").encode("utf-8")
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
         content = b"astGrep:\n  enabled: true\n"
     try:
         parsed = yaml.safe_load(content.decode("utf-8"))
@@ -567,7 +574,6 @@ def _add_lsp_server(path: Path, name: str, entry: dict[str, object]) -> None:
             )
         content = ("\n".join(lines) + "\n").encode("utf-8")
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
         content = (
             "servers:\n" + "\n".join(_render_server_entry(name, entry, "  ")) + "\n"
         ).encode("utf-8")
@@ -612,6 +618,17 @@ def apply_language_tooling(
                 "confirmation to apply the pending omp config writes."
             ),
         }
+    try:
+        agent_dir = _canonical(_agent_directory(home))
+        if not agent_dir.is_dir():
+            raise ValueError(f"Initialize the active OMP agent directory first: {agent_dir}")
+        for write in pending:
+            path = Path(str(write["path"]))
+            if path.parent != agent_dir:
+                raise ValueError("The active OMP agent directory changed after the preview.")
+            _canonical(path)
+    except (ContractError, OSError, ValueError) as error:
+        return {**report, "status": "failed", "writes": [], "nextStep": str(error)}
     writes: list[dict[str, object]] = []
     failures: list[dict[str, object]] = []
     for write in pending:
@@ -639,8 +656,7 @@ def apply_language_tooling(
             "failures": failures,
             "nextStep": "Inspect the reported paths; completed writes are kept.",
         }
-    home_path = Path(home) if home is not None else Path.home()
-    recheck = _ast_grep_status(home_path)
+    recheck = _ast_grep_status(agent_dir)
     return {
         **report,
         "status": "configured",

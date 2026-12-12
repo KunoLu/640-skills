@@ -2484,14 +2484,22 @@ def _rules_access(before: Mapping[str, Any], access: Any) -> None:
     _rules_file_access(access)
 
 
+def _rules_paths_conflict(path: Path, other: Path) -> bool:
+    from sbtd_upgrade_paths import paths_overlap, same_directory, same_file_entry
+
+    return (
+        paths_overlap(path, other)
+        or same_file_entry(path, other)
+        or (path.name.casefold() == other.name.casefold() and same_directory(path.parent, other.parent))
+    )
+
+
 def _rules_targets_conflict(paths: list[Path]) -> bool:
     """True when two spellings name one physical entry, or the check cannot prove they differ."""
-    from sbtd_upgrade_paths import paths_overlap, same_file_entry
-
     for index, path in enumerate(paths):
         for other in paths[:index]:
             try:
-                same = paths_overlap(path, other) or same_file_entry(path, other)
+                same = _rules_paths_conflict(path, other)
             except (ContractError, OSError):
                 return True
             if same:

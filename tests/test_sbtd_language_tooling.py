@@ -250,6 +250,7 @@ class LanguageToolingApplyTests(unittest.TestCase):
         self.assertFalse((self.home / ".omp").exists())
 
     def test_consent_creates_config_and_lsp_files(self):
+        (self.home / ".omp/agent").mkdir(parents=True)
         result: Any = tooling.apply_language_tooling(
             self.report(), confirmed=True, home=self.home
         )
@@ -271,6 +272,26 @@ class LanguageToolingApplyTests(unittest.TestCase):
         self.assertEqual(recheck["astGrep"]["status"], "enabled")
         self.assertTrue(recheck["languages"]["julia"]["customConfigured"])
         self.assertEqual(recheck["pendingWrites"], [])
+
+    def test_consent_cannot_create_an_uninitialized_default_agent_dir(self):
+        result = tooling.apply_language_tooling(self.report(), confirmed=True, home=self.home)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Initialize", result["nextStep"])
+        self.assertFalse((self.home / ".omp").exists())
+
+    def test_consent_writes_in_the_active_profile_and_rejects_a_stale_preview(self):
+        agent = self.home / "custom/profiles/work/agent"
+        agent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"PI_CONFIG_DIR": "custom", "OMP_PROFILE": "work"}):
+            report = self.report()
+            with mock.patch.dict(os.environ, {"OMP_PROFILE": "different"}):
+                refused = tooling.apply_language_tooling(report, confirmed=True, home=self.home)
+            self.assertEqual(refused["status"], "failed")
+            self.assertEqual(list(agent.iterdir()), [])
+            result = tooling.apply_language_tooling(report, confirmed=True, home=self.home)
+        self.assertEqual(result["status"], "configured")
+        self.assertEqual(set(agent.iterdir()), {agent / "config.yml", agent / "lsp.yml"})
+        self.assertFalse((self.home / ".omp").exists())
 
     def test_consent_preserves_existing_config_content(self):
         agent = self.home / ".omp" / "agent"

@@ -302,9 +302,16 @@ Please pass a valid sbtd-workflow-onboard directory.
 function Find-Python {
   $python = Get-Command python -ErrorAction SilentlyContinue
   if ($python) {
-    $script:PythonExe = $python.Source
-    $script:PythonPrefix = @()
-    return
+    try {
+      & $python.Source -IB -c "import sys" *> $null
+      if ($LASTEXITCODE -eq 0) {
+        $script:PythonExe = $python.Source
+        $script:PythonPrefix = @()
+        return
+      }
+    } catch {
+      # A Windows app execution alias may exist without a working Python.
+    }
   }
   $py = Get-Command py -ErrorAction SilentlyContinue
   if ($py) {
@@ -404,6 +411,7 @@ function Get-CommonArgs {
   if ($SkipProjectAgents) { $args += "--skip-project-agents" }
   if ($GlobalAgentsPath) { $args += @("--global-agents-path", $GlobalAgentsPath) }
   if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
+  if (-not $script:ProjectsOnly -and $script:SyncDetectedHostsApproved) { $args += "--sync-detected-hosts" }
   return $args
 }
 
@@ -874,13 +882,8 @@ raise SystemExit(handler(target, args))
   $result
 }
 
-function Get-RulesSyncArgs {
-  if ($script:SyncDetectedHostsApproved) { return @("--sync-detected-hosts") }
-  return @()
-}
-
 function Show-DirectPlan {
-  $arguments = $script:PythonPrefix + @((Get-OnboardPy), "plan") + (Get-CommonArgs) + @("--action", $Action) + (Get-RulesSyncArgs) + @("--json")
+  $arguments = $script:PythonPrefix + @((Get-OnboardPy), "plan") + (Get-CommonArgs) + @("--action", $Action, "--json")
   Write-Host ""
   Write-Host ("+ " + (@($script:PythonExe) + $arguments -join " "))
   & $script:PythonExe @arguments
@@ -888,7 +891,7 @@ function Show-DirectPlan {
 }
 
 function Get-PlanDocument {
-  $arguments = $script:PythonPrefix + @((Get-OnboardPy), "plan") + (Get-CommonArgs) + @("--action", $Action) + (Get-RulesSyncArgs) + @("--json")
+  $arguments = $script:PythonPrefix + @((Get-OnboardPy), "plan") + (Get-CommonArgs) + @("--action", $Action, "--json")
   Write-Host ("+ " + (@($script:PythonExe) + $arguments -join " "))
   $json = & $script:PythonExe @arguments
   if ($LASTEXITCODE -ne 0) {
@@ -932,14 +935,15 @@ function Test-PlanNeedsSync {
 }
 
 function Approve-DetectedHostSync {
-  if ($script:ProjectsOnly -or $GlobalAgentsPath -or $script:SyncDetectedHostsApproved) { return }
+  if ($Yes -or $script:ProjectsOnly -or $GlobalAgentsPath -or $script:SyncDetectedHostsApproved) { return }
   if (-not (Test-PlanNeedsSync)) { return }
-  if (-not (Prompt-SeparateNo "Back up and overwrite other detected host rules that differ from the template?")) { return }
+  if (-not (Prompt-SeparateNo "Sync other detected hosts (create missing rules and back up before overwriting custom rules)?")) { return }
   $script:SyncDetectedHostsApproved = $true
   Write-Host ""
   Write-Colored "Re-preview with --sync-detected-hosts" Cyan
-  Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action) + (Get-RulesSyncArgs))
+  Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))
   Assert-GlobalAgentsOpen
+  [void](Invoke-InstallerStep setup $Action)
 }
 
 function Test-McpScope {
@@ -1123,7 +1127,7 @@ function Show-PlanAndExecute {
   Write-Host ""
   Write-Colored "Final plan" Cyan
   if (-not $script:ProjectsOnly) {
-    Invoke-Onboard "plan" ($common + @("--action", $Action) + (Get-RulesSyncArgs))
+    Invoke-Onboard "plan" ($common + @("--action", $Action))
   }
   else {
     Write-Host "Project-only mode will run init-projects without global writes."
@@ -1145,9 +1149,6 @@ function Show-PlanAndExecute {
   elseif ($GlobalAgentsPath) {
     Write-Host "Detected host rules: not probed. -GlobalAgentsPath is exclusive."
   }
-
-  Approve-DetectedHostSync
-  $common = (Get-CommonArgs) + (Get-RulesSyncArgs)
 
   if (-not $Yes) {
     if (-not (Prompt-YesNo "Proceed with onboard $onboardMode?" "n")) {
@@ -1237,8 +1238,9 @@ $onboardMode = if ($script:ProjectsOnly) { "init-projects" } else { $Action }
 Invoke-InstallerStep setup $onboardMode
 if (-not $script:ProjectsOnly) {
   Write-Host "`nOnboard preflight:"
-  Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action) + (Get-RulesSyncArgs))
+  Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))
   Assert-GlobalAgentsOpen
+  Approve-DetectedHostSync
   Test-McpScope
   Write-Host ""
   Write-Colored "Preflight check" Cyan

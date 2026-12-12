@@ -1,6 +1,7 @@
 """Read-only host discovery and receipt-bound global instruction updates."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from typing import Any
 import sbtd_retirement_permissions as windows_permissions
 from onboard_contracts import (
     ContractError,
+    _rules_paths_conflict,
     load_document,
     seal_document,
     validate_document,
@@ -36,6 +38,7 @@ from sbtd_migration_files import (
     snapshot_with_mode,
     write_file,
 )
+from sbtd_upgrade_paths import same_directory
 
 INSTALLER_WRITE_CONTRACT = 3
 
@@ -50,8 +53,11 @@ KNOWN_RULES = frozenset({
 _ERRORS = (ContractError, DestinationChanged, OSError)
 
 
-def absolute_path(raw: str) -> Path:
-    return Path(os.path.abspath(Path(raw).expanduser()))
+def absolute_path(raw: str, home: Path) -> Path:
+    path = Path(raw)
+    if path.parts[:1] == ("~",):
+        return home.joinpath(*path.parts[1:])
+    return path.absolute()
 
 
 def native_root(platform: str, home: Path, environ: Mapping[str, str]) -> tuple[Path, str]:
@@ -75,10 +81,10 @@ def native_root(platform: str, home: Path, environ: Mapping[str, str]) -> tuple[
         "codex": ("CODEX_HOME", ".codex"), "claude": ("CLAUDE_CONFIG_DIR", ".claude"),
         "kimi": ("KIMI_CODE_HOME", ".kimi-code"),
     }[platform]
-    raw = environ.get(variable)
+    raw = environ.get(variable, "").strip()
     if not raw:
         return home / directory, "default"
-    root = absolute_path(raw)
+    root = absolute_path(raw, home)
     if platform == "codex" and (
         "orca" in environ.get("CODEX_HOME_SOURCE", "").lower()
         or any("orca" in part.lower().lstrip(".").replace("-", " ").split() for part in root.parts)
@@ -122,13 +128,15 @@ def _state(path: Path) -> tuple[dict[str, Any], list[int] | None]:
 
 
 def _access(
-    path: Path, state: dict[str, Any], info: os.stat_result,
+    path: Path, state: dict[str, Any], info: os.stat_result, *, replay: bool = True,
 ) -> tuple[dict[str, Any], bytes | None]:
-    """Capture only permissions the native writer can preserve."""
+    """Capture permissions and prove privacy when the original must be replayed."""
     access: dict[str, Any] = {"mode": f"{stat.S_IMODE(info.st_mode):04o}"}
     descriptor = None
     if os.name == "nt":
         descriptor = windows_permissions.capture(path)
+        if replay:
+            windows_permissions.require_private_file_replay(descriptor)
         access["windows_acl_digest"] = windows_permissions.digest(descriptor)
     else:
         access["posix_owner"] = [info.st_uid, info.st_gid]
@@ -208,12 +216,24 @@ def skill_warnings(home: Path, names: tuple[str, ...]) -> list[str]:
     return warnings
 
 
+def _require_no_linux_default_acl(parent: Path) -> None:
+    try:
+        os.getxattr(parent, "system.posix_acl_default", follow_symlinks=False)
+    except OSError as error:
+        if error.errno == errno.ENODATA:
+            return
+        raise ContractError("unsafe-path", "cannot prove absence of a default POSIX ACL") from error
+    raise ContractError("unsafe-path", "the rules parent has a default POSIX ACL")
+
+
 def _target(platform: str, path: Path, source: str, checksum: str, *, selected: bool, sync: bool) -> RulesTarget:
     try:
         parent = _root_identity(path.parent)
         if parent is None:
             raise DestinationChanged("the rule file's parent must already exist")
         state, stamp = _state(path)
+        if stamp is None and sys.platform.startswith("linux"):
+            _require_no_linux_default_acl(path.parent)
     except _ERRORS as error:
         return RulesTarget(platform, path, source, "unsafe", "blocked" if selected else "preserved", reason=str(error))
     observed = state["checksum"]
@@ -221,12 +241,12 @@ def _target(platform: str, path: Path, source: str, checksum: str, *, selected: 
         classification, action = "identical", "skipped-already-valid"
     elif observed is None or observed in KNOWN_RULES:
         classification = "missing" if observed is None else "known-template"
-        action = "write" if selected or sync or observed is not None else "preserved"
+        action = "write" if selected or sync or observed is not None else "needs-sync"
     else:
         classification = "custom"
         action = "write" if selected or sync else "needs-sync"
     access = None
-    if action == "write" and stamp is not None:
+    if action != "skipped-already-valid" and stamp is not None:
         try:
             info = _lstat(path)
             if info is None or _stamp(info) != stamp:
@@ -256,17 +276,22 @@ def discover(
         return RulesPlan(content, targets, warnings, root, None)
     checksum = _digest(content)
     if explicit is not None:
-        path = absolute_path(explicit)
+        path = absolute_path(explicit, home)
         prohibited = (
             home / ".gemini/GEMINI.md", home / ".gemini/config/GEMINI.md",
             home / ".gemini/AGENTS.md", home / ".gemini/config/mcp_config.json",
         )
+        try:
+            _canonical(path)
+            forbidden = any(_rules_paths_conflict(path, other) for other in prohibited)
+        except _ERRORS as error:
+            targets.append(RulesTarget("explicit", path, "argument", "unsafe", "blocked", reason=str(error)))
+            return RulesPlan(content, targets, warnings, root, identity)
         targets.append(
             RulesTarget("explicit", path, "argument", "unsafe", "blocked", reason="not a native rule destination")
-            if path in prohibited else _target("explicit", path, "argument", checksum, selected=True, sync=False)
+            if forbidden else _target("explicit", path, "argument", checksum, selected=True, sync=False)
         )
         return RulesPlan(content, targets, warnings, root, identity)
-    seen: set[Path] = set()
     for host in (platform, *(name for name in RULE_NAMES if name != platform)):
         try:
             host_root, origin = (root, source) if host == platform else native_root(host, home, environ)
@@ -276,9 +301,15 @@ def discover(
             warnings.append(f"{host}: unsafe native configuration root was not followed ({error}).")
             continue
         path = host_root / RULE_NAMES[host]
-        if path not in seen:
-            targets.append(_target(host, path, origin, checksum, selected=host == platform, sync=sync))
-            seen.add(path)
+        row = _target(host, path, origin, checksum, selected=host == platform, sync=sync)
+        try:
+            if row.state != "unsafe" and any(
+                _rules_paths_conflict(path, previous.path) for previous in targets if previous.state != "unsafe"
+            ):
+                continue
+        except _ERRORS as error:
+            row = RulesTarget(host, path, origin, "unsafe", "preserved", reason=str(error))
+        targets.append(row)
         if host == "codex":
             warnings.extend(_warnings(host_root / "AGENTS.override.md", "may shadow AGENTS.md"))
         elif host == "antigravity":
@@ -313,6 +344,8 @@ def _publish(
             require_parent()
             if _state(path) != (before, stamp):
                 raise DestinationChanged("rules changed after preview")
+            if stamp is None and sys.platform.startswith("linux"):
+                _require_no_linux_default_acl(path.parent)
 
         require_current()
         options: dict[str, Any] = {}
@@ -358,7 +391,8 @@ def _publish(
                 _require_same_observation(witness, info)
             if _state(path) != (installed, measured):
                 raise DestinationChanged("published rules changed")
-            retained, _ = _access(path, installed, info)
+            # A newly created file has no original descriptor to replay.
+            retained, _ = _access(path, installed, info, replay=access is not None)
             if access is not None and retained != access:
                 raise DestinationChanged("published rules did not preserve permissions")
             return measured, retained
@@ -447,7 +481,7 @@ def apply(plan: RulesPlan, home: Path, guard: Callable[[Path], None]) -> tuple[P
 def rollback(receipt: Path, home: Path) -> list[dict[str, Any]]:
     vault = receipt.parent
     vault_root = home / ".sbtd-global-agents"
-    if receipt.name != "receipt.json" or vault.parent != vault_root:
+    if receipt.name != "receipt.json" or not same_directory(vault.parent, vault_root):
         raise ContractError("scope-conflict", "select an original receipt.json in the current user's private rules vault")
     require_private_directory(vault_root, darwin_acl=True)
     require_private_directory(vault, darwin_acl=True)
@@ -481,7 +515,7 @@ def rollback(receipt: Path, home: Path) -> list[dict[str, Any]]:
             live = path.lstat()
             if _stamp(live) != proof["stamp"]:
                 raise DestinationChanged("the live rule file has drifted since this installation")
-            access, _ = _access(path, installed, live)
+            access, _ = _access(path, installed, live, replay=row["access"] is not None)
             if access != proof["access"] or row["access"] is not None and row["access"] != access:
                 raise DestinationChanged("the live rule permissions have drifted since this installation")
 
@@ -520,7 +554,7 @@ def run_rollback(args: Any, home: Path) -> int:
     try:
         if not args.yes:
             raise ContractError("confirmation-required", "rollback requires --yes after reviewing the receipt")
-        report["results"] = rollback(absolute_path(args.receipt), home)
+        report["results"] = rollback(absolute_path(args.receipt, home), home)
         report["status"] = "partial" if any(row["status"] != "restored" for row in report["results"]) else "success"
     except _ERRORS as error:
         report.update(status="blocked", reason=str(error))

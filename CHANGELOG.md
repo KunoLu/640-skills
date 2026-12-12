@@ -13,6 +13,10 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Support Antigravity (`agy`) setup with an existing native configuration root, including App-only installs. Keep Skills in a single destination and report possible shadowing without writing MCP settings or installing the CLI through npm.
 - Preview global rule destinations for five hosts. Require a pre-existing native root, preserve unapproved custom rules, and support rollback from private multi-file receipts. Exempt explicitly managed `/home` workspaces from the single-repository federation ban without bypassing authorization.
 
+### Fixed
+
+- Make cross-host sync non-interactive under `--yes` unless explicitly enabled, and include missing rules when prompting for sync. Honor Skill directory overrides ahead of the selected platform's default. Reject unsafe paths or unreplayable rule permissions before writing.
+
 ## v2.3.0-rc.1 (Unreleased)
 
 ### Changed

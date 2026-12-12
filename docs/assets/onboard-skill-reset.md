@@ -9,7 +9,7 @@
 - React Bits：检测到既有 Free / Starter / Pro / Ultimate 时必须保留，不得默认改成免费版。
 - 保留 containment、canonical 身份、事务 rollback 和用户确认；不调用 Trellis，不重建旧状态。
 
-目标 Agent 平台仍是单数。Q4 项目 `AGENTS.md` 仍须单独确认。
+只选一个平台：`codex`、`claude`、`kimi`、`oh-my-pi`（`omp`）或 `antigravity`（`agy`）。方案 A 要求所选平台的原生配置根已存在，缺根不执行任何全局写入。Antigravity 可仅装 App，不经 npm 安装 `agy`，不写其 MCP。Q4 项目 `AGENTS.md` 仍须单独确认。
 
 执行前核对已审阅的 v2 包和真实目标，特别确认 bundled Skills 的无备份覆盖风险；需要保留定制内容时先另行授权备份或选择 upgrade。可复制的 reset 提示词见[中文 README](../../README.zh.md#onboard-prompts)和[英文 README](../../README.md#onboard-prompts)；v1 数据迁移不由 reset 执行。
 
@@ -31,7 +31,7 @@ flowchart TD
   earlyCheck --> earlySafe{所有所选项目允许安装?}
   earlySafe -->|否| earlyBlock[停止本次 reset；保留现场及已有的退役证据]
   earlySafe -->|是| earlyPlan["安装器和直接 Skill 均先取同范围 plan --action reset；不修 CLI 或 npm"]
-  earlyPlan --> earlyRetirement{退役与目录交叠预检允许继续？}
+  earlyPlan --> earlyRetirement{原生配置根已存在，退役与目录交叠检查通过？}
   earlyRetirement -->|否| sharedProof{"仅因共享启动器须分域退役，且各域归属可证明？"}
   sharedProof -->|否或证据不足| earlyBlock
   sharedProof -->|是，另行授权| needConfirm["从已审查的 rc.3 副本逐域预览和确认 retirement-only，保存各域计划与完成回执"]
@@ -43,7 +43,8 @@ flowchart TD
   preflight --> cliGate["check-agent-cli --platform 唯一平台"]
   cliGate --> cliOk{该平台 version 命令通过?}
   cliOk -->|是| skipCli[already-installed: 不重装]
-  cliOk -->|否| repairCli[只修复缺失或校验失败的 CLI]
+  cliOk -->|否，Antigravity| preserve
+  cliOk -->|否，其他平台| repairCli[只修复缺失或校验失败的 CLI]
   skipCli --> preserve
   repairCli --> preserve{React Bits 已检测到 tier?}
   preserve -->|是| keepTier[保留已检测 tier 和 registry]
@@ -69,9 +70,10 @@ flowchart TD
   installExt --> migrate[只迁身份匹配的 legacy 目录]
 
   migrate --> writes[同一套 operations 回写]
-  writes --> gAgents{全局 AGENTS 目标已存在?}
-  gAgents -->|从未写过| copyGlobal[复制到解析后的 Codex 全局 AGENTS 路径]
-  gAgents -->|已存在| bakGlobal[备份后覆盖当前模板]
+  writes --> gAgents{获准的全局规则目标}
+  gAgents -->|文件缺失| copyGlobal[写入获准路径]
+  gAgents -->|已有且需要更新| bakGlobal[备份后覆盖当前模板]
+  gAgents -->|同字节或未获准写入| bundled
   copyGlobal --> bundled[bundled Skills]
   bakGlobal --> bundled
   bundled --> bExist{bundled Skill 目录已存在?}
@@ -104,7 +106,7 @@ flowchart TD
 | 15 个 required external Skills | 从 stable 事务安装；官方 Ponytail plugin 启用时阻断 | **强制覆盖** 为当前 stable 快照 |
 | 退役 Skill 目录 | 不安装 | 只读报告；移除另走已确认的 `cleanup-legacy` |
 | bundled Skills | 复制 | **无备份覆盖** 为当前 Onboard 模板 |
-| 全局 `AGENTS.md` | 复制 Codex 目标；omp 侧 `PI_CODING_AGENT_DIR` 非空时写 `<变量目录>/AGENTS.md`（相对值——含开头的 `~`——按进程当前目录解析，`~/x` 会在当前目录建名为 `~` 的目录；目录缺失时创建）；命名 profile（`OMP_PROFILE` 优先于 `PI_PROFILE`）生效时写 `profiles/<名>/agent/AGENTS.md` 并忽略该变量；否则在 `~/.omp` 已存在时另写 `~/.omp/agent/AGENTS.md`（`PI_CONFIG_DIR` 指定替换 `.omp` 的 home 下子目录名，绝对值也拼到 home 下） | **备份后覆盖**；未设变量且无命名 profile 时不创建缺失的 `~/.omp` |
+| 全局规则 | 原生根缺失则拒绝；已有根时按[五端规则落点](../../sbtd-workflow-onboard/REFERENCE.md#global-rules)写入获准的缺失文件 | 同字节跳过，更新前备份；其他宿主的缺失或自定义文件须另行批准。`--yes` 不询问、不代为批准 |
 | 项目 `AGENTS.md` | 仅 Q4 同意时复制 | 计划确认仅退役受管围栏时保留其余正文，不覆盖模板；其他获准的整文件安装才备份后覆盖 |
 | `.gitignore` | 追加缺行 | 行齐全则 skip |
 | task / identity / spec / lessons / handoff / 旧 `.trellis` | 不预建 | **不删除、不重建、不迁移**；异常或旧状态先报告 |

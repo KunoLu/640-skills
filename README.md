@@ -74,7 +74,9 @@ python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.t
 
 > **Check the write scope.** Start or initialize the selected host before `init` or `reset`. Onboard requires its existing native configuration directory even if the CLI works. Antigravity App-only qualifies with `~/.gemini/config/`; its default Skills destination is `~/.gemini/config/skills/`. Onboard does not install `agy` through npm or write its MCP settings. Use project-only setup to avoid global writes.
 
-The plan shows existing hosts, path sources, and possible loading conflicts. `--yes` preserves other hosts’ custom rules unless you add `--sync-detected-hosts` or approve synchronization interactively. `--global-agents-path` selects the only global rules file and does not grant new Skill destinations. Onboard skips identical files, refuses links in rules paths, and backs up originals in a private vault. Use the reported receipt with `rollback-global-agents --receipt <path> --yes` to restore proven, unchanged writes.
+The plan shows existing hosts, path sources, and possible loading conflicts. `--yes` does not prompt or create missing or replace custom rules on other hosts. Use `--sync-detected-hosts` or approve that scope separately in an interactive run. Skill destinations follow `--global-skills-dir`, then `$AGENT_SKILLS_DIR`, then the selected platform default when a platform is explicit.
+
+`--global-agents-path` selects the only global rules file and does not grant new Skill destinations. Onboard skips identical files, refuses links and permissions it cannot safely replay, and backs up originals in a private vault. Use the reported receipt with `rollback-global-agents --receipt <path> --yes` to restore proven, unchanged writes.
 
 [Bootstrap guide](sbtd-workflow-onboard/REFERENCE.md#official-skills-cli-bootstrap) · [Setup contract](sbtd-workflow-onboard/REFERENCE.md#two-execution-modes) · [Path resolution](sbtd-workflow-onboard/REFERENCE.md#paths)
 

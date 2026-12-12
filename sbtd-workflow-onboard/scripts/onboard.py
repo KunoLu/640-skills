@@ -55,6 +55,7 @@ from onboard_arguments import (
     add_project_check_parser,
     add_migration_parser,
     add_retirement_options,
+    add_rollback_global_agents_parser,
     add_recovery_parser,
     add_upgrade_parser,
     normalize_agent_platform,
@@ -67,9 +68,7 @@ from onboard_arguments import (
     validate_upgrade_args,
 )
 from onboard_contracts import ContractError, canonical_json_bytes, catalog_entry_error
-import sbtd_global_agents as global_rules
 from sbtd_external_notices import SUPPLEMENTS, copy_notices, notice_overlay
-from sbtd_installer_omp import DestinationChanged
 from sbtd_project import (
     StateInspection,
     TaskDataError,
@@ -79,6 +78,13 @@ from sbtd_project import (
     project_metadata_path,
 )
 from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
+
+MIGRATION_IMPORT_ERROR: ImportError | None = None
+try:
+    import sbtd_global_agents as global_rules
+    from sbtd_installer_omp import DestinationChanged, _pin_parent
+except ImportError as error:
+    MIGRATION_IMPORT_ERROR = error
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SKILL_ENTRY_DIR = Path(__file__).absolute().parents[1]
@@ -443,7 +449,7 @@ def omp_agents_target() -> tuple[Path, bool]:
 
 
 def known_global_skills_dirs() -> tuple[Path, ...]:
-    home = Path.home()
+    home = user_home()
     return tuple(
         path.resolve()
         for path in (
@@ -451,8 +457,10 @@ def known_global_skills_dirs() -> tuple[Path, ...]:
             home / ".agent" / "skills",
             home / ".codex" / "skills",
             home / ".claude" / "skills",
+            global_rules.native_root("claude", home, os.environ)[0] / "skills",
+            home / ".gemini" / "config" / "skills",
             home / ".pi" / "agent" / "skills",
-            default_codex_home() / "skills",
+            global_rules.native_root("codex", home, os.environ)[0] / "skills",
         )
     )
 
@@ -469,7 +477,7 @@ def installed_global_skills_dir(*, follow_links: bool = True) -> Path | None:
 
 
 def resolve_global_skills_dir(
-    value: str | None = None, *, follow_links: bool = True
+    value: str | None = None, *, follow_links: bool = True, platform_name: str | None = None,
 ) -> tuple[Path, str]:
     selected = value or os.environ.get("AGENT_SKILLS_DIR")
     if selected:
@@ -477,15 +485,19 @@ def resolve_global_skills_dir(
         source = "argument" if value else "environment"
         return (path.resolve() if follow_links else path.absolute()), source
 
+    if platform_name in {"oh-my-pi", "kimi"}:
+        return user_home() / ".agents" / "skills", "shared-platform-default"
+    if platform_name is not None:
+        root, _ = global_rules.native_root(platform_name, user_home(), os.environ)
+        return root / "skills", "platform-default"
+
     installed = installed_global_skills_dir(follow_links=follow_links)
     if installed:
         return installed, "installed-skill-parent"
 
-    if not follow_links:
-        codex_home = os.environ.get("CODEX_HOME")
-        root = Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
-        return (root / "skills").absolute(), "platform-default"
-    return (default_codex_home() / "skills").resolve(), "platform-default"
+    root, _ = global_rules.native_root("codex", user_home(), os.environ)
+    path = root / "skills"
+    return (path.resolve() if follow_links else path), "platform-default"
 
 
 def default_global_skills_dir() -> Path:
@@ -907,7 +919,8 @@ def print_agent_cli_check(result: dict[str, object], as_json: bool) -> None:
     if result.get("version"):
         print(f"- version: {result['version']}")
     if not result["installed"]:
-        print(f"- install: {result['installCommand']}")
+        if result["installCommand"]:
+            print(f"- install: {result['installCommand']}")
         print(f"- advice: {result['advice']}")
 
 
@@ -2363,15 +2376,8 @@ def run_language_tooling_step(
     from sbtd_language_tooling import apply_language_tooling, check_language_tooling
 
     report = check_language_tooling(resolve_project_roots(args))
-    if report["status"] == "skipped":
+    if report["status"] in {"skipped", "failed"}:
         return report
-    if getattr(args, "language_tooling", False):
-        root, _ = global_rules.native_root("oh-my-pi", user_home(), os.environ)
-        try:
-            _external_directory_path(root, allow_absent=False)
-        except (ContractError, OSError, RuntimeError):
-            return {**report, "status": "skipped",
-                    "nextStep": f"Start or initialize OMP first; the native configuration root must exist: {root}"}
     return apply_language_tooling(
         report, confirmed=bool(getattr(args, "language_tooling", False))
     )
@@ -4618,20 +4624,13 @@ def remove_legacy_external_targets(
 
 
 def scoped_skills_resolution(args: argparse.Namespace, *, follow_links: bool = True) -> tuple[Path, str]:
-    selected = getattr(args, "global_skills_dir", None)
-    host = setup_platform(args)
-    if not selected and host in {"antigravity", "claude"}:
-        root, _ = global_rules.native_root(host, user_home(), os.environ)
-        return root / "skills", "platform-default"
-    path, source = resolve_global_skills_dir(selected, follow_links=follow_links)
-    if source == "platform-default" and host in {"oh-my-pi", "kimi"} and not path.parent.is_dir():
-        return user_home() / ".agents" / "skills", "shared-platform-default"
-    return path, source
+    platform_name = setup_platform(args) if getattr(args, "platform", None) else None
+    return resolve_global_skills_dir(
+        getattr(args, "global_skills_dir", None), follow_links=follow_links, platform_name=platform_name,
+    )
 
 
 def _ensure_native_skills_directory(rules: global_rules.RulesPlan, path: Path) -> None:
-    from sbtd_installer_omp import _pin_parent
-
     rules.require_root()
     assert rules.root_identity is not None and path.parent == rules.root
     with ExitStack() as stack:
@@ -6862,7 +6861,7 @@ def _global_rules_plan(args: argparse.Namespace) -> global_rules.RulesPlan:
                 _external_directory_path(skills_root, allow_absent=True)
         except (ContractError, OSError, RuntimeError) as error:
             plan.targets.append(global_rules.RulesTarget(host, skills_root, source, "unsafe", "blocked", reason=str(error)))
-    if not explicit and (host == "antigravity" or any(row.platform == "antigravity" for row in plan.targets)):
+    if host == "antigravity" or any(row.platform == "antigravity" for row in plan.targets):
         plan.warnings.extend(global_rules.skill_warnings(user_home(), (*BUNDLED_SKILLS, *REFERENCED_SKILLS)))
     return plan
 
@@ -6878,7 +6877,7 @@ def build_operations(
 
     if mode != "init-projects":
         rules = rules_plan if rules_plan is not None else _global_rules_plan(args)
-        protected_rules = [row.path for row in rules.targets if row.action != "blocked"]
+        protected_rules = [row.path for row in rules.targets if row.state != "unsafe" and row.action != "blocked"]
         if getattr(args, "_sealed_deployment", False):
             if rules.blocked:
                 reason = next(row.reason for row in rules.targets if row.action == "blocked")
@@ -7585,6 +7584,8 @@ def run(mode: str, args: argparse.Namespace) -> int:
         return run_upgrade_recovery(args)
     if mode == "migration":
         try:
+            if MIGRATION_IMPORT_ERROR is not None:
+                raise MIGRATION_IMPORT_ERROR
             from sbtd_migration import run_migration
         except ImportError:
             reason = "the installed migration runtime or its declared dependencies are unavailable"
@@ -7608,6 +7609,13 @@ def run(mode: str, args: argparse.Namespace) -> int:
             return 2
 
         return run_migration(args)
+    if MIGRATION_IMPORT_ERROR is not None:
+        reason = "the installed Onboard runtime or its declared dependencies are unavailable"
+        if getattr(args, "json", False):
+            print(json.dumps({"mode": mode, "status": "blocked", "reason": reason}))
+        else:
+            print(reason, file=sys.stderr)
+        return 2
     if mode == "recovery":
         from sbtd_recovery import run_recovery
 
@@ -7699,21 +7707,31 @@ def run(mode: str, args: argparse.Namespace) -> int:
 
         return run_retirement_only(args, skills_root=scoped_skills_root(args), home=user_home(), environ=os.environ)
 
-    if mode == "reset" and getattr(args, "confirm_retirement", None) is not None:
-        with ExitStack() as withdrawal_locks:
-            return _run_setup(mode, args, withdrawal_locks=withdrawal_locks)
-    return _run_setup(mode, args)
+    with ExitStack() as setup_locks:
+        return _run_setup(mode, args, setup_locks=setup_locks)
 
 
-def _run_setup(
-    mode: str, args: argparse.Namespace, *, withdrawal_locks: ExitStack | None = None,
-) -> int:
+def _run_setup(mode: str, args: argparse.Namespace, *, setup_locks: ExitStack) -> int:
     rules = None if mode == "init-projects" else _global_rules_plan(args)
+    planned_action = (getattr(args, "action", None) or "init") if mode == "plan" else mode
     if rules is not None and rules.blocked:
         payload = build_plan_payload(mode, [])
         payload["globalAgents"] = rules.report()
+        reason = "global-rules-preflight"
+        next_step = next(row.reason for row in rules.targets if row.action == "blocked")
+        if setup_platform(args) == "oh-my-pi":
+            from sbtd_launcher_retirement import require_fixed_omp_agent_directory
+
+            try:
+                require_fixed_omp_agent_directory(os.environ)
+            except ContractError as error:
+                reason, next_step = error.code, str(error)
+        payload["graftRetirement"] = {
+            "status": "blocked", "blocked": True, "items": [], "reason": reason,
+            "nextStep": next_step, "confirmationId": None,
+        }
         if mode == "plan":
-            payload["plannedAction"] = getattr(args, "action", None) or "init"
+            payload["plannedAction"] = planned_action
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -7727,8 +7745,6 @@ def _run_setup(
     global_skills_dir, global_skills_dir_source = (
         (None, None) if rules is None else scoped_skills_resolution(args)
     )
-    # Use the selected action to plan targets, never to dispatch writes.
-    planned_action = (getattr(args, "action", None) or "init") if mode == "plan" else mode
     operations = build_operations(planned_action, args, rules_plan=rules)
     bundled_migration_plan = build_bundled_skill_migration_plan(planned_action, args)
     external_migration_plan = (
@@ -7988,6 +8004,8 @@ def _run_setup(
         native_skills = global_skills_dir.parent == rules.root
         try:
             rules.require_root()
+            assert rules.root is not None and rules.root_identity is not None
+            _pin_parent(rules.root / "AGENTS.md", rules.root_identity, setup_locks)
             if native_skills:
                 _external_directory_path(global_skills_dir, allow_absent=True)
         except (ContractError, RuntimeError, OSError) as exc:
@@ -8016,7 +8034,7 @@ def _run_setup(
             assert retirement is not None and execution is not None
             inputs, retirement_id = execution
             if retirement_id is not None:
-                result, code = apply_reset(retirement, execution, confirmation, withdrawal_locks=withdrawal_locks)
+                result, code = apply_reset(retirement, execution, confirmation, withdrawal_locks=setup_locks)
                 plan_payload["retirementResult"] = result
                 if not args.json:
                     print("Retirement: " + json.dumps(result, ensure_ascii=False))
@@ -8359,10 +8377,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_recovery_parser(subparsers)
     add_cleanup_legacy_parser(subparsers)
     add_upgrade_parser(subparsers)
-    rollback_rules = subparsers.add_parser("rollback-global-agents")
-    rollback_rules.add_argument("--receipt", required=True)
-    rollback_rules.add_argument("--yes", action="store_true")
-    rollback_rules.add_argument("--json", action="store_true")
+    add_rollback_global_agents_parser(subparsers)
 
     for mode in ("check", "plan", "init", "reset", "init-projects"):
         sub = subparsers.add_parser(mode)

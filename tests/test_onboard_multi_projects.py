@@ -1691,7 +1691,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             ROOT / "sbtd-workflow-onboard" / "templates" / "agents" / "AGENTS.global.md"
         ).read_bytes()
         cases = (
-            ("missing", None, "missing", "preserved", False),
+            ("missing", None, "missing", "needs-sync", False),
             ("custom", b"custom omp rules\n", "custom", "needs-sync", False),
             ("identical", template, "identical", "skipped-already-valid", False),
         )

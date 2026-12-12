@@ -1,6 +1,6 @@
 # Onboard Skill 执行 init
 
-普通 `init`，不是 `--init-projects`。目标 Agent 平台在 Skill 里是**单数**：只选 `codex` / `claude` / `kimi` / `oh-my-pi|omp` 之一。平台只决定 CLI 与 MCP adapter，不决定全局 AGENTS 落点。
+普通 `init`，不是 `--init-projects`。只选一个平台：`codex`、`claude`、`kimi`、`oh-my-pi`（`omp`）或 `antigravity`（`agy`）。方案 A 要求所选平台的原生配置根已存在；缺根先启动或初始化宿主，不由 Onboard 建根。Antigravity 仅装 App 也可以，不经 npm 安装 `agy`，不写其 MCP。
 
 `plan --json` 包含安装 operations、路径来源和只读 `sbtdInit` 检查；不执行 CLI 安装或创建可选状态。先核对已选择的 v2 tag/commit 与安装副本，版本状态以[中文变更日志](../../CHANGELOG.zh.md)及其[英文对应版](../../CHANGELOG.md)为准；可复制的首次及重复 init 提示词见[中文 README](../../README.zh.md#onboard-prompts)和[英文 README](../../README.md#onboard-prompts)。
 
@@ -24,16 +24,18 @@ flowchart TD
   earlyCheck --> earlySafe{所有所选项目允许安装?}
   earlySafe -->|否| earlyBlock[报告逐项目冲突, 不执行任何安装或配置写入]
   earlySafe -->|是| earlyPlan["展示所选平台和项目的只读计划：plan --action init"]
-  earlyPlan --> retirementGate{退役范围与安装目标均可安全处理？}
+  earlyPlan --> retirementGate{原生配置根已存在，退役与目录交叠检查通过？}
   retirementGate -->|否| earlyBlock
   retirementGate -->|是| preflight[检查 MCP 写入范围、本地工具与 Skills]
   preflight --> cliGate
   cliGate["check-agent-cli --platform 唯一平台"] --> cliOk{该平台 version 命令通过?}
+  cliOk -->|Antigravity CLI 缺失| manualAgy[显示手动安装提示；已有 App 原生根可继续]
   cliOk -->|是| skipCli[already-installed: 不重装]
-  cliOk -->|否| npmForCli{npm 可用?}
+  cliOk -->|其他平台 CLI 未通过| npmForCli{npm 可用?}
   npmForCli -->|否| ensureNpm[ensure-npm 后再装 Agent CLI]
   npmForCli -->|是| installCli[按平台安装官方全局包并复验]
   skipCli --> plan
+  manualAgy --> plan
   ensureNpm --> installCli
   installCli --> plan["按最终选项再次展示 init 计划，等待确认"]
   plan --> confirm{确认执行 init --yes?}
@@ -51,9 +53,10 @@ flowchart TD
   installExt --> writes[按 operations 写入]
   skipExt --> writes
 
-  writes --> gAgents{全局 AGENTS 目标已存在?}
-  gAgents -->|从未安装| copyGlobal[复制到解析后的 Codex 全局 AGENTS 路径]
-  gAgents -->|已安装| bakGlobal[先备份再覆盖]
+  writes --> gAgents{获准的全局规则目标}
+  gAgents -->|文件缺失| copyGlobal[写入获准路径]
+  gAgents -->|已有且需要更新| bakGlobal[先备份再覆盖]
+  gAgents -->|同字节或未获准写入| bundled
   copyGlobal --> bundled[bundled Skills]
   bakGlobal --> bundled
   bundled --> bExist{bundled Skill 壳合法?}
@@ -78,14 +81,14 @@ flowchart TD
 
 | 对象 | 从未安装 | 已安装后再 init |
 |---|---|---|
-| 唯一平台 Agent CLI | 校验失败才安装官方全局包 | version 通过则 `already-installed`，不升级 |
+| 唯一平台 Agent CLI | 校验失败才安装官方全局包；Antigravity 仅提示手动安装 | version 通过则 `already-installed`，不升级 |
 | npm / node | 仅缺失的已选 Agent 或明确接受的工具安装需要时处理 | 可用本地工具不因缺 npm 被重装 |
 | 历史宿主条目 | 不安装、不退役 | 只读报告不是删除同意；确认序列见 README 的退役说明 |
 | rtk / Java / Maestro | 询问后才装 | 已验证则跳过 |
 | 15 个 required external Skills | 安装缺失或身份无效项；官方 Ponytail plugin 启用时阻断 | 已合法则跳过 |
 | 退役 Skill 目录 | 不安装 | 只读报告；移除另走已确认的 `cleanup-legacy` |
 | 14 个 bundled Skills | 复制到解析后的全局 Skills 根 | 合法壳跳过；缺失或身份无效才复制 |
-| 全局 `AGENTS.md` | 复制到 `$CODEX_HOME/AGENTS.md` 或 `~/.codex/AGENTS.md`；omp 侧 `PI_CODING_AGENT_DIR` 非空时写 `<变量目录>/AGENTS.md`（相对值——含开头的 `~`——按进程当前目录解析，`~/x` 会在当前目录建名为 `~` 的目录；目录缺失时创建）；命名 profile（`OMP_PROFILE` 优先于 `PI_PROFILE`）生效时写 `profiles/<名>/agent/AGENTS.md` 并忽略该变量；否则回退 `~/.omp/agent/AGENTS.md` 且仅当 `~/.omp` 已存在才写（`PI_CONFIG_DIR` 指定替换 `.omp` 的 home 下子目录名，绝对值也拼到 home 下；Windows 为 `%USERPROFILE%\.omp\agent\AGENTS.md`） | **备份后覆盖**；未设变量且无命名 profile、`~/.omp` 不存在则跳过且不创建 |
+| 全局规则 | 原生根缺失则拒绝；已有根时按[五端规则落点](../../sbtd-workflow-onboard/REFERENCE.md#global-rules)写入获准的缺失文件 | 同字节跳过，更新前备份；其他宿主的缺失或自定义文件须另行批准。`--yes` 不询问、不代为批准 |
 | 项目 `AGENTS.md` | 仅当 Q4 同意时复制 | 同意写入则备份后覆盖 |
 | 项目 `.gitignore` | 追加模板缺行 | 行齐全则 skip |
 | task / developer / spec / lessons / bootstrap | 不预建；无状态正常 | 只读检查选中状态，保留数据；旧 `.trellis` 请求显式迁移 |

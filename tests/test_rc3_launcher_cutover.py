@@ -224,6 +224,7 @@ class LauncherCutoverRepairTests(unittest.TestCase):
         fixture.launcher.unlink()
         first, second = (fixture.root / name for name in ("first-session", "second-session"))
         first.mkdir()
+        (first / "standalone-agent").mkdir()
         fixture.skills = second / "skills"
         override = Path("skills/sbtd-workflow-onboard/session-agent")
         config = second / override / "mcp.json"

@@ -10,15 +10,15 @@ import hashlib
 import json
 import os
 import stat
-import subprocess
 import sys
+import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard" / "scripts"))
 
 import sbtd_global_agents as rules
-from test_onboard_agy_platform import ROOT, TEMPLATE, IsolatedOnboardTests, snapshot
+from test_onboard_agy_platform import TEMPLATE, IsolatedOnboardTests, snapshot
 
 CUSTOM = b"user-rules-not-template\n"
 
@@ -62,9 +62,9 @@ class GlobalAgentsTests(IsolatedOnboardTests):
                     elif name == "PI_CODING_AGENT_DIR":
                         self.env[name] = str(root)
                     else:
-                        self.env[name] = str(self.home / value)
+                        self.env[name] = f"  {self.home / value}  "
                 before = snapshot(self.home)
-                completed, agents, _payload = self.plan(platform)
+                completed, agents, payload = self.plan(platform)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 row = self.target(agents, platform)
                 self.assertEqual(row["path"], str(root / filename))
@@ -72,6 +72,8 @@ class GlobalAgentsTests(IsolatedOnboardTests):
                 self.assertEqual(row["action"], "write")
                 self.assertEqual(row["state"], "missing")
                 self.assertFalse(agents["blocked"])
+                default_skills = self.home / ".agents/skills" if platform in {"kimi", "oh-my-pi"} else root / "skills"
+                self.assertEqual(payload["globalSkillsDir"], str(default_skills))
                 self.assertEqual(snapshot(self.home), before)
 
     def test_orca_managed_codex_home_is_labeled_from_the_path(self) -> None:
@@ -109,6 +111,52 @@ class GlobalAgentsTests(IsolatedOnboardTests):
         self.assertTrue(refused["blocked"])
         self.assertEqual(self.target(refused, "antigravity")["state"], "missing-root")
         self.assertFalse(explicit.exists())
+
+    def test_explicit_gemini_paths_are_prohibited_case_insensitively(self) -> None:
+        config = self.make_root(".gemini/config")
+        (config / "GEMINI.md").write_bytes(CUSTOM)
+        for forbidden in (config / "MCP_CONFIG.JSON", config / "gemini.md"):
+            with self.subTest(path=forbidden):
+                before = snapshot(self.home)
+                completed, agents, _ = self.plan("agy", "--global-agents-path", str(forbidden))
+                self.assertEqual(completed.returncode, 2, completed.stderr or completed.stdout)
+                row = self.target(agents, "explicit")
+                self.assertEqual((row["state"], row["action"]), ("unsafe", "blocked"))
+                self.assertIn("not a native rule destination", row["reason"])
+                self.assertEqual(snapshot(self.home), before)
+
+    def test_selected_scope_deduplicates_native_roots_with_a_shared_file(self) -> None:
+        shared = self.make_root(".codex")
+        self.env["KIMI_CODE_HOME"] = "~/.codex"
+        completed, agents, _ = self.plan("kimi", "--sync-detected-hosts")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual([(row["platform"], row["path"]) for row in agents["targets"]],
+                         [("kimi", str(shared / "AGENTS.md"))])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symbolic link")
+    def test_parent_traversal_after_a_symlink_is_not_folded_away(self) -> None:
+        selected = self.make_root(".codex")
+        other = self.make_root("other/nested")
+        (selected / "linked").symlink_to(other, target_is_directory=True)
+        target = selected / "linked/../AGENTS.md"
+        completed, agents, _ = self.plan("codex", "--global-agents-path", str(target))
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        self.assertEqual(self.target(agents, "explicit")["state"], "unsafe")
+        self.assertFalse((selected / "AGENTS.md").exists())
+        self.assertFalse((other.parent / "AGENTS.md").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native Linux default POSIX ACL")
+    def test_missing_rules_with_inherited_linux_acl_are_blocked_during_plan(self) -> None:
+        from test_sbtd_cleanup_legacy import _linux_named_access_acl
+
+        root = self.make_root(".codex")
+        with _linux_named_access_acl(root, default=True):
+            completed, agents, _ = self.plan("codex")
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        row = self.target(agents, "codex")
+        self.assertEqual((row["state"], row["action"]), ("unsafe", "blocked"))
+        self.assertIn("default POSIX ACL", row["reason"])
+        self.assertFalse((root / "AGENTS.md").exists())
 
     def test_project_only_does_not_probe_or_create_global_roots(self) -> None:
         project = self.root / "project"
@@ -324,23 +372,20 @@ class GlobalAgentsTests(IsolatedOnboardTests):
         self.assertEqual(json.loads(missing.stdout)["status"], "blocked")
         self.assertEqual(live.read_bytes(), b"drifted-after-write\n")
 
-    def test_known_template_from_tag_is_classified_without_a_content_heuristic(self) -> None:
-        try:
-            raw = subprocess.check_output(
-                ["git", "show", "v2.3.0-rc.1:sbtd-workflow-onboard/templates/agents/AGENTS.global.md"],
-                cwd=ROOT, stderr=subprocess.DEVNULL,
-            )
-        except subprocess.CalledProcessError:
-            self.skipTest("tag v2.3.0-rc.1 is not in this clone")
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest not in rules.KNOWN_RULES:
-            self.skipTest("tag bytes are not a recorded template hash")
+    def test_known_template_classification_uses_only_three_pinned_digests(self) -> None:
+        self.assertEqual(rules.KNOWN_RULES, {
+            "d897ec732d1e3e162bf6bc78b402a2b38f10c3b8ff5eb85e69d32f0659de3a96",
+            "8a1b912a43151d5e1402ecd74d6e0aafe9ef784bcc9b337c69e3f9d3cbcc9ffb",
+            "bb30484a3aecad5cd22908556095d9853073408c1fc16a51cc907aec41c5ab67",
+        })
+        raw = b"synthetic historical template without a heading or marker\n"
         root = self.make_root(".claude")
         (root / "CLAUDE.md").write_bytes(raw)
         self.make_root(".codex")
-        completed, agents, _payload = self.plan("codex")
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        other = self.target(agents, "claude")
+        with mock.patch.object(rules, "KNOWN_RULES", {hashlib.sha256(raw).hexdigest()}):
+            plan = rules.discover(TEMPLATE.read_bytes(), platform="codex", home=self.home, environ=self.env)
+        self.assertFalse(plan.blocked)
+        other = self.target(plan.report(), "claude")
         self.assertEqual(other["state"], "known-template")
         self.assertEqual(other["action"], "write")
         self.assertEqual((root / "CLAUDE.md").read_bytes(), raw)

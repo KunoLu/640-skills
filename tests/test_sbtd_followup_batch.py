@@ -148,7 +148,7 @@ class FollowupMigration:
         else:
             for path in private_dirs:
                 path.mkdir(mode=0o700)
-        native_roots = (self.home / ".codex", self.home / ".omp" / "agent")
+        native_roots = (self.home / ".codex", self.home / ".omp", self.home / ".omp" / "agent")
         if os.name == "nt":
             from sbtd_migration_files import (
                 _windows_create_private_directory,

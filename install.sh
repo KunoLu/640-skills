@@ -27,7 +27,7 @@ usage() {
 
 Usage:
   ./install.sh [options]
-  ./install.sh migration|recovery|cleanup-legacy|upgrade [options]
+  ./install.sh migration|recovery|cleanup-legacy|upgrade|rollback-global-agents [options]
 
 Options:
   --platform <codex|claude|kimi|oh-my-pi|omp|antigravity|agy>
@@ -413,6 +413,9 @@ onboard_common_args() {
   fi
   if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
     args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
+  fi
+  if [[ "$PROJECTS_ONLY" -eq 0 && "$SYNC_DETECTED_HOSTS" -eq 1 ]]; then
+    args+=(--sync-detected-hosts)
   fi
   if (( ${#args[@]} > 0 )); then
     printf '%s\0' "${args[@]}"
@@ -1063,19 +1066,10 @@ raise SystemExit(handler(target, args))
 ')
 }
 
-sync_args() {
-  SYNC_ARGS_OUT=()
-  if [[ "$SYNC_DETECTED_HOSTS" -eq 1 ]]; then
-    SYNC_ARGS_OUT+=(--sync-detected-hosts)
-  fi
-}
-
 report_direct_plan() {
-  sync_args
   read_common_args
   printf '\n'
-  run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION" \
-    ${SYNC_ARGS_OUT[@]+"${SYNC_ARGS_OUT[@]}"} --json || true
+  run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION" --json || true
 }
 
 capture_plan_json() {
@@ -1083,14 +1077,11 @@ capture_plan_json() {
     rm -f "$PLAN_JSON"
   fi
   PLAN_JSON="$(mktemp "${TMPDIR:-/tmp}/sbtd-onboard-plan.XXXXXX")"
-  sync_args
   read_common_args
   local rc=0
   "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" plan \
     ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} \
-    --action "$ACTION" \
-    ${SYNC_ARGS_OUT[@]+"${SYNC_ARGS_OUT[@]}"} \
-    --json > "$PLAN_JSON" || rc=$?
+    --action "$ACTION" --json > "$PLAN_JSON" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     cat "$PLAN_JSON" >&2 || true
     die "Onboard plan failed. No global writes were started."
@@ -1149,19 +1140,19 @@ approve_detected_host_sync() {
   [[ "$PROJECTS_ONLY" -eq 0 ]] || return 0
   [[ -z "$GLOBAL_AGENTS_PATH" ]] || return 0
   [[ "$SYNC_DETECTED_HOSTS" -eq 0 ]] || return 0
+  [[ "$YES" -eq 0 ]] || return 0
   plan_needs_sync || return 0
-  if ! prompt_separate_no "Back up and overwrite other detected host rules that differ from the template?"; then
+  if ! prompt_separate_no "Sync other detected hosts (create missing rules and back up before overwriting custom rules)?"; then
     return 0
   fi
   SYNC_DETECTED_HOSTS=1
   printf '\n'
   color '1;36' 'Re-preview with --sync-detected-hosts'
   printf '\n'
-  sync_args
   read_common_args
-  run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION" \
-    ${SYNC_ARGS_OUT[@]+"${SYNC_ARGS_OUT[@]}"}
+  run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION"
   assert_global_agents_open || die "Selected host native root is missing. No global writes were started."
+  run_installer_step setup "$ACTION" || die "Approved Onboard setup preflight failed. No global writes were started."
 }
 
 preflight_mcp_scope() {
@@ -1333,10 +1324,8 @@ show_plan_and_execute() {
   printf '\n'
   color '1;36' 'Final plan'
   printf '\n'
-  sync_args
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
-    run_onboard plan ${common[@]+"${common[@]}"} --action "$ACTION" \
-      ${SYNC_ARGS_OUT[@]+"${SYNC_ARGS_OUT[@]}"}
+    run_onboard plan ${common[@]+"${common[@]}"} --action "$ACTION"
   else
     printf 'Project-only mode will run init-projects without global writes.\n'
   fi
@@ -1355,11 +1344,6 @@ show_plan_and_execute() {
     printf 'Detected host rules: not probed. --global-agents-path is exclusive.\n'
   fi
 
-  approve_detected_host_sync
-  sync_args
-  read_common_args
-  common=(${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"})
-
   if [[ "$YES" -eq 0 ]]; then
     prompt_yes_no "Proceed with onboard $ACTION?" "n" || die "Installation cancelled."
   fi
@@ -1367,7 +1351,7 @@ show_plan_and_execute() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '\nDry run: skipped onboard %s writes.\n' "$ACTION"
   else
-    run_onboard "$ACTION" ${common[@]+"${common[@]}"} ${SYNC_ARGS_OUT[@]+"${SYNC_ARGS_OUT[@]}"} --yes
+    run_onboard "$ACTION" ${common[@]+"${common[@]}"} --yes
   fi
 }
 
@@ -1444,11 +1428,10 @@ main() {
   fi
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
     printf '\nOnboard preflight:\n'
-    sync_args
     read_common_args
-    run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION" \
-      ${SYNC_ARGS_OUT[@]+"${SYNC_ARGS_OUT[@]}"}
+    run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION"
     assert_global_agents_open || die "Selected host native root is missing. No global writes were started."
+    approve_detected_host_sync
     preflight_mcp_scope
     printf '\n'
     color '1;36' 'Preflight check'

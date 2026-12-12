@@ -74,7 +74,9 @@ python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.t
 
 > **先看清写入范围。** `init` 或 `reset` 前先启动或初始化所选宿主。即使 CLI 可用，Onboard 仍要求原生配置根已存在。Antigravity 只有 App、有 `~/.gemini/config/` 即可；默认 Skill 目标为 `~/.gemini/config/skills/`。Onboard 不经 npm 安装 `agy`，也不写它的 MCP 配置。需要零全局写入时用 project-only。
 
-计划列出已有宿主、路径来源及可能的加载冲突。`--yes` 保留其他宿主的自定义规则，除非加 `--sync-detected-hosts` 或交互确认同步。`--global-agents-path` 独占规则文件，不授权新的 Skill 目标。Onboard 跳过同字节文件，拒绝规则路径上的链接，并在私有 vault 保存原件。用回执和 `rollback-global-agents --receipt <path> --yes` 恢复有写入证明、且未漂移的文件。
+计划列出已有宿主、路径来源及可能的加载冲突。`--yes` 不弹出跨宿主同步确认，也不创建其他宿主缺失的规则或覆盖其自定义规则。须加 `--sync-detected-hosts`，或在交互运行中单独批准。显式选择平台时，Skill 目录依次取 `--global-skills-dir`、`$AGENT_SKILLS_DIR`、所选平台默认目录。
+
+`--global-agents-path` 独占规则文件，不授权新的 Skill 目标。Onboard 跳过同字节文件，拒绝规则路径上的链接和无法安全重放的权限，并在私有 vault 保存原件。用回执和 `rollback-global-agents --receipt <path> --yes` 恢复有写入证明且未漂移的文件。
 
 [Bootstrap 说明](sbtd-workflow-onboard/REFERENCE.md#official-skills-cli-bootstrap) · [初始化契约](sbtd-workflow-onboard/REFERENCE.md#two-execution-modes) · [路径解析](sbtd-workflow-onboard/REFERENCE.md#paths)
 

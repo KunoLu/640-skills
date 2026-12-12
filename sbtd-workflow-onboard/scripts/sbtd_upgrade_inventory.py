@@ -109,7 +109,7 @@ _SHELL_KEYS = frozenset({"path", "shell", "bin"})
 _SHELL_NAMES = frozenset({"bash", "zsh", "powershell"})
 _DECISION_VALUES = frozenset({"replace", "preserve"})
 
-_HOST_PLATFORM_ALIASES = {"oh-my-pi": "omp"}
+_HOST_PLATFORM_ALIASES = {"oh-my-pi": "omp", "agy": "antigravity"}
 
 _AGENT_TEMPLATE_ID = "agent:codex-global"
 _SELF_ENTRY_ID = "skill:sbtd-workflow-onboard"

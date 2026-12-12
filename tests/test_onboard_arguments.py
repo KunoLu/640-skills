@@ -43,6 +43,14 @@ class ParseErrorAssertions(unittest.TestCase):
 
 
 class CommonModeGrammarTests(ParseErrorAssertions):
+    def test_global_rules_rollback_requires_one_exact_receipt_option(self):
+        mode = "rollback-global-agents"
+        args = parse_workflow_args([mode, "--receipt", "receipt.json", "--yes", "--json"])
+        self.assertEqual((args.mode, args.receipt, args.yes, args.json), (mode, "receipt.json", True, True))
+        for invalid in ([], ["--receip", "receipt.json"], ["--receipt", "a", "--receipt", "b"]):
+            with self.subTest(invalid=invalid):
+                self.assert_parse_error([mode, *invalid])
+
     def test_check_parses_with_common_options_and_developer(self) -> None:
         args = parse_workflow_args(
             [

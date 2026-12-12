@@ -2,7 +2,7 @@
 
 ## Bundled Templates
 
-- `templates/agents/AGENTS.global.md` -> global Codex `AGENTS.md`, and the OMP global `AGENTS.md`: `$PI_CODING_AGENT_DIR/AGENTS.md` when the variable is non-empty (relative values and a leading `~` resolve against the process current directory, so `~/x` targets a folder literally named `~` there; created when missing), `profiles/<name>/agent/AGENTS.md` under a named profile (variable ignored), otherwise `~/.omp/agent/AGENTS.md` when `~/.omp` already exists (`PI_CONFIG_DIR` names the home subdirectory replacing `.omp`; an absolute value is joined under home too)
+- `templates/agents/AGENTS.global.md` → the approved [global rule targets for Codex, OMP, Antigravity, Claude Code, and Kimi Code](#global-rules). The selected host's native root must already exist; Onboard does not initialize it.
 - `templates/agents/AGENTS.project.md` → each selected project root `AGENTS.md`
 - `templates/project/.gitignore` → each selected project root `.gitignore`
 - `templates/skills/**` → required global bundled Skills
@@ -52,7 +52,7 @@ Use an authenticated `git+ssh://` source for a private repository. The source mu
 
 The official CLI is a package bootstrap only. It does not run Onboard, install the catalog's bundled/external Skills, write AGENTS files, install Trellis/GitNexus, or initialize projects. After bootstrap, invoke the installed Skill and use its `scripts/onboard.py` interface. The repository root `install.sh` and `install.ps1` remain the complete interactive installation interfaces for a cloned checkout.
 
-Installed `scripts/onboard.py` resolves its global Skills root in this order: explicit `--global-skills-dir`, `$AGENT_SKILLS_DIR`, the installed `sbtd-workflow-onboard` directory's parent when it is under a recognized global Agent Skills root, then the existing platform default. JSON `plan` and `check` output includes `globalSkillsDirSource` so this decision is auditable.
+Installed `scripts/onboard.py` prefers `--global-skills-dir`, then `$AGENT_SKILLS_DIR`. With neither override, an explicit `--platform` selects its [native default](#paths). Without `--platform`, use the parent of a recognized installed Onboard Skill, then the Codex default. JSON `plan` and `check` report `globalSkillsDirSource`.
 
 ## Public Interfaces
 
@@ -964,7 +964,7 @@ OMP uses `OMP_PROFILE` before `PI_PROFILE` for a named `profiles/<name>/agent`. 
 
 `plan --json` and `check --json` disclose `globalAgents` targets, fingerprints, sources and loading warnings. Codex can shadow `AGENTS.md` with `AGENTS.override.md`; Antigravity can accumulate other `AGENTS.md` or `GEMINI.md` files. They are not rewritten. Verify actual loading in a new session.
 
-An explicit `--global-agents-path` disables other rule discovery and never authorizes a Skill path. The explicit file's parent must already exist. Otherwise `--yes` writes the selected rules and may refresh byte-proven historical templates in existing roots. It preserves other custom files unless `--sync-detected-hosts` or interactive approval includes them. Identical bytes require no write or backup. Symlink, reparse, and multiply linked rules are not overwritten.
+An explicit `--global-agents-path` disables other rule discovery and never authorizes a Skill path. The explicit file's parent must already exist. Otherwise `--yes` writes the selected rules and may refresh byte-proven historical templates in existing roots. It never prompts to sync other hosts and preserves their missing or custom rules unless `--sync-detected-hosts` is supplied. An interactive run can approve that scope separately. Identical bytes require no write or backup. Onboard preserves rule paths with links or permissions it cannot safely replay; an unsafe selected target blocks setup.
 
 Writes retain originals in a private `~/.sbtd-global-agents/` vault (POSIX permissions or Windows ACL). Use `rollback-global-agents --receipt <path> --yes` after reviewing the `globalAgentsReceipt` reported by setup. Rollback restores only proven writes with unchanged bytes and identity, removes files created at originally absent destinations, and reports conflicts or incomplete evidence per file. Keep the receipt and all sibling evidence; rollback does not remove directories or change Skills or MCP.
 
@@ -973,10 +973,11 @@ Writes retain originals in a private `~/.sbtd-global-agents/` vault (POSIX permi
 Global Skills:
 
 1. `--global-skills-dir`
-2. For normal `antigravity` / `agy` or `claude` setup, the selected native root's `skills/` directory. Antigravity reports same-name candidates under `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/` without writing there.
-3. Otherwise `$AGENT_SKILLS_DIR`
-4. Parent directory of a recognized installed `sbtd-workflow-onboard` Skill
-5. `$CODEX_HOME/skills` or `~/.codex/skills`. If OMP or Kimi is selected and that Codex root is absent, use the shared `~/.agents/skills` without creating a Codex root.
+2. `$AGENT_SKILLS_DIR`
+3. With `--platform`: Antigravity (`agy`) uses `~/.gemini/config/skills/`; Claude uses `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/`; OMP and Kimi use `~/.agents/skills/`; Codex uses `${CODEX_HOME:-~/.codex}/skills/`.
+4. Without `--platform`: the recognized installed Onboard Skill's parent, otherwise the Codex default. Standalone legacy cleanup keeps this resolution order and seals the chosen directory into its plan.
+
+Antigravity reports same-name candidates under `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/`, including when `--global-agents-path` is explicit. Onboard does not write those shadowing copies.
 
 Project paths, repeated for every selected root:
 
