@@ -18,6 +18,10 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Require real PNG or captured frames for visual acceptance on critical Web and Mobile paths. Record the image path or why capture was blocked; DOM and source checks cannot replace image review.
 - Add a bounded `project-validation` runner: one short line on success; failure excerpts and a private full UTF-8/LF log on error. Keep native reports separate.
 
+### Fixed
+
+- Fix Onboard and upgrade probes for OMP `19.4.11+`: missing native extension switches inherit; non-empty `disabledExtensions` add to prior disables; explicit `disabledExtensions: []` resets them; `enabledExtensions` can re-enable selected extensions. Each native switch must be a flat list of non-blank strings. Static discovery refuses dynamic or unsupported extension settings rather than guessing which providers are active. ([#241](https://github.com/KunoLu/640-skills/pull/241), `T1.5b`)
+
 
 ## v2.2.0 (2026-12-11)
 
