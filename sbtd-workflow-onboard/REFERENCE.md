@@ -2,14 +2,14 @@
 
 ## Bundled Templates
 
-- `templates/agents/AGENTS.global.md` -> global Codex `AGENTS.md`, and the OMP global `AGENTS.md`: `$PI_CODING_AGENT_DIR/AGENTS.md` when the variable is non-empty (relative values and a leading `~` resolve against the process current directory, so `~/x` targets a folder literally named `~` there; created when missing), `profiles/<name>/agent/AGENTS.md` under a named profile (variable ignored), otherwise `~/.omp/agent/AGENTS.md` when `~/.omp` already exists (`PI_CONFIG_DIR` names the home subdirectory replacing `.omp`; an absolute value is joined under home too)
+- `templates/agents/AGENTS.global.md` → the approved [global rule targets for Codex, OMP, Antigravity, Claude Code, and Kimi Code](#global-rules). The selected host's native root must already exist; Onboard does not initialize it.
 - `templates/agents/AGENTS.project.md` → each selected project root `AGENTS.md`
 - `templates/project/.gitignore` → each selected project root `.gitignore`
 - `templates/skills/**` → required global bundled Skills
 
 `catalog.json` is the runtime source of truth for these paths, all bundled Skill ids, and every external Skill repository/subpath/alias. `catalog.schema.json` defines its Draft 2020-12 contract; `examples/catalog.minimal.json` is the minimal valid shape. The root installers require both catalog files, and `scripts/onboard.py` rejects duplicate ids, absolute or escaping paths, malformed HTTPS repository URLs, invalid kind/id/target-role combinations, wrong local source types, missing sources, and bundled Skill frontmatter identity mismatches before processing a command.
 
-> **Delivery boundaries:** canonical payload is 14 bundled / 15 external Skills. Project setup uses SBTD checks without Trellis initialization. Managed host-entry retirement, task libraries, developer identity, migration plan/apply/verify/reconcile, cleanup/recovery and root-installer forwarding have separate records. A checkout, installed copy, or this document is not release, deployment, or host-acceptance proof. Published tags and their evidence establish release and platform status. Existing legacy data is preserved. Antigravity CLI support is not claimed here.
+> **Delivery boundaries:** canonical payload is 14 bundled / 15 external Skills. Project setup uses SBTD checks without Trellis initialization. Host-entry retirement, task libraries, identity, migration and cleanup have separate contracts. Onboard can place rules and Skills for Antigravity App or CLI, but placement alone is not host-loading, deployment or release proof. Existing legacy data is preserved.
 
 The P1-01 argument/codec modules and `onboard-contracts.schema.json` provide the exchange contracts. P1-12 exposes migration plan/apply/verify. Historical Codex/OMP deployment producers no longer emit Graft operations; a sealed plan that still contains them fails closed. Cleanup and recovery are implemented by their owning tasks. Contract validation checks declared structures and relationships; filesystem safety, authorization and actual operations remain stage-owned.
 
@@ -52,7 +52,7 @@ Use an authenticated `git+ssh://` source for a private repository. The source mu
 
 The official CLI is a package bootstrap only. It does not run Onboard, install the catalog's bundled/external Skills, write AGENTS files, install Trellis/GitNexus, or initialize projects. After bootstrap, invoke the installed Skill and use its `scripts/onboard.py` interface. The repository root `install.sh` and `install.ps1` remain the complete interactive installation interfaces for a cloned checkout.
 
-Installed `scripts/onboard.py` resolves its global Skills root in this order: explicit `--global-skills-dir`, `$AGENT_SKILLS_DIR`, the installed `sbtd-workflow-onboard` directory's parent when it is under a recognized global Agent Skills root, then the existing platform default. JSON `plan` and `check` output includes `globalSkillsDirSource` so this decision is auditable.
+Installed `scripts/onboard.py` prefers `--global-skills-dir`, then `$AGENT_SKILLS_DIR`. With neither override, an explicit `--platform` selects its [native default](#paths). Without `--platform`, use the parent of a recognized installed Onboard Skill, then the Codex default. JSON `plan` and `check` report `globalSkillsDirSource`.
 
 ## Public Interfaces
 
@@ -64,17 +64,18 @@ bash install.sh [options]
 
 Important arguments:
 
-- `--platform <codex|claude|kimi|oh-my-pi|omp>`
+- `--platform <codex|claude|kimi|oh-my-pi|omp|antigravity|agy>`
 - `--projects-root <abs-path[,abs-path...]>`
 - `--init-projects <abs-path[,abs-path...]>`
 - `--action <init|reset>`
 - `--source-root <path>`
 - `--skip-project-agents`
 - `--global-agents-path <path>`
+- `--sync-detected-hosts`
 - `--global-skills-dir <path>`
 - `--no-mcp`, `--dry-run`, `--yes`, `--no-color`
 
-The Agent platform selects the CLI and MCP adapter; it does not select the global AGENTS target. Normal onboarding keeps the Codex global AGENTS default shown under [Paths](#paths) unless `--global-agents-path` / `-GlobalAgentsPath` explicitly overrides it. The OMP target is `$PI_CODING_AGENT_DIR/AGENTS.md` when `PI_CODING_AGENT_DIR` is non-empty — relative values, including a leading `~`, resolve against the process current directory (`~/x` means a folder literally named `~` there), and the directory is created when missing. A named profile (`OMP_PROFILE` before `PI_PROFILE`) targets `profiles/<name>/agent/AGENTS.md` and ignores the variable. Otherwise `init` / `reset` also backup-then-overwrite the same template to `~/.omp/agent/AGENTS.md` (POSIX `~/.omp`, Windows `%USERPROFILE%\.omp`; `PI_CONFIG_DIR` names the home subdirectory replacing `.omp`, and an absolute value is joined under home too, never used as an absolute path) only when the user-home `.omp` directory already exists — missing `.omp` is skipped and Onboard does not create it. `--global-agents-path` overrides only the Codex target. Project-only mode never writes global AGENTS.
+The selected platform determines the native rule target unless `--global-agents-path` / `-GlobalAgentsPath` selects the only rules file. Both modes require an existing native configuration root. See [Paths](#paths) for the approval and rollback contract. Project-only mode does not inspect or write global rules.
 
 ### PowerShell
 
@@ -82,7 +83,7 @@ The Agent platform selects the CLI and MCP adapter; it does not select the globa
 .\install.ps1 [options]
 ```
 
-PowerShell uses `-Platform`, `-ProjectsRoot`, `-InitProjects`, `-Action`, `-SourceRoot`, `-SkipProjectAgents`, `-GlobalAgentsPath`, `-GlobalSkillsDir`, `-NoMcp`, `-DryRun`, `-Yes`, and `-NoColor`. Trellis username/platform/skip options are removed in both installers and Python, without aliases.
+PowerShell uses `-Platform`, `-ProjectsRoot`, `-InitProjects`, `-Action`, `-SourceRoot`, `-SkipProjectAgents`, `-GlobalAgentsPath`, `-SyncDetectedHosts`, `-GlobalSkillsDir`, `-NoMcp`, `-DryRun`, `-Yes`, and `-NoColor`. Trellis username/platform/skip options are removed in both installers and Python, without aliases.
 
 `--yes` / `-Yes` answers yes/no prompts and skips final execution confirmation. It does not invent platform, action or React Bits text/selection answers, authorize migration, or override project-state conflicts.
 
@@ -115,13 +116,13 @@ Normal onboarding:
 1. Resolves the target Agent platform.
 2. May inspect the target Agent CLI read-only before collecting the remaining inputs.
 3. Resolves all project roots and AGENTS scope, then runs complete `check-projects` before any installation or configuration write.
-4. Runs the setup preflight and displays the selected domain's retirement plan **before** repairing the Agent CLI or npm. The plan grants no removal rights. An unsafe retirement or overlapping target stops setup before those repairs.
+4. Runs setup preflight before any global writes. A missing or linked native configuration root blocks setup. Preview global rules, Skill targets, and the selected domain's retirement plan before CLI or npm repair. A preview grants no removal rights.
 5. Checks the generic MCP write scope and global tools, then repairs the selected CLI or runtime if needed. Project-only setup skips these global operations. Ordinary `init` does not retire registrations.
 6. Preserves the existing optional RTK, Java, and Maestro decisions. It does not install, upgrade, or delete retired Skills.
 7. `init` installs missing required external Skills and repairs invalid copies only when the selected registrations no longer need executables in the directory. A recognized historical primary already missing from the original does not itself prevent repair; other executable dependencies still count. `reset` force-reinstalls required external Skills from the current stable snapshot only after its own replacement gates pass.
 8. Optionally configures selected generic user/global MCP servers. Ordinary `init` does not retire host entries. `reset` retires a proven entry only when the displayed digest, `--yes`, and an existing private `--retirement-backup-root` are all present. See [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment).
 9. Checks project-only Playwright and React Bits conditions for every root.
-10. Writes global AGENTS with backup-then-overwrite. For `init`, copies missing or invalid bundled Skills and skips valid Skill shells. For `reset`, overwrites every bundled Skill without backup.
+10. Updates authorized rules under the private receipt contract below. For `init`, copies missing or invalid bundled Skills and skips valid Skill shells. For `reset`, overwrites bundled Skills without backup.
 11. Inspects every selected project's minimal SBTD state and scaffold destinations before Python installation writes; conflicts stop the batch.
 12. Writes project AGENTS and `.gitignore`, preserving optional task/identity/spec/lessons data, then reports SBTD checks again.
 
@@ -151,6 +152,7 @@ The project AGENTS provides the existing minimum routing/safety fallback; projec
 | `claude` | `claude --version` | `@anthropic-ai/claude-code@latest` |
 | `kimi` | `kimi --version` | `@moonshot-ai/kimi-code@latest` |
 | `oh-my-pi` / `omp` | `omp --version` | `@oh-my-pi/pi-coding-agent@latest` |
+| `antigravity` / `agy` | `agy --version` | None; [official manual install](https://antigravity.google/docs/install/?tab=cli). An initialized App-only root is sufficient. |
 
 Shared commands:
 
@@ -166,7 +168,7 @@ Normal onboarding may check the CLI version read-only before collecting the rema
 
 Structural evidence prefers actual source, LSP, and contracts. Use `ast-grep` or `rg` when they are already available. Onboard does not install them and does not treat a missing optional search tool as a failed required check. An empty result or exit 0 does not prove no impact. Read only an authorized single repository root. Do not upload source, diffs, or author data, and do not enable LLM or cloud enrichment.
 
-There is no `install-graft` command and no `--graft-*` flag. Managed host-entry retirement is documented in [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment). This section does not claim a completed deployment, host acceptance, or Antigravity CLI support.
+There is no `install-graft` command and no `--graft-*` flag. See [Host Wiring and Deployment](#codex-and-omp-wiring-and-deployment) for managed retirement. Antigravity setup does not offer automatic MCP configuration.
 
 GitNexus installation and dedicated MCP suggestions are removed. Existing user GitNexus assets are removed only through the confirmed cleanup path (see [Cleanup runtime](#cleanup-runtime)); the npm package, the GitNexus CLI and `~/.gitnexus` global data always remain untouched.
 
@@ -415,7 +417,7 @@ Normal `check` includes the same entries under `projectChecks` while global runt
 
 ### Language tooling (omp LSP / ast-grep)
 
-`check` adds a top-level `languageTooling` report over the selected roots: per detected language, whether an omp built-in language server command is on PATH; for a language omp has no built-in server for (for example Julia), whether the global `~/.omp/agent/lsp.yml` already carries a custom entry covering its extensions; and whether `~/.omp/agent/config.yml` enables `astGrep`. `init`/`init-projects` run the same detection after project setup. The only automatic writes are the displayed configuration edits — enabling `astGrep` in `config.yml` and appending custom server entries to `lsp.yml` — and they require the separate `--language-tooling` consent flag; language server binaries are never installed implicitly and the guidance lists their install commands. Without the flag the section reports `needs-confirmation`, writes nothing and lists the skip impact per item.
+`check` reports detected project languages, omp language server availability, and relevant `lsp.yml` or `config.yml` settings. Normal `init` can apply the displayed configuration edits only with `--language-tooling` and an existing OMP agent directory. It never installs language server binaries. Without consent it reports the impact of skipping. `init-projects` reports project languages without checking or writing global OMP configuration.
 
 Two omp facts the guidance restates: omp resolves project roots from its launch directory, so starting it in a parent directory leaves Rust/TypeScript/Go projects in subdirectories without a language server; and a Git repository without `pyproject.toml` needs the global `lsp.yml` to add `.git` to pyright's `rootMarkers` before omp treats it as a Python project root.
 
@@ -423,7 +425,7 @@ Two omp facts the guidance restates: omp resolves project roots from its launch 
 
 This source repository keeps scenarios in documentation, not `.feature` files. Chinese scenario text uses English Gherkin keywords.
 
-- **Scenario: 同意应用配置写入** — Given 检测到的项目语言缺 omp 语言服务器配置或 astGrep 未启用，When 以 `--language-tooling` 运行 init/init-projects，Then 写入所示 `config.yml`／`lsp.yml` 配置项并复验通过，And 语言服务器二进制仍只给安装步骤不代装。覆盖：`test_init_step_with_flag_applies_config_writes`、`test_consent_creates_config_and_lsp_files`、`test_consent_preserves_existing_config_content`、`test_consent_preserves_existing_lsp_servers`、`test_consent_handles_flow_style_ast_grep_section`。
+- **Scenario: 同意应用配置写入** — Given OMP 原生目录已存在且项目语言缺配置，When 以 `--language-tooling` 运行 `init`，Then 仅应用已展示的 `config.yml`／`lsp.yml` 修改，不自动安装语言服务器。覆盖：`test_init_step_with_flag_applies_config_writes`。
 - **Scenario: 拒绝则跳过并说明影响** — Given 同上缺口，When 不带 `--language-tooling` 运行，Then 不写任何配置，报告 `needs-confirmation` 与每项 skip impact。覆盖：`test_init_step_without_flag_is_needs_confirmation_without_writes`、`test_refusal_writes_nothing_and_reports_impact`。
 - **Scenario: 内置清单外语言走自定义条目** — Given 项目含 `.jl` 源码，When 检测与引导运行，Then 报告 omp 无内置 Julia 服务器并给出自定义 `lsp.yml` 条目；已存在覆盖该扩展名的条目时不再写入。覆盖：`test_julia_is_detected_as_custom_language`、`test_julia_without_custom_entry_needs_consent_write`、`test_julia_with_custom_entry_is_ready`。
 - **Scenario: 畸形配置不被改写** — Given `config.yml` 或 `lsp.yml` 不是可读 YAML 映射，When 应用写入，Then 报 `failed` 且原字节保留。覆盖：`test_malformed_config_is_unreadable_and_never_written`、`test_malformed_lsp_fails_without_replacing_bytes`。
@@ -814,7 +816,7 @@ Before any deletion, the custodian or an explicitly authorized Agent must save a
 
 ## Host Wiring and Deployment
 
-rc.3 does not install Graft, write a managed MCP entry, install hooks, build a project graph, or start a Graft process. There is no `install-graft` command and no `--graft-*` flag. Replacing Onboard, including with `npx skills add`, can leave a dangling Codex or OMP entry that still names `scripts/sbtd_graft_entry.py`. This section does not claim that an environment has been upgraded, that a host accepted the change, or that Antigravity CLI support is available. `--deployment-platform` remains `codex|omp`.
+The sealed migration deployment contract does not install Graft, write a managed MCP entry, install hooks, or build a project graph. Replacing Onboard, including with `npx skills add`, can leave a dangling Codex or OMP entry naming `scripts/sbtd_graft_entry.py`. Deployment is separate from ordinary setup and remains limited to `--deployment-platform codex|omp`.
 
 `check`, `plan`, and `reset` report `graftRetirement` only for the selected domain. `status: dangling` describes a recognized launcher that is absent; `verification` separately records ownership. Never retire an entry by name or by launcher absence. An unproven, drifted or unverified entry stays, and blocks reset or upgrade if its launcher is missing or about to be replaced. A proven entry needs confirmation and a private backup; a global change affects other projects using that host domain.
 
@@ -948,21 +950,23 @@ Maestro MCP is not a separate package. Java 17+ and Maestro CLI must pass first.
 
 ## Paths
 
-Global AGENTS:
+### Global rules
 
-1. `--global-agents-path`
-2. `$CODEX_HOME/AGENTS.md`
-3. `~/.codex/AGENTS.md`
+| Selected platform | Rule file |
+| --- | --- |
+| Codex | `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md` |
+| OMP | `<active agent directory>/AGENTS.md`; normally `~/.omp/agent/AGENTS.md` |
+| Antigravity | `~/.gemini/config/AGENTS.md` |
+| Claude Code | `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md` |
+| Kimi Code | `$KIMI_CODE_HOME/AGENTS.md` or `~/.kimi-code/AGENTS.md` |
 
-Additional OMP global AGENTS:
+OMP uses `OMP_PROFILE` before `PI_PROFILE` for a named `profiles/<name>/agent`. Otherwise a non-empty `PI_CODING_AGENT_DIR` resolves relative to cwd (a leading `~` is literal). `PI_CONFIG_DIR` changes the directory under home containing the default agent or profiles. The resolved active directory must already exist.
 
-- `$PI_CODING_AGENT_DIR/AGENTS.md` when `PI_CODING_AGENT_DIR` is non-empty; relative values, including a leading `~`, resolve against the process current directory (`~/x` means a folder literally named `~` there); the directory is created when missing
-- Under a named profile (`OMP_PROFILE` before `PI_PROFILE`): `profiles/<name>/agent/AGENTS.md` under the config root; the variable is ignored
-- Otherwise, only when the user-home `.omp` directory already exists (`PI_CONFIG_DIR` names the home subdirectory replacing `.omp`; an absolute value is joined under home too):
-  - POSIX: `~/.omp/agent/AGENTS.md`
-  - Windows: `%USERPROFILE%\.omp\agent\AGENTS.md`
+`plan --json` and `check --json` disclose `globalAgents` targets, fingerprints, sources and loading warnings. Codex can shadow `AGENTS.md` with `AGENTS.override.md`; Antigravity can accumulate other `AGENTS.md` or `GEMINI.md` files. They are not rewritten. Verify actual loading in a new session.
 
-Existing OMP `AGENTS.md` is backed up then overwritten. Without `PI_CODING_AGENT_DIR` or a named profile, a missing `.omp` is skipped and Onboard does not create it. `--global-agents-path` does not disable this extra write. If `--global-agents-path` or a project `AGENTS.md` resolves to the same file as the OMP or Codex global target, `init` / `reset` keep a single file write and a single backup.
+An explicit `--global-agents-path` disables other rule discovery and never authorizes a Skill path. The explicit file's parent must already exist. Otherwise `--yes` writes the selected rules and may refresh byte-proven historical templates in existing roots. It never prompts to sync other hosts and preserves their missing or custom rules unless `--sync-detected-hosts` is supplied. An interactive run can approve that scope separately. Identical bytes require no write or backup. Onboard preserves rule paths with links or permissions it cannot safely replay; an unsafe selected target blocks setup.
+
+Writes retain originals in a private `~/.sbtd-global-agents/` vault (POSIX permissions or Windows ACL). Use `rollback-global-agents --receipt <path> --yes` after reviewing the `globalAgentsReceipt` reported by setup. Rollback restores only proven writes with unchanged bytes and identity, removes files created at originally absent destinations, and reports conflicts or incomplete evidence per file. Keep the receipt and all sibling evidence; rollback does not remove directories or change Skills or MCP.
 
 
 
@@ -970,9 +974,10 @@ Global Skills:
 
 1. `--global-skills-dir`
 2. `$AGENT_SKILLS_DIR`
-3. Parent directory of an installed `sbtd-workflow-onboard` under `~/.agents/skills`, `~/.agent/skills`, `~/.codex/skills`, `~/.claude/skills`, `~/.pi/agent/skills`, or `$CODEX_HOME/skills`
-4. `$CODEX_HOME/skills`
-5. `~/.codex/skills`
+3. With `--platform`: Antigravity (`agy`) uses `~/.gemini/config/skills/`; Claude uses `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/`; OMP and Kimi use `~/.agents/skills/`; Codex uses `${CODEX_HOME:-~/.codex}/skills/`.
+4. Without `--platform`: the recognized installed Onboard Skill's parent, otherwise the Codex default. Standalone legacy cleanup keeps this resolution order and seals the chosen directory into its plan.
+
+Antigravity reports same-name candidates under `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/`, including when `--global-agents-path` is explicit. Onboard does not write those shadowing copies.
 
 Project paths, repeated for every selected root:
 

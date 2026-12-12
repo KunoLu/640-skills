@@ -118,6 +118,21 @@ class FindingsCliRegressionTests(unittest.TestCase):
                     self.assertIn("scripts/sbtd_project.py", combined)
                     self.assertNotIn("UNEXPECTED_CLI_EXECUTION", combined)
 
+    def test_sealed_deployment_rejects_cross_host_sync_before_reading_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "must-not-write.json"
+            completed = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "onboard.py"), "init", "--yes", "--json",
+                 "--sync-detected-hosts", "--migration-manifest", "missing-manifest.json",
+                 "--migration-apply-receipt", "missing-receipt.json",
+                 "--deployment-evidence-out", str(evidence)],
+                cwd=directory, capture_output=True, text=True, check=False, timeout=30,
+            )
+            self.assertFalse(evidence.exists())
+        result = json.loads(completed.stdout)
+        self.assertEqual((completed.returncode, result["status"]), (2, "blocked"))
+        self.assertIn("--sync-detected-hosts", result["reason"])
+
     def test_missing_optional_runtime_is_not_an_installation_failure(self):
         runtime = {
             name: {

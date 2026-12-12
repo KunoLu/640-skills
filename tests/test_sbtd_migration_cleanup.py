@@ -138,7 +138,7 @@ class VerifiedMigration:
         self.home = base / "home"
         self.vault = base / "vault"
         self.evidence = base / "evidence"
-        for path in (self.home, self.vault, self.evidence):
+        for path in (self.home, self.home / ".codex", self.vault, self.evidence):
             require_private_directory(path, create=True)
         self.environment = {
             "HOME": str(self.home),

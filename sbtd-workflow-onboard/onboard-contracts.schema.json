@@ -36,9 +36,106 @@
     },
     {
       "$ref": "#/$defs/recovery_envelope"
+    },
+    {
+      "$ref": "#/$defs/global_rules_receipt"
+    },
+    {
+      "$ref": "#/$defs/global_rules_write"
     }
   ],
   "$defs": {
+    "global_rules_platform": {
+      "enum": ["codex", "oh-my-pi", "antigravity", "claude", "kimi", "explicit"]
+    },
+    "global_rules_access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {"type": "string", "pattern": "^[0-7]{4}$"},
+        "posix_owner": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "integer", "minimum": 0}
+        },
+        "windows_acl_digest": {"$ref": "#/$defs/digest"},
+        "darwin_provenance": {
+          "anyOf": [{"type": "null"}, {"$ref": "#/$defs/digest"}]
+        }
+      }
+    },
+    "global_rules_receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "receipt_id", "payload"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "receipt_id": {"$ref": "#/$defs/digest"},
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["batch", "targets", "sha256"],
+          "properties": {
+            "batch": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+            "sha256": {"$ref": "#/$defs/digest"},
+            "targets": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 5,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["platform", "target", "before", "parent", "access"],
+                "properties": {
+                  "platform": {"$ref": "#/$defs/global_rules_platform"},
+                  "target": {"$ref": "#/$defs/absolute_path"},
+                  "before": {
+                    "oneOf": [
+                      {"const": {"type": "absent", "checksum": null}},
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "checksum"],
+                        "properties": {"type": {"const": "file"}, "checksum": {"$ref": "#/$defs/digest"}}
+                      }
+                    ]
+                  },
+                  "parent": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": {"type": "integer", "minimum": 0}
+                    }
+                  },
+                  "access": {
+                    "anyOf": [{"type": "null"}, {"$ref": "#/$defs/global_rules_access"}]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "global_rules_write": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "receipt_id", "index"],
+      "oneOf": [{"required": ["stamp", "access"]}, {"required": ["error"]}],
+      "properties": {
+        "schema_version": {"const": 1},
+        "receipt_id": {"$ref": "#/$defs/digest"},
+        "index": {"type": "integer", "minimum": 0, "maximum": 4},
+        "stamp": {"type": "array", "minItems": 6, "maxItems": 6, "items": {"type": "integer"}},
+        "access": {"$ref": "#/$defs/global_rules_access"},
+        "error": {"$ref": "#/$defs/nonblank"}
+      }
+    },
     "text": {
       "type": "string"
     },

@@ -669,6 +669,9 @@ class PonytailProviderTests(unittest.TestCase):
         self.write_fake_plugin_cli(
             "codex", '[{"id": "ponytail@ponytail", "enabled": true}]'
         )
+        codex_home = self.home / ".codex"
+        codex_home.mkdir()
+        self.env["CODEX_HOME"] = str(codex_home)
 
         completed = self.run_onboard(
             "init",
@@ -687,6 +690,9 @@ class PonytailProviderTests(unittest.TestCase):
         self.write_fake_plugin_cli(
             "codex", '[{"id": "ponytail@ponytail", "enabled": true}]'
         )
+        codex_home = self.home / ".codex"
+        codex_home.mkdir()
+        self.env["CODEX_HOME"] = str(codex_home)
 
         completed = self.run_onboard(
             "reset",

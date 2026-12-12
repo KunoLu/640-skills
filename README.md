@@ -14,7 +14,7 @@
 
 SBTD connects **specifications, behavior, tests and domain language**. Your coding agent does the work; the workflow makes scope, permissions and verification explicit.
 
-This repository is a **configuration and Skill source**, not a business application. The main workflow targets **Codex and Oh My Pi (OMP)**; the installers also expose Claude Code and Kimi adapters. Adapter availability is not proof of identical host behavior.
+This repository is a **configuration and Skill source**, not a business application. Onboard supports Codex, Oh My Pi (OMP), Antigravity, Claude Code, and Kimi. Installer support does not prove that each host loads the files in the same way.
 
 > **Stable release: [v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0).** That tag ships 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md).
 >
@@ -64,7 +64,7 @@ Ask before installing missing prerequisites or applying the plan. After I approv
 run init and report each project's writes, backups, skipped checks and remaining actions.
 ```
 
-Use `omp` instead of `codex` for OMP setup. Separate project roots with commas. Normal setup installs the selected release's bundled and required external Skills globally; optional tools retain their own confirmation gates.
+Select `omp` for OMP or `agy` for Antigravity. Separate project roots with commas. Normal setup installs bundled and required external Skills globally; optional tools still need separate approval.
 
 Onboard needs **Python 3.10+** and its declared dependencies for contract/state/migration validation. After reviewing and authorizing dependency installation, run this with the interpreter that will execute the installed copy:
 
@@ -72,9 +72,11 @@ Onboard needs **Python 3.10+** and its declared dependencies for contract/state/
 python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.txt
 ```
 
-> **Check the write scope.** Normal `init`/`reset` writes global Codex rules by default, and also backs up and overwrites the OMP global rules file, following omp 18.19.0's own resolution: `$PI_CODING_AGENT_DIR/AGENTS.md` when `PI_CODING_AGENT_DIR` is non-empty (relative values, including a leading `~`, resolve against the process current directory — `~/x` means a folder literally named `~` there — and the directory is created when missing); a named profile (`OMP_PROFILE` before `PI_PROFILE`) targets `profiles/<name>/agent/AGENTS.md` and ignores the variable; otherwise `~/.omp/agent/AGENTS.md` only when `~/.omp` already exists, with `PI_CONFIG_DIR` naming the home subdirectory that replaces `.omp` (an absolute value is joined under home too, never used as an absolute path). Selecting a platform does not select the global AGENTS destination. `--global-agents-path` changes only the Codex target. Use project-only mode when global writes are not wanted.
+> **Check the write scope.** Start or initialize the selected host before `init` or `reset`. Onboard requires its existing native configuration directory even if the CLI works. Antigravity App-only qualifies with `~/.gemini/config/`; its default Skills destination is `~/.gemini/config/skills/`. Onboard does not install `agy` through npm or write its MCP settings. Use project-only setup to avoid global writes.
 
-If the default Codex `AGENTS.md` is a symlink to another selected rules file, inspect both targets in the plan. Ordinary setup backs up the link itself and writes each selected entry's template. Selecting the same directory entry twice still produces only one write.
+The plan shows existing hosts, path sources, and possible loading conflicts. `--yes` does not prompt or create missing or replace custom rules on other hosts. Use `--sync-detected-hosts` or approve that scope separately in an interactive run. Skill destinations follow `--global-skills-dir`, then `$AGENT_SKILLS_DIR`, then the selected platform default when a platform is explicit.
+
+`--global-agents-path` selects the only global rules file and does not grant new Skill destinations. Onboard skips identical files, refuses links and permissions it cannot safely replay, and backs up originals in a private vault. Use the reported receipt with `rollback-global-agents --receipt <path> --yes` to restore proven, unchanged writes.
 
 [Bootstrap guide](sbtd-workflow-onboard/REFERENCE.md#official-skills-cli-bootstrap) · [Setup contract](sbtd-workflow-onboard/REFERENCE.md#two-execution-modes) · [Path resolution](sbtd-workflow-onboard/REFERENCE.md#paths)
 

@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "sbtd-workflow-onboard/scripts"
@@ -18,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 from onboard_contracts import ContractError, canonical_json_bytes
 from sbtd_deployment import execute_migration_deployment, load_deployment_context
 from sbtd_migration import apply_migration, runtime_versions
-from sbtd_migration_files import save_document, snapshot
+from sbtd_migration_files import save_document
 from sbtd_migration_plan import plan_migration, validate_legacy_inputs
 from sbtd_migration_verify import verify_migration
 from sbtd_recovery import apply_recovery, plan_recovery
@@ -385,8 +384,8 @@ class OmpDeploymentProvenInputTests(unittest.TestCase):
             home, vault, evidence = (
                 base / name for name in ("home", "vault", "evidence")
             )
-            for path in (home, vault, evidence):
-                path.mkdir(mode=0o700)
+            for path in (home, home / ".omp" / "agent", vault, evidence):
+                path.mkdir(parents=True, mode=0o700)
             environment, asset = _proven_input_environment(home, host_configs, base)
             with mock.patch.dict(os.environ, environment), asset:
                 manifest = plan_migration(
@@ -530,8 +529,8 @@ class OmpDeploymentProvenInputTests(unittest.TestCase):
             home, vault, evidence = (
                 base / name for name in ("home", "vault", "evidence")
             )
-            for path in (home, vault, evidence):
-                path.mkdir(mode=0o700)
+            for path in (home, home / ".omp" / "agent", vault, evidence):
+                path.mkdir(parents=True, mode=0o700)
             environment, asset = _proven_input_environment(home, host_configs, base)
             _manifest, manifest_path, apply_path, _receipt = self._plan_and_apply(
                 root, vault, evidence, asset, environment
@@ -555,8 +554,8 @@ class OmpDeploymentProvenInputTests(unittest.TestCase):
             home, vault, evidence = (
                 base / name for name in ("home", "vault", "evidence")
             )
-            for path in (home, vault, evidence):
-                path.mkdir(mode=0o700)
+            for path in (home, home / ".omp" / "agent", vault, evidence):
+                path.mkdir(parents=True, mode=0o700)
             environment, asset = _proven_input_environment(home, host_configs, base)
             manifest, manifest_path, apply_path, receipt = self._plan_and_apply(
                 root, vault, evidence, asset, environment
@@ -591,8 +590,8 @@ class OmpDeploymentProvenInputTests(unittest.TestCase):
             home, vault, evidence = (
                 base / name for name in ("home", "vault", "evidence")
             )
-            for path in (home, vault, evidence):
-                path.mkdir(mode=0o700)
+            for path in (home, home / ".omp" / "agent", vault, evidence):
+                path.mkdir(parents=True, mode=0o700)
             environment, asset = _proven_input_environment(home, host_configs, base)
             _manifest, manifest_path, apply_path, _receipt = self._plan_and_apply(
                 root, vault, evidence, asset, environment

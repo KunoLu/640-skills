@@ -19,22 +19,25 @@ CHECK_JSON=""
 AGENT_CLI_JSON=""
 PROJECTS_JSON=""
 OMP_WRITER=""
-OMP_RULES_PLAN=""
+SYNC_DETECTED_HOSTS=0
+PLAN_JSON=""
 
 usage() {
-  cat <<'EOF'
-SBTD workflow installer
+  printf '%s\n' 'SBTD workflow installer
 
 Usage:
   ./install.sh [options]
-  ./install.sh migration|recovery|cleanup-legacy|upgrade [options]
+  ./install.sh migration|recovery|cleanup-legacy|upgrade|rollback-global-agents [options]
 
 Options:
-  --platform <codex|claude|kimi|oh-my-pi|omp>
-      Target Agent CLI and MCP platform. "omp" is an alias for "oh-my-pi".
-      This option does not change the Codex global AGENTS.md target; override
-      that separately with --global-agents-path. If ~/.omp already exists,
-      init/reset also overwrite ~/.omp/agent/AGENTS.md.
+  --platform <codex|claude|kimi|oh-my-pi|omp|antigravity|agy>
+      Target Agent platform. "omp" is an alias for "oh-my-pi". "agy" is an
+      alias for "antigravity". Antigravity covers the App and an optional
+      agy CLI. This installer does not install agy with npm and does not
+      write its MCP config. The selected platform names the native rules
+      root. A missing native root stops the installer before any global
+      write. --global-agents-path writes only that file. It does not mirror
+      other hosts and does not authorize a missing native root.
       The installer may verify this CLI read-only immediately. Missing-CLI
       repair and npm bootstrap wait for complete selected-project preflight.
   --source-root <path>
@@ -52,11 +55,16 @@ Options:
   --skip-project-agents
       Do not install project AGENTS.md.
   --global-agents-path <path>
-      Override the global AGENTS.md target.
+      Write only this rules file. Do not probe or mirror other hosts.
+      This does not authorize writes when the selected native root is missing.
+  --sync-detected-hosts
+      Back up and overwrite other detected host rules after a read-only plan.
+      Not implied by --yes or --global-agents-path. Interactive approval
+      defaults to no and re-runs the plan before apply.
   --global-skills-dir <path>
       Override global skills directory.
   --no-mcp
-      Skip the installer's generic MCP menu. Not forwarded to Onboard.
+      Skip the generic MCP menu. Not forwarded to Onboard.
   --dry-run
       Print commands and MCP writes without making changes.
   --yes
@@ -75,9 +83,11 @@ Options:
       --confirm-cleanup <plan-id> to restore. No normal onboarding.
   upgrade --phase <plan|apply|verify|authorize-link> [upgrade options]
       Forward the selected upgrade phase. Link authorization is a separate opt-in.
+  rollback-global-agents --receipt <path> --yes --json
+      Forward directly to scripts/onboard.py rollback-global-agents.
+      No normal onboarding.
   -h, --help
-      Show this help.
-EOF
+      Show this help.'
 }
 
 die() {
@@ -142,6 +152,7 @@ normalize_platform() {
     claude|claude-code|claudecode) printf 'claude' ;;
     kimi|kimi-code|kimicode) printf 'kimi' ;;
     oh-my-pi|ohmypi|omp) printf 'oh-my-pi' ;;
+    agy|antigravity) printf 'antigravity' ;;
     *) return 1 ;;
   esac
 }
@@ -152,6 +163,7 @@ platform_label() {
     claude) printf 'Claude Code' ;;
     kimi) printf 'Kimi Code' ;;
     oh-my-pi) printf 'Oh My Pi' ;;
+    antigravity) printf 'Antigravity' ;;
     *) printf '%s' "$1" ;;
   esac
 }
@@ -199,6 +211,27 @@ prompt_yes_no() {
   done
 }
 
+prompt_separate_no() {
+  local prompt="$1"
+  local answer
+  # --yes must not approve cross-host rule overwrite.
+  if ! is_tty; then
+    return 1
+  fi
+  while true; do
+    if ! read -r -p "$prompt [y/N] " answer <&9; then
+      die "Interactive input closed while waiting for: $prompt"
+    fi
+    answer="${answer:-n}"
+    answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
+    case "$answer" in
+      y|yes) return 0 ;;
+      n|no) return 1 ;;
+      *) printf 'Please answer y or n.\n' ;;
+    esac
+  done
+}
+
 select_one() {
   local prompt="$1"
   shift
@@ -227,7 +260,7 @@ split_csv_numbers() {
   CSV_SELECTIONS=()
   raw="${raw// /}"
   [[ -z "$raw" ]] && return 0
-  IFS=',' read -ra parts <<< "$raw"
+  IFS=',' read -ra parts < <(printf '%s\n' "$raw")
   for item in "${parts[@]}"; do
     trimmed="$item"
     if [[ ! "$trimmed" =~ ^[0-9]+$ ]] || (( trimmed < 1 || trimmed > max )); then
@@ -246,15 +279,13 @@ resolve_existing_dir() {
 validate_source_root() {
   local source="$1"
   if [[ ! -d "$source" ]]; then
-    cat >&2 <<EOF
-SBTD Onboard skill was not found.
+    printf '%s\n' "SBTD Onboard skill was not found.
 
 Expected:
   $source
 
 This installer requires --source-root to point directly to the
-sbtd-workflow-onboard directory.
-EOF
+sbtd-workflow-onboard directory." >&2
     exit 1
   fi
 
@@ -279,14 +310,12 @@ EOF
     fi
   done
   if (( ${#missing[@]} > 0 )); then
-    cat >&2 <<EOF
-SBTD Onboard skill was not found or is incomplete.
+    printf '%s\n' "SBTD Onboard skill was not found or is incomplete.
 
 Provided:
   $resolved
 
-Missing:
-EOF
+Missing:" >&2
     for item in "${missing[@]}"; do
       printf '  %s\n' "$item" >&2
     done
@@ -385,6 +414,9 @@ onboard_common_args() {
   if [[ -n "$GLOBAL_SKILLS_DIR" ]]; then
     args+=(--global-skills-dir "$GLOBAL_SKILLS_DIR")
   fi
+  if [[ "$PROJECTS_ONLY" -eq 0 && "$SYNC_DETECTED_HOSTS" -eq 1 ]]; then
+    args+=(--sync-detected-hosts)
+  fi
   if (( ${#args[@]} > 0 )); then
     printf '%s\0' "${args[@]}"
   fi
@@ -455,7 +487,7 @@ refresh_projects_json() {
 }
 
 project_check_lines() {
-  "$PYTHON_BIN" - "$PROJECTS_JSON" <<'PY'
+  "$PYTHON_BIN" -B - "$PROJECTS_JSON" < <(printf '%s\n' '
 import json
 import sys
 
@@ -473,7 +505,7 @@ for item in data.get("projects", []):
             )
         )
     )
-PY
+')
 }
 
 configure_project_optional_items() {
@@ -521,7 +553,7 @@ configure_project_optional_items() {
 }
 
 agent_cli_json() {
-  "$PYTHON_BIN" - "$AGENT_CLI_JSON" "$1" <<'PY'
+  "$PYTHON_BIN" -B - "$AGENT_CLI_JSON" "$1" < <(printf '%s\n' '
 import json
 import sys
 
@@ -530,23 +562,27 @@ field = sys.argv[2]
 if field == "installed":
     print("true" if data.get("installed") else "false")
 elif field == "npm-installed":
-    print("true" if data.get("runtime", {}).get("npm", {}).get("installed") else "false")
+    runtime = data.get("runtime") or {}
+    npm = runtime.get("npm") if isinstance(runtime, dict) else None
+    npm = npm if isinstance(npm, dict) else {}
+    print("true" if npm.get("installed") else "false")
 elif field == "label":
     print(data.get("label") or data.get("platform") or "Target Agent")
 elif field == "command":
     print(data.get("command") or "")
 elif field == "install-command":
     print(data.get("installCommand") or "")
+elif field == "advice":
+    print(data.get("advice") or "")
 else:
     raise SystemExit(f"unknown Agent CLI query: {field}")
-PY
+')
 }
 
 ensure_target_agent_cli() {
   refresh_agent_cli_json
-  local installed npm_installed label command install_command
+  local installed label command install_command advice
   installed="$(agent_cli_json installed)"
-  npm_installed="$(agent_cli_json npm-installed)"
   label="$(agent_cli_json label)"
   command="$(agent_cli_json command)"
   install_command="$(agent_cli_json install-command)"
@@ -554,6 +590,19 @@ ensure_target_agent_cli() {
   printf '\n'
   color '1;36' 'Target Agent CLI check'
   printf '\n'
+  if [[ "$PLATFORM" == antigravity ]]; then
+    if [[ "$installed" == "true" ]]; then
+      printf '%s CLI passed verification: %s\n' "$label" "$command"
+    else
+      printf '%s CLI is not installed.\n' "$label"
+      printf 'Antigravity App-only setup continues. This installer does not install agy with npm and does not write MCP.\n'
+      advice="$(agent_cli_json advice)"
+      if [[ -n "$advice" ]]; then
+        printf 'Optional CLI note: %s\n' "$advice"
+      fi
+    fi
+    return 0
+  fi
   if [[ "$installed" == "true" ]]; then
     printf '%s CLI passed verification: %s\n' "$label" "$command"
     return 0
@@ -563,6 +612,8 @@ ensure_target_agent_cli() {
   if [[ -n "$install_command" ]]; then
     printf 'Required install: %s\n' "$install_command"
   fi
+  local npm_installed
+  npm_installed="$(agent_cli_json npm-installed)"
   if [[ "$npm_installed" != "true" ]]; then
     if ! prompt_yes_no "npm is required to install the selected $label CLI. Bootstrap Node.js LTS + npm now?" "n"; then
       die "$label CLI is required before collecting the remaining onboard inputs."
@@ -605,7 +656,7 @@ print_check() {
 }
 
 json_python() {
-  "$PYTHON_BIN" - "$CHECK_JSON" "$@" <<'PY'
+  "$PYTHON_BIN" -B - "$CHECK_JSON" "$@" < <(printf '%s\n' '
 import json
 import sys
 
@@ -645,7 +696,7 @@ elif mode == "tool-field":
     print(value)
 else:
     raise SystemExit(f"unknown json query: {mode}")
-PY
+')
 }
 
 trim_spaces() {
@@ -660,7 +711,7 @@ normalize_projects_root() {
   local item path existing joined
   local -a parts=()
   PROJECT_ROOTS=()
-  IFS=',' read -ra parts <<< "$raw"
+  IFS=',' read -ra parts < <(printf '%s\n' "$raw")
   for item in "${parts[@]}"; do
     path="$(trim_spaces "$item")"
     [[ -n "$path" ]] || continue
@@ -751,6 +802,10 @@ parse_args() {
         GLOBAL_SKILLS_DIR="${1#*=}"
         shift
         ;;
+      --sync-detected-hosts)
+        SYNC_DETECTED_HOSTS=1
+        shift
+        ;;
       --no-mcp)
         NO_MCP=1
         shift
@@ -789,12 +844,13 @@ resolve_interactive_inputs() {
     PLATFORM="$(normalize_platform "$PLATFORM")" || die "Unsupported platform: $PLATFORM"
   else
     local selected
-    selected="$(select_one 'Target coding agent tool:' 'Codex' 'Claude Code' 'Kimi Code' 'Oh My Pi')"
+    selected="$(select_one 'Target coding agent tool:' 'Codex' 'Claude Code' 'Kimi Code' 'Oh My Pi' 'Antigravity')"
     case "$selected" in
       Codex) PLATFORM="codex" ;;
       'Claude Code') PLATFORM="claude" ;;
       'Kimi Code') PLATFORM="kimi" ;;
       'Oh My Pi') PLATFORM="oh-my-pi" ;;
+      Antigravity) PLATFORM="antigravity" ;;
     esac
   fi
 
@@ -934,7 +990,7 @@ ensure_maestro_ready() {
 }
 
 env_array_to_json() {
-  "$PYTHON_BIN" - "$@" <<'PY'
+  "$PYTHON_BIN" -B - "$@" < <(printf '%s\n' '
 import json
 import sys
 
@@ -945,15 +1001,15 @@ for item in sys.argv[1:]:
     key, value = item.split("=", 1)
     env[key] = value
 print(json.dumps(env, ensure_ascii=False))
-PY
+')
 }
 
 args_array_to_json() {
-  "$PYTHON_BIN" - "$@" <<'PY'
+  "$PYTHON_BIN" -B - "$@" < <(printf '%s\n' '
 import json
 import sys
 print(json.dumps(sys.argv[1:], ensure_ascii=False))
-PY
+')
 }
 
 json_env_to_array() {
@@ -961,13 +1017,13 @@ json_env_to_array() {
   ENV_ARRAY_OUT=()
   while IFS= read -r line; do
     [[ -n "$line" ]] && ENV_ARRAY_OUT+=("$line")
-  done < <("$PYTHON_BIN" - "$json" <<'PY'
+  done < <("$PYTHON_BIN" -B - "$json" < <(printf '%s\n' '
 import json
 import sys
 env = json.loads(sys.argv[1])
 for key, value in env.items():
     print(f"{key}={value}")
-PY
+')
 )
 }
 
@@ -975,8 +1031,9 @@ run_installer_step() {
   local kind="$1" target="$2"
   shift 2
   read_common_args
+  # Bash 3.2 may put a here-document in system temp despite TMPDIR.
   "$PYTHON_BIN" -ESB -X utf8 - "$SOURCE_ROOT/scripts/onboard.py" "$kind" "$target" \
-    "$@" ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} <<'PY'
+    "$@" ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} < <(printf '%s\n' '
 import sys
 
 # Python 3.10 has no -P; stdin can prepend a cwd spelling even under -E.
@@ -996,34 +1053,118 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 7:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
-name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
+name = f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")
 if kind == "mcp":
     server_name, *args = args
-    options = {}
-    if args and args[0].startswith("omp-rules:"):
-        options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
-    raise SystemExit(handler(target, args, server_name=server_name, **options))
+    raise SystemExit(handler(target, args, server_name=server_name))
 raise SystemExit(handler(target, args))
-PY
+')
+}
+
+report_direct_plan() {
+  read_common_args
+  printf '\n'
+  run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION" --json || true
+}
+
+capture_plan_json() {
+  if [[ -n "${PLAN_JSON:-}" && -f "$PLAN_JSON" ]]; then
+    rm -f "$PLAN_JSON"
+  fi
+  PLAN_JSON="$(mktemp "${TMPDIR:-/tmp}/sbtd-onboard-plan.XXXXXX")"
+  read_common_args
+  local rc=0
+  "$PYTHON_BIN" "$SOURCE_ROOT/scripts/onboard.py" plan \
+    ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} \
+    --action "$ACTION" --json > "$PLAN_JSON" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    cat "$PLAN_JSON" >&2 || true
+    die "Onboard plan failed. No global writes were started."
+  fi
+}
+
+assert_global_agents_open() {
+  capture_plan_json
+  "$PYTHON_BIN" -B - "$PLAN_JSON" < <(printf '%s\n' '
+import json
+import sys
+
+document = json.load(open(sys.argv[1], encoding="utf-8"))
+agents = document.get("globalAgents")
+if (
+    not isinstance(agents, dict)
+    or not isinstance(agents.get("blocked"), bool)
+    or not isinstance(agents.get("targets"), list)
+):
+    print("Onboard plan did not report globalAgents. No global writes were started.", file=sys.stderr)
+    raise SystemExit(1)
+blocked = agents["blocked"] or any(
+    isinstance(row, dict) and row.get("action") == "blocked" for row in agents["targets"]
+)
+if not blocked:
+    raise SystemExit(0)
+for warning in agents.get("warnings") or []:
+    print(warning, file=sys.stderr)
+for row in agents["targets"]:
+    if isinstance(row, dict):
+        print(
+            "{}: {} ({}, {}, {})".format(*(row.get(key) for key in ("platform", "path", "source", "state", "action"))),
+            file=sys.stderr,
+        )
+print("Initialize the selected host native root before any global write.", file=sys.stderr)
+raise SystemExit(1)
+')
+}
+
+plan_needs_sync() {
+  [[ -n "${PLAN_JSON:-}" && -f "$PLAN_JSON" ]] || return 1
+  "$PYTHON_BIN" -B - "$PLAN_JSON" < <(printf '%s\n' '
+import json
+import sys
+
+document = json.load(open(sys.argv[1], encoding="utf-8"))
+agents = document.get("globalAgents") or {}
+targets = agents.get("targets") if isinstance(agents, dict) else None
+raise SystemExit(0 if any(
+    isinstance(row, dict) and row.get("action") == "needs-sync" for row in targets or []
+) else 1)
+')
+}
+
+approve_detected_host_sync() {
+  [[ "$PROJECTS_ONLY" -eq 0 ]] || return 0
+  [[ -z "$GLOBAL_AGENTS_PATH" ]] || return 0
+  [[ "$SYNC_DETECTED_HOSTS" -eq 0 ]] || return 0
+  [[ "$YES" -eq 0 ]] || return 0
+  plan_needs_sync || return 0
+  if ! prompt_separate_no "Sync other detected hosts (create missing rules and back up before overwriting custom rules)?"; then
+    return 0
+  fi
+  SYNC_DETECTED_HOSTS=1
+  printf '\n'
+  color '1;36' 'Re-preview with --sync-detected-hosts'
+  printf '\n'
+  read_common_args
+  run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION"
+  assert_global_agents_open || die "Selected host native root is missing. No global writes were started."
+  run_installer_step setup "$ACTION" || die "Approved Onboard setup preflight failed. No global writes were started."
 }
 
 preflight_mcp_scope() {
-  if [[ "$NO_MCP" -eq 1 || "$DRY_RUN" -eq 1 || "$PLATFORM" == kimi ]]; then
+  if [[ "$NO_MCP" -eq 1 || "$DRY_RUN" -eq 1 || "$PLATFORM" == kimi || "$PLATFORM" == antigravity ]]; then
     return 0
   fi
   local target=-
   if [[ "$PLATFORM" == oh-my-pi ]]; then
     target="$HOME/.omp/agent/mcp.json"
   fi
-  if ! OMP_RULES_PLAN="$(run_installer_step mcp_scope "$target" --action "$ACTION")"; then
-    if [[ -n "$OMP_RULES_PLAN" ]]; then printf '%s\n' "$OMP_RULES_PLAN"; fi
+  run_installer_step mcp_scope "$target" --action "$ACTION" ||
     die "$(platform_label "$PLATFORM") MCP configuration was not changed. Resolve the selected Onboard preflight above."
-  fi
 }
 
 configure_stdio_mcp() {
@@ -1035,12 +1176,12 @@ configure_stdio_mcp() {
   local env_pairs=()
   while IFS= read -r line; do
     [[ -n "$line" ]] && args+=("$line")
-  done < <("$PYTHON_BIN" - "$args_json" <<'PY'
+  done < <("$PYTHON_BIN" -B - "$args_json" < <(printf '%s\n' '
 import json
 import sys
 for item in json.loads(sys.argv[1]):
     print(item)
-PY
+')
 )
   json_env_to_array "$env_json"
   env_pairs=(${ENV_ARRAY_OUT[@]+"${ENV_ARRAY_OUT[@]}"})
@@ -1105,9 +1246,7 @@ configure_omp_stdio() {
     return 0
   fi
   local checked
-  local preflight_args=("$name")
-  if [[ -n "$OMP_RULES_PLAN" ]]; then preflight_args+=("omp-rules:$OMP_RULES_PLAN"); fi
-  if ! checked="$(run_installer_step mcp "$target" "${preflight_args[@]}" --action "$ACTION")"; then
+  if ! checked="$(run_installer_step mcp "$target" "$name" --action "$ACTION")"; then
     if [[ -n "$checked" ]]; then printf '%s\n' "$checked"; fi
     die "Oh My Pi MCP configuration was not changed. Resolve the selected Onboard preflight above."
   fi
@@ -1116,12 +1255,15 @@ configure_omp_stdio() {
       "$target" "$checked" "$name" "$command" "$args_json" "$env_json"; then
     die "Oh My Pi MCP setup did not complete."
   fi
-  OMP_RULES_PLAN=""
 }
 
 select_and_configure_mcp() {
-  if [[ "$NO_MCP" -eq 1 ]]; then
-    printf '\nMCP configuration skipped by --no-mcp.\n'
+  if [[ "$NO_MCP" -eq 1 || "$PLATFORM" == antigravity ]]; then
+    if [[ "$PLATFORM" == antigravity ]]; then
+      printf '\nAntigravity MCP is not configured by this installer.\n'
+    else
+      printf '\nMCP configuration skipped by --no-mcp.\n'
+    fi
     return 0
   fi
   if ! prompt_yes_no "Configure MCP servers for $(platform_label "$PLATFORM") now?" "y"; then
@@ -1195,10 +1337,11 @@ show_plan_and_execute() {
   printf 'Project AGENTS: %s\n' "$([[ "$SKIP_PROJECT_AGENTS" -eq 1 ]] && printf 'skip' || printf 'install')"
   printf 'Bundled and external Skills: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 ]] && printf 'not touched' || printf 'required global')"
   printf 'External Skill source: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 ]] && printf 'not touched' || printf 'auto (vendored stable; upstream is explicit opt-in)')"
-  printf 'MCP: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 || "$NO_MCP" -eq 1 ]] && printf 'skip' || printf 'configure interactively')"
-  if [[ -n "$OMP_RULES_PLAN" ]]; then
-    printf 'OMP global AGENTS: create %s from the global template when first configuring MCP, if confirmed setup or the menu creates the root.\n' \
-      "$HOME/.omp/agent/AGENTS.md"
+  printf 'MCP: %s\n' "$([[ "$PROJECTS_ONLY" -eq 1 || "$NO_MCP" -eq 1 || "$PLATFORM" == antigravity ]] && printf 'skip' || printf 'configure interactively')"
+  if [[ "$SYNC_DETECTED_HOSTS" -eq 1 ]]; then
+    printf 'Detected host rules: sync approved.\n'
+  elif [[ -n "$GLOBAL_AGENTS_PATH" ]]; then
+    printf 'Detected host rules: not probed. --global-agents-path is exclusive.\n'
   fi
 
   if [[ "$YES" -eq 0 ]]; then
@@ -1207,20 +1350,6 @@ show_plan_and_execute() {
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '\nDry run: skipped onboard %s writes.\n' "$ACTION"
-  elif [[ -n "$OMP_RULES_PLAN" ]]; then
-    local report proof
-    if ! report="$(run_installer_step omp_setup "$HOME/.omp/agent/mcp.json" "$ACTION" "$OMP_RULES_PLAN" --yes)"; then
-      printf '%s\n' "$report"
-      die "Onboard setup did not complete."
-    fi
-    proof="${report##*$'\n'}"
-    if [[ "$proof" != omp-rules:* ]]; then
-      printf '%s\n' "$report"
-      die "Onboard setup did not return the first-run OMP destination proof."
-    fi
-    printf '%s\n' "${report%$'\n'*}"
-    OMP_RULES_PLAN="${proof#omp-rules:}"
-    # The MCP menu consumes this first-write proof on its first server write.
   else
     run_onboard "$ACTION" ${common[@]+"${common[@]}"} --yes
   fi
@@ -1257,6 +1386,9 @@ final_checks() {
     oh-my-pi)
       printf 'Oh My Pi MCP config: %s\n' "$HOME/.omp/agent/mcp.json"
       ;;
+    antigravity)
+      printf 'Antigravity MCP is not configured by this installer.\n'
+      ;;
   esac
 }
 
@@ -1270,11 +1402,14 @@ cleanup() {
   if [[ -n "${PROJECTS_JSON:-}" && -f "$PROJECTS_JSON" ]]; then
     rm -f "$PROJECTS_JSON"
   fi
+  if [[ -n "${PLAN_JSON:-}" && -f "$PLAN_JSON" ]]; then
+    rm -f "$PLAN_JSON"
+  fi
 }
 
 main() {
   trap cleanup EXIT
-  if [[ $# -gt 0 && ( "$1" == "migration" || "$1" == "recovery" || "$1" == "cleanup-legacy" || "$1" == "upgrade" ) ]]; then
+  if [[ $# -gt 0 && ( "$1" == "migration" || "$1" == "recovery" || "$1" == "cleanup-legacy" || "$1" == "upgrade" || "$1" == "rollback-global-agents" ) ]]; then
     forward_workflow_mode "$@"
   fi
   parse_args "$@"
@@ -1285,12 +1420,18 @@ main() {
   print_logo
   resolve_interactive_inputs
   refresh_projects_json
-  run_installer_step setup "$ACTION" ||
+  if ! run_installer_step setup "$ACTION"; then
+    if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
+      report_direct_plan
+    fi
     die "Onboard setup preflight failed. No installation or configuration changes were started."
+  fi
   if [[ "$PROJECTS_ONLY" -eq 0 ]]; then
     printf '\nOnboard preflight:\n'
     read_common_args
     run_onboard plan ${COMMON_ARGS_OUT[@]+"${COMMON_ARGS_OUT[@]}"} --action "$ACTION"
+    assert_global_agents_open || die "Selected host native root is missing. No global writes were started."
+    approve_detected_host_sync
     preflight_mcp_scope
     printf '\n'
     color '1;36' 'Preflight check'

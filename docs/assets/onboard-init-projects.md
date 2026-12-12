@@ -2,9 +2,9 @@
 
 project-only 模式。与普通 `--projects-root` + `--action init|reset` 互斥。不安装或更新全局工具、Skills、AGENTS、MCP 或 hooks。不构建项目图，也不删除历史项目目录。
 
-`python scripts/onboard.py init-projects` 接受可选 `--platform`，但不需要 Trellis CLI、用户名或其平台标志。Trellis 参数已移除；普通项目无 task、developer 或 bootstrap 仍可检查和安装必要资产。
+`python scripts/onboard.py init-projects` 接受可选 `--platform`：`codex`、`claude`、`kimi`、`oh-my-pi`（`omp`）或 `antigravity`（`agy`）。不需要 Trellis CLI、用户名或其平台标志；普通项目无 task、developer 或 bootstrap 仍可检查和安装必要资产。
 
-`install.sh --platform ... --init-projects` 仍跳过 Agent CLI gate，但会把 `--platform` 传给 `onboard.py`。
+`install.sh --platform ... --init-projects` 转发平台作为项目上下文，但跳过 Agent CLI 检查，也不探测或初始化原生配置根。普通 `init`／`reset` 的方案 A 预检不适用于 project-only。
 
 两安装器在可选 Playwright / React Bits 安装之前调用完整 `check-projects`，包含状态、目标和保护冲突；`--skip-project-agents` 仅排除用户未选择的 AGENTS 目标。Python 核心写入前再次检查所有所选根。下面展示核心写入流程，optional 安装仍各自确认。
 
@@ -57,7 +57,7 @@ flowchart TD
 
 | 对象 | 项目从未初始化 | 项目已有文件后再跑 |
 |---|---|---|
-| 用户级配置与全局工具 | 默认不写；不安装全局工具。仅显式传入 `--language-tooling` 才可写已展示的 `~/.omp/agent/config.yml`、`lsp.yml` 配置项 | 同一独立确认规则；不写用户级 MCP 或 hooks |
+| 用户级配置与全局工具 | 不读取或写入全局落点，不安装用户级工具 | 同样不写用户级 MCP、hooks 或 OMP 语言工具配置 |
 | Agent `--platform` | 仅平台上下文，不调用或安装 Agent CLI | 平台选择本身不授权用户级配置写入 |
 | 项目 `AGENTS.md` | Q4 同意才复制 | Q4 同意则备份后覆盖 |
 | `.gitignore` | 追加缺行 | 行齐全则 skip |

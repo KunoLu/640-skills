@@ -293,7 +293,8 @@ WINDOWS_CASES = (
     "test_global_mcp_installation.GlobalRetirementTests.test_omp_reset_confirmation_uses_userprofile_for_both_preview_and_apply",
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_windows_cleanup_protects_both_home_roots",
     "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_windows_rc2_retry_keeps_historical_home_binding",
-    "test_sbtd_omp_agents_target.BuildOperationsTargetTests.test_profile_targets_profile_agent_dir",
+    "test_sbtd_omp_agents_target.BuildOperationsTargetTests.test_missing_profile_dir_is_not_created",
+    "test_sbtd_omp_agents_target.BuildOperationsTargetTests.test_selected_profile_dir_is_the_write_target",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_junction_is_rejected_before_snapshot_or_copy_reads_target",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_private_directory_acl_gateway",
     "test_sbtd_migration_files.MigrationFileTests.test_windows_native_acl_proof_matches_the_powershell_oracle",
@@ -390,6 +391,7 @@ def select_cases(cases, target):
             "test_workflow_contracts", "test_sbtd_probe_links",
             "test_sbtd_omp_sources", "test_sbtd_retirement",
             "test_project_validation_bounded_output",
+            "test_onboard_agy_platform", "test_onboard_global_agents",
         )
         if keep:
             selected.append(case)
@@ -522,10 +524,12 @@ def measured_weights(directory, target):
 def required_native_cases(target, identities):
     """Critical native checks must execute, not merely be selected and skipped."""
     required = set()
+    required.add("test_onboard_agy_platform.AgyPlatformTests.test_app_only_wrapper_skips_mcp_without_no_mcp_flag")
     case_sensitive = "test_sbtd_upgrade_inventory.PhysicalTargetPlanTests.test_case_sensitive_onboard_provider_uses_selected_installation"
     if target == "windows":
         required.update(WINDOWS_CASES)
         required.update((
+            "test_onboard_agy_platform.AgyPlatformTests.test_windows_nonprivate_inherited_acl_is_unsafe_before_any_write",
             case_sensitive,
             "test_sbtd_upgrade_hosts.ShellResourceTests.test_selected_profile_is_neither_read_nor_executed_in_probe",
             "test_sbtd_upgrade_hosts.ShellResourceTests.test_windows_profile_is_not_rewritten_by_upgrade",
@@ -534,9 +538,14 @@ def required_native_cases(target, identities):
                         if identity.startswith("test_install_sh_agent_cli_flow.") and "powershell" in identity)
     elif target == "macos":
         required.update(MACOS_CASES)
+        required.update((
+            "test_onboard_agy_platform.AgyPlatformTests.test_yes_in_pty_preserves_custom_and_missing_nonselected_rules",
+            "test_onboard_agy_platform.AgyPlatformTests.test_missing_nonselected_rules_prompt_and_follow_explicit_approval",
+        ))
     elif target == "linux":
         required.update((
             case_sensitive,
+            "test_onboard_global_agents.GlobalAgentsTests.test_missing_rules_with_inherited_linux_acl_are_blocked_during_plan",
             *BOUND_SCOPE_CASES,
             *POSIX_CUTOVER_CASES,
             "test_sbtd_cleanup_legacy.CleanupLegacyTests.test_linux_vendor_refuses_saved_content_during_final_mode_check",

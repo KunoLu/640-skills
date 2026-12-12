@@ -26,6 +26,7 @@ class OnboardDeveloperTests(unittest.TestCase):
         self.project.mkdir()
         self.home = self.root / "home"
         self.home.mkdir()
+        (self.home / ".codex").mkdir()
         self.env = {
             **os.environ,
             "HOME": str(self.home),

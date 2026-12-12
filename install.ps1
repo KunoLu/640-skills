@@ -8,13 +8,14 @@ param(
   [string]$Action = "",
   [switch]$SkipProjectAgents,
   [string]$GlobalAgentsPath = "",
+  [switch]$SyncDetectedHosts,
   [string]$GlobalSkillsDir = "",
   [switch]$NoMcp,
   [switch]$DryRun,
   [switch]$Yes,
   [switch]$NoColor,
   [switch]$Help,
-  [ValidateSet("", "migration", "recovery", "cleanup-legacy", "upgrade")]
+  [ValidateSet("", "migration", "recovery", "cleanup-legacy", "upgrade", "rollback-global-agents")]
   [string]$WorkflowMode = "",
   [Parameter(ValueFromRemainingArguments=$true)]
   [string[]]$WorkflowArgs = @()
@@ -24,7 +25,8 @@ $ErrorActionPreference = "Stop"
 $script:ProjectRoots = @()
 $script:ProjectsOnly = -not [string]::IsNullOrWhiteSpace($InitProjects)
 $script:OmpWriter = $null
-$script:OmpRulesPlan = $null
+$script:SyncDetectedHostsApproved = [bool]$SyncDetectedHosts
+
 
 if ($ProjectsRoot -and $InitProjects) {
   throw "Use either -ProjectsRoot or -InitProjects, not both."
@@ -41,11 +43,14 @@ Usage:
   .\install.ps1 [options]
 
 Options:
-  -Platform <codex|claude|kimi|oh-my-pi|omp>
-      Target Agent CLI and MCP platform. "omp" is an alias for "oh-my-pi".
-      This option does not change the Codex global AGENTS.md target; override
-      that separately with -GlobalAgentsPath. If ~/.omp already exists,
-      init/reset also overwrite ~/.omp/agent/AGENTS.md.
+  -Platform <codex|claude|kimi|oh-my-pi|omp|antigravity|agy>
+      Target Agent platform. "omp" is an alias for "oh-my-pi". "agy" is an
+      alias for "antigravity". Antigravity covers the App and an optional
+      agy CLI. This installer does not install agy with npm and does not
+      write its MCP config. The selected platform names the native rules
+      root. A missing native root stops the installer before any global
+      write. -GlobalAgentsPath writes only that file. It does not mirror
+      other hosts and does not authorize a missing native root.
       The installer may verify this CLI read-only immediately. Missing-CLI
       repair and npm bootstrap wait for complete selected-project preflight.
   -SourceRoot <path>
@@ -62,7 +67,12 @@ Options:
   -SkipProjectAgents
       Do not install project AGENTS.md.
   -GlobalAgentsPath <path>
-      Override the global AGENTS.md target.
+      Write only this rules file. Do not probe or mirror other hosts.
+      This does not authorize writes when the selected native root is missing.
+  -SyncDetectedHosts
+      Back up and overwrite other detected host rules after a read-only plan.
+      Not implied by -Yes or -GlobalAgentsPath. Interactive approval
+      defaults to no and re-runs the plan before apply.
   -GlobalSkillsDir <path>
       Override global skills directory.
   -NoMcp
@@ -77,13 +87,14 @@ Options:
       Disable ANSI color.
   -Help
       Show this help.
-  -WorkflowMode <migration|recovery|cleanup-legacy|upgrade>
+  -WorkflowMode <migration|recovery|cleanup-legacy|upgrade|rollback-global-agents>
       Forward directly to scripts/onboard.py without onboarding. Remaining
       arguments are passed through unchanged, except --source-root.
       Installer options such as -DryRun are rejected, not applied to the
       forwarded command. -GlobalSkillsDir is supported only for cleanup-legacy.
       PowerShell-bound --yes and --help are forwarded explicitly; the `--`
       end-of-options marker is not supported on this forwarding path.
+      rollback-global-agents expects --receipt <path> --yes --json.
 "@
 }
 
@@ -142,6 +153,8 @@ function Normalize-Platform {
     "oh-my-pi" { return "oh-my-pi" }
     "ohmypi" { return "oh-my-pi" }
     "omp" { return "oh-my-pi" }
+    "agy" { return "antigravity" }
+    "antigravity" { return "antigravity" }
     default { Stop-WithMessage "Unsupported platform: $Value" }
   }
 }
@@ -153,6 +166,7 @@ function Platform-Label {
     "claude" { return "Claude Code" }
     "kimi" { return "Kimi Code" }
     "oh-my-pi" { return "Oh My Pi" }
+    "antigravity" { return "Antigravity" }
     default { return $Value }
   }
 }
@@ -182,6 +196,29 @@ function Prompt-YesNo {
   while ($true) {
     $value = Read-Host "$Prompt $suffix"
     if ([string]::IsNullOrWhiteSpace($value)) { $value = $Default }
+    switch ($value.ToLowerInvariant()) {
+      "y" { return $true }
+      "yes" { return $true }
+      "n" { return $false }
+      "no" { return $false }
+      default { Write-Host "Please answer y or n." }
+    }
+  }
+}
+
+function Prompt-SeparateNo {
+  param([string]$Prompt)
+  # -Yes must not approve cross-host rule overwrite.
+  $interactive = $false
+  try {
+    $interactive = -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
+  } catch {
+    $interactive = $false
+  }
+  if (-not $interactive) { return $false }
+  while ($true) {
+    $value = Read-Host "$Prompt [y/N]"
+    if ([string]::IsNullOrWhiteSpace($value)) { $value = "n" }
     switch ($value.ToLowerInvariant()) {
       "y" { return $true }
       "yes" { return $true }
@@ -265,9 +302,16 @@ Please pass a valid sbtd-workflow-onboard directory.
 function Find-Python {
   $python = Get-Command python -ErrorAction SilentlyContinue
   if ($python) {
-    $script:PythonExe = $python.Source
-    $script:PythonPrefix = @()
-    return
+    try {
+      & $python.Source -IB -c "import sys" *> $null
+      if ($LASTEXITCODE -eq 0) {
+        $script:PythonExe = $python.Source
+        $script:PythonPrefix = @()
+        return
+      }
+    } catch {
+      # A Windows app execution alias may exist without a working Python.
+    }
   }
   $py = Get-Command py -ErrorAction SilentlyContinue
   if ($py) {
@@ -332,7 +376,7 @@ function Invoke-WorkflowMode {
     $forwarded += "--help"
   }
   if ($WorkflowMode -cne $WorkflowMode.ToLowerInvariant()) {
-    Stop-WithMessage "WorkflowMode must be lowercase: migration, recovery, cleanup-legacy or upgrade"
+    Stop-WithMessage "WorkflowMode must be lowercase: migration, recovery, cleanup-legacy, upgrade or rollback-global-agents"
   }
   Validate-SourceRoot $source
   Find-Python
@@ -367,6 +411,7 @@ function Get-CommonArgs {
   if ($SkipProjectAgents) { $args += "--skip-project-agents" }
   if ($GlobalAgentsPath) { $args += @("--global-agents-path", $GlobalAgentsPath) }
   if ($GlobalSkillsDir) { $args += @("--global-skills-dir", $GlobalSkillsDir) }
+  if (-not $script:ProjectsOnly -and $script:SyncDetectedHostsApproved) { $args += "--sync-detected-hosts" }
   return $args
 }
 
@@ -430,10 +475,21 @@ function Ensure-TargetAgentCli {
   $label = [string]$script:AgentCliCheck.label
   $command = [string]$script:AgentCliCheck.command
   $installCommand = [string]$script:AgentCliCheck.installCommand
-  $npmInstalled = [bool]$script:AgentCliCheck.runtime.npm.installed
 
   Write-Host ""
   Write-Colored "Target Agent CLI check" Cyan
+  if ($Platform -eq "antigravity") {
+    if ($script:AgentCliCheck.installed) {
+      Write-Host "$label CLI passed verification: $command"
+    }
+    else {
+      Write-Host "$label CLI is not installed."
+      Write-Host "Antigravity App-only setup continues. This installer does not install agy with npm and does not write MCP."
+      $advice = [string]$script:AgentCliCheck.advice
+      if ($advice) { Write-Host "Optional CLI note: $advice" }
+    }
+    return
+  }
   if ($script:AgentCliCheck.installed) {
     Write-Host "$label CLI passed verification: $command"
     return
@@ -443,6 +499,10 @@ function Ensure-TargetAgentCli {
   if ($installCommand) {
     Write-Host "Required install: $installCommand"
   }
+  $runtime = $script:AgentCliCheck.runtime
+  $npm = if ($null -eq $runtime) { $null } else { $runtime.npm }
+  $npmInstalled = $false
+  if ($null -ne $npm) { $npmInstalled = [bool]$npm.installed }
   if (-not $npmInstalled) {
     if (-not (Prompt-YesNo "npm is required to install the selected $label CLI. Bootstrap Node.js LTS + npm now?" "n")) {
       Stop-WithMessage "$label CLI is required before collecting the remaining onboard inputs."
@@ -522,12 +582,13 @@ function Resolve-InteractiveInputs {
     $script:Platform = Normalize-Platform $Platform
   }
   else {
-    $selected = Select-One "Target coding agent tool:" @("Codex", "Claude Code", "Kimi Code", "Oh My Pi")
+    $selected = Select-One "Target coding agent tool:" @("Codex", "Claude Code", "Kimi Code", "Oh My Pi", "Antigravity")
     switch ($selected) {
       "Codex" { $script:Platform = "codex" }
       "Claude Code" { $script:Platform = "claude" }
       "Kimi Code" { $script:Platform = "kimi" }
       "Oh My Pi" { $script:Platform = "oh-my-pi" }
+      "Antigravity" { $script:Platform = "antigravity" }
     }
   }
 
@@ -796,18 +857,15 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[1])))
 
 script, kind, target, *args = sys.argv[1:]
 module = run_path(script, run_name="_sbtd_installer_preflight")
-if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 6:
+if kind != "setup" and target != "-" and module.get("INSTALLER_OMP_WRITE_CONTRACT") != 7:
     raise SystemExit("The selected Onboard does not provide the current OMP MCP installer write contract.")
-name = f"installer_{kind}" if kind == "omp_setup" else f"installer_{kind}_preflight"
+name = f"installer_{kind}_preflight"
 handler = module.get(name)
 if not callable(handler):
     raise SystemExit(f"onboard.py does not expose {name}().")
 if kind == "mcp":
     server_name, *args = args
-    options = {}
-    if args and args[0].startswith("omp-rules:"):
-        options["omp_rules_plan"] = args.pop(0).removeprefix("omp-rules:")
-    raise SystemExit(handler(target, args, server_name=server_name, case_insensitive_omp=True, **options))
+    raise SystemExit(handler(target, args, server_name=server_name, case_insensitive_omp=True))
 raise SystemExit(handler(target, args))
 '@
   $probeArgs = $PythonPrefix + @("-ESB", "-X", "utf8", "-", (Get-OnboardPy), $Kind, $Target) + $Extra + (Get-CommonArgs)
@@ -816,20 +874,82 @@ raise SystemExit(handler(target, args))
     $diagnostics = $result | Where-Object { $_ -notlike "omp-json:*" }
     if ($diagnostics) { Write-Host ($diagnostics -join [Environment]::NewLine) }
     if ($Kind -eq "setup") {
+      if (-not $script:ProjectsOnly) { Show-DirectPlan }
       Stop-WithMessage "Onboard setup preflight failed. No installation or configuration changes were started."
-    }
-    if ($Kind -eq "omp_setup") {
-      Stop-WithMessage "Onboard setup did not complete."
     }
     Stop-WithMessage "$(Platform-Label $Platform) MCP configuration was not changed. Resolve the selected Onboard preflight above."
   }
   $result
 }
 
+function Show-DirectPlan {
+  $arguments = $script:PythonPrefix + @((Get-OnboardPy), "plan") + (Get-CommonArgs) + @("--action", $Action, "--json")
+  Write-Host ""
+  Write-Host ("+ " + (@($script:PythonExe) + $arguments -join " "))
+  & $script:PythonExe @arguments
+  Write-Host ""
+}
+
+function Get-PlanDocument {
+  $arguments = $script:PythonPrefix + @((Get-OnboardPy), "plan") + (Get-CommonArgs) + @("--action", $Action, "--json")
+  Write-Host ("+ " + (@($script:PythonExe) + $arguments -join " "))
+  $json = & $script:PythonExe @arguments
+  if ($LASTEXITCODE -ne 0) {
+    if ($json) { $json | Write-Host }
+    Stop-WithMessage "Onboard plan failed. No global writes were started."
+  }
+  try {
+    return ($json | ConvertFrom-Json)
+  } catch {
+    Stop-WithMessage "Onboard plan did not report globalAgents. No global writes were started."
+  }
+}
+
+function Assert-GlobalAgentsOpen {
+  $doc = Get-PlanDocument
+  $agents = $doc.globalAgents
+  if ($null -eq $agents -or $null -eq $agents.PSObject.Properties["blocked"] -or $null -eq $agents.targets) {
+    Stop-WithMessage "Onboard plan did not report globalAgents. No global writes were started."
+  }
+  $script:PlanDocument = $doc
+  $blocked = [bool]$agents.blocked
+  foreach ($row in @($agents.targets)) {
+    if ($row.action -eq "blocked") { $blocked = $true }
+  }
+  if (-not $blocked) { return }
+  foreach ($warning in @($agents.warnings)) {
+    if ($warning) { Write-Host $warning }
+  }
+  foreach ($row in @($agents.targets)) {
+    Write-Host ("{0}: {1} ({2}, {3}, {4})" -f $row.platform, $row.path, $row.source, $row.state, $row.action)
+  }
+  Stop-WithMessage "Initialize the selected host native root before any global write. No global writes were started."
+}
+
+function Test-PlanNeedsSync {
+  if ($null -eq $script:PlanDocument -or $null -eq $script:PlanDocument.globalAgents) { return $false }
+  foreach ($row in @($script:PlanDocument.globalAgents.targets)) {
+    if ($row.action -eq "needs-sync") { return $true }
+  }
+  return $false
+}
+
+function Approve-DetectedHostSync {
+  if ($Yes -or $script:ProjectsOnly -or $GlobalAgentsPath -or $script:SyncDetectedHostsApproved) { return }
+  if (-not (Test-PlanNeedsSync)) { return }
+  if (-not (Prompt-SeparateNo "Sync other detected hosts (create missing rules and back up before overwriting custom rules)?")) { return }
+  $script:SyncDetectedHostsApproved = $true
+  Write-Host ""
+  Write-Colored "Re-preview with --sync-detected-hosts" Cyan
+  Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))
+  Assert-GlobalAgentsOpen
+  [void](Invoke-InstallerStep setup $Action)
+}
+
 function Test-McpScope {
-  if ($NoMcp -or $DryRun -or $Platform -eq "kimi") { return }
+  if ($NoMcp -or $DryRun -or $Platform -eq "kimi" -or $Platform -eq "antigravity") { return }
   $target = if ($Platform -eq "oh-my-pi") { Join-Path $HOME ".omp/agent/mcp.json" } else { "-" }
-  $script:OmpRulesPlan = Invoke-InstallerStep mcp_scope $target @("--action", $Action)
+  [void](Invoke-InstallerStep mcp_scope $target @("--action", $Action))
 }
 
 function Configure-StdioMcp {
@@ -902,9 +1022,7 @@ function Configure-OmpStdio {
     Write-Host "+ write Oh My Pi MCP server $Name to $target"
     return
   }
-  $extra = @($Name)
-  if ($script:OmpRulesPlan) { $extra += "omp-rules:$script:OmpRulesPlan" }
-  $checked = @(Invoke-InstallerStep mcp $target ($extra + @("--action", $Action)))
+  $checked = @(Invoke-InstallerStep mcp $target @($Name, "--action", $Action))
 
   if ($checked.Count -gt 1) {
     $raw = [Convert]::FromBase64String($checked[1].Substring("omp-json:".Length))
@@ -941,13 +1059,18 @@ function Configure-OmpStdio {
   if ($writerExitCode -ne 0) {
     Stop-WithMessage "Oh My Pi MCP setup did not complete."
   }
-  $script:OmpRulesPlan = $null
+
 }
 
 function Select-AndConfigureMcp {
-  if ($NoMcp) {
+  if ($NoMcp -or $Platform -eq "antigravity") {
     Write-Host ""
-    Write-Host "MCP configuration skipped by -NoMcp."
+    if ($Platform -eq "antigravity") {
+      Write-Host "Antigravity MCP is not configured by this installer."
+    }
+    else {
+      Write-Host "MCP configuration skipped by -NoMcp."
+    }
     return
   }
   if (-not (Prompt-YesNo "Configure MCP servers for $(Platform-Label $Platform) now?" "y")) {
@@ -1018,9 +1141,13 @@ function Show-PlanAndExecute {
   Write-Host ("Project AGENTS: " + ($(if ($SkipProjectAgents) { "skip" } else { "install" })))
   Write-Host ("Bundled and external Skills: " + ($(if ($script:ProjectsOnly) { "not touched" } else { "required global" })))
   Write-Host ("External Skill source: " + ($(if ($script:ProjectsOnly) { "not touched" } else { "auto (vendored stable; upstream is explicit opt-in)" })))
-  Write-Host ("MCP: " + ($(if ($script:ProjectsOnly -or $NoMcp) { "skip" } else { "configure interactively" })))
-  if ($script:OmpRulesPlan) {
-    Write-Host "OMP global AGENTS: create $(Join-Path $HOME '.omp/agent/AGENTS.md') from the global template when first configuring MCP, if confirmed setup or the menu creates the root."
+  $skipMcp = $script:ProjectsOnly -or $NoMcp -or $Platform -eq "antigravity"
+  Write-Host ("MCP: " + ($(if ($skipMcp) { "skip" } else { "configure interactively" })))
+  if ($script:SyncDetectedHostsApproved) {
+    Write-Host "Detected host rules: sync approved."
+  }
+  elseif ($GlobalAgentsPath) {
+    Write-Host "Detected host rules: not probed. -GlobalAgentsPath is exclusive."
   }
 
   if (-not $Yes) {
@@ -1032,18 +1159,6 @@ function Show-PlanAndExecute {
   if ($DryRun) {
     Write-Host ""
     Write-Host "Dry run: skipped onboard $onboardMode writes."
-  }
-  elseif ($script:OmpRulesPlan) {
-    $target = Join-Path $HOME ".omp/agent/mcp.json"
-    $report = @(Invoke-InstallerStep omp_setup $target @($Action, $script:OmpRulesPlan, "--yes"))
-    $proof = $report[-1]
-    if ($proof -cnotlike 'omp-rules:*') {
-      $report | Write-Output
-      Stop-WithMessage "Onboard setup did not return the first-run OMP destination proof."
-    }
-    for ($i = 0; $i -lt $report.Count - 1; $i++) { Write-Output $report[$i] }
-    $script:OmpRulesPlan = $proof.Substring("omp-rules:".Length)
-    # The MCP menu consumes this first-write proof on its first server write.
   }
   else {
     Invoke-Onboard $onboardMode ($common + @("--yes"))
@@ -1084,13 +1199,16 @@ function Final-Checks {
     "oh-my-pi" {
       Write-Host "Oh My Pi MCP config: $(Join-Path $HOME '.omp/agent/mcp.json')"
     }
+    "antigravity" {
+      Write-Host "Antigravity MCP is not configured by this installer."
+    }
   }
 }
 
 if ($WorkflowMode) {
   # Check here: inside Invoke-WorkflowMode, PSBoundParameters belongs to the function.
   foreach ($name in @("Platform", "ProjectsRoot", "InitProjects", "Action", "SkipProjectAgents",
-                      "GlobalAgentsPath", "NoMcp", "DryRun", "NoColor")) {
+                      "GlobalAgentsPath", "SyncDetectedHosts", "NoMcp", "DryRun", "NoColor")) {
     if ($PSBoundParameters.ContainsKey($name)) {
       Stop-WithMessage "-$name is an installer option and cannot be used with -WorkflowMode."
     }
@@ -1121,6 +1239,8 @@ Invoke-InstallerStep setup $onboardMode
 if (-not $script:ProjectsOnly) {
   Write-Host "`nOnboard preflight:"
   Invoke-Onboard "plan" ((Get-CommonArgs) + @("--action", $Action))
+  Assert-GlobalAgentsOpen
+  Approve-DetectedHostSync
   Test-McpScope
   Write-Host ""
   Write-Colored "Preflight check" Cyan

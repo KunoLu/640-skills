@@ -16,9 +16,10 @@ _MIGRATION_WRITERS = (
     *_CLEANUP_WRITERS, *_UPGRADE_ENGINE, "sbtd_deployment.py", "sbtd_migration_verify.py",
     "sbtd_cleanup_upgrade.py", "sbtd_deployment_smoke.py",
 )
+_GLOBAL_AGENTS_WRITERS = (*_FILE_WRITERS, "sbtd_global_agents.py")
 _UPGRADE_WRITERS = (*_RETIREMENT_WRITERS, *_UPGRADE_ENGINE, "sbtd_upgrade_cli.py")
 _WORKFLOW_VALIDATORS = {
-    "setup": _CLEANUP_WRITERS,
+    "setup": (*_CLEANUP_WRITERS, "sbtd_global_agents.py"),
     "cleanup-legacy": _CLEANUP_WRITERS,
     "migration": _MIGRATION_WRITERS,
     "upgrade": _UPGRADE_WRITERS,
@@ -65,11 +66,24 @@ def _has_write_contract(script: Path, name: str = "INSTALLER_WRITE_CONTRACT", ve
 
 def _check_omp_contract(script: Path, writer: Path) -> bool:
     return script.parent == writer.parent and all(
-        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 6) for component in (script, writer)
-    ) and all(_has_write_contract(script.with_name(name)) for name in _FILE_WRITERS)
+        _has_write_contract(component, "INSTALLER_OMP_WRITE_CONTRACT", 7) for component in (script, writer)
+    ) and all(_has_write_contract(script.with_name(name)) for name in _GLOBAL_AGENTS_WRITERS)
 
 
 def main() -> int:
+    if len(sys.argv) == 1:
+        script = Path(__file__).resolve().parent / "sbtd-workflow-onboard/scripts/onboard.py"
+        try:
+            ready = _check_omp_contract(script, script.with_name("sbtd_installer_omp.py")) and all(
+                _has_write_contract(script.with_name(name)) for name in (script.name, *_WORKFLOW_VALIDATORS["setup"])
+            )
+        except (OSError, RuntimeError, SyntaxError, ValueError):
+            ready = False
+        if not ready:
+            print("The bundled Onboard does not provide the current installer write contracts.", file=sys.stderr)
+            return 1
+        print("Bundled Onboard installer write contracts verified.")
+        return 0
     source, mode, *options = sys.argv[1:]
     if "--" in options:
         options = options[:options.index("--")]
@@ -84,6 +98,14 @@ def main() -> int:
         except (OSError, RuntimeError, SyntaxError, ValueError):
             pass
         print("The selected Onboard does not provide the current OMP MCP installer write contract.", file=sys.stderr)
+        return 1
+    if mode == "rollback-global-agents":
+        try:
+            if _check_omp_contract(script, script.with_name("sbtd_installer_omp.py")):
+                return 0
+        except (OSError, RuntimeError, SyntaxError, ValueError):
+            pass
+        print("The selected Onboard does not provide the current global rules rollback contract.", file=sys.stderr)
         return 1
     validators = _WORKFLOW_VALIDATORS.get(mode, ())
     if mode == "migration" and _selected_phase(options) == "reconcile":

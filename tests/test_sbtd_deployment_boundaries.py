@@ -129,6 +129,7 @@ def _signed_followup(base):
         result, code = apply_cleanup_legacy(retirement_path, confirm_cleanup=retirement["plan_id"], environ=environment)
         if code != 0:
             raise AssertionError(result)
+        (Path(environment["HOME"]) / ".omp" / "agent").mkdir(parents=True, mode=0o700, exist_ok=True)
         plan = plan_migration(
             roots, vault, "fixture-custodian", None, tool_versions=runtime_versions(),
             deployment_mode="init", deployment_platform="omp",

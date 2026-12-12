@@ -23,6 +23,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir()
         self.codex_home = self.home / ".codex"
+        self.codex_home.mkdir()
         self.project_one = self.root / "project-one"
         self.project_two = self.root / "project-two"
         self.project_one.mkdir()
@@ -46,6 +47,11 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             (str(bin_dir), self.env.get("PATH", "/usr/bin:/bin"))
         )
         return target
+
+    def assert_home_has_only_empty_native_root(self) -> None:
+        self.assertEqual(list(self.home.iterdir()), [self.codex_home])
+        self.assertEqual(list(self.codex_home.iterdir()), [])
+        self.assertFalse((self.home / ".sbtd-global-agents").exists())
 
     def run_onboard(
         self, *args: str, timeout: int = 120
@@ -332,21 +338,41 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
 
         self.assertEqual(default.returncode, 0, default.stderr)
         self.assertEqual(overridden.returncode, 0, overridden.stderr)
-        default_operations = json.loads(default.stdout)["operations"]
-        overridden_operations = json.loads(overridden.stdout)["operations"]
-        default_target = next(
-            item["target"]
-            for item in default_operations
-            if item["label"] == "codex global AGENTS.md"
+        default_payload = json.loads(default.stdout)
+        overridden_payload = json.loads(overridden.stdout)
+        default_rules = [
+            item
+            for item in default_payload["operations"]
+            if item["label"] == "global rules codex"
+        ]
+        self.assertEqual(
+            [item["target"] for item in default_rules],
+            [str((self.codex_home / "AGENTS.md").resolve())],
         )
-        overridden_target = next(
-            item["target"]
-            for item in overridden_operations
-            if item["label"] == "codex global AGENTS.md"
+        override_rules = [
+            item
+            for item in overridden_payload["operations"]
+            if item["label"].startswith("global rules ")
+        ]
+        self.assertEqual(
+            [(item["label"], item["target"]) for item in override_rules],
+            [("global rules explicit", str(override_path.resolve()))],
         )
-
-        self.assertEqual(default_target, str((self.codex_home / "AGENTS.md").resolve()))
-        self.assertEqual(overridden_target, str(override_path.resolve()))
+        selected = next(
+            row
+            for row in default_payload["globalAgents"]["targets"]
+            if row["platform"] == "codex"
+        )
+        self.assertEqual(selected["path"], str((self.codex_home / "AGENTS.md").resolve()))
+        self.assertEqual(selected["source"], "CODEX_HOME")
+        self.assertEqual(selected["state"], "missing")
+        self.assertEqual(selected["action"], "write")
+        explicit = overridden_payload["globalAgents"]["targets"]
+        self.assertEqual(
+            [(row["platform"], row["path"], row["source"], row["state"], row["action"]) for row in explicit],
+            [("explicit", str(override_path.resolve()), "argument", "missing", "write")],
+        )
+        self.assertFalse(overridden_payload["globalAgents"]["blocked"])
 
     def test_plan_reports_legacy_onboard_target_without_mutating_it(self) -> None:
         global_skills = self.root / "global-skills"
@@ -392,6 +418,8 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertTrue((self.project_two / ".gitignore").is_file())
         self.assertFalse((self.codex_home / "AGENTS.md").exists())
         self.assertFalse((self.codex_home / "skills").exists())
+        self.assertFalse((self.home / ".sbtd-global-agents").exists())
+        self.assertNotIn("globalAgents", completed.stdout)
 
     def test_init_projects_appends_only_missing_gitignore_lines(self) -> None:
         gitignore = self.project_one / ".gitignore"
@@ -1096,7 +1124,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                 {path.name for path in project.iterdir()}, {"AGENTS.md", ".gitignore"}
             )
         self.assertFalse(log.exists())
-        self.assertEqual(list(self.home.iterdir()), [])
+        self.assert_home_has_only_empty_native_root()
 
     def test_legacy_state_blocks_batch_before_any_project_write(self) -> None:
         legacy = self.project_two / ".trellis" / "tasks" / "historical.json"
@@ -1115,7 +1143,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             self.assertFalse((project / "AGENTS.md").exists())
             self.assertFalse((project / ".gitignore").exists())
         self.assertEqual(legacy.read_bytes(), before)
-        self.assertEqual(list(self.home.iterdir()), [])
+        self.assert_home_has_only_empty_native_root()
 
     def test_explicit_bootstrap_reports_recorded_status_without_changing_it(
         self,
@@ -1183,7 +1211,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
                 )
                 self.assertEqual(report["status"], "success")
                 self.assertEqual(list(self.project_one.iterdir()), [])
-                self.assertEqual(list(self.home.iterdir()), [])
+                self.assert_home_has_only_empty_native_root()
 
     def test_plan_and_ordinary_reset_use_the_selected_project_alias(self) -> None:
         linked_project = self.root / "project-link"
@@ -1649,40 +1677,161 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--json",
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        labels = [item["label"] for item in json.loads(completed.stdout)["operations"]]
-        self.assertIn("codex global AGENTS.md", labels)
-        self.assertNotIn("omp global AGENTS.md", labels)
+        payload = json.loads(completed.stdout)
+        labels = [item["label"] for item in payload["operations"]]
+        self.assertIn("global rules codex", labels)
+        self.assertNotIn("global rules oh-my-pi", labels)
+        self.assertNotIn("oh-my-pi", [row["platform"] for row in payload["globalAgents"]["targets"]])
 
-    def test_plan_includes_omp_global_agents_when_omp_root_exists(self) -> None:
+    def test_plan_previews_existing_omp_roots_without_cross_host_writes(self) -> None:
+        agent = self.home / ".omp" / "agent"
+        agent.mkdir(parents=True)
+        rules = agent / "AGENTS.md"
+        template = (
+            ROOT / "sbtd-workflow-onboard" / "templates" / "agents" / "AGENTS.global.md"
+        ).read_bytes()
+        cases = (
+            ("missing", None, "missing", "needs-sync", False),
+            ("custom", b"custom omp rules\n", "custom", "needs-sync", False),
+            ("identical", template, "identical", "skipped-already-valid", False),
+        )
+        for name, content, state, action, written in cases:
+            with self.subTest(name=name):
+                if content is None:
+                    rules.unlink(missing_ok=True)
+                else:
+                    rules.write_bytes(content)
+                completed = self.run_onboard(
+                    "plan", "--projects-root", str(self.project_one), "--json",
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                payload = json.loads(completed.stdout)
+                row = next(
+                    item for item in payload["globalAgents"]["targets"]
+                    if item["platform"] == "oh-my-pi"
+                )
+                self.assertEqual(row["path"], str(rules.resolve()))
+                self.assertEqual(row["source"], "default")
+                self.assertEqual(row["state"], state)
+                self.assertEqual(row["action"], action)
+                labels = [
+                    item["label"] for item in payload["operations"]
+                    if item["target"] == str(rules.resolve())
+                ]
+                self.assertEqual(labels, ["global rules oh-my-pi"] if written else [])
+
+        synthetic = b"synthetic-known-template\n"
+        import hashlib
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import onboard
+        import sbtd_global_agents
+
+        digest = hashlib.sha256(synthetic).hexdigest()
+        rules.write_bytes(synthetic)
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(
+            sbtd_global_agents, "KNOWN_RULES", frozenset({digest}),
+        ):
+            plan = sbtd_global_agents.discover(
+                template, platform="codex", home=self.home, environ=os.environ,
+            )
+            ops = onboard.build_operations(
+                "init",
+                SimpleNamespace(
+                    projects_root=str(self.project_one),
+                    skip_project_agents=True,
+                    global_agents_path=None,
+                    global_skills_dir=str(self.root / "unused-skills"),
+                    platform="codex",
+                    sync_detected_hosts=False,
+                ),
+                rules_plan=plan,
+            )
+        known = next(item for item in plan.targets if item.platform == "oh-my-pi")
+        self.assertEqual(known.state, "known-template")
+        self.assertEqual(known.action, "write")
+        self.assertEqual(known.path.resolve(), rules.resolve())
+        self.assertEqual(
+            [op.label for op in ops if op.target.resolve() == rules.resolve()],
+            ["global rules oh-my-pi"],
+        )
+        override = self.home / "explicit-agent"
+        override.mkdir()
+        (override / "AGENTS.md").write_bytes(b"override custom\n")
+        self.env["PI_CODING_AGENT_DIR"] = str(override)
+        try:
+            completed = self.run_onboard(
+                "plan", "--projects-root", str(self.project_one), "--json",
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads(completed.stdout)
+            row = next(
+                item for item in payload["globalAgents"]["targets"]
+                if item["platform"] == "oh-my-pi"
+            )
+            self.assertEqual(row["path"], str((override / "AGENTS.md").resolve()))
+            self.assertEqual(row["source"], "PI_CODING_AGENT_DIR")
+            self.assertEqual(row["action"], "needs-sync")
+            self.assertNotIn(
+                str(rules.resolve()),
+                [item["target"] for item in payload["operations"]],
+            )
+        finally:
+            self.env.pop("PI_CODING_AGENT_DIR", None)
+
+        profile = self.home / ".omp" / "profiles" / "work" / "agent"
+        profile.mkdir(parents=True)
+        (profile / "AGENTS.md").write_bytes(b"profile custom\n")
+        self.env["OMP_PROFILE"] = "work"
+        try:
+            completed = self.run_onboard(
+                "plan", "--projects-root", str(self.project_one), "--json",
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads(completed.stdout)
+            row = next(
+                item for item in payload["globalAgents"]["targets"]
+                if item["platform"] == "oh-my-pi"
+            )
+            self.assertEqual(row["path"], str((profile / "AGENTS.md").resolve()))
+            self.assertEqual(row["source"], "OMP_PROFILE")
+            self.assertEqual(row["state"], "custom")
+            self.assertEqual(row["action"], "needs-sync")
+            self.assertFalse(any(
+                item["label"] == "global rules oh-my-pi" for item in payload["operations"]
+            ))
+        finally:
+            self.env.pop("OMP_PROFILE", None)
+
+    def test_explicit_global_agents_path_does_not_discover_other_hosts(self) -> None:
         omp_root = self.home / ".omp"
-        omp_root.mkdir()
+        (omp_root / "agent").mkdir(parents=True)
+        (omp_root / "agent" / "AGENTS.md").write_bytes(b"custom omp rules\n")
+        override = self.root / "custom-global-AGENTS.md"
         completed = self.run_onboard(
             "plan",
             "--projects-root",
             str(self.project_one),
             "--global-agents-path",
-            str(self.root / "custom-global-AGENTS.md"),
+            str(override),
             "--json",
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        operations = json.loads(completed.stdout)["operations"]
-        omp_op = next(
-            item for item in operations if item["label"] == "omp global AGENTS.md"
+        payload = json.loads(completed.stdout)
+        rule_ops = [
+            item for item in payload["operations"] if item["label"].startswith("global rules ")
+        ]
+        self.assertEqual(
+            [(item["label"], item["target"]) for item in rule_ops],
+            [("global rules explicit", str(override.resolve()))],
         )
         self.assertEqual(
-            omp_op["target"],
-            str((omp_root / "agent" / "AGENTS.md").resolve()),
-        )
-        self.assertTrue(
-            any(
-                item["label"] == "codex global AGENTS.md"
-                and item["target"]
-                == str((self.root / "custom-global-AGENTS.md").resolve())
-                for item in operations
-            )
+            [row["platform"] for row in payload["globalAgents"]["targets"]],
+            ["explicit"],
         )
 
-    def test_plan_dedupes_omp_op_when_global_agents_path_is_omp_target(self) -> None:
+    def test_explicit_path_matching_omp_target_is_one_exclusive_operation(self) -> None:
         omp_agents = self.home / ".omp" / "agent" / "AGENTS.md"
         omp_agents.parent.mkdir(parents=True)
         completed = self.run_onboard(
@@ -1696,38 +1845,35 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         operations = json.loads(completed.stdout)["operations"]
         labels = [item["label"] for item in operations]
-        self.assertIn("codex global AGENTS.md", labels)
-        self.assertNotIn("omp global AGENTS.md", labels)
+        self.assertIn("global rules explicit", labels)
+        self.assertNotIn("global rules codex", labels)
+        self.assertNotIn("global rules oh-my-pi", labels)
         self.assertEqual(
-            sum(
-                1 for item in operations if item["target"] == str(omp_agents.resolve())
-            ),
+            sum(1 for item in operations if item["target"] == str(omp_agents.resolve())),
             1,
         )
 
     @unittest.skipUnless(os.name == "posix", "POSIX file symlink")
-    def test_setup_updates_both_entries_when_codex_rules_link_to_other_rules(self):
-        skills = self.root / "skills"
-        self._seed_required_external_skills(skills)
+    def test_setup_refuses_symlink_global_rules_without_writing(self):
         mirror = self.home / ".omp/agent/AGENTS.md"
         mirror.parent.mkdir(parents=True)
+        mirror.write_bytes(b"previous rules\n")
+        project_rules = self.project_one / "AGENTS.md"
+        project_rules.write_bytes(b"previous project rules\n")
         codex = self.codex_home / "AGENTS.md"
-        codex.parent.mkdir()
-        for mode, other, template in (
-            ("init", mirror, "AGENTS.global.md"),
-            ("reset", self.project_one / "AGENTS.md", "AGENTS.project.md"),
-        ):
+        codex.symlink_to(mirror)
+        for mode in ("init", "reset"):
             with self.subTest(mode=mode):
-                other.write_bytes(b"previous rules\n")
-                codex.unlink(missing_ok=True)
-                codex.symlink_to(other)
-                result = self.run_onboard(mode, "--projects-root", str(self.project_one),
-                                          "--global-skills-dir", str(skills), "--yes", "--json")
-                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-                templates = ONBOARD.parents[1] / "templates/agents"
-                self.assertFalse(codex.is_symlink())
-                self.assertEqual(codex.read_bytes(), (templates / "AGENTS.global.md").read_bytes())
-                self.assertEqual(other.read_bytes(), (templates / template).read_bytes())
+                result = self.run_onboard(
+                    mode, "--projects-root", str(self.project_one), "--yes", "--json",
+                )
+                self.assertEqual(result.returncode, 2, result.stderr or result.stdout)
+                payload = json.loads(result.stdout)
+                self.assertTrue(payload["globalAgents"]["blocked"])
+                self.assertTrue(codex.is_symlink())
+                self.assertEqual(mirror.read_bytes(), b"previous rules\n")
+                self.assertEqual(project_rules.read_bytes(), b"previous project rules\n")
+                self.assertFalse((self.home / ".sbtd-global-agents").exists())
 
     def test_init_same_global_agents_path_as_omp_target_overwrites_once(self) -> None:
         global_skills = self.root / "global-skills"
@@ -1748,16 +1894,18 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--global-agents-path",
             str(omp_agents),
             "--yes",
+            "--json",
         )
 
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        payload = json.loads(completed.stdout)
         self.assertEqual(omp_agents.read_text(encoding="utf-8"), template)
-        backups = [
-            path
-            for path in omp_agents.parent.iterdir()
-            if path.name.startswith("AGENTS.md.") and path != omp_agents
-        ]
-        self.assertEqual(len(backups), 1)
+        self.assertEqual(list(omp_agents.parent.glob("AGENTS.md.*")), [])
+        receipt = Path(payload["globalAgentsReceipt"])
+        self.assertTrue(receipt.is_relative_to(self.home / ".sbtd-global-agents"))
+        originals = list(receipt.parent.glob("*.original"))
+        self.assertEqual(len(originals), 1)
+        self.assertEqual(originals[0].read_text(encoding="utf-8"), "stale omp agents\n")
 
     def test_init_dedupes_project_agents_when_root_is_omp_agent_dir(self) -> None:
         global_skills = self.root / "global-skills"
@@ -1766,8 +1914,9 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         project_root = omp_root / "agent"
         project_root.mkdir(parents=True)
         omp_agents = project_root / "AGENTS.md"
-        omp_agents.write_text("stale omp agents\n", encoding="utf-8")
-        template = (
+        stale = "stale omp agents\n"
+        omp_agents.write_text(stale, encoding="utf-8")
+        global_template = (
             ROOT / "sbtd-workflow-onboard" / "templates" / "agents" / "AGENTS.global.md"
         ).read_text(encoding="utf-8")
 
@@ -1778,15 +1927,32 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--json",
         )
         self.assertEqual(planned.returncode, 0, planned.stderr)
-        operations = json.loads(planned.stdout)["operations"]
+        payload = json.loads(planned.stdout)
+        operations = payload["operations"]
         matching = [
             item
             for item in operations
-            if item["kind"] == "file"
-            and Path(item["target"]).resolve() == omp_agents.resolve()
+            if Path(item["target"]).resolve() == omp_agents.resolve()
         ]
-        self.assertEqual(len(matching), 1)
-        self.assertEqual(matching[0]["label"], "omp global AGENTS.md")
+        # Custom rules on the unselected host are not a write, so the
+        # colliding project AGENTS.md is omitted rather than applied.
+        self.assertEqual(matching, [])
+        omp_row = next(
+            row
+            for row in payload["globalAgents"]["targets"]
+            if row["platform"] == "oh-my-pi"
+        )
+        self.assertEqual(omp_row["path"], str(omp_agents.resolve()))
+        self.assertEqual(omp_row["state"], "custom")
+        self.assertEqual(omp_row["action"], "needs-sync")
+        self.assertEqual(
+            [
+                item["target"]
+                for item in operations
+                if item["label"] == "global rules codex"
+            ],
+            [str((self.codex_home / "AGENTS.md").resolve())],
+        )
 
         completed = self.run_onboard(
             "init",
@@ -1797,16 +1963,21 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--yes",
         )
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
-        self.assertEqual(omp_agents.read_text(encoding="utf-8"), template)
-        backups = [
-            path
-            for path in project_root.iterdir()
-            if path.name.startswith("AGENTS.md.") and path != omp_agents
-        ]
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_text(encoding="utf-8"), "stale omp agents\n")
+        self.assertEqual(omp_agents.read_text(encoding="utf-8"), stale)
+        self.assertEqual(
+            [
+                path.name
+                for path in project_root.iterdir()
+                if path.name.startswith("AGENTS.md.")
+            ],
+            [],
+        )
+        self.assertEqual(
+            (self.codex_home / "AGENTS.md").read_text(encoding="utf-8"),
+            global_template,
+        )
 
-    def test_init_overwrites_existing_omp_global_agents(self) -> None:
+    def test_init_explicit_path_does_not_overwrite_other_omp_rules(self) -> None:
         global_skills = self.root / "global-skills"
         self._seed_required_external_skills(global_skills)
         omp_agents = self.home / ".omp" / "agent" / "AGENTS.md"
@@ -1828,7 +1999,8 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         )
 
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
-        self.assertEqual(omp_agents.read_text(encoding="utf-8"), template)
+        self.assertEqual(omp_agents.read_text(encoding="utf-8"), "stale omp agents\n")
+        self.assertEqual(list(omp_agents.parent.glob("AGENTS.md.*")), [])
         self.assertEqual(
             (self.root / "global-AGENTS.md").read_text(encoding="utf-8"),
             template,
@@ -1842,9 +2014,15 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             "--projects-root",
             str(self.project_one),
             "--yes",
+            "--json",
         )
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        payload = json.loads(completed.stdout)
+        self.assertNotIn("globalAgents", payload)
+        self.assertNotIn("globalAgentsReceipt", payload)
         self.assertFalse((omp_root / "agent" / "AGENTS.md").exists())
+        self.assertFalse((self.home / ".sbtd-global-agents").exists())
+        self.assertFalse((self.codex_home / "AGENTS.md").exists())
 
     def test_check_json_reports_omp_paths(self) -> None:
         absent = self.run_onboard("check", "--json")
@@ -1854,7 +2032,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertIsNone(absent_paths["ompGlobalAgents"])
 
         omp_root = self.home / ".omp"
-        omp_root.mkdir()
+        (omp_root / "agent").mkdir(parents=True)
         present = self.run_onboard("check", "--json")
         self.assertEqual(present.returncode, 0, present.stderr)
         present_paths = json.loads(present.stdout)["paths"]
@@ -1862,6 +2040,21 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertEqual(
             present_paths["ompGlobalAgents"],
             str((omp_root / "agent" / "AGENTS.md").resolve()),
+        )
+
+        explicit = self.run_onboard(
+            "check",
+            "--global-agents-path",
+            str(self.root / "only-rules.md"),
+            "--json",
+        )
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        explicit_paths = json.loads(explicit.stdout)["paths"]
+        self.assertIsNone(explicit_paths["ompRoot"])
+        self.assertIsNone(explicit_paths["ompGlobalAgents"])
+        self.assertEqual(
+            [row["platform"] for row in json.loads(explicit.stdout)["globalAgents"]["targets"]],
+            ["explicit"],
         )
 
 

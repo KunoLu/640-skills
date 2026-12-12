@@ -95,8 +95,11 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             ' "$@"
             }
 
+            if [ "$1" = "-B" ]; then
+              shift
+            fi
             if [ "$1" = "-" ]; then
-              exec "$REAL_PYTHON" "$@"
+              exec "$REAL_PYTHON" -B "$@"
             fi
             case "$1:$2:$3:$4" in
               -IB:-X:utf8:*sbtd_installer_omp.py) exec "$REAL_PYTHON" "$@" ;;
@@ -186,12 +189,26 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 if [ "${FAKE_RESET_REAL_PLAN:-}" = "1" ]; then
                   exec "$REAL_PYTHON" -B "$@"
                 fi
-                printf 'plan\n'
+                json=false
+                for arg in "$@"; do
+                  [ "$arg" = "--json" ] && json=true
+                done
+                if [ "$json" = true ]; then
+                  if [ -f "$FAKE_STATE_DIR/global-agents-blocked" ]; then
+                    printf '%s\n' '{"globalAgents":{"blocked":true,"targets":[{"platform":"codex","path":"/missing","source":"default","state":"missing","action":"blocked"}],"warnings":["Initialize the selected host native root."]}}'
+                  elif [ -f "$FAKE_STATE_DIR/global-agents-needs-sync" ]; then
+                    printf '%s\n' '{"globalAgents":{"blocked":false,"targets":[{"platform":"claude","path":"/other","source":"default","state":"custom","action":"needs-sync"}],"warnings":[]}}'
+                  else
+                    printf '%s\n' '{"globalAgents":{"blocked":false,"targets":[{"platform":"codex","path":"/rules","source":"default","state":"same","action":"skip"}],"warnings":[]}}'
+                  fi
+                else
+                  printf 'plan\n'
+                fi
                 ;;
               init|reset|init-projects)
                 printf '%s complete\n' "$mode"
                 ;;
-              migration|recovery|cleanup-legacy|upgrade)
+              migration|recovery|cleanup-legacy|upgrade|rollback-global-agents)
                 printf '{"mode":"%s","status":"forwarded"}\n' "$mode"
                 if [ -n "${FAKE_FORWARD_RC:-}" ]; then
                   exit "$FAKE_FORWARD_RC"
@@ -251,6 +268,36 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             SOURCE_ROOT, self.root / "selected-source", ignore=shutil.ignore_patterns("__pycache__"),
         )
 
+    def selected_native_root(self, environment: dict[str, str], platform: str) -> Path:
+        """Directory scheme A requires before any global write."""
+        home = Path(environment["HOME"])
+        platform = {"omp": "oh-my-pi", "agy": "antigravity"}.get(platform, platform)
+        if platform == "oh-my-pi":
+            config_name = environment.get("PI_CONFIG_DIR") or ".omp"
+            config_root = Path(os.path.normpath(f"{home}/{config_name}"))
+            profile = (environment.get("OMP_PROFILE") or environment.get("PI_PROFILE") or "").strip()
+            if profile:
+                return config_root / "profiles" / profile / "agent"
+            override = environment.get("PI_CODING_AGENT_DIR", "")
+            default_agent = config_root / "agent"
+            if not override or override == str(default_agent):
+                return default_agent
+            return Path(os.path.abspath(override))
+        if platform == "antigravity":
+            return home / ".gemini" / "config"
+        variable, directory = {
+            "codex": ("CODEX_HOME", ".codex"),
+            "claude": ("CLAUDE_CONFIG_DIR", ".claude"),
+            "kimi": ("KIMI_CODE_HOME", ".kimi-code"),
+        }[platform]
+        raw = environment.get(variable)
+        return Path(raw) if raw else home / directory
+
+    def ensure_selected_native_root(self, environment: dict[str, str], platform: str) -> Path:
+        root = self.selected_native_root(environment, platform)
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
     def make_source_without_menu_preflight(self) -> Path:
         source = self.copy_onboard_source()
         with (source / "scripts/onboard.py").open("a", encoding="utf-8") as script:
@@ -272,7 +319,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         global_agents_path: Path | None = None,
         rootless: bool = False,
         skip_project_agents: bool = True,
+        ensure_native_root: bool = True,
     ) -> subprocess.CompletedProcess[str]:
+        if ensure_native_root and not projects_only:
+            self.ensure_selected_native_root(self.env, platform)
         if projects_only:
             project_args = ("--init-projects", str(self.project_root))
         elif rootless:
@@ -1023,7 +1073,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 completed = run(action=action, global_skills_dir=skills, no_mcp=False, user_input="1\n")
                 self.assertNotEqual(completed.returncode, 0, completed.stdout)
                 self.assertIn("legacy Skill identity conflict: expected diagnose, found user-owned", completed.stderr)
-                self.assertEqual(self.modes(), ["check-agent-cli", "check-projects"])
+                self.assertEqual(self.modes(), ["check-agent-cli", "check-projects", "plan"])
                 self.assertFalse((self.state_dir / "agent").exists())
                 self.assertFalse((self.state_dir / "npm").exists())
                 self.assertNotIn("mcp add", completed.stdout)
@@ -1041,16 +1091,18 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
 
     def assert_retired_skill_overlap_before_optional_writes(self, run) -> None:
         skills = self.root / "skills"
-        rules = skills / "caveman" / "AGENTS.md"
-        completed = run(
-            rootless=True, no_mcp=False, user_input="1\n",
-            global_skills_dir=skills, global_agents_path=rules,
-        )
+        # Select a project inside the retired Skill, not a global rules
+        # destination that the rules/Skills disjointness check rejects first.
+        self.project_root = skills / "caveman"
+        self.project_root.mkdir(parents=True)
+        completed = run(no_mcp=False, user_input="1\n", global_skills_dir=skills)
         self.assertNotEqual(completed.returncode, 0, completed.stdout)
         self.assertIn("overlaps a retired Skill", completed.stderr)
-        self.assertEqual(self.modes(), ["check-agent-cli"])
-        self.assertFalse(skills.exists())
+        self.assertEqual(self.modes(), ["check-agent-cli", "check-projects", "plan"])
+        self.assertNotIn("init", self.modes())
+        self.assertEqual(list(skills.rglob("*")), [self.project_root])
         self.assertFalse((self.state_dir / "agent").exists())
+        self.assertNotIn("mcp add", completed.stdout)
 
     def test_bash_retired_skill_overlap_precedes_cli_or_mcp_writes(self) -> None:
         self.assert_retired_skill_overlap_before_optional_writes(self.run_installer)
@@ -1132,6 +1184,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         home = self.root / "global-only-home"
         home.mkdir()
         environment = {**self.env, "HOME": str(home), "USERPROFILE": str(home)}
+        self.ensure_selected_native_root(environment, "codex")
         completed = subprocess.run(
             [
                 "/bin/bash", str(INSTALL_SH),
@@ -1250,6 +1303,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             f"{self.project_root.resolve()},{self.project_root_two.resolve()}"
         )
 
+        self.ensure_selected_native_root(self.env, "codex")
         completed = subprocess.run(
             (
                 "/bin/bash",
@@ -1296,7 +1350,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertNotIn("--project-skills-dir", completed.stdout)
         self.assertNotIn("--trellis", completed.stdout)
         self.assertIn(
-            "Skip the installer's generic MCP menu. Not forwarded to Onboard.",
+            "Skip the generic MCP menu. Not forwarded to Onboard.",
             completed.stdout,
         )
         self.assertNotIn("graft", completed.stdout.lower())
@@ -1478,6 +1532,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
     def scaffold_conflict_environment(self) -> dict[str, str]:
         home = self.root / "preflight-home"
         home.mkdir()
+        (home / ".codex").mkdir()
         external = self.root / "preserved-ignore"
         external.write_text("preserve\n", encoding="utf-8")
         (self.project_root / ".gitignore").symlink_to(external)
@@ -1503,7 +1558,8 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 self.bin_dir / name,
                 """
                 #!/bin/sh
-                if [ "$1" = "-" ]; then exec "$REAL_PYTHON" "$@"; fi
+                if [ "$1" = "-B" ]; then shift; fi
+                if [ "$1" = "-" ]; then exec "$REAL_PYTHON" -B "$@"; fi
                 if [ "$1" = "-IB" ] || [ "$1" = "-ESB" ]; then
                   exec "$REAL_PYTHON" "$@"
                 fi
@@ -1630,13 +1686,17 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                     (self.root / "preserved-ignore").read_text(), "preserve\n"
                 )
 
-    def reset_overlap_fixture(self, environment: dict[str, str]) -> tuple[Path, Path]:
+    def reset_overlap_fixture(self, environment: dict[str, str]) -> tuple[Path, Path, Path]:
         home = self.root.resolve() / "reset-home"
         home.mkdir()
         skills = self.root.resolve() / "selected-skills"
         config = skills / "diagnosing-bugs" / "private-domain" / "config.toml"
         config.parent.mkdir(parents=True)
         config.write_bytes(b'keep = "fixture"\n')
+        # Codex rules file lives in the skills tree. An explicit path keeps it
+        # out of the plan so the retirement overlap still runs.
+        rules = home / "explicit-rules" / "AGENTS.md"
+        rules.parent.mkdir()
         for name in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR"):
             environment.pop(name, None)
         environment.update(
@@ -1645,7 +1705,7 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         )
         for state in ("external-missing", "playwright-applicable"):
             (self.state_dir / state).touch()
-        return skills, config
+        return skills, config, rules
 
     def assert_reset_overlap_blocked(
         self, completed: subprocess.CompletedProcess[str], config: Path,
@@ -1657,15 +1717,18 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         self.assertFalse((self.project_root / ".gitignore").exists())
 
     def test_bash_reset_checks_overlap_before_repairs(self) -> None:
-        skills, config = self.reset_overlap_fixture(self.env)
-        completed = self.run_installer(action="reset", global_skills_dir=skills)
+        skills, config, rules = self.reset_overlap_fixture(self.env)
+        completed = self.run_installer(
+            action="reset", global_skills_dir=skills, global_agents_path=rules,
+        )
         self.assert_reset_overlap_blocked(completed, config)
 
     def test_powershell_reset_checks_overlap_before_repairs(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
-        skills, config = self.reset_overlap_fixture(environment)
+        skills, config, rules = self.reset_overlap_fixture(environment)
         completed = self.run_powershell_installer(
             runtime, environment, action="reset", global_skills_dir=skills,
+            global_agents_path=rules,
         )
         self.assert_reset_overlap_blocked(completed, config)
 
@@ -1717,6 +1780,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
         domain.mkdir(parents=True)
         config = domain / ".claude.json"
         environment["CLAUDE_CONFIG_DIR"] = str(domain)
+        # Explicit rules file replaces the native CLAUDE.md target. That file
+        # sits inside the skill tree; leaving it in the plan blocks before MCP scope.
+        rules = Path(environment["HOME"]) / "explicit-rules" / "AGENTS.md"
+        rules.parent.mkdir(parents=True, exist_ok=True)
         marker = self.root / "claude-mcp-write"
         environment["CLAUDE_MCP_LOG"] = str(marker)
         self.write_executable(
@@ -1727,8 +1794,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             (self.state_dir / state).touch()
         for action in ("init", "reset"):
             with self.subTest(action=action):
-                result = run(action=action, platform="claude", global_skills_dir=skills,
-                             no_mcp=False, user_input="1\n")
+                result = run(
+                    action=action, platform="claude", global_skills_dir=skills,
+                    global_agents_path=rules, no_mcp=False, user_input="1\n",
+                )
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(repr(str(config)), result.stdout + result.stderr)
                 self.assertIn("overlaps installation", result.stdout + result.stderr)
@@ -1736,7 +1805,10 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
                 self.assertFalse(config.exists())
 
         (domain.parent / "SKILL.md").write_bytes(b"---\nname: diagnosing-bugs\n---\n")
-        result = run(platform="claude", global_skills_dir=skills, no_mcp=False, user_input="1\n")
+        result = run(
+            platform="claude", global_skills_dir=skills, global_agents_path=rules,
+            no_mcp=False, user_input="1\n",
+        )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         self.assertTrue(marker.is_file())
 
@@ -1750,25 +1822,39 @@ class BashInstallerAgentCliFlowTests(unittest.TestCase):
             environment,
         )
 
+    def _link_directory(self, link: Path, target: Path) -> None:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                check=True, capture_output=True,
+            )
+            return
+        link.symlink_to(target, target_is_directory=True)
+
     def menu_overlap_fixture(
         self, environment: dict[str, str], name: str = "diagnosing-bugs",
     ) -> tuple[Path, Path]:
-        skills = self.root / "menu-skills"
-        home = skills / name / "fixture-home"
-        home.mkdir(parents=True)
-        active = self.root / "selected-omp" / "agent"
-        active.mkdir(parents=True, exist_ok=True)
-        for name in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_FILES"):
-            environment.pop(name, None)
-        # OMP joins PI_CONFIG_DIR under HOME, even when it starts with a drive letter.
+        # The default MCP target resolves into a real Skill directory.
+        # HOME and the authorized rules/vault stay outside that directory.
+        skills = self.root / f"menu-skills-{name}"
+        home = self.root / f"menu-home-{name}"
+        home.mkdir()
+        omp = skills / name / "menu-config"
+        omp.mkdir(parents=True)
+        self._link_directory(home / ".omp", omp)
+        active = self.root / f"selected-omp-{name}" / "agent"
+        active.mkdir(parents=True)
+        for key in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_FILES", "PI_CONFIG_DIR"):
+            environment.pop(key, None)
         environment.update(
-            HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(self.root / "codex"),
-            PI_CONFIG_DIR=os.path.relpath(active.parent, home), PI_CODING_AGENT_DIR=str(active),
-            FAKE_RESET_REAL_PLAN="1",
+            HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / ".codex"),
+            PI_CONFIG_DIR=os.path.relpath(active.parent, home),
+            PI_CODING_AGENT_DIR=str(active), FAKE_RESET_REAL_PLAN="1",
         )
         for state in ("npm", "agent"):
             (self.state_dir / state).touch()
-        return skills, home / ".omp/agent/mcp.json"
+        return skills, home / ".omp" / "agent" / "mcp.json"
 
     def test_reset_menu_does_not_create_absent_codex_config_inside_selected_project(self):
         for state in ("npm", "agent"):
@@ -2120,6 +2206,7 @@ exit $LASTEXITCODE
     @unittest.skipUnless(sys.version_info >= (3, 11), "native tomllib reader")
     def test_codex_init_menu_and_late_checks_accept_tomllib_without_tomlkit(self) -> None:
         marker, config = self.codex_toml_reader_fixture(self.env, "tomllib")
+        self.ensure_selected_native_root(self.env, "codex")
         rootless = [
             "/bin/bash", str(INSTALL_SH), "--platform", "codex", "--source-root", str(SOURCE_ROOT),
             "--action", "init", "--yes", "--no-color",
@@ -2142,6 +2229,7 @@ exit $LASTEXITCODE
 
     def test_rootless_codex_init_menu_accepts_tomlkit_fallback(self) -> None:
         marker, config = self.codex_toml_reader_fixture(self.env, "tomlkit")
+        self.ensure_selected_native_root(self.env, "codex")
         completed = subprocess.run(
             ["/bin/bash", str(INSTALL_SH), "--platform", "codex", "--source-root", str(SOURCE_ROOT),
              "--action", "init", "--yes", "--no-color"],
@@ -2153,6 +2241,7 @@ exit $LASTEXITCODE
 
     def test_rootless_codex_init_without_toml_reader_stops_before_mcp_write(self) -> None:
         marker, config = self.codex_toml_reader_fixture(self.env, "none")
+        self.ensure_selected_native_root(self.env, "codex")
         completed = subprocess.run(
             ["/bin/bash", str(INSTALL_SH), "--platform", "codex", "--source-root", str(SOURCE_ROOT),
              "--action", "init", "--yes", "--no-color"],
@@ -2331,6 +2420,7 @@ exit $LASTEXITCODE
 
     def test_powershell_yes_without_projects_root_is_global_only(self) -> None:
         runtime, environment = self.powershell_fake_onboard_environment()
+        self.ensure_selected_native_root(environment, "codex")
         completed = subprocess.run(
             [
                 runtime, "-NoProfile", "-NonInteractive", "-File", str(INSTALL_PS1),
@@ -2538,7 +2628,10 @@ exit $LASTEXITCODE
         rootless: bool = False,
         skip_project_agents: bool = True,
         platform: str = "codex",
+        ensure_native_root: bool = True,
     ) -> subprocess.CompletedProcess[str]:
+        if ensure_native_root and not projects_only:
+            self.ensure_selected_native_root(environment, platform)
         if projects_only:
             scope = ["-InitProjects", str(self.project_root)]
         elif rootless:
@@ -2852,6 +2945,7 @@ exit $LASTEXITCODE
         *,
         command: bool,
     ) -> subprocess.CompletedProcess[str]:
+        self.ensure_selected_native_root(environment, "codex")
         if command:
             statement = (
                 f"& {self.ps_quote(INSTALL_PS1)} -Platform codex "

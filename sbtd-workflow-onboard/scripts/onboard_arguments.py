@@ -21,6 +21,22 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
+AGENT_PLATFORM_HELP = "Target Agent platform: codex, claude, kimi, oh-my-pi (omp), or antigravity (agy)."
+AGENT_PLATFORM_ALIASES = {
+    "codex": "codex", "claude": "claude", "claude-code": "claude", "claudecode": "claude",
+    "kimi": "kimi", "kimi-code": "kimi", "kimicode": "kimi",
+    "oh-my-pi": "oh-my-pi", "ohmypi": "oh-my-pi", "omp": "oh-my-pi",
+    "antigravity": "antigravity", "agy": "antigravity",
+}
+
+
+def normalize_agent_platform(value: str) -> str:
+    normalized = AGENT_PLATFORM_ALIASES.get(value.strip().lower().replace("_", "-"))
+    if normalized is None:
+        raise argparse.ArgumentTypeError(f"Unsupported Agent platform: {value}. {AGENT_PLATFORM_HELP}")
+    return normalized
+
+
 __all__ = [
     "SingleValueAction",
     "WorkflowArgumentParser",
@@ -29,6 +45,7 @@ __all__ = [
     "add_retirement_options",
     "add_migration_parser",
     "add_recovery_parser",
+    "add_rollback_global_agents_parser",
     "add_upgrade_parser",
     "parse_workflow_args",
     "validate_retirement_args",
@@ -314,7 +331,11 @@ def _add_common_options(
     sub.add_argument(
         "--global-agents-path",
         action=SingleValueAction,
-        help="Override Codex global AGENTS.md path.",
+        help="Exclusive global rules destination; do not discover other hosts' rule targets.",
+    )
+    sub.add_argument(
+        "--sync-detected-hosts", action="store_true",
+        help="Also approve writes to detected hosts' existing configuration roots.",
     )
     sub.add_argument(
         "--global-skills-dir",
@@ -334,7 +355,8 @@ def _add_common_options(
     sub.add_argument(
         "--platform",
         action=SingleValueAction,
-        help="Target Agent platform: codex, claude, kimi, oh-my-pi, or omp.",
+        type=normalize_agent_platform,
+        help=AGENT_PLATFORM_HELP,
     )
     sub.add_argument(
         "--developer",
@@ -647,6 +669,14 @@ def validate_recovery_args(
             parser.error("version 2 cleanup recovery needs its exact migration evidence and both native upgrade inputs")
 
 
+def add_rollback_global_agents_parser(subparsers: Any) -> argparse.ArgumentParser:
+    sub = subparsers.add_parser("rollback-global-agents", allow_abbrev=False)
+    sub.add_argument("--receipt", required=True, action=SingleValueAction)
+    sub.add_argument("--yes", action="store_true")
+    sub.add_argument("--json", action="store_true")
+    return sub
+
+
 def _build_parser() -> tuple[
     argparse.ArgumentParser, dict[str, argparse.ArgumentParser]
 ]:
@@ -674,6 +704,7 @@ def _build_parser() -> tuple[
 
     subs["cleanup-legacy"] = add_cleanup_legacy_parser(subparsers)
     subs["upgrade"] = add_upgrade_parser(subparsers)
+    subs["rollback-global-agents"] = add_rollback_global_agents_parser(subparsers)
 
     return parser, subs
 

@@ -270,14 +270,12 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
             installed = operation.target
             real_catalog = sbtd_deployment._installation_templates
 
-            def older_catalog(roots, *, omp_agents_target=None):
+            def older_catalog(roots, *, platform="codex", omp_agents_target=None):
                 return [
                     dataclasses.replace(op, source=older_source)
                     if op.target == operation.target
                     else op
-                    for op in real_catalog(
-                        roots, omp_agents_target=omp_agents_target
-                    )
+                    for op in real_catalog(roots, platform=platform)
                 ]
 
             # The whole predecessor chain resolves the isolated older copy;
@@ -413,14 +411,12 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
             installed = operation.target
             real_catalog = sbtd_deployment._installation_templates
 
-            def older_catalog(roots, *, omp_agents_target=None):
+            def older_catalog(roots, *, platform="codex", omp_agents_target=None):
                 return [
                     dataclasses.replace(op, source=older_source)
                     if op.target == operation.target
                     else op
-                    for op in real_catalog(
-                        roots, omp_agents_target=omp_agents_target
-                    )
+                    for op in real_catalog(roots, platform=platform)
                 ]
 
             # Predecessor lifecycle only: template catalog AND the canonical

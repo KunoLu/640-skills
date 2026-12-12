@@ -444,6 +444,7 @@ class SuccessorBatchTests(unittest.TestCase):
             home, vault, evidence = (base / name for name in ("home", "vault", "evidence"))
             for path in (home, vault, evidence):
                 path.mkdir(mode=0o700)
+            (home / ".codex").mkdir()
             environment = _apply_environment(home)
             with mock.patch.dict(os.environ, environment):
                 manifest = plan_migration(
@@ -619,6 +620,7 @@ class SuccessorPredecessorVerificationTests(unittest.TestCase):
             home, vault, evidence = (base / name for name in ("home", "vault", "evidence"))
             for path in (home, vault, evidence):
                 path.mkdir(mode=0o700)
+            (home / ".codex").mkdir()
             environment = _apply_environment(home)
             with mock.patch.dict(os.environ, environment):
                 manifest = plan_migration(

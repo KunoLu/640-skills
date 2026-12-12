@@ -329,6 +329,7 @@ class CleanupOnlyDeploymentDriftTests(unittest.TestCase):
             for path in (home, vault, evidence):
                 path.mkdir(mode=0o700)
             environment, asset = _proven_input_environment(home, host_configs, base)
+            (home / ".omp/agent").mkdir(parents=True)
             with mock.patch.dict(os.environ, environment), asset:
                 manifest = plan_migration(
                     [root],

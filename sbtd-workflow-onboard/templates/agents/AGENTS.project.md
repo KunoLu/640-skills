@@ -43,8 +43,8 @@ B 方案：CLEAN 后只提交 `task.md`，仅改 status／completed_at／updated
 - 长期规范 `docs/spec`；lesson 沿用项目入口，默认 `docs/spec/lessons.md`。
 - handoff 仅真实续接有变化才写受保护的 `docs/handoffs/{YYYY_mm_dd}-{task-key}.md`；完整 ID 安全编码，快照不覆盖 task。任务／会话退出独立、会话优先；仅显式恢复对应范围。只提示七日内分支匹配的未完交接。
 - BDD 依项目，默认中文场景＋英文关键词。`project-validation`：MCP 不替 CLI；留原生报告及同 stem 中文汇总，runner current 非归档。mock、旧 SHA、dirty local 不证明当前 full-stack。
-- 源码、LSP、契约优先；空结果不证明无影响。只查授权单仓；启用 DNT，外传不可关则用本地工具。不上传源码、diff、作者信息，不开 LLM/cloud。
-- UI 用现有设计系统、`impeccable`／`shadcn`。视觉验收须查看真实渲染的 PNG 或截图，确认无裁切、断行或越界，不得仅凭源码或 DOM 断言页面正常。
+- 源码、LSP、契约优先；空结果不证明无影响。仅查授权单仓，显式 `/home` 纳管的 Home Repo 除外。启用 DNT 或用本地工具；禁止外传源码、diff、作者信息及 LLM/cloud。
+- UI 用现有设计系统、`impeccable`／`shadcn`。视觉验收须查看真实渲染的 PNG 或截图，确认无裁切、断行或越界，不得仅凭源码或 DOM 验收。
 
 ## 身份、输出和交付
 
@@ -54,4 +54,4 @@ worktree 归属及允许来源缺失均证实后才询问；确认、验路径�
 
 样式不改模式。交付列结论、文件、验证、跳过及风险／恢复限制；任务、报告及共享 lesson 不含凭据、PII、生产数据或私密原件。
 
-一职责一写者，一环境一控制者。旧工具仅作显式迁移输入；用户改动或并发先停写。
+单职责单写者，单环境单控制者。旧工具仅显式迁移；并发或改动先停写。

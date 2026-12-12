@@ -590,6 +590,7 @@ def _run_cli(root: Path, home: Path, extra: list[str] | None = None):
 def _applied_retained_project(base: Path, name: str = "project", *, git_repository: bool = False):
     root = legacy_project(base, name)
     home = _private(base / "home")
+    _private(home / ".codex")
     environment = {
         key: os.environ[key]
         for key in ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "PATHEXT", "TMPDIR", "TMP", "TEMP")
