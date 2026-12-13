@@ -46,6 +46,8 @@ Home 锁 `.sbtd-home/.lock` 覆盖成员和派生写入；设置需要注册表�
 
 `sync --clone-missing` 先处理已登记目标的续接收据。即使 `.git` 已就位，仍须核对收据、目标身份和已发布条目，再凭新批准续接。校验完成后若只剩收据，也可按同样流程完成清理。未知、缺失或有变化的内容均保留，不重新克隆覆盖。Git 返回后，发布前重新验证实际成员路径的 ignore 保护和获批前态。多仓操作中，已成功的前序发布不回滚；不将新发现的变化纳入旧批准。
 
+发现同一物理目标的中断收据时，不能按已有路径纳管，也不能借用别名、另一 Home 或重建软链认领。收据或其暂存异常时保留现场，不以 `.git` 已存在为完成证明。未登记 checkout 按原 `clone` 或 `add --init` 操作重新预览；已登记的补克隆可用 `sync --clone-missing`。仅原 Home、目标、操作与来源一致且现场可验证时，才允许新批准续接。相邻独立 checkout 不因共享远端或父目录而被阻断。
+
 显式 Home `/handoff` 路由调用 Python `write_handoff(home, task, session, content)`。它写 `<home>/.sbtd-home/handoffs/<YYYY_mm_dd>-<task>-<session>.md`；同名时保留全部交接，不静默覆盖。Git Home 验证实际 ignore 且未追踪；普通目录验静态保护并提示尚未初始化 Git。它不是第七个命令，不负责生成会话摘要或替代单仓交接。
 
 ## 验收场景
@@ -79,9 +81,10 @@ Scenario: 共享输入不能披露本机路径
 
 Scenario: 共享 origin 按原值验证
   Given 用户正在维护 team Home
-  When 已有 Git 仓的 origin 带前导空白、控制字符、凭据、本机路径或大写协议名
-  Then CLI 和 team manifest schema 都拒绝原值，不静默裁剪或改写协议
+  When 已有 Git 仓的 origin 使用括号主机、会折叠成 ASCII 的 Unicode 字母，或不符合协议、凭据、端口、路径及空白规则
+  Then CLI 和 team manifest schema 都拒绝原值，不静默裁剪、去括号或规范化后再做校验
   But 合规网络定位符保持原样，personal 仍可使用本机路径和 file:// 来源
+  And 合规的混合大小写 ASCII 主机及带前导零的有效端口原样保存，只在比较远端时规范化
 
 Scenario: 竞争或中断后保留已提交成员
   Given 多个终端持有同一前态的不同计划
@@ -102,11 +105,20 @@ Scenario: 已登记目标的续接收据不因 Git 可识别而跳过
   Then 仅在收据、目标身份和全部条目匹配时完成清理，即使空暂存目录已移除
   But 现场未知、缺失、被改动或在批准后变化时拒绝续接并保留原样
   And 无收据的正常有效 checkout 不被重写
+
+Scenario: 不能用已有路径认领待续接 checkout
+  Given 一个未登记的新 checkout 或一个已登记的补克隆在发布 Git 元数据后中断
+  When 用户按路径、软链、别名或从另一 Home 尝试认领，或修复指向该目标的缺失软链
+  Then 即使文件齐全也拒绝，保留待续接现场和已登记成员
+  And 旧批准不接纳后来出现的收据
+  But 原操作可在现场可验证时凭新批准续接，独立 checkout 仍可正常登记
 ```
 
 追溯：`test_parent_levels_and_linked_checkout`、`test_remote_hints_ambiguity_and_explicit_membership`、`test_separate_git_dir_requires_proof`、`test_team_payload_rejects_local_paths`、`test_team_origin_agrees_with_schema`、`test_concurrent_writers_reject_stale_plan`、`test_interrupted_publication_recovers_views`、`test_interrupted_checkout_is_not_an_enrolled_member`、`test_checkout_publication_never_overwrites_a_concurrent_target`、`test_handoff_privacy_and_concurrency`、`test_portable_paths_and_encoding`。
 
 本轮补充追溯：`test_sync_recovers_post_git_publication_receipts`、`test_personal_origin_keeps_valid_local_paths_and_rejects_raw_controls`。
+
+第三轮追溯：`test_add_refuses_to_claim_interrupted_nested_checkout`、`test_pending_external_checkout_is_not_claimed_by_another_home`、`test_pending_init_invalidates_existing_checkout_approval`、`test_receipt_appearing_during_apply_preserves_claim_and_checkout`、`test_remote_hints_ambiguity_and_explicit_membership`。
 
 ### AC-09 · 写入审批、视图与 Git 零污染
 

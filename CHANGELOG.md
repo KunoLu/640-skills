@@ -17,7 +17,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 ### Fixed
 
 - Make cross-host sync non-interactive under `--yes` unless explicitly enabled, and include missing rules when prompting for sync. Honor Skill directory overrides ahead of the selected platform's default. Reject unsafe paths or unreplayable rule permissions before writing.
-- In the standalone Home Repo core, resume verified interrupted checkouts even after `.git` is in place. Recheck approval and Git ignore protection before publishing clones. Reject invalid origin values without trimming them.
+- In the standalone Home Repo core, resume verified interrupted checkouts even after `.git` is in place. Do not enroll them by path or recreate their links before approved recovery. Recheck approval and Git ignore protection before publishing clones. Validate the original team origin against the manifest schema's locator rules without rewriting it.
 
 ## v2.3.0-rc.1 (Unreleased)
 

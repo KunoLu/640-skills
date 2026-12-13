@@ -43,6 +43,10 @@ SHARED_TEXT = re.compile(r'[^:/\\%~<>`]*')
 LOCAL_MARKDOWN_PATH = re.compile(r'(?<![\w:/.-])(?:file:|[a-z]:[/\\]|\\\\|~[/\\]|/(?=[^\s)>]))', re.IGNORECASE)
 SCP = re.compile(r'([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):([A-Za-z0-9._/-]+)')
 NETWORK_PATH = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
+NETWORK_HOST = re.compile(r'[A-Za-z0-9.-]+')
+DEFAULT_PORT = {'http': 80, 'https': 443, 'ssh': 22, 'git': 9418}
+LEGACY_STAGE = re.compile(r'\.private-checkout-[0-9a-f]{24}-[0-9a-f]{24}')
+PRIVATE_STAGE = re.compile(r'\.private-checkout-(?:(?:for-)?[0-9a-f]{24}-|fresh-)[0-9a-f]{24}')
 REGISTRY_HELP = 'Set SBTD_HOME_REGISTRY to a writable private registry file outside any worktree.'
 
 
@@ -427,22 +431,25 @@ def network_remote(value):
     if scp:
         host, name = scp[2], scp[3]
     else:
-        try:
-            url = urlsplit(value)
-            # Unlike urlsplit, Git's transport allowlist distinguishes scheme case.
-            valid = (url.scheme in ('http', 'https', 'ssh', 'git') and value.startswith(url.scheme + '://')
-                     and url.hostname and re.fullmatch(r'[A-Za-z0-9.-]+', url.hostname)
-                     and not (url.query or url.fragment or '?' in value or '#' in value or url.password)
-                     and (url.username is None or (url.scheme == 'ssh' and TOKEN.fullmatch(url.username)))
-                     and not url.netloc.endswith(':') and (url.port is None or url.port > 0)
-                     and url.path.startswith('/'))
-        except ValueError:
+        scheme, _, address = value.partition('://')
+        authority, slash, name = address.partition('/')
+        if scheme not in DEFAULT_PORT or not slash:
             return None
-        if not valid:
+        username, at, host_port = authority.rpartition('@')
+        if at and (scheme != 'ssh' or not TOKEN.fullmatch(username)):
             return None
-        host, name = url.hostname, url.path[1:]
-        if url.port is not None and url.port != {'http': 80, 'https': 443, 'ssh': 22, 'git': 9418}[url.scheme]:
-            host = f'{host}:{url.port}'
+        host, colon, port = host_port.partition(':')
+        if not NETWORK_HOST.fullmatch(host):
+            return None
+        if colon:
+            significant = port.lstrip('0')
+            if not re.fullmatch(r'[1-9][0-9]{0,4}', significant):
+                return None
+            number = int(significant)
+            if number > 65535:
+                return None
+            if number != DEFAULT_PORT[scheme]:
+                host = f'{host}:{number}'
     if not NETWORK_PATH.fullmatch(name) or any(part in ('.', '..') for part in name.split('/')):
         return None
     return host.lower(), name.removesuffix('.git')
@@ -1058,6 +1065,8 @@ def checkout_target(home, path):
     target = physical(path)
     require(not inside(home.root, target) and not inside(target, home.root / META),
             'A member cannot be Home itself, an ancestor, or Home metadata.')
+    require(not any(PRIVATE_STAGE.fullmatch(part.name) for part in (target, *target.parents)),
+            f'Cannot enroll private checkout staging; preserve {target}.')
     require(entry(target / MANIFEST) is None, 'A Home root cannot be enrolled as a child.')
     return target
 
@@ -1148,8 +1157,20 @@ class PendingCheckout:
     has_staged: bool = True
 
 
-def staging_prefix(home, target):
+def legacy_staging_prefix(home, target):
     return '.private-checkout-' + digest(json_bytes([str(home.root), str(target)]))[:24] + '-'
+
+
+def staging_prefix(target, siblings):
+    # Key the adjacent staging by the target's actual directory entry, not by its Home.
+    name = target.name
+    if target.is_dir() and not any(path.name == name for path in siblings):
+        for path in siblings:
+            info = entry(path)
+            if info and stat.S_ISDIR(info.st_mode) and not reparse(info) and same(path, target):
+                name = path.name
+                break
+    return '.private-checkout-for-' + digest(os.fsencode(name))[:24] + '-'
 
 
 def verify_checkout_staging(home, stage):
@@ -1161,25 +1182,58 @@ def verify_checkout_staging(home, stage):
 
 
 def checkout_receipts(home, target):
-    for stage in target.parent.glob(staging_prefix(home, target) + '*'):
-        directories(stage)
+    try:
+        siblings = list(target.parent.iterdir())
+    except FileNotFoundError:
+        return
+    prefix = staging_prefix(target, siblings)
+    legacy = legacy_staging_prefix(home, target)
+    for stage in siblings:
+        known = stage.name.startswith((prefix, legacy))
+        if not known and not LEGACY_STAGE.fullmatch(stage.name):
+            continue
         journal = stage / 'publication.json'
-        if entry(journal) is not None:
-            yield journal
+        try:
+            raw = file_bytes(journal)
+            if raw is None:
+                # Before the journal is written, a stage cannot have published to the target.
+                require(not known or not target.is_dir() or next(target.iterdir(), None) is None,
+                        'Checkout staging has no publication receipt.')
+                continue
+            if not known:
+                # Older names are opaque across Homes. Inspect only adjacent legacy journals.
+                value = json.loads(raw)
+                job = value.get('job') if isinstance(value, dict) else None
+                if not (isinstance(job, list) and len(job) == 5 and absolute(job[1])
+                        and same(Path(job[1]).parent, target.parent) and same(Path(job[1]), target)):
+                    continue
+                known = True
+            record = json_object(raw, 'checkout publication')
+        except (HomeError, OSError, ValueError, RecursionError) as exc:
+            if known:
+                raise HomeError(f'{exc} Inspect and preserve the checkout and staging: {stage}.') from exc
+            continue
+        yield journal, raw, record
+
+
+def refuse_pending_claim(home, target):
+    receipt = next(checkout_receipts(home, target), None)
+    if receipt is not None:
+        raise HomeError(f'Pending checkout; preserve {receipt[0]}. Retry the original clone, '
+                        'init, or sync --clone-missing operation with a fresh approved plan.')
 
 
 def pending_checkout(home, target, identity, operation, source):
     pending = None
-    for journal in checkout_receipts(home, target):
+    for journal, raw, record in checkout_receipts(home, target):
         stage = journal.parent
         info = stage.stat()
         require(os.name == 'nt' or (info.st_uid == os.geteuid() and not info.st_mode & 0o077),
                 f'Checkout staging is not private: {stage}')
         verify_checkout_staging(home, stage)
-        raw = file_bytes(journal)
-        record = json_object(raw, 'checkout publication')
         require(pending is None and identity is not None and record.keys() == {'schema_version', 'job', 'entries'}
                 and record['job'] == [str(home.root), str(target), list(identity), operation, source]
+                and stage.name.startswith(('.private-checkout-for-', legacy_staging_prefix(home, target)))
                 and isinstance(record['entries'], dict) and '.git' in record['entries'],
                 f'Pending checkout no longer matches this target or operation; preserve {stage}.')
         staged = stage / 'checkout'
@@ -1246,11 +1300,16 @@ class Job:
                 'resume': (str(self.pending.stage), self.pending.receipt, self.pending.published,
                            self.pending.has_staged) if self.pending else None}
 
+    def check_link_receipts(self, home):
+        refuse_pending_claim(home, Path(self.source))
+        refuse_pending_claim(home, self.path)
+
     def apply(self, plan):
         home = plan.home
         if self.operation == 'symlink':
             if self.source is None or not exact_checkout(Path(self.source)):
                 raise HomeError('Symlink target no longer proves Git ownership.')
+            self.check_link_receipts(home)
             with pinned_directory(self.path.parent) as (parent, original):
                 verify_directory(self.path.parent, original)
                 endpoint = self.path.name if parent is not None else self.path
@@ -1268,7 +1327,10 @@ class Job:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with checkout_directory(self.path.parent) as (fd, original):
-            name = staging_prefix(home, self.path) + os.urandom(12).hex()
+            # A missing target is published in one rename and never needs a journal.
+            prefix = (staging_prefix(self.path, list(self.path.parent.iterdir()))
+                      if self.empty_identity is not None else '.private-checkout-fresh-')
+            name = prefix + os.urandom(12).hex()
             stage = self.path.parent / name
             os.mkdir(name if fd is not None else stage, 0o700, dir_fd=fd)
             info = os.stat(name if fd is not None else stage, dir_fd=fd, follow_symlinks=False)
@@ -1348,6 +1410,9 @@ def link_job(home, row, path, *, planned_checkout=False):
     if info is not None:
         require(reparse(info) and same(physical(link), target), f'Unowned or conflicting symlink: {link}')
         return None
+    refuse_pending_claim(home, link)
+    if not planned_checkout:
+        refuse_pending_claim(home, target)
     if planned_checkout or exact_checkout(target):
         return Job('symlink', link, str(target))
     return None
@@ -1357,8 +1422,11 @@ def add_member(home, args, cwd):
     mode = args.mode or home.manifest['default_mode']
     supplied = None if args.init or '://' in args.target or SCP.fullmatch(args.target) else path_from(cwd / args.target)
     present = supplied is not None and entry(supplied) is not None
-    existing = exact_checkout(physical(supplied)) if supplied is not None and present else None
+    existing = None
     if present:
+        target = physical(supplied)
+        refuse_pending_claim(home, target)
+        existing = exact_checkout(target)
         require(existing and not existing.linked, 'Register a proven main checkout, not bare Git metadata or a linked worktree.')
     if args.init:
         token(args.target, 'new repository name')
@@ -1434,8 +1502,8 @@ def sync_jobs(home, clone_missing):
             if clone_missing:
                 remote = row['remote']
                 receipt = next(checkout_receipts(home, target), None)
-                require(receipt is None or remote is not None,
-                        f'Pending checkout has no registered origin; preserve {receipt}.')
+                if receipt is not None:
+                    require(remote is not None, f'Pending checkout has no registered origin; preserve {receipt[0]}.')
                 clone = remote is not None and (receipt is not None or exact_checkout(target) is None)
                 if clone:
                     directories(path)
@@ -1488,6 +1556,11 @@ class Plan:
         for job in self.jobs:
             if job.operation != 'symlink':
                 job.apply(self)
+        if self.witness:
+            refuse_pending_claim(self.home, Path(self.witness[0]))
+        for job in self.jobs:
+            if job.operation == 'symlink':
+                job.check_link_receipts(self.home)
         if self.override:
             self.override.apply(lambda path: prove_ignored_file(self.home, path))
         self.manifest.apply()

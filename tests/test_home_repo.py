@@ -1,5 +1,6 @@
 """AC-07/08/09: exercise the staged Home core against real Git and the filesystem."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -139,7 +140,7 @@ class HomeRepoTests(unittest.TestCase):
         self.apply('setup')
         alt = self.base / 'alt'
         self.apply('setup', '--path', alt)
-        exact = self.repo(self.base / 'exact', ORIGIN)
+        exact = self.repo(self.base / 'exact', 'https://eXample.invalid:000443/acme/member.git')
         twin = self.repo(self.base / 'twin', 'git@example.invalid:acme/member')
         self.apply('add', exact, '--mode', 'pointer-only')
         self.apply('add', twin, '--mode', 'pointer-only', cwd=alt)
@@ -206,12 +207,27 @@ class HomeRepoTests(unittest.TestCase):
             (ORIGIN + '\n', False), (ORIGIN + '\n\n', False),
             ('https://example.invalid/acme/\tmember.git', False),
             ('HTTPS://example.invalid/acme/member.git', False),
+            ('https://K.example/acme/member.git', False),
+            ('https://[v1.example]/acme/member.git', False),
+            ('https://[::1]/acme/member.git', False),
             ('https://example.invalid:/acme/member.git', False),
+            ('https://example.invalid:0/acme/member.git', False),
+            ('https://example.invalid:65536/acme/member.git', False),
+            ('https://example.invalid:１２/acme/member.git', False),
             ('ssh://.git@example.invalid/acme/member.git', False),
+            ('ssh://git:secret@example.invalid/acme/member.git', False),
+            ('ssh://' + 'a' * 65 + '@example.invalid/member.git', False),
+            ('https://example.invalid/acme/./member.git', False),
+            ('https://example.invalid/acme//member.git', False),
+            ('https://example.invalid/acme/member.git/', False),
             ('https://example.invalid/a%2fprivate', False),
             (ORIGIN, True), ('ssh://git@example.invalid:2222/acme/ssh.git', True),
             ('http://example.invalid/acme/http.git', True), ('git://example.invalid/acme/git.git', True),
             ('git@example.invalid:acme/scp.git', True),
+            ('https://MiXeD.Example:000443/AcMe/Member.git', True),
+            ('https://example.invalid:00065535/acme/member.git', True),
+            ('ssh://' + 'a' * 64 + '@example.invalid/member.git', True),
+            ('.git@MiXeD.Example:AcMe/member.git', True),
         )
         for index, (origin, valid) in enumerate(cases):
             with self.subTest(origin=origin):
@@ -674,6 +690,9 @@ def observe(command, *args, **kwargs):
     return result
 def interrupt(src, dst, *args):
     move(src, dst, *args)
+    if dst.name == 'atomic' and os.environ['EXIT_AT'] == 'atomic':
+        assert (dst / '.git' / 'HEAD').is_file()
+        os._exit(92)
     if dst.name == 'AGENTS.md':
         assert dst.read_bytes() == b'Child rules\\n'
         assert not (dst.parent / '.git').exists()
@@ -720,11 +739,22 @@ raise SystemExit(main())
                     owner.unlink()
                 else:
                     self.assertFalse(target.exists())
+                    staged, = target.parent.glob('.private-checkout-*/checkout')
+                    self.assertIn('private checkout staging',
+                                  self.call('add', staged, '--mode', 'pointer-only', code=1)['error'])
                 self.apply(*args)
                 self.assertEqual(self.git(target, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
                 self.assertEqual((target / 'nested/data.txt').read_bytes(), b'committed payload')
                 if original is not None:
                     self.assertTrue(os.path.samestat(original, target.stat()))
+        target = self.home / 'repos/atomic'
+        args = ('clone', source.as_uri(), '--alias', 'atomic')
+        approved = self.call(*args, code=2)['plan_id']
+        interrupted = self.run_cli(*args, '--confirm-plan', approved, runner=runner,
+                                   env={**self.env, 'EXIT_AT': 'atomic'})
+        self.assertEqual(interrupted.returncode, 92, interrupted.stdout + interrupted.stderr)
+        self.assertEqual(self.apply('add', target)['status'], 'applied')
+        self.assertEqual(self.git(target, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
 
     def test_sync_recovers_post_git_publication_receipts(self):
         self.git(self.home, 'init', '-q')
@@ -828,6 +858,164 @@ raise SystemExit(main())
                     self.assertEqual((target / 'AGENTS.md').read_bytes(), b'Child rules\n')
                     self.assertEqual(self.apply(*args)['status'], 'unchanged')
                 self.assertEqual((self.home / MANIFEST).read_bytes(), before_manifest)
+
+    def interrupt_after_git_publication(self, args, target, *, cwd=None):
+        target.mkdir(parents=True)
+        approved = self.call(*args, cwd=cwd, code=2)['plan_id']
+        runner = ['-c', '''import os, runpy, sys
+script = sys.argv.pop(1)
+main = runpy.run_path(script)['main']
+rename = main.__globals__['rename_exclusive']
+def interrupt(src, dst, *args):
+    rename(src, dst, *args)
+    if dst.name == '.git':
+        print('Interrupted after publishing real Git metadata', flush=True)
+        os._exit(92)
+main.__globals__['rename_exclusive'] = interrupt
+raise SystemExit(main())
+''', str(SCRIPT)]
+        result = self.run_cli(*args, '--confirm-plan', approved, cwd=cwd, runner=runner)
+        self.assertEqual(result.returncode, 92, result.stdout + result.stderr)
+        self.assertTrue(Path(self.git(target, 'rev-parse', '--show-toplevel')).samefile(target))
+        return approved
+
+    def test_add_refuses_to_claim_interrupted_nested_checkout(self):
+        self.apply('setup')
+        source = self.repo(self.base / 'source')
+        target = self.home / 'repos/copy'
+        args = ('clone', source.as_uri(), '--alias', 'copy')
+        old_plan = self.interrupt_after_git_publication(args, target)
+        receipt, = target.parent.glob('.private-checkout-*/publication.json')
+        raw = receipt.read_bytes()
+        published = target / 'AGENTS.md'
+        saved = self.base / 'preserved-AGENTS.md'
+        before = (self.home / MANIFEST).read_bytes()
+        for damage in ('missing-entry', 'malformed-receipt', 'missing-receipt', 'intact'):
+            with self.subTest(damage=damage):
+                if damage == 'missing-entry':
+                    published.rename(saved)
+                    self.assertIn('Checkout entries changed', self.call(*args, code=1)['error'])
+                elif damage == 'malformed-receipt':
+                    receipt.write_bytes(b'{')
+                elif damage == 'missing-receipt':
+                    receipt.unlink()
+                try:
+                    prior = files(target.parent)
+                    for claim in (('add', target), ('clone', 'repos/copy', '--alias', 'other')):
+                        with self.subTest(claim=claim):
+                            self.assertIn('preserve', self.call(*claim, code=1)['error'])
+                    self.assertEqual(files(target.parent), prior)
+                    self.assertEqual((self.home / MANIFEST).read_bytes(), before)
+                finally:
+                    if saved.exists():
+                        saved.rename(published)
+                    if damage in ('malformed-receipt', 'missing-receipt'):
+                        receipt.write_bytes(raw)
+        self.call(*args, '--confirm-plan', old_plan, code=1)
+        self.assertEqual(self.apply(*args)['status'], 'applied')
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.git(target, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
+        ordinary = self.repo(target.parent / 'ordinary')
+        self.assertEqual(self.apply('add', ordinary)['status'], 'applied')
+
+    def test_pending_external_checkout_is_not_claimed_by_another_home(self):
+        self.apply('setup')
+        other = self.base / 'other'
+        self.apply('setup', '--path', other)
+        source = self.repo(self.base / 'source')
+        target = self.base / 'copy'
+        args = ('clone', source.as_uri(), '--mode', 'symlink', '--destination', target)
+        self.apply(*args)
+        link = self.home / 'repos/source'
+        link.unlink()
+        shutil.rmtree(target)
+        sync = ('sync', '--clone-missing')
+        old_plan = self.interrupt_after_git_publication(sync, target)
+        receipt, = target.parent.glob('.private-checkout-*/publication.json')
+        journal = receipt.read_bytes()
+        saved = self.base / 'original-home'
+        alternate = self.base / 'physical-alias'
+        alternate.symlink_to(target, target_is_directory=True)
+        before = (other / MANIFEST).read_bytes()
+        self.home.rename(saved)
+        try:
+            claim = ('link', alternate, '--mode', 'symlink')
+            for raw in (journal, b'{'):
+                receipt.write_bytes(raw)
+                self.assertIn('preserve', self.call(*claim, cwd=other, code=1)['error'])
+            receipt.write_bytes(journal)
+            foreign = ('clone', source.as_uri(), '--mode', 'pointer-only', '--destination', target)
+            self.assertIn('preserve', self.call(*foreign, cwd=other, code=1)['error'])
+            self.assertEqual(receipt.read_bytes(), journal)
+            self.assertEqual((other / MANIFEST).read_bytes(), before)
+        finally:
+            saved.rename(self.home)
+        self.assertIn('preserve', self.call('add', target, '--alias', 'source', '--mode', 'symlink', code=1)['error'])
+        for repair in (('sync',), ('doctor', '--fix')):
+            self.assertIn('preserve', self.call(*repair, code=1)['error'])
+            self.assertFalse(link.exists())
+        twin = self.base / 'independent'
+        self.git(self.base, 'clone', '--quiet', '--', source, twin)
+        self.assertEqual(self.apply('add', twin, '--mode', 'pointer-only', cwd=other)['status'], 'applied')
+        # Pre-fix stages keyed their directory name to both the Home and target.
+        legacy_key = json.dumps([str(self.home), str(target)], ensure_ascii=False, indent=2) + '\n'
+        legacy_prefix = hashlib.sha256(legacy_key.encode('utf-8')).hexdigest()[:24]
+        legacy = receipt.parent.with_name(f'.private-checkout-{legacy_prefix}-' + 'a' * 24)
+        receipt.parent.rename(legacy)
+        self.assertIn('preserve', self.call('add', alternate, '--mode', 'pointer-only', cwd=other, code=1)['error'])
+        self.call(*sync, '--confirm-plan', old_plan, code=1)
+        self.assertEqual(self.apply(*sync)['status'], 'applied')
+        self.assertTrue(link.samefile(target))
+        self.assertFalse(legacy.exists())
+
+    def test_pending_init_invalidates_existing_checkout_approval(self):
+        self.apply('setup')
+        target = self.home / 'repos/fresh'
+        self.repo(target)
+        claim = ('add', target)
+        old_plan = self.call(*claim, code=2)['plan_id']
+        target.rename(self.base / 'original')
+        init = ('new', 'fresh', '--init')
+        self.interrupt_after_git_publication(init, target)
+        before = files(self.home)
+        self.assertIn('preserve', self.call(*claim, '--confirm-plan', old_plan, code=1)['error'])
+        self.assertIn('preserve', self.call('clone', target, code=1)['error'])
+        self.assertEqual(files(self.home), before)
+        self.assertEqual(self.apply(*init)['status'], 'applied')
+        self.assertEqual(self.git(target, 'rev-parse', '--is-inside-work-tree'), 'true')
+
+    def test_receipt_appearing_during_apply_preserves_claim_and_checkout(self):
+        self.apply('setup')
+        source = self.repo(self.base / 'source')
+        target = self.home / 'repos/copy'
+        clone = ('clone', source.as_uri(), '--alias', 'copy')
+        self.interrupt_after_git_publication(clone, target)
+        receipt, = target.parent.glob('.private-checkout-*/publication.json')
+        raw = receipt.read_bytes()
+        held = receipt.parent.rename(self.base / 'preserved-stage')
+        claim = ('add', target)
+        approved = self.call(*claim, code=2)['plan_id']
+        manifest = (self.home / MANIFEST).read_bytes()
+        runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+main = runpy.run_path(script)['main']
+change = main.__globals__['FileChange']
+apply = change.apply
+def restore_receipt(self, *args):
+    apply(self, *args)
+    if self.path.name == '.gitignore':
+        Path(os.environ['HELD_STAGE']).rename(os.environ['ACTIVE_STAGE'])
+change.apply = restore_receipt
+raise SystemExit(main())
+''', str(SCRIPT)]
+        env = {**self.env, 'HELD_STAGE': str(held), 'ACTIVE_STAGE': str(receipt.parent)}
+        error = self.call(*claim, '--confirm-plan', approved, runner=runner, env=env, code=3)
+        self.assertIn('preserve', error['error'])
+        self.assertEqual((self.home / MANIFEST).read_bytes(), manifest)
+        self.assertEqual(receipt.read_bytes(), raw)
+        self.assertEqual((target / 'AGENTS.md').read_bytes(), b'Child rules\n')
+        self.assertEqual(self.apply(*clone)['status'], 'applied')
 
     def test_clone_rechecks_home_before_publication(self):
         source = self.repo(self.base / 'source')
