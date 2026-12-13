@@ -106,6 +106,7 @@
 - [v2.3.0-rc.1-omp-19-4-11-compat](v2.3.0-rc.1-omp-19-4-11-compat/task.md)
 - [v2.3.0-rc.1-release](v2.3.0-rc.1-release/task.md)
 - [v2.3.0-rc.2-agy-and-global-agents](v2.3.0-rc.2-agy-and-global-agents/task.md)
+- [v2.3.0-rc.2-home-skill-core](v2.3.0-rc.2-home-skill-core/task.md)
 - [windows-ci-acl-optimization](windows-ci-acl-optimization/task.md)
 - [windows-migration-fixes-2026-10](windows-migration-fixes-2026-10/task.md)
 - [windows-recovery-acl-overhead](windows-recovery-acl-overhead/task.md)

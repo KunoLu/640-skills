@@ -5,5 +5,7 @@
 sbtd-workflow-onboard/** -text
 # Canonical source for bundled license payloads must have the same bytes.
 /LICENSE -text
+# Home core assets move into the Onboard payload only when the Skill is registered.
+/home-repo-core/** -text
 # Published retirement test trees are checked by their original byte digests.
 /tests/fixtures/retired-skill-trees/** -text

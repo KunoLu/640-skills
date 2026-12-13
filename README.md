@@ -655,6 +655,7 @@ For project-only setup, use `bash install.sh --platform codex --init-projects /a
 |---|---|
 | `README.md` / `README.zh.md` | English and Chinese reader entrypoints; detailed contracts stay in linked sources |
 | `sbtd-workflow-onboard/` | Self-contained installable Skill: runtime `scripts/`, payload `templates/`, mirrored `assets/`, catalog and reference |
+| `home-repo-core/` | Standalone [Home Repo core and CLI contract](home-repo-core/references/home-repo-spec.md), tested by the native CI runner. Not installed by Onboard or exposed as a host command |
 | `sbtd-runtime/` | Optional local statistics runtime and contracts, including a runnable Dashboard `serve` ([installation and use](sbtd-runtime/docs/install-and-use.md)). Not installed or copied by Onboard; start it manually from the repository root after installing the documented dependencies |
 | `install.sh` / `install.ps1` | Root installation interfaces; source root is the Onboard directory |
 | `ENTRYPOINT.md` | Tracked monitoring baseline and recoverable maintenance entrypoint |

@@ -1,0 +1,12 @@
+# Home Repo
+
+Before entering or modifying any member repository, explicitly read that repository's `AGENTS.md`. Its rules, tasks, and identity stay with that repository.
+
+<!-- SBTD-HOME:REPOS:START -->
+$index
+<!-- SBTD-HOME:REPOS:END -->
+
+## Shared Docs (Read On Demand)
+
+- [Glossary](GLOSSARY.md) and [Glossary map](GLOSSARY-MAP.md)
+- [Architecture decisions](docs/adr/) and [Specifications](specs/)
