@@ -44,6 +44,8 @@
 
 Home 锁 `.sbtd-home/.lock` 覆盖成员和派生写入；设置需要注册表时按 Home 后注册表取锁。注册表使用稳定的相邻锁文件，不锁会被替换的文件本身。先安装 ignore；创建新 checkout 必须成功后才能成为成员。私有覆盖及其暂存路径均经 ignore 核验，然后发布唯一成员真源 `manifest.json`。索引、链接、规则视图和注册表落后时，可重新预览 `sync`、`status --doctor --fix` 或 `setup`。未登记的克隆目录不自动删除，须重新核对再登记。每份文件同目录原子替换，不承诺跨文件、跨卷事务或断电回滚。锁协调本工具进程，不替代 Home 目录的用户权限隔离。未知格式、破损边界与用户自定义段落不覆写。读侧不补写、不创建锁、不读取派生视图来授权。
 
+`sync --clone-missing` 先处理已登记目标的续接收据。即使 `.git` 已就位，仍须核对收据、目标身份和已发布条目，再凭新批准续接。校验完成后若只剩收据，也可按同样流程完成清理。未知、缺失或有变化的内容均保留，不重新克隆覆盖。Git 返回后，发布前重新验证实际成员路径的 ignore 保护和获批前态。多仓操作中，已成功的前序发布不回滚；不将新发现的变化纳入旧批准。
+
 显式 Home `/handoff` 路由调用 Python `write_handoff(home, task, session, content)`。它写 `<home>/.sbtd-home/handoffs/<YYYY_mm_dd>-<task>-<session>.md`；同名时保留全部交接，不静默覆盖。Git Home 验证实际 ignore 且未追踪；普通目录验静态保护并提示尚未初始化 Git。它不是第七个命令，不负责生成会话摘要或替代单仓交接。
 
 ## 验收场景
@@ -77,9 +79,9 @@ Scenario: 共享输入不能披露本机路径
 
 Scenario: 共享 origin 按原值验证
   Given 用户正在维护 team Home
-  When 已有 Git 仓的 origin 带前导空格、凭据或本机路径
-  Then CLI 和 manifest schema 都拒绝原值，不静默裁剪
-  But 合规网络定位符保持原样
+  When 已有 Git 仓的 origin 带前导空白、控制字符、凭据、本机路径或大写协议名
+  Then CLI 和 team manifest schema 都拒绝原值，不静默裁剪或改写协议
+  But 合规网络定位符保持原样，personal 仍可使用本机路径和 file:// 来源
 
 Scenario: 竞争或中断后保留已提交成员
   Given 多个终端持有同一前态的不同计划
@@ -93,9 +95,18 @@ Scenario: 克隆写盘中断后可重新预览
   Then 私有暂存不出现在 Home 的 Git 状态，半成品不成为成员
   And 缺失目标只公开完整 checkout；获批空目录仍保留原身份，续接须重新批准
   And 未知目录、替换后的目标和新出现的用户文件均不被覆盖
+
+Scenario: 已登记目标的续接收据不因 Git 可识别而跳过
+  Given 已登记 checkout 的 .git 已就位，清理收据前中断
+  When 用户重新预览并批准 sync --clone-missing
+  Then 仅在收据、目标身份和全部条目匹配时完成清理，即使空暂存目录已移除
+  But 现场未知、缺失、被改动或在批准后变化时拒绝续接并保留原样
+  And 无收据的正常有效 checkout 不被重写
 ```
 
 追溯：`test_parent_levels_and_linked_checkout`、`test_remote_hints_ambiguity_and_explicit_membership`、`test_separate_git_dir_requires_proof`、`test_team_payload_rejects_local_paths`、`test_team_origin_agrees_with_schema`、`test_concurrent_writers_reject_stale_plan`、`test_interrupted_publication_recovers_views`、`test_interrupted_checkout_is_not_an_enrolled_member`、`test_checkout_publication_never_overwrites_a_concurrent_target`、`test_handoff_privacy_and_concurrency`、`test_portable_paths_and_encoding`。
+
+本轮补充追溯：`test_sync_recovers_post_git_publication_receipts`、`test_personal_origin_keeps_valid_local_paths_and_rejects_raw_controls`。
 
 ### AC-09 · 写入审批、视图与 Git 零污染
 
@@ -116,6 +127,12 @@ Scenario: 实际克隆暂存目录不得被 Home 的 Git 枚举
   When 用户批准克隆
   Then 在 Git 写入前拒绝，不登记成员，不影响原有文件
 
+Scenario: Git 克隆返回后仍需以获批前态发布
+  Given 用户批准克隆，且实际暂存路径和最终成员路径均被忽略
+  When Git 写入暂存期间，成员被重新纳入 Git、私有路径被追踪或获批前态发生变化
+  Then 不发布该 checkout，不覆盖用户改动或已追踪文件，并要求重新预览
+  But 同一计划内较早完成的 checkout 不会让后续正常发布失效
+
 Scenario: Git Home 的锁从首次创建起即被忽略
   Given 用户预览首次 setup，且尚未创建 Home 锁
   When 注册表锁失败、进程中断、其他写入改变原计划或 Git 规则取消锁保护
@@ -130,3 +147,5 @@ Scenario: Home 索引在十一仓时折叠
 ```
 
 追溯：`test_preview_requires_bound_approval`、`test_launch_and_zero_write_git_probes`、`test_home_git_privacy_and_fold`、`test_assets_and_schema_contracts`、`test_unsafe_targets_preserve_originals`、`test_clone_missing_and_approved_empty_targets`、`test_unignored_workspace_members_refuse_publication`、`test_clone_staging_must_be_ignored_before_git_writes`、`test_first_git_setup_protects_lock_before_registry_failure`、`test_first_git_setup_refuses_unignored_lock`、`test_first_git_setup_preserves_concurrent_ignore_change`、`test_first_git_setup_rechecks_approval_after_ignore_publication`。
+
+本轮补充追溯：`test_clone_rechecks_home_before_publication`、`test_sync_clone_rechecks_allow_earlier_jobs`。

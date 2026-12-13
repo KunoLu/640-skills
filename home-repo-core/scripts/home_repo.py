@@ -37,6 +37,8 @@ TEMPLATES = Path(__file__).resolve().parents[1] / 'assets/templates'
 TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 DEVICE = re.compile(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?', re.IGNORECASE)
 CONTROL = re.compile(r'[\x00-\x1f\x7f\ud800-\udfff]')
+ORIGIN_CREDENTIALS = re.compile(
+    r'^(?!ssh://[A-Za-z0-9._-]+@[^/?#@]*(?:[/?#]|$))[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@')
 SHARED_TEXT = re.compile(r'[^:/\\%~<>`]*')
 LOCAL_MARKDOWN_PATH = re.compile(r'(?<![\w:/.-])(?:file:|[a-z]:[/\\]|\\\\|~[/\\]|/(?=[^\s)>]))', re.IGNORECASE)
 SCP = re.compile(r'([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):([A-Za-z0-9._/-]+)')
@@ -312,9 +314,9 @@ def git_root(path):
 
 
 def git_origin(path):
-    result = git(path, 'config', '--get', 'remote.origin.url')
+    result = git(path, 'config', '--null', '--get', 'remote.origin.url')
     require(result.returncode in (0, 1), 'Cannot safely read origin.')
-    return git_text(result) if result.returncode == 0 else None
+    return result.stdout.removesuffix(b'\0').decode('utf-8') if result.returncode == 0 else None
 
 
 def branch_name(path):
@@ -413,9 +415,13 @@ def home_location(path):
                 'Home must not write inside Git metadata or a bare repository.')
 
 
+def valid_origin(value):
+    return (isinstance(value, str) and 0 < len(value) <= 2048 and not value[0].isspace()
+            and not CONTROL.search(value) and not ORIGIN_CREDENTIALS.match(value))
+
+
 def network_remote(value):
-    # urlsplit discards leading ASCII spaces and embedded tabs/newlines.
-    if value.startswith(' ') or CONTROL.search(value):
+    if not valid_origin(value):
         return None
     scp = SCP.fullmatch(value)
     if scp:
@@ -423,11 +429,13 @@ def network_remote(value):
     else:
         try:
             url = urlsplit(value)
-            valid = (url.scheme in ('http', 'https', 'ssh', 'git') and url.hostname
-                     and re.fullmatch(r'[A-Za-z0-9.-]+', url.hostname)
+            # Unlike urlsplit, Git's transport allowlist distinguishes scheme case.
+            valid = (url.scheme in ('http', 'https', 'ssh', 'git') and value.startswith(url.scheme + '://')
+                     and url.hostname and re.fullmatch(r'[A-Za-z0-9.-]+', url.hostname)
                      and not (url.query or url.fragment or '?' in value or '#' in value or url.password)
                      and (url.username is None or (url.scheme == 'ssh' and TOKEN.fullmatch(url.username)))
-                     and (url.port is None or url.port > 0) and url.path.startswith('/'))
+                     and not url.netloc.endswith(':') and (url.port is None or url.port > 0)
+                     and url.path.startswith('/'))
         except ValueError:
             return None
         if not valid:
@@ -441,7 +449,7 @@ def network_remote(value):
 
 
 def remote_key(value, base):
-    if not value:
+    if not valid_origin(value):
         return None
     network = network_remote(value)
     if network:
@@ -492,8 +500,7 @@ def validate_manifest(doc):
         aliases.add(alias)
         shared_text(row['hint'], 'hint', 160, empty=True)
         remote = row['remote']
-        require(remote is None or (isinstance(remote, str) and 0 < len(remote) <= 2048
-                and not CONTROL.search(remote)), 'Invalid origin.')
+        require(remote is None or valid_origin(remote), 'Invalid origin.')
         if doc['scope'] == 'team' and remote is not None:
             require(network_remote(remote), 'team origin must be a portable network Git locator; local paths are refused.')
         if row['mode'] == 'nested':
@@ -1037,7 +1044,8 @@ def launch(home, host, current):
 
 def target_safe(path, home_root):
     directories(path)
-    parent = existing_parent(path)
+    # A pending publication may already own the checkout at path, never its parent.
+    parent = existing_parent(path.parent)
     worktree = git_root(parent)
     require(worktree is None or same(worktree, home_root), 'New checkout target is inside another Git repository.')
     if worktree is None:
@@ -1122,7 +1130,7 @@ def checkout_entry_digest(path):
 
 
 def checkout_layout(staged, target, entries):
-    source = {item.name: item for item in staged.iterdir()}
+    source = {item.name: item for item in staged.iterdir()} if staged is not None else {}
     published = {item.name: item for item in target.iterdir()}
     require(not (source.keys() & published.keys()) and (source.keys() | published.keys()) == entries.keys(),
             f'Checkout entries changed; preserve the target and private staging: {target}')
@@ -1137,6 +1145,7 @@ class PendingCheckout:
     receipt: str
     entries: dict
     published: tuple[str, ...]
+    has_staged: bool = True
 
 
 def staging_prefix(home, target):
@@ -1151,53 +1160,74 @@ def verify_checkout_staging(home, stage):
         home_location(stage)
 
 
-def pending_checkout(home, target, identity, operation, source):
-    pending = None
+def checkout_receipts(home, target):
     for stage in target.parent.glob(staging_prefix(home, target) + '*'):
         directories(stage)
         journal = stage / 'publication.json'
-        if entry(journal) is None:
-            continue
+        if entry(journal) is not None:
+            yield journal
+
+
+def pending_checkout(home, target, identity, operation, source):
+    pending = None
+    for journal in checkout_receipts(home, target):
+        stage = journal.parent
         info = stage.stat()
         require(os.name == 'nt' or (info.st_uid == os.geteuid() and not info.st_mode & 0o077),
                 f'Checkout staging is not private: {stage}')
         verify_checkout_staging(home, stage)
         raw = file_bytes(journal)
         record = json_object(raw, 'checkout publication')
-        require(pending is None and record.keys() == {'schema_version', 'job', 'entries'}
+        require(pending is None and identity is not None and record.keys() == {'schema_version', 'job', 'entries'}
                 and record['job'] == [str(home.root), str(target), list(identity), operation, source]
                 and isinstance(record['entries'], dict) and '.git' in record['entries'],
                 f'Pending checkout no longer matches this target or operation; preserve {stage}.')
         staged = stage / 'checkout'
         directories(staged)
-        require(entry(staged / '.git') is not None, f'No pending Git metadata in {stage}.')
-        published = checkout_layout(staged, target, record['entries'])
-        pending = PendingCheckout(stage, digest(raw), record['entries'], published)
+        has_staged = entry(staged) is not None
+        require({item.name for item in stage.iterdir()} == ({'publication.json', 'checkout'} if has_staged
+                                                           else {'publication.json'}),
+                f'Unknown entries in checkout staging; preserve {stage}.')
+        published = checkout_layout(staged if has_staged else None, target, record['entries'])
+        if '.git' in published:
+            require(len(published) == len(record['entries']) and exact_checkout(target) is not None,
+                    f'Incomplete or unverified published checkout; preserve {stage}.')
+        pending = PendingCheckout(stage, digest(raw), record['entries'], published, has_staged)
     return pending
 
 
-def remove_checkout_receipt(stage):
-    # Never recursively delete a stage after it has become recovery evidence.
-    (stage / 'checkout').rmdir()
-    (stage / 'publication.json').unlink()
+def remove_checkout_receipt(stage, pending):
+    # Keep the journal until the empty directory is removed; either state is resumable.
+    staged, journal = stage / 'checkout', stage / 'publication.json'
+    expected = {'publication.json', 'checkout'} if pending.has_staged else {'publication.json'}
+    require({item.name for item in stage.iterdir()} == expected and digest(file_bytes(journal)) == pending.receipt,
+            f'Checkout staging changed before cleanup; preserve {stage}.')
+    if pending.has_staged:
+        staged.rmdir()
+    require({item.name for item in stage.iterdir()} == {'publication.json'},
+            f'Checkout staging changed before cleanup; preserve {stage}.')
+    journal.unlink()
     stage.rmdir()
 
 
 def finish_empty_checkout(staged, target, identity, stamp, pending):
-    with checkout_directory(staged) as (source_fd, source_dir), checkout_directory(target) as (fd, original):
+    with checkout_directory(target) as (fd, original):
         require((original.st_dev, original.st_ino) == identity and original.st_ctime_ns == stamp,
                 'Checkout target changed during publication.')
-        require(checkout_layout(staged, target, pending.entries) == pending.published,
+        layout = staged if pending.has_staged else None
+        require(checkout_layout(layout, target, pending.entries) == pending.published,
                 'Checkout progress changed after preview; preview again.')
-        for item in sorted(staged.iterdir(), key=lambda path: (path.name == '.git', path.name)):
-            verify_directory(staged, source_dir)
-            verify_directory(target, original)
-            if item.name == '.git':
-                require('.git' not in checkout_layout(staged, target, pending.entries),
-                        'Unexpected Git metadata at checkout target.')
-            rename_exclusive(item, target / item.name, source_fd, fd)
+        if '.git' not in pending.published:
+            with checkout_directory(staged) as (source_fd, source_dir):
+                for item in sorted(staged.iterdir(), key=lambda path: (path.name == '.git', path.name)):
+                    verify_directory(staged, source_dir)
+                    verify_directory(target, original)
+                    if item.name == '.git':
+                        require('.git' not in checkout_layout(staged, target, pending.entries),
+                                'Unexpected Git metadata at checkout target.')
+                    rename_exclusive(item, target / item.name, source_fd, fd)
         verify_directory(target, original)
-        require(len(checkout_layout(staged, target, pending.entries)) == len(pending.entries),
+        require(len(checkout_layout(layout, target, pending.entries)) == len(pending.entries),
                 'Checkout publication is incomplete.')
 
 
@@ -1213,10 +1243,11 @@ class Job:
     def action(self):
         return {'operation': self.operation, 'path': str(self.path), 'source': self.source,
                 'empty_identity': self.empty_identity, 'empty_stamp': self.empty_stamp,
-                'resume': (str(self.pending.stage), self.pending.receipt, self.pending.published)
-                if self.pending else None}
+                'resume': (str(self.pending.stage), self.pending.receipt, self.pending.published,
+                           self.pending.has_staged) if self.pending else None}
 
-    def apply(self, home):
+    def apply(self, plan):
+        home = plan.home
         if self.operation == 'symlink':
             if self.source is None or not exact_checkout(Path(self.source)):
                 raise HomeError('Symlink target no longer proves Git ownership.')
@@ -1232,7 +1263,7 @@ class Job:
             info = stage.stat()
             finish_empty_checkout(stage / 'checkout', self.path, self.empty_identity, self.empty_stamp, self.pending)
             verify_directory(stage, info)
-            remove_checkout_receipt(stage)
+            remove_checkout_receipt(stage, self.pending)
             return
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1255,6 +1286,7 @@ class Job:
                                  self.source, str(staged), timeout=120)
                 require(result.returncode == 0,
                         f'Git {self.operation} failed; inspect the source and retry with a fresh plan.')
+                plan.check_checkout_prestate()
                 require(checkout_job(home, self.operation, self.path, self.source) == self,
                         'Checkout target changed during Git operation.')
                 verify_directory(self.path.parent, original)
@@ -1277,7 +1309,7 @@ class Job:
                     pending = PendingCheckout(stage, digest(raw), entries, ())
                     finish_empty_checkout(staged, self.path, self.empty_identity, self.empty_stamp, pending)
                     verify_directory(stage, info)
-                    remove_checkout_receipt(stage)
+                    remove_checkout_receipt(stage, pending)
             finally:
                 if not keep_stage:
                     verify_directory(stage, info)
@@ -1286,20 +1318,20 @@ class Job:
 
 def checkout_job(home, operation, path, source):
     info = target_safe(path, home.root)
+    identity = (info.st_dev, info.st_ino) if info is not None else None
+    pending = pending_checkout(home, path, identity, operation, source)
     if info is None:
         return Job(operation, path, source)
-    identity = (info.st_dev, info.st_ino)
-    pending = pending_checkout(home, path, identity, operation, source)
     require(pending is not None or next(path.iterdir(), None) is None, f'Checkout target must be empty: {path}')
     return Job(operation, path, source, identity, info.st_ctime_ns, pending)
 
 
-def clone_source(value, base, *, explicit):
+def clone_source(value, base, *, explicit, resuming=False):
     if network_remote(value):
         return value
     if explicit or value.startswith('file://'):
         key = remote_key(value, base)
-        if key and key[0] == 'local' and key[1].is_dir():
+        if key and key[0] == 'local' and (resuming or key[1].is_dir()):
             return str(key[1])
     raise HomeError('Expected a network Git locator, a file:// Git source, or an existing checkout.')
 
@@ -1342,6 +1374,7 @@ def add_member(home, args, cwd):
         require(args.destination is None, '--destination is only for a new external checkout.')
         path = checkout_target(home, existing.path)
         remote = git_origin(path)
+        require(remote is None or valid_origin(remote), 'Invalid origin.')
         if remote and home.manifest['scope'] == 'personal' and not network_remote(remote):
             key = remote_key(remote, path)
             if key and key[0] == 'local':
@@ -1397,11 +1430,17 @@ def sync_jobs(home, clone_missing):
                     'An external member cannot be materialized inside Home.')
             if row['mode'] == 'nested':
                 directories(path)
-            clone = clone_missing and row['remote'] is not None and exact_checkout(target) is None
-            if clone:
-                directories(path)
-                source = clone_source(row['remote'], home.root, explicit=True)
-                jobs.append(checkout_job(home, 'clone', target, source))
+            clone = False
+            if clone_missing:
+                remote = row['remote']
+                receipt = next(checkout_receipts(home, target), None)
+                require(receipt is None or remote is not None,
+                        f'Pending checkout has no registered origin; preserve {receipt}.')
+                clone = remote is not None and (receipt is not None or exact_checkout(target) is None)
+                if clone:
+                    directories(path)
+                    source = clone_source(remote, home.root, explicit=True, resuming=receipt is not None)
+                    jobs.append(checkout_job(home, 'clone', target, source))
             if link := link_job(home, row, path, planned_checkout=clone):
                 jobs.append(link)
     return jobs
@@ -1433,12 +1472,22 @@ class Plan:
                 'member': str(self.witness[0]) if self.witness else None,
                 'next': 'Apply only after user approval: repeat with --confirm-plan <plan_id>.'}
 
+    def check_checkout_prestate(self):
+        verify_ignored(self.home, members=True)
+        # Ignore was already applied; no manifest, override, or view has been written yet.
+        require(file_bytes(self.ignore.path) == self.ignore.after,
+                '.gitignore changed during Git operation.')
+        for change in (self.manifest, self.override, *self.views):
+            if change is not None:
+                require(file_bytes(change.path) == change.before,
+                        f'File changed during Git operation: {change.path}')
+
     def apply(self):
         self.ignore.apply()
         verify_ignored(self.home, members=True)
         for job in self.jobs:
             if job.operation != 'symlink':
-                job.apply(self.home)
+                job.apply(self)
         if self.override:
             self.override.apply(lambda path: prove_ignored_file(self.home, path))
         self.manifest.apply()
@@ -1446,7 +1495,7 @@ class Plan:
             view.apply()
         for job in self.jobs:
             if job.operation == 'symlink':
-                job.apply(self.home)
+                job.apply(self)
         if self.registry:
             try:
                 self.registry.apply()

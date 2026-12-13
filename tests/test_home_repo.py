@@ -63,9 +63,11 @@ class HomeRepoTests(unittest.TestCase):
         return self.call(*args, '--confirm-plan', preview['plan_id'], **kwargs)
 
     def git(self, directory, *args):
-        result = subprocess.run(['git', '-C', str(directory), *map(str, args)], env=self.env,
-                                check=True, capture_output=True, encoding='utf-8')
-        return result.stdout.strip()
+        return self.git_bytes(directory, *args).decode('utf-8').strip()
+
+    def git_bytes(self, directory, *args):
+        return subprocess.run(['git', '-C', str(directory), *map(str, args)], env=self.env,
+                              check=True, capture_output=True).stdout
 
     def repo(self, path, origin=None, common=None):
         path.mkdir(parents=True)
@@ -201,14 +203,22 @@ class HomeRepoTests(unittest.TestCase):
             (' ' + ORIGIN, False), ('\u00a0' + ORIGIN, False), (ORIGIN + ' ', False),
             ('https://user:password@example.invalid/a', False),
             ('file:///srv/private', False), ('https://example.invalid/../private', False),
+            (ORIGIN + '\n', False), (ORIGIN + '\n\n', False),
+            ('https://example.invalid/acme/\tmember.git', False),
+            ('HTTPS://example.invalid/acme/member.git', False),
+            ('https://example.invalid:/acme/member.git', False),
+            ('ssh://.git@example.invalid/acme/member.git', False),
             ('https://example.invalid/a%2fprivate', False),
             (ORIGIN, True), ('ssh://git@example.invalid:2222/acme/ssh.git', True),
+            ('http://example.invalid/acme/http.git', True), ('git://example.invalid/acme/git.git', True),
             ('git@example.invalid:acme/scp.git', True),
         )
         for index, (origin, valid) in enumerate(cases):
             with self.subTest(origin=origin):
                 alias = f'child-{index}'
                 child = self.repo(self.base / alias, origin)
+                self.assertEqual(self.git_bytes(child, 'config', '--null', '--get', 'remote.origin.url'),
+                                 origin.encode('utf-8') + b'\0')
                 row = {'alias': alias, 'group': 'default', 'mode': 'pointer-only', 'remote': origin, 'hint': ''}
                 self.assertEqual(validator.is_valid({**json.loads(manifest), 'repos': [row]}), valid)
                 args = ('add', child, '--mode', 'pointer-only')
@@ -220,6 +230,33 @@ class HomeRepoTests(unittest.TestCase):
                 else:
                     self.call(*args, code=1)
                     self.assertEqual((self.home / MANIFEST).read_bytes(), manifest)
+
+    def test_personal_origin_keeps_valid_local_paths_and_rejects_raw_controls(self):
+        self.apply('setup')
+        upstream = self.repo(self.base / 'source with spaces')
+        args = ('add', upstream, '--mode', 'pointer-only', '--alias', 'source')
+        validator = Draft202012Validator(json.loads((CORE / 'references/manifest.schema.json').read_bytes()))
+        cases = (
+            (str(upstream), True), (upstream.as_uri(), True), (str(upstream) + '\n', False),
+            (' ' + upstream.as_uri(), False), ('https://token@example.invalid/private.git', False),
+        )
+        for origin, valid in cases:
+            with self.subTest(origin=origin):
+                self.git(upstream, 'config', 'remote.origin.url', origin)
+                self.assertEqual(self.git_bytes(upstream, 'config', '--null', '--get', 'remote.origin.url'),
+                                 origin.encode('utf-8') + b'\0')
+                before = (self.home / MANIFEST).read_bytes()
+                candidate = json.loads(before)
+                if candidate['repos']:
+                    candidate['repos'][0]['remote'] = origin
+                    self.assertEqual(validator.is_valid(candidate), valid)
+                if not valid:
+                    self.assertIn('Invalid origin', self.call(*args, code=1)['error'])
+                    self.assertEqual((self.home / MANIFEST).read_bytes(), before)
+                else:
+                    self.apply(*args)
+                    data = json.loads((self.home / MANIFEST).read_bytes())
+                    self.assertEqual(data['repos'][0]['remote'], str(upstream))
 
     def test_launch_and_zero_write_git_probes(self):
         self.apply('setup', '--scope', 'team')
@@ -688,6 +725,197 @@ raise SystemExit(main())
                 self.assertEqual((target / 'nested/data.txt').read_bytes(), b'committed payload')
                 if original is not None:
                     self.assertTrue(os.path.samestat(original, target.stat()))
+
+    def test_sync_recovers_post_git_publication_receipts(self):
+        self.git(self.home, 'init', '-q')
+        self.apply('setup')
+        source = self.repo(self.base / 'source')
+        self.apply('clone', source.as_uri(), '--alias', 'copy')
+        target = self.home / 'repos/copy'
+        args = ('sync', '--clone-missing')
+        manifest = (self.home / MANIFEST).read_bytes()
+        self.assertEqual(self.apply(*args)['status'], 'unchanged')
+        runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+main = runpy.run_path(script)['main']
+move = main.__globals__['rename_exclusive']
+remove = main.__globals__['remove_checkout_receipt']
+rmdir = Path.rmdir
+cut = os.environ['CUT']
+def stop():
+    print('Interrupted after real Git clone:', cut, flush=True)
+    os._exit(92)
+def after_move(src, dst, *args):
+    move(src, dst, *args)
+    if dst.name == '.git':
+        if cut == 'after-git':
+            stop()
+        if cut == 'lost-at-final-check':
+            (dst.parent / 'AGENTS.md').unlink()
+def before_remove(*args):
+    if cut == 'after-validation':
+        stop()
+    return remove(*args)
+def after_rmdir(path):
+    rmdir(path)
+    if path.name == 'checkout' and cut == 'after-rmdir':
+        stop()
+main.__globals__['rename_exclusive'] = after_move
+main.__globals__['remove_checkout_receipt'] = before_remove
+Path.rmdir = after_rmdir
+raise SystemExit(main())
+''', str(SCRIPT)]
+        scenarios = (
+            ('after-git', None), ('after-validation', None), ('after-rmdir', None),
+            ('lost-at-final-check', 'missing'), ('after-git', 'unknown'),
+            ('after-git', 'tampered'), ('after-git', 'changed-after-approval'),
+            ('after-rmdir', 'unknown-staging'), ('after-git', 'wrong-receipt'),
+            ('after-git', 'wrong-identity'),
+            ('after-git', 'no-registered-origin'),
+        )
+        for cut, damage in scenarios:
+            with self.subTest(cut=cut, damage=damage):
+                for leftover in target.parent.glob('.private-checkout-*'):
+                    leftover.rename(Path(tempfile.mkdtemp(dir=self.base)) / leftover.name)
+                shutil.rmtree(target)
+                target.mkdir()
+                identity = target.stat()
+                approval = self.call(*args, code=2)['plan_id']
+                interrupted = self.run_cli(*args, '--confirm-plan', approval, runner=runner,
+                                           env={**self.env, 'CUT': cut})
+                self.assertEqual(interrupted.returncode, 3 if damage == 'missing' else 92,
+                                 interrupted.stdout + interrupted.stderr)
+                self.assertEqual(self.git(target, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
+                (receipt,) = target.parent.glob('.private-checkout-*/publication.json')
+                stage = receipt.parent
+                self.assertEqual((stage / 'checkout').exists(), cut != 'after-rmdir')
+                if damage in ('tampered', 'changed-after-approval'):
+                    if damage == 'changed-after-approval':
+                        approval = self.call(*args, code=2)['plan_id']
+                    changed = target / 'AGENTS.md'
+                    changed.write_bytes(b'user edit\n')
+                elif damage in ('unknown', 'unknown-staging'):
+                    changed = (stage if damage == 'unknown-staging' else target) / 'owner.txt'
+                    changed.write_bytes(b'preserve')
+                elif damage == 'wrong-receipt':
+                    changed = receipt
+                    record = json.loads(receipt.read_bytes())
+                    record['job'][-1] = 'different source'
+                    changed.write_text(json.dumps(record), encoding='utf-8')
+                elif damage == 'wrong-identity':
+                    target.rename(target.with_name('original'))
+                    self.git(target.parent, 'clone', '--quiet', '--', source, target)
+                elif damage == 'no-registered-origin':
+                    data = json.loads(manifest)
+                    data['repos'][0]['remote'] = None
+                    (self.home / MANIFEST).write_text(json.dumps(data), encoding='utf-8')
+                before_manifest = (self.home / MANIFEST).read_bytes()
+                before = files(target.parent)
+                if damage:
+                    confirm = ('--confirm-plan', approval) if damage == 'changed-after-approval' else ()
+                    error = self.call(*args, *confirm, code=1)['error']
+                    self.assertIn('Checkout', error.title())
+                    self.assertEqual(files(target.parent), before)
+                else:
+                    preview = self.call(*args, code=2)
+                    self.assertTrue(preview['actions'])
+                    self.call(*args, '--confirm-plan', approval, code=1)
+                    self.assertEqual(files(target.parent), before)
+                    self.assertEqual(self.call(*args, '--confirm-plan', preview['plan_id'])['status'], 'applied')
+                    self.assertFalse(stage.exists())
+                    self.assertTrue(os.path.samestat(identity, target.stat()))
+                    self.assertEqual((target / 'AGENTS.md').read_bytes(), b'Child rules\n')
+                    self.assertEqual(self.apply(*args)['status'], 'unchanged')
+                self.assertEqual((self.home / MANIFEST).read_bytes(), before_manifest)
+
+    def test_clone_rechecks_home_before_publication(self):
+        source = self.repo(self.base / 'source')
+        runner = ['-c', '''import os, runpy, subprocess, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+run = subprocess.run
+def race(command, *args, **kwargs):
+    result = run(command, *args, **kwargs)
+    if 'clone' in command and result.returncode == 0:
+        staged = Path(command[-1])
+        assert (staged / 'AGENTS.md').read_bytes() == b'Child rules\\n'
+        path = Path(os.environ['CHANGED'])
+        path.write_bytes(path.read_bytes() + os.environ['APPEND'].encode() if path.exists()
+                         else os.environ['APPEND'].encode())
+        if os.environ.get('TRACK'):
+            run(['git', 'add', '-f', '--', str(path)], cwd=Path.cwd(), check=True)
+        if path.name == '.gitignore':
+            assert run(['git', 'check-ignore', '-q', '--', str(staged.parent) + '/']).returncode == 0
+    return result
+subprocess.run = race
+runpy.run_path(script, run_name='__main__')
+''', str(SCRIPT)]
+        args = ('clone', source.as_uri(), '--alias', 'copy')
+        cases = (
+            ('.gitignore', '# concurrent change\n', '.gitignore'),
+            ('repos/.gitignore', '!/copy/\n', 'Git does not ignore repos/copy/'),
+            ('AGENTS.md', '\nConcurrent user note.\n', 'AGENTS.md'),
+            (MANIFEST, '\n', 'manifest.json'),
+            ('repos/tracked.txt', 'concurrent tracked data\n', 'entries are tracked'),
+        )
+        for index, (relative, appended, message) in enumerate(cases):
+            with self.subTest(path=relative):
+                self.home = self.base / f'race-{index}'
+                self.home.mkdir()
+                self.git(self.home, 'init', '-q')
+                self.apply('setup')
+                self.git(self.home, 'add', '.gitignore', 'AGENTS.md', MANIFEST)
+                index_before = self.git_bytes(self.home, 'ls-files', '--stage', '-z')
+                ignore = self.home / '.gitignore'
+                # Exclude members and staging, but allow rules within repos/ to take effect.
+                approved_ignore = ignore.read_bytes() + b'!/repos/\n/repos/*\n'
+                ignore.write_bytes(approved_ignore)
+                workspace = self.home / 'repos'
+                workspace.mkdir(exist_ok=True)
+                manifest = (self.home / MANIFEST).read_bytes()
+                agents = (self.home / 'AGENTS.md').read_bytes()
+                path = self.home / relative
+                original = path.read_bytes() if path.exists() else None
+                preview = self.call(*args, code=2)
+                env = {**self.env, 'CHANGED': str(path), 'APPEND': appended}
+                if path.name == 'tracked.txt':
+                    env['TRACK'] = '1'
+                error = self.call(*args, '--confirm-plan', preview['plan_id'], runner=runner, env=env, code=3)
+                self.assertIn(message, error['error'])
+                self.assertEqual(path.read_bytes(), (original or b'') + appended.encode())
+                if path == workspace / '.gitignore':
+                    check = subprocess.run(['git', 'check-ignore', '-q', '--', 'repos/copy/'],
+                                           cwd=self.home, env=self.env)
+                    self.assertEqual(check.returncode, 1)
+                    self.assertEqual(ignore.read_bytes(), approved_ignore)
+                if path.name == 'tracked.txt':
+                    self.assertEqual(self.git(self.home, 'ls-files', '--', path), 'repos/tracked.txt')
+                else:
+                    self.assertEqual(self.git_bytes(self.home, 'ls-files', '--stage', '-z'), index_before)
+                self.assertFalse((workspace / 'copy').exists())
+                self.assertEqual(list(workspace.glob('.private-checkout-*')), [])
+                self.assertEqual((self.home / MANIFEST).read_bytes(),
+                                 manifest + appended.encode() if relative == MANIFEST else manifest)
+                self.assertEqual((self.home / 'AGENTS.md').read_bytes(),
+                                 agents + appended.encode() if relative == 'AGENTS.md' else agents)
+
+    def test_sync_clone_rechecks_allow_earlier_jobs(self):
+        self.git(self.home, 'init', '-q')
+        self.apply('setup')
+        source = self.repo(self.base / 'source')
+        targets = [self.home / 'repos' / alias for alias in ('first', 'second')]
+        for target in targets:
+            self.apply('clone', source.as_uri(), '--alias', target.name)
+            shutil.rmtree(target)
+        targets[1].mkdir()
+        before = (self.home / MANIFEST).read_bytes()
+        args = ('sync', '--clone-missing')
+        self.assertEqual(self.apply(*args)['status'], 'applied')
+        for target in targets:
+            self.assertEqual(self.git(target, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
+        self.assertEqual(self.apply(*args)['status'], 'unchanged')
+        self.assertEqual((self.home / MANIFEST).read_bytes(), before)
 
     def test_checkout_publication_never_overwrites_a_concurrent_target(self):
         self.apply('setup')
