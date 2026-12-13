@@ -18,6 +18,7 @@
 
 - `--yes` 不询问或代为批准跨宿主同步；交互确认覆盖其他宿主缺失的规则。Skill 目录覆写优先于所选平台默认路径。写入前拒绝不安全路径或无法重放的规则权限。
 - 独立 Home Repo 核心可在 `.git` 已就位后继续完成经验证的中断 checkout。获批续接前不得按路径纳管或重建其软链。发布克隆前重新核对批准与 Git 忽略保护。按 manifest schema 的定位符规则验证 team origin 原值，不改写。
+- checkout 最后清理中断后仍可核验并续接。Windows 可清理废弃私有暂存中的只读 Git 文件；两种 Home scope 均允许无 origin 的仓库记录 `remote: null`。
 
 ## v2.3.0-rc.1（未发布）
 

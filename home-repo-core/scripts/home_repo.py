@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date
 import errno
@@ -47,6 +47,8 @@ NETWORK_HOST = re.compile(r'[A-Za-z0-9.-]+')
 DEFAULT_PORT = {'http': 80, 'https': 443, 'ssh': 22, 'git': 9418}
 LEGACY_STAGE = re.compile(r'\.private-checkout-[0-9a-f]{24}-[0-9a-f]{24}')
 PRIVATE_STAGE = re.compile(r'\.private-checkout-(?:(?:for-)?[0-9a-f]{24}-|fresh-)[0-9a-f]{24}')
+CLEANUP_RECEIPT = re.compile(r'(\.private-checkout-(?:for-)?[0-9a-f]{24}-[0-9a-f]{24})'
+                             r'\.([0-9a-f]+-[0-9a-f]+)\.receipt')
 REGISTRY_HELP = 'Set SBTD_HOME_REGISTRY to a writable private registry file outside any worktree.'
 
 
@@ -409,9 +411,10 @@ def existing_parent(path):
     return next(part for part in (path, *path.parents) if part.is_dir())
 
 
-def home_location(path):
-    directories(path)
-    parent = existing_parent(path)
+def home_location(path, *, directory=True):
+    start = path if directory else path.parent
+    directories(start)
+    parent = existing_parent(start)
     top = git_root(parent)
     require(top is None or same(top, path), 'Home must not write inside another Git checkout.')
     if top is None:
@@ -1118,6 +1121,56 @@ def rename_exclusive(source, target, source_fd, target_fd):
         raise OSError(code, os.strerror(code), str(target))
 
 
+def unlink_readonly(path):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    open_file.restype = wintypes.HANDLE
+    set_info = kernel.SetFileInformationByHandle
+    set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    set_info.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    # DELETE, OPEN_EXISTING, OPEN_REPARSE_POINT: delete this entry, never chmod its referent.
+    handle = open_file(str(path), 0x10000, 7, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # FileDispositionInfoEx: DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+        flags = wintypes.DWORD(0x13)
+        if not set_info(handle, 21, ctypes.byref(flags), ctypes.sizeof(flags)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def discard_checkout_stage(stage, original):
+    verify_directory(stage, original)
+
+    def onexc(function, filename, exc):
+        if (function is not os.unlink or not isinstance(exc, PermissionError)
+                or getattr(exc, 'winerror', None) != 5):
+            raise exc
+        path = Path(filename)
+        require(stage in path.parents, f'Cannot clean outside private checkout staging: {path}')
+        with ExitStack() as pins:
+            for directory in reversed(path.parents[:len(path.relative_to(stage).parts)]):
+                pins.enter_context(checkout_directory(directory))
+            verify_directory(stage, original)
+            info = regular(path)
+            if info is None or info.st_mode & stat.S_IWRITE:
+                raise exc
+            unlink_readonly(path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(stage, onexc=onexc)
+    else:
+        shutil.rmtree(stage, onerror=lambda function, path, error: onexc(function, path, error[1]))
+
+
 def checkout_entry_digest(path):
     # A move preserves identity and mtime, but can change ctime on the moved entry.
     def visit(item, *, moved=False):
@@ -1155,6 +1208,8 @@ class PendingCheckout:
     entries: dict
     published: tuple[str, ...]
     has_staged: bool = True
+    cleanup: Path | None = None
+    stage_present: bool = True
 
 
 def legacy_staging_prefix(home, target):
@@ -1173,12 +1228,12 @@ def staging_prefix(target, siblings):
     return '.private-checkout-for-' + digest(os.fsencode(name))[:24] + '-'
 
 
-def verify_checkout_staging(home, stage):
+def verify_checkout_staging(home, stage, *, directory=True):
     if inside(stage, home.root):
         # Git cannot re-include a child of an excluded directory.
-        prove_ignored_file(home, stage, directory=True)
+        prove_ignored_file(home, stage, directory=directory)
     else:
-        home_location(stage)
+        home_location(stage, directory=directory)
 
 
 def checkout_receipts(home, target):
@@ -1188,16 +1243,23 @@ def checkout_receipts(home, target):
         return
     prefix = staging_prefix(target, siblings)
     legacy = legacy_staging_prefix(home, target)
-    for stage in siblings:
+    final_receipts = {path: match for path in siblings if (match := CLEANUP_RECEIPT.fullmatch(path.name))}
+    final_stages = {match[1] for match in final_receipts.values()}
+    for path in siblings:
+        cleanup = final_receipts.get(path)
+        if cleanup:
+            stage, journal = path.with_name(cleanup[1]), path
+        else:
+            stage, journal = path, path / 'publication.json'
         known = stage.name.startswith((prefix, legacy))
         if not known and not LEGACY_STAGE.fullmatch(stage.name):
             continue
-        journal = stage / 'publication.json'
         try:
             raw = file_bytes(journal)
             if raw is None:
-                # Before the journal is written, a stage cannot have published to the target.
-                require(not known or not target.is_dir() or next(target.iterdir(), None) is None,
+                if not cleanup and stage.name in final_stages:
+                    continue  # The receipt was moved out before removing the empty directory.
+                require(not known or (not cleanup and (not target.is_dir() or not any(target.iterdir()))),
                         'Checkout staging has no publication receipt.')
                 continue
             if not known:
@@ -1223,45 +1285,94 @@ def refuse_pending_claim(home, target):
                         'init, or sync --clone-missing operation with a fresh approved plan.')
 
 
+def cleanup_stage_identity(info):
+    return f'{info.st_dev:x}-{info.st_ino:x}'
+
+
+def check_cleanup_stage(stage, binding):
+    directories(stage)
+    info = entry(stage)
+    require(info is None or (cleanup_stage_identity(info) == binding and not any(stage.iterdir())),
+            f'Checkout staging changed before cleanup; preserve {stage}.')
+    return info
+
+
+def verify_private_staging(path, info):
+    require(os.name == 'nt' or (info.st_uid == os.geteuid() and not info.st_mode & 0o077),
+            f'Checkout staging is not private: {path}')
+
+
 def pending_checkout(home, target, identity, operation, source):
     pending = None
     for journal, raw, record in checkout_receipts(home, target):
-        stage = journal.parent
-        info = stage.stat()
-        require(os.name == 'nt' or (info.st_uid == os.geteuid() and not info.st_mode & 0o077),
-                f'Checkout staging is not private: {stage}')
-        verify_checkout_staging(home, stage)
+        cleanup = CLEANUP_RECEIPT.fullmatch(journal.name)
+        if cleanup:
+            stage = journal.with_name(cleanup[1])
+            info = check_cleanup_stage(stage, cleanup[2])
+            verify_private_staging(journal, journal.lstat())
+            verify_checkout_staging(home, journal, directory=False)
+        else:
+            stage, info = journal.parent, journal.parent.stat()
+        if info is not None:
+            verify_private_staging(stage, info)
+            verify_checkout_staging(home, stage)
         require(pending is None and identity is not None and record.keys() == {'schema_version', 'job', 'entries'}
                 and record['job'] == [str(home.root), str(target), list(identity), operation, source]
                 and stage.name.startswith(('.private-checkout-for-', legacy_staging_prefix(home, target)))
                 and isinstance(record['entries'], dict) and '.git' in record['entries'],
                 f'Pending checkout no longer matches this target or operation; preserve {stage}.')
         staged = stage / 'checkout'
-        directories(staged)
-        has_staged = entry(staged) is not None
-        require({item.name for item in stage.iterdir()} == ({'publication.json', 'checkout'} if has_staged
-                                                           else {'publication.json'}),
-                f'Unknown entries in checkout staging; preserve {stage}.')
+        has_staged = False
+        if not cleanup:
+            directories(staged)
+            has_staged = entry(staged) is not None
+            require({item.name for item in stage.iterdir()} == ({'publication.json', 'checkout'} if has_staged
+                                                               else {'publication.json'}),
+                    f'Unknown entries in checkout staging; preserve {stage}.')
         published = checkout_layout(staged if has_staged else None, target, record['entries'])
-        if '.git' in published:
+        if cleanup or '.git' in published:
             require(len(published) == len(record['entries']) and exact_checkout(target) is not None,
                     f'Incomplete or unverified published checkout; preserve {stage}.')
-        pending = PendingCheckout(stage, digest(raw), record['entries'], published, has_staged)
+        pending = PendingCheckout(stage, digest(raw), record['entries'], published, has_staged,
+                                  journal if cleanup else None, info is not None)
     return pending
 
 
-def remove_checkout_receipt(stage, pending):
-    # Keep the journal until the empty directory is removed; either state is resumable.
-    staged, journal = stage / 'checkout', stage / 'publication.json'
-    expected = {'publication.json', 'checkout'} if pending.has_staged else {'publication.json'}
-    require({item.name for item in stage.iterdir()} == expected and digest(file_bytes(journal)) == pending.receipt,
-            f'Checkout staging changed before cleanup; preserve {stage}.')
-    if pending.has_staged:
-        staged.rmdir()
-    require({item.name for item in stage.iterdir()} == {'publication.json'},
-            f'Checkout staging changed before cleanup; preserve {stage}.')
-    journal.unlink()
-    stage.rmdir()
+def remove_checkout_receipt(home, pending):
+    stage, final = pending.stage, pending.cleanup
+    with pinned_directory(stage.parent, create=False) as (parent_fd, parent_info):
+        if final is None:
+            staged, journal = stage / 'checkout', stage / 'publication.json'
+            with checkout_directory(stage) as (stage_fd, info):
+                expected = {'publication.json', 'checkout'} if pending.has_staged else {'publication.json'}
+                require({item.name for item in stage.iterdir()} == expected
+                        and digest(file_bytes(journal)) == pending.receipt,
+                        f'Checkout staging changed before cleanup; preserve {stage}.')
+                if pending.has_staged:
+                    staged.rmdir()
+                require({item.name for item in stage.iterdir()} == {'publication.json'},
+                        f'Checkout staging changed before cleanup; preserve {stage}.')
+                binding = cleanup_stage_identity(info)
+                final = stage.with_name(f'{stage.name}.{binding}.receipt')
+                verify_checkout_staging(home, final, directory=False)
+                verify_directory(stage.parent, parent_info)
+                verify_directory(stage, info)
+                # Keep proof of publication through rmdir, including if rmdir already succeeded.
+                rename_exclusive(journal, final, stage_fd, parent_fd)
+        else:
+            binding = CLEANUP_RECEIPT.fullmatch(final.name)[2]
+        verify_directory(stage.parent, parent_info)
+        require(digest(file_bytes(final)) == pending.receipt,
+                f'Checkout receipt changed before cleanup; preserve {final}.')
+        info = check_cleanup_stage(stage, binding)
+        require((info is not None) == pending.stage_present,
+                f'Checkout staging changed before cleanup; preserve {final}.')
+        if info is not None:
+            stage.rmdir()
+        verify_directory(stage.parent, parent_info)
+        require(entry(stage) is None and digest(file_bytes(final)) == pending.receipt,
+                f'Checkout staging changed during cleanup; preserve {final}.')
+        final.unlink()
 
 
 def finish_empty_checkout(staged, target, identity, stamp, pending):
@@ -1281,8 +1392,8 @@ def finish_empty_checkout(staged, target, identity, stamp, pending):
                                 'Unexpected Git metadata at checkout target.')
                     rename_exclusive(item, target / item.name, source_fd, fd)
         verify_directory(target, original)
-        require(len(checkout_layout(layout, target, pending.entries)) == len(pending.entries),
-                'Checkout publication is incomplete.')
+        require(len(checkout_layout(layout, target, pending.entries)) == len(pending.entries)
+                and exact_checkout(target) is not None, 'Checkout publication is incomplete or unverified.')
 
 
 @dataclass(frozen=True)
@@ -1298,7 +1409,8 @@ class Job:
         return {'operation': self.operation, 'path': str(self.path), 'source': self.source,
                 'empty_identity': self.empty_identity, 'empty_stamp': self.empty_stamp,
                 'resume': (str(self.pending.stage), self.pending.receipt, self.pending.published,
-                           self.pending.has_staged) if self.pending else None}
+                           self.pending.has_staged, str(self.pending.cleanup) if self.pending.cleanup else None,
+                           self.pending.stage_present) if self.pending else None}
 
     def check_link_receipts(self, home):
         refuse_pending_claim(home, Path(self.source))
@@ -1319,10 +1431,11 @@ class Job:
                 'Checkout target changed after preview.')
         if self.pending:
             stage = self.pending.stage
-            info = stage.stat()
+            info = stage.stat() if self.pending.stage_present else None
             finish_empty_checkout(stage / 'checkout', self.path, self.empty_identity, self.empty_stamp, self.pending)
-            verify_directory(stage, info)
-            remove_checkout_receipt(stage, self.pending)
+            if info is not None:
+                verify_directory(stage, info)
+            remove_checkout_receipt(home, self.pending)
             return
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1371,11 +1484,10 @@ class Job:
                     pending = PendingCheckout(stage, digest(raw), entries, ())
                     finish_empty_checkout(staged, self.path, self.empty_identity, self.empty_stamp, pending)
                     verify_directory(stage, info)
-                    remove_checkout_receipt(stage, pending)
+                    remove_checkout_receipt(home, pending)
             finally:
                 if not keep_stage:
-                    verify_directory(stage, info)
-                    shutil.rmtree(stage)
+                    discard_checkout_stage(stage, info)
 
 
 def checkout_job(home, operation, path, source):

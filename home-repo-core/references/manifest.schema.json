@@ -49,10 +49,15 @@
         "group": {"$ref": "#/$defs/segment"},
         "mode": {"$ref": "#/$defs/mode"},
         "remote": {
-          "type": ["string", "null"],
-          "minLength": 1,
-          "maxLength": 2048,
-          "not": {"pattern": "^\\s|[\\u0000-\\u001F\\u007F\\uD800-\\uDFFF]|^(?!ssh://[A-Za-z0-9._-]+@[^/?#@]*(?:[/?#]|$))[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@"}
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "not": {"pattern": "^\\s|[\\u0000-\\u001F\\u007F\\uD800-\\uDFFF]|^(?!ssh://[A-Za-z0-9._-]+@[^/?#@]*(?:[/?#]|$))[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*@"}
+            }
+          ]
         },
         "hint": {"type": "string", "maxLength": 160, "not": {"pattern": "[:/\\\\%~<>`\\u0000-\\u001F\\u007F\\uD800-\\uDFFF]"}},
         "directory": {

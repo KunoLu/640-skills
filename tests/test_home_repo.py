@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import stat
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,25 @@ OVERRIDES = f'{META}/local-overrides.json'
 ORIGIN = 'https://example.invalid/acme/member.git'
 
 
+def remove_fixture_tree(root):
+    def onexc(function, path, exc):
+        if not isinstance(exc, PermissionError) or function is not os.unlink:
+            raise exc
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or info.st_mode & stat.S_IWRITE):
+            raise exc
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+
+    if os.name != 'nt':
+        shutil.rmtree(root)
+    elif sys.version_info >= (3, 12):
+        shutil.rmtree(root, onexc=onexc)
+    else:
+        shutil.rmtree(root, onerror=lambda function, path, error: onexc(function, path, error[1]))
+
+
 def files(root):
     return {p.relative_to(root).as_posix(): p.read_bytes()
             for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
@@ -28,9 +48,8 @@ def files(root):
 
 class HomeRepoTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix='hr-')
-        self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name).resolve()
+        self.base = Path(tempfile.mkdtemp(prefix='hr-')).resolve()
+        self.addCleanup(remove_fixture_tree, self.base)
         self.home = self.base / 'home'
         self.home.mkdir()
         (self.base / 'config').mkdir()
@@ -40,8 +59,10 @@ class HomeRepoTests(unittest.TestCase):
         self.env.update(SBTD_HOME_REGISTRY=str(self.registry), PYTHONUTF8='1',
                         HOME=str(self.base), XDG_CONFIG_HOME=str(self.base / 'xdg'),
                         LOCALAPPDATA=str(self.base / 'appdata'), GIT_CONFIG_NOSYSTEM='1',
-                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT='1',
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT='3',
                         GIT_CONFIG_KEY_0='init.defaultBranch', GIT_CONFIG_VALUE_0='main',
+                        GIT_CONFIG_KEY_1='maintenance.auto', GIT_CONFIG_VALUE_1='false',
+                        GIT_CONFIG_KEY_2='gc.auto', GIT_CONFIG_VALUE_2='0',
                         GIT_AUTHOR_NAME='Home Contract', GIT_COMMITTER_NAME='Home Contract',
                         GIT_AUTHOR_EMAIL='home@example.invalid',
                         GIT_COMMITTER_EMAIL='home@example.invalid')
@@ -74,8 +95,10 @@ class HomeRepoTests(unittest.TestCase):
         path.mkdir(parents=True)
         args = ('--separate-git-dir', common) if common else ()
         self.git(path, 'init', '-q', *args)
-        (path / 'AGENTS.md').write_text('Child rules\n', encoding='utf-8')
-        self.git(path, 'add', 'AGENTS.md')
+        # Git on Windows can convert text at checkout even with global settings disabled.
+        (path / '.gitattributes').write_bytes(b'AGENTS.md text eol=lf\n')
+        (path / 'AGENTS.md').write_bytes(b'Child rules\n')
+        self.git(path, 'add', '.gitattributes', 'AGENTS.md')
         self.git(path, 'commit', '-qm', 'base')
         if origin:
             self.git(path, 'remote', 'add', 'origin', origin)
@@ -247,6 +270,19 @@ class HomeRepoTests(unittest.TestCase):
                     self.call(*args, code=1)
                     self.assertEqual((self.home / MANIFEST).read_bytes(), manifest)
 
+    def test_originless_git_checkout_writes_schema_valid_manifest(self):
+        validator = Draft202012Validator(json.loads((CORE / 'references/manifest.schema.json').read_bytes()))
+        source = self.repo(self.base / 'originless')
+        self.assertEqual(self.git(source, 'remote'), '')
+        for scope in ('team', 'personal'):
+            with self.subTest(scope=scope):
+                home = self.base / scope
+                self.apply('setup', '--path', home, '--scope', scope)
+                self.apply('add', source, '--mode', 'pointer-only', cwd=home)
+                manifest = json.loads((home / MANIFEST).read_bytes())
+                self.assertIsNone(manifest['repos'][0]['remote'])
+                validator.validate(manifest)
+
     def test_personal_origin_keeps_valid_local_paths_and_rejects_raw_controls(self):
         self.apply('setup')
         upstream = self.repo(self.base / 'source with spaces')
@@ -405,7 +441,7 @@ runpy.run_path(script, run_name="__main__")
                     marker.write_bytes(b'preserve')
                     self.call(*args, '--confirm-plan', preview['plan_id'], code=1)
                     self.assertEqual(marker.read_bytes(), b'preserve')
-                    shutil.rmtree(lock)
+                    remove_fixture_tree(lock)
                 else:
                     runner = ['-c', '''import os, runpy, sys
 from pathlib import Path
@@ -562,6 +598,7 @@ except core['HomeError'] as failure:
     def test_unsafe_targets_preserve_originals(self):
         child = self.repo(self.base / 'child')
         before = files(child)
+        paths = {path.relative_to(child) for path in child.rglob('*')}
         self.call('setup', '--path', child / 'inside', code=1)
         self.apply('setup')
         self.call('add', self.home, '--mode', 'pointer-only', code=1)
@@ -575,12 +612,28 @@ except core['HomeError'] as failure:
         self.call('sync', code=1)
         self.assertTrue(claimant.is_symlink())
         self.assertEqual(files(child), before)
+        self.assertEqual({path.relative_to(child) for path in child.rglob('*')}, paths)
         manifest = self.home / MANIFEST
         value = json.loads(manifest.read_bytes())
         value['schema_version'] = 2
         manifest.write_text(json.dumps(value), encoding='utf-8')
         self.call('setup', code=1)
         self.assertEqual(json.loads(manifest.read_bytes())['schema_version'], 2)
+
+    def test_fixture_clone_checks_out_exact_bytes_with_crlf_default(self):
+        source = self.repo(self.base / 'source')
+        clone = self.base / 'clone'
+        self.git(self.base, '-c', 'core.autocrlf=true', 'clone', '-q', '--', source, clone)
+        self.assertEqual((clone / 'AGENTS.md').read_bytes(), b'Child rules\n')
+
+    def test_git_fixture_commit_does_not_spawn_background_maintenance(self):
+        trace = self.base / 'git.trace'
+        self.env['GIT_TRACE2_EVENT'] = str(trace)
+        self.repo(self.base / 'source')
+        events = (json.loads(line) for line in trace.read_bytes().splitlines())
+        maintenance = [event['argv'] for event in events if event['event'] == 'child_start'
+                       and '--auto' in event['argv'] and {'maintenance', 'gc'}.intersection(event['argv'])]
+        self.assertEqual(maintenance, [])
 
     def test_clone_missing_and_approved_empty_targets(self):
         self.apply('setup')
@@ -589,7 +642,7 @@ except core['HomeError'] as failure:
         self.apply('clone', remote, '--alias', 'copy')
         checkout = self.home / 'repos/copy'
         self.assertEqual((checkout / 'AGENTS.md').read_bytes(), (source / 'AGENTS.md').read_bytes())
-        shutil.rmtree(checkout)
+        remove_fixture_tree(checkout)
         checkout.mkdir()
         marker = checkout / 'owner.txt'
         marker.write_text('keep', encoding='utf-8')
@@ -709,7 +762,7 @@ raise SystemExit(main())
                 args = ('clone', source.as_uri(), '--alias', alias)
                 if alias == 'sync':
                     self.apply(*args)
-                    shutil.rmtree(target)
+                    remove_fixture_tree(target)
                     args = ('sync', '--clone-missing')
                 if approved_empty:
                     target.mkdir(parents=True)
@@ -808,7 +861,7 @@ raise SystemExit(main())
             with self.subTest(cut=cut, damage=damage):
                 for leftover in target.parent.glob('.private-checkout-*'):
                     leftover.rename(Path(tempfile.mkdtemp(dir=self.base)) / leftover.name)
-                shutil.rmtree(target)
+                remove_fixture_tree(target)
                 target.mkdir()
                 identity = target.stat()
                 approval = self.call(*args, code=2)['plan_id']
@@ -858,6 +911,108 @@ raise SystemExit(main())
                     self.assertEqual((target / 'AGENTS.md').read_bytes(), b'Child rules\n')
                     self.assertEqual(self.apply(*args)['status'], 'unchanged')
                 self.assertEqual((self.home / MANIFEST).read_bytes(), before_manifest)
+
+    def test_receipt_cleanup_interruption_requires_verified_reapproval(self):
+        source = self.repo(self.base / 'source')
+        runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+rmdir = Path.rmdir
+def interrupt(path):
+    if os.environ['CUT'] == 'missing' and path.name == 'checkout':
+        rmdir(path)
+        (path.parent / 'publication.json').unlink()
+    elif path.name.startswith('.private-checkout-') and not list(path.iterdir()):
+        if os.environ['CUT'] == 'removed-stage':
+            rmdir(path)
+    else:
+        return rmdir(path)
+    print('Interrupted during final checkout receipt cleanup', flush=True)
+    os._exit(92)
+Path.rmdir = interrupt
+runpy.run_path(script, run_name='__main__')
+''', str(SCRIPT)]
+        for cut in ('clone', 'removed-stage', 'init', 'sync', 'missing'):
+            with self.subTest(cut=cut):
+                home = self.base / cut
+                self.apply('setup', '--path', home)
+                target = home / 'repos/copy'
+                args = ('clone', source.as_uri(), '--alias', 'copy')
+                if cut == 'init':
+                    args = ('add', 'copy', '--init')
+                elif cut == 'sync':
+                    target = self.base / 'external-copy'
+                    self.apply(*args, '--mode', 'symlink', '--destination', target, cwd=home)
+                    link = home / 'repos/copy'
+                    link.unlink()
+                    remove_fixture_tree(target)
+                    args = ('sync', '--clone-missing')
+                target.mkdir(parents=True)
+                identity = target.stat()
+                plan = self.call(*args, cwd=home, code=2)['plan_id']
+                interrupted = self.run_cli(*args, '--confirm-plan', plan, cwd=home, runner=runner,
+                                           env={**self.env, 'CUT': cut})
+                self.assertEqual(interrupted.returncode, 92, interrupted.stdout + interrupted.stderr)
+                self.assertTrue(Path(self.git(target, 'rev-parse', '--show-toplevel')).samefile(target))
+                if cut != 'init':
+                    self.assertEqual(self.git(target, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
+                before = files(home)
+                entries = set(target.parent.iterdir())
+                error = 'no publication receipt' if cut == 'missing' else 'Pending checkout'
+                for claim in (('add', target), ('clone', target)):
+                    with self.subTest(claim=claim[0]):
+                        self.assertIn(error, self.call(*claim, cwd=home, code=1)['error'])
+                self.call(*args, '--confirm-plan', plan, cwd=home, code=1)
+                self.assertEqual(files(home), before)
+                self.assertEqual(set(target.parent.iterdir()), entries)
+                if cut == 'sync':
+                    other = self.base / 'other'
+                    self.apply('setup', '--path', other)
+                    before_other = files(other)
+                    alternate = self.base / 'alternate'
+                    alternate.symlink_to(target, target_is_directory=True)
+                    self.assertIn(error, self.call('add', alternate, '--mode', 'symlink',
+                                                   cwd=other, code=1)['error'])
+                    for repair in (('sync',), ('doctor', '--fix')):
+                        self.assertIn(error, self.call(*repair, cwd=home, code=1)['error'])
+                    self.assertFalse(link.exists())
+                    self.assertEqual(files(other), before_other)
+                if cut == 'missing':
+                    self.assertIn(error, self.call(*args, cwd=home, code=1)['error'])
+                    continue
+                if cut == 'clone':
+                    stage, = (path for path in entries if path != target and path.is_dir())
+                    receipt, = entries - {stage, target}
+                    raw = receipt.read_bytes()
+                    owner = stage / 'owner.txt'
+                    owner.write_bytes(b'preserve')
+                    self.assertIn('staging changed', self.call(*args, cwd=home, code=1)['error'])
+                    self.assertEqual(owner.read_bytes(), b'preserve')
+                    owner.unlink()
+                    saved = stage.rename(self.base / 'held-stage')
+                    stage.mkdir()
+                    self.assertIn('staging changed', self.call(*args, cwd=home, code=1)['error'])
+                    stage.rmdir()
+                    saved.rename(stage)
+                    receipt.write_bytes(b'{')
+                    self.assertIn('publication', self.call(*args, cwd=home, code=1)['error'])
+                    self.assertEqual(receipt.read_bytes(), b'{')
+                    receipt.write_bytes(raw)
+                if cut == 'removed-stage':
+                    # A receipt outside the removed stage still binds every published entry.
+                    changed = target / 'AGENTS.md'
+                    held = changed.rename(self.base / 'held-rules')
+                    self.assertIn('Checkout entries changed', self.call(*args, cwd=home, code=1)['error'])
+                    self.assertFalse(changed.exists())
+                    held.rename(changed)
+                self.assertEqual(self.apply(*args, cwd=home)['status'], 'applied')
+                self.assertEqual(set(target.parent.glob('.private-checkout-*')), set())
+                self.assertTrue(os.path.samestat(identity, target.stat()))
+                self.assertEqual(self.call('status', cwd=home)['repos'][0]['alias'], 'copy')
+                if cut == 'sync':
+                    self.assertTrue(link.samefile(target))
+                else:
+                    self.apply('add', target, cwd=home)
 
     def interrupt_after_git_publication(self, args, target, *, cwd=None):
         target.mkdir(parents=True)
@@ -928,7 +1083,7 @@ raise SystemExit(main())
         self.apply(*args)
         link = self.home / 'repos/source'
         link.unlink()
-        shutil.rmtree(target)
+        remove_fixture_tree(target)
         sync = ('sync', '--clone-missing')
         old_plan = self.interrupt_after_git_publication(sync, target)
         receipt, = target.parent.glob('.private-checkout-*/publication.json')
@@ -1088,6 +1243,50 @@ runpy.run_path(script, run_name='__main__')
                 self.assertEqual((self.home / 'AGENTS.md').read_bytes(),
                                  agents + appended.encode() if relative == 'AGENTS.md' else agents)
 
+    def test_aborted_clone_removes_readonly_staging_but_keeps_user_files(self):
+        self.apply('setup')
+        source = self.repo(self.base / 'source')
+        target = self.home / 'repos/copy'
+        runner = ['-c', '''import errno, os, runpy, stat, subprocess, sys
+from pathlib import Path
+script, target = sys.argv.pop(1), Path(os.environ['TARGET'])
+main = runpy.run_path(script)['main']
+run, unlink = subprocess.run, os.unlink
+def observe(command, *args, **kwargs):
+    result = run(command, *args, **kwargs)
+    if 'clone' in command and result.returncode == 0:
+        pack = Path(command[-1]) / '.git/objects/pack'
+        readonly = pack / 'cleanup-probe.idx'
+        readonly.write_bytes(b'staging')
+        readonly.chmod(stat.S_IREAD)
+        target.mkdir()
+        owner = target / readonly.name
+        owner.write_bytes(b'preserve')
+        owner.chmod(stat.S_IREAD)
+    return result
+def deny_readonly(path, *args, **kwargs):
+    if os.name != 'nt' and Path(path).name == 'cleanup-probe.idx':
+        error = PermissionError(errno.EACCES, 'simulated readonly unlink', path)
+        error.winerror = 5
+        raise error
+    return unlink(path, *args, **kwargs)
+subprocess.run, os.unlink = observe, deny_readonly
+if os.name != 'nt' and 'unlink_readonly' in main.__globals__:
+    main.__globals__['unlink_readonly'] = unlink
+raise SystemExit(main())
+''', str(SCRIPT)]
+        args = ('clone', source.as_uri(), '--alias', 'copy')
+        before = (self.home / MANIFEST).read_bytes()
+        approval = self.call(*args, code=2)['plan_id']
+        result = self.call(*args, '--confirm-plan', approval, code=3, runner=runner,
+                           env={**self.env, 'TARGET': str(target)})
+        self.assertIn('Checkout target must be empty', result['error'])
+        self.assertEqual(list(target.parent.glob('.private-checkout-*')), [])
+        owner = target / 'cleanup-probe.idx'
+        self.assertEqual(owner.read_bytes(), b'preserve')
+        self.assertFalse(owner.stat().st_mode & 0o200)
+        self.assertEqual((self.home / MANIFEST).read_bytes(), before)
+
     def test_sync_clone_rechecks_allow_earlier_jobs(self):
         self.git(self.home, 'init', '-q')
         self.apply('setup')
@@ -1095,7 +1294,7 @@ runpy.run_path(script, run_name='__main__')
         targets = [self.home / 'repos' / alias for alias in ('first', 'second')]
         for target in targets:
             self.apply('clone', source.as_uri(), '--alias', target.name)
-            shutil.rmtree(target)
+            remove_fixture_tree(target)
         targets[1].mkdir()
         before = (self.home / MANIFEST).read_bytes()
         args = ('sync', '--clone-missing')

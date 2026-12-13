@@ -44,7 +44,7 @@
 
 Home 锁 `.sbtd-home/.lock` 覆盖成员和派生写入；设置需要注册表时按 Home 后注册表取锁。注册表使用稳定的相邻锁文件，不锁会被替换的文件本身。先安装 ignore；创建新 checkout 必须成功后才能成为成员。私有覆盖及其暂存路径均经 ignore 核验，然后发布唯一成员真源 `manifest.json`。索引、链接、规则视图和注册表落后时，可重新预览 `sync`、`status --doctor --fix` 或 `setup`。未登记的克隆目录不自动删除，须重新核对再登记。每份文件同目录原子替换，不承诺跨文件、跨卷事务或断电回滚。锁协调本工具进程，不替代 Home 目录的用户权限隔离。未知格式、破损边界与用户自定义段落不覆写。读侧不补写、不创建锁、不读取派生视图来授权。
 
-`sync --clone-missing` 先处理已登记目标的续接收据。即使 `.git` 已就位，仍须核对收据、目标身份和已发布条目，再凭新批准续接。校验完成后若只剩收据，也可按同样流程完成清理。未知、缺失或有变化的内容均保留，不重新克隆覆盖。Git 返回后，发布前重新验证实际成员路径的 ignore 保护和获批前态。多仓操作中，已成功的前序发布不回滚；不将新发现的变化纳入旧批准。
+`sync --clone-missing` 先处理已登记目标的续接收据。即使 `.git` 已就位，仍须核对收据、目标身份和已发布条目，再凭新批准续接。校验完成后，保留私有收据直到空暂存目录已移除；任一步中断后均可按同样流程完成清理。未知、缺失或有变化的内容均保留，不重新克隆覆盖。Git 返回后，发布前重新验证实际成员路径的 ignore 保护和获批前态。多仓操作中，已成功的前序发布不回滚；不将新发现的变化纳入旧批准。
 
 发现同一物理目标的中断收据时，不能按已有路径纳管，也不能借用别名、另一 Home 或重建软链认领。收据或其暂存异常时保留现场，不以 `.git` 已存在为完成证明。未登记 checkout 按原 `clone` 或 `add --init` 操作重新预览；已登记的补克隆可用 `sync --clone-missing`。仅原 Home、目标、操作与来源一致且现场可验证时，才允许新批准续接。相邻独立 checkout 不因共享远端或父目录而被阻断。
 
@@ -86,6 +86,11 @@ Scenario: 共享 origin 按原值验证
   But 合规网络定位符保持原样，personal 仍可使用本机路径和 file:// 来源
   And 合规的混合大小写 ASCII 主机及带前导零的有效端口原样保存，只在比较远端时规范化
 
+Scenario: 无 origin 的现有仓仍可登记
+  Given 一个经过验证的 Git 仓没有配置 origin
+  When 用户在 team 或 personal Home 批准按路径纳管
+  Then manifest 记录 remote 为 null，并通过 Draft 2020-12 Schema 校验
+
 Scenario: 竞争或中断后保留已提交成员
   Given 多个终端持有同一前态的不同计划
   When 它们并发审批写入，或在 manifest 发布后派生更新被中断
@@ -112,6 +117,12 @@ Scenario: 不能用已有路径认领待续接 checkout
   Then 即使文件齐全也拒绝，保留待续接现场和已登记成员
   And 旧批准不接纳后来出现的收据
   But 原操作可在现场可验证时凭新批准续接，独立 checkout 仍可正常登记
+
+Scenario: 收据最后清理中断仍需验证并重新批准
+  Given 获批的 checkout 已校验并发布，清理在移除空暂存目录之前或之后中断
+  When 用户重新预览原 clone、add --init 或 sync --clone-missing
+  Then 只有收据及现场仍可核对才允许新批准；路径纳管和软链修复仍不得认领
+  But 真正缺失收据、暂存非空或已更换，或 checkout 有变化时拒绝并保留现场
 ```
 
 追溯：`test_parent_levels_and_linked_checkout`、`test_remote_hints_ambiguity_and_explicit_membership`、`test_separate_git_dir_requires_proof`、`test_team_payload_rejects_local_paths`、`test_team_origin_agrees_with_schema`、`test_concurrent_writers_reject_stale_plan`、`test_interrupted_publication_recovers_views`、`test_interrupted_checkout_is_not_an_enrolled_member`、`test_checkout_publication_never_overwrites_a_concurrent_target`、`test_handoff_privacy_and_concurrency`、`test_portable_paths_and_encoding`。
@@ -119,6 +130,8 @@ Scenario: 不能用已有路径认领待续接 checkout
 本轮补充追溯：`test_sync_recovers_post_git_publication_receipts`、`test_personal_origin_keeps_valid_local_paths_and_rejects_raw_controls`。
 
 第三轮追溯：`test_add_refuses_to_claim_interrupted_nested_checkout`、`test_pending_external_checkout_is_not_claimed_by_another_home`、`test_pending_init_invalidates_existing_checkout_approval`、`test_receipt_appearing_during_apply_preserves_claim_and_checkout`、`test_remote_hints_ambiguity_and_explicit_membership`。
+
+第四轮追溯：`test_receipt_cleanup_interruption_requires_verified_reapproval`、`test_originless_git_checkout_writes_schema_valid_manifest`、`test_aborted_clone_removes_readonly_staging_but_keeps_user_files`。
 
 ### AC-09 · 写入审批、视图与 Git 零污染
 
