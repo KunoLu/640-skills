@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date
+import errno
 import hashlib
 import io
 import json
@@ -12,11 +13,11 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shlex
+import shutil
 import stat
 from string import Template
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import time
 from urllib.parse import unquote, urlsplit
 
@@ -166,11 +167,20 @@ def json_object(raw, label):
 
 
 @contextmanager
-def file_lock(path):
+def file_lock(path, before_create=None):
     regular(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     regular(path)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if before_create is not None:
+            before_create()
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = os.open(path, flags)
     try:
         require(regular(path) is not None and os.path.samestat(os.fstat(fd), path.stat()),
                 f'Lock file changed: {path}')
@@ -404,6 +414,9 @@ def home_location(path):
 
 
 def network_remote(value):
+    # urlsplit discards leading ASCII spaces and embedded tabs/newlines.
+    if value.startswith(' ') or CONTROL.search(value):
+        return None
     scp = SCP.fullmatch(value)
     if scp:
         host, name = scp[2], scp[3]
@@ -801,9 +814,9 @@ def same_git_home(home):
     return top is not None and same(top, home.root)
 
 
-def prove_ignored_file(home, path):
+def prove_ignored_file(home, path, *, directory=False):
     if same_git_home(home):
-        relative = path.relative_to(home.root).as_posix()
+        relative = path.relative_to(home.root).as_posix() + ('/' if directory else '')
         result = git(home.root, 'check-ignore', '--quiet', '--', relative)
         require(result.returncode == 0, f'Private path is not ignored by Git: {relative}.')
     else:
@@ -1030,9 +1043,7 @@ def target_safe(path, home_root):
     if worktree is None:
         require(git(parent, 'rev-parse', '--absolute-git-dir').returncode != 0,
                 'New checkout target is inside Git metadata.')
-    require(not path.exists() or next(path.iterdir(), None) is None, f'Checkout target must be empty: {path}')
-    info = entry(path)
-    return (info.st_dev, info.st_ino) if info else None
+    return entry(path)
 
 
 def checkout_target(home, path):
@@ -1043,26 +1054,151 @@ def checkout_target(home, path):
     return target
 
 
-def publish_checkout(staged, destination, expected):
-    """Materialize without replacing any destination entry, even an empty directory."""
-    with pinned_directory(destination, create=False) as (parent, original):
-        require((original.st_dev, original.st_ino) == expected, 'Checkout target changed during publication.')
-        require(not os.listdir(parent if parent is not None else destination), 'Checkout target became nonempty.')
-        for item in sorted(staged.iterdir(), key=lambda item: item.name == '.git'):
-            target = destination / item.name
-            endpoint = item.name if parent is not None else target
-            verify_directory(destination, original)
-            info = item.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                os.symlink(os.readlink(item), endpoint, dir_fd=parent,
-                           target_is_directory=bool(getattr(info, 'st_file_attributes', 0) & 0x10))
-            elif stat.S_ISDIR(info.st_mode) and not reparse(info):
-                os.mkdir(endpoint, mode=stat.S_IMODE(info.st_mode), dir_fd=parent)
-                child = os.stat(endpoint, dir_fd=parent, follow_symlinks=False)
-                publish_checkout(item, target, (child.st_dev, child.st_ino))
-            else:
-                require(stat.S_ISREG(info.st_mode) and not reparse(info), 'Unexpected type in staged checkout.')
-                os.link(item, endpoint, dst_dir_fd=parent, follow_symlinks=False)
+@contextmanager
+def checkout_directory(path):
+    with pinned_directory(path, create=False) as (fd, original):
+        if os.name != 'nt':
+            yield fd, original
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        open_directory = kernel.CreateFileW
+        open_directory.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        open_directory.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        # Share reads and writes but deny rename/delete while the directory is pinned.
+        handle = open_directory(str(path), 1, 3, None, 3, 0x02200000, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            verify_directory(path, original)
+            yield None, original
+        finally:
+            kernel.CloseHandle(handle)
+
+
+def rename_exclusive(source, target, source_fd, target_fd):
+    if os.name == 'nt':
+        os.rename(source, target)  # Windows rename refuses an existing entry.
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin' and hasattr(libc, 'renameatx_np'):
+        rename, exclusive = libc.renameatx_np, 0x4  # RENAME_EXCL
+    elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        rename, exclusive = libc.renameat2, 1  # RENAME_NOREPLACE
+    else:
+        raise HomeError('Exclusive publication is unavailable on this platform.')
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if rename(source_fd, os.fsencode(source.name), target_fd, os.fsencode(target.name), exclusive):
+        code = ctypes.get_errno()
+        if code == errno.EEXIST:
+            raise HomeError(f'Target appeared during publication: {target}')
+        raise OSError(code, os.strerror(code), str(target))
+
+
+def checkout_entry_digest(path):
+    # A move preserves identity and mtime, but can change ctime on the moved entry.
+    def visit(item, *, moved=False):
+        info = item.lstat()
+        key = (item.name, info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_size,
+               None if moved else info.st_ctime_ns)
+        fingerprint.update(json.dumps(key, ensure_ascii=True, separators=(',', ':')).encode('ascii') + b'\0')
+        if not reparse(info) and stat.S_ISDIR(info.st_mode):
+            for child in sorted(item.iterdir()):
+                visit(child)
+        elif stat.S_ISLNK(info.st_mode):
+            fingerprint.update(os.fsencode(os.readlink(item)) + b'\0')
+        else:
+            require(stat.S_ISREG(info.st_mode) and not reparse(info), 'Unexpected type in staged checkout.')
+
+    fingerprint = hashlib.sha256()
+    visit(path, moved=True)
+    return fingerprint.hexdigest()
+
+
+def checkout_layout(staged, target, entries):
+    source = {item.name: item for item in staged.iterdir()}
+    published = {item.name: item for item in target.iterdir()}
+    require(not (source.keys() & published.keys()) and (source.keys() | published.keys()) == entries.keys(),
+            f'Checkout entries changed; preserve the target and private staging: {target}')
+    for name, path in (source | published).items():
+        require(checkout_entry_digest(path) == entries[name], f'Checkout entry changed: {path}')
+    return tuple(sorted(published))
+
+
+@dataclass(frozen=True)
+class PendingCheckout:
+    stage: Path
+    receipt: str
+    entries: dict
+    published: tuple[str, ...]
+
+
+def staging_prefix(home, target):
+    return '.private-checkout-' + digest(json_bytes([str(home.root), str(target)]))[:24] + '-'
+
+
+def verify_checkout_staging(home, stage):
+    if inside(stage, home.root):
+        # Git cannot re-include a child of an excluded directory.
+        prove_ignored_file(home, stage, directory=True)
+    else:
+        home_location(stage)
+
+
+def pending_checkout(home, target, identity, operation, source):
+    pending = None
+    for stage in target.parent.glob(staging_prefix(home, target) + '*'):
+        directories(stage)
+        journal = stage / 'publication.json'
+        if entry(journal) is None:
+            continue
+        info = stage.stat()
+        require(os.name == 'nt' or (info.st_uid == os.geteuid() and not info.st_mode & 0o077),
+                f'Checkout staging is not private: {stage}')
+        verify_checkout_staging(home, stage)
+        raw = file_bytes(journal)
+        record = json_object(raw, 'checkout publication')
+        require(pending is None and record.keys() == {'schema_version', 'job', 'entries'}
+                and record['job'] == [str(home.root), str(target), list(identity), operation, source]
+                and isinstance(record['entries'], dict) and '.git' in record['entries'],
+                f'Pending checkout no longer matches this target or operation; preserve {stage}.')
+        staged = stage / 'checkout'
+        directories(staged)
+        require(entry(staged / '.git') is not None, f'No pending Git metadata in {stage}.')
+        published = checkout_layout(staged, target, record['entries'])
+        pending = PendingCheckout(stage, digest(raw), record['entries'], published)
+    return pending
+
+
+def remove_checkout_receipt(stage):
+    # Never recursively delete a stage after it has become recovery evidence.
+    (stage / 'checkout').rmdir()
+    (stage / 'publication.json').unlink()
+    stage.rmdir()
+
+
+def finish_empty_checkout(staged, target, identity, stamp, pending):
+    with checkout_directory(staged) as (source_fd, source_dir), checkout_directory(target) as (fd, original):
+        require((original.st_dev, original.st_ino) == identity and original.st_ctime_ns == stamp,
+                'Checkout target changed during publication.')
+        require(checkout_layout(staged, target, pending.entries) == pending.published,
+                'Checkout progress changed after preview; preview again.')
+        for item in sorted(staged.iterdir(), key=lambda path: (path.name == '.git', path.name)):
+            verify_directory(staged, source_dir)
+            verify_directory(target, original)
+            if item.name == '.git':
+                require('.git' not in checkout_layout(staged, target, pending.entries),
+                        'Unexpected Git metadata at checkout target.')
+            rename_exclusive(item, target / item.name, source_fd, fd)
+        verify_directory(target, original)
+        require(len(checkout_layout(staged, target, pending.entries)) == len(pending.entries),
+                'Checkout publication is incomplete.')
 
 
 @dataclass(frozen=True)
@@ -1071,12 +1207,16 @@ class Job:
     path: Path
     source: str | None = None
     empty_identity: tuple[int, int] | None = None
+    empty_stamp: int | None = None
+    pending: PendingCheckout | None = None
 
     def action(self):
         return {'operation': self.operation, 'path': str(self.path), 'source': self.source,
-                'empty_identity': self.empty_identity}
+                'empty_identity': self.empty_identity, 'empty_stamp': self.empty_stamp,
+                'resume': (str(self.pending.stage), self.pending.receipt, self.pending.published)
+                if self.pending else None}
 
-    def apply(self, home_root):
+    def apply(self, home):
         if self.operation == 'symlink':
             if self.source is None or not exact_checkout(Path(self.source)):
                 raise HomeError('Symlink target no longer proves Git ownership.')
@@ -1085,28 +1225,73 @@ class Job:
                 endpoint = self.path.name if parent is not None else self.path
                 os.symlink(self.source, endpoint, target_is_directory=True, dir_fd=parent)
             return
-        require(target_safe(self.path, home_root) == self.empty_identity, 'Checkout target changed after preview.')
+        require(checkout_job(home, self.operation, self.path, self.source) == self,
+                'Checkout target changed after preview.')
+        if self.pending:
+            stage = self.pending.stage
+            info = stage.stat()
+            finish_empty_checkout(stage / 'checkout', self.path, self.empty_identity, self.empty_stamp, self.pending)
+            verify_directory(stage, info)
+            remove_checkout_receipt(stage)
+            return
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix='.private-checkout-', dir=self.path.parent) as directory:
-            staged = Path(directory) / 'checkout'
-            if self.operation == 'init':
-                result = git(Path(directory), 'init', '--quiet', '--template=', '--', str(staged))
-            else:
-                assert self.source is not None
-                result = git(Path(directory), 'clone', '--quiet', '--no-local', '--template=', '--',
-                             self.source, str(staged), timeout=120)
-            require(result.returncode == 0, f'Git {self.operation} failed; inspect the source and retry with a fresh plan.')
-            require(target_safe(self.path, home_root) == self.empty_identity, 'Checkout target changed during Git operation.')
-            if self.empty_identity is None:
-                with pinned_directory(self.path.parent) as (parent, original):
-                    verify_directory(self.path.parent, original)
-                    endpoint = self.path.name if parent is not None else self.path
-                    os.mkdir(endpoint, dir_fd=parent)
-                    identity = os.stat(endpoint, dir_fd=parent, follow_symlinks=False)
-                approved_directory = (identity.st_dev, identity.st_ino)
-            else:
-                approved_directory = self.empty_identity
-            publish_checkout(staged, self.path, approved_directory)
+        with checkout_directory(self.path.parent) as (fd, original):
+            name = staging_prefix(home, self.path) + os.urandom(12).hex()
+            stage = self.path.parent / name
+            os.mkdir(name if fd is not None else stage, 0o700, dir_fd=fd)
+            info = os.stat(name if fd is not None else stage, dir_fd=fd, follow_symlinks=False)
+            staged = stage / 'checkout'
+            keep_stage = False
+            try:
+                verify_directory(self.path.parent, original)
+                verify_directory(stage, info)
+                verify_checkout_staging(home, stage)
+                if self.operation == 'init':
+                    result = git(stage, 'init', '--quiet', '--template=', '--', str(staged))
+                else:
+                    assert self.source is not None
+                    result = git(stage, 'clone', '--quiet', '--no-local', '--template=', '--',
+                                 self.source, str(staged), timeout=120)
+                require(result.returncode == 0,
+                        f'Git {self.operation} failed; inspect the source and retry with a fresh plan.')
+                require(checkout_job(home, self.operation, self.path, self.source) == self,
+                        'Checkout target changed during Git operation.')
+                verify_directory(self.path.parent, original)
+                verify_directory(stage, info)
+                verify_checkout_staging(home, stage)
+                directories(staged / '.git')
+                require((staged / '.git').is_dir(), 'Missing staged Git directory.')
+                if self.empty_identity is None:
+                    with checkout_directory(stage) as (stage_fd, stage_info):
+                        require(os.path.samestat(stage_info, info), 'Checkout staging changed.')
+                        staged_info = staged.stat()
+                        rename_exclusive(staged, self.path, stage_fd, fd)
+                        verify_directory(self.path, staged_info)
+                else:
+                    entries = {item.name: checkout_entry_digest(item) for item in staged.iterdir()}
+                    raw = json_bytes({'schema_version': 1, 'job': [str(home.root), str(self.path),
+                                     self.empty_identity, self.operation, self.source], 'entries': entries})
+                    replace_file(stage / 'publication.json', None, raw, private=True)
+                    keep_stage = True
+                    pending = PendingCheckout(stage, digest(raw), entries, ())
+                    finish_empty_checkout(staged, self.path, self.empty_identity, self.empty_stamp, pending)
+                    verify_directory(stage, info)
+                    remove_checkout_receipt(stage)
+            finally:
+                if not keep_stage:
+                    verify_directory(stage, info)
+                    shutil.rmtree(stage)
+
+
+def checkout_job(home, operation, path, source):
+    info = target_safe(path, home.root)
+    if info is None:
+        return Job(operation, path, source)
+    identity = (info.st_dev, info.st_ino)
+    pending = pending_checkout(home, path, identity, operation, source)
+    require(pending is not None or next(path.iterdir(), None) is None, f'Checkout target must be empty: {path}')
+    return Job(operation, path, source, identity, info.st_ctime_ns, pending)
 
 
 def clone_source(value, base, *, explicit):
@@ -1194,7 +1379,7 @@ def add_member(home, args, cwd):
     if mode != 'nested' and home.manifest['scope'] == 'team':
         require(alias not in home.paths or same(Path(home.paths[alias]), path), 'Existing override belongs to another path.')
         home.paths[alias] = str(path)
-    jobs = [] if existing else [Job('init' if args.init else 'clone', path, locator, target_safe(path, home.root))]
+    jobs = [] if existing else [checkout_job(home, 'init' if args.init else 'clone', path, locator)]
     if link := link_job(home, row, path, planned_checkout=bool(jobs)):
         jobs.append(link)
     info = path.stat() if existing else None
@@ -1216,7 +1401,7 @@ def sync_jobs(home, clone_missing):
             if clone:
                 directories(path)
                 source = clone_source(row['remote'], home.root, explicit=True)
-                jobs.append(Job('clone', target, source, target_safe(target, home.root)))
+                jobs.append(checkout_job(home, 'clone', target, source))
             if link := link_job(home, row, path, planned_checkout=clone):
                 jobs.append(link)
     return jobs
@@ -1234,8 +1419,8 @@ class Plan:
     registry: FileChange | None
     witness: tuple | None
 
-    def preview(self):
-        ordered = [self.ignore, *(job for job in self.jobs if job.operation != 'symlink'),
+    def preview(self, initial_ignore=None):
+        ordered = [initial_ignore or self.ignore, *(job for job in self.jobs if job.operation != 'symlink'),
                    self.override, self.manifest, *self.views,
                    *(job for job in self.jobs if job.operation == 'symlink'), self.registry]
         targets = [item.action() for item in ordered if item is not None]
@@ -1253,7 +1438,7 @@ class Plan:
         verify_ignored(self.home, members=True)
         for job in self.jobs:
             if job.operation != 'symlink':
-                job.apply(self.home.root)
+                job.apply(self.home)
         if self.override:
             self.override.apply(lambda path: prove_ignored_file(self.home, path))
         self.manifest.apply()
@@ -1261,7 +1446,7 @@ class Plan:
             view.apply()
         for job in self.jobs:
             if job.operation == 'symlink':
-                job.apply(self.home.root)
+                job.apply(self.home)
         if self.registry:
             try:
                 self.registry.apply()
@@ -1321,6 +1506,24 @@ def create_plan(args, root, cwd):
                 registration(home) if args.action == 'setup' else None, witness)
 
 
+def protect_before_home_lock(plan):
+    change = plan.ignore
+    if entry(plan.home.root / LOCK) is not None or not plan.home.root.is_dir() or not same_git_home(plan.home):
+        return None
+    try:
+        if change.before is None:
+            # An absent .gitignore is not approval to replace a newly created file.
+            with staged_file(change.path, change.after, 0o644) as (temp, fd, original):
+                verify_directory(change.path.parent, original)
+                rename_exclusive(temp, change.path, fd, fd)
+        else:
+            change.apply()
+        verify_ignored(plan.home)
+    except (OSError, HomeError) as exc:
+        raise ApplyError(f'{exc} Check .gitignore and preview again before creating the Home lock.') from exc
+    return change
+
+
 def mutate(args, cwd):
     if args.action == 'setup':
         require(not args.home or not args.path, 'Choose either setup --path or --home.')
@@ -1343,15 +1546,31 @@ def mutate(args, cwd):
             return {'status': 'not-approved'}, 2
         expected = preview['plan_id']
     require(expected == preview['plan_id'], 'Plan changed or approval does not match this operation; preview again.')
-    with file_lock(root / LOCK):
-        plan = create_plan(args, root, cwd)
-        require(expected == plan.preview()['plan_id'], 'Plan changed while waiting for the Home lock; preview again.')
+    initial_ignore = protect_before_home_lock(plan)
+
+    def recheck(phase):
+        current = create_plan(args, root, cwd)
+        if initial_ignore is not None:
+            require(current.ignore.before == current.ignore.after == initial_ignore.after,
+                    'Plan changed: .gitignore differs from the approved protection; preview again.')
+        require(expected == current.preview(initial_ignore)['plan_id'],
+                f'Plan changed while waiting for the {phase} lock; preview again.')
+        return current
+
+    def check_lock_creation():
+        if initial_ignore is not None:
+            require(file_bytes(initial_ignore.path) == initial_ignore.after,
+                    'Plan changed before Home lock creation; preview again.')
+        if same_git_home(plan.home):
+            prove_ignored_file(plan.home, root / LOCK)
+
+    with file_lock(root / LOCK, check_lock_creation):
+        plan = recheck('Home')
         lock = (file_lock(plan.registry.path.with_name(plan.registry.path.name + '.lock'))
                 if plan.registry is not None else nullcontext())
         try:
             with lock:
-                plan = create_plan(args, root, cwd)
-                require(expected == plan.preview()['plan_id'], 'Plan changed while waiting for the registry lock; preview again.')
+                plan = recheck('registry') if plan.registry is not None else plan
                 try:
                     plan.apply()
                 except (OSError, HomeError) as exc:

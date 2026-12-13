@@ -192,6 +192,35 @@ class HomeRepoTests(unittest.TestCase):
         (self.home / OVERRIDES).unlink()
         self.call('parent', '--context', cwd=child, code=1)
 
+    def test_team_origin_agrees_with_schema(self):
+        self.apply('setup', '--scope', 'team')
+        schema = json.loads((CORE / 'references/manifest.schema.json').read_bytes())
+        validator = Draft202012Validator(schema)
+        manifest = (self.home / MANIFEST).read_bytes()
+        cases = (
+            (' ' + ORIGIN, False), ('\u00a0' + ORIGIN, False), (ORIGIN + ' ', False),
+            ('https://user:password@example.invalid/a', False),
+            ('file:///srv/private', False), ('https://example.invalid/../private', False),
+            ('https://example.invalid/a%2fprivate', False),
+            (ORIGIN, True), ('ssh://git@example.invalid:2222/acme/ssh.git', True),
+            ('git@example.invalid:acme/scp.git', True),
+        )
+        for index, (origin, valid) in enumerate(cases):
+            with self.subTest(origin=origin):
+                alias = f'child-{index}'
+                child = self.repo(self.base / alias, origin)
+                row = {'alias': alias, 'group': 'default', 'mode': 'pointer-only', 'remote': origin, 'hint': ''}
+                self.assertEqual(validator.is_valid({**json.loads(manifest), 'repos': [row]}), valid)
+                args = ('add', child, '--mode', 'pointer-only')
+                if valid:
+                    self.apply(*args)
+                    data = json.loads((self.home / MANIFEST).read_bytes())
+                    validator.validate(data)
+                    self.assertEqual(data['repos'][-1]['remote'], origin)
+                else:
+                    self.call(*args, code=1)
+                    self.assertEqual((self.home / MANIFEST).read_bytes(), manifest)
+
     def test_launch_and_zero_write_git_probes(self):
         self.apply('setup', '--scope', 'team')
         git_store = self.base / 'store'
@@ -304,6 +333,112 @@ runpy.run_path(script, run_name="__main__")
         self.assertEqual(self.call()['identity'], 'home')
         self.apply(*args)
         self.assertEqual(len(json.loads(self.registry.read_bytes())['homes']), 3)
+
+    def test_first_git_setup_protects_lock_before_registry_failure(self):
+        for failure in ('busy-lock-path', 'exit'):
+            with self.subTest(failure=failure):
+                home = self.repo(self.base / failure)
+                ignore = home / '.gitignore'
+                original = b'# keep my rules\n/user-cache/\n'
+                ignore.write_bytes(original)
+                args = ('setup', '--path', home)
+                preview = self.call(*args, code=2)
+                self.assertEqual(ignore.read_bytes(), original)
+                self.assertFalse((home / META / '.lock').exists())
+                lock = self.registry.with_name('registry.json.lock')
+                if failure == 'busy-lock-path':
+                    lock.mkdir()
+                    marker = lock / 'owner.txt'
+                    marker.write_bytes(b'preserve')
+                    self.call(*args, '--confirm-plan', preview['plan_id'], code=1)
+                    self.assertEqual(marker.read_bytes(), b'preserve')
+                    shutil.rmtree(lock)
+                else:
+                    runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+open_file = os.open
+def interrupt(path, flags, *args, **kwargs):
+    if Path(path).name == 'registry.json.lock':
+        os._exit(94)
+    return open_file(path, flags, *args, **kwargs)
+os.open = interrupt
+runpy.run_path(script, run_name='__main__')
+''', str(SCRIPT)]
+                    result = self.run_cli(*args, '--confirm-plan', preview['plan_id'], runner=runner)
+                    self.assertEqual(result.returncode, 94, result.stdout + result.stderr)
+                self.assertFalse((home / MANIFEST).exists())
+                self.assertFalse(self.registry.is_file() and any(
+                    row['path'] == str(home) for row in json.loads(self.registry.read_bytes())['homes']))
+                status = self.git(home, '--no-optional-locks', 'status', '--porcelain=v1', '-uall')
+                self.assertNotIn(f'{META}/.lock', status)
+                self.assertTrue(ignore.read_bytes().startswith(original))
+                self.call(*args, '--confirm-plan', preview['plan_id'], code=1)
+                self.apply(*args)
+
+    def test_first_git_setup_refuses_unignored_lock(self):
+        self.git(self.home, 'init', '-q')
+        # First setup in a preconfigured Git worktree with a later exception.
+        other = self.base / 'ignore-template'
+        self.apply('setup', '--path', other)
+        original = (other / '.gitignore').read_bytes() + b'!/.sbtd-home/.lock\n'
+        ignore = self.home / '.gitignore'
+        ignore.write_bytes(original)
+        before = self.git(self.home, '--no-optional-locks', 'status', '--porcelain=v1', '-uall')
+        preview = self.call('setup', code=2)
+        denied = self.call('setup', '--confirm-plan', preview['plan_id'], code=3)
+        self.assertIn('Git does not ignore .sbtd-home/.lock', denied['error'])
+        self.assertEqual(ignore.read_bytes(), original)
+        self.assertFalse((self.home / META).exists())
+        self.assertEqual(self.git(self.home, '--no-optional-locks', 'status', '--porcelain=v1', '-uall'), before)
+
+    def test_first_git_setup_rechecks_approval_after_ignore_publication(self):
+        self.git(self.home, 'init', '-q')
+        preview = self.call('setup', code=2)
+        runner = ['-c', '''import runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+main = runpy.run_path(script)['main']
+rename = main.__globals__['rename_exclusive']
+def change_plan(src, dst, *args):
+    rename(src, dst, *args)
+    if dst.name == '.gitignore':
+        Path('AGENTS.md').write_bytes(b'user changed the plan')
+main.__globals__['rename_exclusive'] = change_plan
+raise SystemExit(main())
+''', str(SCRIPT)]
+        denied = self.call('setup', '--confirm-plan', preview['plan_id'], runner=runner, code=1)
+        self.assertIn('Plan changed', denied['error'])
+        self.assertEqual((self.home / 'AGENTS.md').read_bytes(), b'user changed the plan')
+        self.assertFalse((self.home / MANIFEST).exists())
+        self.assertFalse(self.registry.exists())
+        self.assertNotIn(f'{META}/.lock', self.git(self.home, 'status', '--porcelain=v1', '-uall'))
+        self.apply('setup')
+        self.assertTrue((self.home / 'AGENTS.md').read_bytes().startswith(b'user changed the plan'))
+
+    def test_first_git_setup_preserves_concurrent_ignore_change(self):
+        self.git(self.home, 'init', '-q')
+        ignore = self.home / '.gitignore'
+        ignore.write_bytes(b'# owner rules\n')
+        approval = self.call('setup', code=2)['plan_id']
+        runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+fsync = os.fsync
+def write_concurrently(fd):
+    fsync(fd)
+    Path('.gitignore').write_bytes(b'# owner rules\\n/new-private/\\n')
+os.fsync = write_concurrently
+runpy.run_path(script, run_name='__main__')
+''', str(SCRIPT)]
+        denied = self.call('setup', '--confirm-plan', approval, runner=runner, code=3)
+        self.assertIn('File changed before publication', denied['error'])
+        self.assertEqual(ignore.read_bytes(), b'# owner rules\n/new-private/\n')
+        self.assertFalse((self.home / META / '.lock').exists())
+        self.assertFalse(self.registry.exists())
+        self.call('setup', '--confirm-plan', approval, code=1)
+        self.apply('setup')
+        self.assertTrue(ignore.read_bytes().startswith(b'# owner rules\n/new-private/\n'))
 
     def test_tracked_team_overrides_cannot_prove_membership(self):
         self.git(self.home, 'init', '-q')
@@ -477,25 +612,128 @@ except core['HomeError'] as failure:
                     validator.validate({'schema_version': 1, 'paths': {'frontend': 'D:relative'}})
 
     def test_interrupted_checkout_is_not_an_enrolled_member(self):
+        self.git(self.home, 'init', '-q')
         self.apply('setup')
-        args = ('add', 'pending', '--init')
-        preview = self.call(*args, code=2)
-        runner = ['-c', '''import os, runpy, sys
+        source = self.repo(self.base / 'source')
+        (source / 'nested').mkdir()
+        (source / 'nested/data.txt').write_bytes(b'committed payload')
+        self.git(source, 'add', 'nested')
+        self.git(source, 'commit', '-qm', 'nested payload')
+        runner = ['-c', '''import os, runpy, subprocess, sys
 from pathlib import Path
 script = sys.argv.pop(1)
-real = os.mkdir
-def interrupt(path, *args, **kwargs):
-    if Path(path).name == "pending":
+main = runpy.run_path(script)['main']
+run = subprocess.run
+move = main.__globals__['rename_exclusive']
+def observe(command, *args, **kwargs):
+    result = run(command, *args, **kwargs)
+    if 'clone' in command and result.returncode == 0:
+        staged = Path(command[-1])
+        assert (staged / 'AGENTS.md').read_bytes() == b'Child rules\\n'
+        assert (staged / '.git' / 'HEAD').is_file()
+        if os.environ['EXIT_AT'] == 'staged':
+            print('Real Git checkout has written AGENTS.md and .git/HEAD in staging', flush=True)
+            os._exit(92)
+    return result
+def interrupt(src, dst, *args):
+    move(src, dst, *args)
+    if dst.name == 'AGENTS.md':
+        assert dst.read_bytes() == b'Child rules\\n'
+        assert not (dst.parent / '.git').exists()
+        print('Real Git worktree entry published; .git is still in private staging', flush=True)
         os._exit(92)
-    real(path, *args, **kwargs)
-os.mkdir = interrupt
-runpy.run_path(script, run_name="__main__")
+subprocess.run = observe
+main.__globals__['rename_exclusive'] = interrupt
+raise SystemExit(main())
 ''', str(SCRIPT)]
-        result = self.run_cli(*args, '--confirm-plan', preview['plan_id'], runner=runner)
-        self.assertEqual(result.returncode, 92, result.stdout + result.stderr)
-        replacement = self.repo(self.home / 'repos/pending')
+        for alias in ('missing', 'empty', 'sync'):
+            with self.subTest(alias=alias):
+                approved_empty = alias != 'missing'
+                target = self.home / 'repos' / alias
+                args = ('clone', source.as_uri(), '--alias', alias)
+                if alias == 'sync':
+                    self.apply(*args)
+                    shutil.rmtree(target)
+                    args = ('sync', '--clone-missing')
+                if approved_empty:
+                    target.mkdir(parents=True)
+                original = target.stat() if approved_empty else None
+                preview = self.call(*args, code=2)
+                env = {**self.env, 'EXIT_AT': 'publish' if approved_empty else 'staged'}
+                result = self.run_cli(*args, '--confirm-plan', preview['plan_id'], runner=runner, env=env)
+                self.assertEqual(result.returncode, 92, result.stdout + result.stderr)
+                self.assertFalse((target / '.git').exists(), result.stdout)
+                rows = {row['alias']: row for row in self.call('status', '--git')['repos']}
+                if alias == 'sync':
+                    self.assertIn('missing or unverified', rows[alias]['git_warning'])
+                else:
+                    self.assertNotIn(alias, rows)
+                self.assertNotIn('.private-checkout-', self.git(self.home, 'status', '--porcelain=v1', '-uall'))
+                if approved_empty:
+                    retry = self.run_cli(*args)
+                    self.assertEqual(retry.returncode, 2, result.stdout + retry.stdout + retry.stderr)
+                    self.assertNotEqual(json.loads(retry.stdout)['plan_id'], preview['plan_id'])
+                    self.call(*args, '--confirm-plan', preview['plan_id'], code=1)
+                    self.call('add', target, code=1)
+                    owner = target / 'owner.txt'
+                    owner.write_bytes(b'preserve')
+                    denied = self.call(*args, code=1)
+                    self.assertIn('Checkout entries changed', denied['error'])
+                    self.assertEqual(owner.read_bytes(), b'preserve')
+                    owner.unlink()
+                else:
+                    self.assertFalse(target.exists())
+                self.apply(*args)
+                self.assertEqual(self.git(target, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
+                self.assertEqual((target / 'nested/data.txt').read_bytes(), b'committed payload')
+                if original is not None:
+                    self.assertTrue(os.path.samestat(original, target.stat()))
+
+    def test_checkout_publication_never_overwrites_a_concurrent_target(self):
+        self.apply('setup')
+        source = self.repo(self.base / 'clone-source')
+        runner = ['-c', '''import os, runpy, subprocess, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+target = Path(os.environ['TARGET'])
+main = runpy.run_path(script)['main']
+run = subprocess.run
+move = main.__globals__['rename_exclusive']
+def race(command, *args, **kwargs):
+    result = run(command, *args, **kwargs)
+    if 'clone' in command and result.returncode == 0 and os.environ['RACE'] == 'replace':
+        target.rename(target.with_suffix('.original'))
+        target.mkdir()
+    return result
+def race_at_publication(src, dst, *args):
+    if os.environ['RACE'] == 'missing':
+        # Create an empty directory after the last Python preflight.
+        target.mkdir()
+    elif os.environ['RACE'] == 'populate' and dst.name == 'AGENTS.md':
+        (target / 'owner.txt').write_bytes(b'preserve')
+    move(src, dst, *args)
+subprocess.run = race
+main.__globals__['rename_exclusive'] = race_at_publication
+raise SystemExit(main())
+''', str(SCRIPT)]
+        (self.home / 'repos').mkdir(exist_ok=True)
+        for race in ('missing', 'replace', 'populate'):
+            with self.subTest(race=race):
+                target = self.home / 'repos' / race
+                if race != 'missing':
+                    target.mkdir()
+                args = ('clone', source.as_uri(), '--alias', race)
+                approval = self.call(*args, code=2)['plan_id']
+                env = {**self.env, 'TARGET': str(target), 'RACE': race}
+                self.call(*args, '--confirm-plan', approval, runner=runner, env=env, code=3)
+                self.assertFalse((target / '.git').exists())
+                if race == 'replace':
+                    self.assertTrue(target.with_suffix('.original').is_dir())
+                if race == 'populate':
+                    self.assertEqual((target / 'owner.txt').read_bytes(), b'preserve')
+                else:
+                    self.assertEqual(list(target.iterdir()), [])
         self.assertEqual(self.call('status')['repos'], [])
-        self.call('parent', '--context', cwd=replacement, code=1)
 
     def test_replaced_empty_clone_target_invalidates_approval(self):
         self.apply('setup')
@@ -538,4 +776,34 @@ runpy.run_path(script, run_name="__main__")
         self.assertFalse((self.home / 'repos/nested').exists())
         self.assertFalse((self.home / 'repos/link').is_symlink())
         self.assertFalse((self.home / OVERRIDES).exists())
+        self.assertEqual(self.call('status')['repos'], [])
+
+    def test_clone_staging_must_be_ignored_before_git_writes(self):
+        self.git(self.home, 'init', '-q')
+        self.apply('setup')
+        source = self.repo(self.base / 'source')
+        (self.home / 'keep.txt').write_bytes(b'owner content')
+        ignore = self.home / '.gitignore'
+        original = ignore.read_bytes() + b'!/repos/\n/repos/*\n!/repos/.private-checkout-*/\n'
+        ignore.write_bytes(original)
+        self.assertTrue(self.git(self.home, 'check-ignore', '--no-index', '--', 'repos/copy/'))
+        runner = ['-c', '''import os, runpy, subprocess, sys
+script = sys.argv.pop(1)
+run = subprocess.run
+def detect_clone(command, *args, **kwargs):
+    if 'clone' in command:
+        print('Unexpected Git clone into ' + command[-1], flush=True)
+        os._exit(95)
+    return run(command, *args, **kwargs)
+subprocess.run = detect_clone
+runpy.run_path(script, run_name='__main__')
+''', str(SCRIPT)]
+        args = ('clone', source.as_uri(), '--alias', 'copy')
+        preview = self.call(*args, code=2)
+        result = self.run_cli(*args, '--confirm-plan', preview['plan_id'], runner=runner)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn('Private path is not ignored by Git: repos/.private-checkout-', json.loads(result.stdout)['error'])
+        self.assertEqual(ignore.read_bytes(), original)
+        self.assertEqual((self.home / 'keep.txt').read_bytes(), b'owner content')
+        self.assertEqual(list((self.home / 'repos').iterdir()), [])
         self.assertEqual(self.call('status')['repos'], [])

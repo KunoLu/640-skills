@@ -75,14 +75,27 @@ Scenario: 共享输入不能披露本机路径
   Then 工具拒绝变更，不改写成模糊脱敏文本
   And 允许的团队外部工作树路径只保存在忽略的本机 overrides
 
+Scenario: 共享 origin 按原值验证
+  Given 用户正在维护 team Home
+  When 已有 Git 仓的 origin 带前导空格、凭据或本机路径
+  Then CLI 和 manifest schema 都拒绝原值，不静默裁剪
+  But 合规网络定位符保持原样
+
 Scenario: 竞争或中断后保留已提交成员
   Given 多个终端持有同一前态的不同计划
   When 它们并发审批写入，或在 manifest 发布后派生更新被中断
   Then 另一旧计划须重新预览，读取仍以 manifest 为准
   And 获准重试仅重建可确认的派生资产，保留自定义内容和独立交接单
+
+Scenario: 克隆写盘中断后可重新预览
+  Given 用户批准向缺失目标或已核对身份的空目录克隆本地 Git 来源
+  When Git 已写盘而进程在 checkout 发布完成前退出
+  Then 私有暂存不出现在 Home 的 Git 状态，半成品不成为成员
+  And 缺失目标只公开完整 checkout；获批空目录仍保留原身份，续接须重新批准
+  And 未知目录、替换后的目标和新出现的用户文件均不被覆盖
 ```
 
-追溯：`test_parent_levels_and_linked_checkout`、`test_remote_hints_ambiguity_and_explicit_membership`、`test_separate_git_dir_requires_proof`、`test_team_payload_rejects_local_paths`、`test_concurrent_writers_reject_stale_plan`、`test_interrupted_publication_recovers_views`、`test_handoff_privacy_and_concurrency`、`test_portable_paths_and_encoding`。
+追溯：`test_parent_levels_and_linked_checkout`、`test_remote_hints_ambiguity_and_explicit_membership`、`test_separate_git_dir_requires_proof`、`test_team_payload_rejects_local_paths`、`test_team_origin_agrees_with_schema`、`test_concurrent_writers_reject_stale_plan`、`test_interrupted_publication_recovers_views`、`test_interrupted_checkout_is_not_an_enrolled_member`、`test_checkout_publication_never_overwrites_a_concurrent_target`、`test_handoff_privacy_and_concurrency`、`test_portable_paths_and_encoding`。
 
 ### AC-09 · 写入审批、视图与 Git 零污染
 
@@ -98,6 +111,17 @@ Scenario: 忽略例外不能让新成员出现在 Home 的 Git 状态
   When 用户批准登记该成员
   Then 拒绝创建或登记该成员，不写入团队私有路径
 
+Scenario: 实际克隆暂存目录不得被 Home 的 Git 枚举
+  Given 最终目录被忽略，但 Git 规则单独放行实际克隆暂存目录
+  When 用户批准克隆
+  Then 在 Git 写入前拒绝，不登记成员，不影响原有文件
+
+Scenario: Git Home 的锁从首次创建起即被忽略
+  Given 用户预览首次 setup，且尚未创建 Home 锁
+  When 注册表锁失败、进程中断、其他写入改变原计划或 Git 规则取消锁保护
+  Then 原有内容保留，Git 状态从不列出 Home 锁
+  And 继续需要新预览，不以旧批准覆盖并发变化
+
 Scenario: Home 索引在十一仓时折叠
   Given Home 有十个成员，规则另有用户自定义段落
   When 第十一个成员获准登记
@@ -105,4 +129,4 @@ Scenario: Home 索引在十一仓时折叠
   And Git 不列出已忽略的私有路径，不生成 GEMINI.md
 ```
 
-追溯：`test_preview_requires_bound_approval`、`test_launch_and_zero_write_git_probes`、`test_home_git_privacy_and_fold`、`test_assets_and_schema_contracts`、`test_unsafe_targets_preserve_originals`、`test_clone_missing_and_approved_empty_targets`、`test_unignored_workspace_members_refuse_publication`。
+追溯：`test_preview_requires_bound_approval`、`test_launch_and_zero_write_git_probes`、`test_home_git_privacy_and_fold`、`test_assets_and_schema_contracts`、`test_unsafe_targets_preserve_originals`、`test_clone_missing_and_approved_empty_targets`、`test_unignored_workspace_members_refuse_publication`、`test_clone_staging_must_be_ignored_before_git_writes`、`test_first_git_setup_protects_lock_before_registry_failure`、`test_first_git_setup_refuses_unignored_lock`、`test_first_git_setup_preserves_concurrent_ignore_change`、`test_first_git_setup_rechecks_approval_after_ignore_publication`。
