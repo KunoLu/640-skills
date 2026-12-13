@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Home Repo local team paths",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "paths"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "paths": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?<!\\.)$",
+        "not": {"pattern": "^(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³])(?:\\.|$)"}
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^(?:/(?!/)|[A-Za-z]:[/\\\\]|[/\\\\]{2}(?![?.][/\\\\])[^/\\\\]+[/\\\\][^/\\\\]+)",
+        "not": {"pattern": "[\\u0000-\\u001F\\u007F]"}
+      }
+    }
+  }
+}

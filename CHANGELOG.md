@@ -12,6 +12,7 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 - Support Antigravity (`agy`) setup with an existing native configuration root, including App-only installs. Keep Skills in a single destination and report possible shadowing without writing MCP settings or installing the CLI through npm.
 - Preview global rule destinations for five hosts. Require a pre-existing native root, preserve unapproved custom rules, and support rollback from private multi-file receipts. Exempt explicitly managed `/home` workspaces from the single-repository federation ban without bypassing authorization.
+- Add the standalone Home Repo core with read-only Git discovery, explicit plan approval, and private team paths and handoffs. It is not yet an installable Skill.
 
 ### Fixed
 

@@ -392,6 +392,7 @@ def select_cases(cases, target):
             "test_sbtd_omp_sources", "test_sbtd_retirement",
             "test_project_validation_bounded_output",
             "test_onboard_agy_platform", "test_onboard_global_agents",
+            "test_home_repo",
         )
         if keep:
             selected.append(case)
@@ -523,7 +524,12 @@ def measured_weights(directory, target):
 
 def required_native_cases(target, identities):
     """Critical native checks must execute, not merely be selected and skipped."""
-    required = set()
+    required = {identity for identity in identities if identity.startswith("test_home_repo.")}
+    required.update(f"test_home_repo.HomeRepoTests.{name}" for name in (
+        "test_assets_and_schema_contracts", "test_launch_and_zero_write_git_probes",
+        "test_parent_levels_and_linked_checkout", "test_preview_requires_bound_approval",
+        "test_home_git_privacy_and_fold", "test_interrupted_publication_recovers_views",
+    ))
     required.add("test_onboard_agy_platform.AgyPlatformTests.test_app_only_wrapper_skips_mcp_without_no_mcp_flag")
     case_sensitive = "test_sbtd_upgrade_inventory.PhysicalTargetPlanTests.test_case_sensitive_onboard_provider_uses_selected_installation"
     if target == "windows":

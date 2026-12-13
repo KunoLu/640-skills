@@ -1,0 +1,541 @@
+"""AC-07/08/09: exercise the staged Home core against real Git and the filesystem."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from jsonschema import Draft202012Validator, ValidationError
+
+ROOT = Path(__file__).resolve().parents[1]
+CORE = ROOT / 'home-repo-core'
+SCRIPT = CORE / 'scripts/home_repo.py'
+META = '.sbtd-home'
+MANIFEST = f'{META}/manifest.json'
+OVERRIDES = f'{META}/local-overrides.json'
+ORIGIN = 'https://example.invalid/acme/member.git'
+
+
+def files(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes()
+            for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
+
+
+class HomeRepoTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='hr-')
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name).resolve()
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        (self.base / 'config').mkdir()
+        self.registry = self.base / 'config' / 'registry.json'
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(('GIT_', 'SBTD_HOME_'))}
+        self.env.update(SBTD_HOME_REGISTRY=str(self.registry), PYTHONUTF8='1',
+                        HOME=str(self.base), XDG_CONFIG_HOME=str(self.base / 'xdg'),
+                        LOCALAPPDATA=str(self.base / 'appdata'), GIT_CONFIG_NOSYSTEM='1',
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT='1',
+                        GIT_CONFIG_KEY_0='init.defaultBranch', GIT_CONFIG_VALUE_0='main',
+                        GIT_AUTHOR_NAME='Home Contract', GIT_COMMITTER_NAME='Home Contract',
+                        GIT_AUTHOR_EMAIL='home@example.invalid',
+                        GIT_COMMITTER_EMAIL='home@example.invalid')
+
+    def run_cli(self, *args, cwd=None, env=None, runner=None):
+        return subprocess.run(
+            [sys.executable, '-B', *(runner or [str(SCRIPT)]), '--json', *map(str, args)],
+            cwd=cwd or self.home, env=env or self.env, stdin=subprocess.DEVNULL,
+            capture_output=True, encoding='utf-8', timeout=40,
+        )
+
+    def call(self, *args, code=0, **kwargs):
+        result = self.run_cli(*args, **kwargs)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def apply(self, *args, **kwargs):
+        preview = self.call(*args, code=2, **kwargs)
+        self.assertEqual(preview['status'], 'preview')
+        return self.call(*args, '--confirm-plan', preview['plan_id'], **kwargs)
+
+    def git(self, directory, *args):
+        result = subprocess.run(['git', '-C', str(directory), *map(str, args)], env=self.env,
+                                check=True, capture_output=True, encoding='utf-8')
+        return result.stdout.strip()
+
+    def repo(self, path, origin=None, common=None):
+        path.mkdir(parents=True)
+        args = ('--separate-git-dir', common) if common else ()
+        self.git(path, 'init', '-q', *args)
+        (path / 'AGENTS.md').write_text('Child rules\n', encoding='utf-8')
+        self.git(path, 'add', 'AGENTS.md')
+        self.git(path, 'commit', '-qm', 'base')
+        if origin:
+            self.git(path, 'remote', 'add', 'origin', origin)
+        return path
+
+    def test_preview_requires_bound_approval(self):
+        args = ('setup', '--scope', 'personal')
+        first = self.call(*args, code=2)
+        self.assertEqual(first['status'], 'preview')
+        self.assertFalse(self.registry.exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+        other = self.base / 'other'
+        self.call(*args, '--path', other, '--confirm-plan', first['plan_id'], code=1)
+        self.call(*args, '--confirm', first['plan_id'], code=1)
+        self.call(*args, '--yes', code=1)
+        self.assertFalse(other.exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.call(*args, '--confirm-plan', first['plan_id'])
+        before = files(self.home)
+        plain = subprocess.run([sys.executable, '-B', str(SCRIPT), 'new', 'fresh', '--init'],
+                               cwd=self.home, env=self.env, stdin=subprocess.DEVNULL,
+                               capture_output=True, encoding='utf-8', timeout=20)
+        self.assertEqual(plain.returncode, 2, plain.stderr)
+        self.assertIn('--confirm-plan', plain.stdout)
+        self.call('new', 'fresh', '--init', code=2)
+        self.assertEqual(files(self.home), before)
+        self.assertFalse((self.home / 'repos/fresh').exists())
+        self.call('doctor', '--fix', code=2)
+        self.assertEqual(files(self.home), before)
+
+    def test_parent_levels_and_linked_checkout(self):
+        self.apply('setup')
+        nested = self.repo(self.home / 'repos/web', ORIGIN)
+        self.apply('add', nested, '--alias', 'frontend')
+        child_dir = nested / 'src'
+        child_dir.mkdir()
+        level2 = self.call('context', '--peer', 'frontend', cwd=child_dir)
+        self.assertEqual(level2['level'], 'ancestor')
+        self.assertEqual(level2['peer']['alias'], 'frontend')
+        self.assertEqual(self.call(cwd=child_dir)['identity'], 'member')
+        self.assertEqual(self.call()['identity'], 'home')
+        external = self.base / 'linked'
+        self.git(nested, 'worktree', 'add', '-qb', 'topic', external)
+        result = self.call('parent', '--context', cwd=external)
+        self.assertEqual(result['level'], 'registry')
+        self.assertEqual(result['registered_main_path'], str(nested))
+        self.assertEqual(result['active_checkout'], {'path': str(external), 'branch': 'topic'})
+        self.assertIn(str(external), self.call('launch', 'codex', cwd=external)['argv'])
+        self.assertEqual(self.call('parent', cwd=self.home / 'repos')['home'], str(self.home))
+        self.call('parent', '--context', cwd=self.home / 'repos', code=1)
+        over = {**self.env, 'SBTD_HOME_REPO': str(self.home)}
+        self.assertEqual(self.call('parant', cwd=child_dir, env=over)['level'], 'environment')
+        self.registry.unlink()
+        self.assertEqual(self.call('parent', cwd=external, code=1)['status'], 'not-found')
+        self.assertFalse(self.registry.exists())
+        gitfile = external / '.git'
+        admin = Path(gitfile.read_text().split(': ', 1)[1].strip())
+        (admin / 'gitdir').write_text(str(nested / '.git') + '\n', encoding='utf-8')
+        self.call('parent', '--home', self.home, '--context', cwd=external, code=1)
+
+    def test_remote_hints_ambiguity_and_explicit_membership(self):
+        self.apply('setup')
+        alt = self.base / 'alt'
+        self.apply('setup', '--path', alt)
+        exact = self.repo(self.base / 'exact', ORIGIN)
+        twin = self.repo(self.base / 'twin', 'git@example.invalid:acme/member')
+        self.apply('add', exact, '--mode', 'pointer-only')
+        self.apply('add', twin, '--mode', 'pointer-only', cwd=alt)
+        self.assertEqual(self.call('parent', '--context', cwd=exact)['home'], str(self.home))
+        foreign = self.repo(self.base / 'foreign', ORIGIN)
+        report = self.call('parent', cwd=foreign, code=1)
+        self.assertEqual(report['status'], 'ambiguous')
+        self.assertEqual({row['home'] for row in report['candidates']}, {str(self.home), str(alt)})
+        denied = self.call('parent', '--home', self.home, '--peer', 'exact', cwd=foreign, code=1)
+        self.assertNotIn('peer', denied)
+        self.assertNotIn('context', denied)
+        self.apply('add', exact, '--mode', 'pointer-only', cwd=alt)
+        exact_tie = self.call('parent', '--context', cwd=exact, code=1)
+        self.assertEqual(exact_tie['status'], 'ambiguous')
+        self.assertEqual(self.call('parent', '--home', 'alt', '--context', cwd=exact)['home'], str(alt))
+
+    def test_separate_git_dir_requires_proof(self):
+        self.apply('setup', '--scope', 'team')
+        admin = self.base / 'admin/store'
+        admin.parent.mkdir()
+        child = self.repo(self.base / 'separate', ORIGIN, admin)
+        self.assertEqual(Path(self.git(child, 'rev-parse', '--path-format=absolute', '--git-common-dir')), admin)
+        self.call('add', admin, '--mode', 'pointer-only', code=1)
+        self.call('parent', '--home', self.home, '--context', cwd=child, code=1)
+        self.apply('add', child, '--mode', 'pointer-only')
+        self.assertEqual(self.call('parent', '--context', cwd=child)['registered_main_path'], str(child))
+        linked = self.base / 'linked-separate'
+        self.git(child, 'worktree', 'add', '-q', '--detach', linked)
+        self.assertEqual(self.call('parent', '--context', cwd=linked)['registered_main_path'], str(child))
+
+    def test_team_payload_rejects_local_paths(self):
+        self.apply('setup', '--scope', 'team')
+        child = self.repo(self.base / '本地 child', ORIGIN)
+        manifest = (self.home / MANIFEST).read_bytes()
+        for value in (str(self.base / 'secret'), 'file:///srv/private', r'C:\Users\me\src', r'\\server\share',
+                      '//server/share', '~/src', '../src', 'https://user:password@example.invalid/a',
+                      'https://example.invalid/a%2fUsers%2fme'):
+            with self.subTest(origin=value):
+                self.git(child, 'remote', 'set-url', 'origin', value)
+                self.call('add', child, '--alias', 'child', '--mode', 'pointer-only', code=1)
+                self.assertEqual((self.home / MANIFEST).read_bytes(), manifest)
+        self.git(child, 'remote', 'set-url', 'origin', ORIGIN)
+        for hint in ('root /private/a', 'src C:/private', r'also \\srv\private', 'encoded %2Fprivate'):
+            with self.subTest(hint=hint):
+                self.call('add', child, '--alias', 'child', '--mode', 'pointer-only', '--hint', hint, code=1)
+        self.assertFalse((self.home / OVERRIDES).exists())
+        self.apply('add', child, '--alias', 'child', '--mode', 'pointer-only', '--hint', '中文说明')
+        self.assertEqual(json.loads((self.home / OVERRIDES).read_bytes())['paths'], {'child': str(child)})
+        agents = (self.home / 'AGENTS.md').read_text(encoding='utf-8')
+        self.assertNotIn(ORIGIN, agents)
+        self.assertNotIn(str(self.base), (self.home / MANIFEST).read_text(encoding='utf-8') + agents)
+        (self.home / OVERRIDES).unlink()
+        self.call('parent', '--context', cwd=child, code=1)
+
+    def test_launch_and_zero_write_git_probes(self):
+        self.apply('setup', '--scope', 'team')
+        git_store = self.base / 'store'
+        child = self.repo(self.base / "Démo o'neil", ORIGIN, git_store)
+        link = self.repo(self.base / 'linked-by-symlink', ORIGIN)
+        self.apply('add', child, '--mode', 'pointer-only', '--alias', 'demo')
+        self.apply('link', link, '--mode', 'symlink')
+        alias = self.home / 'repos' / link.name
+        self.assertEqual(alias.resolve(), link)
+        self.assertEqual(self.call('parent', '--context', cwd=link,
+                                   env={**self.env, 'PWD': str(alias)})['level'], 'ancestor')
+        self.assertEqual(self.call('parent', '--context', cwd=link)['level'], 'registry')
+        os.utime(child / 'AGENTS.md', (1, 1))
+        baseline = files(git_store)
+        self.assertEqual(self.call('status', '--git')['repos'][0]['git_status'], '')
+        self.assertEqual(files(git_store), baseline)
+        (child / 'AGENTS.md').write_text('modified child rule\n', encoding='utf-8')
+        self.assertIn(' M AGENTS.md', self.call('status', '--git')['repos'][0]['git_status'])
+        config = self.base / 'never-execute'
+        self.git(child, 'config', 'core.fsmonitor', str(config))
+        self.git(child, 'config', 'filter.bad.clean', 'false')
+        (child / '.gitattributes').write_text('AGENTS.md filter=bad\n', encoding='utf-8')
+        snapshots = tuple(map(files, (child, git_store, link)))
+        env = {**self.env, 'PATH': str(self.base) + os.pathsep + self.env['PATH']}
+        for runtime in ('agy', 'claude', 'codex', 'omp', 'kimi'):
+            with self.subTest(runtime=runtime):
+                route = self.call('env', runtime, env=env)
+                self.assertEqual(route['argv'].count('--add-dir'), 2)
+                self.assertIn(str(child), route['argv'])
+                self.assertEqual(bool(route['interactive']), runtime in ('agy', 'claude'))
+                self.assertTrue(any('common-dir' in line for line in route['warnings']))
+        inspected = self.call('status', '--git', '--doctor')['repos'][0]
+        self.assertEqual(inspected['branch'], 'main')
+        self.assertIsNone(inspected['git_status'])
+        self.assertIn('external filters', inspected['git_warning'])
+        self.assertEqual(tuple(map(files, (child, git_store, link))), snapshots)
+        self.assertIn('explicitly read', (self.home / 'AGENTS.md').read_text(encoding='utf-8'))
+        alias.unlink()
+        self.apply('sync')
+        self.assertEqual(alias.resolve(), link)
+
+    def test_home_git_privacy_and_fold(self):
+        self.git(self.home, 'init', '-q')
+        self.apply('setup', '--scope', 'team')
+        agents = self.home / 'AGENTS.md'
+        agents.write_bytes(agents.read_bytes() + b'\nKeep custom bytes.\n')
+        for i in range(11):
+            self.apply('add', f'child-{i}', '--init', '--group', 'apps')
+            if i == 9:
+                self.assertIn(b'`repos/child-9`', agents.read_bytes())
+        self.assertNotIn(b'`repos/child-9`', agents.read_bytes())
+        self.assertIn(b'[apps](.sbtd-home/groups/apps.md)', agents.read_bytes())
+        self.assertTrue(agents.read_bytes().endswith(b'\nKeep custom bytes.\n'))
+        group = (self.home / META / 'groups/apps.md').read_text(encoding='utf-8')
+        group_path = self.home / META / 'groups/apps.md'
+        group_path.write_bytes(group_path.read_bytes() + b'\nKeep group notes.\n')
+        self.assertIn('`repos/child-10`', group)
+        self.assertNotIn(str(self.home), group)
+        external = self.repo(self.base / 'private', ORIGIN)
+        self.apply('add', external, '--mode', 'pointer-only', '--group', 'apps')
+        self.assertTrue(group_path.read_bytes().endswith(b'\nKeep group notes.\n'))
+        for index in ('repos/child-0/AGENTS.md', OVERRIDES, f'{META}/handoffs/proof.md', f'{META}/.lock'):
+            self.assertTrue(self.git(self.home, 'check-ignore', '--no-index', '--', index))
+        self.assertFalse(any(path in self.git(self.home, 'status', '--porcelain=v1', '-uall')
+                             for path in ('repos/', 'local-overrides.json', '.lock', 'handoffs/')))
+        self.assertTrue((self.home / 'repos/child-0/.git').is_dir())
+        self.assertEqual((self.home / 'CLAUDE.md').read_bytes(), b'@AGENTS.md\n')
+        self.assertFalse((self.home / 'GEMINI.md').exists())
+        (self.home / 'GEMINI.md').write_text('keep', encoding='utf-8')
+        self.assertTrue(any('GEMINI.md' in w for w in self.call('doctor')['warnings']))
+        self.apply('doctor', '--fix')
+        self.assertEqual((self.home / 'GEMINI.md').read_text(encoding='utf-8'), 'keep')
+
+    def test_concurrent_writers_reject_stale_plan(self):
+        self.apply('setup')
+        jobs = [('add', alias, '--init') for alias in ('one', 'two')]
+        requests = [(*args, '--confirm-plan', self.call(*args, code=2)['plan_id']) for args in jobs]
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda args: self.run_cli(*args), requests))
+        self.assertCountEqual([r.returncode for r in results], [0, 1])
+        loser = jobs[[r.returncode for r in results].index(1)]
+        self.apply(*loser)
+        self.assertEqual({row['alias'] for row in self.call('status')['repos']}, {'one', 'two'})
+
+    def test_registry_concurrent_setup_and_failed_publication(self):
+        paths = [self.base / name for name in ('first', 'second')]
+        jobs = [('setup', '--path', path) for path in paths]
+        requests = [(*args, '--confirm-plan', self.call(*args, code=2)['plan_id']) for args in jobs]
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda args: self.run_cli(*args), requests))
+        self.assertCountEqual([r.returncode for r in results], [0, 1])
+        loser = jobs[[r.returncode for r in results].index(1)]
+        self.apply(*loser)
+        self.assertEqual({row['path'] for row in json.loads(self.registry.read_bytes())['homes']}, set(map(str, paths)))
+        args = ('setup',)
+        preview = self.call(*args, code=2)
+        runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+real = os.replace
+def deny_registry(src, dst, **kwargs):
+    if Path(dst).name == "registry.json":
+        raise PermissionError("fixture refused registry publication")
+    real(src, dst, **kwargs)
+os.replace = deny_registry
+runpy.run_path(script, run_name="__main__")
+''', str(SCRIPT)]
+        report = self.call(*args, '--confirm-plan', preview['plan_id'], code=3, runner=runner)
+        self.assertIn('registry update deferred', report['error'])
+        self.assertEqual(self.call()['identity'], 'home')
+        self.apply(*args)
+        self.assertEqual(len(json.loads(self.registry.read_bytes())['homes']), 3)
+
+    def test_tracked_team_overrides_cannot_prove_membership(self):
+        self.git(self.home, 'init', '-q')
+        self.apply('setup', '--scope', 'team')
+        member = self.repo(self.base / 'member', ORIGIN)
+        self.apply('add', member, '--mode', 'pointer-only')
+        self.git(self.home, 'add', '-f', OVERRIDES)
+        denied = self.call('parent', '--home', self.home, '--context', cwd=member, code=1)
+        self.assertNotIn('context', denied)
+        self.assertTrue(any('tracked' in warning for warning in self.call('doctor')['warnings']))
+        self.call('doctor', '--fix', code=1)
+
+    def test_interrupted_publication_recovers_views(self):
+        self.apply('setup')
+        agents = self.home / 'AGENTS.md'
+        agents.write_bytes(agents.read_bytes() + b'custom footer\n')
+        before = agents.read_bytes()
+        child = self.repo(self.base / 'member')
+        args = ('add', child, '--mode', 'pointer-only')
+        preview = self.call(*args, code=2)
+        # Real process exit at the filesystem publication boundary, not a mock result.
+        runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+real = os.replace
+def interrupt(src, dst, **kwargs):
+    if Path(dst).name == "AGENTS.md":
+        os._exit(91)
+    return real(src, dst, **kwargs)
+os.replace = interrupt
+runpy.run_path(script, run_name="__main__")
+''', str(SCRIPT)]
+        result = self.run_cli(*args, '--confirm-plan', preview['plan_id'], runner=runner)
+        self.assertEqual(result.returncode, 91, result.stdout + result.stderr)
+        self.assertEqual(agents.read_bytes(), before)
+        self.assertEqual(self.call('parent', '--peer', 'member', cwd=child)['peer']['alias'], 'member')
+        warnings = self.call('doctor')['warnings']
+        self.assertTrue(any('AGENTS.md' in w for w in warnings), warnings)
+        self.apply('sync')
+        self.assertIn(b'`member`', agents.read_bytes())
+        self.assertTrue(agents.read_bytes().endswith(b'custom footer\n'))
+        self.assertFalse(any('AGENTS.md' in w for w in self.call('doctor')['warnings']))
+
+    def test_handoff_privacy_and_concurrency(self):
+        self.apply('setup')
+        runner = ['-c', '''import json, runpy, sys
+core = runpy.run_path(sys.argv[1])
+try:
+    print(json.dumps(core['write_handoff'](sys.argv[3], 'task', 'session', sys.argv[4])))
+except core['HomeError'] as failure:
+    print(json.dumps({'error': str(failure)}))
+    sys.exit(1)
+''', str(SCRIPT)]
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda i: self.call(self.home, str(i), runner=runner), range(4)))
+        paths = [Path(row['path']) for row in results]
+        self.assertEqual(len(set(paths)), 4)
+        self.assertEqual({p.read_text(encoding='utf-8') for p in paths}, {'0', '1', '2', '3'})
+        self.assertTrue(all('not a Git' in row['warnings'][0] for row in results))
+        ignore = self.home / '.gitignore'
+        self.git(self.home, 'init', '-q')
+        self.git(self.home, 'add', '-f', paths[0].relative_to(self.home))
+        self.call(self.home, 'never written', runner=runner, code=1)
+        self.assertEqual(len(list(paths[0].parent.iterdir())), 4)
+        self.assertIn(b'/.sbtd-home/handoffs/', ignore.read_bytes())
+        self.call('handoff', code=1)
+
+    def test_unsafe_targets_preserve_originals(self):
+        child = self.repo(self.base / 'child')
+        before = files(child)
+        self.call('setup', '--path', child / 'inside', code=1)
+        self.apply('setup')
+        self.call('add', self.home, '--mode', 'pointer-only', code=1)
+        self.call('add', child, '--alias', 'CON', '--mode', 'pointer-only', code=1)
+        loop = self.base / 'loop'
+        loop.symlink_to(loop, target_is_directory=True)
+        self.call('add', loop, '--alias', 'loop', '--mode', 'symlink', code=1)
+        claimant = self.home / 'AGENTS.md'
+        claimant.unlink()
+        claimant.symlink_to(child / 'AGENTS.md')
+        self.call('sync', code=1)
+        self.assertTrue(claimant.is_symlink())
+        self.assertEqual(files(child), before)
+        manifest = self.home / MANIFEST
+        value = json.loads(manifest.read_bytes())
+        value['schema_version'] = 2
+        manifest.write_text(json.dumps(value), encoding='utf-8')
+        self.call('setup', code=1)
+        self.assertEqual(json.loads(manifest.read_bytes())['schema_version'], 2)
+
+    def test_clone_missing_and_approved_empty_targets(self):
+        self.apply('setup')
+        source = self.repo(self.base / 'source')
+        remote = source.as_uri()
+        self.apply('clone', remote, '--alias', 'copy')
+        checkout = self.home / 'repos/copy'
+        self.assertEqual((checkout / 'AGENTS.md').read_bytes(), (source / 'AGENTS.md').read_bytes())
+        shutil.rmtree(checkout)
+        checkout.mkdir()
+        marker = checkout / 'owner.txt'
+        marker.write_text('keep', encoding='utf-8')
+        self.call('sync', '--clone-missing', code=1)
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'keep')
+        marker.unlink()
+        self.apply('sync', '--clone-missing')
+        self.assertEqual(self.git(checkout, 'rev-parse', 'HEAD'), self.git(source, 'rev-parse', 'HEAD'))
+
+    def test_portable_paths_and_encoding(self):
+        named = self.base / 'Café 团队'
+        self.apply('setup', '--path', named, '--scope', 'team')
+        member = self.repo(self.base / '普通 checkout')
+        self.apply('add', member, '--alias', 'member', '--mode', 'pointer-only', cwd=named)
+        nested = self.repo(named / 'repos/前端 UI')
+        self.apply('add', nested, '--alias', 'frontend', cwd=named)
+        self.assertIn('`repos/前端 UI`', (named / 'AGENTS.md').read_text(encoding='utf-8'))
+        if os.name == 'nt':
+            alternate = member.with_name(member.name.upper())
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            if (ctypes.windll.kernel32.GetShortPathNameW(str(member), buf, len(buf))
+                    and buf.value.casefold() != str(member).casefold()):
+                self.assertEqual(self.call('parent', '--context', cwd=Path(buf.value))['home'], str(named))
+            self.assertEqual(self.call('parent', '--context', cwd=alternate)['home'], str(named))
+        else:
+            actual = self.call('parent', '--context', cwd=member)
+            self.assertTrue(Path(actual['registered_main_path']).samefile(member))
+        (named / META / '.lock').unlink()
+        self.assertEqual(self.call('status', cwd=named, env={**self.env, 'PATH': str(self.base)})['scope'], 'team')
+        self.call('launch', 'codex', cwd=named)
+        self.assertFalse((named / META / '.lock').exists())
+
+    def test_assets_and_schema_contracts(self):
+        self.apply('setup', '--scope', 'team')
+        child = self.repo(self.base / 'private', ORIGIN)
+        self.apply('add', child, '--mode', 'pointer-only')
+        self.assertEqual((CORE / 'LICENSE').read_bytes(), (ROOT / 'LICENSE').read_bytes())
+        canonical_notice = ROOT / 'sbtd-workflow-onboard/templates/skills/sbtd-task/NOTICE'
+        self.assertEqual((CORE / 'NOTICE').read_bytes(), canonical_notice.read_bytes())
+        for path in ('LICENSE', 'NOTICE'):
+            self.assertEqual(self.git(ROOT, 'ls-files', '--error-unmatch', CORE / path), f'home-repo-core/{path}')
+        paths = CORE / 'assets/templates'
+        self.assertEqual((paths / 'CLAUDE.home.md.template').read_bytes(), b'@AGENTS.md\n')
+        agents = (paths / 'AGENTS.home.md.template').read_text(encoding='utf-8')
+        self.assertNotIn('@[', agents)
+        for link in ('GLOSSARY.md', 'GLOSSARY-MAP.md', 'docs/adr/', 'specs/'):
+            self.assertIn(f']({link})', agents)
+        self.assertIn('$index', (paths / 'repo-group.md.template').read_text(encoding='utf-8'))
+        spec = (CORE / 'references/home-repo-spec.md').read_text(encoding='utf-8')
+        for heading in ('AC-07', 'AC-08', 'AC-09'):
+            self.assertIn(f'### {heading}', spec)
+        for name in ('manifest', 'local-overrides'):
+            schema = json.loads((CORE / 'references' / f'{name}.schema.json').read_bytes())
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema)
+            data = json.loads((self.home / META / f'{name}.json').read_bytes())
+            validator.validate(data)
+            with self.assertRaises(ValidationError):
+                validator.validate({**data, 'unexpected': True})
+            if name == 'manifest':
+                with self.assertRaises(ValidationError):
+                    validator.validate({**data, 'repos': [{**data['repos'][0], 'local_path': '/secret'}]})
+                for invalid in ({**data, 'name': '  '}, {**data, 'workspace_dir': 'Docs'},
+                                {**data, 'repos': [{**data['repos'][0], 'alias': 'CON'}]},
+                                {**data, 'repos': [{**data['repos'][0], 'remote': 'https://host:65536/r'}]}):
+                    with self.assertRaises(ValidationError):
+                        validator.validate(invalid)
+            else:
+                for absolute in ('/srv/项目', 'D:/Repo', r'D:\Repo', r'\\server\share\Repo'):
+                    validator.validate({'schema_version': 1, 'paths': {'frontend': absolute}})
+                with self.assertRaises(ValidationError):
+                    validator.validate({'schema_version': 1, 'paths': {'frontend': 'D:relative'}})
+
+    def test_interrupted_checkout_is_not_an_enrolled_member(self):
+        self.apply('setup')
+        args = ('add', 'pending', '--init')
+        preview = self.call(*args, code=2)
+        runner = ['-c', '''import os, runpy, sys
+from pathlib import Path
+script = sys.argv.pop(1)
+real = os.mkdir
+def interrupt(path, *args, **kwargs):
+    if Path(path).name == "pending":
+        os._exit(92)
+    real(path, *args, **kwargs)
+os.mkdir = interrupt
+runpy.run_path(script, run_name="__main__")
+''', str(SCRIPT)]
+        result = self.run_cli(*args, '--confirm-plan', preview['plan_id'], runner=runner)
+        self.assertEqual(result.returncode, 92, result.stdout + result.stderr)
+        replacement = self.repo(self.home / 'repos/pending')
+        self.assertEqual(self.call('status')['repos'], [])
+        self.call('parent', '--context', cwd=replacement, code=1)
+
+    def test_replaced_empty_clone_target_invalidates_approval(self):
+        self.apply('setup')
+        target = self.home / 'repos/empty'
+        target.mkdir(parents=True)
+        args = ('add', 'empty', '--init')
+        preview = self.call(*args, code=2)
+        target.rename(self.home / 'repos/original')
+        target.mkdir()
+        self.call(*args, '--confirm-plan', preview['plan_id'], code=1)
+        self.assertTrue((self.home / 'repos/original').is_dir())
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(self.call('status')['repos'], [])
+
+    def test_unignored_private_staging_refuses_payload(self):
+        self.git(self.home, 'init', '-q')
+        self.apply('setup', '--scope', 'team')
+        member = self.repo(self.base / 'private')
+        ignore = self.home / '.gitignore'
+        ignore.write_bytes(ignore.read_bytes() + b'!/.sbtd-home/.private-*\n/.sbtd-home/.private-probe\n')
+        args = ('add', member, '--mode', 'pointer-only')
+        preview = self.call(*args, code=2)
+        self.call(*args, '--confirm-plan', preview['plan_id'], code=3)
+        self.assertFalse((self.home / OVERRIDES).exists())
+        self.assertEqual(self.call('status')['repos'], [])
+        self.assertEqual(list((self.home / META).glob('.private-*')), [])
+
+    def test_unignored_workspace_members_refuse_publication(self):
+        self.git(self.home, 'init', '-q')
+        self.apply('setup', '--scope', 'team')
+        child = self.repo(self.base / 'external', ORIGIN)
+        ignore = self.home / '.gitignore'
+        ignore.write_bytes(ignore.read_bytes() + b'!/repos/\n/repos/*\n!/repos/nested/\n!/repos/link\n')
+        commands = (('add', 'nested', '--init'), ('link', child, '--alias', 'link', '--mode', 'symlink'))
+        for args in commands:
+            with self.subTest(args=args):
+                preview = self.call(*args, code=2)
+                denied = self.call(*args, '--confirm-plan', preview['plan_id'], code=3)
+                self.assertIn('Git does not ignore repos/', denied['error'])
+        self.assertFalse((self.home / 'repos/nested').exists())
+        self.assertFalse((self.home / 'repos/link').is_symlink())
+        self.assertFalse((self.home / OVERRIDES).exists())
+        self.assertEqual(self.call('status')['repos'], [])

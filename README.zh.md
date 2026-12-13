@@ -646,6 +646,7 @@ Project-only 使用 `bash install.sh --platform codex --init-projects /abs/proje
 |---|---|
 | `README.md`／`README.zh.md` | 英文与中文阅读入口；详细契约留在链接指向的源文件 |
 | `sbtd-workflow-onboard/` | 自包含可安装 Skill：运行实现 `scripts/`、载荷 `templates/`、镜像 `assets/`、catalog 与参考说明 |
+| `home-repo-core/` | 独立的 [Home Repo 核心与 CLI 契约](home-repo-core/references/home-repo-spec.md)，由原生 CI 验证。Onboard 不安装，也不暴露为宿主命令 |
 | `sbtd-runtime/` | 可选的本地统计运行时与契约，含可运行的 Dashboard `serve`（[安装与使用](sbtd-runtime/docs/install-and-use.md)）。不随 Onboard 安装或复制；须安装文档所列依赖后，从仓库根目录手动启动 |
 | `install.sh`／`install.ps1` | 根安装入口；source root 是 Onboard 目录 |
 | `ENTRYPOINT.md` | 已追踪的版本监控基线与可恢复维护入口 |

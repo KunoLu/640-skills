@@ -35,6 +35,17 @@ class CiSelectionTests(unittest.TestCase):
         self.assertEqual(fallback_weight(weights), 90)
         self.assertEqual(fallback_weight({}), 1.0)
 
+    def test_home_core_must_run_in_each_native_scope(self):
+        home = "test_home_repo.HomeRepoTests.test_assets_and_schema_contracts"
+        unrelated = "other.Tests.test_case"
+        cases = [CaseIdentity(home), CaseIdentity(unrelated), *(CaseIdentity(name) for name in WINDOWS_CASES)]
+        for target in ("linux", "macos", "windows"):
+            with self.subTest(target=target):
+                ids = [case.id() for case in select_cases(cases, target)]
+                self.assertEqual(ids.count(home), 1)
+                self.assertIn(home, required_native_cases(target, ids))
+                self.assertEqual(unpassed_required([home], [{"id": home, "status": "skipped"}]), [home])
+
     def test_slow_independent_cases_split_but_fixture_classes_stay_whole(self):
         class SharedFixture(unittest.TestCase):
             @classmethod
