@@ -108,6 +108,7 @@
 - [v2.3.0-rc.2-agy-and-global-agents](v2.3.0-rc.2-agy-and-global-agents/task.md)
 - [v2.3.0-rc.2-home-integration](v2.3.0-rc.2-home-integration/task.md)
 - [v2.3.0-rc.2-home-skill-core](v2.3.0-rc.2-home-skill-core/task.md)
+- [v2.3.0-rc.2-release-acceptance](v2.3.0-rc.2-release-acceptance/task.md)
 - [v2.3.0-rc2-t26-defects](v2.3.0-rc2-t26-defects/task.md)
 - [windows-ci-acl-optimization](windows-ci-acl-optimization/task.md)
 - [windows-migration-fixes-2026-10](windows-migration-fixes-2026-10/task.md)

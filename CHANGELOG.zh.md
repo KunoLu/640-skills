@@ -8,6 +8,8 @@
 
 ## v2.3.0-rc.2（未发布）
 
+本候选新增 Antigravity 接入、五端全局规则与纯手动 Home Repo 技能。不改变运行时验收钉，不自动更新既有宿主。Claude Code 与 Kimi Code 的 CI 契约已通过，仍为 `pending-real-host-smoke`。已验证的宿主边界见[候选验收记录](ai/tasks/v2.3.0-rc.2-release-acceptance/task.md)。
+
 ### 新增
 
 - 支持原生配置根已存在的 Antigravity（`agy`），包括仅安装 App 的环境。Skill 单目录落位，只读提示潜在遮蔽，不写 MCP 配置，不经 npm 安装 CLI。
@@ -17,12 +19,12 @@
 
 ### 修复
 
-- `--yes` 不询问或代为批准跨宿主同步；交互确认覆盖其他宿主缺失的规则。Skill 目录覆写优先于所选平台默认路径。写入前拒绝不安全路径或无法重放的规则权限。
+- `--yes` 不询问或隐式批准跨宿主同步；交互询问包含其他宿主缺失的规则。Skill 目录覆写优先于所选平台默认路径。写入前拒绝不安全路径或无法重放的规则权限。
 - Home Repo 可在 `.git` 已就位后继续完成经验证的中断 checkout。获批续接前不得按路径纳管或重建其软链。发布克隆前重新核对批准与 Git 忽略保护。按 manifest schema 的定位符规则验证 team origin 原值，不改写。
 - checkout 最后清理中断后仍可核验并续接。Windows 可清理废弃私有暂存中的只读 Git 文件；两种 Home scope 均允许无 origin 的仓库记录 `remote: null`。
 - 显式 `--global-agents-path` 将检查限制在选定规则范围内，不探测受保护的 Gemini 目标。
 - 隐藏已部署 Onboard 包内的嵌套技能入口，独立安装时恢复标准文件名，并在获批升级时移除旧嵌套入口。
-- 让 Shell 安装器引导兼容 macOS 系统 Python 3.9。Home 的只读 `launch` 接受 `antigravity` 作为 `agy` 的别名。记录 Codex 与 OMP 已验证的访问边界，以及 `agy 1.5.30` 的区别：`--sandbox` 限制终端读写，不限制内置文件工具。
+- 让 Shell 安装器引导兼容 macOS 系统 Python 3.9。Home 的只读 `launch` 接受 `antigravity` 作为 `agy` 的别名。记录 Codex 与 OMP 已验证的访问边界。`agy 1.5.30` 的 `--sandbox` 拒绝终端读写未登记的外部路径，但不限制默认或 `--mode auto` 会话通过内置文件工具访问。
 
 ## v2.3.0-rc.1（未发布）
 
