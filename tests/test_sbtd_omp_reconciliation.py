@@ -295,6 +295,9 @@ class OmpCurrentStateReconciliationRefusalTests(unittest.TestCase):
     def test_sealed_graft_operation_is_rejected_before_write(self):
         batch = _OmpBatch(self)
         payload = json.loads(contracts.canonical_json_bytes(batch.manifest))["payload"]
+        # Historical manifests seal physical copies, not projected Skill layouts.
+        for operation in payload["shared_operations"]:
+            operation["change"].pop("projection", None)
         payload["projects"][0]["private_operations"].append(
             legacy_graft_operation(
                 target=str(batch.root / "graft"),
@@ -306,13 +309,13 @@ class OmpCurrentStateReconciliationRefusalTests(unittest.TestCase):
         )
         tampered = contracts.seal_document("manifest", payload)
         batch.manifest_path.write_bytes(contracts.canonical_json_bytes(tampered))
-        before = _tree_bytes(batch.root)
+        before = snapshot(batch.base)
         output_path = batch.evidence / "rejected.json"
         with self.assertRaises(contracts.ContractError) as failure:
             _reconcile(batch, output_path)
         self.assertEqual(failure.exception.code, "unsupported-in-rc.3")
         self.assertFalse(output_path.exists())
-        self.assertEqual(_tree_bytes(batch.root), before)
+        self.assertEqual(snapshot(batch.base), before)
 
     def test_evidence_paths_reserved_from_sealed_omp_inputs(self):
         batch = _OmpBatch(self, manifest_in_agent_dir=True)

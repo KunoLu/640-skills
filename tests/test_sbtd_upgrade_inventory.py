@@ -563,9 +563,7 @@ class PhysicalTargetPlanTests(InventoryTests):
 
     def test_case_sensitive_onboard_provider_uses_selected_installation(self):
         """U18/U21: the scheduled lowercase installation, not its sibling, supplies MCP."""
-        import tomllib
-
-        from sbtd_migration_files import require_private_directory
+        from sbtd_migration_files import require_private_directory, snapshot
 
         parent = self._case_sensitive_parent()
         lower, upper = parent / "installs", parent / "INSTALLS"
@@ -585,11 +583,11 @@ class PhysicalTargetPlanTests(InventoryTests):
         # Both siblings remain valid runnable installations: selection must not
         # succeed merely because the unselected sibling is missing its runtime.
         for candidate in (installed, sibling):
-            shutil.copytree(package, candidate)
+            copy_installed_onboard(package, candidate)
         (installed / "SKILL.md").write_text(
             skill_md(SELF_NAME, "old custom body"), encoding="utf-8"
         )
-        sibling_original = (sibling / "SKILL.md").read_bytes()
+        sibling_original = snapshot(sibling)
         config_home = self.base / "codex"
         runtime = {}
         for key, name in (("python", "python"), ("node", "node"), ("cli", "cli.js")):
@@ -631,7 +629,7 @@ print(json.dumps(receipt))
         self.assertEqual(
             (installed / "SKILL.md").read_bytes(), (package / "SKILL.md").read_bytes()
         )
-        self.assertEqual((sibling / "SKILL.md").read_bytes(), sibling_original)
+        self.assertEqual(snapshot(sibling), sibling_original)
         self.assertFalse(config.exists())
 
     def test_conflicting_agents_aliases_refuse_without_mutation(self):
