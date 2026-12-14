@@ -4,12 +4,13 @@ id: v2.3.0-rc2-t26-defects
 workflow_mode: strict
 mode_source: user
 mode_note: 用户明确选择 strict；基线 5e41dda359987d7b6f9b9958590408ae0605bcbf
-status: "checking"
+status: "done"
 branch: fix/v2.3.0-rc2-t26-defects
 created_at: '2026-12-14T13:48:56.595204+08:00'
-updated_at: "2026-12-14T17:40:28.097355+08:00"
-completed_at: null
+updated_at: "2026-12-14T19:03:20.502127+08:00"
+completed_at: "2026-12-14T19:03:20.502127+08:00"
 "sync_scope": ["ai/tasks/v2.3.0-rc2-t26-defects"]
+"blocked_reason": null
 ---
 # PR-2.4 前置修复：T2.6 的四项缺陷
 
@@ -53,3 +54,4 @@ completed_at: null
 | 2026-12-14T16:09:17.642375+08:00 | in-progress | checking | OMP：通过 Release Readiness，仅推送提审，不结项 | ci-macos-final.{txt,md}、review-final.{txt,md} 与正文配对证据；提交前运行任务契约 |
 | 2026-12-14T16:51:50.073682+08:00 | checking | checking | OMP：开始 修复 PR #246 的 Linux/Windows CI 夹具回归 | {"changed_files": [], "evidence_files": [], "sync_files": {"ai/tasks/index.md": {"mtime_ns": 1797227336651658549, "sha256": "fbf06261774d3be84dd4cbed583cd10bea608541a93ea854201adef104b93647", "size": 8383}}, "validation": "CI run #49242324360；两项在隔离大小写敏感 APFS 上红灯复现。"} |
 | 2026-12-14T17:40:28.097355+08:00 | checking | checking | OMP：完成 修复 PR #246 的 Linux/Windows CI 夹具回归 | {"changed_files": ["tests/test_sbtd_codex_deployment_plan.py", "tests/test_sbtd_omp_reconciliation.py", "tests/test_sbtd_upgrade_inventory.py"], "evidence_files": [], "sync_files": {"ai/tasks/index.md": {"mtime_ns": 1797227336651658549, "sha256": "fbf06261774d3be84dd4cbed583cd10bea608541a93ea854201adef104b93647", "size": 8383}, "tests/test_sbtd_codex_deployment_plan.py": {"mtime_ns": 1797238549623609352, "sha256": "b8cc5eecc0d09c1511646e6cc0ae6b1d6b177048c0b7797d7e20e028d7aa037d", "size": 9042}, "tests/test_sbtd_omp_reconciliation.py": {"mtime_ns": 1797238334143070939, "sha256": "a726524708899fbf44858a9b27532785778da1e8683c9a06049f350c096a5fd3", "size": 15967}, "tests/test_sbtd_upgrade_inventory.py": {"mtime_ns": 1797238334141235224, "sha256": "b1460de87e7c89383b743cdeaca401bea538667d933b576f646a2df77cd022c4", "size": 117837}}, "validation": "三处夹具修复：升级清单用已部署副本并核对 sibling 全树；OMP 历史清单移除 projection 并核对 batch.base 全树；Codex 用非 Graft AGENTS.md 断言部署集合 semantic-violation。大小写敏感 APFS 基线失败、修复后 15 通过（指定用例实际 ok，未跳过）。隔离 umask 022 下升级引擎 88 通过、1 项原生 Windows 跳过、0 失败；Codex 3 通过、OMP 9 通过、升级清单 113 通过及 6 项跳过。工作流契约 46 通过、git diff --check 退出 0、Ruff 三文件零新增诊断；保留 umask 077 历史失败；无 TEMP 稀疏镜像挂载。提交前本地证据：$HOME/TEMP/v2.3.0-rc2-t26-fix/run.J1EZdx35/ci-fix-linux-win.{txt,md}；新提交的 Linux/Windows CI 尚未验证。"} |
+| 2026-12-14T19:03:20.502127+08:00 | checking | done | OMP：PR #246 Reviewy 裁决 CLEAN，CI Run 49256855623 15/15 通过，执行 B 方案单文件收尾 | {"clean_sha": "4c890fdb6921f7a27cde71d04c386f8c71682db9", "ci_run": "49256855623"} |
