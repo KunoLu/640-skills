@@ -87,7 +87,7 @@ flowchart TD
 | rtk / Java / Maestro | 询问后才装 | 已验证则跳过 |
 | 15 个 required external Skills | 安装缺失或身份无效项；官方 Ponytail plugin 启用时阻断 | 已合法则跳过 |
 | 退役 Skill 目录 | 不安装 | 只读报告；移除另走已确认的 `cleanup-legacy` |
-| 14 个 bundled Skills | 复制到解析后的全局 Skills 根 | 合法壳跳过；缺失或身份无效才复制 |
+| 15 个 bundled Skills | 复制到解析后的全局 Skills 根 | 合法壳跳过；缺失或身份无效才复制 |
 | 全局规则 | 原生根缺失则拒绝；已有根时按[五端规则落点](../../sbtd-workflow-onboard/REFERENCE.md#global-rules)写入获准的缺失文件 | 同字节跳过，更新前备份；其他宿主的缺失或自定义文件须另行批准。`--yes` 不询问、不代为批准 |
 | 项目 `AGENTS.md` | 仅当 Q4 同意时复制 | 同意写入则备份后覆盖 |
 | 项目 `.gitignore` | 追加模板缺行 | 行齐全则 skip |
