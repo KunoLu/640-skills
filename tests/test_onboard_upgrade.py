@@ -22,6 +22,45 @@ from sbtd_migration_files import require_private_directory
 
 
 class UpgradeCliTests(unittest.TestCase):
+    def test_home_upgrade_backs_up_and_restores_an_approved_existing_skill(self):
+        import sbtd_upgrade
+
+        from tests.retirement_fixture import retirement_fixture_root
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = retirement_fixture_root(temporary)
+            skills = base / "skills"
+            target = skills / "home"
+            target.mkdir(parents=True)
+            original = b"---\nname: home\n---\nOperator Home skill\n"
+            (target / "SKILL.md").write_bytes(original)
+            (target / "notes.txt").write_bytes(b"original notes")
+            vault = require_private_directory(base / "vault", create=True)
+            scope = {"schema_version": 1, "skills_roots": [str(skills)]}
+            preview = sbtd_upgrade.plan_upgrade(scope, vault)
+            resources = preview["payload"]["resources"]
+            self.assertIn(str(target), {row["target"] for row in resources})
+            self.assertEqual((target / "SKILL.md").read_bytes(), original)
+            scope["decisions"] = {
+                row["target"]: "replace" if row["target"] == str(target) else "preserve"
+                for row in resources
+            }
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete")
+            self.assertTrue(Path(receipt["receipt_path"]).is_file())
+            row = next(row for row in receipt["payload"]["resources"] if row["target"] == str(target))
+            self.assertTrue(row["backup_ref"])
+            source = CLI.parents[1] / "templates/skills/home"
+            for path in ("SKILL.md", "agents/openai.yaml", "references/manifest.schema.json"):
+                self.assertEqual((target / path).read_bytes(), (source / path).read_bytes())
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete")
+            self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, {
+                "SKILL.md": original, "notes.txt": b"original notes",
+            })
+
     def test_upgrade_reports_retired_skills_without_selecting_them_for_writes(self):
         import jsonschema
 

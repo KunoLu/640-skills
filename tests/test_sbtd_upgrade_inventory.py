@@ -2284,6 +2284,7 @@ MANUAL_SKILLS = {
     "web-ui-autotest-generator",
     "maestro-mobile-e2e",
     "seo-geo",
+    "home",
     "diagnosing-bugs",
     "grill-me",
     "grill-with-docs",

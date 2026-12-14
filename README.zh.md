@@ -4,7 +4,7 @@
 
 **面向循证开发的 Agent 规则、Skills 与环境初始化工具。**
 
-[![内置技能](https://img.shields.io/badge/bundled_skills-14-7c3aed?style=flat-square)](#skills) [![外部技能](https://img.shields.io/badge/external_skills-19-0d9488?style=flat-square)](#external-skills) [![许可证](https://img.shields.io/badge/license-Apache_2.0-blue?style=flat-square)](LICENSE)
+[![内置技能](https://img.shields.io/badge/bundled_skills-15-7c3aed?style=flat-square)](#skills) [![外部技能](https://img.shields.io/badge/external_skills-15-0d9488?style=flat-square)](#external-skills) [![许可证](https://img.shields.io/badge/license-Apache_2.0-blue?style=flat-square)](LICENSE)
 
 [English](README.md) · **简体中文**
 
@@ -507,9 +507,9 @@ Strict 门禁由事实触发：领域歧义、持久／共享数据、不明确�
 
 **成套安装，按需使用。** 正常 Onboard `init`/`reset` 面向全局 Skills。仅 bootstrap 或 project-only 初始化，不会安装或激活完整全局工作流。成员以 [catalog](sbtd-workflow-onboard/catalog.json) 为准；点击 Skill 可查看完整说明与 references。
 
-### 14 个 bundled Skills
+### 15 个 bundled Skills
 
-五个内置技能须显式调用：`sbtd-workflow-onboard`、`knowledge-base-integration`、`web-ui-autotest-generator`、`maestro-mobile-e2e` 和 `seo-geo`。五个技能仍会安装。9 个内置加 6 个外部技能可自动路由。`init` 可能跳过合法旧技能壳；已有副本应通过经过审阅的升级对齐。
+六个内置技能须显式调用：`sbtd-workflow-onboard`、`knowledge-base-integration`、`web-ui-autotest-generator`、`maestro-mobile-e2e`、`seo-geo` 和 `home`。这些技能仍会安装。9 个内置加 6 个外部技能可自动路由。`init` 可能跳过合法旧技能壳；已有副本应通过经过审阅的升级对齐。
 
 | Skill | 职责／使用时机 |
 |---|---|
@@ -527,6 +527,13 @@ Strict 门禁由事实触发：领域歧义、持久／共享数据、不明确�
 | [book-refactoring-pass](sbtd-workflow-onboard/templates/skills/book-refactoring-pass/SKILL.md) | 生产代码编辑前，审核最小且安全的结构变化 |
 | [book-release-readiness](sbtd-workflow-onboard/templates/skills/book-release-readiness/SKILL.md) | 必需验证后审核运行风险与回滚能力 |
 | [seo-geo](sbtd-workflow-onboard/templates/skills/seo-geo/SKILL.md) | 公开 Web 资产的搜索／AI 可见性检查，不替代内部应用或 API 回归 |
+| [home](sbtd-workflow-onboard/templates/skills/home/SKILL.md) | 管理显式选定的多仓工作区；写入前预览并审批 |
+
+#### 调用 Home Repo
+
+OMP 用 `/skill:home <args>`，Codex 用 `$home <args>`（或在 `/skills` 选择 `home`），Antigravity、Claude Code 和 Kimi Code 用 `/home <args>`。Kimi Code 也支持 `/skill:home <args>`。安装不激活技能，也不创建 Home Repo。Home 先预览写入并等待显式批准，不修改既有子仓。
+
+用户裁定 **方案 1A + 预留 `omp-command`** 取代 PRD v1.3（SHA-256 `d1840859da731b6bc4a473c1839ad5a7785c6aa47d4818f706eccd3bc076df79`）的 OMP Markdown wrapper 要求。OMP 原生调用保留带引号的参数边界。Onboard 不分发或写入 wrapper，不注册 `omp-command`，schema 保留该预留类型。见 [Home Repo 契约](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md)。
 
 <a id="external-skills"></a>
 ### 15 个 required external Skills
@@ -646,7 +653,7 @@ Project-only 使用 `bash install.sh --platform codex --init-projects /abs/proje
 |---|---|
 | `README.md`／`README.zh.md` | 英文与中文阅读入口；详细契约留在链接指向的源文件 |
 | `sbtd-workflow-onboard/` | 自包含可安装 Skill：运行实现 `scripts/`、载荷 `templates/`、镜像 `assets/`、catalog 与参考说明 |
-| `home-repo-core/` | 独立的 [Home Repo 核心与 CLI 契约](home-repo-core/references/home-repo-spec.md)，由原生 CI 验证。Onboard 不安装，也不暴露为宿主命令 |
+| `sbtd-workflow-onboard/templates/skills/home/` | 内置 [Home Repo 技能与 CLI 契约](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md)；仅限显式调用 |
 | `sbtd-runtime/` | 可选的本地统计运行时与契约，含可运行的 Dashboard `serve`（[安装与使用](sbtd-runtime/docs/install-and-use.md)）。不随 Onboard 安装或复制；须安装文档所列依赖后，从仓库根目录手动启动 |
 | `install.sh`／`install.ps1` | 根安装入口；source root 是 Onboard 目录 |
 | `ENTRYPOINT.md` | 已追踪的版本监控基线与可恢复维护入口 |
@@ -676,6 +683,8 @@ AGENTS.md
 Ignore 不会脱敏、不取消已有 tracked 状态，也不授权删除。任务报告默认本地留存；发布证据必须先脱敏并单独确认目标位置。**本配置源仓不生成 `.feature` 文件**；持久行为规格使用 Markdown 与现有测试。
 
 源文件变化时，同轮评估两种语言的 README、[英文 CHANGELOG](CHANGELOG.md)、[中文变更日志](CHANGELOG.zh.md)和[版本化 automation prompt](prompts/automations/sbtd-workflow-tools-version-check.md)。两份变更日志逐条对应，版本、日期、顺序、事实、URL、提交SHA和代码标识相同，仅正文语言不同；同步更新最上方未发布章节，保留已发布历史。普通改动**不**同步已安装副本或 live automation。仓库维护 `sync`／`同步` 需要明确授权；`update`／`更新` 推进监控基线并归档已分析更新。它们不是 Onboard upgrade，也不是 BDD sync。
+
+仓库固定 `sync` 范围可以复制包含 Home 载荷的 Onboard 包，但不会单独安装或激活 `home`，不会写入 OMP 命令，也不证明宿主已加载。安装使用 Onboard 的正常 catalog 流程。
 
 版本检查自动化采用精简主prompt、每轮权限清单及按需影响检查。先核对Orca分配的工作区并保护已有改动，区分证据不可用与“没有更新”，官方工具始终以 `ENTRYPOINT.md` 为固定基线。原始tag与比较版本分别记录。没有已确认的未发布CHANGELOG章节时，发布条目建议留在 `UPDATE.md` 或本轮输出，不由自动化猜下一tag。修改这些源文件不会更新live automation，后者仍须明确 `sync`。
 

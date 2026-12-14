@@ -737,6 +737,7 @@ class WorkflowContractTests(unittest.TestCase):
                 "skill:book-ddia-data-design",
                 "skill:book-release-readiness",
                 "skill:seo-geo",
+                "skill:home",
             },
         )
         self.assertEqual(
@@ -810,7 +811,7 @@ class WorkflowContractTests(unittest.TestCase):
         stable = package / "assets/external-skills/stable/skills"
         manual_bundled = {
             "sbtd-workflow-onboard", "knowledge-base-integration", "web-ui-autotest-generator",
-            "maestro-mobile-e2e", "seo-geo",
+            "maestro-mobile-e2e", "seo-geo", "home",
         }
         entries = json.loads((package / "catalog.json").read_bytes())["entries"]
         actual = {"bundled-skill": set(), "external-skill": set()}
@@ -844,12 +845,36 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(tuple(map(len, actual.values())), (9, 6))
         self.assertEqual(len(set.union(*actual.values())), 15)
 
+    def test_home_entry_is_manual_without_a_wrapper_or_agents_route(self) -> None:
+        package = SKILLS.parents[1]
+        entries = json.loads((package / "catalog.json").read_bytes())["entries"]
+        home = [entry for entry in entries if entry["id"] == "skill:home"]
+        self.assertEqual(home, [{
+            "id": "skill:home", "kind": "bundled-skill", "source": "templates/skills/home",
+            "targetRole": "skill", "manualOnly": True, "installScope": "user-global",
+        }])
+        self.assertFalse(any(entry["kind"] == "omp-command" for entry in entries))
+        self.assertFalse((package / "templates/commands/omp/home.md").exists())
+        entry = (SKILLS / "home/SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(yaml.safe_load(entry.split("---", 2)[1])["description"].startswith(
+            "Manual-only (/home, $home, or /skill:home). Never auto-invoke."
+        ))
+        self.assertNotRegex(entry, r"\$ARGUMENTS|\$1\b|(?m:^\s*arguments:)")
+        for template in ("AGENTS.global.md", "AGENTS.project.md"):
+            text = (AGENTS / template).read_text(encoding="utf-8")
+            exemption = "显式 `/home` 纳管的 Home Repo 除外"
+            with self.subTest(template=template):
+                self.assertNotRegex(
+                    text.replace(exemption, ""),
+                    r"(?<![\w-])(?:/skill:home|/home|\$home)(?![\w/-])",
+                )
+
     def test_slimmed_skill_entries_link_to_existing_references(self) -> None:
         package = SKILLS.parents[1]
         limits = {
             "sbtd-workflow-onboard": 150, "project-validation": 150,
             "web-ui-autotest-generator": 150, "gherkin-bdd": 120,
-            "maestro-mobile-e2e": 120, "seo-geo": 120,
+            "maestro-mobile-e2e": 120, "seo-geo": 120, "home": 60,
         }
         markdown = MarkdownIt().enable("table")
         anchors: dict[Path, set[str]] = {}

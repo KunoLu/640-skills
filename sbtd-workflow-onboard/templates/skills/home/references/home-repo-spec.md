@@ -1,6 +1,10 @@
 # Home Repo 核心契约
 
-本目录是 PR-2.2 的独立源码，不是可安装 Skill。以下命令从仓库根运行：POSIX 用 `python3 home-repo-core/scripts/home_repo.py`，Windows 用 `py -3 home-repo-core/scripts/home_repo.py`。Git 需支持 `rev-parse --path-format=absolute`。所有业务命令支持 `--json`，输出一个 UTF-8 JSON 文档。
+本目录是 Onboard 全局安装载荷 `templates/skills/home/`，包含 PR-2.2 的核心与资产。显式调用方式见 [Home Skill](../SKILL.md)。脚本从安装目录定位，在用户当前工作目录执行：POSIX 用 `python3`，Windows 用 `py -3`（或可用的 `python`）运行 `scripts/home_repo.py`。Git 需支持 `rev-parse --path-format=absolute`。所有业务命令支持 `--json`，输出一个 UTF-8 JSON 文档。
+
+### OMP 调用裁定
+
+「方案 1A + 预留 `omp-command`」替代定稿 PRD v1.3（SHA-256 `d1840859da731b6bc4a473c1839ad5a7785c6aa47d4818f706eccd3bc076df79`）§2.4、§5.1–§5.3 与 AC-06 中的 OMP Markdown wrapper 要求。OMP 仅用原生 `/skill:home <args>`。隔离探针确认其注入 Skill 并保留引号；Markdown wrapper 无法保全路径与选项的边界。Onboard 不分发或写入这个 wrapper，不注册 `omp-command`；catalog schema 与校验保留该类型，不产生安装目标。其他宿主的显式入口不变。
 
 ## 工作区与命令
 
@@ -51,6 +55,29 @@ Home 锁 `.sbtd-home/.lock` 覆盖成员和派生写入；设置需要注册表�
 显式 Home `/handoff` 路由调用 Python `write_handoff(home, task, session, content)`。它写 `<home>/.sbtd-home/handoffs/<YYYY_mm_dd>-<task>-<session>.md`；同名时保留全部交接，不静默覆盖。Git Home 验证实际 ignore 且未追踪；普通目录验静态保护并提示尚未初始化 Git。它不是第七个命令，不负责生成会话摘要或替代单仓交接。
 
 ## 验收场景
+
+### AC-06 / AC-06b · 纯手动入口与安装生命周期
+
+```gherkin
+Scenario: 安装不等于激活
+  Given 已选择隔离的宿主或显式技能目录
+  When 用户运行全局 init
+  Then 在选中目录完整安装 home，受管自动路由仍为 9 内置加 6 外部
+  And 两份全局及项目 AGENTS 模板不为 Home 添加主动路由
+  And OMP 只通过原生 /skill:home 调用，不创建命令文件
+
+Scenario: 全局规则回滚不移除 Home 技能
+  Given Antigravity 原生配置根已存在但未安装 CLI，也没有全局规则文件
+  When 用户执行 App-only init 并用本次回执回滚规则
+  Then 规则还原为缺失，Home 技能仍在唯一选中目标，未改 MCP
+
+Scenario: 明确批准的升级可恢复既有 Home 技能
+  Given 选中目录中已有同名 Home 技能和用户文件
+  When 用户批准该目标的升级、再批准回执绑定的恢复
+  Then 升级整树安装并在私有 vault 保留原件，恢复后旧文件逐字一致
+```
+
+追溯：`test_home_entry_is_manual_without_a_wrapper_or_agents_route`、`test_manual_locks_match_catalog_and_keep_exactly_fifteen_automatic_skills`、`test_init_installs_complete_bundled_trees_without_retired_skills`、`test_reset_overwrites_valid_bundled_and_external_skills`、`test_bash_omp_menu_respects_active_rules_root`、`test_app_only_existing_root_is_eligible_without_agy_cli`、`test_home_upgrade_backs_up_and_restores_an_approved_existing_skill`。安装和目录护栏用隔离原生测试；OMP 参数边界以 T2.3 实测为准。五端实际加载与放行仍由 T2.6 验证。
 
 ### AC-07 · 启动建议和子仓规则
 

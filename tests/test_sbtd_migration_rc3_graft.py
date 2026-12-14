@@ -1020,8 +1020,6 @@ def released_verification(manifest, applied, deployed, deployment_raw, *, verifi
 
 class ArchivedDeclarationTests(unittest.TestCase):
     def test_shared_graft_declarations_match_sealed_rc2_host(self):
-        from onboard import SKILL_SOURCES
-
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             built = build_completed_historical(base, drift=False, retained_legacy_skills=True)
@@ -1131,14 +1129,14 @@ class ArchivedDeclarationTests(unittest.TestCase):
             }
             def install_skills_at(root):
                 result = []
-                for name in SKILL_SOURCES:
+                for name, checksum in contracts._ARCHIVED_SKILL_TREES.items():
                     skill = configure(root / name, "directory", "whole-resource")
                     source = {
                         "path": str(
                             built["old_package"] if name == "sbtd-workflow-onboard"
                             else built["old_package"] / "templates" / "skills" / name
                         ),
-                        "state": {"type": "directory", "checksum": contracts._ARCHIVED_SKILL_TREES[name]},
+                        "state": {"type": "directory", "checksum": checksum},
                     }
                     skill["change"] = {"kind": "copy-directory", "source_ref": source}
                     skill["ownership"] = {"kind": "template-source", "reference": source}

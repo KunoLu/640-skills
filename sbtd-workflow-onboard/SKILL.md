@@ -38,7 +38,7 @@ For a fresh stable bootstrap, use the published stable tag and the [complete npx
 
 ## Keep global installation and invocation separate
 
-Normal setup carries 14 bundled and 15 required external Skills. See [the installed set](REFERENCE.md#required-global-skills) for the five manual-only bundled Skills and the 9 + 6 automatic quota. Examples of required external entries with separate activation or provider boundaries:
+Normal setup carries 15 bundled and 15 required external Skills. See [the installed set](REFERENCE.md#required-global-skills) for the six manual-only bundled Skills and the 9 + 6 automatic quota. `home` installs with the bundle but runs only on explicit invocation; on OMP use native `/skill:home <args>`, not a Markdown wrapper. See [Home Repo](REFERENCE.md#home-repo). Examples of required external entries with separate activation or provider boundaries:
 
 - `i-have-adhd` is installed but never automatically activated.
 - `ponytail-audit` is manual-only; a proven enabled official plugin blocks setup. Never change the plugin to bypass the [provider conflict](REFERENCE.md#ponytail-provider-boundary).
