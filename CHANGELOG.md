@@ -8,6 +8,8 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 ## v2.3.0-rc.2 (Unreleased)
 
+This candidate adds Antigravity onboarding, five-host global rules, and the manual Home Repo Skill. It does not change runtime acceptance pins or automatically update existing hosts. Claude Code and Kimi Code passed CI contracts and remain `pending-real-host-smoke`. See the [candidate acceptance record](ai/tasks/v2.3.0-rc.2-release-acceptance/task.md) for verified host boundaries.
+
 ### Added
 
 - Support Antigravity (`agy`) setup with an existing native configuration root, including App-only installs. Keep Skills in a single destination and report possible shadowing without writing MCP settings or installing the CLI through npm.
@@ -17,12 +19,12 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 ### Fixed
 
-- Make cross-host sync non-interactive under `--yes` unless explicitly enabled, and include missing rules when prompting for sync. Honor Skill directory overrides ahead of the selected platform's default. Reject unsafe paths or unreplayable rule permissions before writing.
+- Under `--yes`, do not prompt for or implicitly approve cross-host sync. When prompting interactively, include missing rules on other hosts. Honor Skill directory overrides ahead of the selected platform's default. Reject unsafe paths or unreplayable rule permissions before writing.
 - In Home Repo, resume verified interrupted checkouts even after `.git` is in place. Do not enroll them by path or recreate their links before approved recovery. Recheck approval and Git ignore protection before publishing clones. Validate the original team origin against the manifest schema's locator rules without rewriting it.
 - Keep verified checkout recovery available through the final cleanup step. Remove read-only Git files from abandoned private staging on Windows, and accept `remote: null` for repositories without an origin in both Home scopes.
 - Keep explicit `--global-agents-path` checks within the selected rules scope without opening protected Gemini destinations.
 - Hide nested Skill entries in deployed Onboard packages, restore normal entry names for standalone installs, and remove stale nested entries on approved upgrades.
-- Run the shell installer's bootstrap on macOS system Python 3.9. Accept `antigravity` as a read-only Home `launch` alias for `agy`. Document the verified Codex and OMP access boundaries and the `agy 1.5.30` distinction: `--sandbox` restricts terminal reads and writes, not built-in file tools.
+- Run the shell installer's bootstrap on macOS system Python 3.9. Accept `antigravity` as a read-only Home `launch` alias for `agy`. Document the verified Codex and OMP access boundaries. On `agy 1.5.30`, `--sandbox` blocks terminal reads and writes to unregistered external paths, not access through built-in file tools in default or `--mode auto` sessions.
 
 ## v2.3.0-rc.1 (Unreleased)
 

@@ -1,0 +1,4 @@
+v2.3.0-rc.2: Antigravity onboarding, five-host global rules, and manual Home Repo / Antigravity 接入、五端全局规则与纯手动 Home Repo
+
+See GitHub Release for full EN+ZH notes. / 完整双语说明见 GitHub Release。
+Commit: pending final 40-character main SHA after PR-2.4 merges / 待 PR-2.4 合入后替换为最终主线 40 位 SHA
