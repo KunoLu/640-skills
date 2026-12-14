@@ -1511,6 +1511,10 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             encoding="utf-8",
         )
         (bundled / "drop-reset.txt").write_text("stale-bundled\n", encoding="utf-8")
+        home = global_skills / "home"
+        home.mkdir()
+        (home / "SKILL.md").write_bytes(b"---\nname: home\n---\n")
+        (home / "obsolete.txt").write_bytes(b"old installed Skill content")
         for name in self._required_external_skill_names():
             (global_skills / name / "drop-reset.txt").write_text(
                 f"stale-{name}\n",
@@ -1540,6 +1544,10 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         self.assertEqual(retired.read_bytes(), historical.read_bytes())
         self.assertFalse((global_skills / "caveman").exists())
         self.assertFalse((bundled / "drop-reset.txt").exists())
+        self.assertFalse((home / "obsolete.txt").exists())
+        source_home = ONBOARD.parents[1] / "templates/skills/home"
+        for relative in ("SKILL.md", "agents/openai.yaml", "scripts/home_repo.py"):
+            self.assertEqual((home / relative).read_bytes(), (source_home / relative).read_bytes())
         bundled_template = (
             ROOT
             / "sbtd-workflow-onboard"
@@ -1596,6 +1604,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
 
         completed = self.run_onboard("init", *args, "--yes")
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        self.assertTrue((global_skills / "home/agents/openai.yaml").is_file())
 
         catalog = json.loads(
             (ROOT / "sbtd-workflow-onboard" / "catalog.json").read_text(
@@ -1608,7 +1617,7 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
         external_entries = [
             entry for entry in catalog["entries"] if entry["kind"] == "external-skill"
         ]
-        self.assertEqual(len(bundled_entries), 14)
+        self.assertEqual(len(bundled_entries), 15)
         self.assertEqual(len(external_entries), 15)
         entry_ids = {entry["id"] for entry in catalog["entries"]}
         self.assertNotIn("skill:trellis-workflow", entry_ids)

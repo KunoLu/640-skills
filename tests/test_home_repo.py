@@ -1,4 +1,4 @@
-"""AC-07/08/09: exercise the staged Home core against real Git and the filesystem."""
+"""AC-07/08/09: exercise the bundled Home core against real Git and the filesystem."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -14,7 +14,7 @@ import unittest
 from jsonschema import Draft202012Validator, ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ROOT / 'home-repo-core'
+CORE = ROOT / 'sbtd-workflow-onboard/templates/skills/home'
 SCRIPT = CORE / 'scripts/home_repo.py'
 META = '.sbtd-home'
 MANIFEST = f'{META}/manifest.json'
@@ -684,7 +684,8 @@ except core['HomeError'] as failure:
         canonical_notice = ROOT / 'sbtd-workflow-onboard/templates/skills/sbtd-task/NOTICE'
         self.assertEqual((CORE / 'NOTICE').read_bytes(), canonical_notice.read_bytes())
         for path in ('LICENSE', 'NOTICE'):
-            self.assertEqual(self.git(ROOT, 'ls-files', '--error-unmatch', CORE / path), f'home-repo-core/{path}')
+            source = CORE / path
+            self.assertEqual(self.git(ROOT, 'ls-files', '--error-unmatch', source), source.relative_to(ROOT).as_posix())
         paths = CORE / 'assets/templates'
         self.assertEqual((paths / 'CLAUDE.home.md.template').read_bytes(), b'@AGENTS.md\n')
         agents = (paths / 'AGENTS.home.md.template').read_text(encoding='utf-8')

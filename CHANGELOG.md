@@ -12,12 +12,13 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 - Support Antigravity (`agy`) setup with an existing native configuration root, including App-only installs. Keep Skills in a single destination and report possible shadowing without writing MCP settings or installing the CLI through npm.
 - Preview global rule destinations for five hosts. Require a pre-existing native root, preserve unapproved custom rules, and support rollback from private multi-file receipts. Exempt explicitly managed `/home` workspaces from the single-repository federation ban without bypassing authorization.
-- Add the standalone Home Repo core with read-only Git discovery, explicit plan approval, and private team paths and handoffs. It is not yet an installable Skill.
+- Bundle `home` as a manual-only global Skill with read-only Git discovery, bound plan approval, and private team paths and handoffs. It is the fifteenth bundled Skill; the automatic pool remains 9 bundled plus 6 external.
+- Apply Option 1A + reserved `omp-command` to PRD v1.3 (SHA-256 `d1840859da731b6bc4a473c1839ad5a7785c6aa47d4818f706eccd3bc076df79`): OMP uses native `/skill:home <args>` to preserve quoting. Ship and write no Markdown wrapper; register no `omp-command`, and keep the reserved schema type.
 
 ### Fixed
 
 - Make cross-host sync non-interactive under `--yes` unless explicitly enabled, and include missing rules when prompting for sync. Honor Skill directory overrides ahead of the selected platform's default. Reject unsafe paths or unreplayable rule permissions before writing.
-- In the standalone Home Repo core, resume verified interrupted checkouts even after `.git` is in place. Do not enroll them by path or recreate their links before approved recovery. Recheck approval and Git ignore protection before publishing clones. Validate the original team origin against the manifest schema's locator rules without rewriting it.
+- In Home Repo, resume verified interrupted checkouts even after `.git` is in place. Do not enroll them by path or recreate their links before approved recovery. Recheck approval and Git ignore protection before publishing clones. Validate the original team origin against the manifest schema's locator rules without rewriting it.
 - Keep verified checkout recovery available through the final cleanup step. Remove read-only Git files from abandoned private staging on Windows, and accept `remote: null` for repositories without an origin in both Home scopes.
 
 ## v2.3.0-rc.1 (Unreleased)

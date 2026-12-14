@@ -1006,6 +1006,13 @@ class InstallerBoundaryTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         self.assertEqual((active / "AGENTS.md").read_bytes(),
                          (installer_flow.SOURCE_ROOT / "templates/agents/AGENTS.global.md").read_bytes())
+        source_home = installer_flow.SOURCE_ROOT / "templates/skills/home"
+        installed_home = self.skills / "home"
+        self.assertTrue((installed_home / "SKILL.md").is_file())
+        self.assertEqual((installed_home / "agents/openai.yaml").read_bytes(),
+                         (source_home / "agents/openai.yaml").read_bytes())
+        self.assertFalse((active / "commands/home.md").exists())
+        self.assertFalse((home / ".omp/agent/commands/home.md").exists())
         self.assertFalse((active / "mcp.json").exists())
         self.assertFalse((home / ".omp/agent/AGENTS.md").exists())
         config = json.loads((home / ".omp/agent/mcp.json").read_text(encoding="utf-8-sig"))

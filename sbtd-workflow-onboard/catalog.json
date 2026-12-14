@@ -134,6 +134,14 @@
       "installScope": "user-global"
     },
     {
+      "id": "skill:home",
+      "kind": "bundled-skill",
+      "source": "templates/skills/home",
+      "targetRole": "skill",
+      "manualOnly": true,
+      "installScope": "user-global"
+    },
+    {
       "id": "skill:diagnosing-bugs",
       "kind": "external-skill",
       "source": {

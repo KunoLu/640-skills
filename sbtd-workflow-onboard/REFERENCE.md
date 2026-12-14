@@ -9,7 +9,7 @@
 
 `catalog.json` is the runtime source of truth for these paths, all bundled Skill ids, and every external Skill repository/subpath/alias. `catalog.schema.json` defines its Draft 2020-12 contract; `examples/catalog.minimal.json` is the minimal valid shape. The root installers require both catalog files, and `scripts/onboard.py` rejects duplicate ids, absolute or escaping paths, malformed HTTPS repository URLs, invalid kind/id/target-role combinations, wrong local source types, missing sources, and bundled Skill frontmatter identity mismatches before processing a command.
 
-> **Delivery boundaries:** canonical payload is 14 bundled / 15 external Skills. Project setup uses SBTD checks without Trellis initialization. Host-entry retirement, task libraries, identity, migration and cleanup have separate contracts. Onboard can place rules and Skills for Antigravity App or CLI, but placement alone is not host-loading, deployment or release proof. Existing legacy data is preserved.
+> **Delivery boundaries:** canonical payload is 15 bundled / 15 external Skills. Project setup uses SBTD checks without Trellis initialization. Host-entry retirement, task libraries, identity, migration and cleanup have separate contracts. Onboard can place rules and Skills for Antigravity App or CLI, but placement alone is not host-loading, deployment or release proof. Existing legacy data is preserved.
 
 The P1-01 argument/codec modules and `onboard-contracts.schema.json` provide the exchange contracts. P1-12 exposes migration plan/apply/verify. Historical Codex/OMP deployment producers no longer emit Graft operations; a sealed plan that still contains them fails closed. Cleanup and recovery are implemented by their owning tasks. Contract validation checks declared structures and relationships; filesystem safety, authorization and actual operations remain stage-owned.
 
@@ -192,7 +192,7 @@ Project-only mode never bootstraps npm. If a user chooses a project-local Playwr
 
 ## Required Global Skills
 
-The 14 bundled Skills are always global during normal init/reset:
+The 15 bundled Skills are always global during normal init/reset:
 
 1. `sbtd-workflow-onboard`
 2. `sbtd-task`
@@ -208,14 +208,15 @@ The 14 bundled Skills are always global during normal init/reset:
 12. `book-ddia-data-design`
 13. `book-release-readiness`
 14. `seo-geo`
+15. [`home`](templates/skills/home/SKILL.md)
 
-Five bundled Skills are manual-only: `sbtd-workflow-onboard`, `knowledge-base-integration`, `web-ui-autotest-generator`, `maestro-mobile-e2e`, and `seo-geo`. Catalog `manualOnly` records policy; each shipped Skill implements it with `disable-model-invocation: true` and `policy.allow_implicit_invocation: false` in `agents/openai.yaml`. All five remain installed. The managed automatic pool is 9 bundled plus 6 external, exactly 15. Invoke a manual Skill explicitly with your host's supported syntax.
+Six bundled Skills are manual-only: `sbtd-workflow-onboard`, `knowledge-base-integration`, `web-ui-autotest-generator`, `maestro-mobile-e2e`, `seo-geo`, and `home`. Catalog `manualOnly` records policy; each shipped Skill implements it with `disable-model-invocation: true` and `policy.allow_implicit_invocation: false` in `agents/openai.yaml`. All six remain installed. The managed automatic pool is 9 bundled plus 6 external, exactly 15. Invoke a manual Skill explicitly with your host's supported syntax.
 
 Copies, recursive verification and upgrade inventory cover entire bundled directories, including nested references, policy files and scripts; no per-file catalog registration is needed. `init` can skip a valid older Skill shell, so do not infer that it updated a policy file. Preview a supported upgrade for existing copies; disk alignment does not prove a running host session reloaded them.
 
 ### Bundled payload acceptance scenarios
 
-- **Scenario: 新装完整技能目录** — Given 选定的隔离 Skills 根没有内置技能，When 执行正常 `init`，Then 14 个内置目录均安装，`REFERENCE.md`、`references/`、`agents/openai.yaml` 与 `scripts/` 文件原样复制。
+- **Scenario: 新装完整技能目录** — Given 选定的隔离 Skills 根没有内置技能，When 执行正常 `init`，Then 15 个内置目录均安装，`REFERENCE.md`、`references/`、`agents/openai.yaml` 与 `scripts/` 文件原样复制。
 - **Scenario: 子文件参与升级盘点** — Given 已安装目录与固定包一致，When 改变或移除引用、手动锁元数据或脚本，Then 升级盘点列出对应文件差异，不报告该技能对齐；盘点不自行写入。
 
 The retired `trellis-workflow` and `trellis-channel` bundled Skills were removed from the catalog and the template tree in the same atomic change that added `sbtd-task` (source `templates/skills/sbtd-task`); no alias or compatibility copy is installed. User-global copies of the retired directories are deliberately left untouched by this change — their retirement cleanup is owned by the confirmed legacy cleanup path (see [Cleanup runtime](#cleanup-runtime)).
@@ -231,6 +232,14 @@ All 15 referenced external Skills are also required globally. Nine are manual-on
 | `shadcn` | `https://github.com/shadcn-ui/ui.git`, subpath `skills/shadcn` |
 | `ponytail-audit` | `https://github.com/DietrichGebert/ponytail.git`, subpath `skills/ponytail-audit` |
 | `i-have-adhd` | `https://github.com/ayghri/i-have-adhd.git`, subpath `skills/i-have-adhd` |
+
+### Home Repo
+
+[`home`](templates/skills/home/SKILL.md) is installed as an entire global Skill directory, including the CLI, policy, schemas, templates, license and notice. Normal `init` preserves a valid installed shell; `reset` reinstalls it without a Skill backup. Use a reviewed upgrade and its receipt if recovery of a previous Skill is required. The global rules rollback is separate and does not roll back the Skill or any Home Repo data. No installer runs Home or initializes a workspace.
+
+Use `/skill:home <args>` on OMP, `$home <args>` on Codex (or select `home` from `/skills`), and `/home <args>` on Antigravity, Claude Code, and Kimi Code. Kimi Code also supports `/skill:home <args>`. The [Home Repo contract](templates/skills/home/references/home-repo-spec.md) records the PRD v1.3 OMP override: no Markdown wrapper is shipped or written, and no `omp-command` is registered. The schema and validators reserve the type without creating an installation resource. No AGENTS template routes to Home automatically.
+
+Repository maintenance `sync` does not activate `home` or install a separate command. Bundling the directory inside a synchronized Onboard package is not evidence that the selected host has installed or loaded the Skill.
 
 ### Ponytail Provider Boundary
 

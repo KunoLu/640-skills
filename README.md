@@ -4,7 +4,7 @@
 
 **Reusable agent rules, skills and onboarding for evidence-driven development.**
 
-[![Bundled skills](https://img.shields.io/badge/bundled_skills-14-7c3aed?style=flat-square)](#skills) [![External skills](https://img.shields.io/badge/external_skills-19-0d9488?style=flat-square)](#external-skills) [![License](https://img.shields.io/badge/license-Apache_2.0-blue?style=flat-square)](LICENSE)
+[![Bundled skills](https://img.shields.io/badge/bundled_skills-15-7c3aed?style=flat-square)](#skills) [![External skills](https://img.shields.io/badge/external_skills-15-0d9488?style=flat-square)](#external-skills) [![License](https://img.shields.io/badge/license-Apache_2.0-blue?style=flat-square)](LICENSE)
 
 **English** · [简体中文](README.zh.md)
 
@@ -516,9 +516,9 @@ Strict gates are triggered by facts: domain ambiguity, persistent/shared data, u
 
 **Installed together, used when relevant.** Normal Onboard `init`/`reset` targets global Skills. Bootstrap alone and project-only initialization do not install or activate the complete global workflow. The [catalog](sbtd-workflow-onboard/catalog.json) owns membership; click a Skill for its full instructions and references.
 
-### 14 bundled Skills
+### 15 bundled Skills
 
-Five bundled Skills require explicit invocation: `sbtd-workflow-onboard`, `knowledge-base-integration`, `web-ui-autotest-generator`, `maestro-mobile-e2e`, and `seo-geo`. They remain installed. Nine bundled plus six external Skills are eligible for automatic routing. `init` can skip an older valid Skill shell; use a reviewed upgrade to align existing copies.
+Six bundled Skills require explicit invocation: `sbtd-workflow-onboard`, `knowledge-base-integration`, `web-ui-autotest-generator`, `maestro-mobile-e2e`, `seo-geo`, and `home`. They remain installed. Nine bundled plus six external Skills are eligible for automatic routing. `init` can skip an older valid Skill shell; use a reviewed upgrade to align existing copies.
 
 | Skill | Job / when to use it |
 |---|---|
@@ -536,6 +536,13 @@ Five bundled Skills require explicit invocation: `sbtd-workflow-onboard`, `knowl
 | [book-refactoring-pass](sbtd-workflow-onboard/templates/skills/book-refactoring-pass/SKILL.md) | Review the smallest safe structure change before production-code edits |
 | [book-release-readiness](sbtd-workflow-onboard/templates/skills/book-release-readiness/SKILL.md) | Review operational risk and rollback after required validation |
 | [seo-geo](sbtd-workflow-onboard/templates/skills/seo-geo/SKILL.md) | Audit search/AI visibility for public web surfaces, not internal apps or API regression |
+| [home](sbtd-workflow-onboard/templates/skills/home/SKILL.md) | Manage an explicitly selected multi-repo workspace; preview and approve writes |
+
+#### Invoke Home Repo
+
+Use OMP `/skill:home <args>`, Codex `$home <args>` (or select `home` from `/skills`), or `/home <args>` on Antigravity, Claude Code and Kimi Code. Kimi Code also supports `/skill:home <args>`. Installation does not activate the Skill or create a Home Repo. Home previews writes for explicit approval and leaves existing child repositories untouched.
+
+The user-selected **Option 1A + reserved `omp-command`** overrides the OMP Markdown wrapper requirement in PRD v1.3 (SHA-256 `d1840859da731b6bc4a473c1839ad5a7785c6aa47d4818f706eccd3bc076df79`). Native OMP invocation preserves quoted argument boundaries. Onboard ships and writes no wrapper, registers no `omp-command`, and retains schema support for the reserved type. See the [Home Repo contract](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md).
 
 <a id="external-skills"></a>
 ### 15 required external Skills
@@ -655,7 +662,7 @@ For project-only setup, use `bash install.sh --platform codex --init-projects /a
 |---|---|
 | `README.md` / `README.zh.md` | English and Chinese reader entrypoints; detailed contracts stay in linked sources |
 | `sbtd-workflow-onboard/` | Self-contained installable Skill: runtime `scripts/`, payload `templates/`, mirrored `assets/`, catalog and reference |
-| `home-repo-core/` | Standalone [Home Repo core and CLI contract](home-repo-core/references/home-repo-spec.md), tested by the native CI runner. Not installed by Onboard or exposed as a host command |
+| `sbtd-workflow-onboard/templates/skills/home/` | Bundled [Home Repo Skill and CLI contract](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md); explicit invocation only |
 | `sbtd-runtime/` | Optional local statistics runtime and contracts, including a runnable Dashboard `serve` ([installation and use](sbtd-runtime/docs/install-and-use.md)). Not installed or copied by Onboard; start it manually from the repository root after installing the documented dependencies |
 | `install.sh` / `install.ps1` | Root installation interfaces; source root is the Onboard directory |
 | `ENTRYPOINT.md` | Tracked monitoring baseline and recoverable maintenance entrypoint |
@@ -685,6 +692,8 @@ AGENTS.md
 Ignore rules do not sanitize secrets, untrack existing files or authorize deletion. Task reports are local by default; publishing evidence requires redaction and a separately approved destination. **This template-source repository does not create `.feature` files**; its durable behavioral specifications use Markdown and existing tests.
 
 For source changes, assess both language READMEs, [English CHANGELOG](CHANGELOG.md), [Chinese CHANGELOG](CHANGELOG.zh.md) and the [versioned automation prompt](prompts/automations/sbtd-workflow-tools-version-check.md). The changelogs must match entry for entry: same versions, dates, order, facts, URLs, commit SHAs and code identifiers; only prose language differs. Update the top unpublished section in both, and preserve published history. Ordinary edits do **not** sync installed copies or live automation. Repository-maintenance `sync` requires explicit authorization; `update` advances the monitored baselines and archives the analyzed update. These are not Onboard upgrade commands or BDD sync requests.
+
+The fixed repository `sync` scope may copy the Onboard package containing the Home payload. It does not separately install or activate `home`, write an OMP command, or prove that a host loaded the Skill. Use the normal catalog-based Onboard setup for installation.
 
 The version-check automation uses a short main prompt, a per-run scope policy and an on-demand impact checklist. It validates the assigned Orca workspace, protects existing changes, distinguishes unavailable evidence from “no update”, and keeps `ENTRYPOINT.md` as the fixed baseline for official tool releases. Native tag names are retained separately from comparison versions. When no confirmed unpublished CHANGELOG section exists, release-note proposals stay in `UPDATE.md` or the run output; the automation does not invent the next tag. Updating these source files does not update the live automation; that remains an explicit `sync` operation.
 

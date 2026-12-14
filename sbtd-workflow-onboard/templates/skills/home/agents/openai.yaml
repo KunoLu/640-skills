@@ -1,0 +1,7 @@
+interface:
+  display_name: "Home Repo"
+  short_description: "Manage a Home Repo workspace explicitly"
+  default_prompt: "Use $home to inspect the current Home Repo workspace."
+
+policy:
+  allow_implicit_invocation: false

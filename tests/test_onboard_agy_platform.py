@@ -235,11 +235,17 @@ class AgyPlatformTests(IsolatedOnboardTests):
         applied = self.run_onboard("init", "--platform", "agy", "--yes", "--json")
         self.assertEqual(applied.returncode, 0, applied.stderr or applied.stdout)
         self.assertEqual((config / "AGENTS.md").read_bytes(), TEMPLATE.read_bytes())
-        for name in ("sbtd-workflow-onboard", "tdd"):
+        for name in ("sbtd-workflow-onboard", "tdd", "home"):
             self.assertTrue((config / "skills" / name / "SKILL.md").is_file())
         self.assertFalse((self.home / ".agents").exists())
         self.assertFalse((self.home / ".codex").exists())
         self.assertFalse((config / "mcp_config.json").exists())
+        receipt = Path(json.loads(applied.stdout)["globalAgentsReceipt"])
+        self.assertTrue(receipt.is_file())
+        rolled = self.run_onboard("rollback-global-agents", "--receipt", str(receipt), "--yes", "--json")
+        self.assertEqual(rolled.returncode, 0, rolled.stderr or rolled.stdout)
+        self.assertFalse((config / "AGENTS.md").exists())
+        self.assertTrue((config / "skills/home/SKILL.md").is_file())
 
     def test_apply_does_not_recreate_the_native_root_after_a_move(self) -> None:
         native = self.home / ".gemini" / "config"

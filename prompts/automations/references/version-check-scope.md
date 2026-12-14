@@ -19,7 +19,7 @@
 | 退役归属证据 | `sbtd-workflow-onboard/assets/retired-skill-fingerprints.json`；仅静态核对精确目录与已发布树哈希，不改指纹或探测真实 Skills 根 |
 | 交换schema | `sbtd-workflow-onboard/onboard-contracts.schema.json`、`sbtd-workflow-onboard/upgrade.schema.json` |
 | 模板/Skill | `sbtd-workflow-onboard/templates/agents/**`、`sbtd-workflow-onboard/templates/skills/**`、`sbtd-workflow-onboard/templates/project/.gitignore`；排除生成缓存及报告，只读被追踪的源文件 |
-| Home Repo 核心 | `home-repo-core/**` 被追踪的源码、规格与模板；仅对 Git 寻址、宿主放行参数和规则加载做只读影响评估，不当作已安装入口 |
+| Home Repo Skill | `sbtd-workflow-onboard/templates/skills/home/**` 中被追踪的入口、策略、源码、规格、模板及许可；只读核对手动调用与安装生命周期，不执行宿主探针 |
 | 固定第三方来源 | `sbtd-workflow-onboard/assets/external-skills/stable/MANIFEST.json`、`THIRD_PARTY_NOTICES.md`、`licenses/**`、`skills/**`（后三项相对同一stable目录）；只读与变更涉及的catalog条目对应的镜像/许可证，不默认全文读取或修改镜像 |
 | 源码验证 | 被追踪的 `tests/**` 源码/fixture，排除报告、缓存、凭据；`.gitignore`、`.gitattributes`、`.github/workflows/validation.yml`、`.github/test-weights.json`、`tests/run_ci.py`、`tests/test_ci_selection.py` |
 
