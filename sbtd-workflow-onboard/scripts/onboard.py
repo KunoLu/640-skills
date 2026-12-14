@@ -78,6 +78,9 @@ from sbtd_project import (
     project_metadata_path,
 )
 from sbtd_retirement_paths import HISTORY_DIRS, HISTORY_IGNORE_PROBES
+from sbtd_skill_layout import (
+    copy_skill_tree, layout_path, skill_layout, source_skill_entry,
+)
 
 MIGRATION_IMPORT_ERROR: ImportError | None = None
 try:
@@ -200,7 +203,8 @@ def load_catalog() -> dict[str, object]:
                         f"for {entry_id}: {source}"
                     )
                 expected_name = entry_id.removeprefix("skill:")
-                actual_name = read_skill_frontmatter_name(source / "SKILL.md")
+                skill_md = source / "SKILL.md" if source == SKILL_DIR else source_skill_entry(source)
+                actual_name = read_skill_frontmatter_name(skill_md)
                 if actual_name != expected_name:
                     raise RuntimeError(
                         f"SBTD Onboard bundled-skill frontmatter name must match "
@@ -450,34 +454,38 @@ def omp_agents_target() -> tuple[Path, bool]:
 
 def known_global_skills_dirs() -> tuple[Path, ...]:
     home = user_home()
-    return tuple(
-        path.resolve()
-        for path in (
-            home / ".agents" / "skills",
-            home / ".agent" / "skills",
-            home / ".codex" / "skills",
-            home / ".claude" / "skills",
-            global_rules.native_root("claude", home, os.environ)[0] / "skills",
-            home / ".gemini" / "config" / "skills",
-            home / ".pi" / "agent" / "skills",
-            global_rules.native_root("codex", home, os.environ)[0] / "skills",
-        )
+    return (
+        home / ".agents" / "skills",
+        home / ".agent" / "skills",
+        home / ".codex" / "skills",
+        home / ".claude" / "skills",
+        global_rules.native_root("claude", home, os.environ)[0] / "skills",
+        home / ".gemini" / "config" / "skills",
+        home / ".pi" / "agent" / "skills",
+        global_rules.native_root("codex", home, os.environ)[0] / "skills",
     )
 
 
-def installed_global_skills_dir(*, follow_links: bool = True) -> Path | None:
-    known_roots = set(known_global_skills_dirs())
+def installed_global_skills_dir(
+    *, follow_links: bool = True, resolve_known_roots: bool = True,
+) -> Path | None:
+    roots = known_global_skills_dirs()
+    known_roots = {path.resolve() for path in roots} if resolve_known_roots else roots
     for skill_dir in (SKILL_ENTRY_DIR, SKILL_DIR):
         if skill_dir.name != "sbtd-workflow-onboard":
             continue
-        parent = skill_dir.parent.resolve()
-        if parent in known_roots and (skill_dir / "SKILL.md").is_file():
-            return parent if follow_links else skill_dir.parent
+        parent = skill_dir.parent
+        candidate = parent.resolve() if resolve_known_roots else parent
+        if candidate in known_roots and (skill_dir / "SKILL.md").is_file():
+            if not follow_links:
+                return parent
+            return candidate if resolve_known_roots else parent.resolve()
     return None
 
 
 def resolve_global_skills_dir(
     value: str | None = None, *, follow_links: bool = True, platform_name: str | None = None,
+    resolve_known_roots: bool = True,
 ) -> tuple[Path, str]:
     selected = value or os.environ.get("AGENT_SKILLS_DIR")
     if selected:
@@ -491,7 +499,9 @@ def resolve_global_skills_dir(
         root, _ = global_rules.native_root(platform_name, user_home(), os.environ)
         return root / "skills", "platform-default"
 
-    installed = installed_global_skills_dir(follow_links=follow_links)
+    installed = installed_global_skills_dir(
+        follow_links=follow_links, resolve_known_roots=resolve_known_roots,
+    )
     if installed:
         return installed, "installed-skill-parent"
 
@@ -2571,7 +2581,7 @@ def external_copy_ignore(*extra: str) -> Callable[[str, list[str]], set[str]]:
 
 
 def compare_tree(
-    source: Path, target: Path, ignored_names: set[str] | None = None
+    source: Path, target: Path, ignored_names: set[str] | None = None, *, layout: str = "physical",
 ) -> list[str]:
     failures: list[str] = []
     ignored = ignored_names or set()
@@ -2586,6 +2596,7 @@ def compare_tree(
             if not other.is_dir():
                 failures.append(str(rel))
             continue
+        other = target / layout_path(rel.as_posix(), layout)
         if not other.is_file() or not filecmp.cmp(item, other, shallow=False):
             failures.append(str(rel))
     return failures
@@ -2735,7 +2746,19 @@ def copy_operation(
         return "overwritten-without-backup"
     if reset is not None:
         reset.require_observation_clear(operation.target)
-    shutil.copytree(operation.source, operation.target)
+    layout = skill_layout(operation.source, SKILL_DIR)
+    if layout == "package":
+        from sbtd_migration_files import rename_directory_exclusive
+
+        # A recursive host must never see the package before its nested entries are hidden.
+        with tempfile.TemporaryDirectory(prefix=".sbtd-bundled-stage-", dir=operation.target.parent) as directory:
+            staged = Path(directory) / operation.target.name
+            copy_skill_tree(operation.source, staged, layout)
+            if reset is not None:
+                reset.require_observation_clear(operation.target)
+            rename_directory_exclusive(staged, operation.target)
+    else:
+        copy_skill_tree(operation.source, operation.target, layout)
     return "copied"
 
 
@@ -2807,10 +2830,11 @@ def _replace_bundled_skill(
         candidate = None
         staged_identity = None
         try:
-            shutil.copytree(operation.source, staged)
+            layout = skill_layout(operation.source, SKILL_DIR)
+            copy_skill_tree(operation.source, staged, layout)
             staged_identity = staged.lstat()
             candidate = confirmed_skill_state(staged, relocating=True)
-            failures = compare_tree(operation.source, staged)
+            failures = compare_tree(operation.source, staged, layout=layout)
             if failures:
                 raise _ResetSkillStateChanged("Bundled Skill staging did not verify: " + ", ".join(failures[:20]))
             with _skill_withdrawal(target, reset=reset, before_authorize=None if detach_link else check_live_tree):
@@ -3229,7 +3253,7 @@ def verify_operation(operation: Operation) -> list[str]:
         ):
             return []
         return [operation.label]
-    return compare_tree(operation.source, operation.target)
+    return compare_tree(operation.source, operation.target, layout=skill_layout(operation.source, SKILL_DIR))
 
 
 def canonical_external_skill_name(name: str) -> str:
@@ -3504,7 +3528,7 @@ def external_tree_digest_excluded(relative: Path) -> bool:
 
 
 def external_tree_sha256(
-    root: Path, *, replacements: dict[str, bytes | None] | None = None,
+    root: Path, *, replacements: dict[str, bytes | None] | None = None, layout: str = "physical",
 ) -> str:
     digest = hashlib.sha256()
     files = {}
@@ -3515,7 +3539,10 @@ def external_tree_sha256(
         if path.is_symlink():
             raise RuntimeError(f"external Skill contains an unsupported symlink: {relative}")
         if path.is_file():
-            files[relative.as_posix()] = path
+            name = layout_path(relative.as_posix(), layout)
+            if name in files:
+                raise RuntimeError(f"conflicting packaged Skill entries: {name}")
+            files[name] = path
     proposed = replacements or {}
     # Sort relative POSIX strings, not case-folded Windows Path objects.
     for name in sorted(files.keys() | proposed.keys() if proposed else files):
@@ -3574,12 +3601,12 @@ def prune_unmanaged_stable_skill_directories(
     return sorted(pruned)
 
 
-def validate_external_skill_source(skill_name: str, source: Path) -> None:
+def validate_external_skill_source(skill_name: str, source: Path, *, packaged: bool = False) -> None:
     if not source.is_dir() or source.is_symlink():
         raise RuntimeError(
             f"external Skill source is not a regular directory: {source}"
         )
-    skill_md = source / "SKILL.md"
+    skill_md = source_skill_entry(source) if packaged else source / "SKILL.md"
     if not skill_md.is_file() or skill_md.is_symlink():
         raise RuntimeError(
             f"external Skill {skill_name} does not contain a regular SKILL.md"
@@ -3704,9 +3731,9 @@ def stable_external_skill_source(
         skill.get("stablePath"),
         f"stablePath for {skill_name}",
     )
-    validate_external_skill_source(skill_name, source)
+    validate_external_skill_source(skill_name, source, packaged=True)
     expected_digest = str(skill.get("treeSha256") or "")
-    actual_digest = external_tree_sha256(source)
+    actual_digest = external_tree_sha256(source, layout="skill")
     if not expected_digest or actual_digest != expected_digest:
         raise RuntimeError(
             f"stable External Skill checksum mismatch for {skill_name}: "
@@ -4009,13 +4036,14 @@ def _external_prepare_cleanup_state(
             raise RuntimeError(f"staged directory replaced: {name}")
         required = {name: ("directory", None)}
         _, payload = directory_snapshot(Path(str(resolved[name]["source"])))
+        layout = "skill" if resolved[name].get("sourceUsed") == "stable" else "physical"
         for entry in payload:
             path = Path(entry["path"])
             if EXTERNAL_TREE_COMPARE_EXCLUDED_DIRS.intersection(path.parts):
                 continue
             if entry["type"] == "file" and path.suffix in EXTERNAL_TREE_DIGEST_EXCLUDED_SUFFIXES:
                 continue
-            required[f"{name}/{entry['path']}"] = (entry["type"], entry["checksum"])
+            required[f"{name}/{layout_path(entry['path'], layout)}"] = (entry["type"], entry["checksum"])
 
         overlay = {f"{name}/{NOTICE_DIR}": ("directory", None)}
         for relative, source in cast(dict[str, Path], resolved[name]["notices"]).items():
@@ -4051,14 +4079,16 @@ def stage_external_skills(
             source = Path(str(resolved[name]["source"]))
             writing_notices = name
             destination = staging / name
-            shutil.copytree(
+            layout = "skill" if resolved[name].get("sourceUsed") == "stable" else "physical"
+            copy_skill_tree(
                 source,
                 destination,
+                layout,
                 ignore=external_copy_ignore(".git"),
             )
             copied[name] = destination.lstat()
             validate_external_skill_source(name, destination)
-            failures = compare_tree(source, destination, EXTERNAL_TREE_COMPARE_EXCLUDED_DIRS)
+            failures = compare_tree(source, destination, EXTERNAL_TREE_COMPARE_EXCLUDED_DIRS, layout=layout)
             if failures:
                 raise RuntimeError(
                     f"staging verification failed for {name}: "
@@ -4142,7 +4172,8 @@ def _record_external_cleanup(
     )
 
 
-_SealedSkillStates = dict[str, tuple[dict[str, object], str | None]]
+if TYPE_CHECKING:
+    _SealedSkillStates = dict[str, tuple[dict[str, object], str | None]]
 
 
 class _ResetSkillStateChanged(RuntimeError):
@@ -4627,6 +4658,8 @@ def scoped_skills_resolution(args: argparse.Namespace, *, follow_links: bool = T
     platform_name = setup_platform(args) if getattr(args, "platform", None) else None
     return resolve_global_skills_dir(
         getattr(args, "global_skills_dir", None), follow_links=follow_links, platform_name=platform_name,
+        # Match the running Skill's parent without probing other hosts' roots.
+        resolve_known_roots=getattr(args, "global_agents_path", None) is None,
     )
 
 
@@ -5131,7 +5164,7 @@ def upsert_stable_third_party_notice(
     while position < len(lines) and lines[position].startswith("|"):
         position += 1
     lines.insert(position, row)
-    notice_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    notice_path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     return row
 
 
@@ -5151,6 +5184,8 @@ def parse_license_file_mappings(values: object) -> list[dict[str, str]]:
 
 
 def promote_external_skills_stable(args: argparse.Namespace) -> int:
+    if any(EXTERNAL_STABLE_ROOT.rglob("SKILL.md.sbtd-template")):
+        raise SystemExit("Promote external Skills from the source checkout, not the installed Onboard package.")
     if not re.fullmatch(r"[0-9a-f]{40}", str(args.revision)):
         raise SystemExit(
             "--revision must be a full 40-character lowercase commit SHA"
@@ -5381,10 +5416,8 @@ def promote_external_skills_stable(args: argparse.Namespace) -> int:
             manifest_overlays(candidate_manifest, candidate_root)
             candidate_manifest["stableSet"] = args.stable_set
             candidate_manifest["promotedAt"] = dt.date.today().isoformat()
-            (candidate_root / "MANIFEST.json").write_text(
-                json.dumps(candidate_manifest, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-                newline="\n",
+            (candidate_root / "MANIFEST.json").write_bytes(
+                (json.dumps(candidate_manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
             )
 
             candidate_skill_names = set(
@@ -6893,14 +6926,23 @@ def build_operations(
         skills_root = scoped_skills_root(args)
         for name, source in SKILL_SOURCES.items():
             target = skills_root / name
+            same_location = source == target.resolve()
+            # A copied bootstrap can seal its own layout. Never rewrite a checkout
+            # in place, and leave any separate pre-existing package to reviewed upgrade.
+            seal_bootstrap = (
+                same_location and source == SKILL_DIR and target == source
+                and not os.path.lexists(source.parent / ".git")
+                and not getattr(args, "_sealed_deployment", False)
+                and any(item != source / "SKILL.md" for item in source.rglob("SKILL.md"))
+            )
             operations.append(
                 Operation(
                     f"global skill {name}",
                     source,
                     target,
                     "dir",
-                    source.resolve() == target.resolve(),
-                    skip_when_valid=mode == "init",
+                    same_location and not seal_bootstrap,
+                    skip_when_valid=mode == "init" and not seal_bootstrap,
                 )
             )
 
@@ -7093,7 +7135,7 @@ def operation_plan_entry(operation: Operation) -> dict[str, object]:
         entry["plannedActionOnInit"] = action
         entry["plannedActionOnReset"] = action
         return entry
-    if valid:
+    if valid and operation.source != operation.target:
         entry["plannedActionOnInit"] = "skipped-already-valid"
         entry["plannedActionOnReset"] = "overwritten-without-backup"
         return entry
@@ -7804,7 +7846,7 @@ def _run_setup(mode: str, args: argparse.Namespace, *, setup_locks: ExitStack) -
         if retirement.get("confirmationId") is not None:
             sealed_states = {
                 str(row["target"]): (
-                    cast(dict[str, object], row["before"]), cast(str | None, row["identityPermissions"]),
+                    cast(dict[str, object], row["before"]), cast("str | None", row["identityPermissions"]),
                 )
                 for row in cast(list[dict[str, object]], retirement.get("extraDirectoryEffects", []))
             }
@@ -7898,7 +7940,7 @@ def _run_setup(mode: str, args: argparse.Namespace, *, setup_locks: ExitStack) -
             try:
                 if retirement is None:
                     reset.require_observation_clear(*directory_effects, *(
-                        op.target for op, row in zip(operations, plan_payload["operations"], strict=True)
+                        op.target for op, row in zip(operations, plan_payload["operations"])
                         if not op.same_location and (
                             op.kind != "dir" or row["plannedActionOnInit"] != "skipped-already-valid"
                         )

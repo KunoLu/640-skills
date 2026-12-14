@@ -24,7 +24,7 @@
 | `parent`（`parant`、`context`） | `--home NAME_OR_PATH` 可消歧；`--context` 给有界索引，`--peer ALIAS` 仅取指定项，均要求成员证明 |
 | `status`（`list`、`doctor`） | 清单默认不查询 Git；`--git` 读取分支/工作树状态；`--doctor` 诊断 ignore、派生视图、失效链接与注册项、沙箱和 `GEMINI.md` 风险；`--doctor --fix` 只修 Home 受管内容 |
 | `sync` | 补受管视图和可证明缺失的软链；`--clone-missing` 可向获批空目标补克隆 |
-| `launch`（`env`） | `<agy\|codex\|kimi\|claude\|omp>`；仅打印建议和参数，不启动任何宿主 |
+| `launch`（`env`） | `<agy\|antigravity\|codex\|kimi\|claude\|omp>`；`antigravity` 等同 `agy`，仅打印建议和参数，不启动任何宿主 |
 
 新增外部 checkout 时用 `--destination` 指定空目录；纳管已有 checkout 不接受此参数。它不允许指向 Home 内部、其他 checkout 内部或软链。
 
@@ -87,9 +87,18 @@ Scenario: 外部子仓仅获得放行建议
   When 用户请求各宿主的 launch 建议
   Then 输出参数不启动宿主，且只有 Antigravity 和 Claude 获得交互期提示
   And Home 规则要求先读取子仓 AGENTS.md，并提示沙箱外 Git 元数据风险
+
+Scenario: Antigravity 别名输出相同的只读建议
+  Given 当前目录已登记为 Home
+  When 用户分别请求 launch antigravity 和 launch agy 的 JSON 建议
+  Then 两次命令均成功，且 JSON 逐字节一致
 ```
 
-追溯：`test_launch_and_zero_write_git_probes`。真实放行与越界拒绝另由 T2.6 验证。
+追溯：`test_launch_and_zero_write_git_probes`、`test_launch_antigravity_matches_agy`。
+
+- Codex（`codex-cli 0.177.0`）：`workspace-write` 沙箱隔离工作区外的写入；`--add-dir` 可放行额外可写目录，不提供工作区外的读取隔离。
+- OMP（`omp/19.4.11`）：在非交互原生工具路径中，`--add-dir` 只提供工作区上下文，不是文件系统访问控制边界。
+- Antigravity（`agy 1.5.30`）：`agy --sandbox` 配合 `--add-dir` 只对终端命令（`run_command`）施加内核级文件系统沙箱。终端允许读写 Home 和 `--add-dir` 登记目录；读写未登记外部路径均被拒绝（`Operation not permitted`，退出码 `1`）。`agy -p --sandbox` 下，内置文件工具（`read_file` / `write_file`）不走终端沙箱；无论使用 `--mode auto` 还是默认模式，实测均允许读写未登记外部路径。因此不能把终端沙箱当作整场会话的文件访问边界。
 
 ### AC-08 · 成员、隔离与恢复
 

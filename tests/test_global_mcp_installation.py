@@ -2668,8 +2668,8 @@ class GlobalRetirementTests(unittest.TestCase):
         argv = ["onboard.py", "init", "--yes", "--json", "--global-skills-dir", str(self.skills), "--platform", "codex"]
         for change in ("edit", "add"):
             with self.subTest(change=change):
-                def finish_staging(source, staged, ignored_names=None):
-                    failures = compare(source, staged, ignored_names)
+                def finish_staging(source, staged, ignored_names=None, *, change=change, **options):
+                    failures = compare(source, staged, ignored_names, **options)
                     if source == SCRIPTS.parent and Path(staged).name.startswith(".sbtd-bundled-stage-"):
                         if change == "edit":
                             note.write_bytes(b"new contents\n")

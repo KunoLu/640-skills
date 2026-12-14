@@ -518,6 +518,23 @@
             },
             "source_ref": {
               "$ref": "#/$defs/directory_ref"
+            },
+            "projection": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["layout", "state"],
+              "properties": {
+                "layout": {"enum": ["package", "skill"]},
+                "state": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["type", "checksum"],
+                  "properties": {
+                    "type": {"const": "directory"},
+                    "checksum": {"$ref": "#/$defs/digest"}
+                  }
+                }
+              }
             }
           }
         },

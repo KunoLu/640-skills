@@ -687,9 +687,11 @@ def _canonical_host_scope(scope: dict[str, Any]) -> dict[str, Any]:
     """Normalize decisions but retain the selected spelling for historical receipt IDs."""
     raw = scope["hosts"]
     hosts = _scope_hosts(scope)
+    if len(raw) != len(hosts):
+        _fail("invalid-scope", "normalized hosts do not match the selected hosts")
     aliases = {
         declared["config"]: host["config"]
-        for declared, host in zip(raw, hosts, strict=True)
+        for declared, host in zip(raw, hosts)
         if declared["config"] != host["config"]
     }
     if not aliases:
@@ -1904,7 +1906,9 @@ def _resources(
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     report_for: dict[str, dict[str, Any]] = {}
-    for rendered, report in zip(rendered_parts, reports, strict=True):
+    if len(rendered_parts) != len(reports):
+        _fail("invalid-inventory", "rendered parts do not match their retirement reports")
+    for rendered, report in zip(rendered_parts, reports):
         for raw in rendered.get("candidates") or []:
             if not isinstance(raw, Mapping):
                 _fail("invalid-inventory", "a retirement candidate is not an object")

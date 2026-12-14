@@ -1,4 +1,5 @@
 """Bootstrap the root installers without trusting an older source to gate writes."""
+from __future__ import annotations
 
 import ast
 import sys

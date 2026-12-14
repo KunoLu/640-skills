@@ -99,6 +99,7 @@ _CURRENT_RUNTIME_FILES = (
     "scripts/sbtd_retirement.py",
     "scripts/sbtd_retirement_paths.py",
     "scripts/sbtd_retirement_permissions.py",
+    "scripts/sbtd_skill_layout.py",
     "scripts/sbtd_omp_sources.py",
     "scripts/sbtd_handoff.py",
     "scripts/sbtd_identity.py",

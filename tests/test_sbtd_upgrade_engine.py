@@ -356,6 +356,7 @@ def verify_hosts(scope, *, package_root=None, probe=False, link_authorizations=N
 ENGINE_COPY = (
     "sbtd_upgrade.py",
     "sbtd_external_notices.py",
+    "sbtd_skill_layout.py",
     "sbtd_launcher_retirement.py",
     "sbtd_retirement_paths.py",
     "sbtd_upgrade_paths.py",

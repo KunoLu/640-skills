@@ -1144,3 +1144,165 @@ class DeploymentBoundaryTests(unittest.TestCase):
             )
             self._assert_direct_bound_smoke_refusal(root, rejected.returncode, rejected.stdout, rejected.stderr)
             self.assertEqual(snapshot(base), before)
+
+    def test_sealed_package_encodes_nested_entries_and_keeps_source_bytes(self) -> None:
+        from sbtd_migration_files import require_private_directory
+
+        package = deployment._PACKAGE
+        source_state = snapshot(package)
+        binding = deployment._skill_projection_binding(package, source_state)
+        self.assertEqual(binding["layout"], "package")
+        self.assertNotEqual(binding["state"], source_state)
+        home = package / "templates/skills/home/SKILL.md"
+        stable = package / "assets/external-skills/stable/skills/tdd/SKILL.md"
+        pins = package / "assets/external-skills/stable/MANIFEST.json"
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            vault = require_private_directory(base / "vault", create=True)
+            skills = base / "skills"
+            target = skills / "sbtd-workflow-onboard"
+            operation = {
+                "phase": "deploy",
+                "resource_id": "package",
+                "operation_id": "package-op",
+                "dependent_projects": [],
+                "target": str(target),
+                "selector": "whole-resource",
+                "change": {
+                    "kind": "copy-directory",
+                    "source_ref": {"path": str(package), "state": source_state},
+                    "projection": binding,
+                },
+            }
+            result = deployment.execute_resource(
+                operation, expected=snapshot(target), root=skills, private_root=vault,
+                backup_path=vault / "package-backup",
+            )
+            self.assertEqual(result["status"], "succeeded", result)
+            self.assertEqual(result["after"], binding["state"])
+            self.assertEqual(snapshot(package), source_state)
+            self.assertEqual((target / "SKILL.md").read_bytes(), (package / "SKILL.md").read_bytes())
+            self.assertFalse((target / "templates/skills/home/SKILL.md").exists())
+            self.assertEqual((target / "templates/skills/home/SKILL.md.sbtd-template").read_bytes(), home.read_bytes())
+            self.assertFalse((target / "assets/external-skills/stable/skills/tdd/SKILL.md").exists())
+            self.assertEqual(
+                (target / "assets/external-skills/stable/skills/tdd/SKILL.md.sbtd-template").read_bytes(),
+                stable.read_bytes(),
+            )
+            self.assertEqual((target / "assets/external-skills/stable/MANIFEST.json").read_bytes(), pins.read_bytes())
+            self.assertEqual(home.read_bytes(), (package / "templates/skills/home/SKILL.md").read_bytes())
+            self.assertFalse(list(vault.glob(".sbtd-skill-projection-*")))
+
+            skill_source = package / "templates/skills/home"
+            skill_state = snapshot(skill_source)
+            self.assertIsNone(deployment._skill_projection_binding(skill_source, skill_state))
+            skill_target = skills / "home"
+            skill = deployment.execute_resource(
+                {
+                    "phase": "deploy",
+                    "resource_id": "home",
+                    "operation_id": "home-op",
+                    "dependent_projects": [],
+                    "target": str(skill_target),
+                    "selector": "whole-resource",
+                    "change": {"kind": "copy-directory", "source_ref": {"path": str(skill_source), "state": skill_state}},
+                },
+                expected=snapshot(skill_target), root=skills, private_root=vault,
+                backup_path=vault / "home-backup",
+            )
+            self.assertEqual(skill["status"], "succeeded", skill)
+            self.assertEqual((skill_target / "SKILL.md").read_bytes(), (skill_source / "SKILL.md").read_bytes())
+            self.assertFalse((skill_target / "SKILL.md.sbtd-template").exists())
+
+    def test_projection_decodes_inside_package_and_refuses_a_physical_lie(self) -> None:
+        from sbtd_migration_files import require_private_directory
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            package = base / "package"
+            encoded = package / "nested"
+            encoded.mkdir(parents=True)
+            (package / "SKILL.md").write_bytes(b"---\nname: sbtd-workflow-onboard\n---\n")
+            (encoded / "SKILL.md.sbtd-template").write_bytes(b"---\nname: home\n---\n")
+            (encoded / "notes.txt").write_bytes(b"kept\n")
+            vault = require_private_directory(base / "vault", create=True)
+            skills = base / "skills"
+            target = skills / "home"
+            with mock.patch.object(deployment, "_PACKAGE", package):
+                state = snapshot(encoded)
+                binding = deployment._skill_projection_binding(encoded, state)
+                self.assertEqual(binding["layout"], "skill")
+                result = deployment.execute_resource(
+                    {
+                        "phase": "deploy",
+                        "resource_id": "decoded",
+                        "operation_id": "decoded-op",
+                        "dependent_projects": [],
+                        "target": str(target),
+                        "selector": "whole-resource",
+                        "change": {
+                            "kind": "copy-directory",
+                            "source_ref": {"path": str(encoded), "state": state},
+                            "projection": binding,
+                        },
+                    },
+                    expected=snapshot(target), root=skills, private_root=vault,
+                    backup_path=vault / "decoded-backup",
+                )
+            self.assertEqual(result["status"], "succeeded", result)
+            self.assertEqual((target / "SKILL.md").read_bytes(), b"---\nname: home\n---\n")
+            self.assertFalse((target / "SKILL.md.sbtd-template").exists())
+            self.assertEqual((target / "notes.txt").read_bytes(), b"kept\n")
+            self.assertEqual((encoded / "SKILL.md.sbtd-template").read_bytes(), b"---\nname: home\n---\n")
+
+            physical = base / "physical"
+            physical.mkdir()
+            (physical / "nested").mkdir()
+            (physical / "nested" / "SKILL.md").write_bytes(b"plain\n")
+            physical_state = snapshot(physical)
+            lied = {
+                "layout": "package",
+                "state": {"type": "directory", "checksum": "a" * 64},
+            }
+            before = snapshot(skills)
+            refused = deployment.execute_resource(
+                {
+                    "phase": "deploy",
+                    "resource_id": "lied",
+                    "operation_id": "lied-op",
+                    "dependent_projects": [],
+                    "target": str(skills / "lied"),
+                    "selector": "whole-resource",
+                    "change": {
+                        "kind": "copy-directory",
+                        "source_ref": {"path": str(physical), "state": physical_state},
+                        "projection": lied,
+                    },
+                },
+                expected={"type": "absent", "checksum": None}, root=skills, private_root=vault,
+                backup_path=vault / "lied-backup",
+            )
+            self.assertEqual(refused["status"], "blocked", refused)
+            self.assertFalse((skills / "lied").exists())
+            self.assertEqual(snapshot(skills), before)
+            self.assertTrue((physical / "nested" / "SKILL.md").is_file())
+
+            with self.assertRaises(contracts.ContractError) as archived:
+                contracts._reject_archived_skill_projection({
+                    "tool_versions": {"graft": contracts.ARCHIVED_GRAFT_PIN},
+                    "projects": [],
+                    "shared_operations": [{
+                        "change": {"kind": "copy-directory", "projection": lied},
+                    }],
+                })
+            self.assertEqual(archived.exception.code, "ownership-conflict")
+            contracts._reject_archived_skill_projection({
+                "tool_versions": {"graft": contracts.ARCHIVED_GRAFT_PIN},
+                "projects": [],
+                "shared_operations": [{
+                    "change": {
+                        "kind": "copy-directory",
+                        "source_ref": {"path": str(physical), "state": physical_state},
+                    },
+                }],
+            })

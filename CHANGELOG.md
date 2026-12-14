@@ -20,6 +20,9 @@ The Chinese and English changelogs are kept consistent version by version and en
 - Make cross-host sync non-interactive under `--yes` unless explicitly enabled, and include missing rules when prompting for sync. Honor Skill directory overrides ahead of the selected platform's default. Reject unsafe paths or unreplayable rule permissions before writing.
 - In Home Repo, resume verified interrupted checkouts even after `.git` is in place. Do not enroll them by path or recreate their links before approved recovery. Recheck approval and Git ignore protection before publishing clones. Validate the original team origin against the manifest schema's locator rules without rewriting it.
 - Keep verified checkout recovery available through the final cleanup step. Remove read-only Git files from abandoned private staging on Windows, and accept `remote: null` for repositories without an origin in both Home scopes.
+- Keep explicit `--global-agents-path` checks within the selected rules scope without opening protected Gemini destinations.
+- Hide nested Skill entries in deployed Onboard packages, restore normal entry names for standalone installs, and remove stale nested entries on approved upgrades.
+- Run the shell installer's bootstrap on macOS system Python 3.9. Accept `antigravity` as a read-only Home `launch` alias for `agy`. Document the verified Codex and OMP access boundaries and the `agy 1.5.30` distinction: `--sandbox` restricts terminal reads and writes, not built-in file tools.
 
 ## v2.3.0-rc.1 (Unreleased)
 

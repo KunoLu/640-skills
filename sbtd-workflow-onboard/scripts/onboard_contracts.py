@@ -957,6 +957,30 @@ def _check_operation_ids(operation: Mapping[str, Any]) -> None:
         )
 
 
+def published_copy_state(change: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Sealed copy publication: an explicit Skill projection, else the source bytes."""
+    projection = change.get("projection")
+    if projection is None:
+        return change["source_ref"]["state"]
+    return projection["state"]
+
+
+def _reject_archived_skill_projection(payload: Mapping[str, Any]) -> None:
+    """Historical seals replay physical paths. A projection would rewrite that proof."""
+    archived = payload.get("tool_versions", {}).get("graft") == ARCHIVED_GRAFT_PIN or any(
+        operation["change"]["kind"] in {"build-graft", "configure-graft"}
+        for operation in _manifest_operations(payload)
+    )
+    if not archived:
+        return
+    for operation in _manifest_operations(payload):
+        if "projection" in operation["change"]:
+            _fail(
+                "ownership-conflict",
+                "a historical installation cannot project its sealed source",
+            )
+
+
 def _check_operation(operation: Mapping[str, Any]) -> None:
     _check_operation_ids(operation)
     change_kind = operation["change"]["kind"]
@@ -965,6 +989,16 @@ def _check_operation(operation: Mapping[str, Any]) -> None:
         _fail("semantic-violation", "directory copy requires a directory resource")
     if directory and change_kind in {"copy-file", "ensure-file-block"}:
         _fail("semantic-violation", "file changes cannot target a directory resource")
+    projection = operation["change"].get("projection")
+    if projection is not None and (
+        operation["phase"] != "deploy"
+        or change_kind != "copy-directory"
+        or set(projection) != {"layout", "state"}
+        or projection["layout"] not in {"package", "skill"}
+        or projection["state"]["type"] != "directory"
+        or projection["state"] == operation["change"]["source_ref"]["state"]
+    ):
+        _fail("semantic-violation", "a Skill projection must bind a renamed directory copy")
     if change_kind in {"build-graft", "configure-graft"}:
         if operation["phase"] != "deploy":
             _fail("semantic-violation", "Graft generation is restricted to deployment")
@@ -1209,6 +1243,7 @@ def _check_operation_group(operations: list[Mapping[str, Any]]) -> None:
 
 
 def _check_manifest_payload(payload: Mapping[str, Any]) -> None:
+    _reject_archived_skill_projection(payload)
     contains = _manifest_containment(payload)
     _check_publication_items(payload["publication_decisions"]["items"], contains=contains)
     projects = payload["projects"]
@@ -2922,7 +2957,7 @@ def _bind_resource_states_and_backups(
             if publication is not None:
                 change = operation["change"]
                 if change["kind"] in {"copy-file", "copy-directory"}:
-                    valid_publication = publication["state"] == change["source_ref"]["state"]
+                    valid_publication = publication["state"] == published_copy_state(change)
                 elif phase == "apply" and (
                     change["kind"] == "ensure-file-block"
                     or (change["kind"] == "remove" and selector != "whole-resource"
@@ -2947,9 +2982,14 @@ def _bind_resource_states_and_backups(
             if result["before"]["type"] not in {"absent", expected}:
                 _fail("binding-violation", "successful before-state has the wrong type")
             if operation["change"]["kind"] in {"copy-file", "copy-directory"} and (
-                result["after"] != operation["change"]["source_ref"]["state"]
+                result["after"] != published_copy_state(operation["change"])
             ):
-                _fail("binding-violation", "successful copy differs from its source")
+                _fail(
+                    "binding-violation",
+                    "successful copy differs from its sealed publication"
+                    if "projection" in operation["change"]
+                    else "successful copy differs from its source",
+                )
             if operation["change"]["kind"] == "migrate-developer":
                 content = f"name={operation['change']['name']}\n".encode()
                 expected_identity = {

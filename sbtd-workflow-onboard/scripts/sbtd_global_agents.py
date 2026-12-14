@@ -8,6 +8,7 @@ import os
 import secrets
 import stat
 import sys
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -44,6 +45,10 @@ INSTALLER_WRITE_CONTRACT = 3
 
 RULE_NAMES = {"codex": "AGENTS.md", "oh-my-pi": "AGENTS.md", "antigravity": "AGENTS.md",
               "claude": "CLAUDE.md", "kimi": "AGENTS.md"}
+_PROHIBITED_GEMINI_RULES = (
+    ".gemini/GEMINI.md", ".gemini/config/GEMINI.md",
+    ".gemini/AGENTS.md", ".gemini/config/mcp_config.json",
+)
 # Exact released templates, not markers or a heuristic based on document contents.
 KNOWN_RULES = frozenset({
     "d897ec732d1e3e162bf6bc78b402a2b38f10c3b8ff5eb85e69d32f0659de3a96",  # v2.2.0-rc.2
@@ -257,6 +262,11 @@ def _target(platform: str, path: Path, source: str, checksum: str, *, selected: 
     return RulesTarget(platform, path, source, classification, action, state, stamp, parent, access=access)
 
 
+def _rule_path_key(path: Path) -> tuple[str, ...]:
+    parts = (part.rstrip(" .") for part in path.parts) if os.name == "nt" else path.parts
+    return tuple(unicodedata.normalize("NFD", part).casefold() for part in parts)
+
+
 def discover(
     content: bytes, *, platform: str, home: Path, environ: Mapping[str, str],
     explicit: str | None = None, sync: bool = False,
@@ -277,14 +287,25 @@ def discover(
     checksum = _digest(content)
     if explicit is not None:
         path = absolute_path(explicit, home)
-        prohibited = (
-            home / ".gemini/GEMINI.md", home / ".gemini/config/GEMINI.md",
-            home / ".gemini/AGENTS.md", home / ".gemini/config/mcp_config.json",
-        )
         try:
-            _canonical(path)
-            forbidden = any(_rules_paths_conflict(path, other) for other in prohibited)
-        except _ERRORS as error:
+            # Only HOME and the selected path may be resolved. Never inspect a
+            # denylisted destination to compare it with an unrelated target.
+            physical_home = home.resolve()
+            prohibited = tuple(
+                _rule_path_key(root / relative)
+                for root in (home, physical_home) for relative in _PROHIBITED_GEMINI_RULES
+            )
+
+            def conflicts(key: tuple[str, ...]) -> bool:
+                return any(key[:len(other)] == other or other[:len(key)] == key for other in prohibited)
+
+            forbidden = conflicts(_rule_path_key(path))
+            if not forbidden:
+                _canonical(path)
+                if os.name == "nt":
+                    # Windows can also expose existing entries under DOS short names.
+                    forbidden = conflicts(_rule_path_key(path.resolve()))
+        except _ERRORS + (RuntimeError,) as error:
             targets.append(RulesTarget("explicit", path, "argument", "unsafe", "blocked", reason=str(error)))
             return RulesPlan(content, targets, warnings, root, identity)
         targets.append(

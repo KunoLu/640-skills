@@ -36,7 +36,7 @@ from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
 from subprocess import list2cmdline
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from onboard_contracts import (
@@ -1506,7 +1506,7 @@ def _hook_flag_binding(
     names = flags[::2]
     if set(names) != set(_HOOK_FLAGS) or (not reordered and tuple(names) != _HOOK_FLAGS):
         return None
-    values = dict(zip(names, flags[1::2], strict=True))
+    values = dict(zip(names, flags[1::2]))
     root, node, cli, event = (values[name] for name in _HOOK_FLAGS)
     return (isolated, argv[0], launcher, root, node, cli, event) if event in _HOOK_EVENTS else None
 
@@ -2527,7 +2527,10 @@ def _executable_name(command: str) -> str:
     return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", re.split(r"[/\\]", command)[-1].casefold())
 
 
-@dataclass(frozen=True, slots=True)
+_DATACLASS_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+
+
+@dataclass(frozen=True, **_DATACLASS_SLOTS)
 class _CwdRelativeOperand:
     """An execution path, not merely a candidate wrapper argument."""
 
@@ -2556,7 +2559,8 @@ class _UnprovenEntry:
 
 
 _UNPROVEN_ENTRY = _UnprovenEntry()
-_LaunchOperand = str | _CwdRelativeOperand | _UnprovenEntry | None
+if TYPE_CHECKING:
+    _LaunchOperand = str | _CwdRelativeOperand | _UnprovenEntry | None
 
 
 def _operand_path(operand: _LaunchOperand, *, for_probe: bool = False) -> str | None:
@@ -2924,7 +2928,7 @@ def _npm_is_switch(name: str, *, npm: bool) -> bool:
     return not npm and name in {"no-install", "q", "quiet", "v", "version", "h", "help"}
 
 
-@dataclass(slots=True)
+@dataclass(**_DATACLASS_SLOTS)
 class _NpmInvocation:
     packages: list[str]
     command: list[str]

@@ -223,6 +223,15 @@ The retired `trellis-workflow` and `trellis-channel` bundled Skills were removed
 
 The Onboard rename is a bundled migration: normal `plan` reports any detected legacy target, and normal `init` / `reset` removes it only after the canonical `sbtd-workflow-onboard/SKILL.md` exists with matching frontmatter. Project-only `init-projects` never inspects or modifies global Skill directories.
 
+Onboard publishes only its top-level `SKILL.md` in the installed Onboard package. Nested Skill entries, including the stable mirror, are stored as `SKILL.md.sbtd-template`; installing them as standalone Skills restores `SKILL.md`. The checkout and upstream mirror keep their original layout. Direct-copy bootstrap tools do not apply this projection; `init` from that installed copy seals the layout without changing Skill contents. To replace a separate older installation, use a reviewed upgrade and retain its receipt and private originals.
+
+| Scenario | Given / When / Then |
+|---|---|
+| 已部署的 Onboard 不暴露内嵌入口 | Given 同一已审阅源码；When 全新安装、在引导副本上执行 init 或获批替换旧包；Then Onboard 包内只有顶层 `SKILL.md`，各独立 Skill 仍可发现，旧包嵌套入口无残留 |
+| Python 3.9 引导 | Given macOS 系统 Python 3.9；When 运行 Bash 安装器 dry-run；Then 当前源码通过前置校验，且不执行安装写入 |
+
+Trace: `test_init_installs_complete_bundled_trees_without_retired_skills`, `test_bootstrap_copy_can_initialize_and_publish_decoded_skills`, `test_package_upgrade_removes_every_legacy_nested_entry_and_recovers_original`, `test_system_python_accepts_current_installer_source`.
+
 All 15 referenced external Skills are also required globally. Nine are manual-only; installation does not enable automatic invocation for them.
 
 | Skill | Repository |
@@ -974,6 +983,8 @@ OMP uses `OMP_PROFILE` before `PI_PROFILE` for a named `profiles/<name>/agent`. 
 `plan --json` and `check --json` disclose `globalAgents` targets, fingerprints, sources and loading warnings. Codex can shadow `AGENTS.md` with `AGENTS.override.md`; Antigravity can accumulate other `AGENTS.md` or `GEMINI.md` files. They are not rewritten. Verify actual loading in a new session.
 
 An explicit `--global-agents-path` disables other rule discovery and never authorizes a Skill path. The explicit file's parent must already exist. Otherwise `--yes` writes the selected rules and may refresh byte-proven historical templates in existing roots. It never prompts to sync other hosts and preserves their missing or custom rules unless `--sync-detected-hosts` is supplied. An interactive run can approve that scope separately. Identical bytes require no write or backup. Onboard preserves rule paths with links or permissions it cannot safely replay; an unsafe selected target blocks setup.
+
+**Scenario: 显式全局规则与未选宿主隔离** — Given 选定宿主配置根可访问，未选 Gemini 元数据不可访问；When 显式选择可访问的规则文件；Then 预览成功且不探测未选 Gemini。显式选择受保护文件或软链别名仍拒绝。未选 `--platform` 时，可信的运行中 Onboard 包父目录仍优先于默认 Skill 目录，不扫描其他宿主以寻找替代父目录。Trace: `test_explicit_codex_rules_never_inspect_gemini_metadata`, `test_explicit_path_rejects_gemini_through_home_and_target_aliases`, `test_agy_skills_land_only_in_the_native_config_dir`.
 
 Writes retain originals in a private `~/.sbtd-global-agents/` vault (POSIX permissions or Windows ACL). Use `rollback-global-agents --receipt <path> --yes` after reviewing the `globalAgentsReceipt` reported by setup. Rollback restores only proven writes with unchanged bytes and identity, removes files created at originally absent destinations, and reports conflicts or incomplete evidence per file. Keep the receipt and all sibling evidence; rollback does not remove directories or change Skills or MCP.
 

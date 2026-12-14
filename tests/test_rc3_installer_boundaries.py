@@ -154,6 +154,16 @@ class InstallerBoundaryTests(unittest.TestCase):
     def test_powershell_required_skill_failure_does_not_open_mcp_menu(self):
         self.required_skill_failure(powershell=True)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS system Python interpreter")
+    def test_system_python_accepts_current_installer_source(self):
+        scripts = installer_flow.SOURCE_ROOT / "scripts"
+        guard = installer_flow.SOURCE_ROOT.parent / "installer_source_check.py"
+        result = subprocess.run(
+            ["/usr/bin/python3", "-IB", str(guard), str(scripts / "onboard.py"), "setup"],
+            env=self.fixture.env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_mixed_permission_custody_and_smoke_writers_are_rejected_before_import(self):
         scripts = self.fixture.copy_onboard_source() / "scripts"
         guard = installer_flow.SOURCE_ROOT.parent / "installer_source_check.py"

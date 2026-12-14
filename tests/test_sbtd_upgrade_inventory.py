@@ -253,10 +253,17 @@ def skill_names(pkg: Path) -> set[str]:
     }
 
 
+def copy_installed_onboard(pkg: Path, target: Path) -> None:
+    shutil.copytree(pkg, target)
+    for entry in list(target.rglob("SKILL.md")):
+        if entry != target / "SKILL.md":
+            entry.rename(entry.with_name("SKILL.md.sbtd-template"))
+
+
 def install_all(pkg: Path, root: Path) -> None:
     """Install every catalog skill exactly as the payload sources dictate."""
     root.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(pkg, root / SELF_NAME)
+    copy_installed_onboard(pkg, root / SELF_NAME)
     for name in BUNDLED:
         shutil.copytree(pkg / "templates" / "skills" / name, root / name)
     for name in EXTERNAL:
@@ -1421,7 +1428,7 @@ class DomainTests(InventoryTests):
 
     def test_source_package_selected_is_same_location_current(self):
         installed_pkg = self.base / SELF_NAME
-        shutil.copytree(self.pkg, installed_pkg)
+        copy_installed_onboard(self.pkg, installed_pkg)
         document = self.build(
             self.scope(skills_roots=[str(self.base)]), package_root=installed_pkg
         )
@@ -1849,7 +1856,7 @@ class ReviewRegressionTests(InventoryTests):
     def test_same_location_self_target_stays_current_keep(self):
         """R09: exact source == target equality remains readable current/keep."""
         installed = self.base / SELF_NAME
-        shutil.copytree(self.pkg, installed)
+        copy_installed_onboard(self.pkg, installed)
         document = self.build(
             self.scope(
                 skills_roots=[str(self.base)],
@@ -2119,7 +2126,7 @@ class ReviewRegressionTests(InventoryTests):
     def test_case_alias_same_physical_package_stays_current_keep(self):
         """R10: the same physical package in any spelling is current/keep."""
         installed = self.base / SELF_NAME
-        shutil.copytree(self.pkg, installed)
+        copy_installed_onboard(self.pkg, installed)
         alias = case_variant(self.base)
         if alias is None:
             self.skipTest("the volume is case-sensitive")

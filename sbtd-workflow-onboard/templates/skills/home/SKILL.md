@@ -23,6 +23,7 @@ Resolve `scripts/home_repo.py` relative to this installed Skill, not to the user
 Preserve the user's argument boundaries, including quoted paths that look like options. Use structured argv where available; otherwise quote each argument for the active shell. Never paste the raw invocation into a shell or infer a missing path, option, or approval. Ask if the intended arguments are unclear.
 
 - No arguments identifies the current directory. `parent`, `status` (without `--fix`), and `launch` are read-only. `launch` only prints host-specific access suggestions; it does not launch a host or grant access.
+- Codex `workspace-write` limits external writes, not reads; OMP `--add-dir` adds context, not access control. AGY `--sandbox` confines terminal commands, not built-in file tools. See AC-07 for versions and `--add-dir` behavior.
 - `setup`, `add`, `sync`, and `status --doctor --fix` can write. First run with `--json` and without `--confirm-plan`. A preview returns a nonzero exit and a `plan_id`; distinguish it from an error.
 - Show the exact targets and changes. Wait for explicit approval, then rerun the same operation with `--confirm-plan` and that `plan_id`. If the plan changes, show the new preview and ask again. An invocation or alias alone grants no write permission.
 - Never write to an existing child repository or its Git metadata. Clone or initialize only in the approved empty target. Read a child's `AGENTS.md` explicitly before entering or modifying it; directory access is not authorization.

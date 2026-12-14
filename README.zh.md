@@ -53,6 +53,8 @@ npx skills list --global --agent codex
 
 **安装入口 Skill 不等于完成初始化。** 这一步只复制自包含的 Onboard 包，不运行 `onboard.py`、不安装其他 Skills 或 Python 依赖、不配置 MCP，也不初始化项目。应定位实际安装目录，不猜测 HOME 下的路径。为 OMP 或其他宿主安装时，先确认 Skills CLI 支持的 Agent 标识和发现路径，不要假设它与 Onboard 的 platform 名称相同。
 
+Onboard 安装时会让已安装 Onboard 包内的内置与 stable 技能入口不被宿主扫描，独立技能仍使用 `SKILL.md`。第三方工具原样复制的引导包在初始化前可能暴露嵌套入口；请从该副本运行 `init`，或通过已审阅的升级替换另一处旧安装。
+
 ### 2. 审阅计划，再初始化明确选择的项目
 
 ```text

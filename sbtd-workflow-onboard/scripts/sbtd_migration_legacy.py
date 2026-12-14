@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import itertools
 import json
 import re
 from collections.abc import Mapping
@@ -410,7 +409,8 @@ def _apply_redactions(source: Any, redacted_paths: list[Any]) -> Any:
     redacted = copy.deepcopy(source)
     segments = [_pointer_segments(pointer) for pointer in redacted_paths]
     canonical = sorted(segments)
-    for earlier, later in itertools.pairwise(canonical):
+    for index in range(1, len(canonical)):
+        earlier, later = canonical[index - 1], canonical[index]
         if earlier == later:
             raise ContractError(
                 "invalid-redaction", "redacted_paths contains a duplicate pointer"
