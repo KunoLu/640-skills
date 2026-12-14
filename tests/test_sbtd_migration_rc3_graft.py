@@ -2222,7 +2222,9 @@ class HistoricalFollowupTests(unittest.TestCase):
 
         def add_during_stage(source, state, parent):
             staged = _stage_tree(source, state, parent)
-            if source == source_path and parent == target.parent:
+            if parent == target.parent and (
+                source == source_path or source.parent.name.startswith(".sbtd-skill-projection-")
+            ):
                 alternate.write_bytes(registration)
                 settings.write_bytes(enabled)
             return staged
@@ -2380,7 +2382,9 @@ class HistoricalFollowupTests(unittest.TestCase):
 
         def stage_then_drift(source, state, parent):
             staged = _stage_tree(source, state, parent)
-            if source == source_path and parent == target.parent:
+            if parent == target.parent and (
+                source == source_path or source.parent.name.startswith(".sbtd-skill-projection-")
+            ):
                 graph.rename(moved_graph)
             return staged
 

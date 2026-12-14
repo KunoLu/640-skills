@@ -80,7 +80,6 @@ import importlib
 import json
 import os
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -122,6 +121,7 @@ from sbtd_migration_files import (
 )
 from sbtd_project import TaskDataError, open_regular_file
 from sbtd_retirement_paths import HISTORY_DIRS, LEGACY_LAUNCHER_RELATIVE
+from sbtd_skill_layout import copy_skill_tree, layout_path, skill_layout
 from sbtd_upgrade_paths import path_contains, paths_overlap, relative_to_directory, same_file_entry
 
 __all__ = [
@@ -2136,13 +2136,12 @@ def apply_upgrade(
     _check_decisions(payload)
     _require_isolated_dependencies()
     trusted = _trusted_package_root()
-    if _payload_state(trusted) != payload["baseline"]["source"]["state"]:
-        _fail("source-stale", "the running trusted package does not match the sealed baseline")
     vault = require_private_directory(Path(payload["backup_root"]))
+    package = _trusted_upgrade_source(payload, vault)
     if paths_overlap(vault, trusted):
         _fail("backup-root-overlap", "the backup root overlaps the trusted package")
     with _upgrade_execution_lock(vault, plan_id) as handoff:
-        return _apply_upgrade_locked(plan, plan_id, payload, trusted, vault, receipt, handoff)
+        return _apply_upgrade_locked(plan, plan_id, payload, package, vault, receipt, handoff)
 
 
 def _apply_upgrade_locked(
@@ -2186,11 +2185,33 @@ def _apply_upgrade_locked(
     return document
 
 
+def _trusted_upgrade_source(payload: Mapping[str, Any], vault: Path) -> Path:
+    """Allow an installed projection to recover the exact sealed source stage."""
+    trusted = _trusted_package_root()
+    state = _payload_state(trusted)
+    source = payload["baseline"]["source"]
+    expected = source["state"]
+    if state == expected:
+        return trusted
+
+    # Prove the only difference from the sealed source is its publication
+    # layout. An arbitrary changed source cannot borrow authority from a stage.
+    if any(
+        row["id"] == f"skill:sbtd-workflow-onboard@{row['target']}"
+        and row["kind"] == "skill" and row["source"] == source and row["desired"] == state
+        for row in payload["resources"]
+    ):
+        staged = vault / "self" / f"package-{expected['checksum']}"
+        if _lstat(staged) is not None:
+            _verify_self_stage(staged, expected)
+            if _inventory_module().payload_directory_state(staged, layout="package") == state:
+                return staged
+    _fail("source-stale", "the running trusted package does not match the sealed baseline")
+
+
 def _upgrade_execution_stage(plan: Mapping[str, Any], vault: Path) -> dict[str, Any]:
-    baseline = plan["payload"]["baseline"]
-    if _payload_state(_trusted_package_root()) != baseline["source"]["state"]:
-        _fail("source-stale", "the current trusted package changed; an old vault stage cannot authorize execution")
-    return _stage_self_package(baseline, vault, package=_trusted_package_root())
+    payload = plan["payload"]
+    return _stage_self_package(payload["baseline"], vault, package=_trusted_upgrade_source(payload, vault))
 
 
 def _apply_upgrade_local(
@@ -2847,8 +2868,10 @@ def _fresh_notices(fresh: Mapping[str, Any], package_root: Path | None) -> dict[
 def _mechanical_install_state(fresh: Mapping[str, Any], root: Path | None, *, recovery: bool = False) -> dict[str, Any]:
     path = Path(fresh["source"]["path"])
     overlay = _fresh_notices(fresh, root)
-    if recovery or overlay:
-        return _cacheless_mechanical_state(path, overlay)
+    project = fresh["kind"] == "skill" and fresh["source"]["state"] != fresh["desired"]
+    if recovery or overlay or project:
+        layout = skill_layout(path, root or _trusted_package_root()) if project else "physical"
+        return _cacheless_mechanical_state(path, overlay, layout=layout)
     return snapshot(path)
 
 
@@ -3405,13 +3428,16 @@ def _write_resource(
         return
     source_path = Path(fresh["source"]["path"])
     overlay = _fresh_notices(fresh, package_root)
-    if overlay:
+    project = sealed["kind"] == "skill" and fresh["source"]["state"] != sealed["desired"]
+    if overlay or project:
         # Assemble one unit before the guarded replacement. Never add notices to a live target.
         with tempfile.TemporaryDirectory(prefix="sbtd-upgrade-skill-") as directory:
             candidate = Path(directory).resolve() / "payload"
-            shutil.copytree(source_path, candidate, symlinks=True)
+            layout = skill_layout(source_path, package_root or _trusted_package_root())
+            copy_skill_tree(source_path, candidate, layout, symlinks=True)
             _purge_stage_caches(candidate)
-            copy_notices(candidate, overlay)
+            if overlay:
+                copy_notices(candidate, overlay)
             _install_verified_payload(candidate, sealed, target, expected, scope, backup_ref, mutation, before_withdrawal)
         return
     _install_verified_payload(source_path, sealed, target, expected, scope, backup_ref, mutation, before_withdrawal)
@@ -4009,7 +4035,9 @@ def _require_saved(path: Path, document: Mapping[str, Any]) -> None:
         _fail("evidence-mismatch", "a document differs from the immutable vault evidence")
 
 
-def _cacheless_mechanical_state(path: Path, overlay: Mapping[str, Path] | None = None) -> dict[str, Any]:
+def _cacheless_mechanical_state(
+    path: Path, overlay: Mapping[str, Path] | None = None, *, layout: str = "physical",
+) -> dict[str, Any]:
     state = snapshot(path)
     if state["type"] != "directory":
         return state
@@ -4020,9 +4048,14 @@ def _cacheless_mechanical_state(path: Path, overlay: Mapping[str, Path] | None =
         if not any(part in caches for part in Path(entry["path"]).parts)
         and not (entry["type"] == "file" and entry["path"].endswith((".pyc", ".pyo")))
     ]
+    if layout != "physical":
+        for entry in payload_entries:
+            if entry["type"] == "file":
+                entry["path"] = layout_path(entry["path"], layout)
     if overlay:
         payload_entries.append({"path": NOTICE_DIR, "type": "directory", "checksum": None})
         payload_entries.extend({"path": relative, **snapshot(source)} for relative, source in overlay.items())
+    if overlay or layout != "physical":
         payload_entries.sort(key=lambda entry: entry["path"])
     return {"type": "directory", "checksum": _digest(payload_entries)}
 
@@ -4035,8 +4068,8 @@ def _authorize_recovery_evidence(
     trusted = _trusted_package_root()
     source = Path(payload["baseline"]["source"]["path"])
     isolated = trusted.parent == vault / "self"
-    if not isolated and _payload_state(trusted) != payload["baseline"]["source"]["state"]:
-        _fail("source-stale", "recovery source is not an equivalent running trusted package")
+    if not isolated:
+        trusted = _trusted_upgrade_source(payload, vault)
     sealed = {row["id"]: row for row in payload["resources"]}
     completed_retirements = {
         row["id"] for row in rows
@@ -4718,7 +4751,7 @@ def _apply_recovery_locked(
         _validate_recovery_receipt(receipt)
         _require_saved(vault / f"upgrade-recovery-receipt-{receipt['recovery_receipt_id']}.json", receipt)
         previous = dict(receipt)
-    stage = _stage_self_package(_recovery_executor_baseline(), vault)
+    stage = _upgrade_execution_stage(payload["upgrade_plan"], vault)
     plan_ref = _save_once(
         vault / f"upgrade-recovery-plan-{recovery_id}.json", recovery_plan, vault
     )
@@ -4755,20 +4788,6 @@ def _apply_recovery_locked(
             exit_code=3,
         )
     return document
-
-
-def _recovery_executor_baseline() -> dict[str, Any]:
-    """Current running package as the recovery executor source.
-
-    Recovery binds the sealed upgrade batch, not a package baseline; the
-    staged executor copy is still a complete verified private copy.
-    """
-    package = _trusted_package_root()
-    return {
-        "baseline_id": "recovery-executor",
-        "source": {"path": str(package), "state": _payload_state(package)},
-    }
-
 
 def _apply_recovery_local(
     recovery_plan: Mapping[str, Any],

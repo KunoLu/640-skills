@@ -220,7 +220,11 @@ def _pin_parent(
     if os.name == "nt":
         from sbtd_retirement_permissions import _file as windows_file
 
-    for directory, expected in zip(reversed(path.parents), identities, strict=True):
+    parents = tuple(reversed(path.parents))
+    if len(parents) != len(identities):
+        relation = "longer" if len(identities) > len(parents) else "shorter"
+        raise ValueError(f"zip() argument 2 is {relation} than argument 1")
+    for directory, expected in zip(parents, identities):
         entry = directory.name if parent_fd is not None else directory
         info = _entry_at(parent_fd, directory.name) if parent_fd is not None else _lstat(directory)
         if _identity(info, directory=True) != expected:

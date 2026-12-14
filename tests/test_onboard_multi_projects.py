@@ -1656,11 +1656,17 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             installed = global_skills / name
             with self.subTest(skill=name):
                 expected = {path.relative_to(source) for path in source.rglob("*") if path.is_file()}
+                paths = {
+                    relative: relative.with_name("SKILL.md.sbtd-template")
+                    if name == "sbtd-workflow-onboard" and relative.name == "SKILL.md" and len(relative.parts) > 1
+                    else relative
+                    for relative in expected
+                }
                 actual = {path.relative_to(installed) for path in installed.rglob("*") if path.is_file()}
-                self.assertEqual(actual, expected)
-                for relative in expected:
+                self.assertEqual(actual, set(paths.values()))
+                for relative, deployed in paths.items():
                     self.assertEqual(
-                        (installed / relative).read_bytes(),
+                        (installed / deployed).read_bytes(),
                         (source / relative).read_bytes(),
                         str(relative),
                     )
@@ -1677,6 +1683,20 @@ class MultiProjectOnboardCommandTests(unittest.TestCase):
             )
             self.assertFalse((global_skills / retired).exists(), retired)
             self.assertFalse((installed_onboard_templates / retired).exists(), retired)
+
+    def test_bootstrap_copy_can_initialize_and_publish_decoded_skills(self) -> None:
+        package = self.codex_home / "skills/sbtd-workflow-onboard"
+        shutil.copytree(ONBOARD.parents[1], package)
+        script = package / "scripts/onboard.py"
+        args = ("--platform", "codex", "--json")
+        for action in ("init", "check", "plan"):
+            completed = self.run_onboard_script(script, action, *args, *(("--yes",) if action == "init" else ()))
+            self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+            if action == "check":
+                self.assertEqual(json.loads(completed.stdout)["contentAlignment"]["status"], "aligned")
+            self.assertEqual(list(package.rglob("SKILL.md")), [package / "SKILL.md"])
+        self.assertEqual((package.parent / "home/SKILL.md").read_bytes(),
+                         (ONBOARD.parents[1] / "templates/skills/home/SKILL.md").read_bytes())
 
     def test_plan_skips_omp_global_agents_when_omp_root_absent(self) -> None:
         completed = self.run_onboard(

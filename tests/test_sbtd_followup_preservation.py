@@ -36,7 +36,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import sbtd_deployment
 from onboard import GLOBAL_AGENTS_TEMPLATE
-from onboard_contracts import ContractError, canonical_json_bytes
+from onboard_contracts import ContractError, canonical_json_bytes, published_copy_state
 from sbtd_migration import apply_migration
 from sbtd_migration_files import save_document, snapshot
 from sbtd_recovery import apply_recovery, plan_recovery
@@ -382,13 +382,9 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
                 self.assertEqual(Path(path).read_bytes(), raw, path)
 
     def test_older_launcher_package_upgrades_through_the_activation_gate(self):
-        # The launcher package is a distinct gate: the installed
-        # sbtd-workflow-onboard directory must byte-match the canonical
-        # package (sbtd_deployment._PACKAGE) when the MCP wiring is
-        # activated. A real followup after P1-23 script changes necessarily
-        # upgrades it; the predecessor is aged with an isolated, labeled
-        # older template variant (marker file only, scripts byte-identical -
-        # no old-runtime claims) and _PACKAGE pinned to the same copy.
+        # The launcher package is a distinct gate. The sealed source stays the
+        # physical package. Publication encodes nested Skill entries. The vault
+        # backup is the exact predecessor tree, and recovery restores that tree.
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
             fixture = FollowupMigration(base)
@@ -429,7 +425,8 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
                 mock.patch("sbtd_deployment._PACKAGE", new=older_source),
             ):
                 fixture.build()
-            self.assertEqual(snapshot(installed), snapshot(older_source))
+            prior = snapshot(installed)
+            self.assertNotEqual(prior, snapshot(older_source))
             self.assertNotEqual(snapshot(older_source), snapshot(real_source))
             self.assertEqual(snapshot(real_source), production_before)
 
@@ -444,8 +441,11 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
             )
             self.assertEqual(
                 declared["before_requirement"],
-                {"kind": "state", "state": snapshot(installed)},
+                {"kind": "state", "state": prior},
             )
+            after = published_copy_state(declared["change"])
+            self.assertEqual(declared["change"]["projection"]["layout"], "package")
+            self.assertNotEqual(after, declared["change"]["source_ref"]["state"])
 
             applied, code, manifest_path = fixture.apply_followup(followup)
             self.assertEqual(code, 0, applied)
@@ -457,9 +457,9 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
                 manifest_path, apply_path
             )
             self.assertEqual(code, 0, result)
-            # The installed package matches the canonical source. rc.3 does
-            # not activate a Graft launcher.
-            self.assertEqual(snapshot(installed), snapshot(real_source))
+            # Semantic after-state is the sealed projection, not the raw source.
+            # rc.3 does not activate a Graft launcher.
+            self.assertEqual(snapshot(installed), after)
             self.assertFalse(
                 (
                     fixture.home
@@ -473,7 +473,8 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
                 if entry["resource_id"] == declared["resource_id"]
             )
             self.assertEqual(upgraded["status"], "succeeded")
-            self.assertIsNotNone(upgraded["backup_ref"])
+            self.assertEqual(upgraded["backup_ref"]["state"], prior)
+            self.assertEqual(snapshot(Path(upgraded["backup_ref"]["path"])), prior)
             proof = fixture.predecessor_proof()
 
             # A retry deploy stays cumulative and keeps the new package.
@@ -484,7 +485,7 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
                 output_name="deployment-retry.json",
             )
             self.assertEqual(code, 0, retry)
-            self.assertEqual(snapshot(installed), snapshot(real_source))
+            self.assertEqual(snapshot(installed), after)
 
             verification_path = fixture.followup_evidence / "verification.json"
             verified, code = fixture.verify(
@@ -520,7 +521,7 @@ class FollowupDirectoryUpgradeTests(unittest.TestCase):
                 )
             self.assertEqual(code, 0, restored)
             self.assertEqual(restored["status"], "restored")
-            self.assertEqual(snapshot(installed), snapshot(older_source))
+            self.assertEqual(snapshot(installed), prior)
             self.assertEqual(snapshot(real_source), production_before)
             for path, raw in proof.items():
                 self.assertEqual(Path(path).read_bytes(), raw, path)

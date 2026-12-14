@@ -106,6 +106,7 @@ from sbtd_upgrade import (
     _strict_loads,
     _validate_plan,
     _validate_upgrade_receipt,
+    _verify_self_stage,
 )
 from sbtd_upgrade_paths import path_contains, paths_overlap
 
@@ -387,10 +388,16 @@ def validate_cleanup_upgrade(
     source_state = plan_payload["baseline"]["source"]["state"]
     desired = replacement["desired"]
     if desired != source_state:
-        _fail(
-            "upgrade-hop-binding",
-            "the sealed package source differs from the replacement goal",
-        )
+        from sbtd_upgrade_inventory import payload_directory_state
+
+        # The immutable executor retains the physical source. Re-derive the
+        # publication goal from that source instead of trusting a new receipt field.
+        staged = vault / "self" / f"package-{source_state['checksum']}"
+        _verify_self_stage(staged, source_state)
+        if replacement["source"] != plan_payload["baseline"]["source"] or (
+            payload_directory_state(staged, layout="package") != desired
+        ):
+            _fail("upgrade-hop-binding", "the sealed package source differs from the replacement goal")
     backup_ref = row["backup_ref"]
     previous = _canonical(Path(backup_ref["path"]))
     expected_backup = (

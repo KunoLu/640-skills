@@ -61,6 +61,40 @@ class UpgradeCliTests(unittest.TestCase):
                 "SKILL.md": original, "notes.txt": b"original notes",
             })
 
+    def test_package_upgrade_removes_every_legacy_nested_entry_and_recovers_original(self):
+        import sbtd_upgrade
+
+        from tests.retirement_fixture import retirement_fixture_root
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = retirement_fixture_root(temporary)
+            package = CLI.parents[1]
+            target = root / "skills/sbtd-workflow-onboard"
+            shutil.copytree(package, target)
+            orphan = target / "retired/removed/SKILL.md"
+            orphan.parent.mkdir(parents=True)
+            orphan.write_bytes(b"old nested entry")
+            vault = require_private_directory(root / "vault", create=True)
+            scope = {"schema_version": 1, "skills_roots": [str(target.parent)]}
+            preview = sbtd_upgrade.plan_upgrade(scope, vault)
+            scope["decisions"] = {
+                row["target"]: "replace" if row["target"] == str(target) else "preserve"
+                for row in preview["payload"]["resources"]
+            }
+            plan = sbtd_upgrade.plan_upgrade(scope, vault)
+            receipt = sbtd_upgrade.apply_upgrade(plan, confirmed=plan["plan_id"])
+            self.assertEqual(receipt["status"], "complete", receipt)
+            self.assertEqual(list(target.rglob("SKILL.md")), [target / "SKILL.md"])
+            self.assertEqual(
+                (target / "templates/skills/home/SKILL.md.sbtd-template").read_bytes(),
+                (package / "templates/skills/home/SKILL.md").read_bytes(),
+            )
+            self.assertFalse(orphan.parent.exists())
+            recovery = sbtd_upgrade.plan_recovery(plan, receipt)
+            restored = sbtd_upgrade.apply_recovery(recovery, confirmed=recovery["recovery_id"])
+            self.assertEqual(restored["status"], "complete", restored)
+            self.assertEqual(orphan.read_bytes(), b"old nested entry")
+
     def test_upgrade_reports_retired_skills_without_selecting_them_for_writes(self):
         import jsonschema
 
@@ -750,6 +784,8 @@ class UpgradeCliTests(unittest.TestCase):
             for payload_file in source.rglob("*"):
                 if payload_file.is_file():
                     relative = payload_file.relative_to(source)
+                    if source == package and relative.name == "SKILL.md" and len(relative.parts) > 1:
+                        relative = relative.with_name("SKILL.md.sbtd-template")
                     self.assertEqual(
                         (target_path / relative).read_bytes(),
                         payload_file.read_bytes(),

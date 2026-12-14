@@ -51,7 +51,7 @@ import types
 from collections.abc import Callable, Iterator, Mapping
 from itertools import chain
 from pathlib import Path
-from typing import Any, NamedTuple, NoReturn
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
 from onboard_contracts import ContractError, canonical_json_bytes
 import sbtd_retirement_permissions as _retirement_permissions
@@ -91,7 +91,9 @@ _STATE_KEYS = {"type", "checksum"}
 _REFERENCE_KEYS = {"path", "state"}
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _ABSENT = {"type": "absent", "checksum": None}
-CreatedEntry = tuple[Path, str, str | None]
+if TYPE_CHECKING:
+    CreatedEntry = tuple[Path, str, str | None]
+
 _DisposalGuard = Callable[[], contextlib.AbstractContextManager[Callable[[], None]]]
 _NO_DISPOSAL_GUARD = contextlib.nullcontext()
 
@@ -3694,7 +3696,7 @@ def _windows_disposal_cutoff(
     recheck()
     # ChangeTime detects drift but cannot substitute for the actual native descriptor.
     verify_files()
-    for (path, handle), stamp in zip(entries, stamps, strict=True):
+    for (path, handle), stamp in zip(entries, stamps):
         with _win32_open_entry(_canonical(path), 0, directory=False) as (named, _):
             if native._file_identity(named) != native._file_identity(handle):
                 _fail("state-conflict", "a Windows disposal name no longer identifies its verified object")

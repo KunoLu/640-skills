@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from sbtd_skill_layout import source_skill_entry
+
 MANUAL = frozenset(
     {
         "diagnosing-bugs",
@@ -235,7 +237,7 @@ def overlay_bytes(
     """Resolve exact anchors in order, or invert them to authenticate a final tree."""
     changes = {}
     for relative, edits in files.items():
-        path = root / relative
+        path = source_skill_entry(root) if relative == "SKILL.md" else root / relative
         if path.parent != root and path.parent.is_symlink():
             raise RuntimeError(f"unsafe overlay parent: {path.parent}")
         original = path.read_bytes().decode("utf-8") if _patch_file(path) else None
@@ -250,7 +252,7 @@ def write_overlay(root: Path, changes: dict[str, bytes | None]) -> None:
     for relative, content in changes.items():
         if content is None:
             raise RuntimeError("forward overlays cannot remove files")
-        path = root / relative
+        path = source_skill_entry(root) if relative == "SKILL.md" else root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         _patch_file(path)
         path.write_bytes(content)
@@ -263,9 +265,8 @@ def check_policy(name: str, root: Path, changes: dict[str, bytes | None]) -> Non
         return
 
     def text(relative: str) -> str:
-        data = (
-            changes[relative] if relative in changes else (root / relative).read_bytes()
-        )
+        path = source_skill_entry(root) if relative == "SKILL.md" else root / relative
+        data = changes[relative] if relative in changes else path.read_bytes()
         if data is None:
             raise RuntimeError(f"{name}: missing required {relative}")
         return data.decode("utf-8")
@@ -365,15 +366,15 @@ def run(stable_root: Path, *, apply: bool) -> tuple[int, int]:
     pending = []
     for name, pin in manifest["skills"].items():
         source = stable_root / pin["stablePath"]
-        validate_external_skill_source(name, source)
-        digest = external_tree_sha256(source)
+        validate_external_skill_source(name, source, packaged=True)
+        digest = external_tree_sha256(source, layout="skill")
         upstream, final = pin["upstreamTreeSha256"], pin["treeSha256"]
         files = overlays[name][1] if name in overlays else {}
         if digest == final:
             if (
                 files
                 and external_tree_sha256(
-                    source, replacements=overlay_bytes(source, files, reverse=True)
+                    source, replacements=overlay_bytes(source, files, reverse=True), layout="skill"
                 )
                 != upstream
             ):
@@ -383,7 +384,7 @@ def run(stable_root: Path, *, apply: bool) -> tuple[int, int]:
             check_policy(name, source, {})
         elif apply and digest == upstream:
             changes = overlay_bytes(source, files)
-            if external_tree_sha256(source, replacements=changes) != final:
+            if external_tree_sha256(source, replacements=changes, layout="skill") != final:
                 raise RuntimeError(f"{name}: forward replay does not match treeSha256")
             check_policy(name, source, changes)
             pending.append((source, changes))

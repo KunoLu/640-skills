@@ -30,7 +30,7 @@ HANDOFFS = f'{META}/handoffs'
 GROUPS = f'{META}/groups'
 MODES = ('nested', 'symlink', 'pointer-only')
 SCOPES = ('personal', 'team')
-HOSTS = ('agy', 'codex', 'kimi', 'claude', 'omp')
+HOSTS = ('agy', 'antigravity', 'codex', 'kimi', 'claude', 'omp')
 ANCHOR = ('<!-- SBTD-HOME:REPOS:START -->', '<!-- SBTD-HOME:REPOS:END -->')
 IGNORE = ('# SBTD-HOME:IGNORE:START', '# SBTD-HOME:IGNORE:END')
 TEMPLATES = Path(__file__).resolve().parents[1] / 'assets/templates'
@@ -1902,7 +1902,8 @@ def dispatch(args, cwd):
     if args.action == 'status':
         return status(scope_home(args, cwd), args), 0
     if args.action == 'launch':
-        return launch(scope_home(args, cwd), args.host, checkout(cwd)), 0
+        host = 'agy' if args.host == 'antigravity' else args.host
+        return launch(scope_home(args, cwd), host, checkout(cwd)), 0
     home, row, main, current, result, code = matching_parent(args, cwd)
     if args.action == 'identity':
         result['identity'] = ('home' if result.get('match') == 'home' else 'member' if main

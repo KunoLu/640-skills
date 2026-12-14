@@ -20,6 +20,9 @@
 - `--yes` 不询问或代为批准跨宿主同步；交互确认覆盖其他宿主缺失的规则。Skill 目录覆写优先于所选平台默认路径。写入前拒绝不安全路径或无法重放的规则权限。
 - Home Repo 可在 `.git` 已就位后继续完成经验证的中断 checkout。获批续接前不得按路径纳管或重建其软链。发布克隆前重新核对批准与 Git 忽略保护。按 manifest schema 的定位符规则验证 team origin 原值，不改写。
 - checkout 最后清理中断后仍可核验并续接。Windows 可清理废弃私有暂存中的只读 Git 文件；两种 Home scope 均允许无 origin 的仓库记录 `remote: null`。
+- 显式 `--global-agents-path` 将检查限制在选定规则范围内，不探测受保护的 Gemini 目标。
+- 隐藏已部署 Onboard 包内的嵌套技能入口，独立安装时恢复标准文件名，并在获批升级时移除旧嵌套入口。
+- 让 Shell 安装器引导兼容 macOS 系统 Python 3.9。Home 的只读 `launch` 接受 `antigravity` 作为 `agy` 的别名。记录 Codex 与 OMP 已验证的访问边界，以及 `agy 1.5.30` 的区别：`--sandbox` 限制终端读写，不限制内置文件工具。
 
 ## v2.3.0-rc.1（未发布）
 

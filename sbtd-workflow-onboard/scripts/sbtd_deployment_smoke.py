@@ -106,7 +106,7 @@ def require_project_smoke_revisions(projects: Sequence[Mapping[str, Any]], *, gi
 
     roots = tuple(Path(project["root"]) for project in projects)
     require_project_git_scopes(roots, git=git)
-    for root, project in zip(roots, projects, strict=True):
+    for root, project in zip(roots, projects):
         if _project_revision(root, git=git) != (project["source_ref"], project["head"]):
             _fail("revision-conflict", "a selected project revision changed before evidence publication")
 

@@ -74,6 +74,12 @@ from onboard_contracts import (
 )
 from sbtd_external_notices import notice_overlay
 from sbtd_project import TaskDataError, open_regular_file
+from sbtd_skill_layout import (
+    layout_path,
+    projected_paths,
+    skill_layout,
+    source_skill_entry,
+)
 from sbtd_upgrade_paths import path_contains, relative_to_directory, same_file_entry
 
 __all__ = [
@@ -277,7 +283,10 @@ def _collect_payload_files(root: Path) -> list[str]:
     return files
 
 
-def _payload_scan(root: Path, overlay: Mapping[str, Path] | None = None) -> tuple[str, dict[str, str]]:
+def _payload_scan(
+    root: Path, overlay: Mapping[str, Path] | None = None, *, layout: str = "physical",
+    observed_paths: list[str] | None = None,
+) -> tuple[str, dict[str, str]]:
     """(tree digest, per-file digests) for one payload root.
 
     The tree digest matches ``onboard.external_tree_sha256`` on POSIX:
@@ -290,16 +299,19 @@ def _payload_scan(root: Path, overlay: Mapping[str, Path] | None = None) -> tupl
     digest = hashlib.sha256()
     hashes: dict[str, str] = {}
     overlay = overlay or {}
-    paths = _collect_payload_files(root)
-    if overlay:
-        paths = sorted([*paths, *overlay])
+    relative_paths = _collect_payload_files(root) if observed_paths is None else observed_paths
+    files = projected_paths(relative_paths, layout)
+    if files.keys() & overlay.keys():
+        _fail("source-untrusted", "a notice destination conflicts with the Skill payload")
+    paths = sorted(files.keys() | overlay.keys())
     for relative in paths:
         encoded = relative.encode("utf-8")
         per_file = hashlib.sha256()
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
         try:
-            with open_regular_file(overlay.get(relative, root / relative), "payload file") as handle:
+            path = overlay[relative] if relative in overlay else root / files[relative]
+            with open_regular_file(path, "payload file") as handle:
                 before_info = os.fstat(handle.fileno())
                 size = before_info.st_size
                 digest.update(size.to_bytes(8, "big"))
@@ -329,15 +341,22 @@ class _PayloadCache:
     """One inventory run's scans; a shared root or same-location source is read once."""
 
     def __init__(self) -> None:
-        self._scans: dict[str, tuple[str, dict[str, str]]] = {}
+        self._scans: dict[tuple[str, str], tuple[str, dict[str, str]]] = {}
 
-    def scan(self, root: Path) -> tuple[str, dict[str, str]]:
-        key = _norm(root)
+    def scan(self, root: Path, layout: str = "physical") -> tuple[str, dict[str, str]]:
+        key = (_norm(root), layout)
         if key not in self._scans:
             info = _lstat(root)
             if info is None or not stat.S_ISDIR(info.st_mode):
                 _fail("invalid-argument", "a payload root is not a regular directory")
-            self._scans[key] = _payload_scan(root)
+            relative_paths = _collect_payload_files(root)
+            if layout != "physical" and all(layout_path(path, layout) == path for path in relative_paths):
+                physical = (_norm(root), "physical")
+                if physical not in self._scans:
+                    self._scans[physical] = _payload_scan(root, observed_paths=relative_paths)
+                self._scans[key] = self._scans[physical]
+            else:
+                self._scans[key] = _payload_scan(root, layout=layout, observed_paths=relative_paths)
         return self._scans[key]
 
     def state(self, root: Path) -> dict[str, Any]:
@@ -347,7 +366,7 @@ class _PayloadCache:
         return self.scan(root)[1]
 
 
-def payload_directory_state(path: Path) -> dict[str, Any]:
+def payload_directory_state(path: Path, *, layout: str = "physical") -> dict[str, Any]:
     """Payload state for one present regular directory (engine re-verification)."""
     target = _canonical(Path(path))
     info = _lstat(target)
@@ -355,7 +374,7 @@ def payload_directory_state(path: Path) -> dict[str, Any]:
         _fail("invalid-argument", "payload directory is absent")
     if stat.S_ISLNK(info.st_mode) or _is_reparse(info) or not stat.S_ISDIR(info.st_mode):
         _fail("unsafe-path", "payload directory is a link or not a directory")
-    return {"type": "directory", "checksum": _payload_scan(target)[0]}
+    return {"type": "directory", "checksum": _payload_scan(target, layout=layout)[0]}
 
 
 def payload_file_state(path: Path) -> dict[str, Any]:
@@ -502,9 +521,9 @@ def _load_catalog(package_root: Path) -> list[dict[str, Any]]:
                 if not stat.S_ISDIR(info.st_mode):
                     _fail("source-untrusted", f"catalog skill source must be a directory for {entry_id}")
                 expected_name = entry_id.removeprefix("skill:")
-                skill_md = resolved / "SKILL.md"
+                skill_md = resolved / "SKILL.md" if resolved == package_root else source_skill_entry(resolved)
                 md_info = _lstat(skill_md)
-                if md_info is None or not stat.S_ISREG(md_info.st_mode):
+                if md_info is None or _is_reparse(md_info) or not stat.S_ISREG(md_info.st_mode):
                     _fail("source-untrusted", f"bundled skill source lacks SKILL.md for {entry_id}")
                 actual_name = _frontmatter_name(skill_md)
                 if actual_name != expected_name:
@@ -643,15 +662,15 @@ def _load_stable_manifest(
             _fail("source-untrusted", f"a stable Skill source is not a regular directory for {name}")
         if not isinstance(tree_sha, str) or _HEX64.fullmatch(tree_sha) is None:
             _fail("source-untrusted", f"the stable tree digest is invalid for {name}")
-        actual = cache.state(source)["checksum"]
+        actual, _ = cache.scan(source, "skill")
         if actual != tree_sha:
             _fail(
                 "source-untrusted",
                 f"the stable Skill payload does not match its pinned digest for {name}",
             )
-        skill_md = source / "SKILL.md"
+        skill_md = source_skill_entry(source)
         md_info = _lstat(skill_md)
-        if md_info is None or not stat.S_ISREG(md_info.st_mode):
+        if md_info is None or _is_reparse(md_info) or not stat.S_ISREG(md_info.st_mode):
             _fail("source-untrusted", f"a stable Skill lacks a regular SKILL.md for {name}")
         if _frontmatter_name(skill_md) != name:
             _fail("source-untrusted", f"a stable Skill frontmatter does not match {name}")
@@ -790,7 +809,7 @@ def _build_baseline(
             if stat.S_ISREG(info.st_mode):
                 source_summary = {"path": relative, "sha256": _file_sha256(resolved)}
             else:
-                digest, files = cache.scan(resolved)
+                digest, files = cache.scan(resolved, "skill")
                 source_summary = {
                     "path": relative,
                     "tree_sha256": digest,
@@ -1418,15 +1437,17 @@ def _skill_resources(
                         overlay = notice_overlay(name, source, licenses, package_root / "assets/external-skills/notices")
                     except (OSError, RuntimeError) as exc:
                         _fail("source-untrusted", str(exc))
-                    checksum, files = _payload_scan(source, overlay)
+                    checksum, files = (
+                        _payload_scan(source, overlay, layout="skill") if overlay else cache.scan(source, "skill")
+                    )
                     sources = {key: path.relative_to(package_root).as_posix() for key, path in overlay.items()}
                     projected[name] = checksum, files, sources
                 checksum, desired_files, details["notice_sources"] = projected[name]
                 desired = {"type": "directory", "checksum": checksum}
             else:
                 source = _resolve_local_source(package_root, entry["source"], entry["id"])
-                desired = cache.state(source)
-                desired_files = cache.file_map(source)
+                checksum, desired_files = cache.scan(source, skill_layout(source, package_root))
+                desired = {"type": "directory", "checksum": checksum}
             source_state = cache.state(source)
 
             info = _lstat(target)
@@ -1686,7 +1707,9 @@ def build_inventory(
         # A completed retirement can leave both proved config spellings absent.
         # Keep its canonical decision in scope without inferring a new alias.
         observed = _scope_hosts(scope, completed_targets=completed_targets)
-        for host, declared in zip(validated["hosts"], observed, strict=True):
+        if len(validated["hosts"]) != len(observed):
+            _fail("invalid-scope", "observed hosts do not match the selected hosts")
+        for host, declared in zip(validated["hosts"], observed):
             target = declared["config"]
             if target in completed_targets:
                 selected_targets.add(target)

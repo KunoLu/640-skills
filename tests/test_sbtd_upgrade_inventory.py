@@ -253,10 +253,17 @@ def skill_names(pkg: Path) -> set[str]:
     }
 
 
+def copy_installed_onboard(pkg: Path, target: Path) -> None:
+    shutil.copytree(pkg, target)
+    for entry in list(target.rglob("SKILL.md")):
+        if entry != target / "SKILL.md":
+            entry.rename(entry.with_name("SKILL.md.sbtd-template"))
+
+
 def install_all(pkg: Path, root: Path) -> None:
     """Install every catalog skill exactly as the payload sources dictate."""
     root.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(pkg, root / SELF_NAME)
+    copy_installed_onboard(pkg, root / SELF_NAME)
     for name in BUNDLED:
         shutil.copytree(pkg / "templates" / "skills" / name, root / name)
     for name in EXTERNAL:
@@ -556,9 +563,7 @@ class PhysicalTargetPlanTests(InventoryTests):
 
     def test_case_sensitive_onboard_provider_uses_selected_installation(self):
         """U18/U21: the scheduled lowercase installation, not its sibling, supplies MCP."""
-        import tomllib
-
-        from sbtd_migration_files import require_private_directory
+        from sbtd_migration_files import require_private_directory, snapshot
 
         parent = self._case_sensitive_parent()
         lower, upper = parent / "installs", parent / "INSTALLS"
@@ -578,11 +583,11 @@ class PhysicalTargetPlanTests(InventoryTests):
         # Both siblings remain valid runnable installations: selection must not
         # succeed merely because the unselected sibling is missing its runtime.
         for candidate in (installed, sibling):
-            shutil.copytree(package, candidate)
+            copy_installed_onboard(package, candidate)
         (installed / "SKILL.md").write_text(
             skill_md(SELF_NAME, "old custom body"), encoding="utf-8"
         )
-        sibling_original = (sibling / "SKILL.md").read_bytes()
+        sibling_original = snapshot(sibling)
         config_home = self.base / "codex"
         runtime = {}
         for key, name in (("python", "python"), ("node", "node"), ("cli", "cli.js")):
@@ -624,7 +629,7 @@ print(json.dumps(receipt))
         self.assertEqual(
             (installed / "SKILL.md").read_bytes(), (package / "SKILL.md").read_bytes()
         )
-        self.assertEqual((sibling / "SKILL.md").read_bytes(), sibling_original)
+        self.assertEqual(snapshot(sibling), sibling_original)
         self.assertFalse(config.exists())
 
     def test_conflicting_agents_aliases_refuse_without_mutation(self):
@@ -1421,7 +1426,7 @@ class DomainTests(InventoryTests):
 
     def test_source_package_selected_is_same_location_current(self):
         installed_pkg = self.base / SELF_NAME
-        shutil.copytree(self.pkg, installed_pkg)
+        copy_installed_onboard(self.pkg, installed_pkg)
         document = self.build(
             self.scope(skills_roots=[str(self.base)]), package_root=installed_pkg
         )
@@ -1849,7 +1854,7 @@ class ReviewRegressionTests(InventoryTests):
     def test_same_location_self_target_stays_current_keep(self):
         """R09: exact source == target equality remains readable current/keep."""
         installed = self.base / SELF_NAME
-        shutil.copytree(self.pkg, installed)
+        copy_installed_onboard(self.pkg, installed)
         document = self.build(
             self.scope(
                 skills_roots=[str(self.base)],
@@ -2119,7 +2124,7 @@ class ReviewRegressionTests(InventoryTests):
     def test_case_alias_same_physical_package_stays_current_keep(self):
         """R10: the same physical package in any spelling is current/keep."""
         installed = self.base / SELF_NAME
-        shutil.copytree(self.pkg, installed)
+        copy_installed_onboard(self.pkg, installed)
         alias = case_variant(self.base)
         if alias is None:
             self.skipTest("the volume is case-sensitive")

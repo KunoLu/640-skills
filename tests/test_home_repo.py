@@ -351,6 +351,14 @@ class HomeRepoTests(unittest.TestCase):
         self.apply('sync')
         self.assertEqual(alias.resolve(), link)
 
+    def test_launch_antigravity_matches_agy(self):
+        self.apply('setup')
+        canonical = self.run_cli('launch', 'agy')
+        alias = self.run_cli('launch', 'antigravity')
+        self.assertEqual(canonical.returncode, 0, canonical.stderr)
+        self.assertEqual(alias.returncode, 0, alias.stderr)
+        self.assertEqual(alias.stdout, canonical.stdout)
+
     def test_home_git_privacy_and_fold(self):
         self.git(self.home, 'init', '-q')
         self.apply('setup', '--scope', 'team')

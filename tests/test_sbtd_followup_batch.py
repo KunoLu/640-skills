@@ -663,7 +663,7 @@ class FollowupBatchTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     snapshot(Path(operation["target"])),
-                    operation["change"]["source_ref"]["state"],
+                    contracts.published_copy_state(operation["change"]),
                 )
             self.assertEqual(omp_rules.read_bytes(), codex_rules_bytes)
             self.assertFalse((fixture.home / ".omp/agent/mcp.json").exists())
@@ -1593,6 +1593,9 @@ class FollowupOperationTamperingTests(unittest.TestCase):
                 from tests.test_sbtd_migration_rc3_graft import RC2_ONBOARD
 
                 payload["tool_versions"] = legacy_graft_versions(RC2_ONBOARD)
+                # The historical format seals copies of physical source paths.
+                for operation in payload["shared_operations"]:
+                    operation["change"].pop("projection", None)
                 project = payload["projects"][0]
                 root = Path(project["root"])
                 project["private_operations"].extend((

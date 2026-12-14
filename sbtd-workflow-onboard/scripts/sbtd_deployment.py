@@ -12,7 +12,9 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import stat
+import tempfile
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ from sbtd_migration_files import (
     _require_same_observation,
     backup_reference,
     bind_replacement_backup,
+    directory_snapshot,
     install_reference,
     read_file,
     replacement_custody_path,
@@ -37,6 +40,7 @@ from sbtd_migration_files import (
     snapshot,
     write_file,
 )
+from sbtd_skill_layout import copy_skill_tree, layout_path, skill_layout
 
 INSTALLER_WRITE_CONTRACT = 3
 
@@ -59,6 +63,103 @@ APPROVED_AGENTS = "approved-agents"
 
 def _fail(code: str, message: str, exit_code: int = 2) -> NoReturn:
     raise contracts.ContractError(code, message, exit_code=exit_code)
+
+_SKILL_PROJECTION_PREFIX = ".sbtd-skill-projection-"
+
+
+def _installation_change(
+    source_path: Path, source: Mapping[str, Any], directory: bool,
+) -> dict[str, Any]:
+    """Physical source binding, plus a projection only when publication renames entries."""
+    change: dict[str, Any] = {
+        "kind": "copy-directory" if directory else "copy-file",
+        "source_ref": dict(source),
+    }
+    if directory:
+        binding = _skill_projection_binding(source_path, source["state"])
+        if binding is not None:
+            change["projection"] = binding
+    return change
+
+
+def _skill_projection_binding(
+    source_path: Path, source_state: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Encode the package self. Decode a skill taken from inside that package."""
+    layout = skill_layout(source_path, _PACKAGE)
+    if layout == "physical":
+        return None
+    observed, entries = directory_snapshot(source_path)
+    if observed != source_state:
+        _fail("state-conflict", "the Skill source changed while its projection was sealed")
+    renamed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        path = entry["path"]
+        if entry["type"] == "file":
+            path = layout_path(path, layout)
+        elif layout_path(entry["path"], layout) != entry["path"]:
+            _fail("semantic-violation", "packaged Skill entries conflict")
+        if path in seen:
+            _fail("semantic-violation", "packaged Skill entries conflict")
+        seen.add(path)
+        renamed.append({"path": path, "type": entry["type"], "checksum": entry["checksum"]})
+    renamed.sort(key=lambda item: item["path"])
+    checksum = hashlib.sha256(contracts.canonical_json_bytes(renamed)).hexdigest()
+    if checksum == observed["checksum"]:
+        return None
+    return {"layout": layout, "state": {"type": "directory", "checksum": checksum}}
+
+
+def _require_sealed_projection(change: Mapping[str, Any]) -> None:
+    projection = change["projection"]
+    if change["kind"] != "copy-directory":
+        _fail("unsupported-operation", "a Skill projection requires a directory copy")
+    source_ref = change["source_ref"]
+    source = Path(source_ref["path"])
+    if snapshot(source) != source_ref["state"]:
+        _fail("state-conflict", "install source changed since its recorded state")
+    if _skill_projection_binding(source, source_ref["state"]) != projection:
+        _fail("ownership-conflict", "the sealed Skill projection is not the source layout")
+
+
+def _install_projected_reference(
+    change: Mapping[str, Any],
+    target: Path,
+    before: Mapping[str, Any],
+    *,
+    scope: Path,
+    private_root: Path,
+    **install_kwargs: Any,
+) -> None:
+    """Publish a sealed projection from a private stage. Physical copies stay in install_reference."""
+    projection = change.get("projection")
+    if projection is None:
+        install_reference(change["source_ref"], target, before, scope=scope, **install_kwargs)
+        return
+    if before == projection["state"]:
+        return
+    private = require_private_directory(private_root, create=True)
+    stage = Path(tempfile.mkdtemp(prefix=_SKILL_PROJECTION_PREFIX, dir=private))
+    try:
+        tree = stage / "tree"
+        copy_skill_tree(Path(change["source_ref"]["path"]), tree, projection["layout"])
+        observed = snapshot(tree)
+        if observed != projection["state"]:
+            _fail(
+                "preservation-failed",
+                "the packaged Skill projection differs from its sealed binding",
+                3,
+            )
+        install_reference(
+            {"path": str(tree), "state": observed},
+            target,
+            before,
+            scope=scope,
+            **install_kwargs,
+        )
+    finally:
+        shutil.rmtree(stage)
 
 
 def graft_operation(operation: Mapping[str, Any]) -> bool:
@@ -551,7 +652,9 @@ def execute_resource(
             live = b"" if before["type"] == "absent" else read_file(target, before)
         elif kind not in {"copy-file", "copy-directory"}:
             _fail("unsupported-operation", "the deployment operation is not supported")
-        goal = approved_after if approved else operation["change"]["source_ref"]["state"]
+        goal = approved_after if approved else contracts.published_copy_state(operation["change"])
+        if not approved and operation["change"].get("projection") is not None:
+            _require_sealed_projection(operation["change"])
         root_info = _lstat(_canonical(root))
         if root_info is None:
             root.mkdir(parents=True, mode=0o700)
@@ -587,11 +690,12 @@ def execute_resource(
                 write_file(target, body, before, scope=root, before_publish=before_publish, on_commit=on_commit)
         else:
             _prepare_target_parents(target, root)
-            install_reference(
-                operation["change"]["source_ref"],
+            _install_projected_reference(
+                operation["change"],
                 target,
                 before,
                 scope=root,
+                private_root=private_root,
                 backup_ref=result.get("backup_ref"),
                 preserve_existing_mode=operation["selector"] == "project-rules" and before["type"] == "file",
                 before_withdrawal=before_withdrawal,
@@ -921,11 +1025,13 @@ def attach_deployment(
             target = selected.target
             source = {"path": str(selected.source), "state": snapshot(selected.source)}
             before = snapshot(target)
+            directory = selected.kind == "dir"
+            change = _installation_change(selected.source, source, directory)
+            published = contracts.published_copy_state(change)
             earlier = earlier_by_target.get(str(target))
             paused_predecessor = (
                 None if successor_pauses is None else successor_pauses.get(str(target))
             )
-            directory = selected.kind == "dir"
             owner_kind = "directory" if directory else "markdown"
             selector = "whole-resource" if directory else "global-rules"
             resource = contracts.resource_id(owner_kind, str(target))
@@ -942,7 +1048,7 @@ def attach_deployment(
                             "a completed batch outcome no longer matches the "
                             "current state",
                         )
-                elif before not in (_ABSENT, source["state"]):
+                elif before not in (_ABSENT, source["state"], published):
                     _fail(
                         "ownership-conflict",
                         "an installation target has unrecognized customized content",
@@ -986,10 +1092,7 @@ def attach_deployment(
                     "owner_kind": owner_kind,
                     "target": str(target),
                     "selector": selector,
-                    "change": {
-                        "kind": "copy-directory" if directory else "copy-file",
-                        "source_ref": source,
-                    },
+                    "change": change,
                     "ownership": {"kind": "template-source", "reference": source},
                     "before_requirement": requirement,
                     "dependent_projects": roots,
@@ -1362,6 +1465,7 @@ def _check_installation_prestate(
     elif requirement["kind"] != "state" or requirement["state"] not in (
         _ABSENT,
         operation["change"]["source_ref"]["state"],
+        contracts.published_copy_state(operation["change"]),
     ):
         _fail(
             "ownership-conflict",
@@ -1529,12 +1633,9 @@ def validate_deployment_declarations(
         selected = templates[target]
         directory = selected.kind == "dir"
         source = {"path": str(selected.source), "state": snapshot(selected.source)}
+        change = _installation_change(selected.source, source, directory)
         if (
-            operation["change"]
-            != {
-                "kind": "copy-directory" if directory else "copy-file",
-                "source_ref": source,
-            }
+            operation["change"] != change
             or operation["selector"]
             != ("whole-resource" if directory else "global-rules")
             or operation["ownership"]
@@ -2636,7 +2737,7 @@ def _package_copy_target(operation: Mapping[str, Any]) -> Path | None:
 
 def _replacement_package_target(operation: Mapping[str, Any], before: Mapping[str, Any]) -> Path | None:
     target = _package_copy_target(operation)
-    if target is not None and before["type"] == "directory" and before != operation["change"]["source_ref"]["state"]:
+    if target is not None and before["type"] == "directory" and before != contracts.published_copy_state(operation["change"]):
         return target
     return None
 

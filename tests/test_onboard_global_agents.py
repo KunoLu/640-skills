@@ -113,6 +113,54 @@ class GlobalAgentsTests(IsolatedOnboardTests):
         self.assertEqual(self.target(refused, "antigravity")["state"], "missing-root")
         self.assertFalse(explicit.exists())
 
+    def test_explicit_codex_rules_never_inspect_gemini_metadata(self) -> None:
+        codex = self.make_root(".codex")
+        gemini = self.make_root(".gemini/config").parent
+        explicit = self.home / "explicit.md"
+
+        def deny_gemini(inspect):
+            def guarded(path, *args, **kwargs):
+                if path == gemini or gemini in path.parents:
+                    raise AssertionError(f"probed an unselected host: {path}")
+                return inspect(path, *args, **kwargs)
+            return guarded
+
+        with (
+            mock.patch.object(Path, "lstat", deny_gemini(Path.lstat)),
+            mock.patch.object(Path, "stat", deny_gemini(Path.stat)),
+        ):
+            plan = rules.discover(CUSTOM, platform="codex", home=self.home,
+                                  environ={"CODEX_HOME": str(codex)}, explicit=str(explicit))
+        self.assertFalse(plan.blocked)
+        self.assertEqual([row.path for row in plan.writes], [explicit])
+
+    def test_explicit_rules_cannot_occupy_an_absent_gemini_parent(self) -> None:
+        self.make_root(".codex")
+        gemini = self.home / ".gemini"
+        completed, agents, _ = self.plan("codex", "--global-agents-path", str(gemini))
+        self.assertEqual(completed.returncode, 2, completed.stderr or completed.stdout)
+        self.assertIn("not a native rule destination", self.target(agents, "explicit")["reason"])
+        self.assertFalse(gemini.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symbolic link")
+    def test_explicit_path_rejects_gemini_through_home_and_target_aliases(self) -> None:
+        codex = self.make_root(".codex")
+        config = self.make_root(".gemini/config")
+        home_alias = self.root / "home-alias"
+        home_alias.symlink_to(self.home, target_is_directory=True)
+        parent_alias = self.home / "config-alias"
+        parent_alias.symlink_to(config, target_is_directory=True)
+        file_alias = self.home / "file-alias"
+        file_alias.symlink_to(config / "GEMINI.md")
+        for path in (config / "GEMINI.md", config / "MCP_CONFIG.JSON",
+                     config.parent / "AGENTS.md", config.parent / "GEMINI.md",
+                     parent_alias / "GEMINI.md", file_alias):
+            with self.subTest(path=path):
+                plan = rules.discover(CUSTOM, platform="codex", home=home_alias,
+                                      environ={"CODEX_HOME": str(codex)}, explicit=str(path))
+                self.assertTrue(plan.blocked)
+                self.assertEqual(plan.targets[0].action, "blocked")
+
     def test_explicit_gemini_paths_are_prohibited_case_insensitively(self) -> None:
         config = self.make_root(".gemini/config")
         (config / "GEMINI.md").write_bytes(CUSTOM)

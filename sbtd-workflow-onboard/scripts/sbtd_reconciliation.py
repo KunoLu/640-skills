@@ -19,7 +19,8 @@ Truthfulness contract (no historical fabrication):
   sealed phase requirement, proven by the exact retained original at the
   deterministic deploy backup path (or by planned absence, which must not
   have invented a backup); ``after`` is the freshly measured current state,
-  proven equal to the declared copy source. rc.3 does not re-render Graft
+  proven equal to the sealed publication (source bytes, or an explicit Skill
+  projection of that source). rc.3 does not re-render Graft
   configuration and does not build a native graph.
 * The evidence window (``started_at``/``finished_at``) covers only this
   observation. No smoke report is invented. A project without a genuine
@@ -162,7 +163,7 @@ def _observe_resource(
                 "a canonical installation source changed after planning",
             )
         current = snapshot(target)
-        if current != source["state"]:
+        if current != contracts.published_copy_state(operation["change"]):
             _fail(
                 "state-conflict",
                 "the current resource state is not the declared deployment outcome",

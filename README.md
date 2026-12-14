@@ -53,6 +53,8 @@ Use this command for a fresh installation. If Codex or OMP already uses a Graft 
 
 **Bootstrap is not setup.** It copies the self-contained Onboard package; it does not execute `onboard.py`, install the remaining Skills or Python dependencies, configure MCP, or initialize projects. Find the actual installed directory rather than assuming a HOME path. For OMP or another host, confirm its supported Skills CLI agent identifier and discovery path instead of assuming Onboard's platform name is the same identifier.
 
+Onboard-managed setup stores bundled and stable Skill entries under non-discoverable names inside the installed Onboard package. Standalone Skills still use `SKILL.md`. A raw third-party bootstrap copy can expose nested entries before setup; run `init` from that copy, or use a reviewed upgrade to replace a separate older installation.
+
 ### 2. Review and initialize selected projects
 
 ```text
