@@ -8,6 +8,13 @@
 
 ## v2.3.0-rc.3（未发布）
 
+本候选更新两端运行时验收钉并记录多仓验收证据。Claude Code 与 Kimi Code 的 CI 契约已通过，仍为 `pending-real-host-smoke`。按 D4-A，`sbtd-plugins` 迁移独立进行，不阻断 `640-skills` GA。宿主边界与发布门禁见[候选验收记录](ai/tasks/v2.3.0-rc.3-stress-and-downstream/task.md)。
+
+### 新增
+
+- 记录 T3.1 下游预验与迁移清单：`omp-sbtd` 四项投影或 Schema 阻断，以及 19 份 `dsh-sbtd` 手册对比（10 变、9 不变）。未运行下游迁移。
+- 记录 T3.2 多仓黄金路径、桌面和移动真图 PNG 视觉验货、多 worktree 锁竞争验收。披露 OMP、Codex 与 AGY 的访问限制，以及 Orca 的只读检查边界。
+
 ### 变更
 
 - 运行时验收门禁要求 `codex@0.177.4` 和 `omp@19.6.1` 双端通过。双端已通过隔离只读冒烟与版本重放；证据不覆盖审批拒绝、MCP、失败或中断。旧冒烟记录保留在历史中。
