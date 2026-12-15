@@ -1,0 +1,4 @@
+v2.3.0-rc.3: Dual runtime pins, downstream preflight, and multi-repository stress evidence / 双宿主升钉、下游预验与多仓压测证据
+
+See GitHub Release for full EN+ZH notes. / 完整双语说明见 GitHub Release。
+Commit: pending final 40-character main SHA after PR-3.2 merges / 待 PR-3.2 合入后替换为最终主线 40 位 SHA

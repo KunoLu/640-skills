@@ -8,6 +8,13 @@ The Chinese and English changelogs are kept consistent version by version and en
 
 ## v2.3.0-rc.3 (Unreleased)
 
+This candidate updates the two runtime acceptance pins and records multi-repository acceptance evidence. Claude Code and Kimi Code remain `pending-real-host-smoke` after passing CI contracts. Under D4-A, `sbtd-plugins` migration is separate and does not block `640-skills` GA. See the [candidate acceptance record](ai/tasks/v2.3.0-rc.3-stress-and-downstream/task.md) for host boundaries and release gates.
+
+### Added
+
+- Record the T3.1 downstream preflight and migration checklist: four `omp-sbtd` projection or schema blockers and a comparison of 19 `dsh-sbtd` manuals (10 changed, 9 unchanged). No downstream migration ran.
+- Record T3.2 acceptance for the multi-repository golden path, visual inspection of real desktop and mobile PNGs, and multi-worktree lock contention. Disclose OMP, Codex, and AGY access limits and Orca's read-only inspection boundary.
+
 ### Changed
 
 - Set the runtime acceptance gate to require both `codex@0.177.4` and `omp@19.6.1`. Both passed isolated read-only smoke and version replay; approval denial, MCP, failure, and interruption are outside that evidence. Prior smoke records remain in history.
