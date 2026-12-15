@@ -243,12 +243,14 @@ class ParseExecLinesTests(unittest.TestCase):
         matrix = capability_matrix()
         for version in (
             "codex-cli 0.167.1",
+            "codex-cli 0.171.0",
+            "0.171.0",
             "codex-cli unknown",
             "unknown",
-            "codex-cli 0.173.0-alpha.4",
-            "codex-cli 0.171.0-beta.1",
-            "codex-cli 0.171.0-rc.1",
-            "codex-cli 0.171.0 extra",
+            "codex-cli 0.177.4-alpha.1",
+            "codex-cli 0.177.4-beta.1",
+            "codex-cli 0.177.4-rc.1",
+            "codex-cli 0.177.4 extra",
         ):
             with self.subTest(version=version):
                 outcome = parse_exec_lines(
@@ -270,7 +272,7 @@ class IngestExecStreamTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.home = Path(self._tmp.name) / "runtime"
+        self.home = Path(self._tmp.name).resolve() / "runtime"
         self.home.mkdir(mode=0o700)
         (self.home / "config.json").write_text(
             json.dumps(
@@ -311,9 +313,89 @@ class IngestExecStreamTests(unittest.TestCase):
             self.assertEqual(again.duplicate, 5)
             self.assertEqual(len(store.replay()), 5)
 
+    def test_spawn_agent_replay_preserves_pair_without_private_payload(self) -> None:
+        # Codex #66223 reports spawn as a completed collab tool call, not a child task.
+        child = "00000000-0000-4000-8000-000000000002"
+        spawn = {
+            "id": "item_1",
+            "type": "collab_tool_call",
+            "tool": "spawn_agent",
+            "sender_thread_id": THREAD_ID,
+            "receiver_thread_ids": [child],
+            "prompt": None,
+            "agents_states": {},
+        }
+        # The real #66223 pair has no prompt or child state. Also exercise
+        # populated metadata without making child completion a prerequisite.
+        private = {**spawn, "id": "item_2", "prompt": "private child prompt"}
+        rows = [
+            {"type": "thread.started", "thread_id": THREAD_ID},
+            {"type": "item.started", "item": {**spawn, "status": "in_progress"}},
+            {"type": "item.completed", "item": {**spawn, "status": "completed"}},
+            {"type": "item.started", "item": {
+                **private, "receiver_thread_ids": [], "status": "in_progress",
+            }},
+            {"type": "item.completed", "item": {
+                **private, "status": "completed",
+                "agents_states": {child: {"status": "running", "message": "private child result"}},
+            }},
+        ]
+        lines = list(map(json.dumps, rows))
+        with EventStore.open(self.home, confirmed=True) as store:
+            first = ingest_exec_stream(
+                store, lines, installation_id=INSTALLATION, device_id=DEVICE,
+                segment_id="capture-spawn", host_version="codex-cli 0.177.4",
+            )
+            repeat = ingest_exec_stream(
+                store, lines, installation_id=INSTALLATION, device_id=DEVICE,
+                segment_id="capture-spawn", host_version="codex-cli 0.177.4",
+            )
+            events = store.replay()
+        self.assertEqual((first.accepted, first.conflict, first.rejected), (4, 0, 0))
+        self.assertEqual(
+            (repeat.accepted, repeat.duplicate, repeat.conflict, repeat.rejected),
+            (0, first.accepted, 0, 0),
+        )
+        self.assertEqual(
+            [(event["correlation"]["invocation_id"], event["event_type"]) for event in events],
+            [
+                ("item_1", "invocation.started"), ("item_1", "invocation.finished"),
+                ("item_2", "invocation.started"), ("item_2", "invocation.finished"),
+            ],
+        )
+        for event in events:
+            self.assertEqual(event["component"]["component_id"], "tool:collab_tool_call")
+            self.assertEqual(event["scope"]["session_id"], THREAD_ID)
+            if event["event_type"] == "invocation.finished":
+                self.assertEqual(event["state"], {"previous": "running", "current": "succeeded"})
+        payload = json.dumps(events)
+        for private_value in (child, "private child prompt", "private child result"):
+            self.assertNotIn(private_value, payload)
+
     def test_official_banner_cli_replay_matches_capability(self) -> None:
+        # Preserve the 0.177.4 smoke shape, without copying capture text or thread IDs.
         capture = Path(self._tmp.name) / "capture.jsonl"
-        capture.write_text("\n".join(_fixture_lines()), encoding="utf-8")
+        command = {"type": "command_execution", "id": "item_1", "command": "cat probe.txt"}
+        rows = [
+            {"type": "thread.started", "thread_id": THREAD_ID},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {
+                "type": "agent_message", "id": "item_0",
+                "phase": "commentary", "text": "About to read the probe",
+            }},
+            {"type": "item.started", "item": {
+                **command, "status": "in_progress", "aggregated_output": "", "exit_code": None,
+            }},
+            {"type": "item.completed", "item": {
+                **command, "status": "completed", "aggregated_output": "fixture probe", "exit_code": 0,
+            }},
+            {"type": "item.completed", "item": {
+                "type": "agent_message", "id": "item_2",
+                "phase": "final_answer", "text": "Probe read complete",
+            }},
+            {"type": "turn.completed"},
+        ]
+        capture.write_text("\n".join(map(json.dumps, rows)) + "\n", encoding="utf-8")
         arguments = [
             "--runtime-home", str(self.home),
             "--installation-id", INSTALLATION,
@@ -323,19 +405,29 @@ class IngestExecStreamTests(unittest.TestCase):
         ]
         output = StringIO()
         with redirect_stdout(output):
-            code = main([*arguments, "--host-version", "codex-cli 0.171.0\n"])
+            code = main([*arguments, "--host-version", "codex-cli 0.177.4\n"])
         self.assertEqual(code, 0)
         receipt = json.loads(output.getvalue())
-        self.assertEqual(receipt["host_version"], "0.171.0")
-        self.assertEqual(receipt["accepted"], 5)
+        self.assertEqual(receipt["host_version"], "0.177.4")
+        self.assertEqual(receipt["records_read"], 7)
+        self.assertEqual(receipt["records_skipped"], 4)
+        self.assertEqual(receipt["accepted"], 2)
+        self.assertEqual((receipt["conflict"], receipt["rejected"]), (0, 0))
 
         with EventStore.open(self.home, read_only=True) as store:
             events = store.replay()
-        self.assertEqual(len(events), 5)
+        self.assertEqual(
+            [event["event_type"] for event in events],
+            ["invocation.started", "invocation.finished"],
+        )
+        self.assertEqual(events[1]["state"], {"previous": "running", "current": "succeeded"})
+        self.assertEqual(events[1]["extensions"]["exit_code"], 0)
         matrix = capability_matrix()
         for event in events:
+            self.assertEqual(event["component"]["component_id"], "tool:command_execution")
+            self.assertEqual(event["correlation"]["invocation_id"], "item_1")
             host = event["host"]
-            self.assertEqual(host["host_version"], "0.171.0")
+            self.assertEqual(host["host_version"], "0.177.4")
             self.assertEqual(
                 host_capability(matrix, host["host_kind"], host["host_version"]),
                 "pinned",
@@ -343,12 +435,15 @@ class IngestExecStreamTests(unittest.TestCase):
 
         output = StringIO()
         with redirect_stdout(output):
-            code = main([*arguments, "--host-version", "0.171.0"])
+            code = main([*arguments, "--host-version", "0.177.4"])
         self.assertEqual(code, 0)
         repeated = json.loads(output.getvalue())
-        self.assertEqual(repeated["accepted"], 0)
-        self.assertEqual(repeated["duplicate"], 5)
-        self.assertEqual(repeated["conflict"], 0)
+        self.assertEqual(
+            (repeated["accepted"], repeated["duplicate"], repeated["conflict"], repeated["rejected"]),
+            (0, receipt["accepted"], 0, 0),
+        )
+        with EventStore.open(self.home, read_only=True) as store:
+            self.assertEqual(store.replay(), events)
 
     def test_normalization_does_not_rewrite_legacy_raw_version_events(self) -> None:
         legacy = parse_exec_lines(

@@ -9,16 +9,19 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from contract_eval import validate_events
+import omp_adapter
+from contract_eval import evaluate, validate_events
 from event_store import EventStore, StoreError
 from omp_adapter import PARSER_VERSION, SOURCE_ID, ingest_session, parse_session_file
 
@@ -684,6 +687,181 @@ class IngestSessionTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("error", stdout.getvalue())
         self.assertFalse((self.home / "audit.db").exists())
+
+
+class ExplicitHostVersionTests(unittest.TestCase):
+    """Phase 2A: CLI receipt, replay, capability and fail-closed import."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+        self.path = self.dir / "capture.jsonl"
+
+    def _capture(
+        self,
+        version: str | None,
+        *,
+        overrides: Mapping[int, object] | None = None,
+        with_events: bool = True,
+    ) -> None:
+        count = 5 if with_events else 1
+        records = [json.loads(line) for line in _fixture_lines()[:count]]
+        for record in records:
+            if version is None:
+                record.pop("runtime", None)
+            elif "runtime" in record:
+                record["runtime"]["version"] = version
+        for index, value in (overrides or {}).items():
+            records[index]["runtime"] = {"version": value}
+        self.path.write_text("\n".join(map(_record, records)) + "\n", encoding="utf-8")
+
+    def _cli(self, home: Path, version: str | None) -> tuple[int, dict]:
+        args = [] if version is None else ["--host-version", version]
+        result = subprocess.run(
+            [
+                sys.executable, "-B", str(ROOT / "omp_adapter.py"), str(self.path),
+                "--runtime-home", str(home), "--installation-id", INSTALLATION,
+                "--device-id", DEVICE, "--confirmed", *args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        payload = json.loads(result.stdout) if result.stdout else {"stderr": result.stderr}
+        return result.returncode, payload
+
+    def _assert_replay(self, home: Path, version: str, capability: str) -> None:
+        with EventStore.open(home, read_only=True) as store:
+            events = store.replay()
+        self.assertEqual(
+            [event["host"] for event in events],
+            [{"host_kind": "omp", "host_version": version}] * 5,
+        )
+        result = evaluate(
+            {"tasks": [], "events": events},
+            {"from": "2026-10-17T00:00:00Z", "to": "2026-10-18T00:00:00Z"},
+        )
+        self.assertEqual(result["capability"], {f"omp@{version}": capability})
+        self.assertEqual(result["metrics"]["components.invocations"]["support"], "supported")
+
+    def test_cli_replay_uses_exact_repository_pin(self) -> None:
+        for index, (argument, version, capability) in enumerate((
+            ("omp/19.6.1\n", "19.6.1", "pinned"),
+            ("19.6.1", "19.6.1", "pinned"),
+            ("omp/19.1.0", "19.1.0", "unsupported"),
+            ("omp/18.19.0", "18.19.0", "unsupported"),
+            ("omp/19.6.1-rc.1", "19.6.1-rc.1", "unsupported"),
+            ("omp/19.6.1 extra", "19.6.1 extra", "unsupported"),
+        )):
+            with self.subTest(argument=argument):
+                home = self.dir / f"runtime-{index}"
+                _enable(home)
+                self._capture(version)
+                code, receipt = self._cli(home, argument)
+                self.assertEqual(code, 0, receipt)
+                self.assertEqual(receipt["host_version"], version)
+                self.assertEqual(receipt["accepted"], 5)
+                self._assert_replay(home, version, capability)
+
+    def test_explicit_and_legacy_import_deduplicate_both_ways(self) -> None:
+        self._capture("19.6.1")
+        for index, arguments in enumerate((
+            ("omp/19.6.1\n", "19.6.1", None),
+            (None, "19.6.1", "omp/19.6.1\n"),
+        )):
+            with self.subTest(arguments=arguments):
+                home = self.dir / f"runtime-{index}"
+                _enable(home)
+                code, first = self._cli(home, arguments[0])
+                self.assertEqual(code, 0, first)
+                self.assertEqual(first["host_version"], "19.6.1")
+                self.assertEqual(first["accepted"], 5)
+                for argument in arguments[1:]:
+                    code, repeated = self._cli(home, argument)
+                    self.assertEqual(code, 0, repeated)
+                    self.assertEqual(repeated["host_version"], "19.6.1")
+                    self.assertEqual(
+                        [repeated[key] for key in ("accepted", "duplicate", "conflict", "rejected")],
+                        [0, first["accepted"], 0, 0],
+                    )
+                self._assert_replay(home, "19.6.1", "pinned")
+
+    def _invalid_session_cases(self) -> Iterator[tuple[str, str, str]]:
+        expected = "omp/19.6.1"
+        for label, version, overrides, with_events, error in (
+            ("mismatch", "19.1.0", {}, True, "does not match"),
+            ("missing", None, {}, True, "no runtime.version"),
+            ("missing without events", None, {}, False, "no runtime.version"),
+            ("mixed", "19.6.1", {1: "19.1.0"}, True, "does not match"),
+            ("late mismatch", "19.6.1", {4: "19.1.0"}, True, "does not match"),
+            ("header mismatch", "19.6.1", {0: "19.1.0"}, True, "does not match"),
+            ("event before source", None, {3: "19.6.1"}, True, "before runtime.version"),
+            ("empty source", "19.6.1", {4: ""}, True, "invalid runtime.version"),
+            ("whitespace source", "19.6.1", {4: "  "}, True, "invalid runtime.version"),
+            ("non-string source", "19.6.1", {4: 19}, True, "invalid runtime.version"),
+            ("unknown source", "19.6.1", {4: "unknown"}, True, "does not match"),
+        ):
+            self._capture(version, overrides=overrides, with_events=with_events)
+            yield label, expected, error
+        self._capture("19.6.1")
+        for argument in ("", "   ", "omp/", "omp/   ", "unknown", "omp/unknown"):
+            yield f"invalid option {argument!r}", argument, "invalid --host-version"
+
+    def test_cli_rejects_invalid_versions_before_creating_a_store(self) -> None:
+        home = self.dir / "runtime"
+        _enable(home)
+        for label, argument, error in self._invalid_session_cases():
+            with self.subTest(case=label):
+                code, payload = self._cli(home, argument)
+                self.assertEqual(code, 2)
+                self.assertIn(error, payload["error"])
+                self.assertFalse((home / "audit.db").exists())
+
+    def test_python_api_rejects_invalid_versions_without_partial_writes(self) -> None:
+        home = self.dir / "runtime"
+        _enable(home)
+        with EventStore.open(home, confirmed=True) as store:
+            for label, argument, error in self._invalid_session_cases():
+                with self.subTest(case=label):
+                    with self.assertRaisesRegex(ValueError, error) as failure:
+                        ingest_session(
+                            store, self.path, installation_id=INSTALLATION,
+                            device_id=DEVICE, host_version=argument,
+                        )
+                    self.assertIsInstance(failure.exception, omp_adapter.HostVersionError)
+                    self.assertEqual(store.replay(), [])
+
+    def test_session_header_can_supply_version_before_tool_events(self) -> None:
+        self._capture(None, overrides={0: " 19.6.1 "})
+        outcome = parse_session_file(
+            self.path, installation_id=INSTALLATION, device_id=DEVICE,
+            host_version="omp/19.6.1",
+        )
+        self.assertEqual(outcome.host_version, "19.6.1")
+        self.assertEqual(
+            [event["host"]["host_version"] for event in outcome.events],
+            ["19.6.1"] * 5,
+        )
+
+    def test_legacy_cli_keeps_unknown_without_runtime_version(self) -> None:
+        home = self.dir / "runtime"
+        _enable(home)
+        self._capture(None)
+        code, receipt = self._cli(home, None)
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(receipt["accepted"], 5)
+        self.assertEqual(receipt["host_version"], "unknown")
+        self._assert_replay(home, "unknown", "unsupported")
+
+    def test_unreadable_session_does_not_create_a_store(self) -> None:
+        home = self.dir / "runtime"
+        _enable(home)
+        code, payload = self._cli(home, "omp/19.6.1")
+        self.assertEqual(code, 2)
+        self.assertIn("session file unreadable", payload["error"])
+        self.assertFalse((home / "audit.db").exists())
 
 
 class SessionLeaseTests(unittest.TestCase):

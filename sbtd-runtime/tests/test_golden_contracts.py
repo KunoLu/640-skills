@@ -95,31 +95,53 @@ REQUIRED_CATALOG_FIELDS = {
 
 class CapabilityMatrixTests(unittest.TestCase):
     def test_completion_gate_requires_both_current_hosts(self) -> None:
-        # Scenario: rc.2 两个固定宿主均须有本轮真实调用证据
+        # Scenario: rc.3 两个固定宿主均须有本轮真实调用证据
         gate = MATRIX["completion_gate"]
         pins = [
             f"{pin['host_kind']}@{pin['host_version']}"
             for pin in MATRIX["acceptance_pins"]
         ]
-        self.assertEqual(gate["hosts"], ["codex@0.171.0", "omp@19.1.0"])
+        self.assertEqual(gate["hosts"], ["codex@0.177.4", "omp@19.6.1"])
         self.assertEqual(gate["hosts"], pins)
         self.assertEqual(gate["evidence"], "real-smoke")
         self.assertIs(gate["parser_fixture_counts"], False)
         self.assertEqual(gate["event"], "skill-or-tool-call")
         self.assertEqual(gate["minimum_passing_hosts"], 2)
         self.assertEqual(gate["minimum_passing_hosts"], len(gate["hosts"]))
-        self.assertEqual(gate["both_unsupported"], "rc2-fail-return-to-user")
+        self.assertEqual(gate["both_unsupported"], "rc3-fail-return-to-user")
         self.assertIs(gate["release_when_both_unsupported"], False)
+
+    def test_current_smoke_and_history_are_separate(self) -> None:
+        self.assertEqual(MATRIX["smoke_status"], "pass")
+        for kind, banner, historical_banners in (
+            ("codex", "codex-cli 0.177.4", [
+                "codex-cli 0.171.0", "codex-cli 0.167.1", "codex-cli 0.163.0",
+            ]),
+            ("omp", "omp/19.6.1", [
+                "omp/19.1.0", "omp/18.19.0", "omp/18.18.8", "omp/18.11.1",
+            ]),
+        ):
+            with self.subTest(host=kind):
+                current = MATRIX["smoke"][kind]
+                self.assertEqual(current["host_version"], banner)
+                self.assertEqual(current["status"], "pass")
+                self.assertEqual(current["smoked_at"], "2026-12-15")
+                history = MATRIX["smoke_history"][kind]
+                self.assertEqual([entry["host_version"] for entry in history], historical_banners)
+                self.assertEqual(history[0]["smoked_at"], "2026-11-23")
+                self.assertEqual(history[0]["status"], "pass")
 
     def test_gate_replacement_unpins_historical_versions(self) -> None:
         # Scenario: 换针后旧门禁版本不再参与当前验收
         for host, version, expected in (
-            ("codex", "0.171.0", "pinned"),
-            ("omp", "19.1.0", "pinned"),
+            ("codex", "0.177.4", "pinned"),
+            ("omp", "19.6.1", "pinned"),
+            ("codex", "0.171.0", "unsupported"),
+            ("omp", "19.1.0", "unsupported"),
             ("codex", "0.167.1", "unsupported"),
             ("omp", "18.19.0", "unsupported"),
-            ("codex", "0.173.0-alpha.4", "unsupported"),
-            ("omp", "19.1.0-rc.1", "unsupported"),
+            ("codex", "0.177.4-rc.1", "unsupported"),
+            ("omp", "19.6.1-rc.1", "unsupported"),
             ("codex", "unknown", "unsupported"),
             ("omp", "unknown", "unsupported"),
             ("codex", "0.163.0", "unsupported"),
@@ -306,8 +328,8 @@ class GoldenContractTests(unittest.TestCase):
 
     def test_unsupported_host_does_not_unsupport_the_metric(self) -> None:
         self.assertEqual(self.result["capability"]["codex@0.164.0"], "unsupported")
-        self.assertEqual(self.result["capability"]["codex@0.171.0"], "pinned")
-        self.assertEqual(self.result["capability"]["omp@19.1.0"], "pinned")
+        self.assertEqual(self.result["capability"]["codex@0.177.4"], "pinned")
+        self.assertEqual(self.result["capability"]["omp@19.6.1"], "pinned")
         self.assertEqual(self.metric("components.invocations")["support"], "supported")
         self.assertEqual(host_capability(MATRIX, "codex", "0.999.0"), "unsupported")
 
@@ -588,11 +610,24 @@ class OpenApiDraftTests(unittest.TestCase):
         import yaml
 
         cls.doc = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
-        manifest = load_json(ROOT / "contracts" / "panel-manifest.json")
+        cls.manifest = load_json(ROOT / "contracts" / "panel-manifest.json")
         cls.panel_order = [
             panel["panel_id"]
-            for panel in sorted(manifest["panels"], key=lambda panel: panel["order"])
+            for panel in sorted(cls.manifest["panels"], key=lambda panel: panel["order"])
         ]
+
+    def test_top_level_contracts_share_candidate_release(self) -> None:
+        info = self.doc["info"]
+        for contract, release in (
+            ("capability-matrix.json", MATRIX["release"]),
+            ("openapi.yaml", info["x-sbtd-release"]),
+            ("metrics-catalog.json", CATALOG["release"]),
+            ("panel-manifest.json", self.manifest["release"]),
+        ):
+            with self.subTest(contract=contract):
+                self.assertEqual(release, "v2.3.0-rc.3")
+        self.assertTrue(info["summary"].startswith("Contract for v2.3.0-rc.3."))
+        self.assertEqual(info["version"], "1.0.0")
 
     def parameter_names(self, operation: dict) -> set[str]:
         names = set()
@@ -1423,9 +1458,9 @@ class OpenApiDraftTests(unittest.TestCase):
                 with self.subTest(path=path, method=method):
                     self.assertEqual(operation["x-sbtd-release"], "v2.1.0")
                     self.assertIs(operation["x-sbtd-rc1-blocking"], False)
-        self.assertEqual(self.doc["info"]["x-sbtd-release"], "v2.1.0")
         refresh = self.doc["paths"]["/api/v1/collection/refresh"]["post"]
         self.assertNotIn("x-sbtd-release", refresh)
+        self.assertNotIn("x-sbtd-rc1-blocking", refresh)
 
     def test_download_export_csv_columns_match_serializer(self) -> None:
         import csv_export

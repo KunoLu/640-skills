@@ -1,5 +1,7 @@
 # Shared tasks
 
+当前核验：[v2.3.0-rc.3-pin-upgrade](v2.3.0-rc.3-pin-upgrade/task.md) — `checking`（以任务卡为准）。
+
 <!-- sbtd-task-index:start -->
 - [P3-03](P3-03/task.md)
 - [dashboard-polish-2026-10](dashboard-polish-2026-10/task.md)
@@ -109,6 +111,7 @@
 - [v2.3.0-rc.2-home-integration](v2.3.0-rc.2-home-integration/task.md)
 - [v2.3.0-rc.2-home-skill-core](v2.3.0-rc.2-home-skill-core/task.md)
 - [v2.3.0-rc.2-release-acceptance](v2.3.0-rc.2-release-acceptance/task.md)
+- [v2.3.0-rc.3-pin-upgrade](v2.3.0-rc.3-pin-upgrade/task.md)
 - [v2.3.0-rc2-t26-defects](v2.3.0-rc2-t26-defects/task.md)
 - [windows-ci-acl-optimization](windows-ci-acl-optimization/task.md)
 - [windows-migration-fixes-2026-10](windows-migration-fixes-2026-10/task.md)

@@ -1,49 +1,55 @@
 {
   "schema_version": "1.0",
-  "release": "v2.1.0",
+  "release": "v2.3.0-rc.3",
   "acceptance_pins": [
     {
       "host_kind": "codex",
-      "host_version": "0.171.0"
+      "host_version": "0.177.4"
     },
     {
       "host_kind": "omp",
-      "host_version": "19.1.0"
+      "host_version": "19.6.1"
     }
   ],
   "other_versions": "unsupported",
   "rule": "A host version that is not pinned is unsupported for that host only. It does not mark another host or a metric category unsupported.",
-  "pass_condition": "Both pinned hosts must collect a Skill or Tool call event in this release's real isolated Air smoke. A pinned version alone, parser fixture, historical smoke, failed, unsupported, unknown or pending result is not passing evidence.",
+  "pass_condition": "Both pinned hosts must collect a successful Skill or Tool call in current real isolated smoke, pass import and idempotent re-import, and replay the exact version as pinned. A pinned version alone, parser fixture, historical smoke, failed, unsupported, unknown or pending result is not passing evidence.",
   "completion_gate": {
-    "statement": "The v2.2.0-rc.2 PRD requires both pinned hosts to pass current real isolated Air smoke and all applicable acceptance checks. Any missing or failed required result blocks release. The earlier ADR 0001 section 6 one-host fallback remains historical and cannot release rc.2.",
+    "statement": "The v2.3.0-rc.3 PRD requires both pinned hosts to pass current real isolated smoke, the full adapter-to-capability chain and all applicable acceptance checks. Any missing or failed required result blocks release; if both hosts are unsupported, stop and report to the user. The earlier ADR 0001 section 6 one-host fallback remains historical and cannot release rc.3.",
     "hosts": [
-      "codex@0.171.0",
-      "omp@19.1.0"
+      "codex@0.177.4",
+      "omp@19.6.1"
     ],
     "evidence": "real-smoke",
     "parser_fixture_counts": false,
     "event": "skill-or-tool-call",
     "minimum_passing_hosts": 2,
-    "both_unsupported": "rc2-fail-return-to-user",
+    "both_unsupported": "rc3-fail-return-to-user",
     "release_when_both_unsupported": false
   },
   "smoke_status": "pass",
   "smoke": {
     "omp": {
       "status": "pass",
-      "host_version": "omp/19.1.0",
-      "smoked_at": "2026-11-23",
-      "evidence": "Air 本机隔离实测；2026-11-23T05:10:59Z–05:11:04Z，omp -p --mode json，显式模型 openai-codex/gpt-6-astra，仅 read 工具，approval-mode always-ask。独立 HOME、agent、session-dir、缓存与临时目录均在本任务 TEMP；用户通过官方登录，不复制凭据。进程 exit 0，真实 read probe.txt 成功。已结束会话 lease 返回 held=[]、unknown=[]；原适配器读取 13 行、跳过 9 行，产出并接受 2 条事件，conflict/rejected=0；重复导入 accepted=0、duplicate=2。此前无凭据的 exit 1 保留为失败，不计通过。详见 ai/tasks/v2.2.0-rc.2-baseline/task.md。"
+      "host_version": "omp/19.6.1",
+      "smoked_at": "2026-12-15",
+      "evidence": "本机 macOS 隔离实测，2026-12-15T01:53:19.237667Z 至 2026-12-15T01:53:25.290639Z，验证收尾 2026-12-15T01:54:54.010019Z。固定路径 omp 二进制（omp/19.6.1），0700 隔离环境，omp -p --mode json，显式模型 openai-codex/gpt-6.2-sol，仅 read，approval-mode always-ask。真实 read probe.txt 成功，进程与工具均 exit 0，stderr 0 行，探针项目零写入。两次零提示 RPC 租约探针用同一会话、共享 OMP_DAEMON_DIR 与自定义 --session-dir，实测 held → 适配器拒绝（exit 2、无 audit.db）→ 退出释放；未跳过租约守卫。纯冒烟 14 行，探针追加 4 行非调用记录。会话 JSONL SHA-256 875b99def7994aaf6e45afb3d4ac267a4d75f63573304c4b0782961e6d774e38；原生记录 SHA-256 9a0ef108bed4414a1707864090c32132d6c0053058ed4677d9ab1e8df4b6dee6。原生适配器 omp-session-jsonl-1 显式校验 --host-version，读取 18 行、跳过 14 行、产出并接受 2 条，duplicate/conflict/rejected=0；banner 与裸版本重导均 accepted=0、duplicate=2、conflict/rejected=0，矛盾版本 exit 2 且未建库。重放 tool:read 开始和成功结束（wall 10 ms），host_version=19.6.1；候选矩阵判新钉 pinned，旧钉、19.4.11、unknown、预发布与未规范化 banner 均 unsupported，不降级指标支持。详见 ai/tasks/v2.3.0-rc.3-pin-upgrade/task.md。"
     },
     "codex": {
       "status": "pass",
-      "host_version": "codex-cli 0.171.0",
-      "smoked_at": "2026-11-23",
-      "evidence": "Air 本机修复后实测；2026-11-23T08:40:23Z–08:40:38Z，显式模型 gpt-6-astra，独立 HOME/CODEX_HOME/cwd，read-only sandbox、approval_policy=never、ephemeral、ignore-user-config、ignore-rules，未设置 --trust。官方版本原文 codex-cli 0.171.0 传给适配器；7 行 JSONL 含真实 cat probe.txt 的 started/completed，工具与进程均 exit 0。修复后 CLI 首次读取 7 行、跳过 4 行、接受 2 条事件，重复导入 accepted=0、duplicate=2、conflict/rejected=0；回执与重放事件 host_version 为 0.171.0，实际能力判断为 pinned。原基础 smoke 未覆盖版本消费链的缺口按独审 F1 修复，旧库及旧证据不改写。本 smoke 不证明审批拒绝场景；脱敏原生片段、回执及实现哈希按 E1 单独交接，详见 ai/tasks/v2.2.0-rc.2-baseline/task.md。"
+      "host_version": "codex-cli 0.177.4",
+      "smoked_at": "2026-12-15",
+      "evidence": "本机 macOS 隔离实测，2026-12-15T01:42:46.087+00:00 至 2026-12-15T01:43:01.392+00:00，显式模型 gpt-6.2-sol，1 次 CLI 执行、1 个完成的模型回合、1 次 cat probe.txt。read-only sandbox，approval_policy=never，ephemeral，ignore-user-config，ignore-rules。进程和工具均 exit 0，脱敏 JSONL 7 行，SHA-256 a96f5f1438d0f40617f7803ccdc4e86721535e6f7933881bd00a8c31393a6ed0。原生适配器 codex-exec-jsonl-1 首导跳过 4 行、接受 2 条，重导新增 0 条、重复 2 条，两次 conflict/rejected 均为 0。重放 tool:command_execution 开始和成功结束，host_version=0.177.4。候选矩阵判新钉 pinned，旧钉、unknown 和预发布 unsupported。本条为 Codex 单宿主证据。详见 ai/tasks/v2.3.0-rc.3-pin-upgrade/task.md。"
     }
   },
   "smoke_history": {
     "omp": [
+      {
+        "status": "pass",
+        "host_version": "omp/19.1.0",
+        "smoked_at": "2026-11-23",
+        "evidence": "Air 本机隔离实测；2026-11-23T05:10:59Z–05:11:04Z，omp -p --mode json，显式模型 openai-codex/gpt-6-astra，仅 read 工具，approval-mode always-ask。独立 HOME、agent、session-dir、缓存与临时目录均在本任务 TEMP；用户通过官方登录，不复制凭据。进程 exit 0，真实 read probe.txt 成功。已结束会话 lease 返回 held=[]、unknown=[]；原适配器读取 13 行、跳过 9 行，产出并接受 2 条事件，conflict/rejected=0；重复导入 accepted=0、duplicate=2。此前无凭据的 exit 1 保留为失败，不计通过。详见 ai/tasks/v2.2.0-rc.2-baseline/task.md。"
+      },
       {
         "status": "pass",
         "host_version": "omp/18.19.0",
@@ -66,6 +72,12 @@
     "codex": [
       {
         "status": "pass",
+        "host_version": "codex-cli 0.171.0",
+        "smoked_at": "2026-11-23",
+        "evidence": "Air 本机修复后实测；2026-11-23T08:40:23Z–08:40:38Z，显式模型 gpt-6-astra，独立 HOME/CODEX_HOME/cwd，read-only sandbox、approval_policy=never、ephemeral、ignore-user-config、ignore-rules，未设置 --trust。官方版本原文 codex-cli 0.171.0 传给适配器；7 行 JSONL 含真实 cat probe.txt 的 started/completed，工具与进程均 exit 0。修复后 CLI 首次读取 7 行、跳过 4 行、接受 2 条事件，重复导入 accepted=0、duplicate=2、conflict/rejected=0；回执与重放事件 host_version 为 0.171.0，实际能力判断为 pinned。原基础 smoke 未覆盖版本消费链的缺口按独审 F1 修复，旧库及旧证据不改写。本 smoke 不证明审批拒绝场景；脱敏原生片段、回执及实现哈希按 E1 单独交接，详见 ai/tasks/v2.2.0-rc.2-baseline/task.md。"
+      },
+      {
+        "status": "pass",
         "host_version": "codex-cli 0.167.1",
         "smoked_at": "2026-11-11",
         "evidence": "云主机实测；CodeX bot，开始 14:36:15 +08:00，main 80f1426 只读副本，codex exec --json --sandbox read-only 执行 echo sbtd-r12b-smoke。JSONL 7 行：thread.started、turn.started、item.completed(agent_message)、item.started(command_execution)、item.completed(command_execution, exit_code=0, status=completed)、item.completed(agent_message done)、turn.completed；一次真实工具调用。回执 source_id=codex-exec，host_version=codex-cli 0.167.1，parser_version=codex-exec-jsonl-1，records_read=7，records_skipped=4，events_emitted=2，accepted=2，duplicate=0，conflict=0，rejected=0，dropped=[]。重放 invocation.started + invocation.finished，tool:command_execution（kind tool）。运行完成；进程退出码未单独记录，未知；全局默认模型名未出现在 JSONL，未知，1 turn。详见 ai/tasks/v2.1.0-rc.5-host-gate-codex-0167-omp-18188/task.md。"
@@ -78,5 +90,5 @@
       }
     ]
   },
-  "smoke_note": "依据已确认的 v2.2.0-rc.2 PRD，将当前验收 pin 更新为 codex@0.171.0 + omp@19.1.0，要求两宿主均有本轮 Air 隔离真实调用证据。2026-11-23 两宿主基础调用与原适配器入库／重复导入通过；这不代表任务 3 的完整审批、MCP、失败与中断矩阵已通过，也不代表 rc.2 已发布。旧云端 smoke 原样保留于 smoke_history，不参与当前通过判定；旧 R1 至少一个宿主通过的兜底不适用于 rc.2。当前 capability 仍只按精确 pin 分类，pinned 不等于验收 pass。"
+  "smoke_note": "v2.3.0-rc.3 当前门禁为 codex@0.177.4 + omp@19.6.1。2026-12-15 两宿主均通过基础只读隔离真实冒烟与原生导入、重导、重放和版本消费链；不宣称覆盖审批拒绝、MCP、失败或中断全矩阵，也不代表 v2.3.0-rc.3 已发布。旧 smoke 原样保留于 smoke_history，不参与当前通过判定；旧 R1 单宿主兜底不适用。能力只按精确 pin 分类；pinned 不等于验收 pass。"
 }

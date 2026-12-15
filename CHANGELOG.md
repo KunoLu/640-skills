@@ -6,6 +6,14 @@ English · [简体中文](CHANGELOG.zh.md)
 
 The Chinese and English changelogs are kept consistent version by version and entry by entry, differing only in language; version numbers, dates, links, commit SHAs, and code identifiers stay identical. Unreleased content is maintained in sync in both files, and historical facts are not rewritten through translation.
 
+## v2.3.0-rc.3 (Unreleased)
+
+### Changed
+
+- Set the runtime acceptance gate to require both `codex@0.177.4` and `omp@19.6.1`. Both passed isolated read-only smoke and version replay; approval denial, MCP, failure, and interruption are outside that evidence. Prior smoke records remain in history.
+- Accept `--host-version` in the OMP import CLI. Verify the requested version against the session before opening the event store; imports without the flag retain their previous behavior.
+- Align the four top-level runtime contracts with `v2.3.0-rc.3` and rebuild the Dashboard for panel manifest `1.1.1`. Event and API schemas and the export operation release marker are unchanged.
+
 ## v2.3.0-rc.2 (Unreleased)
 
 This candidate adds Antigravity onboarding, five-host global rules, and the manual Home Repo Skill. It does not change runtime acceptance pins or automatically update existing hosts. Claude Code and Kimi Code passed CI contracts and remain `pending-real-host-smoke`. See the [candidate acceptance record](ai/tasks/v2.3.0-rc.2-release-acceptance/task.md) for verified host boundaries.

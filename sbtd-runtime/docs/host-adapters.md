@@ -20,9 +20,9 @@ schema 约束：最多 8 个键，值只能是 string（≤256）、number、boo
 
 所有丢弃都进入回执的 `dropped` 清单（键名 + 原因）。
 
-## omp 适配器（当前门禁 omp@19.1.0；旧版本保留为历史实测）
+## omp 适配器（当前门禁 omp@19.6.1；旧版本保留为历史实测）
 
-来源：omp 会话 JSONL，适配器只读显式给出的路径，不改会话文件、不扫描 HOME。真实字段形状来自历史会话；19.1.0 于 2026-11-23 完成 Air 隔离基础调用与入库／重复导入实测，适配器逻辑不变。映射（parser_version `omp-session-jsonl-1`）：
+来源：omp 会话 JSONL，适配器只读显式给出的路径，不改会话文件、不扫描 HOME。`19.6.1` 于 2026-12-15 完成基础只读隔离冒烟与版本消费链验证。映射（parser_version `omp-session-jsonl-1`）：
 
 - assistant 消息的 `toolCall` 项 → `invocation.started`（component `tool:<name>`，occurred_at 取记录时间戳）。
 - `read` 且 `arguments.path` 为 `skill://<名>` → 额外产出 `skill.loaded`（component `skill:<名>`；只陈述宿主读入了 skill 资源，不陈述执行通过）。该 read 调用本身仍记 invocation 对。
@@ -48,15 +48,23 @@ schema 约束：最多 8 个键，值只能是 string（≤256）、number、boo
 用法：
 
 ```bash
-python3 sbtd-runtime/omp_adapter.py <session.jsonl> \
+python3 -B sbtd-runtime/omp_adapter.py "$SESSION_JSONL" \
   --runtime-home "$SBTD_RUNTIME_HOME" \
-  --installation-id <opaque-id> --device-id <opaque-id> --confirmed
-  # 可选：--no-lease-check 显式跳过 lease 守卫
+  --installation-id "$INSTALLATION_ID" --device-id "$DEVICE_ID" \
+  --host-version 'omp/19.6.1' --confirmed
 ```
+
+`--host-version` 可传同一固定二进制的 `omp --version` 原文或裸版本 `19.6.1`。租约守卫先运行；随后在建库前核验会话版本。版本缺失、无效、矛盾或事件早于版本来源时，返回 exit 2 和 JSON error，不写入。省略参数保留历史导入行为；不因缺版本而推定为当前钉。
 
 重复 ingest 同一文件：靠 `(source_id, source_event_id)` 去重只确认，不重复计数。
 
-### omp@19.1.0 当前基础 smoke（pass，2026-11-23）
+### omp@19.6.1 当前基础 smoke（pass，2026-12-15）
+
+固定路径 omp 二进制（omp/19.6.1）在独立 HOME、agent、daemon、session-dir 和观察库中成功 `read probe.txt`。一次性 `-p` 未观测到共享 daemon 持有；另用同一会话的零提示 RPC 验证自定义 `--session-dir` 下持有、适配器拒读且不建库、退出释放。同一 `OMP_DAEMON_DIR` 与 profile 环境下，租约命令无需再传 `--session-dir`；冒烟未跳过守卫。
+
+带 RPC 元数据的 18 行会话由原生 CLI 读取、跳过 14 行、接受 2 条。banner 与裸版本重复导入均为 accepted=0、duplicate=2、conflict/rejected=0，重放 `tool:read` 成功且版本为 `19.6.1`，候选矩阵判 pinned。矛盾版本拒绝且不建库。完整范围见[任务记录](../../ai/tasks/v2.3.0-rc.3-pin-upgrade/task.md)。
+
+### omp@19.1.0 历史 smoke（pass，2026-11-23）
 
 Air 本机，独立 HOME、PI_CODING_AGENT_DIR、session-dir、缓存、临时目录与受控测试项目均位于本任务 TEMP。用户通过官方登录取得隔离认证，不复制主会话凭据；原 Astra 实现会话未变。
 
@@ -72,7 +80,7 @@ Air 本机，独立 HOME、PI_CODING_AGENT_DIR、session-dir、缓存、临时�
 
 `omp_adapter.py`（main `a70f270`）回执：records_read=12，records_skipped=8，events_emitted=2，accepted=2，duplicate=0，conflict=0，rejected=0，dropped=[]；重复导入 accepted=0、duplicate=2。
 
-当时旧矩阵把 18.19.0 判为 unsupported、18.18.8 判为 pinned；rc.1 换针后两者分类反转，不改变实测事实。rc.2 当前 pin 为 19.1.0，这两版均为历史。
+当时旧矩阵把 18.19.0 判为 unsupported、18.18.8 判为 pinned；rc.1 换针后两者分类反转，不改变实测事实。rc.2 使用 19.1.0，这两版均为历史。
 
 ### omp@18.18.8 历史 smoke（pass，2026-11-11）
 
@@ -82,55 +90,55 @@ Air 本机，独立 HOME、PI_CODING_AGENT_DIR、session-dir、缓存、临时�
 
 来源：**云主机实测**。`omp -p` 强制 read，12 行会话；回执 records_read=12、records_skipped=8、events_emitted=2、accepted=2、duplicate/conflict/rejected=0、dropped=[]。重放 `tool:read` 的 started/finished，succeeded、duration_ms=27（wall）；重复导入 accepted=0、duplicate=2，重放仍为 2 条。原始字段片段及回执见 `ai/tasks/v2.1.0-rc.1-r1.2b-host-adapters/task.md`，矩阵保留于 `smoke_history.omp`；历史 pass 不等于当前 pinned。
 
-## codex 适配器（当前门禁 codex@0.171.0）
+## codex 适配器（当前门禁 codex@0.177.4）
 
 来源：`codex exec --json` 的 JSONL（stdin 实时管道或保存的捕获文件）。该流无时间戳，occurred_at 一律为 null（PRD §8.4.8 进入“时间不可定位”集合），recorded_at 为入库时间。流内也没有宿主版本，调用方用 `--host-version` 传入 `codex --version` 的输出。映射（parser_version `codex-exec-jsonl-1`）：
 
-`codex --version` 的原文（例如 `codex-cli 0.171.0`）仍可直接传给 `--host-version`。Codex 解析入口只去掉外围空白和官方 `codex-cli ` 标识，事件与回执统一得到 `0.171.0`；裸版本输入保持不变，预发布后缀不丢弃。能力比较器继续精确匹配，不通过别名或默认当前版本放行旧版、unknown、alpha、beta 或 RC。
+`codex --version` 的原文（例如 `codex-cli 0.177.4`）仍可直接传给 `--host-version`。Codex 解析入口只去掉外围空白和官方 `codex-cli ` 标识，事件与回执统一得到 `0.177.4`；裸版本输入保持不变，预发布后缀不丢弃。能力比较器继续精确匹配，不通过别名或默认当前版本放行旧版、unknown、alpha、beta 或 RC。
 
 parser_version 仍表示 `codex-exec-jsonl-1` 的 JSONL 映射格式；具体实现另以 Git SHA 和适配器文件 SHA-256 识别。旧库中已经保存的 raw-version 事件不自动改写；用修复后的规范化结果重导入相同 source_event_id，可能按既有规则报告 conflict 并保留旧事件。需要重算旧捕获时显式选择新观察库，不覆盖原库或删除失败证据。
 
 - `item.started` / `item.completed`，item.type ∈ {command_execution, web_search, collab_tool_call, file_change} → component kind `tool`；`mcp_tool_call` → kind `mcp`、component_id `mcp:<server>.<tool>`。
 - status：completed→succeeded、failed→failed、declined→declined。exit_code 作为扩展标量保留。
-- `thread.started` 提供 session_id；`item.updated`、`turn.*`、`error`、未知 item 类型跳过并计数。
+- `thread.started` 提供 session_id；`item.updated`、`turn.*`、`error`、`agent_message`（包括 `commentary` 与 `final_answer`）以及未知 item 类型跳过并计数。
+- #66223 的 `collab_tool_call` / `spawn_agent` 始末按同一 item.id 配对。完成只表示派生动作完成，不表示子代理任务完成；子线程 ID、提示和结果不入库。
 - `item.completed` 没有对应 `item.started`（orphan）时 `state.previous=null`，不伪造 `running`。
 - 命令、输出、参数不进事件。CLI 在 `installation_id`／`device_id` 为空时以 exit 2 + JSON error 拒绝。
 
-默认单元测试不安装或运行 codex。0.171.0 已于 2026-11-23 完成 Air 隔离基础调用与入库／重复导入实测；0.167.1 云主机证据保留在下方历史节，不用于当前通过判定。
+默认单元测试不安装或运行 codex。`0.177.4` 于 2026-12-15 通过基础只读隔离冒烟和版本消费链；`0.171.0` 与 `0.167.1` 的历史证据不用于当前通过判定。
 
 ## capability matrix 与 smoke 状态
 
-`contracts/capability-matrix.json` 当前门禁针为 `codex@0.171.0` + `omp@19.1.0`，其他版本 unsupported。`pinned` 只表示版本匹配，不是验收通过。rc.2 要求两个宿主均有本轮 Air 隔离真实调用证据，并完成所有适用验收；旧 R1 至少一个宿主通过的兜底仅作历史。`failed`、`unsupported`、`unknown`、`pending` 均不得当作 PASS。
+`contracts/capability-matrix.json` 当前门禁针为 `codex@0.177.4` + `omp@19.6.1`，其他版本 unsupported。`pinned` 只表示版本匹配，不是验收通过。rc.3 要求两个宿主均有本轮隔离真实调用与版本消费链证据，并通过全部适用验收；旧 R1 单宿主兜底仅作历史。`failed`、`unsupported`、`unknown`、`pending` 均不得当作 PASS。
 
-`smoke` 记录当前基础冒烟，`smoke_history` 按宿主以数组保留旧证据。基础 smoke pass 不代表整版发布就绪；任务 3 的权限／审批、MCP、失败和中断矩阵须另行验收。旧版本、旧主机和 parser fixture 不能替代本轮证据。
+`smoke` 记录当前基础冒烟，`smoke_history` 按宿主原样保留旧证据。基础 smoke pass 不代表整版发布就绪，也不证明权限／审批、MCP、失败和中断全矩阵。旧版本、旧主机和 parser fixture 不能替代本轮证据。
 
 ## 当前固定版本的隔离 smoke
 
-开始前核对 `omp --version` 为 `omp/19.1.0`、`codex --version` 为 `codex-cli 0.171.0`、Bun 满足 `>=1.4.4`；不符或未知则阻断，不跟随 latest。只在获准的临时根内准备 HOME、agent、CODEX_HOME、session-dir、缓存和受控测试项目。账号只通过单独获准的官方登录流程使用，不复制 auth.json／agent.db，不更换原实现会话模型。
+先固定真实 `REAL_HOME`，用 `$OMP_BIN`、`$CODEX_BIN` 指向固定二进制。以同一二进制核对 `--version`：`omp/19.6.1`、`codex-cli 0.177.4`；Bun 须满足 `>=1.4.4`。版本不符或未知则阻断，不跟随 latest。账号只通过单独获准的官方登录流程使用，不复制 auth.json／agent.db。
 
-本轮 `$SMOKE_ROOT` 位于用户指定的 `$HOME/TEMP/`。以下命令要求其子目录与仅含 `sbtd-rc2-task1-isolated-smoke` 的 `probe.txt` 已准备好；登录须先获授权。它们是临时测试进程，不是新的实现主会话。
+以下命令分别在各宿主独立的 `$SMOKE_ROOT` 下运行。先在 `$REAL_HOME/TEMP/` 中创建权限 `0700` 的根，并准备独立 HOME、agent、CODEX_HOME、daemon、session-dir、XDG、缓存、runtime home 和受控项目。`probe.txt` 仅含 `sbtd-v2.3.0-rc3-t30-isolated-smoke`。`$SMOKE_PATH` 只包含固定二进制所需目录与系统工具，不继承外层宿主或 Orca 的认证和配置变量。
 
 ```bash
-HOME="$SMOKE_ROOT/isolated/codex-user-home" \
-CODEX_HOME="$SMOKE_ROOT/isolated/codex-home" \
-TMPDIR="$SMOKE_ROOT/tmp" TMP="$SMOKE_ROOT/tmp" TEMP="$SMOKE_ROOT/tmp" \
-XDG_CACHE_HOME="$SMOKE_ROOT/cache" \
-codex exec --json --ephemeral --ignore-user-config --ignore-rules \
-  --sandbox read-only -c 'approval_policy="never"' --model gpt-6-astra \
+env -i PATH="$SMOKE_PATH" HOME="$SMOKE_ROOT/isolated/codex-user-home" \
+  CODEX_HOME="$SMOKE_ROOT/isolated/codex-home" \
+  TMPDIR="$SMOKE_ROOT/tmp" TMP="$SMOKE_ROOT/tmp" TEMP="$SMOKE_ROOT/tmp" \
+  XDG_CONFIG_HOME="$SMOKE_ROOT/config" XDG_CACHE_HOME="$SMOKE_ROOT/cache" \
+  "$CODEX_BIN" exec --json --ephemeral --ignore-user-config --ignore-rules \
+  --sandbox read-only -c 'approval_policy="never"' --model gpt-6.2-sol \
   --cd "$SMOKE_ROOT/isolated/probe-project" --skip-git-repo-check \
-  'Use the shell tool exactly once to run: cat probe.txt . Do not write files or use network tools.'
+  'Use the shell tool exactly once to run cat probe.txt. Do not write files or use network tools.'
 ```
 
 `--skip-git-repo-check` 只用于本轮自行建立的受控测试目录，不添加信任；不得使用 `--trust`。`approval_policy=never` 不证明真实审批允许／拒绝。OMP 对应调用在该受控目录内执行：
 
 ```bash
-env -u OMP_PROFILE -u PI_PROFILE -u PI_CONFIG_DIR -u PI_SESSION_ID \
-  -u ORCA_TERMINAL_HANDLE \
-  HOME="$SMOKE_ROOT/isolated/omp-home" \
+env -i PATH="$SMOKE_PATH" HOME="$SMOKE_ROOT/isolated/omp-home" \
   PI_CODING_AGENT_DIR="$SMOKE_ROOT/isolated/omp-agent" \
+  OMP_DAEMON_DIR="$SMOKE_ROOT/isolated/omp-daemon" \
   TMPDIR="$SMOKE_ROOT/tmp" TMP="$SMOKE_ROOT/tmp" TEMP="$SMOKE_ROOT/tmp" \
-  XDG_CACHE_HOME="$SMOKE_ROOT/cache" \
-  omp -p --mode json --model openai-codex/gpt-6-astra --tools read \
+  XDG_CONFIG_HOME="$SMOKE_ROOT/config" XDG_CACHE_HOME="$SMOKE_ROOT/cache" \
+  "$OMP_BIN" -p --mode json --model openai-codex/gpt-6.2-sol --tools read \
   --no-extensions --no-skills --no-rules --no-context-files --no-lsp \
   --no-title --no-judge --no-spotlight --offline \
   --session-dir "$SMOKE_ROOT/isolated/omp-sessions" \
@@ -138,11 +146,15 @@ env -u OMP_PROFILE -u PI_PROFILE -u PI_CONFIG_DIR -u PI_SESSION_ID \
   'Use the read tool exactly once on probe.txt. Do not write files or use network tools.'
 ```
 
-分别捕获 stdout、stderr、起止时间与进程退出码，再执行适配器；不要用管道末端成功冒充宿主成功。OMP 仅消费该测试进程已结束、lease 未占用的会话文件，不读取原实现主会话活动日志。观察库使用隔离的 `SBTD_RUNTIME_HOME`，按[使用说明](install-and-use.md#可选启用与项目授权)显式启用 metadata 观察。
+分别捕获 stdout、stderr、起止时间与进程退出码，再执行适配器；不要用管道末端成功冒充宿主成功。OMP 仅消费测试进程已结束、lease 未占用的会话文件。运行 OMP 适配器时保留该隔离 daemon、agent 与 profile 环境，确保 `PATH` 中的 `omp` 为同一固定二进制；不读活动会话，也不传 `--no-lease-check`。观察库使用隔离的 `SBTD_RUNTIME_HOME`，按[使用说明](install-and-use.md#可选启用与项目授权)显式启用 metadata 观察。
 
-通过判定：固定版本匹配、宿主进程 exit 0、实际 Skill／Tool 调用成功、适配器接受对应事件，重复导入不新增事件，重放可见预期 component。任一关键项未知或失败均不通过；失败证据保留，不能把更新矩阵本身当作验证。验收结束保留必要证据，临时目录与认证存储按已确认清理清单处理，不删除其他目录。
+两端都显式将固定二进制的版本原文传给适配器 `--host-version`。通过判定：宿主与工具均 exit 0，首导接受预期事件，同一捕获重导 accepted=0、duplicate=首导 accepted、conflict/rejected=0。重放须携带预期 component 与规范版本，实际消费者须判新钉 pinned、旧钉与未知及预发布 unsupported。任一关键项未知或失败均不通过；失败证据保留，更新矩阵本身不是验证。临时目录与认证存储只按已确认清理清单处理。
 
-### codex@0.171.0 当前基础 smoke（pass，2026-11-23）
+### codex@0.177.4 当前基础 smoke（pass，2026-12-15）
+
+固定二进制在隔离 `read-only` 配置下真实执行 `cat probe.txt`，进程与工具均 exit 0。脱敏流 7 行，原生 CLI 跳过 4 行并接受 2 条；两种 `agent_message.phase` 不产生观察事件。重导 accepted=0、duplicate=2、conflict/rejected=0，重放 `tool:command_execution` 始末与 `0.177.4`，候选矩阵判 pinned。实测没有派生子代理，#66223 单独用公开格式夹具回归。证据与范围见[任务记录](../../ai/tasks/v2.3.0-rc.3-pin-upgrade/task.md)。
+
+### codex@0.171.0 历史 smoke（pass，2026-11-23）
 
 Air 本机原基础 smoke 于 2026-11-23T04:50:56Z–04:51:09Z 完成，但当时未覆盖官方版本原文到能力消费者的完整链路；独立复核 F1 指出该缺口。修复后于 2026-11-23T08:40:23Z–08:40:38Z 重新执行隔离 Codex 调用，显式模型 `gpt-6-astra`，真实 `cat probe.txt` 与宿主进程均 exit 0。官方版本输出为 `codex-cli 0.171.0`；7 行捕获由修复后的原生 CLI 读取、跳过 4 行、产出并接受 2 条事件，回执与重放事件 host_version 均为 `0.171.0`，能力消费者得到 pinned。重复导入 accepted=0、duplicate=2、conflict/rejected=0。旧库与旧报告保留；可交付的脱敏原生片段、退出码、回执、重放与哈希随[任务 1](../../ai/tasks/v2.2.0-rc.2-baseline/task.md)的 E1 证据单独交接，不以本地文件存在代替独审核验。
 
