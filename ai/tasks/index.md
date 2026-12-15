@@ -101,6 +101,7 @@
 - [v2.2.0-rc.3-graft-monitoring](v2.2.0-rc.3-graft-monitoring/task.md)
 - [v2.2.0-rc.3-graft-removal](v2.2.0-rc.3-graft-removal/task.md)
 - [v2.2.0-rc.3-host-baseline](v2.2.0-rc.3-host-baseline/task.md)
+- [v2.3.0-ga-release](v2.3.0-ga-release/task.md)
 - [v2.3.0-rc.1-agents-skills-slim](v2.3.0-rc.1-agents-skills-slim/task.md)
 - [v2.3.0-rc.1-external-sync-retirement](v2.3.0-rc.1-external-sync-retirement/task.md)
 - [v2.3.0-rc.1-omp-19-4-11-compat](v2.3.0-rc.1-omp-19-4-11-compat/task.md)

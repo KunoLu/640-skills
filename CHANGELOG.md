@@ -6,9 +6,26 @@ English · [简体中文](CHANGELOG.zh.md)
 
 The Chinese and English changelogs are kept consistent version by version and entry by entry, differing only in language; version numbers, dates, links, commit SHAs, and code identifiers stay identical. Unreleased content is maintained in sync in both files, and historical facts are not rewritten through translation.
 
-## v2.3.0-rc.3 (Unreleased)
+## v2.3.0 (Unreleased)
 
-This candidate updates the two runtime acceptance pins and records multi-repository acceptance evidence. Claude Code and Kimi Code remain `pending-real-host-smoke` after passing CI contracts. Under D4-A, `sbtd-plugins` migration is separate and does not block `640-skills` GA. See the [candidate acceptance record](ai/tasks/v2.3.0-rc.3-stress-and-downstream/task.md) for host boundaries and release gates.
+### Changed
+
+- Promote [v2.3.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.3.0-rc.3) to stable and point the installation guides at `v2.3.0`. Relative to rc.3, only release documentation changes; the installer, runtime, and runtime contract release markers are unchanged. The runtime contract release remains `v2.3.0-rc.3`.
+- **Upgrading from v2.2.0:** the 15 retained external Skills are pinned to the `2026-12-11` baseline. The catalog contains 15 bundled and 15 external Skills, of which 9 bundled and 6 external (15 total) can route automatically. [Preview managed retirement](sbtd-workflow-onboard/REFERENCE.md#retired-skills) for `ui-ux-pro-max`, `ponytail`, `ponytail-review`, `ponytail-debt`, and the exact 14 `caveman`/`cavecrew` directories. `cleanup-legacy` removes only verified copies after explicit confirmation and private backup; the matching receipt enables rollback. `ponytail-audit` and `rtk` stay.
+- Antigravity App and the `agy` CLI are first-class Onboard targets. D6-A adds safe global rules placement for five hosts. Home Repo is manual-only: OMP `/skill:home <args>`, Codex `$home`, and Antigravity `/home`.
+- Runtime acceptance pins are `codex@0.177.4` and `omp@19.6.1`. OMP `19.6.1`, Codex `0.177.4`, and Antigravity CLI `agy 1.5.30` passed real-host checks within their recorded scope; no separate Antigravity App UI run. Claude Code and Kimi Code passed CI contracts and remain `pending-real-host-smoke`.
+
+### Fixed
+
+- Close the downstream tracking of [impeccable#1408](https://github.com/pbakaus/impeccable/issues/1408). The synced baseline includes upstream fixes for live-poll guidance, stale comments, and Svelte session reset scope. Upstream deliberately left the Windows `IMPECCABLE_DOWNLOAD_BASE` override unchanged; downloads remain checksum-verified.
+
+Under D4-A, adaptation and release of [KunoLu/sbtd-plugins](https://github.com/KunoLu/sbtd-plugins) proceed separately and do not block this GA. Source publication does not install, sync, upgrade, migrate, or clean up existing hosts. The rc.1–rc.3 sections below record cumulative changes.
+
+## v2.3.0-rc.3 (2026-12-15)
+
+This prerelease updated the two runtime acceptance pins and recorded multi-repository acceptance evidence. At publication, rc.3 was not marked Latest; `v2.2.0` remained the latest stable release. Claude Code and Kimi Code remained `pending-real-host-smoke` after passing CI contracts. Under D4-A, `sbtd-plugins` migration did not block `640-skills` GA. See the [candidate acceptance record](ai/tasks/v2.3.0-rc.3-stress-and-downstream/task.md) for host boundaries and release gates.
+
+The annotated tag object `ca337e76db0a4dbdc534fafb142bbacd22b4298c` points to `8dc83349cc8ec8004e6b9c6bbaf422d569e9570f`, which landed via [PR #249](https://github.com/KunoLu/640-skills/pull/249). Its [main push CI #49513899088](https://github.com/KunoLu/640-skills/actions/runs/49513899088) passed all 13/13 unaffected jobs. GitHub cancelled hosted [`macos-shards (1)` #152435419097](https://github.com/KunoLu/640-skills/actions/runs/49513899088/job/152435419097) after 15 minutes in the runner queue (`steps=0`), causing the dependent `macos-bash-installer` job to fail. On the same exact SHA, the isolated local macOS fallback ran `compileall`, `/bin/bash -n install.sh`, macOS shards 1 and 2, and `--verify-reports`; every step exited `0`, with 1,225 distinct tests and 0 failures.
 
 ### Added
 
@@ -21,9 +38,9 @@ This candidate updates the two runtime acceptance pins and records multi-reposit
 - Accept `--host-version` in the OMP import CLI. Verify the requested version against the session before opening the event store; imports without the flag retain their previous behavior.
 - Align the four top-level runtime contracts with `v2.3.0-rc.3` and rebuild the Dashboard for panel manifest `1.1.1`. Event and API schemas and the export operation release marker are unchanged.
 
-## v2.3.0-rc.2 (Unreleased)
+## v2.3.0-rc.2 (2026-12-15)
 
-This candidate adds Antigravity onboarding, five-host global rules, and the manual Home Repo Skill. It does not change runtime acceptance pins or automatically update existing hosts. Claude Code and Kimi Code passed CI contracts and remain `pending-real-host-smoke`. See the [candidate acceptance record](ai/tasks/v2.3.0-rc.2-release-acceptance/task.md) for verified host boundaries.
+This prerelease added Antigravity onboarding, five-host global rules, and the manual Home Repo Skill. It did not change runtime acceptance pins or automatically update existing hosts. Claude Code and Kimi Code passed CI contracts and remained `pending-real-host-smoke`. See the [candidate acceptance record](ai/tasks/v2.3.0-rc.2-release-acceptance/task.md) for verified host boundaries. The annotated tag object `b3cfd61cb0499be96d49b019a834b022401b3cd6` points to `b88ed3831ed199ff9fe1cf0cd495f92eb5e39e26`.
 
 ### Added
 
@@ -41,7 +58,9 @@ This candidate adds Antigravity onboarding, five-host global rules, and the manu
 - Hide nested Skill entries in deployed Onboard packages, restore normal entry names for standalone installs, and remove stale nested entries on approved upgrades.
 - Run the shell installer's bootstrap on macOS system Python 3.9. Accept `antigravity` as a read-only Home `launch` alias for `agy`. Document the verified Codex and OMP access boundaries. On `agy 1.5.30`, `--sandbox` blocks terminal reads and writes to unregistered external paths, not access through built-in file tools in default or `--mode auto` sessions.
 
-## v2.3.0-rc.1 (Unreleased)
+## v2.3.0-rc.1 (2026-12-12)
+
+The prerelease's annotated tag object `bb4a1f01c3ccf24f37a2e2292cd13daa3a70a09f` points to `cf80e3a3e6ff13d33606922b89577c8c794a78c9`.
 
 ### Changed
 

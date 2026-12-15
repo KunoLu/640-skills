@@ -1,0 +1,8 @@
+v2.3.0: Stable promotion of v2.3.0-rc.3 without runtime changes / v2.3.0-rc.3 晋升正式版，运行时不变
+
+See GitHub Release for full EN+ZH notes. / 完整双语说明见 GitHub Release。
+Commit: <FINAL_MAIN_40_CHAR_SHA>
+Exact-commit CI / 精确提交 CI: <FINAL_MAIN_PUSH_CI_RUN_URL>
+
+Candidate only. After merge and release approval, fill the final 40-character main SHA and matching successful main push CI run in the publication copy only. Do not edit this draft.
+仅为候选。合入并获发布批准后，仅在发布副本填入最终 main 的 40 位 SHA 及同 SHA 的成功 main push CI run，不回写本草稿。

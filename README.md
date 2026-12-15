@@ -16,9 +16,9 @@ SBTD connects **specifications, behavior, tests and domain language**. Your codi
 
 This repository is a **configuration and Skill source**, not a business application. Onboard supports Codex, Oh My Pi (OMP), Antigravity, Claude Code, and Kimi. Installer support does not prove that each host loads the files in the same way.
 
-> **Stable release: [v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0).** That tag ships 14 bundled and 19 required external Skills. See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md).
+> **Stable release: [v2.3.0](https://github.com/KunoLu/640-skills/releases/tag/v2.3.0).** The catalog has 15 bundled and 15 external Skills; 9 bundled and 6 external can route automatically (15 total). See the [English CHANGELOG](CHANGELOG.md) or [简体中文](CHANGELOG.zh.md).
 >
-> **Upgrading from v2.1.0?** v2.2.0 promotes [rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3) without changing its runtime. It removes Graft from the workflow, not from your machine. If a host still uses the old launcher, read [Graft retirement](#graft-retirement) before replacing Onboard. This release does not add an Antigravity CLI adapter.
+> **Upgrading from v2.2.0?** v2.3.0 promotes [rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.3.0-rc.3) without changing its runtime. Use an explicit [upgrade plan](#onboard-prompts) and separately [preview managed Skill retirement](sbtd-workflow-onboard/REFERENCE.md#retired-skills). Publication does not update or clean up existing installations.
 
 | [New installation](#install) | [Already installed](#onboard-prompts) | [Start a task](#task-prompts) |
 |---|---|---|
@@ -32,7 +32,7 @@ This repository is a **configuration and Skill source**, not a business applicat
 Paste this into your coding agent; replace the target agent if needed:
 
 ```text
-Install only sbtd-workflow-onboard from the KunoLu/640-skills v2.2.0 tag
+Install only sbtd-workflow-onboard from the KunoLu/640-skills v2.3.0 tag
 into my user-level global Skills directory for Codex, not this project.
 First resolve that revision and verify it exists; do not silently substitute main or a v1 package.
 Use the official skills CLI and copy the full directory. Show the resolved source and target.
@@ -42,14 +42,14 @@ Do not run init/reset, install other tools, or change AGENTS/MCP configuration y
 Prefer the terminal? With Node/npm available, use the [official Skills CLI](https://github.com/vercel-labs/skills):
 
 ```bash
-npx --yes skills@latest add 'KunoLu/640-skills#v2.2.0@sbtd-workflow-onboard' \
-  --global --agent codex --yes --copy
+npx --yes skills@latest add 'KunoLu/640-skills#v2.3.0' \
+  --skill sbtd-workflow-onboard --global --agent codex --yes --copy
 npx skills list --global --agent codex
 ```
 
-Use this command for a fresh installation. If Codex or OMP already uses a Graft launcher from an installed Skill, keep that copy and preview retirement from a separate v2.2.0 checkout.
+Use this command for a fresh installation after the tag is published. If Codex or OMP still relies on a Graft launcher from an installed Skill, keep that copy and follow [Graft retirement](#graft-retirement) before replacing it.
 
-`skills@latest` selects the CLI version, **not a Skill release**. An unpinned repository source reads the default branch, not the latest tag. Pinning syntax is `'KunoLu/640-skills#<reviewed-ref>@sbtd-workflow-onboard'`: replace `<reviewed-ref>` with an existing v2 tag or reviewed commit, and follow that revision's documentation. **Do not combine a historical v1 package with the v2 setup prompts below**: its initialization may install or invoke the retired Trellis/GitNexus workflow. For v1 data, use the migration prompt below instead of init/reset.
+`skills@latest` selects the CLI version, **not a Skill release**. An unpinned repository source reads the default branch, not the latest tag. Pin the source with `'KunoLu/640-skills#<reviewed-ref>'` and select `--skill sbtd-workflow-onboard`. Use an existing v2 tag or reviewed commit, and follow that revision's documentation. **Do not combine a historical v1 package with the v2 setup prompts below**: its initialization may install or invoke the retired Trellis/GitNexus workflow. For v1 data, use the migration prompt below instead of init/reset.
 
 **Bootstrap is not setup.** It copies the self-contained Onboard package; it does not execute `onboard.py`, install the remaining Skills or Python dependencies, configure MCP, or initialize projects. Find the actual installed directory rather than assuming a HOME path. For OMP or another host, confirm its supported Skills CLI agent identifier and discovery path instead of assuming Onboard's platform name is the same identifier.
 
@@ -76,7 +76,7 @@ python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.t
 
 > **Check the write scope.** Start or initialize the selected host before `init` or `reset`. Onboard requires its existing native configuration directory even if the CLI works. Antigravity App-only qualifies with `~/.gemini/config/`; its default Skills destination is `~/.gemini/config/skills/`. Onboard does not install `agy` through npm or write its MCP settings. Use project-only setup to avoid global writes.
 
-The plan shows existing hosts, path sources, and possible loading conflicts. `--yes` does not prompt or create missing or replace custom rules on other hosts. Use `--sync-detected-hosts` or approve that scope separately in an interactive run. Skill destinations follow `--global-skills-dir`, then `$AGENT_SKILLS_DIR`, then the selected platform default when a platform is explicit.
+The [five-host global rules plan (D6-A)](sbtd-workflow-onboard/REFERENCE.md#global-rules) shows native destinations, path sources, and possible loading conflicts. It does not create configuration roots for absent hosts. `--yes` does not prompt, create missing rules, or replace custom rules on other hosts. Use `--sync-detected-hosts` or approve that scope separately in an interactive run. Skill destinations follow `--global-skills-dir`, then `$AGENT_SKILLS_DIR`, then the selected platform default when a platform is explicit.
 
 `--global-agents-path` selects the only global rules file and does not grant new Skill destinations. Onboard skips identical files, refuses links and permissions it cannot safely replay, and backs up originals in a private vault. Use the reported receipt with `rollback-global-agents --receipt <path> --yes` to restore proven, unchanged writes.
 
@@ -107,7 +107,7 @@ PowerShell `-DryRun` is an installer option, not a preview of a forwarded workfl
 <details>
 <summary><strong>Existing projects: removing Graft is a breaking change</strong></summary>
 
-rc.3 removes Graft from the workflow. There is no `install-graft` command and no `--graft-*` flag. Replacing Onboard, including with `npx skills add`, can leave a Codex or OMP entry that still names the removed launcher. Host startup may warn. The warning is not fatal, and it is not consent to delete the entry. This section does not claim that your environment has been upgraded, that a host accepted the change, or that Antigravity CLI support is available.
+v2.2.0 removed Graft from the workflow. There is no `install-graft` command and no `--graft-*` flag. Replacing Onboard, including with `npx skills add`, can leave a Codex or OMP entry that still names the removed launcher. Host startup may warn. The warning is not fatal, and it is not consent to delete the entry. This section does not claim that your environment has been upgraded or that a host accepted the change.
 
 `check`, `plan`, and `reset` report `graftRetirement` for the selected domain. `status: dangling` means the recognized entry's launcher is missing, **not** that Onboard owns the entry. `verification: proven` requires a bound write receipt and matching live bytes. Unproven or drifted entries stay. If one points to a missing launcher or one about to be replaced, reset and upgrade stop. Retiring a proven entry requires confirmation and a private backup. Global host changes affect every project using that domain.
 
@@ -542,7 +542,7 @@ Six bundled Skills require explicit invocation: `sbtd-workflow-onboard`, `knowle
 
 #### Invoke Home Repo
 
-Use OMP `/skill:home <args>`, Codex `$home <args>` (or select `home` from `/skills`), or `/home <args>` on Antigravity, Claude Code and Kimi Code. Kimi Code also supports `/skill:home <args>`. Installation does not activate the Skill or create a Home Repo. Home previews writes for explicit approval and leaves existing child repositories untouched.
+Home Repo is manual-only. Use OMP `/skill:home <args>`, Codex `$home <args>` (or select `home` from `/skills`), or `/home <args>` on Antigravity, Claude Code and Kimi Code. Kimi Code also supports `/skill:home <args>`. Installation does not activate the Skill or create a Home Repo. Home previews writes for explicit approval and leaves existing child repositories untouched.
 
 The user-selected **Option 1A + reserved `omp-command`** overrides the OMP Markdown wrapper requirement in PRD v1.3 (SHA-256 `d1840859da731b6bc4a473c1839ad5a7785c6aa47d4818f706eccd3bc076df79`). Native OMP invocation preserves quoted argument boundaries. Onboard ships and writes no wrapper, registers no `omp-command`, and retains schema support for the reserved type. See the [Home Repo contract](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md).
 

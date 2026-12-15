@@ -25,7 +25,7 @@ Use `scripts/onboard.py` from this package. `catalog.json`, `catalog.schema.json
 
 ## Bootstrap the package
 
-For a fresh stable bootstrap, use the published stable tag and the [complete npx skills add command](REFERENCE.md#official-skills-cli-bootstrap) with `--skill sbtd-workflow-onboard --global`. The package copy does not run Onboard, install Python requirements, write AGENTS, install other Skills, or initialize projects. Explicitly invoke the installed Skill afterward. From a source checkout, `install.sh` and `install.ps1` are the complete interactive entry points; read [their arguments](REFERENCE.md#public-interfaces).
+For a fresh stable bootstrap, use `v2.3.0` once published and the [complete npx skills add command](REFERENCE.md#official-skills-cli-bootstrap) with `--skill sbtd-workflow-onboard --global`. The package copy does not run Onboard, install Python requirements, write AGENTS, install other Skills, or initialize projects. Explicitly invoke the installed Skill afterward. From a source checkout, `install.sh` and `install.ps1` are the complete interactive entry points; read [their arguments](REFERENCE.md#public-interfaces).
 
 ## Plan and run setup
 
