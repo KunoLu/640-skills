@@ -19,8 +19,8 @@
 
 | 工具 | GitHub 仓库 | 当前使用版本 | 版本通道策略 | 是否启用监控 | 备注 |
 |---|---|---:|---|---|---|
-| Codex | openai/codex | v0.177.1 | stable-only | 是 | 核心 Coding Agent |
-| OMP | can1357/oh-my-pi | v19.4.11 | stable-only | 是 | Oh My Pi Coding Agent / `@oh-my-pi/pi-coding-agent` |
+| Codex | openai/codex | v0.177.4 | stable-only | 是 | 核心 Coding Agent |
+| OMP | can1357/oh-my-pi | v19.6.1 | stable-only | 是 | Oh My Pi Coding Agent / `@oh-my-pi/pi-coding-agent` |
 | Chrome DevTools MCP | ChromeDevTools/chrome-devtools-mcp | latest | stable-only | 否 | Web 运行时诊断 / MCP 浏览器检查 |
 | Playwright | microsoft/playwright | v1.66.0 | stable-only | 是 | Web E2E / 回归测试 / Playwright MCP |
 | Maestro | mobile-dev-inc/Maestro | cli-2.13.0 | stable-only | 是 | Android / iOS / Hybrid App E2E |
@@ -36,9 +36,9 @@
 
 | 内容 | 当前源路径 | 用途 |
 |---|---|---|
-| Codex 全局规则模板 | `sbtd-workflow-onboard/templates/agents/AGENTS.global.md` | `同步` / `sync` 时写入 `/Users/lusonglin/.codex/AGENTS.md`，也可由 onboard Skill 安装 |
+| Codex 全局规则模板 | `sbtd-workflow-onboard/templates/agents/AGENTS.global.md` | `同步` / `sync` 时写入 `$HOME/.codex/AGENTS.md`，也可由 onboard Skill 安装 |
 | 项目级规则模板 | `sbtd-workflow-onboard/templates/agents/AGENTS.project.md` | 由具体项目手动落地，或通过 onboard Skill 在确认项目根目录后安装 |
-| 全局 Skill 模板 | `sbtd-workflow-onboard/templates/skills/*/SKILL.md` | `同步` / `sync` 时写入 `/Users/lusonglin/.agent/skills/<skill>/SKILL.md`，目标路径保持不变 |
+| 全局 Skill 模板 | `sbtd-workflow-onboard/templates/skills/*/SKILL.md` | `同步` / `sync` 时写入 `$HOME/.agent/skills/<skill>/SKILL.md`，目标路径保持不变 |
 | Onboard Skill | `sbtd-workflow-onboard/` | 初始化或重置本地 Codex 全局 AGENTS、项目 AGENTS 和 SBTD workflow skills |
 | Agent platform selector | 根安装器 `--platform` / `-Platform` | 只选择 Agent CLI 与 MCP adapter；默认全局 AGENTS 仍写入 Codex 路径，只有显式 global AGENTS path 才覆盖，project-only 不写全局 AGENTS |
 | Onboard 机器目录 | `sbtd-workflow-onboard/catalog.json`、`catalog.schema.json` | 统一描述 bundled Skill、external Skill 上游源与模板源路径，并提供 Draft 2020-12 校验契约 |
@@ -307,8 +307,8 @@ handoff
 
 | 类别 | 工具 | 当前版本记录 |
 |---|---|---:|
-| Coding Agent | Codex | v0.177.1 |
-| Coding Agent | OMP | v19.4.11 |
+| Coding Agent | Codex | v0.177.4 |
+| Coding Agent | OMP | v19.6.1 |
 | 任务路由 | sbtd-task | bundled |
 | Web 诊断 | Chrome DevTools MCP | latest |
 | Web 回归测试 | Playwright | v1.66.0 |

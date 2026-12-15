@@ -77,10 +77,11 @@ PANEL_KINDS = {"kpi", "chart", "table"}
 # update the content pin together with the intended change. Version history:
 # 1.0.0 added the bilingual title_en/insufficient_data_en fields without
 # touching pre-existing fields; 1.1.0 swaps the gate-matrix/component-usage
-# order so two half-width panels share one row (layout-only, no field change).
-EXPECTED_MANIFEST_VERSION = "1.1.0"
+# order so two half-width panels share one row (layout-only, no field change);
+# 1.1.1 updates only the release identifier.
+EXPECTED_MANIFEST_VERSION = "1.1.1"
 EXPECTED_MANIFEST_SHA256 = (
-    "57d94cb9018a7e544d6ea8010b255c43993b19587825e1652d7040399576749f"
+    "a6f7b384bb7da71fcec821638b80ad59a22c8fefd1e361d69bdf4a8a7cd94176"
 )
 
 
@@ -93,7 +94,7 @@ class ManifestVersionTests(unittest.TestCase):
         manifest = load_manifest()
         self.assertEqual(manifest["schema_version"], "1.0")
         self.assertEqual(manifest["manifest_version"], EXPECTED_MANIFEST_VERSION)
-        self.assertEqual(manifest["release"], "v2.1.0")
+        self.assertEqual(manifest["release"], "v2.3.0-rc.3")
 
     def test_canonical_content_hash_matches_manifest_version(self) -> None:
         # Locks the full panel table: every panel_id, title_zh, title_en, order,

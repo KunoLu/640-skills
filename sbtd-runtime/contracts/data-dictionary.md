@@ -21,9 +21,9 @@
 
 可选 `smoke_history` 按宿主名保存按时间倒序排列的旧冒烟数组，当前 omp 与 codex 均使用此形状。记录字段与 `smoke` 相同，保留原日期、版本、事实摘要及当时结果；它只提供历史证据，不参与当前 capability 或完成门。该字段不属于观察事件，不能套用 `event.schema.json`；矩阵由 `contract_eval.py` 直接读取，历史记录形状不改变事件 schema。
 
-当前固定版本为 `codex@0.171.0` 与 `omp@19.1.0`。rc.2 的 `completion_gate.minimum_passing_hosts` 为 2，且全部适用验收仍须通过；旧 R1 至少一个宿主通过的决定保留在 ADR 和历史发布记录中，不再用于放行 rc.2。`host_capability` 的 `pinned` 只表示版本匹配，不表示实际验收通过。
+当前固定版本为 `codex@0.177.4` 与 `omp@19.6.1`。rc.3 的 `completion_gate.minimum_passing_hosts` 为 2，且全部适用验收仍须通过；旧 R1 单宿主兜底保留在 ADR 和历史发布记录中，不用于放行 rc.3。`host_capability` 的 `pinned` 只表示版本匹配，不表示实际验收通过。
 
-Codex CLI 的 `codex-cli ` 是程序标识，不属于事件中的版本号。适配入口移除该标识及外围空白，事件与 IngestReceipt 使用同一版本值；原始命令输出仍保留在原生证据中。规范化不删除预发布后缀，不改变精确 pin。旧库中的原始版本表示保持不变，重导入触发的内容冲突仍保留旧观察，不隐式迁移或覆盖。
+`codex-cli ` 与 `omp/` 是各自 CLI 的版本标识，不属于精确 pin。Codex 及显式传 `--host-version` 的 OMP 导入去掉版本横幅标识和外围空白，事件与 IngestReceipt 使用规范版本；原始输出仍保留在原生证据中。OMP 显式导入还核验会话 `runtime.version`，不会用参数填补缺失或矛盾的版本来源；省略参数沿用历史版本读法，不额外规范化。规范化不删除预发布后缀。旧库中的原始版本表示保持不变，重导入触发的内容冲突仍保留旧观察，不隐式迁移或覆盖。
 
 ## 标识
 

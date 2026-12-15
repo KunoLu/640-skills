@@ -82,6 +82,18 @@ class LeaseCheckError(RuntimeError):
     """The `omp session lease` probe failed, so no-writer is unproven."""
 
 
+class HostVersionError(ValueError):
+    """An explicit host version cannot be verified from the session."""
+
+
+def normalize_host_version(value: str) -> str:
+    """Accept a bare version or an OMP banner without interpreting suffixes."""
+    version = value.strip().removeprefix("omp/")
+    if version in ("", "unknown"):
+        raise HostVersionError("invalid --host-version: expected a concrete OMP version")
+    return version
+
+
 def session_id_from_filename(name: str) -> str | None:
     """Extract the session uuid from an omp-style session file name."""
     match = _SESSION_FILE_ID.search(name)
@@ -171,13 +183,15 @@ def parse_session_records(
     installation_id: str,
     device_id: str,
     segment_id: str,
+    host_version: str | None = None,
 ) -> ParseOutcome:
-    """Translate (byte-offset, line) pairs into observation events."""
+    """Translate records, verifying their version when explicitly requested."""
+    expected = normalize_host_version(host_version) if host_version is not None else None
     events: list[dict[str, Any]] = []
     records_read = 0
     records_skipped = 0
     session_id: str | None = None
-    host_version = "unknown"
+    current_version = "unknown"
     started: dict[str, tuple[str, str]] = {}  # toolCallId -> (timestamp, name)
     denied_calls: set[str] = set()
     recorded_at = utc_now()
@@ -194,12 +208,25 @@ def parse_session_records(
         if not isinstance(record, dict):
             records_skipped += 1
             continue
+        if expected is not None:
+            runtime = record.get("runtime")
+            if isinstance(runtime, dict) and "version" in runtime:
+                version = runtime["version"]
+                version = version.strip() if isinstance(version, str) else ""
+                if not version:
+                    raise HostVersionError(f"invalid runtime.version at record {records_read}")
+                if version != expected:
+                    raise HostVersionError(
+                        f"runtime.version at record {records_read} does not match --host-version"
+                    )
+                current_version = version
         record_type = record.get("type")
         if record_type == "session":
             if isinstance(record.get("id"), str):
                 session_id = record["id"]
             continue
-        host_version = _host_version(record, host_version)
+        if expected is None:
+            current_version = _host_version(record, current_version)
         if record_type == "custom" and record.get("customType") == "tool_approval_resolved":
             decision = record.get("data")
             if isinstance(decision, dict):
@@ -215,7 +242,7 @@ def parse_session_records(
             continue
         message = record["message"]
         occurred_at = _valid_instant(record.get("timestamp"))
-        host = {"host_kind": _HOST_KIND, "host_version": host_version}
+        host = {"host_kind": _HOST_KIND, "host_version": current_version}
         role = message.get("role")
         if role == "assistant":
             content = message.get("content")
@@ -352,11 +379,16 @@ def parse_session_records(
             )
             continue
         records_skipped += 1
+    if expected is not None:
+        if current_version == "unknown":
+            raise HostVersionError("session has no runtime.version to verify --host-version")
+        if any(event["host"]["host_version"] != expected for event in events):
+            raise HostVersionError("session emitted events before runtime.version was known")
     return ParseOutcome(
         events=tuple(events),
         records_read=records_read,
         records_skipped=records_skipped,
-        host_version=host_version,
+        host_version=current_version,
     )
 
 
@@ -365,6 +397,7 @@ def parse_session_file(
     *,
     installation_id: str,
     device_id: str,
+    host_version: str | None = None,
 ) -> ParseOutcome:
     source = Path(path)
     raw = source.read_bytes()
@@ -383,6 +416,7 @@ def parse_session_file(
         installation_id=installation_id,
         device_id=device_id,
         segment_id=source.name,
+        host_version=host_version,
     )
 
 
@@ -392,9 +426,11 @@ def ingest_session(
     *,
     installation_id: str,
     device_id: str,
+    host_version: str | None = None,
 ) -> IngestReceipt:
     outcome = parse_session_file(
-        path, installation_id=installation_id, device_id=device_id
+        path, installation_id=installation_id, device_id=device_id,
+        host_version=host_version,
     )
     return ingest_events(
         store,
@@ -413,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-home", required=True, help="SBTD_RUNTIME_HOME")
     parser.add_argument("--installation-id", required=True)
     parser.add_argument("--device-id", required=True)
+    parser.add_argument("--host-version", help="verify the OMP version against the session")
     parser.add_argument(
         "--confirmed",
         action="store_true",
@@ -447,15 +484,25 @@ def main(argv: list[str] | None = None) -> int:
     from event_store import EventStore, StoreError
 
     try:
+        outcome = parse_session_file(
+            args.session_file,
+            installation_id=args.installation_id,
+            device_id=args.device_id,
+            host_version=args.host_version,
+        )
         with EventStore.open(
             Path(args.runtime_home), confirmed=args.confirmed
         ) as store:
-            receipt = ingest_session(
+            receipt = ingest_events(
                 store,
-                args.session_file,
-                installation_id=args.installation_id,
-                device_id=args.device_id,
+                outcome,
+                source_id=SOURCE_ID,
+                host_kind=_HOST_KIND,
+                parser_version=PARSER_VERSION,
             )
+    except HostVersionError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
     except StoreError as exc:
         print(json.dumps({"error": exc.reason}, ensure_ascii=False))
         return 2
