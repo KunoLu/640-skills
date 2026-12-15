@@ -6,14 +6,15 @@
 
 ```bash
 npx --yes skills@latest add \
-  'KunoLu/640-skills#v2.2.0@sbtd-workflow-onboard' \
+  'KunoLu/640-skills#v2.3.0' \
+  --skill sbtd-workflow-onboard \
   --global \
   --agent codex \
   --yes \
   --copy
 ```
 
-命令固定到 v2.2.0 正式版，而不是默认分支。不要覆盖仍被既有 Graft 注册引用的 Skill，应先从独立副本按[退役说明](../../README.zh.md#graft-retirement)核对。不要用 v1 包执行 v2 初始化提示词。私有仓库用本机已认证的 `git+ssh://` source。
+标签发布后，命令固定到 v2.3.0 正式版，而不是默认分支。不要覆盖仍被既有 Graft 注册引用的 Skill，应先从独立副本按[退役说明](../../README.zh.md#graft-retirement)核对。不要用 v1 包执行 v2 初始化提示词。私有仓库用本机已认证的 `git+ssh://` source。
 
 实际安装路径**不能预先写死**。用 `npx skills list --global --agent <id>` 和宿主发现结果确认真实路径，再调用已安装的 Skill。
 
@@ -51,4 +52,4 @@ Onboard 自己解析全局 Skills 根的顺序（与 `npx skills add` 落点是�
 3. 已安装 `sbtd-workflow-onboard` 的受信父目录：`~/.agents/skills`、`~/.agent/skills`、`~/.codex/skills`、`~/.claude/skills`、`~/.pi/agent/skills`、`$CODEX_HOME/skills`
 4. 平台默认：`$CODEX_HOME/skills`，否则 `~/.codex/skills`
 
-本仓库维护者 `sync` / `同步` 写到 `/Users/lusonglin/.agent/skills/`。那是另一条显式同步路径，不是 `npx skills add` 的结果。
+本仓库维护者 `sync` / `同步` 写到 `~/.agent/skills/`。那是另一条显式同步路径，不是 `npx skills add` 的结果。

@@ -16,9 +16,9 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 
 本仓库是**配置与 Skill 的摘录／同步源**，不是真实业务应用。Onboard 支持 Codex、Oh My Pi（OMP）、Antigravity、Claude Code 与 Kimi。安装器支持不代表各宿主以相同方式加载文件。
 
-> **正式版：[v2.2.0](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0)。** 该标签包含 14 个 bundled Skills 和 19 个 required external Skills。详见[中文变更日志](CHANGELOG.zh.md)或[英文版](CHANGELOG.md)。
+> **正式版：[v2.3.0](https://github.com/KunoLu/640-skills/releases/tag/v2.3.0)。** 目录包含 15 个内置和 15 个外部技能；其中 9 个内置、6 个外部可自动路由，合计 15 个。详见[中文变更日志](CHANGELOG.zh.md)或[英文版](CHANGELOG.md)。
 >
-> **从 v2.1.0 升级？** v2.2.0 将 [rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.2.0-rc.3) 晋升为正式版，没有改变其运行时。它从工作流移除 Graft，不会从你的机器上卸载 Graft。若宿主仍依赖旧启动器，请先阅读[退役说明](#graft-retirement)，再替换 Onboard。本版不新增 Antigravity CLI 适配器。
+> **从 v2.2.0 升级？** v2.3.0 将 [rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.3.0-rc.3) 晋升为正式版，不改变其运行时。请先查看明确的[升级计划](#onboard-prompts)，另行[预览受管技能退役](sbtd-workflow-onboard/REFERENCE.md#retired-skills)。发布不会更新或清理既有安装。
 
 | [首次安装](#install) | [已经安装](#onboard-prompts) | [开始任务](#task-prompts) |
 |---|---|---|
@@ -32,7 +32,7 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 将下面的提示词交给 Coding Agent；需要时替换目标 Agent：
 
 ```text
-请从 KunoLu/640-skills 的 v2.2.0 tag 只安装 sbtd-workflow-onboard，
+请从 KunoLu/640-skills 的 v2.3.0 tag 只安装 sbtd-workflow-onboard，
 目标是 Codex 用户级全局 Skills 目录，不是当前项目。
 先解析并确认该 revision 存在；不得静默替换为 main 或 v1 包。
 使用官方 skills CLI 复制整个目录，报告实际来源与目标路径。
@@ -42,14 +42,14 @@ SBTD 将**规格、行为、测试与领域语言**连接起来。Coding Agent �
 偏好终端操作？在已有 Node/npm 的环境中，使用[官方 Skills CLI](https://github.com/vercel-labs/skills)：
 
 ```bash
-npx --yes skills@latest add 'KunoLu/640-skills#v2.2.0@sbtd-workflow-onboard' \
-  --global --agent codex --yes --copy
+npx --yes skills@latest add 'KunoLu/640-skills#v2.3.0' \
+  --skill sbtd-workflow-onboard --global --agent codex --yes --copy
 npx skills list --global --agent codex
 ```
 
-此命令用于全新安装。如果 Codex 或 OMP 仍在使用已安装 Skill 中的 Graft 启动器，请保留原件，从独立的 v2.2.0 副本预览退役。
+此命令用于标签发布后的全新安装。如果 Codex 或 OMP 仍依赖已安装 Skill 中的 Graft 启动器，请保留原件，按 [Graft 退役说明](#graft-retirement)处理后再替换。
 
-`skills@latest` 选择的是 CLI 版本，**不是 Skill 发布版本**。未固定 ref 的仓库源读取默认分支，而非最新 tag。固定来源的语法为 `'KunoLu/640-skills#<reviewed-ref>@sbtd-workflow-onboard'`：将 `<reviewed-ref>` 替换为已存在的 v2 tag 或已审阅 commit，并遵循该 revision 的文档。**不要将历史 v1 包与下文 v2 初始化提示词混用**：旧版初始化可能安装或调用已退役的 Trellis／GitNexus 工作流。已有 v1 数据应使用下方迁移提示词，不用 init/reset 代替。
+`skills@latest` 选择的是 CLI 版本，**不是 Skill 发布版本**。未固定 ref 的仓库源读取默认分支，而非最新 tag。用 `'KunoLu/640-skills#<reviewed-ref>'` 固定来源，用 `--skill sbtd-workflow-onboard` 选择技能。使用已存在的 v2 tag 或已审阅 commit，并遵循该 revision 的文档。**不要将历史 v1 包与下文 v2 初始化提示词混用**：旧版初始化可能安装或调用已退役的 Trellis／GitNexus 工作流。已有 v1 数据应使用下方迁移提示词，不用 init/reset 代替。
 
 **安装入口 Skill 不等于完成初始化。** 这一步只复制自包含的 Onboard 包，不运行 `onboard.py`、不安装其他 Skills 或 Python 依赖、不配置 MCP，也不初始化项目。应定位实际安装目录，不猜测 HOME 下的路径。为 OMP 或其他宿主安装时，先确认 Skills CLI 支持的 Agent 标识和发现路径，不要假设它与 Onboard 的 platform 名称相同。
 
@@ -76,7 +76,7 @@ python -m pip install -r /path/to/installed/sbtd-workflow-onboard/requirements.t
 
 > **先看清写入范围。** `init` 或 `reset` 前先启动或初始化所选宿主。即使 CLI 可用，Onboard 仍要求原生配置根已存在。Antigravity 只有 App、有 `~/.gemini/config/` 即可；默认 Skill 目标为 `~/.gemini/config/skills/`。Onboard 不经 npm 安装 `agy`，也不写它的 MCP 配置。需要零全局写入时用 project-only。
 
-计划列出已有宿主、路径来源及可能的加载冲突。`--yes` 不弹出跨宿主同步确认，也不创建其他宿主缺失的规则或覆盖其自定义规则。须加 `--sync-detected-hosts`，或在交互运行中单独批准。显式选择平台时，Skill 目录依次取 `--global-skills-dir`、`$AGENT_SKILLS_DIR`、所选平台默认目录。
+[五端全局规则计划（D6-A）](sbtd-workflow-onboard/REFERENCE.md#global-rules)列出原生目标、路径来源及可能的加载冲突，不为缺失宿主创建配置根。`--yes` 不弹出跨宿主同步确认，也不创建其他宿主缺失的规则或覆盖其自定义规则。须加 `--sync-detected-hosts`，或在交互运行中单独批准。显式选择平台时，Skill 目录依次取 `--global-skills-dir`、`$AGENT_SKILLS_DIR`、所选平台默认目录。
 
 `--global-agents-path` 独占规则文件，不授权新的 Skill 目标。Onboard 跳过同字节文件，拒绝规则路径上的链接和无法安全重放的权限，并在私有 vault 保存原件。用回执和 `rollback-global-agents --receipt <path> --yes` 恢复有写入证明且未漂移的文件。
 
@@ -107,7 +107,7 @@ PowerShell 的 `-DryRun` 不是工作流预览。与 `-WorkflowMode` 同用时�
 <details>
 <summary><strong>旧项目：移除 Graft 是不兼容改动（breaking change）</strong></summary>
 
-rc.3 从工作流移除 Graft。没有 `install-graft`，也没有 `--graft-*`。替换 Onboard，包括 `npx skills add`，可能留下仍指向已删除启动器的 Codex 或 OMP 条目。宿主启动时可能告警。告警不致命，也不是删除该条目的同意。本节不宣称你的环境已升级、宿主已验收，也不宣称支持 Antigravity CLI。
+v2.2.0 从工作流移除了 Graft。没有 `install-graft`，也没有 `--graft-*`。替换 Onboard，包括 `npx skills add`，可能留下仍指向已删除启动器的 Codex 或 OMP 条目。宿主启动时可能告警。告警不致命，也不是删除该条目的同意。本节不宣称你的环境已升级或宿主已验收。
 
 `check`、`plan` 和 `reset` 对选定配置域报告 `graftRetirement`。`status: dangling` 表示识别到的条目所引用的启动器已缺失，**不代表 Onboard 拥有条目**。只有绑定的写入回执与当前字节匹配，才是 `verification: proven`。归属未证实或已漂移的条目保留；若指向缺失或即将被替换的启动器，reset 和 upgrade 停止。退役已证明归属的条目仍须确认和私有备份。全局宿主变更影响使用该配置域的所有项目。
 
@@ -533,7 +533,7 @@ Strict 门禁由事实触发：领域歧义、持久／共享数据、不明确�
 
 #### 调用 Home Repo
 
-OMP 用 `/skill:home <args>`，Codex 用 `$home <args>`（或在 `/skills` 选择 `home`），Antigravity、Claude Code 和 Kimi Code 用 `/home <args>`。Kimi Code 也支持 `/skill:home <args>`。安装不激活技能，也不创建 Home Repo。Home 先预览写入并等待显式批准，不修改既有子仓。
+Home Repo 仅手动调用。OMP 用 `/skill:home <args>`，Codex 用 `$home <args>`（或在 `/skills` 选择 `home`），Antigravity、Claude Code 和 Kimi Code 用 `/home <args>`。Kimi Code 也支持 `/skill:home <args>`。安装不激活技能，也不创建 Home Repo。Home 先预览写入并等待显式批准，不修改既有子仓。
 
 用户裁定 **方案 1A + 预留 `omp-command`** 取代 PRD v1.3（SHA-256 `d1840859da731b6bc4a473c1839ad5a7785c6aa47d4818f706eccd3bc076df79`）的 OMP Markdown wrapper 要求。OMP 原生调用保留带引号的参数边界。Onboard 不分发或写入 wrapper，不注册 `omp-command`，schema 保留该预留类型。见 [Home Repo 契约](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md)。
 

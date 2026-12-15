@@ -6,9 +6,26 @@
 
 中英文变更日志逐版本、逐条目保持一致，仅语言不同；版本号、日期、链接、提交SHA和代码标识保持一致。未发布内容在两份文件中同步维护，历史事实不因翻译改写。
 
-## v2.3.0-rc.3（未发布）
+## v2.3.0（未发布）
 
-本候选更新两端运行时验收钉并记录多仓验收证据。Claude Code 与 Kimi Code 的 CI 契约已通过，仍为 `pending-real-host-smoke`。按 D4-A，`sbtd-plugins` 迁移独立进行，不阻断 `640-skills` GA。宿主边界与发布门禁见[候选验收记录](ai/tasks/v2.3.0-rc.3-stress-and-downstream/task.md)。
+### 变更
+
+- 将 [v2.3.0-rc.3](https://github.com/KunoLu/640-skills/releases/tag/v2.3.0-rc.3) 晋升为正式版，安装指南改用 `v2.3.0`。相对 rc.3 仅更新发布文档；安装器、运行时和运行时契约发行标记均不变。运行时契约发行标记仍为 `v2.3.0-rc.3`。
+- **从 v2.2.0 升级：**15 个保留的外部技能锁定到 `2026-12-11` 基线。目录包含 15 个内置和 15 个外部技能，其中 9 个内置、6 个外部可自动路由，合计 15 个。先[预览受管退役](sbtd-workflow-onboard/REFERENCE.md#retired-skills)：`ui-ux-pro-max`、`ponytail`、`ponytail-review`、`ponytail-debt`，以及精确匹配的 14 个 `caveman`/`cavecrew` 目录。`cleanup-legacy` 仅在显式确认并私有备份后移除核验通过的副本，可凭匹配回执回滚。保留 `ponytail-audit` 与 `rtk`。
+- Antigravity App 与 `agy` CLI 成为 Onboard 一等平台。D6-A 新增五端全局规则安全落位。Home Repo 仅手动调用：OMP 用 `/skill:home <args>`，Codex 用 `$home`，Antigravity 用 `/home`。
+- 运行时验收钉为 `codex@0.177.4` 与 `omp@19.6.1`。OMP `19.6.1`、Codex `0.177.4` 与 Antigravity CLI `agy 1.5.30` 均在各自记录范围内通过真机核验，未单独实测 Antigravity App 界面。Claude Code 与 Kimi Code 的 CI 契约已通过，仍为 `pending-real-host-smoke`。
+
+### 修复
+
+- 结项 [impeccable#1408](https://github.com/pbakaus/impeccable/issues/1408) 的下游跟踪。同步基线包含上游对 live-poll 提示、过时注释和 Svelte 会话重置范围的修复。上游有意保留 Windows 的 `IMPECCABLE_DOWNLOAD_BASE` 覆写行为，下载仍须通过校验和验证。
+
+按 D4-A，[KunoLu/sbtd-plugins](https://github.com/KunoLu/sbtd-plugins) 的适配与发布独立进行，不阻断本次 GA。源码发布不会安装、同步、升级、迁移或清理既有宿主。下方 rc.1 至 rc.3 各节记录累计变化。
+
+## v2.3.0-rc.3（2026-12-15）
+
+本预发布更新了两端运行时验收钉并记录多仓验收证据。rc.3 发布时未标记为 Latest；当时 `v2.2.0` 仍是最新正式版。Claude Code 与 Kimi Code 的 CI 契约已通过，当时仍为 `pending-real-host-smoke`。按 D4-A，`sbtd-plugins` 迁移不阻断 `640-skills` GA。宿主边界与发布门禁见[候选验收记录](ai/tasks/v2.3.0-rc.3-stress-and-downstream/task.md)。
+
+标注标签对象 `ca337e76db0a4dbdc534fafb142bbacd22b4298c` 指向 [PR #249](https://github.com/KunoLu/640-skills/pull/249) 合入的 `8dc83349cc8ec8004e6b9c6bbaf422d569e9570f`。该提交的 [main 推送 CI #49513899088](https://github.com/KunoLu/640-skills/actions/runs/49513899088) 未受影响的 13/13 项作业全部通过。托管 [`macos-shards (1)` #152435419097](https://github.com/KunoLu/640-skills/actions/runs/49513899088/job/152435419097) 排队满 15 分钟被 GitHub 取消（`steps=0`），连带下游 `macos-bash-installer` 失败。在同一精确 SHA 的本机隔离 macOS 环境补跑 `compileall`、`/bin/bash -n install.sh`、macOS 分片 1 和 2 及 `--verify-reports`，每步退出码均为 `0`，共 1,225 项不重叠用例、0 失败。
 
 ### 新增
 
@@ -21,9 +38,9 @@
 - OMP 导入 CLI 接受 `--host-version`。打开事件库前核对参数与会话版本；不传该参数时保留既有导入行为。
 - 四份运行时顶层契约对齐 `v2.3.0-rc.3`，Dashboard 随面板清单 `1.1.1` 重建。事件和 API schema、导出操作的发行标记均不变。
 
-## v2.3.0-rc.2（未发布）
+## v2.3.0-rc.2（2026-12-15）
 
-本候选新增 Antigravity 接入、五端全局规则与纯手动 Home Repo 技能。不改变运行时验收钉，不自动更新既有宿主。Claude Code 与 Kimi Code 的 CI 契约已通过，仍为 `pending-real-host-smoke`。已验证的宿主边界见[候选验收记录](ai/tasks/v2.3.0-rc.2-release-acceptance/task.md)。
+本预发布新增了 Antigravity 接入、五端全局规则与纯手动 Home Repo 技能。没有改变运行时验收钉，也未自动更新既有宿主。Claude Code 与 Kimi Code 的 CI 契约已通过，当时仍为 `pending-real-host-smoke`。已验证的宿主边界见[候选验收记录](ai/tasks/v2.3.0-rc.2-release-acceptance/task.md)。标注标签对象 `b3cfd61cb0499be96d49b019a834b022401b3cd6` 指向 `b88ed3831ed199ff9fe1cf0cd495f92eb5e39e26`。
 
 ### 新增
 
@@ -41,7 +58,9 @@
 - 隐藏已部署 Onboard 包内的嵌套技能入口，独立安装时恢复标准文件名，并在获批升级时移除旧嵌套入口。
 - 让 Shell 安装器引导兼容 macOS 系统 Python 3.9。Home 的只读 `launch` 接受 `antigravity` 作为 `agy` 的别名。记录 Codex 与 OMP 已验证的访问边界。`agy 1.5.30` 的 `--sandbox` 拒绝终端读写未登记的外部路径，但不限制默认或 `--mode auto` 会话通过内置文件工具访问。
 
-## v2.3.0-rc.1（未发布）
+## v2.3.0-rc.1（2026-12-12）
+
+本预发布的标注标签对象 `bb4a1f01c3ccf24f37a2e2292cd13daa3a70a09f` 指向 `cf80e3a3e6ff13d33606922b89577c8c794a78c9`。
 
 ### 变更
 
