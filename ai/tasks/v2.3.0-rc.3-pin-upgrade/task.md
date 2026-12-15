@@ -4,11 +4,11 @@ id: v2.3.0-rc.3-pin-upgrade
 workflow_mode: strict
 mode_source: user
 mode_note: 用户明确指定 strict；阶段二 B 延续原任务模式。
-status: "checking"
+status: "done"
 branch: feat/v2.3.0-rc3-pin-upgrade
 created_at: '2026-12-14T23:25:48Z'
-updated_at: "2026-12-15T11:07:40.043707+08:00"
-completed_at: null
+updated_at: "2026-12-15T12:03:19.094237+08:00"
+completed_at: "2026-12-15T12:03:19.094237+08:00"
 sync_scope:
 - ai/tasks/v2.3.0-rc.3-pin-upgrade
 "blocked_reason": null
@@ -178,3 +178,4 @@ Then 回执与重放继续使用 `unknown`
 | 2026-12-15T02:11:25.026515+00:00 | in-progress | checking | OMP：进入阶段二 B 本地核验 | 双宿主真实隔离 smoke 与版本消费链已通过；当前候选契约、回归和入口已对齐，待本地全量验证。 |
 | 2026-12-15T10:58:36.882133+08:00 | checking | checking | OMP：开始 PR-3.1 阶段二 B 收尾与本地验证 | {"changed_files": [], "evidence_files": [], "sync_files": {}, "validation": "确认 strict 与分支绑定；双宿主证据已齐，dashboard 静态包待同步，保留 checking。"} |
 | 2026-12-15T11:07:40.043707+08:00 | checking | checking | OMP：完成 PR-3.1 阶段二 B 收尾与本地验证 | {"changed_files": ["ai/tasks/v2.3.0-rc.3-pin-upgrade/task.md", "ai/tasks/index.md", "CHANGELOG.md", "CHANGELOG.zh.md", "sbtd-runtime/dashboard/static/index.html", "sbtd-runtime/dashboard/static/assets/index-_X6i-PfJ.js", "sbtd-runtime/dashboard/static/assets/index-6pa7Is1u.js"], "evidence_files": [], "sync_files": {"CHANGELOG.md": {"mtime_ns": 1797303713668909694, "sha256": "1b7ee590c66657efb0863ebe4deecd8728ff36b704ec9ac46f90c085c02fd426", "size": 227211}, "CHANGELOG.zh.md": {"mtime_ns": 1797303713673851199, "sha256": "9ff493b141273fb482ec179c799cc78f714eec88754beadba1b1b10d54124c76", "size": 187288}, "ai/tasks/index.md": {"mtime_ns": 1797300555291450616, "sha256": "9d63984078ba2f81d4f956102b0c41b81000278dbcca69f5e32aa618b2246237", "size": 8636}, "sbtd-runtime/dashboard/static/assets/index-_X6i-PfJ.js": {"mtime_ns": 1797303522301417422, "sha256": "cbddd0f99fc558e0f4a7a2783783c59a338ae93ed2d49588317f3081619b44ad", "size": 279252}, "sbtd-runtime/dashboard/static/index.html": {"mtime_ns": 1797303522301265547, "sha256": "3378cdcfd3ae678aa68a57ed85d3de6f8c4da7802ce8f4eea8a20edd6bf6f596", "size": 461}}, "validation": "D1、面板、五个 runtime 模块、Serve/Export、仓库 13 个 CI 映射模块、macOS 清单与前置结构隐私核验通过；任务卡记载两项既有失败和远端门禁，保持 checking。"} |
+| 2026-12-15T12:03:19.094237+08:00 | checking | done | OMP：PR #248 的 Reviewy 独立审查裁决为 CLEAN（P0: 0 / P1: 0 / P2: 0 / P3: 1）。用户裁定 ai/tasks/index.md:3 非受管提示行留待 PR-3.2 清理。远端 CI run #49452795204（https://github.com/KunoLu/640-skills/actions/runs/49452795204）15/15 全绿；Release Readiness 门禁通过。执行 B 方案单文件收尾。 | {"clean_sha": "cafb7105e55daadbbb936c10ae667a48fc5fa299", "ci_run": "49452795204"} |
