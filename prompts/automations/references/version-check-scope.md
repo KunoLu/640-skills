@@ -23,6 +23,17 @@
 | 固定第三方来源 | `sbtd-workflow-onboard/assets/external-skills/stable/MANIFEST.json`、`THIRD_PARTY_NOTICES.md`、`licenses/**`、`skills/**`（后三项相对同一stable目录）；只读与变更涉及的catalog条目对应的镜像/许可证，不默认全文读取或修改镜像 |
 | 源码验证 | 被追踪的 `tests/**` 源码/fixture，排除报告、缓存、凭据；`.gitignore`、`.gitattributes`、`.github/workflows/validation.yml`、`.github/test-weights.json`、`tests/run_ci.py`、`tests/test_ci_selection.py` |
 
+### 下游兼容提示的公开远端读取
+
+仅当 `OMP` 或 `DSH` 有可分析新版本时，为生成对应插件的兼容提示，仅通过公开远端只读方式（GitHub API / raw）查询公开仓 `KunoLu/sbtd-plugins` 默认分支 `main` 的以下 4 个固定路径：
+
+- `packages/omp-sbtd/package.json`
+- `packages/omp-sbtd/validation/p0/compatibility-ledger.v1.json`
+- `packages/dsh-sbtd/package.json`
+- `.github/workflows/dsh-host-compat.yml`
+
+严禁读取本机兄弟仓（如 `~/github/sbtd-plugins`）或本机 `$HOME`，不克隆、不改仓、不开 Issue/PR。此条款不扩大本地读取或仓库写入白名单；`version-check-scope.md` 对无人值守运行始终只读。
+
 ### 运行模块
 
 以下名称均相对 `sbtd-workflow-onboard/scripts/`，仅只读评估：

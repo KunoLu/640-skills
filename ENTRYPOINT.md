@@ -16,6 +16,10 @@
 > 自动化任务优先读取本章节。后续如需新增指定工具，在下表继续追加即可。
 >
 > 自动化必须处理所有“是否启用监控”为“是”的工具。`update` / `更新` 必须把 `UPDATE.md` 对应章节的目标版本写回本表和“当前版本汇总”。OMP 监控对象是 npm `@oh-my-pi/pi-coding-agent`（CLI `omp`）；版本字段使用 GitHub tag 格式 `v<semver>`。
+>
+> `DSH` 仅监控 npm 包 `@deepseek-ai/dsh`。`npm:` 前缀表示仅 npm 包，不要求公开 GitHub 仓库；只追踪 `dist-tags.latest`（显式包含 `-rc` 预发布），保留原始包版本格式。
+>
+> `OMP` 或 `DSH` 有可分析新版本时，可按版本化 prompt 通过公开远端只读核对 `KunoLu/sbtd-plugins` 的下游插件兼容性。兼容提示不阻断 `640-skills`，也不改变本仓宿主验收钉或平台枚举。
 
 | 工具 | GitHub 仓库 | 当前使用版本 | 版本通道策略 | 是否启用监控 | 备注 |
 |---|---|---:|---|---|---|
@@ -24,6 +28,7 @@
 | Chrome DevTools MCP | ChromeDevTools/chrome-devtools-mcp | latest | stable-only | 否 | Web 运行时诊断 / MCP 浏览器检查 |
 | Playwright | microsoft/playwright | v1.66.0 | stable-only | 是 | Web E2E / 回归测试 / Playwright MCP |
 | Maestro | mobile-dev-inc/Maestro | cli-2.13.0 | stable-only | 是 | Android / iOS / Hybrid App E2E |
+| DSH | npm:@deepseek-ai/dsh | 0.3.0-rc.4 | npm-latest-rc | 是 | DeepSeek Shell / @deepseek-ai/dsh（仅 npm dist-tag latest，含 -rc；KunoLu/sbtd-plugins 的 dsh-sbtd 配套宿主，不加入 640-skills 平台枚举） |
 | web-ui-autotest-generator | KunoLu/640-skills | bundled | repository-controlled | 否 | 内置 Web UI Playwright 测试资产生成 Skill |
 | React Bits Pro Skill | pro.reactbits.dev | manual | manual | 否 | React / shadcn UI 组件与 blocks 集成辅助 |
 | 待添加 | owner/repo | 未明确 | stable-only | 否 | 后续需要监控的新工具在此补充 |
@@ -313,6 +318,7 @@ handoff
 | Web 诊断 | Chrome DevTools MCP | latest |
 | Web 回归测试 | Playwright | v1.66.0 |
 | 移动 E2E | Maestro | cli-2.13.0 |
+| 仅版本监控 | DSH | 0.3.0-rc.4 |
 | Web UI 测试资产 | web-ui-autotest-generator | bundled |
 | 前端 UI 组件辅助 | React Bits Pro Skill | manual |
 

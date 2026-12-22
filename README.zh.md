@@ -688,7 +688,9 @@ Ignore 不会脱敏、不取消已有 tracked 状态，也不授权删除。任�
 
 仓库固定 `sync` 范围可以复制包含 Home 载荷的 Onboard 包，但不会单独安装或激活 `home`，不会写入 OMP 命令，也不证明宿主已加载。安装使用 Onboard 的正常 catalog 流程。
 
-版本检查自动化采用精简主prompt、每轮权限清单及按需影响检查。先核对Orca分配的工作区并保护已有改动，区分证据不可用与“没有更新”，官方工具始终以 `ENTRYPOINT.md` 为固定基线。原始tag与比较版本分别记录。没有已确认的未发布CHANGELOG章节时，发布条目建议留在 `UPDATE.md` 或本轮输出，不由自动化猜下一tag。修改这些源文件不会更新live automation，后者仍须明确 `sync`。
+版本检查自动化采用精简主prompt、每轮权限清单及按需影响检查。先核对Orca分配的工作区并保护已有改动，区分证据不可用与“没有更新”，官方工具始终以 `ENTRYPOINT.md` 为固定基线。原始 tag 或包版本与比较版本分别记录。没有已确认的未发布CHANGELOG章节时，发布条目建议留在 `UPDATE.md` 或本轮输出，不由自动化猜下一tag。
+
+DSH 使用仅 npm `dist-tags.latest` 通道（含 `-rc`）。OMP 或 DSH 有可分析新版本时，只通过公开远端只读核对 `KunoLu/sbtd-plugins` 的 4 个固定路径，不读本机兄弟仓。兼容提示不阻断 `640-skills`，也不改本仓宿主验收钉。修改这些源文件不会更新 live automation，后者仍须明确 `sync`。
 
 原生全量命令仍为 `python -B -m unittest discover -s tests -p 'test_*.py'`。CI 自动发现完整 Linux 集合，按逐例实测耗时权重分为互不重叠的分片：无fixture的用例逐个分配，类级／模块级fixture保持同片，缺少权重的用例按中位数估算并在各分片清单中列出；Windows 将原生范围分片，消除 PowerShell／Unicode 选择器重叠；macOS 保留原生范围。既有检查名称聚合全部必需分片，任一失败、取消或缺失均不能通过。最低 TOML 编辑器检查使用不同依赖版本，仍独立保留，不当作重复。逐例耗时、skip 原因和中文结果摘要保存为 CI artifact。精确范围见 [workflow](.github/workflows/validation.yml) 与[运行器](tests/run_ci.py)。源码检查、安装副本检查、真实宿主加载与发布验收仍是不同层次的证据。
 
