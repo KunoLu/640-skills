@@ -157,3 +157,27 @@
 
 - 只读核对 `sbtd-workflow-onboard/templates/skills/home/` 与 `skill:home` 的全局整树安装及手动锁。OMP 用 `/skill:home <args>` 保留引号；无 Markdown wrapper、无活跃 `omp-command` 条目或安装目标，schema 预留不变。AGENTS 模板不登记自动路由。
 - 命中 Git 工作树、宿主放行或规则加载变更时，核对对应的 Home CLI 与规格：独立证明主仓路径，远端只给提示；`launch` 只输出建议；显式读取子仓 `AGENTS.md`。原生测试契约不等同宿主实际加载或沙箱放行，不执行真实宿主探针、改安装入口或接线。
+
+<a id="sbtd-plugins-compat"></a>
+
+## KunoLu/sbtd-plugins 公开远端只读兼容提示
+
+仅当 `OMP` 或 `DSH` 有可分析新版本时加载，并只核对对应插件。仅通过公开远端只读方式（GitHub API / raw）查询公开仓 `KunoLu/sbtd-plugins` 默认分支 `main` 的以下 4 个固定文件。禁止读取本机兄弟仓（包括 `~/github/sbtd-plugins`）或本机 `$HOME`；不克隆、不改仓、不开 Issue/PR。
+
+### omp-sbtd
+
+- `packages/omp-sbtd/package.json`：核对 `version`、`peerDependencies`。
+- `packages/omp-sbtd/validation/p0/compatibility-ledger.v1.json`：仅用于 OMP 受信任认证，核对最高 `certified` `ompVersion`。
+- 若 `oh-my-pi` 新版高于最高已认证版本、超出 `peerDependencies`，或涉及扩展、钩子、工具注册、命令接口变动，在 `UPDATE.md` 对应工具章节与最终输出中单列认证差距，并建议安排兼容认证。
+
+### dsh-sbtd
+
+- `packages/dsh-sbtd/package.json`：核对 `version`、`peerDependencies`、`devDependencies["@deepseek-ai/dsh"]`。
+- `.github/workflows/dsh-host-compat.yml`：仅看 `pin-smoke` 的 REQUIRED 版本列表（不计 advisory）；`devDependencies` 钉版不等于 REQUIRED 验证。
+- 若 `@deepseek-ai/dsh` 的 `latest` 高于 REQUIRED 矩阵最高版本或超出 `peerDependencies`，在 `UPDATE.md` 对应工具章节与最终输出中单列差距，并建议先做隔离宿主冒烟。
+
+### 降级与交付边界
+
+离线或读取失败时，在对应工具章节与最终输出中写明未核对原因，并降级为固定检查提示，不阻断主报告：OMP 核对最高认证版本与 peer 范围，DSH 核对 `pin-smoke` REQUIRED 版本与 peer 范围。不得将未核对写成兼容或不兼容结论。
+
+禁止混用 OMP 受信任认证账本与 DSH REQUIRED 宿主兼容矩阵。下游插件兼容不阻断 `640-skills`；仅提建议，不修改 `sbtd-plugins` 或本仓宿主验收钉，也不把 DSH 加入 `640-skills` 平台枚举或安装器/catalog。
