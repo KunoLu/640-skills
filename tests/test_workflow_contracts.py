@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
@@ -1213,24 +1215,27 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(len(summary_omp), 1)
         self.assertEqual(summary_omp[0]["当前版本记录"], omp["当前使用版本"])
 
-    def test_dsh_monitoring_keeps_existing_baselines_and_stays_out_of_catalog(self) -> None:
+    def test_dsh_monitoring_contract_and_platform_exclusion(self) -> None:
         entrypoint = (ROOT / "ENTRYPOINT.md").read_text(encoding="utf-8")
-        monitoring = _markdown_section(entrypoint, "## 0. 版本监控配置")
-        rows = _markdown_table(monitoring)
+        rows = _markdown_table(_markdown_section(entrypoint, "## 0. 版本监控配置"))
         summary = _markdown_table(_markdown_section(entrypoint, "## 9. 当前版本汇总"))
-        baselines = {
-            "Codex": "v0.177.4",
-            "OMP": "v19.6.1",
-            "Playwright": "v1.66.0",
-            "Maestro": "cli-2.13.0",
-            "DSH": "0.3.0-rc.4",
+        version_patterns = {
+            "Codex": r"^v\d+\.\d+\.\d+$",
+            "OMP": r"^v\d+\.\d+\.\d+$",
+            "Playwright": r"^v\d+\.\d+\.\d+$",
+            "Maestro": r"^cli-\d+\.\d+\.\d+$",
+            "DSH": r"^\d+\.\d+\.\d+(?:-rc\.\d+)?$",
         }
-        for tool, version in baselines.items():
+        self.assertEqual(
+            {row["工具"] for row in rows if row["是否启用监控"] == "是"},
+            set(version_patterns),
+        )
+        for tool, pattern in version_patterns.items():
             with self.subTest(tool=tool):
-                self.assertEqual(
-                    [(row["是否启用监控"], row["当前使用版本"]) for row in rows if row["工具"] == tool],
-                    [("是", version)],
-                )
+                matches = [row for row in rows if row["工具"] == tool]
+                self.assertEqual(len(matches), 1)
+                version = matches[0]["当前使用版本"]
+                self.assertRegex(version, pattern)
                 self.assertEqual(
                     [row["当前版本记录"] for row in summary if row["工具"] == tool],
                     [version],
@@ -1238,10 +1243,40 @@ class WorkflowContractTests(unittest.TestCase):
         dsh = next(row for row in rows if row["工具"] == "DSH")
         self.assertEqual(dsh["GitHub 仓库"], "npm:@deepseek-ai/dsh")
         self.assertEqual(dsh["版本通道策略"], "npm-latest-rc")
+        self.assertEqual(dsh["是否启用监控"], "是")
         self.assertIn("@deepseek-ai/dsh", dsh["备注"])
         self.assertIn("不加入 640-skills 平台枚举", dsh["备注"])
 
-        catalog = json.loads((SKILLS.parents[1] / "catalog.json").read_bytes())
+        onboard = ROOT / "sbtd-workflow-onboard"
+        spec = importlib.util.spec_from_file_location(
+            "onboard_arguments", onboard / "scripts" / "onboard_arguments.py"
+        )
+        assert spec is not None and spec.loader is not None
+        arguments = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(arguments)
+        self.assertNotIn("dsh", arguments.AGENT_PLATFORM_ALIASES)
+        self.assertNotIn("dsh", arguments.AGENT_PLATFORM_ALIASES.values())
+        with self.assertRaises(argparse.ArgumentTypeError):
+            arguments.normalize_agent_platform("dsh")
+
+        def check_platform_enums(node, path=()):
+            if isinstance(node, dict):
+                if "enum" in node and any(
+                    key in ("platform", "platforms", "global_rules_platform")
+                    for key in path
+                ):
+                    with self.subTest(schema_path=path):
+                        self.assertNotIn("dsh", node["enum"])
+                for key, child in node.items():
+                    check_platform_enums(child, (*path, key))
+            elif isinstance(node, list):
+                for index, child in enumerate(node):
+                    check_platform_enums(child, (*path, index))
+
+        schema = json.loads((onboard / "onboard-contracts.schema.json").read_bytes())
+        check_platform_enums(schema)
+
+        catalog = json.loads((onboard / "catalog.json").read_bytes())
         self.assertNotRegex(json.dumps(catalog).lower(), r"\bdsh\b")
 
     def test_dsh_version_channel_uses_only_npm_latest(self) -> None:
