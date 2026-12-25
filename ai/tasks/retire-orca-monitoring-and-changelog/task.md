@@ -4,11 +4,11 @@ id: retire-orca-monitoring-and-changelog
 workflow_mode: default
 mode_source: user
 mode_note: 用户最终确认 SBTD default 与共享任务；需求已明确，不调用 grill-with-docs。
-status: "checking"
+status: "done"
 branch: chore/retire-orca-monitoring-and-changelog
 created_at: '2026-12-25T11:40:53.742834+08:00'
-updated_at: "2026-12-25T12:00:04.642120+08:00"
-completed_at: null
+updated_at: "2026-12-25T13:25:04+08:00"
+completed_at: "2026-12-25T13:25:04+08:00"
 "sync_scope": ["ai/tasks/retire-orca-monitoring-and-changelog"]
 ---
 # 退役 Orca 版本监控与修正双语 CHANGELOG
@@ -19,9 +19,19 @@ completed_at: null
 - 同步维护双语 README 与 CHANGELOG；为 `v2.3.0` 回填发布日期而不改正文，记录 `v2.3.1` 相对正式版的净变更。工作流测试移除退役监控验证，保留 `dsh` 非平台契约和历史 lessons 契约。
 - 保留 Orca 宿主兼容、历史技能退役与回滚、原有任务及 lessons 历史。CI 权重、宿主配置、本机忽略目录和 Orca live automation 不在改动范围。
 
-## 审查边界
+## 审查与收尾
 
-下一步由用户提交并推送当前分支，创建 PR 交 Reviewy 审查。审查期间保持 `checking`；同一候选 SHA 获得 Reviewy `CLEAN` 且 CI 全绿后，再按 B 方案另作仅改 `task.md` 的收尾提交。本轮不写 `done`，不合并。
+本提交为 B 方案单文件收尾，仅修改本 task.md，不改动业务文件、测试或 ai/tasks/index.md，不合并 PR。
+
+- **独立审查**：PR #253 的 Reviewy `/review` 对收尾父提交 `1d6d1a39cf80cd0df922751a60a2f6027aec6b24` 裁决 `CLEAN`（P0–P3 均为 `0`，无滞后 advisor 待补）。
+- **远端 CI**：同一 SHA 的 [run #51721171565](https://github.com/KunoLu/640-skills/actions/runs/51721171565) 有 `12/15` 项通过：`linux-shards 1..3`、`linux-full`、`windows-shards 1..4`、`runtime-e2e-windows`、`windows-powershell-installer`、`dashboard-artifacts`、`macos-shards 2`。托管 `macos-shards (1)`（`#159887943169`）与 `runtime-e2e-macos`（`#159887943195`）排队满 15 分钟，未执行任何步骤（`steps=0`）即被取消；连带 `macos-bash-installer`（`#159898187009`）以 `RESULT: abandoned` 失败。
+- **本机隔离 macOS 补跑**：在 `/Users/lusonglin/TEMP/640-skills-pr253-macos-ci/` 干净检出精确 SHA `1d6d1a39cf80cd0df922751a60a2f6027aec6b24`，使用 Python `3.12.10`，未触碰真实 `$HOME` 与主工作区。
+  - `compileall` 与 `/bin/bash -n install.sh` 通过。
+  - `runtime-e2e-macos` 通过（`45.769s`）；HTML、CSV、JPEG、PDF 四种格式对账通过，并通过真实 Chromium 与 `pdftotext` CJK 核验。
+  - `macos-shards (1/2)` 使用精确 `VALIDATION_SHA` 通过：`638 tests`、`38 skipped`、`0 failed`，耗时 `983.860s`；保留原生 `macos-1.json` 与同 stem 中文摘要 `macos-1.md`。首轮漏传 `VALIDATION_SHA`，以及本地使用 uv standalone Python 复跑 `macos-2` 时 3 例 dyld `SIGABRT`，均作为独立历史轮次保留，不计入通过证据。
+  - 以本机 `macos-1` 和远端已通过的 `macos-2` 官方 artifact 联合执行 `--verify-reports`，通过：`Verified 1224 distinct tests across all 2 successful macos shards`。
+
+本机补跑与远端 CI 分开记账；远端 run 仍为 `12/15`，不据此声称托管 CI 全绿或满足合并条件。
 
 ## 提审前本地验证
 
@@ -38,3 +48,4 @@ completed_at: null
 | 2026-12-25T11:50:41.439555+08:00 | in-progress | checking | OMP：本地验证结果已记录，进入 checking 等待核对 | 未提交；扩展回归的两项基线失败保留。独立审查、候选 SHA 的 CI 和 B 方案收尾均未执行。 |
 | 2026-12-25T11:55:39.218265+08:00 | checking | checking | OMP：开始 PR 提审前隔离复验 | {"changed_files": [], "evidence_files": [], "sync_files": {"CHANGELOG.md": {"mtime_ns": 1798170346560476215, "sha256": "3fe18e55f6eb131f8e99ec2d23b9719906e20182e2a019edbccafb22473779f2", "size": 232452}, "CHANGELOG.zh.md": {"mtime_ns": 1798170166011593380, "sha256": "f4038b095508d150a050576fb2e917823d182045482c64bff9f7fa59107cb9b3", "size": 192117}, "README.md": {"mtime_ns": 1798170166001019923, "sha256": "3947f764fe3f9fa086a61d959949fc27c1a13bd2a341751559401736a77ff0c4", "size": 72394}, "README.zh.md": {"mtime_ns": 1798170166002677340, "sha256": "290e676ff76e17f48e3133f32229b799787ad031b6f08fa7595c87f9699f71a7", "size": 65437}, "ai/tasks/index.md": {"mtime_ns": 1798170053792347550, "sha256": "2f1ccfc75161e592df6214694b4534ea27b0161c7131cd00a3b992f3cb10f542", "size": 8736}, "docs/archive/omp-sbtd-upstream-promotion-prd.md": {"mtime_ns": 1798170166005033256, "sha256": "b401bb3ec26c107fcb866298c3126621aa3f3bfd34ac7b40bbb7882072b325df", "size": 29094}, "docs/archive/omp-sbtd-upstream-sync-runbook.md": {"mtime_ns": 1798170166004307090, "sha256": "c3e0bea78874520f87d9418383112bd5fa0459d2533ae370806a4ba92aaeae6d", "size": 25223}, "docs/lessons.md": {"mtime_ns": 1798170166003786215, "sha256": "9946a1604c54c67a9edb51a08cc76883cd442c0489d599109112f34142168187", "size": 5157}, "docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md": {"mtime_ns": 1798170166006756922, "sha256": "f9d5e0385d0380475cf61d915973fbe9333e346495c3b1c2980d0f7c3242aa7c", "size": 444308}, "tests/test_workflow_contracts.py": {"mtime_ns": 1798170346558319256, "sha256": "85d68691d47dc9e8c548661d9206d39ee46950d943baa42ddbe57b465563edfd", "size": 72996}}, "validation": ""} |
 | 2026-12-25T12:00:04.642120+08:00 | checking | checking | OMP：完成 PR 提审前隔离复验 | {"changed_files": ["ai/tasks/retire-orca-monitoring-and-changelog/task.md"], "evidence_files": [], "sync_files": {"CHANGELOG.md": {"mtime_ns": 1798170346560476215, "sha256": "3fe18e55f6eb131f8e99ec2d23b9719906e20182e2a019edbccafb22473779f2", "size": 232452}, "CHANGELOG.zh.md": {"mtime_ns": 1798170166011593380, "sha256": "f4038b095508d150a050576fb2e917823d182045482c64bff9f7fa59107cb9b3", "size": 192117}, "README.md": {"mtime_ns": 1798170166001019923, "sha256": "3947f764fe3f9fa086a61d959949fc27c1a13bd2a341751559401736a77ff0c4", "size": 72394}, "README.zh.md": {"mtime_ns": 1798170166002677340, "sha256": "290e676ff76e17f48e3133f32229b799787ad031b6f08fa7595c87f9699f71a7", "size": 65437}, "ai/tasks/index.md": {"mtime_ns": 1798170053792347550, "sha256": "2f1ccfc75161e592df6214694b4534ea27b0161c7131cd00a3b992f3cb10f542", "size": 8736}, "docs/archive/omp-sbtd-upstream-promotion-prd.md": {"mtime_ns": 1798170166005033256, "sha256": "b401bb3ec26c107fcb866298c3126621aa3f3bfd34ac7b40bbb7882072b325df", "size": 29094}, "docs/archive/omp-sbtd-upstream-sync-runbook.md": {"mtime_ns": 1798170166004307090, "sha256": "c3e0bea78874520f87d9418383112bd5fa0459d2533ae370806a4ba92aaeae6d", "size": 25223}, "docs/lessons.md": {"mtime_ns": 1798170166003786215, "sha256": "9946a1604c54c67a9edb51a08cc76883cd442c0489d599109112f34142168187", "size": 5157}, "docs/prd/sbtd-workflow-v2-trellis-removal-graft-migration-prd.md": {"mtime_ns": 1798170166006756922, "sha256": "f9d5e0385d0380475cf61d915973fbe9333e346495c3b1c2980d0f7c3242aa7c", "size": 444308}, "tests/test_workflow_contracts.py": {"mtime_ns": 1798170346558319256, "sha256": "85d68691d47dc9e8c548661d9206d39ee46950d943baa42ddbe57b465563edfd", "size": 72996}}, "validation": "隔离 venv Python 3.13.11，env -u PI_CODING_AGENT_DIR -u OMP_CODING_AGENT_DIR -u TMPDIR；TEMP/TMP 指向中性私有夹具根，并以空 .omp 阻止向上探测宿主注册表。首轮 Darwin cleanup 错误已在隔离边界内定点复跑通过；最终七个 unittest 模块 298 项：285 通过、13 跳过、0 失败、0 错误（退出 0）；installer_source_check.py 与 compileall -q sbtd-workflow-onboard tests 均退出 0。证据为本地未提交工作树，Reviewy 和候选 SHA CI 待用户创建 PR 后核对。"} |
+| 2026-12-25T13:25:04+08:00 | checking | done | OMP：记录 PR #253 的独立审查、远端 CI 和同 SHA 隔离补跑证据，完成本地单文件收尾。 | {"clean_sha": "1d6d1a39cf80cd0df922751a60a2f6027aec6b24", "ci_run": "51721171565"} |
