@@ -9,7 +9,7 @@
 | 上游源 | `/Users/lusonglin/github/640-skills/sbtd-workflow-onboard` |
 | KPi Kit | `/Users/lusonglin/github/KPi/packages/sbtd-workflow-kit` |
 | KPi Plugin | `/Users/lusonglin/github/KPi/plugins/omp-sbtd` |
-| 配套 PRD | [OMP SBTD 上游提升与平台适配改造 PRD](../prd/omp-sbtd-upstream-promotion-prd.md) |
+| 配套 PRD | [OMP SBTD 上游提升与平台适配改造 PRD](omp-sbtd-upstream-promotion-prd.md) |
 
 本文保留当时上游与 KPi bridge 的运行合同。下文 Trellis／Channel 章节和 `--skip-trellis-*` 参数只用于解释旧版本，不可照搬到 v2；不能由本记录推断今天的 KPi 或 npm 状态。当前 SBTD 安装、升级与迁移使用[仓内入口](../../README.zh.md#onboard-prompts)。
 

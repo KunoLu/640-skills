@@ -22,30 +22,6 @@ SKILLS = ROOT / "sbtd-workflow-onboard" / "templates" / "skills"
 AGENTS = SKILLS.parent / "agents"
 
 
-def _markdown_section(text: str, heading: str) -> str:
-    headings = [
-        token for token in MarkdownIt().parse(text) if token.type == "heading_open"
-    ]
-    lines = text.splitlines()
-    index = next(i for i, token in enumerate(headings) if lines[token.map[0]] == heading)
-    start = headings[index].map[1]
-    level = headings[index].tag
-    end = next(
-        (token.map[0] for token in headings[index + 1 :] if token.tag <= level),
-        len(lines),
-    )
-    return "\n".join(lines[start:end])
-
-
-def _markdown_table(section: str) -> list[dict[str, str]]:
-    headers, _, *rows = (
-        [cell.strip() for cell in line.strip().strip("|").split("|")]
-        for line in section.splitlines()
-        if line.startswith("|")
-    )
-    return [dict(zip(headers, row, strict=True)) for row in rows]
-
-
 class AgentsTemplateContractTests(unittest.TestCase):
     def test_templates_keep_heading_slices_and_acceptance_boundaries(self) -> None:
         headings = {
@@ -1125,11 +1101,10 @@ class WorkflowContractTests(unittest.TestCase):
         documents = {
             path: (ROOT / path).read_text(encoding="utf-8")
             for path in (
-                "ENTRYPOINT.md",
                 "README.md",
+                "README.zh.md",
                 "install.sh",
                 "install.ps1",
-                "prompts/automations/sbtd-workflow-tools-version-check.md",
                 "sbtd-workflow-onboard/SKILL.md",
                 "sbtd-workflow-onboard/REFERENCE.md",
                 "sbtd-workflow-onboard/scripts/onboard.py",
@@ -1163,90 +1138,25 @@ class WorkflowContractTests(unittest.TestCase):
             documents["install.ps1"],
         )
 
-    def test_update_archive_names_use_positive_numeric_sequences(self) -> None:
-        archive_names = [path.name for path in (ROOT / "archive").glob("UPDATED-*.md")]
-
-        self.assertTrue(archive_names)
-        for archive_name in archive_names:
-            with self.subTest(archive_name=archive_name):
-                self.assertRegex(
-                    archive_name,
-                    r"^UPDATED-\d{4}-\d{2}-\d{2}-[1-9]\d*\.md$",
-                )
-
     def test_repository_controls_are_tracked_or_ignored_as_intended(self) -> None:
-        entrypoint_path = ROOT / "ENTRYPOINT.md"
-        self.assertTrue(entrypoint_path.is_file())
         tracked = subprocess.run(
-            ["git", "ls-files", "--", "AGENTS.md", "ENTRYPOINT.md"],
+            ["git", "ls-files", "--", "AGENTS.md"],
             cwd=ROOT,
             check=True,
             capture_output=True,
             text=True,
         ).stdout.splitlines()
-        self.assertEqual(set(tracked), {"ENTRYPOINT.md"})
+        self.assertEqual(tracked, [])
         ignored = subprocess.run(
             ["git", "check-ignore", "-q", "--", "AGENTS.md"],
             cwd=ROOT,
+            check=False,
         )
         self.assertEqual(ignored.returncode, 0)
+        self.assertFalse((ROOT / "ENTRYPOINT.md").exists())
+        self.assertFalse((ROOT / "prompts").exists())
 
-    def test_omp_version_monitoring_contract(self) -> None:
-        entrypoint = (ROOT / "ENTRYPOINT.md").read_text(encoding="utf-8")
-        omp_rows = [
-            row
-            for row in _markdown_table(_markdown_section(entrypoint, "## 0. 版本监控配置"))
-            if row["工具"] == "OMP"
-        ]
-        self.assertEqual(len(omp_rows), 1)
-        omp = omp_rows[0]
-        self.assertEqual(omp["GitHub 仓库"], "can1357/oh-my-pi")
-        self.assertEqual(omp["版本通道策略"], "stable-only")
-        self.assertEqual(omp["是否启用监控"], "是")
-        self.assertRegex(omp["当前使用版本"], r"^v\d+\.\d+\.\d+$")
-        self.assertNotIn("omp/", omp["当前使用版本"])
-        self.assertIn("@oh-my-pi/pi-coding-agent", omp["备注"])
-
-        summary_omp = [
-            row
-            for row in _markdown_table(_markdown_section(entrypoint, "## 9. 当前版本汇总"))
-            if row["工具"] == "OMP"
-        ]
-        self.assertEqual(len(summary_omp), 1)
-        self.assertEqual(summary_omp[0]["当前版本记录"], omp["当前使用版本"])
-
-    def test_dsh_monitoring_contract_and_platform_exclusion(self) -> None:
-        entrypoint = (ROOT / "ENTRYPOINT.md").read_text(encoding="utf-8")
-        rows = _markdown_table(_markdown_section(entrypoint, "## 0. 版本监控配置"))
-        summary = _markdown_table(_markdown_section(entrypoint, "## 9. 当前版本汇总"))
-        version_patterns = {
-            "Codex": r"^v\d+\.\d+\.\d+$",
-            "OMP": r"^v\d+\.\d+\.\d+$",
-            "Playwright": r"^v\d+\.\d+\.\d+$",
-            "Maestro": r"^cli-\d+\.\d+\.\d+$",
-            "DSH": r"^\d+\.\d+\.\d+(?:-rc\.\d+)?$",
-        }
-        self.assertEqual(
-            {row["工具"] for row in rows if row["是否启用监控"] == "是"},
-            set(version_patterns),
-        )
-        for tool, pattern in version_patterns.items():
-            with self.subTest(tool=tool):
-                matches = [row for row in rows if row["工具"] == tool]
-                self.assertEqual(len(matches), 1)
-                version = matches[0]["当前使用版本"]
-                self.assertRegex(version, pattern)
-                self.assertEqual(
-                    [row["当前版本记录"] for row in summary if row["工具"] == tool],
-                    [version],
-                )
-        dsh = next(row for row in rows if row["工具"] == "DSH")
-        self.assertEqual(dsh["GitHub 仓库"], "npm:@deepseek-ai/dsh")
-        self.assertEqual(dsh["版本通道策略"], "npm-latest-rc")
-        self.assertEqual(dsh["是否启用监控"], "是")
-        self.assertIn("@deepseek-ai/dsh", dsh["备注"])
-        self.assertIn("不加入 640-skills 平台枚举", dsh["备注"])
-
+    def test_dsh_excluded_from_platform_enums_and_catalog(self) -> None:
         onboard = ROOT / "sbtd-workflow-onboard"
         spec = importlib.util.spec_from_file_location(
             "onboard_arguments", onboard / "scripts" / "onboard_arguments.py"
@@ -1278,116 +1188,6 @@ class WorkflowContractTests(unittest.TestCase):
 
         catalog = json.loads((onboard / "catalog.json").read_bytes())
         self.assertNotRegex(json.dumps(catalog).lower(), r"\bdsh\b")
-
-    def test_dsh_version_channel_uses_only_npm_latest(self) -> None:
-        prompt = (ROOT / "prompts/automations/sbtd-workflow-tools-version-check.md").read_text(
-            encoding="utf-8"
-        )
-        adapters = _markdown_table(_markdown_section(prompt, "### 工具适配"))
-        dsh = [row for row in adapters if row["工具"] == "DSH"]
-        self.assertEqual(len(dsh), 1)
-        for clause in (
-            "@deepseek-ai/dsh", "dist-tags.latest", "不要求公开 GitHub 仓库",
-            "不从未标记版本中挑最高版", "保留原始包版本格式", "未找到说明",
-        ):
-            self.assertIn(clause, dsh[0]["上游身份／版本映射"])
-        for clause in ("平台枚举或安装器/catalog", "不修改本仓宿主验收钉"):
-            self.assertIn(clause, dsh[0]["不能混淆的边界"])
-
-        channels = " ".join(_markdown_section(prompt, "### 通道与证据").split())
-        self.assertRegex(
-            channels,
-            r"`npm-latest-rc` 仅追踪 npm `dist-tags\.latest`[^。]*包含 `-rc`"
-            r"[^。]*严禁从未标记为 `latest` 的版本中挑最高版",
-        )
-        self.assertIn("预发布数字段按数值比较", channels)
-        self.assertIn("同核心版本正式版高于预发布版", channels)
-
-    def test_version_check_routes_advisory_to_public_plugin_evidence_only(self) -> None:
-        automation = ROOT / "prompts/automations"
-        prompt = (automation / "sbtd-workflow-tools-version-check.md").read_text(encoding="utf-8")
-        routing = _markdown_section(prompt, "## 3. 按变更主题分析本仓影响")
-        routes = _markdown_table(routing)
-        link = next(
-            row["必读章节anchor"]
-            for row in routes
-            if "`OMP` 或 `DSH` 有可分析新版本" in row["命中主题"]
-        )
-        address = urlsplit(next(
-            inline.attrGet("href")
-            for token in MarkdownIt().parse(link)
-            for inline in token.children or ()
-            if inline.type == "link_open"
-        ))
-        impact_path = automation / "references/version-check-impact.md"
-        self.assertEqual(automation / address.path, impact_path)
-        self.assertEqual(address.fragment, "sbtd-plugins-compat")
-
-        impact = impact_path.read_text(encoding="utf-8")
-        self.assertRegex(
-            impact,
-            rf'<a id="{address.fragment}"></a>\s*## KunoLu/sbtd-plugins 公开远端只读兼容提示',
-        )
-        compat = _markdown_section(impact, "## KunoLu/sbtd-plugins 公开远端只读兼容提示")
-        scope = (automation / "references/version-check-scope.md").read_text(encoding="utf-8")
-        remote_scope = _markdown_section(scope, "### 下游兼容提示的公开远端读取")
-
-        omp = _markdown_section(compat, "### omp-sbtd")
-        dsh = _markdown_section(compat, "### dsh-sbtd")
-        omp_files = (
-            "packages/omp-sbtd/package.json",
-            "packages/omp-sbtd/validation/p0/compatibility-ledger.v1.json",
-        )
-        dsh_files = ("packages/dsh-sbtd/package.json", ".github/workflows/dsh-host-compat.yml")
-        for section, paths in ((omp, omp_files), (dsh, dsh_files), (remote_scope, omp_files + dsh_files)):
-            self.assertCountEqual(re.findall(r"`([^`\n]+\.(?:json|yml))`", section), paths)
-
-        for section in (routing, compat, remote_scope):
-            section = " ".join(section.split())
-            self.assertIn("公开远端只读方式（GitHub API / raw）", section)
-            self.assertIn("默认分支 `main`", section)
-            self.assertRegex(
-                section,
-                r"(?:不|禁止|严禁)读取本机兄弟仓[^；。]*`~/github/sbtd-plugins`"
-                r"[^；。]*或本机 `\$HOME`",
-            )
-            self.assertIn("不克隆、不改仓、不开 Issue/PR", section)
-        for section in (routing, compat):
-            self.assertRegex(
-                " ".join(section.split()),
-                r"离线或读取失败时[^。]*(?:固定检查提示)[^。]*不阻断主报告",
-            )
-        self.assertIn("最高 `certified` `ompVersion`", omp)
-        self.assertIn("`pin-smoke` 的 REQUIRED 版本列表（不计 advisory）", dsh)
-        self.assertIn("`devDependencies` 钉版不等于 REQUIRED 验证", dsh)
-        self.assertIn("禁止混用 OMP 受信任认证账本与 DSH REQUIRED 宿主兼容矩阵", compat)
-        self.assertIn("对无人值守运行始终只读", remote_scope)
-        self.assertIn("不扩大本地读取或仓库写入白名单", remote_scope)
-
-        for heading in ("## 4. 生成或刷新UPDATE", "## 6. 最终交付与停止"):
-            section = _markdown_section(prompt, heading)
-            self.assertRegex(section, r"单列[^。\n]*`KunoLu/sbtd-plugins`[^。\n]*下游兼容提示")
-
-    def test_version_check_readmes_describe_npm_and_public_advisories_without_live_sync(self) -> None:
-        for path, clauses in (
-            ("README.md", (
-                "npm-only", "including `-rc`", "four fixed paths", "read-only access",
-                "never a local sibling checkout", "do not block `640-skills`",
-                "or change its host acceptance pins", "does not update the live automation",
-                "explicit `sync`",
-            )),
-            ("README.zh.md", (
-                "仅 npm", "含 `-rc`", "4 个固定路径", "公开远端只读",
-                "不读本机兄弟仓", "不阻断 `640-skills`", "不改本仓宿主验收钉",
-                "不会更新 live automation", "明确 `sync`",
-            )),
-        ):
-            readme = (ROOT / path).read_text(encoding="utf-8")
-            paragraph = next(block for block in readme.split("\n\n") if "`dist-tags.latest`" in block)
-            paragraph = " ".join(paragraph.split())
-            for clause in ("OMP", "DSH", "KunoLu/sbtd-plugins", *clauses):
-                with self.subTest(path=path, clause=clause):
-                    self.assertIn(clause, paragraph)
 
     def test_p1_1_runtime_contract_and_runner_examples_are_complete(self) -> None:
         references = SKILLS / "knowledge-base-integration" / "references"
@@ -1451,16 +1251,10 @@ class WorkflowContractTests(unittest.TestCase):
         onboard_skill = (ROOT / "sbtd-workflow-onboard" / "SKILL.md").read_text(
             encoding="utf-8"
         )
-        entrypoint = (ROOT / "ENTRYPOINT.md").read_text(encoding="utf-8")
 
         self.assertIn("All 15 referenced external Skills", reference)
         self.assertIn("ayghri/i-have-adhd", reference)
         self.assertIn("- `i-have-adhd`", onboard_skill)
-        self.assertIn(
-            "`i-have-adhd` 同为 required external Skill 由 Onboard stable set 统一安装和管理",
-            entrypoint,
-        )
-        self.assertNotIn("| i-have-adhd | ayghri/i-have-adhd |", entrypoint)
 
     def test_every_completed_grill_requires_visible_ddd_boundary_review(self) -> None:
         """Verify the published gate contract without claiming host compliance."""
