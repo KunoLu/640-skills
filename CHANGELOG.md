@@ -6,7 +6,18 @@ English · [简体中文](CHANGELOG.zh.md)
 
 The Chinese and English changelogs are kept consistent version by version and entry by entry, differing only in language; version numbers, dates, links, commit SHAs, and code identifiers stay identical. Unreleased content is maintained in sync in both files, and historical facts are not rewritten through translation.
 
-## v2.3.0 (Unreleased)
+## v2.3.1 (Unreleased)
+
+### Removed
+
+- Retire the repository's scheduled Orca version-check assets (`ENTRYPOINT.md`, `prompts/automations/`, the top-level `archive/` with historical `UPDATED-*.md` records, and the monitoring and maintenance instructions in both READMEs). Routine tool version tracking moves out of this repository. Remove two standalone PRD stubs (`SBTD_Runtime_API_and_Local_Dashboard_PRD_v0.1.md` and `sbtd-workflow-v2-entrypoint-monitoring.md`) and move the two historical KPi sync documents to `docs/archive/`. Onboard and the runtime still recognize Orca-managed `CODEX_HOME` and workspaces.
+
+### Fixed
+
+- In `sbtd-runtime/dashboard`, bump the pinned `vite` build dependency to `6.4.6` and transitive `semver` to `6.3.2` to pass `npm audit --audit-level=high`. Rebuilding with Node `22.20.0` leaves the `static/` artifact bytes and the ADR 0002 size budgets unchanged. ([PR #252](https://github.com/KunoLu/640-skills/pull/252))
+- Add a regression contract that keeps `dsh` out of 640-skills platform enums, argument normalization, and `catalog.json`. ([PR #251](https://github.com/KunoLu/640-skills/pull/251))
+
+## v2.3.0 (2026-12-15)
 
 ### Changed
 

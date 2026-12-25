@@ -11,6 +11,7 @@
 - [onboard-upgrade-alignment](onboard-upgrade-alignment/task.md)
 - [p3-cleanup-path-binding](p3-cleanup-path-binding/task.md)
 - [readme-bilingual-redesign](readme-bilingual-redesign/task.md)
+- [retire-orca-monitoring-and-changelog](retire-orca-monitoring-and-changelog/task.md)
 - [sbtd-cleanup-expansion](sbtd-cleanup-expansion/task.md)
 - [v2.1.0-changelog-date](v2.1.0-changelog-date/task.md)
 - [v2.1.0-rc.1-csv-reasoning-tokens](v2.1.0-rc.1-csv-reasoning-tokens/task.md)

@@ -624,7 +624,7 @@ Knowledge-base P1.1 produces read-only catalogs and smoke bundles; remote Eviden
 | Bootstrap / init / reset / project-only flowcharts | [Bootstrap](docs/assets/npx-skills-global-onboard-install.md) · [Init](docs/assets/onboard-skill-init.md) · [Reset](docs/assets/onboard-skill-reset.md) · [Project-only](docs/assets/onboard-init-projects.md) |
 | Upgrade / migration / cleanup / recovery | [Upgrade](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [Migration & recovery](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [Cleanup](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime) |
 | Global / project rules | [Global template](sbtd-workflow-onboard/templates/agents/AGENTS.global.md) · [Project template](sbtd-workflow-onboard/templates/agents/AGENTS.project.md) |
-| Release history / monitored versions | [English CHANGELOG](CHANGELOG.md) · [中文变更日志](CHANGELOG.zh.md) · [ENTRYPOINT](ENTRYPOINT.md) · [Bilingual release/tag template](docs/release-notes-template.md) |
+| Release history | [English CHANGELOG](CHANGELOG.md) · [中文变更日志](CHANGELOG.zh.md) · [Bilingual release/tag template](docs/release-notes-template.md) |
 
 <details>
 <summary><strong>Manual setup after bootstrap, or from a cloned checkout</strong></summary>
@@ -667,10 +667,7 @@ For project-only setup, use `bash install.sh --platform codex --init-projects /a
 | `sbtd-workflow-onboard/templates/skills/home/` | Bundled [Home Repo Skill and CLI contract](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md); explicit invocation only |
 | `sbtd-runtime/` | Optional local statistics runtime and contracts, including a runnable Dashboard `serve` ([installation and use](sbtd-runtime/docs/install-and-use.md)). Not installed or copied by Onboard; start it manually from the repository root after installing the documented dependencies |
 | `install.sh` / `install.ps1` | Root installation interfaces; source root is the Onboard directory |
-| `ENTRYPOINT.md` | Tracked monitoring baseline and recoverable maintenance entrypoint |
 | `docs/lessons.md` | Required short lessons entry; index/topic detail is loaded only when relevant |
-| `prompts/automations/sbtd-workflow-tools-version-check.md` | Versioned automation prompt, not a live automation update |
-| `prompts/automations/references/` | Mandatory version-check scope policy and topic-routed compatibility checks |
 | `.github/workflows/validation.yml` | Project-native validation matrix |
 
 This source repository's root `AGENTS.md` is **optional, ignored and local-only**; it is not the project template or a fresh-clone prerequisite. Its root `.gitignore` is intentionally separate from the [target-project template](sbtd-workflow-onboard/templates/project/.gitignore):
@@ -693,13 +690,9 @@ AGENTS.md
 
 Ignore rules do not sanitize secrets, untrack existing files or authorize deletion. Task reports are local by default; publishing evidence requires redaction and a separately approved destination. **This template-source repository does not create `.feature` files**; its durable behavioral specifications use Markdown and existing tests.
 
-For source changes, assess both language READMEs, [English CHANGELOG](CHANGELOG.md), [Chinese CHANGELOG](CHANGELOG.zh.md) and the [versioned automation prompt](prompts/automations/sbtd-workflow-tools-version-check.md). The changelogs must match entry for entry: same versions, dates, order, facts, URLs, commit SHAs and code identifiers; only prose language differs. Update the top unpublished section in both, and preserve published history. Ordinary edits do **not** sync installed copies or live automation. Repository-maintenance `sync` requires explicit authorization; `update` advances the monitored baselines and archives the analyzed update. These are not Onboard upgrade commands or BDD sync requests.
+For source changes, review both READMEs and both changelogs ([English](CHANGELOG.md) and [Chinese](CHANGELOG.zh.md)) in the same change. The changelogs must match entry for entry: same versions, dates, order, facts, URLs, commit SHAs and code identifiers; only prose language differs. Update the top unpublished section in both when needed, and preserve published history. Ordinary edits do **not** sync installed copies. Repository-maintenance `sync` requires explicit authorization and is separate from an Onboard upgrade or BDD sync.
 
 The fixed repository `sync` scope may copy the Onboard package containing the Home payload. It does not separately install or activate `home`, write an OMP command, or prove that a host loaded the Skill. Use the normal catalog-based Onboard setup for installation.
-
-The version-check automation uses a short main prompt, a per-run scope policy and an on-demand impact checklist. It validates the assigned Orca workspace, protects existing changes, distinguishes unavailable evidence from “no update”, and keeps `ENTRYPOINT.md` as the fixed baseline for official tool releases. Original tags or package versions are retained separately from comparison versions. When no confirmed unpublished CHANGELOG section exists, release-note proposals stay in `UPDATE.md` or the run output; the automation does not invent the next tag.
-
-DSH uses the npm-only `dist-tags.latest` channel (including `-rc`). When OMP or DSH has an analyzable new version, compatibility notes use read-only access to four fixed paths in the public `KunoLu/sbtd-plugins` repository, never a local sibling checkout. These notes do not block `640-skills` or change its host acceptance pins. Updating these source files does not update the live automation; that remains an explicit `sync` operation.
 
 The native full-suite command remains `python -B -m unittest discover -s tests -p 'test_*.py'`. CI discovers that complete Linux set and partitions it into disjoint shards weighted by measured per-case seconds, splitting fixture-free cases individually and keeping class/module fixtures together (cases without a recorded weight are estimated at the median and listed in each shard inventory); Windows partitions its native scope without repeating overlapping PowerShell/Unicode selectors. macOS keeps its native scope. The existing check names aggregate all required shards; any failed, cancelled or missing shard blocks success. The minimum supported TOML-editor run remains a separate dependency variant, not a duplicate. Per-case timings, skip reasons and Chinese result summaries are retained as CI artifacts. Consult the [workflow](.github/workflows/validation.yml) and [runner](tests/run_ci.py) for exact scope. Source checks, installed-copy checks, real host loading and release acceptance remain separate evidence.
 

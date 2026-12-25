@@ -6,7 +6,18 @@
 
 中英文变更日志逐版本、逐条目保持一致，仅语言不同；版本号、日期、链接、提交SHA和代码标识保持一致。未发布内容在两份文件中同步维护，历史事实不因翻译改写。
 
-## v2.3.0（未发布）
+## v2.3.1（未发布）
+
+### 移除
+
+- 退役仓内 Orca 定时版本检查资产（`ENTRYPOINT.md`、`prompts/automations/`、顶层 `archive/` 中的历史 `UPDATED-*.md` 归档及双语 README 的配套监控维护说明）。工具版本日常跟踪迁出本仓库。移除两份孤立短桩 PRD（`SBTD_Runtime_API_and_Local_Dashboard_PRD_v0.1.md`、`sbtd-workflow-v2-entrypoint-monitoring.md`），将两份 KPi 历史同步文档移至 `docs/archive/`。Onboard 与运行时仍能识别 Orca 托管的 `CODEX_HOME` 与工作区。
+
+### 修复
+
+- 将 `sbtd-runtime/dashboard` 的构建依赖 `vite` 钉版升级至 `6.4.6`，传递依赖 `semver` 升级至 `6.3.2`，以通过 `npm audit --audit-level=high` 门禁。用 Node `22.20.0` 重建后，`static/` 产物字节与 ADR 0002 体积预算均保持不变。([PR #252](https://github.com/KunoLu/640-skills/pull/252))
+- 补充回归契约，确保 `dsh` 不纳入 640-skills 平台枚举、参数归一化与 `catalog.json`。([PR #251](https://github.com/KunoLu/640-skills/pull/251))
+
+## v2.3.0（2026-12-15）
 
 ### 变更
 

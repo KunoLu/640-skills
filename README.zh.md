@@ -615,7 +615,7 @@ Agent 编写的执行汇总统一使用[固定中文报告模板](sbtd-workflow-
 | Bootstrap／init／reset／project-only 流程图 | [Bootstrap](docs/assets/npx-skills-global-onboard-install.md) · [Init](docs/assets/onboard-skill-init.md) · [Reset](docs/assets/onboard-skill-reset.md) · [Project-only](docs/assets/onboard-init-projects.md) |
 | 升级／迁移／清理／恢复 | [升级](sbtd-workflow-onboard/REFERENCE.md#upgrade-alignment) · [迁移与恢复](sbtd-workflow-onboard/REFERENCE.md#migration-runtime) · [清理](sbtd-workflow-onboard/REFERENCE.md#cleanup-runtime) |
 | 全局／项目规则 | [全局模板](sbtd-workflow-onboard/templates/agents/AGENTS.global.md) · [项目模板](sbtd-workflow-onboard/templates/agents/AGENTS.project.md) |
-| 发布历史／监控版本 | [中文变更日志](CHANGELOG.zh.md) · [English CHANGELOG](CHANGELOG.md) · [ENTRYPOINT](ENTRYPOINT.md) · [双语发布／标签模板](docs/release-notes-template.md) |
+| 发布历史 | [中文变更日志](CHANGELOG.zh.md) · [English CHANGELOG](CHANGELOG.md) · [双语发布／标签模板](docs/release-notes-template.md) |
 
 <details>
 <summary><strong>Bootstrap 后手动执行，或从已克隆仓库启动</strong></summary>
@@ -658,10 +658,7 @@ Project-only 使用 `bash install.sh --platform codex --init-projects /abs/proje
 | `sbtd-workflow-onboard/templates/skills/home/` | 内置 [Home Repo 技能与 CLI 契约](sbtd-workflow-onboard/templates/skills/home/references/home-repo-spec.md)；仅限显式调用 |
 | `sbtd-runtime/` | 可选的本地统计运行时与契约，含可运行的 Dashboard `serve`（[安装与使用](sbtd-runtime/docs/install-and-use.md)）。不随 Onboard 安装或复制；须安装文档所列依赖后，从仓库根目录手动启动 |
 | `install.sh`／`install.ps1` | 根安装入口；source root 是 Onboard 目录 |
-| `ENTRYPOINT.md` | 已追踪的版本监控基线与可恢复维护入口 |
 | `docs/lessons.md` | 必读 lessons 短入口，按需读取 index／topic 详情 |
-| `prompts/automations/sbtd-workflow-tools-version-check.md` | 版本化 automation prompt，不等于 live automation 已更新 |
-| `prompts/automations/references/` | 版本检查每轮必读的权限范围与按主题加载的兼容性清单 |
 | `.github/workflows/validation.yml` | 项目原生验证矩阵 |
 
 本摘录仓根 `AGENTS.md` 是**可选、被忽略、仅本机保留**的规则，不是项目模板，也不是新 clone 的前置条件。根 `.gitignore` 与[目标项目模板](sbtd-workflow-onboard/templates/project/.gitignore)有意分开：
@@ -684,13 +681,9 @@ AGENTS.md
 
 Ignore 不会脱敏、不取消已有 tracked 状态，也不授权删除。任务报告默认本地留存；发布证据必须先脱敏并单独确认目标位置。**本配置源仓不生成 `.feature` 文件**；持久行为规格使用 Markdown 与现有测试。
 
-源文件变化时，同轮评估两种语言的 README、[英文 CHANGELOG](CHANGELOG.md)、[中文变更日志](CHANGELOG.zh.md)和[版本化 automation prompt](prompts/automations/sbtd-workflow-tools-version-check.md)。两份变更日志逐条对应，版本、日期、顺序、事实、URL、提交SHA和代码标识相同，仅正文语言不同；同步更新最上方未发布章节，保留已发布历史。普通改动**不**同步已安装副本或 live automation。仓库维护 `sync`／`同步` 需要明确授权；`update`／`更新` 推进监控基线并归档已分析更新。它们不是 Onboard upgrade，也不是 BDD sync。
+源文件变化时，同轮评估双语 README 与双语变更日志（[英文](CHANGELOG.md)和[中文](CHANGELOG.zh.md)）。两份变更日志逐条对应，版本、日期、顺序、事实、URL、提交 SHA 和代码标识相同，仅正文语言不同；需要时同步更新最上方未发布章节，保留已发布历史。普通改动**不**同步已安装副本。仓库维护 `sync`／`同步` 需要明确授权，与 Onboard upgrade 或 BDD sync 无关。
 
 仓库固定 `sync` 范围可以复制包含 Home 载荷的 Onboard 包，但不会单独安装或激活 `home`，不会写入 OMP 命令，也不证明宿主已加载。安装使用 Onboard 的正常 catalog 流程。
-
-版本检查自动化采用精简主prompt、每轮权限清单及按需影响检查。先核对Orca分配的工作区并保护已有改动，区分证据不可用与“没有更新”，官方工具始终以 `ENTRYPOINT.md` 为固定基线。原始 tag 或包版本与比较版本分别记录。没有已确认的未发布CHANGELOG章节时，发布条目建议留在 `UPDATE.md` 或本轮输出，不由自动化猜下一tag。
-
-DSH 使用仅 npm `dist-tags.latest` 通道（含 `-rc`）。OMP 或 DSH 有可分析新版本时，只通过公开远端只读核对 `KunoLu/sbtd-plugins` 的 4 个固定路径，不读本机兄弟仓。兼容提示不阻断 `640-skills`，也不改本仓宿主验收钉。修改这些源文件不会更新 live automation，后者仍须明确 `sync`。
 
 原生全量命令仍为 `python -B -m unittest discover -s tests -p 'test_*.py'`。CI 自动发现完整 Linux 集合，按逐例实测耗时权重分为互不重叠的分片：无fixture的用例逐个分配，类级／模块级fixture保持同片，缺少权重的用例按中位数估算并在各分片清单中列出；Windows 将原生范围分片，消除 PowerShell／Unicode 选择器重叠；macOS 保留原生范围。既有检查名称聚合全部必需分片，任一失败、取消或缺失均不能通过。最低 TOML 编辑器检查使用不同依赖版本，仍独立保留，不当作重复。逐例耗时、skip 原因和中文结果摘要保存为 CI artifact。精确范围见 [workflow](.github/workflows/validation.yml) 与[运行器](tests/run_ci.py)。源码检查、安装副本检查、真实宿主加载与发布验收仍是不同层次的证据。
 

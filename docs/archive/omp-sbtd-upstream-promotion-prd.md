@@ -12,7 +12,7 @@
 | Kit 模块 | `KPi/packages/sbtd-workflow-kit` |
 | OMP Plugin 模块 | `KPi/plugins/omp-sbtd` |
 | 实现状态 | 本文只记录方案；尚未开始 KPi 改造、上游提升、npm 发布或用户环境更新 |
-| 配套文档 | [OMP SBTD 上游同步、发布与用户生效运行手册](../assets/omp-sbtd-upstream-sync-runbook.md) |
+| 配套文档 | [OMP SBTD 上游同步、发布与用户生效运行手册](omp-sbtd-upstream-sync-runbook.md) |
 
 本文把前期评估形成的改造方案固化为可确认、可实现、可验收的技术 PRD。本文严格区分：
 
